@@ -693,3 +693,1328 @@ def placement_deviation_diagnostics(
         raise PlacementDeviationStepError(f"payload: serialization or PHI/F06 check failed ({type(exc).__name__})") from None
 
     return payload
+
+
+# ---------------------------------------------------------------------------
+# Wave 26 (#212): Hardened zero-echo preset loader, chairside adapter & formatter
+# ---------------------------------------------------------------------------
+
+from collections.abc import (
+    Iterable as _a212_Iterable,
+    Mapping as _a212_Mapping,
+)
+from dataclasses import (
+    dataclass as _a212_dataclass,
+)
+import os as _a212_os_mod
+from pathlib import (
+    Path as _a212_Path,
+)
+import stat as _a212_stat_mod
+import sys as _a212_sys_mod
+from typing import (
+    Union as _a212_Union,
+)
+
+from ivn.phi_f06_guard import (
+    validate_clean_identifier as _a212_VALIDATE_CLEAN_TEXT_ID,
+)
+from ivn.placement_deviation_qc import (
+    evaluate_placement_deviation_qc as _a212_EVAL_DEVIATION_QC,
+)
+
+_a212_JSON_LOADS = _json_mod.loads
+_a212_JSON_DECODE_ERROR = _json_mod.JSONDecodeError
+_a212_COPYSIGN = _math_mod.copysign
+_a212_PHI_F06_GUARD_ERROR = PhiF06GuardError
+_a212_INSPECT_RG = _inspect_review_graph_readonly
+_a212_DIAGNOSTICS_FN = placement_deviation_diagnostics
+
+DEFAULT_PLACEMENT_DEVIATION_QC_PRESET: _a212_Path = (
+    _a212_Path(__file__).resolve().parents[4]
+    / "config"
+    / "presets"
+    / "placement_deviation_qc_ivn.json"
+)
+_a212_MAX_PRESET_BYTES: int = 65536
+_a212_MAX_DISCLAIMER_CHARS: int = 1024
+_a212_ALLOWED_PRESET_SOURCES: FrozenSet[str] = frozenset({"ivn_estimated_no_bsr_formula"})
+_a212_PRESET_TOP_KEYS: FrozenSet[str] = frozenset(
+    {
+        "schema_version",
+        "preset_id",
+        "preset_source",
+        "frame",
+        "units",
+        "evidence_tier",
+        "review_mode",
+        "requires_doctor_confirmation",
+        "disclaimer_vi",
+        "assumptions",
+        "adapter_thresholds",
+        "parameters",
+    }
+)
+_a212_PRESET_ASSUMPTIONS_KEYS: FrozenSet[str] = frozenset({"default_symmetry_fold"})
+_a212_PRESET_ADAPTER_THRESHOLDS_KEYS: FrozenSet[str] = frozenset({"max_postop_reg_rmse_mm"})
+_a212_VALID_PERMANENT_FDI: FrozenSet[int] = frozenset(
+    {
+        11, 12, 13, 14, 15, 16, 17, 18,
+        21, 22, 23, 24, 25, 26, 27, 28,
+        31, 32, 33, 34, 35, 36, 37, 38,
+        41, 42, 43, 44, 45, 46, 47, 48,
+    }
+)
+_a212_ALLOWED_SCALAR_TYPE_NAMES: FrozenSet[str] = frozenset(
+    {
+        "float16",
+        "float32",
+        "float64",
+        "int8",
+        "int16",
+        "int32",
+        "int64",
+        "uint8",
+        "uint16",
+        "uint32",
+        "uint64",
+    }
+)
+_a212_WINDOWS_SYMLINK_REPARSE_TAGS: FrozenSet[int] = frozenset({0xA000000C, 0xA0000003})
+_a212_MIN_DIRECTION_NORM: float = 1e-12
+_a212_MAX_IMPLANT_LEN_MM: float = 100.0
+_a212_MAX_REG_RMSE_MM: float = 100.0
+_a212_MAX_DIR_MAG: float = 1e305
+_a212_IDENTICAL_POSE_EPS: float = 1e-12
+_a212_MISSING_SENTINEL: object = object()
+
+_a212_REASON_REG_EXCEEDED: str = "POSTOP_REGISTRATION_RMSE_EXCEEDED"
+_a212_REASON_REG_UNMEASURED: str = "POSTOP_REGISTRATION_RMSE_UNMEASURED"
+_a212_REASON_WITHIN_REG_UNC: str = "WITHIN_REGISTRATION_UNCERTAINTY"
+_a212_REASON_FOLD_UNVERIFIED: str = "CLOCKING_SYMMETRY_FOLD_UNVERIFIED"
+_a212_REASON_IDENTICAL_TO_PLAN: str = "POSTOP_POSE_IDENTICAL_TO_PLAN"
+
+_a212_ADAPTER_FAIL_REASONS: FrozenSet[str] = frozenset({_a212_REASON_REG_EXCEEDED})
+_a212_ADAPTER_UNKNOWN_REASONS: FrozenSet[str] = frozenset(
+    {
+        _a212_REASON_REG_UNMEASURED,
+        _a212_REASON_WITHIN_REG_UNC,
+        _a212_REASON_FOLD_UNVERIFIED,
+        _a212_REASON_IDENTICAL_TO_PLAN,
+    }
+)
+_a212_ADAPTER_ALL_REASONS: FrozenSet[str] = _a212_ADAPTER_FAIL_REASONS | _a212_ADAPTER_UNKNOWN_REASONS
+_a212_COMBINED_ALLOWED_REASONS: FrozenSet[str] = _ALLOWED_REASONS | _a212_ADAPTER_ALL_REASONS
+
+_a212_UNKNOWN_DEVIATION_QC_STATUS: str = (
+    "QC độ lệch đặt implant sau mổ: UNKNOWN (QC_UNAVAILABLE) · "
+    "ESTIMATED · draft_ai · cần bác sĩ xác nhận"
+)
+
+__all__ = [
+    *__all__,
+    "DEFAULT_PLACEMENT_DEVIATION_QC_PRESET",
+    "PlacementDeviationQCPreset",
+    "load_placement_deviation_qc_preset",
+    "evaluate_chairside_placement_deviation_qc",
+    "format_placement_deviation_qc_status",
+]
+
+
+@_a212_dataclass(frozen=True)
+class PlacementDeviationQCPreset:
+    """Validated chairside preset for planned-vs-actual 3D implant placement deviation QC."""
+
+    schema_version: int
+    preset_id: str
+    preset_source: str
+    thresholds: _THR_CLS
+    default_symmetry_fold: int
+    max_postop_reg_rmse_mm: float
+    disclaimer_vi: str
+    frame: str = "CBCT_LPS"
+    units: str = "mm"
+    evidence_tier: str = "ESTIMATED"
+    review_mode: str = "draft_ai"
+    requires_doctor_confirmation: bool = True
+
+
+def _a212_clean_zero(value: float) -> float:
+    return 0.0 if value == 0.0 else value
+
+
+def _a212_is_ascii_alnum(ch: str) -> bool:
+    code = ord(ch)
+    return (48 <= code <= 57) or (65 <= code <= 90) or (97 <= code <= 122)
+
+
+def _a212_is_valid_preset_token(value: object) -> bool:
+    if type(value) is not str:
+        return False
+    n = len(value)
+    if n < 1 or n > 64:
+        return False
+    if not _a212_is_ascii_alnum(value[0]):
+        return False
+    for ch in value[1:]:
+        if not (_a212_is_ascii_alnum(ch) or ch in ("_", ".", "-")):
+            return False
+    return True
+
+
+def _a212_reject_non_finite_preset_constant(_token: str) -> Any:
+    raise PlacementDeviationStepError("placement_deviation_qc_preset: NON_FINITE_JSON_CONSTANT")
+
+
+def _a212_reject_duplicate_preset_keys(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for key, val in pairs:
+        if key in out:
+            raise PlacementDeviationStepError("placement_deviation_qc_preset: DUPLICATE_JSON_KEY")
+        out[key] = val
+    return out
+
+
+def _a212_preset_exact_float(
+    value: object,
+    *,
+    allow_zero: bool,
+    max_value: float,
+) -> float:
+    """Validate built-in int/float (rejecting bool/subclasses/NaN/Inf/-0.0) with static error."""
+    if type(value) not in (int, float):
+        raise PlacementDeviationStepError("placement_deviation_qc_preset: INVALID_NUMERIC_PARAMETER")
+    try:
+        fv = float(value)
+    except OverflowError:
+        raise PlacementDeviationStepError("placement_deviation_qc_preset: NUMERIC_OVERFLOW") from None
+    if not _ISFINITE(fv):
+        raise PlacementDeviationStepError("placement_deviation_qc_preset: NON_FINITE_PARAMETER")
+    if fv == 0.0 and _a212_COPYSIGN(1.0, fv) < 0.0:
+        raise PlacementDeviationStepError("placement_deviation_qc_preset: NEGATIVE_ZERO_REJECTED")
+    if abs(fv) > max_value:
+        raise PlacementDeviationStepError("placement_deviation_qc_preset: PARAMETER_OUT_OF_RANGE")
+    if allow_zero:
+        if fv < 0.0:
+            raise PlacementDeviationStepError("placement_deviation_qc_preset: NEGATIVE_PARAMETER_REJECTED")
+    else:
+        if fv <= 0.0:
+            raise PlacementDeviationStepError("placement_deviation_qc_preset: NON_POSITIVE_PARAMETER_REJECTED")
+    return _a212_clean_zero(fv)
+
+
+def _a212_validate_preset_disclaimer(value: object) -> str:
+    if type(value) is not str or not value or not value.strip() or value != value.strip():
+        raise PlacementDeviationStepError("placement_deviation_qc_preset: INVALID_DISCLAIMER")
+    if len(value) > _a212_MAX_DISCLAIMER_CHARS:
+        raise PlacementDeviationStepError("placement_deviation_qc_preset: INVALID_DISCLAIMER")
+    if "/" in value or "\\" in value or "\u00b5" in value or "\u03bc" in value:
+        raise PlacementDeviationStepError("placement_deviation_qc_preset: INVALID_DISCLAIMER")
+    try:
+        return _a212_VALIDATE_CLEAN_TEXT_ID(
+            value,
+            field_name="disclaimer_vi",
+            ascii_only=False,
+            max_len=_a212_MAX_DISCLAIMER_CHARS,
+            allow_iso_utc=False,
+            allow_dicom_geometry_keys=False,
+        )
+    except _a212_PHI_F06_GUARD_ERROR:
+        raise PlacementDeviationStepError("placement_deviation_qc_preset: INVALID_DISCLAIMER") from None
+
+
+def _a212_is_macos_root_alias(path: _a212_Path) -> bool:
+    return _a212_sys_mod.platform == "darwin" and path.is_absolute() and str(path) in ("/var", "/tmp", "/etc")
+
+
+def _a212_assert_not_symlink_or_junction(cur: _a212_Path) -> None:
+    if _a212_is_macos_root_alias(cur):
+        return
+    try:
+        if cur.is_symlink():
+            raise PlacementDeviationStepError("placement_deviation_qc_preset: SYMLINK_PATH_REJECTED")
+        is_junction = getattr(_a212_os_mod.path, "isjunction", None)
+        if callable(is_junction) and is_junction(cur):
+            raise PlacementDeviationStepError("placement_deviation_qc_preset: SYMLINK_PATH_REJECTED")
+        lst = _a212_os_mod.lstat(cur)
+    except PlacementDeviationStepError:
+        raise
+    except OSError:
+        raise PlacementDeviationStepError("placement_deviation_qc_preset: UNREADABLE_PRESET_FILE") from None
+    if _a212_stat_mod.S_ISLNK(lst.st_mode) or getattr(lst, "st_reparse_tag", 0) in _a212_WINDOWS_SYMLINK_REPARSE_TAGS:
+        raise PlacementDeviationStepError("placement_deviation_qc_preset: SYMLINK_PATH_REJECTED")
+
+
+def _a212_assert_no_symlink_chain(path: _a212_Path) -> None:
+    """Reject symlinks/junctions anywhere along the lexical parent chain or leaf."""
+    if not path.is_absolute():
+        cur: Optional[_a212_Path] = None
+        for part in path.parts:
+            cur = _a212_Path(part) if cur is None else (cur / part)
+            if part in ("", ".", ".."):
+                continue
+            _a212_assert_not_symlink_or_junction(cur)
+        try:
+            anchored = _a212_Path.cwd() / path
+        except OSError:
+            raise PlacementDeviationStepError("placement_deviation_qc_preset: UNREADABLE_PRESET_FILE") from None
+    else:
+        anchored = path
+
+    parts = anchored.parts
+    if anchored.anchor and len(parts) >= 2:
+        cur_abs = _a212_Path(anchored.anchor)
+        for part in parts[1:]:
+            cur_abs = cur_abs / part
+            if part in ("", ".", ".."):
+                continue
+            _a212_assert_not_symlink_or_junction(cur_abs)
+
+
+def _a212_read_regular_preset_text(path: _a212_Path) -> str:
+    """Read a regular non-symlink UTF-8 preset file <= 65536 bytes with zero-echo errors."""
+    _a212_assert_no_symlink_chain(path)
+    try:
+        lst = _a212_os_mod.lstat(path)
+    except OSError:
+        raise PlacementDeviationStepError("placement_deviation_qc_preset: UNREADABLE_PRESET_FILE") from None
+
+    if (
+        _a212_stat_mod.S_ISLNK(lst.st_mode)
+        or getattr(lst, "st_reparse_tag", 0) in _a212_WINDOWS_SYMLINK_REPARSE_TAGS
+        or not _a212_stat_mod.S_ISREG(lst.st_mode)
+    ):
+        raise PlacementDeviationStepError("placement_deviation_qc_preset: NOT_REGULAR_FILE")
+    if lst.st_size > _a212_MAX_PRESET_BYTES:
+        raise PlacementDeviationStepError("placement_deviation_qc_preset: PRESET_FILE_TOO_LARGE")
+
+    try:
+        resolved = path.resolve(strict=True)
+        rst = _a212_os_mod.lstat(resolved)
+    except OSError:
+        raise PlacementDeviationStepError("placement_deviation_qc_preset: UNREADABLE_PRESET_FILE") from None
+    if (
+        _a212_stat_mod.S_ISLNK(rst.st_mode)
+        or getattr(rst, "st_reparse_tag", 0) in _a212_WINDOWS_SYMLINK_REPARSE_TAGS
+        or not _a212_stat_mod.S_ISREG(rst.st_mode)
+        or (rst.st_dev, rst.st_ino) != (lst.st_dev, lst.st_ino)
+    ):
+        raise PlacementDeviationStepError("placement_deviation_qc_preset: NOT_REGULAR_FILE")
+    if rst.st_size > _a212_MAX_PRESET_BYTES:
+        raise PlacementDeviationStepError("placement_deviation_qc_preset: PRESET_FILE_TOO_LARGE")
+
+    flags = _a212_os_mod.O_RDONLY | getattr(_a212_os_mod, "O_NOFOLLOW", 0)
+    try:
+        fd = _a212_os_mod.open(_a212_os_mod.fspath(path), flags)
+    except OSError:
+        raise PlacementDeviationStepError("placement_deviation_qc_preset: UNABLE_TO_OPEN_PRESET") from None
+
+    try:
+        fst = _a212_os_mod.fstat(fd)
+        if (
+            not _a212_stat_mod.S_ISREG(fst.st_mode)
+            or fst.st_size > _a212_MAX_PRESET_BYTES
+            or (lst.st_dev, lst.st_ino) != (fst.st_dev, fst.st_ino)
+        ):
+            raise PlacementDeviationStepError("placement_deviation_qc_preset: INVALID_FILE_DESCRIPTOR")
+        chunks: List[bytes] = []
+        total = 0
+        while True:
+            chunk = _a212_os_mod.read(fd, _a212_MAX_PRESET_BYTES - total + 1)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > _a212_MAX_PRESET_BYTES:
+                raise PlacementDeviationStepError("placement_deviation_qc_preset: PRESET_FILE_TOO_LARGE")
+            chunks.append(chunk)
+        raw_bytes = b"".join(chunks)
+    except PlacementDeviationStepError:
+        raise
+    except OSError:
+        raise PlacementDeviationStepError("placement_deviation_qc_preset: UNREADABLE_PRESET_FILE") from None
+    finally:
+        try:
+            _a212_os_mod.close(fd)
+        except OSError:
+            pass
+
+    try:
+        return raw_bytes.decode("utf-8")
+    except UnicodeError:
+        raise PlacementDeviationStepError("placement_deviation_qc_preset: INVALID_UTF8") from None
+
+
+def load_placement_deviation_qc_preset(
+    preset_path: Optional[_a212_Union[_a212_Path, str, _a212_os_mod.PathLike]] = None,
+) -> PlacementDeviationQCPreset:
+    """Fail-closed, zero-echo loader for ``config/presets/placement_deviation_qc_ivn.json``."""
+    if preset_path is None:
+        path = DEFAULT_PLACEMENT_DEVIATION_QC_PRESET
+    elif type(preset_path) is str:
+        if not preset_path or not preset_path.strip():
+            raise PlacementDeviationStepError("placement_deviation_qc_preset: EMPTY_PRESET_PATH")
+        path = _a212_Path(preset_path)
+    elif isinstance(preset_path, _a212_os_mod.PathLike):
+        try:
+            raw_fspath = _a212_os_mod.fspath(preset_path)
+        except (TypeError, ValueError):
+            raise PlacementDeviationStepError("placement_deviation_qc_preset: INVALID_PRESET_PATH") from None
+        if type(raw_fspath) is not str:
+            raise PlacementDeviationStepError("placement_deviation_qc_preset: INVALID_PRESET_PATH")
+        if not raw_fspath or not raw_fspath.strip():
+            raise PlacementDeviationStepError("placement_deviation_qc_preset: EMPTY_PRESET_PATH")
+        path = _a212_Path(raw_fspath)
+    else:
+        raise PlacementDeviationStepError("placement_deviation_qc_preset: INVALID_PRESET_PATH")
+
+    text = _a212_read_regular_preset_text(path)
+    try:
+        raw = _a212_JSON_LOADS(
+            text,
+            parse_constant=_a212_reject_non_finite_preset_constant,
+            object_pairs_hook=_a212_reject_duplicate_preset_keys,
+        )
+    except PlacementDeviationStepError:
+        raise
+    except (_a212_JSON_DECODE_ERROR, RecursionError, ValueError, TypeError):
+        raise PlacementDeviationStepError("placement_deviation_qc_preset: INVALID_JSON_SYNTAX") from None
+
+    if type(raw) is not dict:
+        raise PlacementDeviationStepError("placement_deviation_qc_preset: EXPECTED_JSON_OBJECT")
+    if set(raw.keys()) != _a212_PRESET_TOP_KEYS:
+        raise PlacementDeviationStepError("placement_deviation_qc_preset: INVALID_TOP_LEVEL_KEYS")
+
+    schema_version = raw["schema_version"]
+    if type(schema_version) is not int or schema_version != 1:
+        raise PlacementDeviationStepError("placement_deviation_qc_preset: UNSUPPORTED_SCHEMA_VERSION")
+
+    preset_id = raw["preset_id"]
+    if not _a212_is_valid_preset_token(preset_id):
+        raise PlacementDeviationStepError("placement_deviation_qc_preset: INVALID_PRESET_ID")
+    try:
+        preset_id = _VALIDATE_CLEAN_ID(preset_id, field_name="preset_id")
+    except _a212_PHI_F06_GUARD_ERROR:
+        raise PlacementDeviationStepError("placement_deviation_qc_preset: INVALID_PRESET_ID") from None
+
+    preset_source = raw["preset_source"]
+    if type(preset_source) is not str or preset_source not in _a212_ALLOWED_PRESET_SOURCES:
+        raise PlacementDeviationStepError("placement_deviation_qc_preset: INVALID_PRESET_SOURCE")
+
+    if type(raw["frame"]) is not str or raw["frame"] != "CBCT_LPS":
+        raise PlacementDeviationStepError("placement_deviation_qc_preset: FRAME_MUST_BE_CBCT_LPS")
+    if type(raw["units"]) is not str or raw["units"] != "mm":
+        raise PlacementDeviationStepError("placement_deviation_qc_preset: UNITS_MUST_BE_MM")
+    if type(raw["evidence_tier"]) is not str or raw["evidence_tier"] != "ESTIMATED":
+        raise PlacementDeviationStepError("placement_deviation_qc_preset: EVIDENCE_TIER_MUST_BE_ESTIMATED")
+    if type(raw["review_mode"]) is not str or raw["review_mode"] != "draft_ai":
+        raise PlacementDeviationStepError("placement_deviation_qc_preset: REVIEW_MODE_MUST_BE_DRAFT_AI")
+    if raw["requires_doctor_confirmation"] is not True:
+        raise PlacementDeviationStepError("placement_deviation_qc_preset: CONFIRMATION_MUST_BE_TRUE")
+
+    disclaimer_vi = _a212_validate_preset_disclaimer(raw["disclaimer_vi"])
+
+    assumptions = raw["assumptions"]
+    if type(assumptions) is not dict or set(assumptions.keys()) != _a212_PRESET_ASSUMPTIONS_KEYS:
+        raise PlacementDeviationStepError("placement_deviation_qc_preset: INVALID_ASSUMPTIONS_SECTION")
+
+    default_fold = assumptions["default_symmetry_fold"]
+    # Opus 212-1: preset default_symmetry_fold MUST be pinned to 1 (no implicit hex aliasing).
+    if type(default_fold) is not int or default_fold != 1:
+        raise PlacementDeviationStepError("placement_deviation_qc_preset: DEFAULT_SYMMETRY_FOLD_MUST_BE_ONE")
+
+    adapter_thr = raw["adapter_thresholds"]
+    if type(adapter_thr) is not dict or set(adapter_thr.keys()) != _a212_PRESET_ADAPTER_THRESHOLDS_KEYS:
+        raise PlacementDeviationStepError("placement_deviation_qc_preset: INVALID_ADAPTER_THRESHOLDS_SECTION")
+    max_postop_reg_rmse_mm = _a212_preset_exact_float(
+        adapter_thr["max_postop_reg_rmse_mm"],
+        allow_zero=True,
+        max_value=_a212_MAX_REG_RMSE_MM,
+    )
+
+    params = raw["parameters"]
+    if type(params) is not dict or set(params.keys()) != _THR_FIELDS:
+        raise PlacementDeviationStepError("placement_deviation_qc_preset: INVALID_PARAMETERS_SECTION")
+
+    thr_c3 = _a212_preset_exact_float(params["max_coronal_3d_mm"], allow_zero=True, max_value=_MAX_METRIC_MM)
+    thr_cl = _a212_preset_exact_float(params["max_coronal_lateral_mm"], allow_zero=True, max_value=_MAX_METRIC_MM)
+    thr_a3 = _a212_preset_exact_float(params["max_apical_3d_mm"], allow_zero=True, max_value=_MAX_METRIC_MM)
+    thr_al = _a212_preset_exact_float(params["max_apical_lateral_mm"], allow_zero=True, max_value=_MAX_METRIC_MM)
+    thr_sh = _a212_preset_exact_float(params["max_shallow_depth_mm"], allow_zero=True, max_value=_MAX_METRIC_MM)
+    thr_od = _a212_preset_exact_float(params["max_overdrill_depth_mm"], allow_zero=True, max_value=_MAX_METRIC_MM)
+    thr_ang = _a212_preset_exact_float(params["max_angular_deviation_deg"], allow_zero=True, max_value=180.0)
+    thr_clk = _a212_preset_exact_float(params["max_clocking_roll_deg"], allow_zero=True, max_value=180.0)
+    thr_ld = _a212_preset_exact_float(params["max_length_discrepancy_mm"], allow_zero=True, max_value=_MAX_METRIC_MM)
+
+    try:
+        thresholds = _THR_CLS(
+            max_coronal_3d_mm=thr_c3,
+            max_coronal_lateral_mm=thr_cl,
+            max_apical_3d_mm=thr_a3,
+            max_apical_lateral_mm=thr_al,
+            max_shallow_depth_mm=thr_sh,
+            max_overdrill_depth_mm=thr_od,
+            max_angular_deviation_deg=thr_ang,
+            max_clocking_roll_deg=thr_clk,
+            max_length_discrepancy_mm=thr_ld,
+        )
+    except (_QC_ERROR_CLS, ValueError, TypeError):
+        raise PlacementDeviationStepError("placement_deviation_qc_preset: INVALID_THRESHOLDS") from None
+
+    return PlacementDeviationQCPreset(
+        schema_version=schema_version,
+        preset_id=preset_id,
+        preset_source=preset_source,
+        thresholds=thresholds,
+        default_symmetry_fold=default_fold,
+        max_postop_reg_rmse_mm=max_postop_reg_rmse_mm,
+        disclaimer_vi=disclaimer_vi,
+        frame="CBCT_LPS",
+        units="mm",
+        evidence_tier="ESTIMATED",
+        review_mode="draft_ai",
+        requires_doctor_confirmation=True,
+    )
+
+
+def _a212_coerce_float(value: object, code_prefix: str) -> float:
+    """Accept exact Python int/float or concrete NumPy numeric scalar (reject bool/subclasses/NaN/Inf)."""
+    vtype = type(value)
+    if vtype is bool or vtype.__name__ == "bool_":
+        raise PlacementDeviationStepError(f"{code_prefix}: INVALID_NUMERIC_TYPE")
+    if vtype not in (int, float) and not (
+        vtype.__module__.startswith("numpy") and vtype.__name__ in _a212_ALLOWED_SCALAR_TYPE_NAMES
+    ):
+        raise PlacementDeviationStepError(f"{code_prefix}: INVALID_NUMERIC_TYPE")
+    try:
+        fv = float(value)  # type: ignore[arg-type]
+    except (OverflowError, TypeError, ValueError):
+        raise PlacementDeviationStepError(f"{code_prefix}: INVALID_NUMERIC_VALUE") from None
+    if not _ISFINITE(fv):
+        raise PlacementDeviationStepError(f"{code_prefix}: NON_FINITE_NUMBER")
+    return _a212_clean_zero(fv)
+
+
+def _a212_coerce_vec3(
+    value: object,
+    code_prefix: str,
+    *,
+    max_abs: Optional[float] = _MAX_COORD_MM,
+) -> Tuple[float, float, float]:
+    """Coerce a duck-typed 3-vector (tuple, list, or 1D non-bool ndarray) into plain float 3-tuple."""
+    vtype = type(value)
+    raw_seq: Any
+    if vtype is tuple or vtype is list:
+        raw_seq = value
+    elif (
+        vtype.__module__ == "numpy"
+        and vtype.__name__ == "ndarray"
+        and getattr(value, "ndim", None) == 1
+        and getattr(value, "shape", None) == (3,)
+        and callable(getattr(value, "tolist", None))
+    ):
+        dtype = getattr(value, "dtype", None)
+        if str(dtype) == "bool" or getattr(dtype, "kind", None) not in ("i", "u", "f"):
+            raise PlacementDeviationStepError(f"{code_prefix}: INVALID_VEC3")
+        raw_seq = value.tolist()  # type: ignore[union-attr]
+        if type(raw_seq) is not list:
+            raise PlacementDeviationStepError(f"{code_prefix}: INVALID_VEC3")
+    else:
+        raise PlacementDeviationStepError(f"{code_prefix}: INVALID_VEC3")
+
+    if len(raw_seq) != 3:
+        raise PlacementDeviationStepError(f"{code_prefix}: INVALID_VEC3")
+    out = (
+        _a212_coerce_float(raw_seq[0], code_prefix),
+        _a212_coerce_float(raw_seq[1], code_prefix),
+        _a212_coerce_float(raw_seq[2], code_prefix),
+    )
+    if max_abs is not None and max(abs(out[0]), abs(out[1]), abs(out[2])) > max_abs:
+        raise PlacementDeviationStepError(f"{code_prefix}: COORD_MAGNITUDE_EXCEEDED")
+    return out
+
+
+def _a212_normalize_dir(vec: Tuple[float, float, float], code_prefix: str) -> Tuple[float, float, float]:
+    nrm = _scaled_norm3(vec[0], vec[1], vec[2])
+    if not _ISFINITE(nrm) or nrm <= _a212_MIN_DIRECTION_NORM:
+        raise PlacementDeviationStepError(f"{code_prefix}: ZERO_OR_NONFINITE_DIRECTION")
+    m = max(abs(vec[0]), abs(vec[1]), abs(vec[2]))
+    sx, sy, sz = vec[0] / m, vec[1] / m, vec[2] / m
+    sn = _HYPOT(sx, sy, sz)
+    if not _ISFINITE(sn) or sn <= 0.0:
+        raise PlacementDeviationStepError(f"{code_prefix}: ZERO_OR_NONFINITE_DIRECTION")
+    return (
+        _a212_clean_zero(sx / sn),
+        _a212_clean_zero(sy / sn),
+        _a212_clean_zero(sz / sn),
+    )
+
+
+def _a212_safe_field(obj: Any, name: str) -> Any:
+    if type(obj) is dict:
+        if not all(type(k) is str for k in obj.keys()):
+            raise PlacementDeviationStepError("sites: INVALID_SITE_ENTRY")
+        return obj.get(name, _a212_MISSING_SENTINEL)
+    try:
+        return getattr(obj, name, _a212_MISSING_SENTINEL)
+    except Exception:
+        raise PlacementDeviationStepError("sites: INVALID_SITE_ENTRY") from None
+
+
+def _a212_extract_site_pose(entry: Any, role_label: str) -> Tuple[Any, Tuple[float, float, float], Tuple[float, float, float], Optional[Tuple[float, float, float]], Optional[int]]:
+    """Extract (raw_id, coronal_lps, apical_lps, index_dir_lps, symmetry_fold) from duck-typed pose."""
+    outer: Any = None
+    if type(entry) in (tuple, list):
+        if len(entry) != 2:
+            raise PlacementDeviationStepError(f"{role_label}: INVALID_SITE_ENTRY")
+        raw_id, pose = entry[0], entry[1]
+    elif entry is not None:
+        outer = entry
+        pose_attr = _a212_safe_field(entry, "pose")
+        if pose_attr is not _a212_MISSING_SENTINEL and pose_attr is not None:
+            pose = pose_attr
+        else:
+            pose = entry
+        raw_id = _a212_safe_field(entry, "fdi")
+        if raw_id is _a212_MISSING_SENTINEL or raw_id is None:
+            raw_id = _a212_safe_field(entry, "site_id")
+    else:
+        raise PlacementDeviationStepError(f"{role_label}: INVALID_SITE_ENTRY")
+
+    if raw_id is _a212_MISSING_SENTINEL or raw_id is None or pose is None:
+        raise PlacementDeviationStepError(f"{role_label}: INVALID_SITE_ENTRY")
+
+    if type(pose) is dict and not all(type(k) is str for k in pose.keys()):
+        raise PlacementDeviationStepError(f"{role_label}: INVALID_SITE_ENTRY")
+
+    plat_val = _a212_safe_field(pose, "platform_lps")
+    cor_val = _a212_safe_field(pose, "coronal_lps")
+    ap_val = _a212_safe_field(pose, "apical_lps")
+
+    has_platform = plat_val is not _a212_MISSING_SENTINEL and plat_val is not None
+    has_endpoints = (
+        (cor_val is not _a212_MISSING_SENTINEL and cor_val is not None)
+        or (ap_val is not _a212_MISSING_SENTINEL and ap_val is not None)
+    )
+    if has_platform and has_endpoints:
+        raise PlacementDeviationStepError(f"{role_label}: AMBIGUOUS_POSE_GEOMETRY")
+
+    if has_platform:
+        coronal_lps = _a212_coerce_vec3(plat_val, f"{role_label}.platform_lps", max_abs=_MAX_COORD_MM)
+        axis_raw_val = _a212_safe_field(pose, "axis_lps")
+        length_raw_val = _a212_safe_field(pose, "length_mm")
+        if axis_raw_val is _a212_MISSING_SENTINEL or length_raw_val is _a212_MISSING_SENTINEL:
+            raise PlacementDeviationStepError(f"{role_label}: INVALID_POSE_GEOMETRY")
+        axis_raw = _a212_coerce_vec3(axis_raw_val, f"{role_label}.axis_lps", max_abs=None)
+        axis_unit = _a212_normalize_dir(axis_raw, f"{role_label}.axis_lps")
+        length_mm = _a212_coerce_float(length_raw_val, f"{role_label}.length_mm")
+        if length_mm < _MIN_IMPLANT_LEN_MM or length_mm > _a212_MAX_IMPLANT_LEN_MM:
+            raise PlacementDeviationStepError(f"{role_label}.length_mm: OUT_OF_RANGE")
+        # axis_lps points platform -> apex.
+        apical_lps = (
+            _a212_clean_zero(coronal_lps[0] + length_mm * axis_unit[0]),
+            _a212_clean_zero(coronal_lps[1] + length_mm * axis_unit[1]),
+            _a212_clean_zero(coronal_lps[2] + length_mm * axis_unit[2]),
+        )
+        if not all(_ISFINITE(c) and abs(c) <= _MAX_COORD_MM for c in apical_lps):
+            raise PlacementDeviationStepError(f"{role_label}: COORD_MAGNITUDE_EXCEEDED")
+    elif has_endpoints:
+        if (
+            cor_val is _a212_MISSING_SENTINEL
+            or cor_val is None
+            or ap_val is _a212_MISSING_SENTINEL
+            or ap_val is None
+        ):
+            raise PlacementDeviationStepError(f"{role_label}: INVALID_POSE_GEOMETRY")
+        coronal_lps = _a212_coerce_vec3(cor_val, f"{role_label}.coronal_lps", max_abs=_MAX_COORD_MM)
+        apical_lps = _a212_coerce_vec3(ap_val, f"{role_label}.apical_lps", max_abs=_MAX_COORD_MM)
+        seg_len = _scaled_norm3(
+            apical_lps[0] - coronal_lps[0],
+            apical_lps[1] - coronal_lps[1],
+            apical_lps[2] - coronal_lps[2],
+        )
+        if not _ISFINITE(seg_len) or seg_len < _MIN_IMPLANT_LEN_MM:
+            raise PlacementDeviationStepError(f"{role_label}: DEGENERATE_IMPLANT_LENGTH")
+    else:
+        raise PlacementDeviationStepError(f"{role_label}: INVALID_POSE_GEOMETRY")
+
+    # Optional index_dir_lps and symmetry_fold on pose or wrapper entry.
+    idx_from_pose = _a212_safe_field(pose, "index_dir_lps")
+    idx_from_outer = (
+        _a212_safe_field(outer, "index_dir_lps")
+        if outer is not None and outer is not pose
+        else _a212_MISSING_SENTINEL
+    )
+    has_idx_pose = idx_from_pose is not _a212_MISSING_SENTINEL and idx_from_pose is not None
+    has_idx_outer = idx_from_outer is not _a212_MISSING_SENTINEL and idx_from_outer is not None
+    if has_idx_pose and has_idx_outer:
+        raise PlacementDeviationStepError(f"{role_label}: AMBIGUOUS_INDEX_DIRECTION")
+    raw_idx = idx_from_pose if has_idx_pose else (idx_from_outer if has_idx_outer else None)
+    index_dir_lps: Optional[Tuple[float, float, float]] = None
+    if raw_idx is not None:
+        index_dir_lps = _a212_coerce_vec3(raw_idx, f"{role_label}.index_dir_lps", max_abs=_a212_MAX_DIR_MAG)
+
+    fold_from_pose = _a212_safe_field(pose, "symmetry_fold")
+    fold_from_outer = (
+        _a212_safe_field(outer, "symmetry_fold")
+        if outer is not None and outer is not pose
+        else _a212_MISSING_SENTINEL
+    )
+    has_fold_pose = fold_from_pose is not _a212_MISSING_SENTINEL and fold_from_pose is not None
+    has_fold_outer = fold_from_outer is not _a212_MISSING_SENTINEL and fold_from_outer is not None
+    if has_fold_pose and has_fold_outer:
+        raise PlacementDeviationStepError(f"{role_label}: AMBIGUOUS_SYMMETRY_FOLD")
+    raw_fold = fold_from_pose if has_fold_pose else (fold_from_outer if has_fold_outer else None)
+    site_fold: Optional[int] = None
+    if raw_fold is not None:
+        if type(raw_fold) is not int or raw_fold not in _ALLOWED_FOLDS:
+            raise PlacementDeviationStepError(f"{role_label}.symmetry_fold: INVALID_SYMMETRY_FOLD")
+        site_fold = raw_fold
+
+    return raw_id, coronal_lps, apical_lps, index_dir_lps, site_fold
+
+
+def _a212_parse_site_collection(
+    sites: Any,
+    role_label: str,
+    empty_code: str,
+) -> Tuple[Dict[str, Dict[str, Any]], bool, bool]:
+    if sites is None:
+        raise PlacementDeviationStepError(f"{role_label}: {empty_code}")
+    if isinstance(sites, (bool, str, bytes, bytearray, _a212_Mapping, set, frozenset)) or not isinstance(
+        sites, _a212_Iterable
+    ):
+        raise PlacementDeviationStepError(f"{role_label}: EXPECTED_ORDERED_SEQUENCE")
+
+    raw_items: List[Any] = []
+    try:
+        for item in sites:
+            if len(raw_items) >= _MAX_SITES:
+                raise PlacementDeviationStepError(f"{role_label}: TOO_MANY_SITES")
+            raw_items.append(item)
+    except PlacementDeviationStepError:
+        raise
+    except Exception:
+        raise PlacementDeviationStepError(f"{role_label}: INVALID_SITE_SEQUENCE") from None
+
+    if len(raw_items) < 1:
+        raise PlacementDeviationStepError(f"{role_label}: {empty_code}")
+
+    parsed: Dict[str, Dict[str, Any]] = {}
+    seen_dup_keys: set = set()
+    has_fdi = False
+    has_custom = False
+
+    for item in raw_items:
+        raw_id, cor_lps, ap_lps, idx_dir, site_fold = _a212_extract_site_pose(item, role_label)
+        if type(raw_id) is int:
+            has_fdi = True
+            if raw_id not in _a212_VALID_PERMANENT_FDI:
+                raise PlacementDeviationStepError(f"{role_label}: INVALID_PERMANENT_FDI")
+            site_id = f"FDI-{raw_id}"
+        elif type(raw_id) is str:
+            has_custom = True
+            try:
+                site_id = _VALIDATE_CLEAN_ID(raw_id, field_name="site_id")
+            except _a212_PHI_F06_GUARD_ERROR:
+                raise PlacementDeviationStepError(f"{role_label}: INVALID_SITE_ID") from None
+        else:
+            raise PlacementDeviationStepError(f"{role_label}: INVALID_SITE_ID")
+
+        if has_fdi and has_custom:
+            raise PlacementDeviationStepError(f"{role_label}: MIXED_FDI_AND_CUSTOM_IDS")
+
+        dk = _canonical_dup_key(site_id)
+        if dk in seen_dup_keys:
+            raise PlacementDeviationStepError(f"{role_label}: DUPLICATE_SITE_ID")
+        seen_dup_keys.add(dk)
+
+        parsed[site_id] = {
+            "site_id": site_id,
+            "coronal_lps": cor_lps,
+            "apical_lps": ap_lps,
+            "index_dir_lps": idx_dir,
+            "symmetry_fold": site_fold,
+        }
+
+    return parsed, has_fdi, has_custom
+
+
+def _a212_validate_reg_rmse_mm(reg_rmse_mm: Any) -> Optional[float]:
+    if reg_rmse_mm is None:
+        return None
+    # Opus 212-2: exact built-in int or float only (reject bool, subclasses, numpy scalars, strings).
+    if type(reg_rmse_mm) not in (int, float):
+        raise PlacementDeviationStepError("reg_rmse_mm: INVALID_NUMERIC_TYPE")
+    try:
+        fv = float(reg_rmse_mm)
+    except OverflowError:
+        raise PlacementDeviationStepError("reg_rmse_mm: OUT_OF_RANGE") from None
+    if not _ISFINITE(fv):
+        raise PlacementDeviationStepError("reg_rmse_mm: NON_FINITE_NUMBER")
+    if fv < 0.0 or fv > _a212_MAX_REG_RMSE_MM:
+        raise PlacementDeviationStepError("reg_rmse_mm: OUT_OF_RANGE")
+    return _a212_clean_zero(fv)
+
+
+def _a212_site_fails_reg_guard_band(
+    site: Dict[str, Any],
+    thr: Dict[str, float],
+    reg_rmse_mm: float,
+) -> bool:
+    """Opus 212-2: verify coronal 3D, apical 3D, and signed depth stay within threshold with +reg_rmse_mm margin."""
+    c3_lim = thr["max_coronal_3d_mm"]
+    a3_lim = thr["max_apical_3d_mm"]
+    sh_lim = thr["max_shallow_depth_mm"]
+    od_lim = thr["max_overdrill_depth_mm"]
+
+    if site["coronal_3d_mm"] + reg_rmse_mm > c3_lim + _boundary_tol(c3_lim):
+        return True
+    if site["apical_3d_mm"] + reg_rmse_mm > a3_lim + _boundary_tol(a3_lim):
+        return True
+    signed_depth = site["signed_depth_error_mm"]
+    if signed_depth + reg_rmse_mm > sh_lim + _boundary_tol(sh_lim):
+        return True
+    if reg_rmse_mm - signed_depth > od_lim + _boundary_tol(od_lim):
+        return True
+    return False
+
+
+def _a212_site_identical_to_plan(site: Dict[str, Any]) -> bool:
+    """Opus 212-3: detect copied-plan pose (all deviations <= 1e-12)."""
+    clk = site["clocking_roll_deg"]
+    return (
+        site["coronal_3d_mm"] <= _a212_IDENTICAL_POSE_EPS
+        and site["apical_3d_mm"] <= _a212_IDENTICAL_POSE_EPS
+        and abs(site["signed_depth_error_mm"]) <= _a212_IDENTICAL_POSE_EPS
+        and site["angular_deviation_deg"] <= _a212_IDENTICAL_POSE_EPS
+        and site["length_discrepancy_mm"] <= _a212_IDENTICAL_POSE_EPS
+        and (clk is None or clk <= _a212_IDENTICAL_POSE_EPS)
+    )
+
+
+def _a212_compute_effective_verdict(
+    *,
+    upstream_status: str,
+    upstream_reasons: Sequence[str],
+    reg_rmse_mm: Optional[float],
+    max_postop_reg_rmse_mm: float,
+    sites_payload: Sequence[Dict[str, Any]],
+    thr_payload: Dict[str, float],
+    clocking_fold_unverified: bool,
+) -> Tuple[str, bool, Tuple[str, ...], Tuple[str, ...], bool, bool, bool]:
+    """Shared Opus X-5 downgrade rule + 212-1/212-2/212-3 checks (used by adapter & formatter)."""
+    reg_exceeded = (
+        reg_rmse_mm is not None
+        and reg_rmse_mm > max_postop_reg_rmse_mm + _boundary_tol(max_postop_reg_rmse_mm)
+    )
+    within_reg_uncertainty = (
+        reg_rmse_mm is not None
+        and not reg_exceeded
+        and upstream_status != "FAIL"
+        and any(_a212_site_fails_reg_guard_band(s, thr_payload, reg_rmse_mm) for s in sites_payload)
+    )
+    identical_to_plan = bool(sites_payload) and all(_a212_site_identical_to_plan(s) for s in sites_payload)
+
+    adapter_fail: List[str] = []
+    if reg_exceeded:
+        adapter_fail.append(_a212_REASON_REG_EXCEEDED)
+
+    adapter_unknown: List[str] = []
+    if reg_rmse_mm is None:
+        adapter_unknown.append(_a212_REASON_REG_UNMEASURED)
+    if within_reg_uncertainty:
+        adapter_unknown.append(_a212_REASON_WITHIN_REG_UNC)
+    if clocking_fold_unverified:
+        adapter_unknown.append(_a212_REASON_FOLD_UNVERIFIED)
+    if identical_to_plan:
+        adapter_unknown.append(_a212_REASON_IDENTICAL_TO_PLAN)
+
+    adapter_reasons = tuple(adapter_fail) + tuple(adapter_unknown)
+
+    if upstream_status == "FAIL" or adapter_fail:
+        eff_status = "FAIL"
+    elif upstream_status == "UNKNOWN" or adapter_unknown:
+        eff_status = "UNKNOWN"
+    else:
+        eff_status = "PASS"
+    eff_passed = eff_status == "PASS"
+
+    combined_list: List[str] = []
+    seen_r: set = set()
+    for r in tuple(upstream_reasons) + adapter_reasons:
+        if r not in seen_r:
+            seen_r.add(r)
+            combined_list.append(r)
+
+    return (
+        eff_status,
+        eff_passed,
+        tuple(combined_list),
+        adapter_reasons,
+        reg_exceeded,
+        within_reg_uncertainty,
+        identical_to_plan,
+    )
+
+
+def evaluate_chairside_placement_deviation_qc(
+    planned_sites: Sequence[Any],
+    placed_sites: Sequence[Any],
+    *,
+    reg_rmse_mm: Optional[float] = None,
+    default_symmetry_fold: Optional[int] = None,
+    preset_path: Optional[_a212_Union[_a212_Path, str, _a212_os_mod.PathLike]] = None,
+    case_tag: str = "postop_dev_qc",
+    review_graph: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Pure-Python chairside adapter for V2-151 planned-vs-actual implant placement deviation QC.
+
+    - Rule 5a: Both ``planned_sites`` and ``placed_sites`` are mandatory non-empty sequences
+      (1..256 sites) with exact 1:1 normalized site-ID match (zero fabricated post-op poses).
+    - Rule 5b & Opus 212-2: ``reg_rmse_mm=None`` downgrades PASS -> UNKNOWN
+      (``POSTOP_REGISTRATION_RMSE_UNMEASURED``); exceeding ``max_postop_reg_rmse_mm`` forces
+      FAIL (``POSTOP_REGISTRATION_RMSE_EXCEEDED``); any site whose coronal 3D, apical 3D, or
+      depth metric + ``reg_rmse_mm`` exceeds its threshold downgrades PASS -> UNKNOWN
+      (``WITHIN_REGISTRATION_UNCERTAINTY``).
+    - Opus 212-1: preset ``default_symmetry_fold`` is pinned to 1; supplying index directions
+      without an explicit per-site ``symmetry_fold`` or explicit caller ``default_symmetry_fold``
+      adds ``CLOCKING_SYMMETRY_FOLD_UNVERIFIED`` (downgrades PASS -> UNKNOWN).
+    - Opus 212-3: if every placed pose equals its planned pose identically (<= 1e-12), adds
+      ``POSTOP_POSE_IDENTICAL_TO_PLAN`` (downgrades PASS -> UNKNOWN).
+    - Opus 212-4: duck-typed pose inputs only (zero Slicer or Qt runtime dependency).
+    - Never mutates ``review_graph`` and fails closed with static zero-echo errors.
+    """
+    try:
+        clean_case_tag = _VALIDATE_CLEAN_ID(case_tag, field_name="case_tag")
+    except _a212_PHI_F06_GUARD_ERROR:
+        raise PlacementDeviationStepError("case_tag: INVALID_CASE_TAG") from None
+
+    _a212_INSPECT_RG(review_graph)
+
+    preset = load_placement_deviation_qc_preset(preset_path)
+
+    reg_rmse_val = _a212_validate_reg_rmse_mm(reg_rmse_mm)
+    reg_uncertainty_measured = reg_rmse_val is not None
+
+    caller_fold_override = default_symmetry_fold is not None
+    if caller_fold_override:
+        if type(default_symmetry_fold) is not int or default_symmetry_fold not in _ALLOWED_FOLDS:
+            raise PlacementDeviationStepError("default_symmetry_fold: INVALID_SYMMETRY_FOLD")
+        eff_default_fold = default_symmetry_fold
+    else:
+        eff_default_fold = preset.default_symmetry_fold
+
+    planned_map, plan_has_fdi, plan_has_custom = _a212_parse_site_collection(
+        planned_sites, "planned_sites", "PLANNED_POSES_REQUIRED"
+    )
+    placed_map, post_has_fdi, post_has_custom = _a212_parse_site_collection(
+        placed_sites, "placed_sites", "POSTOP_POSES_REQUIRED"
+    )
+
+    if (plan_has_fdi or post_has_fdi) and (plan_has_custom or post_has_custom):
+        raise PlacementDeviationStepError("placed_sites: MIXED_FDI_AND_CUSTOM_IDS")
+
+    if set(planned_map.keys()) != set(placed_map.keys()):
+        raise PlacementDeviationStepError("placed_sites: SITE_SET_MISMATCH")
+
+    pairs: List[_PAIR_CLS] = []
+    clocking_fold_unverified = False
+
+    for site_id in sorted(planned_map.keys()):
+        p_rec = planned_map[site_id]
+        a_rec = placed_map[site_id]
+
+        p_idx = p_rec["index_dir_lps"]
+        a_idx = a_rec["index_dir_lps"]
+        if (p_idx is None) != (a_idx is None):
+            raise PlacementDeviationStepError("sites: MISMATCHED_INDEX_DIRECTIONS")
+
+        p_fold = p_rec["symmetry_fold"]
+        a_fold = a_rec["symmetry_fold"]
+        if p_fold is not None and a_fold is not None and p_fold != a_fold:
+            raise PlacementDeviationStepError("sites: SYMMETRY_FOLD_MISMATCH")
+
+        explicit_site_fold = p_fold if p_fold is not None else a_fold
+        if explicit_site_fold is not None:
+            site_fold = explicit_site_fold
+            fold_verified = True
+        else:
+            site_fold = eff_default_fold
+            fold_verified = caller_fold_override
+
+        if p_idx is not None and a_idx is not None and not fold_verified:
+            clocking_fold_unverified = True
+
+        try:
+            pair = _PAIR_CLS(
+                site_id=site_id,
+                planned_coronal_lps=p_rec["coronal_lps"],
+                planned_apical_lps=p_rec["apical_lps"],
+                actual_coronal_lps=a_rec["coronal_lps"],
+                actual_apical_lps=a_rec["apical_lps"],
+                planned_index_dir_lps=p_idx,
+                actual_index_dir_lps=a_idx,
+                symmetry_fold=site_fold,
+            )
+        except (_QC_ERROR_CLS, ValueError, TypeError):
+            raise PlacementDeviationStepError("placement_deviation_qc: INVALID_PAIR_SPEC") from None
+        pairs.append(pair)
+
+    try:
+        qc = _a212_EVAL_DEVIATION_QC(
+            tuple(pairs),
+            thresholds=preset.thresholds,
+            case_id=clean_case_tag,
+        )
+    except (_QC_ERROR_CLS, ValueError, TypeError):
+        raise PlacementDeviationStepError("placement_deviation_qc: EVALUATION_FAILED") from None
+
+    diag = _a212_DIAGNOSTICS_FN(qc, case_tag=clean_case_tag, review_graph=review_graph)
+
+    upstream_status = diag["status"]
+    (
+        effective_status,
+        effective_passed,
+        effective_failure_reasons,
+        adapter_reasons,
+        _reg_exceeded,
+        within_reg_uncertainty,
+        identical_to_plan,
+    ) = _a212_compute_effective_verdict(
+        upstream_status=upstream_status,
+        upstream_reasons=diag["failure_reasons"],
+        reg_rmse_mm=reg_rmse_val,
+        max_postop_reg_rmse_mm=preset.max_postop_reg_rmse_mm,
+        sites_payload=diag["sites"],
+        thr_payload=diag["thresholds"],
+        clocking_fold_unverified=clocking_fold_unverified,
+    )
+
+    return {
+        "qc": qc,
+        "diagnostics": diag,
+        "upstream_status": upstream_status,
+        "status": effective_status,
+        "passed": effective_passed,
+        "failure_reasons": effective_failure_reasons,
+        "adapter_reasons": adapter_reasons,
+        "preset_id": preset.preset_id,
+        "preset_source": preset.preset_source,
+        "evidence_tier": "ESTIMATED",
+        "review_mode": "draft_ai",
+        "requires_doctor_confirmation": True,
+        "site_ids": tuple(s["site_id"] for s in diag["sites"]),
+        "reg_rmse_mm": reg_rmse_val,
+        "reg_uncertainty_measured": reg_uncertainty_measured,
+        "max_postop_reg_rmse_mm": preset.max_postop_reg_rmse_mm,
+        "default_symmetry_fold": eff_default_fold,
+        "clocking_symmetry_fold_unverified": clocking_fold_unverified,
+        "identical_to_plan_detected": identical_to_plan,
+        "within_registration_uncertainty": within_reg_uncertainty,
+        "disclaimer_vi": preset.disclaimer_vi,
+    }
+
+
+def _a212_is_valid_nonneg_float(val: Any, *, max_val: float = _MAX_METRIC_MM) -> bool:
+    return (
+        type(val) is float
+        and _ISFINITE(val)
+        and 0.0 <= val <= max_val
+        and not (val == 0.0 and _a212_COPYSIGN(1.0, val) < 0.0)
+    )
+
+
+def _a212_is_valid_signed_float(val: Any, *, max_abs: float = _MAX_METRIC_MM) -> bool:
+    return type(val) is float and _ISFINITE(val) and abs(val) <= max_abs
+
+
+def format_placement_deviation_qc_status(
+    bundle: Optional[_a212_Mapping[str, Any]],
+    *,
+    error_code: Optional[str] = None,
+) -> str:
+    """Format plain-text Vietnamese chairside status for planned-vs-actual placement deviation QC.
+
+    - Zero forward/back slashes, zero micro symbols, and full F06/PHI validation per line.
+    - Independently re-verifies Opus X-5 downgrade consistency, Opus 212-2 registration guard
+      band, and Opus 212-3 copy-plan guard against ``diagnostics``; fails closed to static
+      zero-echo ``UNKNOWN (QC_UNAVAILABLE)`` on any error or tampered bundle.
+    """
+    if bundle is None or error_code is not None or not isinstance(bundle, _a212_Mapping):
+        return _a212_UNKNOWN_DEVIATION_QC_STATUS
+
+    diag = bundle.get("diagnostics")
+    preset_source = bundle.get("preset_source")
+    evidence_tier = bundle.get("evidence_tier")
+    review_mode = bundle.get("review_mode")
+    req_confirm = bundle.get("requires_doctor_confirmation")
+    disclaimer_vi = bundle.get("disclaimer_vi")
+    upstream_status = bundle.get("upstream_status")
+    bundle_status = bundle.get("status")
+    bundle_passed = bundle.get("passed")
+    bundle_reasons = bundle.get("failure_reasons")
+    bundle_adapter_reasons = bundle.get("adapter_reasons")
+    reg_rmse_mm = bundle.get("reg_rmse_mm")
+    reg_measured = bundle.get("reg_uncertainty_measured")
+    max_reg_rmse = bundle.get("max_postop_reg_rmse_mm")
+    fold_unverified = bundle.get("clocking_symmetry_fold_unverified")
+    identical_flag = bundle.get("identical_to_plan_detected")
+    within_unc_flag = bundle.get("within_registration_uncertainty")
+
+    if (
+        type(diag) is not dict
+        or type(preset_source) is not str
+        or preset_source not in _a212_ALLOWED_PRESET_SOURCES
+        or type(evidence_tier) is not str
+        or evidence_tier != "ESTIMATED"
+        or type(review_mode) is not str
+        or review_mode != "draft_ai"
+        or type(req_confirm) is not bool
+        or req_confirm is not True
+        or type(upstream_status) is not str
+        or upstream_status not in _ALLOWED_STATUSES
+        or type(bundle_status) is not str
+        or bundle_status not in _ALLOWED_STATUSES
+        or type(bundle_passed) is not bool
+        or not isinstance(bundle_reasons, (list, tuple))
+        or not isinstance(bundle_adapter_reasons, (list, tuple))
+        or type(reg_measured) is not bool
+        or type(fold_unverified) is not bool
+        or type(identical_flag) is not bool
+        or type(within_unc_flag) is not bool
+        or not _a212_is_valid_nonneg_float(max_reg_rmse, max_val=_a212_MAX_REG_RMSE_MM)
+    ):
+        return _a212_UNKNOWN_DEVIATION_QC_STATUS
+
+    if reg_measured:
+        if not _a212_is_valid_nonneg_float(reg_rmse_mm, max_val=_a212_MAX_REG_RMSE_MM):
+            return _a212_UNKNOWN_DEVIATION_QC_STATUS
+    else:
+        if reg_rmse_mm is not None:
+            return _a212_UNKNOWN_DEVIATION_QC_STATUS
+
+    try:
+        _a212_validate_preset_disclaimer(disclaimer_vi)
+    except PlacementDeviationStepError:
+        return _a212_UNKNOWN_DEVIATION_QC_STATUS
+
+    if any(type(r) is not str or r not in _a212_COMBINED_ALLOWED_REASONS for r in bundle_reasons):
+        return _a212_UNKNOWN_DEVIATION_QC_STATUS
+    if any(type(r) is not str or r not in _a212_ADAPTER_ALL_REASONS for r in bundle_adapter_reasons):
+        return _a212_UNKNOWN_DEVIATION_QC_STATUS
+
+    diag_status = diag.get("status")
+    diag_passed = diag.get("passed")
+    diag_reasons = diag.get("failure_reasons")
+    diag_tier = diag.get("evidence_tier")
+    diag_mode = diag.get("review_mode")
+    diag_confirm = diag.get("requires_doctor_confirmation")
+    n_sites = diag.get("n_sites")
+    sites_payload = diag.get("sites")
+    thr_payload = diag.get("thresholds")
+    cohort = diag.get("cohort_metrics")
+
+    if (
+        type(diag_status) is not str
+        or diag_status not in _ALLOWED_STATUSES
+        or diag_status != upstream_status
+        or type(diag_passed) is not bool
+        or diag_passed != (diag_status == "PASS")
+        or not isinstance(diag_reasons, (list, tuple))
+        or any(type(r) is not str or r not in _ALLOWED_REASONS for r in diag_reasons)
+        or (diag_status == "PASS" and len(diag_reasons) != 0)
+        or (diag_status in ("FAIL", "UNKNOWN") and len(diag_reasons) == 0)
+        or type(diag_tier) is not str
+        or diag_tier != "ESTIMATED"
+        or type(diag_mode) is not str
+        or diag_mode != "draft_ai"
+        or type(diag_confirm) is not bool
+        or diag_confirm is not True
+        or type(n_sites) is not int
+        or not (1 <= n_sites <= _MAX_SITES)
+        or type(sites_payload) is not list
+        or len(sites_payload) != n_sites
+        or type(thr_payload) is not dict
+        or set(thr_payload.keys()) != _THR_FIELDS
+        or type(cohort) is not dict
+    ):
+        return _a212_UNKNOWN_DEVIATION_QC_STATUS
+
+    for tf_name, tf_max in (
+        ("max_coronal_3d_mm", _MAX_METRIC_MM),
+        ("max_coronal_lateral_mm", _MAX_METRIC_MM),
+        ("max_apical_3d_mm", _MAX_METRIC_MM),
+        ("max_apical_lateral_mm", _MAX_METRIC_MM),
+        ("max_shallow_depth_mm", _MAX_METRIC_MM),
+        ("max_overdrill_depth_mm", _MAX_METRIC_MM),
+        ("max_angular_deviation_deg", 180.0),
+        ("max_clocking_roll_deg", 180.0),
+        ("max_length_discrepancy_mm", _MAX_METRIC_MM),
+    ):
+        if not _a212_is_valid_nonneg_float(thr_payload.get(tf_name), max_val=tf_max):
+            return _a212_UNKNOWN_DEVIATION_QC_STATUS
+
+    s_c3_l: List[float] = []
+    s_a3_l: List[float] = []
+    s_sh_l: List[float] = []
+    s_od_l: List[float] = []
+    s_ang_l: List[float] = []
+    s_clk_l: List[float] = []
+    for s_rec in sites_payload:
+        if type(s_rec) is not dict:
+            return _a212_UNKNOWN_DEVIATION_QC_STATUS
+        s_c3 = s_rec.get("coronal_3d_mm")
+        s_a3 = s_rec.get("apical_3d_mm")
+        s_sd = s_rec.get("signed_depth_error_mm")
+        s_sh = s_rec.get("shallow_depth_mm")
+        s_od = s_rec.get("overdrill_depth_mm")
+        s_ang = s_rec.get("angular_deviation_deg")
+        s_ld = s_rec.get("length_discrepancy_mm")
+        if (
+            not _a212_is_valid_nonneg_float(s_c3)
+            or not _a212_is_valid_nonneg_float(s_a3)
+            or not _a212_is_valid_signed_float(s_sd)
+            or not _a212_is_valid_nonneg_float(s_sh)
+            or not _a212_is_valid_nonneg_float(s_od)
+            or not _a212_is_valid_nonneg_float(s_ang, max_val=180.0)
+            or not _a212_is_valid_nonneg_float(s_ld)
+        ):
+            return _a212_UNKNOWN_DEVIATION_QC_STATUS
+        exp_s_sh = max(0.0, s_sd)
+        exp_s_od = max(0.0, -s_sd)
+        if (
+            abs(s_sh - exp_s_sh) > _METRIC_MATCH_REL_TOL * max(1.0, abs(exp_s_sh))
+            or abs(s_od - exp_s_od) > _METRIC_MATCH_REL_TOL * max(1.0, abs(exp_s_od))
+        ):
+            return _a212_UNKNOWN_DEVIATION_QC_STATUS
+        s_clk = s_rec.get("clocking_roll_deg")
+        if s_clk is not None:
+            if not _a212_is_valid_nonneg_float(s_clk, max_val=180.0):
+                return _a212_UNKNOWN_DEVIATION_QC_STATUS
+            s_clk_l.append(s_clk)
+        s_c3_l.append(s_c3)
+        s_a3_l.append(s_a3)
+        s_sh_l.append(s_sh)
+        s_od_l.append(s_od)
+        s_ang_l.append(s_ang)
+
+    max_c3 = cohort.get("max_coronal_3d_mm")
+    max_a3 = cohort.get("max_apical_3d_mm")
+    max_ang = cohort.get("max_angular_deviation_deg")
+    max_sh = cohort.get("max_shallow_depth_mm")
+    max_od = cohort.get("max_overdrill_depth_mm")
+    max_clk = cohort.get("max_clocking_roll_deg")
+    if (
+        not _a212_is_valid_nonneg_float(max_c3)
+        or not _a212_is_valid_nonneg_float(max_a3)
+        or not _a212_is_valid_nonneg_float(max_ang, max_val=180.0)
+        or not _a212_is_valid_nonneg_float(max_sh)
+        or not _a212_is_valid_nonneg_float(max_od)
+        or (max_clk is not None and not _a212_is_valid_nonneg_float(max_clk, max_val=180.0))
+    ):
+        return _a212_UNKNOWN_DEVIATION_QC_STATUS
+
+    for got_m, exp_m in (
+        (max_c3, max(s_c3_l)),
+        (max_a3, max(s_a3_l)),
+        (max_ang, max(s_ang_l)),
+        (max_sh, max(s_sh_l)),
+        (max_od, max(s_od_l)),
+    ):
+        if abs(got_m - exp_m) > _METRIC_MATCH_REL_TOL * max(1.0, abs(exp_m)):
+            return _a212_UNKNOWN_DEVIATION_QC_STATUS
+    if s_clk_l:
+        exp_max_clk = max(s_clk_l)
+        if max_clk is None or abs(max_clk - exp_max_clk) > _METRIC_MATCH_REL_TOL * max(1.0, abs(exp_max_clk)):
+            return _a212_UNKNOWN_DEVIATION_QC_STATUS
+    elif max_clk is not None:
+        return _a212_UNKNOWN_DEVIATION_QC_STATUS
+
+    (
+        exp_status,
+        exp_passed,
+        exp_reasons,
+        exp_adapter_reasons,
+        exp_reg_exceeded,
+        exp_within_unc,
+        exp_identical,
+    ) = _a212_compute_effective_verdict(
+        upstream_status=diag_status,
+        upstream_reasons=diag_reasons,
+        reg_rmse_mm=reg_rmse_mm,
+        max_postop_reg_rmse_mm=max_reg_rmse,
+        sites_payload=sites_payload,
+        thr_payload=thr_payload,
+        clocking_fold_unverified=fold_unverified,
+    )
+
+    if (
+        bundle_status != exp_status
+        or bundle_passed != exp_passed
+        or tuple(bundle_adapter_reasons) != exp_adapter_reasons
+        or tuple(bundle_reasons) != exp_reasons
+        or within_unc_flag != exp_within_unc
+        or identical_flag != exp_identical
+    ):
+        return _a212_UNKNOWN_DEVIATION_QC_STATUS
+
+    status_badge = (
+        f"UNKNOWN ({', '.join(exp_reasons)})"
+        if exp_status == "UNKNOWN"
+        else exp_status
+    )
+    line1 = (
+        f"QC độ lệch đặt implant sau mổ ({n_sites} vị trí): {status_badge} · "
+        f"ESTIMATED · draft_ai · nguồn {preset_source} · cần bác sĩ xác nhận"
+    )
+
+    clk_phrase = f"{max_clk:.1f} độ" if max_clk is not None else "chưa đo"
+    reasons_suffix = f" · Lý do: {', '.join(exp_reasons)}" if exp_reasons else ""
+    line2 = (
+        f"Lệch cổ trụ 3D lớn nhất: {max_c3:.2f} mm · "
+        f"Lệch chóp trụ 3D lớn nhất: {max_a3:.2f} mm · "
+        f"Lệch góc lớn nhất: {max_ang:.2f} độ · "
+        f"Lệch sâu nông hoặc sâu quá: +{max_sh:.2f} mm và -{max_od:.2f} mm · "
+        f"Xoay khóa chống xoay: {clk_phrase}{reasons_suffix}"
+    )
+
+    if reg_measured:
+        if exp_reg_exceeded:
+            reg_phrase = (
+                f"sai số đăng ký CBCT trước và sau mổ reg_rmse_mm = {reg_rmse_mm:.2f} mm "
+                f"VƯỢT ngưỡng {max_reg_rmse:.2f} mm"
+            )
+        elif exp_within_unc:
+            reg_phrase = (
+                f"sai số đăng ký CBCT trước và sau mổ reg_rmse_mm = {reg_rmse_mm:.2f} mm "
+                f"nằm trong vùng bất định ngưỡng an toàn (giáng cấp UNKNOWN)"
+            )
+        else:
+            reg_phrase = (
+                f"sai số đăng ký CBCT trước và sau mổ reg_rmse_mm = {reg_rmse_mm:.2f} mm "
+                f"(ngưỡng tối đa {max_reg_rmse:.2f} mm)"
+            )
+    else:
+        reg_phrase = (
+            "CHƯA ĐO sai số đăng ký chồng ảnh CBCT trước và sau mổ reg_rmse_mm "
+            "(giáng cấp UNKNOWN khi chưa có lỗi vượt ngưỡng)"
+        )
+    line3 = f"Đăng ký hậu phẫu: {reg_phrase} — kết quả ước lượng nghiên cứu, cần bác sĩ xác nhận."
+
+    lines = (line1, line2, line3)
+    for line in lines:
+        if "/" in line or "\\" in line or "\u00b5" in line or "\u03bc" in line:
+            return _a212_UNKNOWN_DEVIATION_QC_STATUS
+        try:
+            _a212_VALIDATE_CLEAN_TEXT_ID(
+                line,
+                field_name="status_line",
+                ascii_only=False,
+                max_len=_a212_MAX_DISCLAIMER_CHARS,
+                allow_iso_utc=False,
+                allow_dicom_geometry_keys=False,
+            )
+        except _a212_PHI_F06_GUARD_ERROR:
+            return _a212_UNKNOWN_DEVIATION_QC_STATUS
+
+    return "\n".join(lines)
