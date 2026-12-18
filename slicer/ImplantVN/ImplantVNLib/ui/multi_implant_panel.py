@@ -5,19 +5,133 @@ from concurrent.futures import ThreadPoolExecutor
 import logging
 import math
 from threading import Event
-from typing import Optional
+from typing import Any, Dict, Optional, Sequence, Tuple
 
 from ivn.review import ReviewGraph
 
+from ..logic import bar_framework_step as bar_step
+from ..logic import mua_drawpath_step as mua_step
 from ..logic import multi_implant_step as multi
+from ..logic import overdenture_locator_step as locator_step
 from ..logic import papilla_platform_step as papilla_step
+from ..logic import passive_fit_step as passive_step
 from ..logic.guide_export_step import mesh_from_model_node, points_from_markups_node
-from ..logic.implant_edit import PlacementEditor, SlicerImplantScene
+from ..logic.implant_edit import EditPose, PlacementEditor, SlicerImplantScene
 from ..logic.mrml_bridge import model_node_from_mesh_lps
+from ..logic.multi_implant_step import MAX_MULTI_SITES
 from ..logic.real_sample import is_real_key
 
 _LOG = logging.getLogger(__name__)
 _PAPILLA_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="papilla-qc")
+_ALLONX_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="allonx-qc")
+
+MODE_FIXED_BRIDGE = "fixed_bridge"
+MODE_ALLONX_BAR_MUA = "allonx_bar_mua"
+MODE_OVERDENTURE_LOCATOR = "overdenture_locator"
+PROSTHETIC_MODES: Tuple[Tuple[str, str], ...] = (
+    (MODE_FIXED_BRIDGE, "Cầu cố định"),
+    (MODE_ALLONX_BAR_MUA, "All-on-X Bar + MUA"),
+    (MODE_OVERDENTURE_LOCATOR, "Overdenture Locator"),
+)
+ALLONX_QC_KEYS: Tuple[str, ...] = (
+    "passive_fit",
+    "mua_drawpath",
+    "bar_framework",
+    "overdenture_locator",
+    "provisional_pickup",
+)
+
+_TOKEN_VI_MAP: Tuple[Tuple[str, str], ...] = (
+    ("ivn_estimated_no_bsr_formula", "ước lượng ImplantVN"),
+    ("bsr_observed", "tham khảo BSR"),
+    ("draft_ai", "bản nháp chưa duyệt"),
+)
+
+
+def _empty_allonx_bundles() -> Dict[str, Optional[Dict[str, Any]]]:
+    return {key: None for key in ALLONX_QC_KEYS}
+
+
+def _set_scene_mpr_projection(scene: Any, visible: bool) -> None:
+    model = getattr(scene, "model_node", None)
+    if model is None or not hasattr(model, "GetDisplayNode"):
+        return
+    disp = model.GetDisplayNode()
+    if disp is None:
+        return
+    if hasattr(disp, "SetSliceIntersectionVisibility"):
+        disp.SetSliceIntersectionVisibility(bool(visible))
+    elif hasattr(disp, "SetVisibility2D"):
+        disp.SetVisibility2D(bool(visible))
+    if visible and hasattr(disp, "SetSliceIntersectionThickness"):
+        disp.SetSliceIntersectionThickness(2)
+
+
+def _format_clinician_vi_text(text: str) -> str:
+    out = str(text or "")
+    for raw_tok, vi_tok in _TOKEN_VI_MAP:
+        out = out.replace(raw_tok, vi_tok)
+    return out
+
+
+def _to_plain_json_value(value: Any, *, depth: int = 0) -> Any:
+    if depth > 10:
+        raise ValueError("nested_too_deep")
+    if value is None or type(value) is bool or type(value) is int:
+        return value
+    if type(value) is float:
+        if not math.isfinite(value):
+            raise ValueError("non_finite_float")
+        return float(value)
+    if type(value) is str:
+        return str(value)
+    if isinstance(value, dict):
+        return {str(k): _to_plain_json_value(v, depth=depth + 1) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_to_plain_json_value(item, depth=depth + 1) for item in value]
+    if hasattr(value, "item") and callable(value.item):
+        scalar = value.item()
+        if type(scalar) in (bool, int, float, str):
+            return _to_plain_json_value(scalar, depth=depth + 1)
+    raise ValueError(f"unsupported_type:{type(value).__name__}")
+
+
+def _sanitize_allonx_diag(adapter_key: str, bundle: Any) -> Dict[str, Any]:
+    """Convert an adapter outcome into a plain JSON-safe dict passing ``_audit_input_tree``."""
+    fallback = {
+        "diagnostics_kind": f"{adapter_key}_qc",
+        "status": "UNKNOWN",
+        "passed": False,
+        "evidence_tier": "ESTIMATED",
+        "review_mode": "draft_ai",
+        "requires_doctor_confirmation": True,
+        "phi_free": True,
+    }
+    if not isinstance(bundle, dict):
+        return fallback
+    raw_status = bundle.get("status")
+    status = raw_status if raw_status in ("PASS", "FAIL", "UNKNOWN") else "UNKNOWN"
+    passed = bool(bundle.get("passed", False)) and status == "PASS"
+    raw_diag = bundle.get("diagnostics")
+    if not isinstance(raw_diag, dict):
+        return fallback
+    try:
+        clean = _to_plain_json_value(raw_diag)
+        if not isinstance(clean, dict):
+            return fallback
+        clean["status"] = status
+        clean["passed"] = passed
+        if "overall_status" in clean:
+            clean["overall_status"] = status
+        adapter_reasons = bundle.get("adapter_reasons") or ()
+        if isinstance(adapter_reasons, (list, tuple)):
+            clean["adapter_reasons"] = [str(r) for r in adapter_reasons if type(r) is str]
+        from .case_qc_dashboard import _audit_input_tree
+
+        _audit_input_tree(clean, field_name=adapter_key)
+        return clean
+    except Exception:
+        return fallback
 
 
 def _run_papilla_worker(
@@ -41,7 +155,77 @@ def _run_papilla_worker(
     )
 
 
-# Visible examples from the V2-21 bench, filled only on an explicit simulation selection.
+def _run_allonx_worker(
+    sites_snapshot: Tuple[Tuple[int, EditPose], ...],
+    mode: str,
+    cantilever_pair: Tuple[float, float],
+    cancel_event: Optional[Event],
+) -> Optional[Dict[str, Any]]:
+    """Background worker for Wave 25/26 multi-unit/All-on-X QC adapters.
+
+    Receives ONLY plain ``(int, EditPose)`` tuples + scalars (ZERO MRML nodes, ZERO ReviewGraph).
+    """
+    if cancel_event is not None and cancel_event.is_set():
+        return None
+    n = len(sites_snapshot)
+    if n < 2:
+        return {}
+    out: Dict[str, Any] = {}
+
+    def _cancelled() -> bool:
+        return cancel_event is not None and cancel_event.is_set()
+
+    # #206 Passive-fit & MUA angle compensation — auto on >=2 sites in every mode.
+    if not _cancelled():
+        try:
+            out["passive_fit"] = passive_step.evaluate_multi_implant_passive_fit_qc(
+                sites_snapshot,
+                case_tag="step7_passive_fit_qc",
+                review_graph=None,
+            )
+        except Exception:
+            out["passive_fit"] = {"error": "QC_UNAVAILABLE"}
+
+    # #207 MUA draw-path & screw-access — All-on-X / MUA mode, >=2 sites.
+    if mode == MODE_ALLONX_BAR_MUA and not _cancelled():
+        try:
+            out["mua_drawpath"] = mua_step.evaluate_multi_implant_mua_drawpath_qc(
+                sites_snapshot,
+                case_tag="step7_mua_drawpath_qc",
+                review_graph=None,
+            )
+        except Exception:
+            out["mua_drawpath"] = {"error": "QC_UNAVAILABLE"}
+
+    # #203 All-on-X Bar framework — All-on-X Bar + MUA mode, >=3 sites.
+    if mode == MODE_ALLONX_BAR_MUA and n >= 3 and not _cancelled():
+        try:
+            out["bar_framework"] = bar_step.evaluate_multi_implant_bar_framework_qc(
+                sites_snapshot,
+                cantilever_extensions_mm=(float(cantilever_pair[0]), float(cantilever_pair[1])),
+                case_tag="step7_bar_qc",
+                review_graph=None,
+            )
+        except Exception:
+            out["bar_framework"] = {"error": "QC_UNAVAILABLE"}
+
+    # #208 Overdenture Locator — Locator mode, 2..4 sites.
+    if mode == MODE_OVERDENTURE_LOCATOR and 2 <= n <= 4 and not _cancelled():
+        try:
+            out["overdenture_locator"] = locator_step.evaluate_multi_implant_overdenture_locator_qc(
+                sites_snapshot,
+                case_tag="step7_overdenture_locator_qc",
+                review_graph=None,
+            )
+        except Exception:
+            out["overdenture_locator"] = {"error": "QC_UNAVAILABLE"}
+
+    if _cancelled():
+        return None
+    return out
+
+
+# Visible examples from the V2-21 bench / bsr_observed preset (always visibly editable).
 _LIMITS = (
     ("surface", "Khe trụ tối thiểu", 2), ("angle", "Phân kỳ tối đa (°)", 15),
     ("correction", "Lệch trục tối đa (°)", 8), ("sleeve", "Khe sleeve tối thiểu", .2),
@@ -65,6 +249,15 @@ class MultiImplantPanel:
     papilla_qc_bundle = None
     papilla_qc_error = None
     papilla_label = None
+    _allonx_future = None
+    _allonx_cancel = None
+    _allonx_generation = 0
+    _allonx_submitted_gen = None
+    allonx_qc_bundles = None
+    allonx_label = None
+    last_limits_status = None
+    limits_preset_source = "bsr_observed"
+    _restoring = False
 
     def __init__(self, owner):
         import ctk
@@ -83,11 +276,22 @@ class MultiImplantPanel:
         self._papilla_cancel = None
         self.papilla_qc_bundle = None
         self.papilla_qc_error = None
+        self._allonx_future = None
+        self._allonx_cancel = None
+        self._allonx_generation = 0
+        self._allonx_submitted_gen = None
+        self.allonx_qc_bundles = _empty_allonx_bundles()
+        self._allonx_raw_bundles: Dict[str, Any] = {}
+        self.last_limits_status = None
+        self._limits_preset = multi.load_multi_limits_bsr_preset()
+        self.limits_preset_source = str(self._limits_preset.get("preset_source", "bsr_observed"))
         self._observers = []
         self._disposed = False
         self._visible = True
+        self._restoring = False
         self.editors = {}
         self.sleeves = {}
+        self._kit_refs = {}
         self.catalog = None
         self.fields = {}
         self.nodes = {}
@@ -137,15 +341,14 @@ class MultiImplantPanel:
             form = qt.QFormLayout(group)
             for key, label, _ in fields:
                 field = qt.QLineEdit()
-                field.setPlaceholderText("Bắt buộc")
+                field.setPlaceholderText("Để trống = UNKNOWN")
                 field.setMaximumWidth(100)
                 field.textChanged.connect(self.invalidate)
                 form.addRow(label, field)
                 self.fields[key] = field
 
         note(layout, "Nháp ESTIMATED · CBCT_LPS (mm) · Không dùng điều trị. "
-             "Chọn kit rồi sao chép vị trí và hướng trụ chính. Cỡ lấy từ catalog đã chọn. "
-             "Đổi kit hoặc rời bước sẽ xóa danh sách nháp.")
+             f"Hỗ trợ tối đa {MAX_MULTI_SITES} trụ. Danh sách trụ được giữ lại khi chuyển bước trong cùng ca.")
         self.kit = combo(layout)
         self.kit.addItem("Chọn kit…", "")
         self.kit.addItem("Catalog tại máy", "local")
@@ -156,6 +359,37 @@ class MultiImplantPanel:
         self.sleeve = combo(layout)
         self.implant.currentIndexChanged.connect(self.invalidate)
         self.sleeve.currentIndexChanged.connect(self.invalidate)
+
+        note(layout, "Chế độ phục hình đa trụ:")
+        self.prosthetic_mode = combo(layout)
+        for mode_id, mode_label in PROSTHETIC_MODES:
+            self.prosthetic_mode.addItem(mode_label, mode_id)
+        self.prosthetic_mode.currentIndexChanged.connect(lambda _: self._guard(self._on_mode_changed))
+
+        self.cantilever_container = qt.QWidget()
+        cant_row = qt.QHBoxLayout(self.cantilever_container)
+        cant_row.setContentsMargins(0, 0, 0, 0)
+        cant_row.addWidget(qt.QLabel("Cantilever T (mm):"))
+        self.cantilever_left_spin = qt.QDoubleSpinBox()
+        self.cantilever_left_spin.setRange(0.0, 30.0)
+        self.cantilever_left_spin.setSingleStep(0.5)
+        self.cantilever_left_spin.setDecimals(1)
+        self.cantilever_left_spin.setValue(0.0)
+        self.cantilever_left_spin.setMaximumWidth(80)
+        self.cantilever_left_spin.valueChanged.connect(lambda _v=0.0: self.invalidate())
+        cant_row.addWidget(self.cantilever_left_spin)
+        cant_row.addWidget(qt.QLabel("Cantilever P (mm):"))
+        self.cantilever_right_spin = qt.QDoubleSpinBox()
+        self.cantilever_right_spin.setRange(0.0, 30.0)
+        self.cantilever_right_spin.setSingleStep(0.5)
+        self.cantilever_right_spin.setDecimals(1)
+        self.cantilever_right_spin.setValue(0.0)
+        self.cantilever_right_spin.setMaximumWidth(80)
+        self.cantilever_right_spin.valueChanged.connect(lambda _v=0.0: self.invalidate())
+        cant_row.addWidget(self.cantilever_right_spin)
+        self.cantilever_container.hide()
+        layout.addWidget(self.cantilever_container)
+
         row = qt.QHBoxLayout()
         layout.addLayout(row)
         self.fdi = combo(row)
@@ -172,21 +406,27 @@ class MultiImplantPanel:
         layout.addWidget(self.drag_selected)
         self.remove_button = button(layout, "Xóa trụ đang chọn", self._remove)
         self.order = note(layout, "Chọn một hàng để kéo trụ đó trong 3D/MPR.")
-        node(layout, "axis", "3 mốc hướng lắp · gốc → phía chóp (+Z) → phía gần/xa (+X)", "MarkupsFiducial")
+
+        note(layout, "Hướng lắp chung:")
+        self.axis_mode = combo(layout)
+        self.axis_mode.addItem("Hướng lắp tự động (trục trung bình · ESTIMATED)", "auto")
+        self.axis_mode.addItem("3 mốc hướng lắp thủ công (Markups)", "markups")
+        self.axis_mode.currentIndexChanged.connect(lambda _: self.invalidate())
+        node(layout, "axis", "3 mốc hướng lắp (tùy chọn khi dùng chế độ thủ công)", "MarkupsFiducial")
         node(
             layout,
             "buccal",
             "2 mốc hướng má ngoài (gốc → phía má, tùy chọn — để trống = chưa kiểm vách má)",
             "MarkupsFiducial",
         )
-        inputs(layout, "Giới hạn đánh giá (mm, °)", _LIMITS)
+        inputs(layout, "Giới hạn đánh giá (mm, °) · gợi ý ESTIMATED", _LIMITS)
         self.evaluate_button = button(layout, "Đánh giá các trụ", lambda: self._run(False))
         self.bridge_box = ctk.ctkCollapsibleButton()
         self.bridge_box.text = "Cầu ảo và kiểm va chạm"
         self.bridge_box.collapsed = True
         layout.addWidget(self.bridge_box)
         cad = qt.QVBoxLayout(self.bridge_box)
-        note(cad, "Mão ảo cùng cỡ, kể cả nhịp giữa trụ. Dùng các lưới kín đã đăng ký "
+        note(cad, "Mão ảo cùng cỡ (2–6 trụ), kể cả nhịp giữa trụ. Dùng các lưới kín đã đăng ký "
              "với CBCT. Chỉ để trống răng kề khi không có răng bên đó.")
         node(cad, "centers", "Tâm từng đơn vị theo thứ tự trên", "MarkupsFiducial")
         node(cad, "samples", "Điểm thành trong Ti-base từng trụ", "MarkupsFiducial")
@@ -200,12 +440,75 @@ class MultiImplantPanel:
         self.preview_button = button(cad, "Xem trước cầu phục hình (ESTIMATED)", lambda: self._run(True))
         self.cancel_button = button(layout, "Hủy / xóa kết quả", self.invalidate)
         self.status = note(layout, "")
+        self.allonx_label = note(layout, "")
         self.papilla_label = note(layout, "")
         self.report = qt.QPlainTextEdit()
         self.report.setReadOnly(True)
         self.report.setMaximumHeight(180)
         layout.addWidget(self.report)
+
+        self._prefill_limits_from_preset()
+        saved_drafts = getattr(self.session, "multi_implant_drafts", None)
+        if saved_drafts:
+            try:
+                self.restore_drafts(saved_drafts)
+            except Exception as exc:
+                _LOG.warning("MultiImplantPanel: failed to restore saved drafts (%s)", type(exc).__name__)
         self._sync()
+
+    def _prefill_limits_from_preset(self):
+        preset_vals = getattr(self, "_limits_preset", None)
+        if not isinstance(preset_vals, dict):
+            preset_vals = multi.load_multi_limits_bsr_preset()
+            self._limits_preset = preset_vals
+        vals = preset_vals.get("values", {})
+        for key, _, fallback in _LIMITS:
+            field = getattr(self, "fields", {}).get(key)
+            if field is not None:
+                val = vals.get(key, fallback)
+                block = getattr(field, "blockSignals", None)
+                if callable(block):
+                    block(True)
+                try:
+                    field.setText("" if val is None else str(val))
+                finally:
+                    if callable(block):
+                        block(False)
+
+    def _selected_mode(self) -> str:
+        box = getattr(self, "prosthetic_mode", None)
+        if box is None:
+            return MODE_FIXED_BRIDGE
+        data = getattr(box, "currentData", MODE_FIXED_BRIDGE)
+        if callable(data):
+            data = data()
+        return data if data in (MODE_FIXED_BRIDGE, MODE_ALLONX_BAR_MUA, MODE_OVERDENTURE_LOCATOR) else MODE_FIXED_BRIDGE
+
+    def _cantilever_pair(self) -> Tuple[float, float]:
+        left = getattr(self, "cantilever_left_spin", None)
+        right = getattr(self, "cantilever_right_spin", None)
+        l_val = float(left.value) if left is not None else 0.0
+        r_val = float(right.value) if right is not None else 0.0
+        return (l_val, r_val)
+
+    def _on_mode_changed(self):
+        mode = self._selected_mode()
+        container = getattr(self, "cantilever_container", None)
+        if container is not None:
+            container.setVisible(mode == MODE_ALLONX_BAR_MUA)
+        self.invalidate()
+
+    def same_case_context(self):
+        s = self.session
+        return (
+            not self._disposed
+            and s.demo_bundle is self.bundle
+            and self.bundle is not None
+            and getattr(self.editor, "gate", None) is s.gate
+            and s.workflow_mode == self.mode
+            and s.layers.mode == "clinician"
+            and getattr(s.gate, "is_intake_blocked", None) is False
+        )
 
     def same_context(self):
         s = self.session
@@ -218,15 +521,59 @@ class MultiImplantPanel:
     def active(self):
         return self.same_context() and not self.owner.multi_box.collapsed
 
+    def rebind_editor(self, editor):
+        """Rebind primary editor after returning to Step 7 in Demo mode without losing placed sites."""
+        if self._disposed or editor is None:
+            return
+        if self.editor is not editor:
+            self.editor = editor
+            self.primary_pose = editor.current_pose
+            for ed in self.editors.values():
+                ed.ctx = editor.ctx
+            self.invalidate()
+
     def show_drafts(self, visible):
+        visible = bool(visible)
+        if not visible:
+            self._allonx_generation = getattr(self, "_allonx_generation", 0) + 1
+            if self._visible:
+                self.invalidate()
+            else:
+                self._cancel_allonx()
+                self._cancel_papilla()
         if self._visible == visible:
+            if not visible:
+                row = self.listing.currentRow if getattr(self, "listing", None) is not None else -1
+                self._handles(row)
             return
         self._visible = visible
-        if not visible:
-            self.invalidate()
         for editor in self.editors.values():
             editor.scene.set_model_visible(visible)
-        self._handles(self.listing.currentRow)
+            _set_scene_mpr_projection(editor.scene, visible)
+        row = self.listing.currentRow if getattr(self, "listing", None) is not None else -1
+        self._handles(row)
+
+    def _sync_session_drafts(self):
+        if getattr(self, "_restoring", False):
+            return
+        session = getattr(self, "session", None)
+        if session is None or getattr(session, "demo_bundle", None) is not getattr(self, "bundle", None):
+            return
+        catalog = getattr(self, "catalog", None)
+        default_kit = ""
+        if isinstance(catalog, dict) and isinstance(catalog.get("drill_kit"), dict):
+            default_kit = str(catalog["drill_kit"].get("kit_ref", ""))
+        kit_refs = getattr(self, "_kit_refs", {})
+        sleeves = getattr(self, "sleeves", {})
+        session.multi_implant_drafts = tuple(
+            (
+                int(fdi),
+                ed.current_pose,
+                str(kit_refs.get(fdi, default_kit)),
+                str(sleeves.get(fdi, "")),
+            )
+            for fdi, ed in getattr(self, "editors", {}).items()
+        )
 
     def _guard(self, action):
         if not self.active():
@@ -253,17 +600,25 @@ class MultiImplantPanel:
         )
 
     def _sync(self):
-        idle = self.step.future is None and getattr(self, "_papilla_future", None) is None
+        idle = (
+            self.step.future is None
+            and getattr(self, "_papilla_future", None) is None
+            and getattr(self, "_allonx_future", None) is None
+        )
         count = len(self.editors)
-        self.add_button.setEnabled(count < 6 and self._catalog_ready())
+        self.add_button.setEnabled(count < MAX_MULTI_SITES and self._catalog_ready())
         self.remove_button.setEnabled(count > 0)
         self.evaluate_button.setEnabled(idle and count >= 2)
-        self.preview_button.setEnabled(idle and count >= 2 and self.confirm.checked)
+        self.preview_button.setEnabled(idle and 2 <= count <= 6 and self.confirm.checked)
+        bundles = getattr(self, "allonx_qc_bundles", None)
+        has_allonx = isinstance(bundles, dict) and any(v is not None for v in bundles.values())
         self.cancel_button.setEnabled(
             not idle
             or self.step.result is not None
             or getattr(self, "papilla_qc_bundle", None) is not None
             or getattr(self, "papilla_qc_error", None) is not None
+            or has_allonx
+            or getattr(self, "last_limits_status", None) is not None
         )
 
     def _confirmation_changed(self):
@@ -282,7 +637,8 @@ class MultiImplantPanel:
         self.implant.clear()
         self.sleeve.clear()
         simulated = self.kit.currentData == "simulation"
-        for key, _, example in _LIMITS + _CAD:
+        self._prefill_limits_from_preset()
+        for key, _, example in _CAD:
             self.fields[key].setText(str(example) if simulated and example is not None else "")
         if not self.kit.currentData:
             self._sync()
@@ -296,32 +652,80 @@ class MultiImplantPanel:
         self.status.setText("Kit " + self.catalog["drill_kit"]["kit_ref"] + " · " + self.catalog["catalog_version"])
         self._sync()
 
-    def _add(self):
+    def _create_site_editor(self, fdi: int, pose: EditPose, kit_ref: str, sleeve_ref: str) -> None:
         import qt
 
-        fdi = self.fdi.currentData
-        if fdi in self.editors or len(self.editors) >= 6:
-            raise ValueError("Chọn FDI chưa có trong danh sách, tối đa 6 trụ")
-        self.invalidate()
-        item = next(i for i in self.catalog["items"] if i["ref"] == self.implant.currentData)
-        pose = self.editor.current_pose.replaced(catalog_ref=item["ref"], diameter_mm=item["diameter_mm"],
-                                                 length_mm=item["length_mm"])
         scene = SlicerImplantScene(None, None, pose)
         self.editors[fdi] = PlacementEditor(
             self.editor.ctx, self.session.gate, pose, scene=scene, preview_only=True,
             actor_provider=lambda: "", timer_factory=qt.QTimer, step_available=lambda _: self.active(),
-            on_change=lambda: self._moved(fdi))
-        self.sleeves[fdi] = self.sleeve.currentData
+            on_change=lambda f=fdi: self._moved(f))
+        self.sleeves[fdi] = sleeve_ref
+        self._kit_refs[fdi] = kit_ref
         scene.model_node.SetName(f"R{fdi} · ESTIMATED")
         scene.model_node.GetDisplayNode().SetColor(.95, .62, .15)
-        self.listing.addItem(self._label(fdi))
-        self.listing.setCurrentRow(len(self.editors)-1)
+        _set_scene_mpr_projection(scene, self._visible)
+        scene.set_model_visible(self._visible)
+
+    def _add(self):
+        fdi = self.fdi.currentData
+        if fdi in self.editors or len(self.editors) >= MAX_MULTI_SITES:
+            raise ValueError(f"Chọn FDI chưa có trong danh sách, tối đa {MAX_MULTI_SITES} trụ")
+        self.invalidate()
+        item = next(i for i in self.catalog["items"] if i["ref"] == self.implant.currentData)
+        pose = self.editor.current_pose.replaced(catalog_ref=item["ref"], diameter_mm=item["diameter_mm"],
+                                                 length_mm=item["length_mm"])
+        kit_ref = self.catalog["drill_kit"]["kit_ref"]
+        self._create_site_editor(int(fdi), pose, kit_ref, str(self.sleeve.currentData))
+        self.listing.addItem(self._label(int(fdi)))
+        self.listing.setCurrentRow(len(self.editors) - 1)
         self._update_order()
+        self._sync_session_drafts()
+
+    def restore_drafts(self, rows: Sequence[Tuple[int, EditPose, str, str]]) -> None:
+        """Repopulate secondary implant sites from saved session rows with observer suppression."""
+        if self._disposed:
+            return
+        rows_tuple = tuple(rows or ())
+        if len(rows_tuple) > MAX_MULTI_SITES:
+            raise ValueError(f"Tối đa {MAX_MULTI_SITES} trụ")
+        prev_restoring = getattr(self, "_restoring", False)
+        self._restoring = True
+        try:
+            self._reset_result()
+            while self.editors:
+                self.editors.popitem()[1].dispose()
+            self.sleeves.clear()
+            self._kit_refs.clear()
+            if getattr(self, "listing", None) is not None:
+                self.listing.blockSignals(True)
+                self.listing.clear()
+            try:
+                for entry in rows_tuple:
+                    fdi, pose, kit_ref, sleeve_ref = entry
+                    fdi_int = int(fdi)
+                    pose_obj = pose if isinstance(pose, EditPose) else EditPose.from_pose(pose)
+                    self._create_site_editor(fdi_int, pose_obj, str(kit_ref or ""), str(sleeve_ref or ""))
+                    if getattr(self, "listing", None) is not None:
+                        self.listing.addItem(self._label(fdi_int))
+                if getattr(self, "listing", None) is not None and self.editors:
+                    self.listing.setCurrentRow(len(self.editors) - 1)
+            finally:
+                if getattr(self, "listing", None) is not None:
+                    self.listing.blockSignals(False)
+            self._update_order()
+        finally:
+            self._restoring = prev_restoring
+        self._sync_session_drafts()
 
     def _label(self, fdi):
         pose = self.editors[fdi].current_pose
         xyz = ", ".join(f"{n:.2f}" for n in pose.platform_lps)
-        return (f"R{fdi} · {pose.catalog_ref} · {self.sleeves[fdi]} · {self.catalog['drill_kit']['kit_ref']}"
+        kit_ref = self._kit_refs.get(fdi)
+        if not kit_ref and isinstance(self.catalog, dict) and isinstance(self.catalog.get("drill_kit"), dict):
+            kit_ref = self.catalog["drill_kit"].get("kit_ref", "")
+        kit_str = kit_ref or "draft"
+        return (f"R{fdi} · {pose.catalog_ref or 'custom'} · {self.sleeves.get(fdi, '')} · {kit_str}"
                 f"\nLPS ({xyz})")
 
     def _update_order(self):
@@ -330,21 +734,29 @@ class MultiImplantPanel:
             self.order.setText("Thứ tự tâm mão · " + " → ".join(f"R{n}" for n in teeth))
         else:
             self.order.setText("Chọn một hàng để kéo trụ đó trong 3D/MPR.")
-        self._handles(self.listing.currentRow)
+        row = self.listing.currentRow if getattr(self, "listing", None) is not None else -1
+        self._handles(row)
         self._sync()
 
     def _handles(self, row):
-        selected = self.active() and row >= 0 and self.drag_selected.checked
-        enabled = bool(self.owner.handles_check.checked)
+        drag_box = getattr(self, "drag_selected", None)
+        selected = self.active() and row >= 0 and bool(getattr(drag_box, "checked", False))
+        handles_chk = getattr(getattr(self, "owner", None), "handles_check", None)
+        enabled = bool(getattr(handles_chk, "checked", True))
         for index, ed in enumerate(self.editors.values()):
             ed.scene.set_handles_visible(enabled and selected and index == row)
-        if self.owner.editor is self.editor and self.editor.scene is not None:
-            self.editor.scene.set_handles_visible(enabled and not selected and self.owner._handles_allowed(self.editor))
+        owner = getattr(self, "owner", None)
+        if owner is not None and owner.editor is self.editor and self.editor is not None and self.editor.scene is not None:
+            self.editor.scene.set_handles_visible(enabled and not selected and owner._handles_allowed(self.editor))
 
     def _moved(self, fdi):
+        if getattr(self, "_restoring", False):
+            return
         if fdi in self.editors:
             self.invalidate()
-            self.listing.item(tuple(self.editors).index(fdi)).setText(self._label(fdi))
+            if getattr(self, "listing", None) is not None:
+                self.listing.item(tuple(self.editors).index(fdi)).setText(self._label(fdi))
+            self._sync_session_drafts()
 
     def _remove(self):
         row = self.listing.currentRow
@@ -352,17 +764,22 @@ class MultiImplantPanel:
             self.invalidate()
             fdi = tuple(self.editors)[row]
             self.editors.pop(fdi).dispose()
-            del self.sleeves[fdi]
+            self.sleeves.pop(fdi, None)
+            self._kit_refs.pop(fdi, None)
             self.listing.takeItem(row)
             self._update_order()
+            self._sync_session_drafts()
 
     def _clear_rows(self):
         self.invalidate()
         while self.editors:
             self.editors.popitem()[1].dispose()
         self.sleeves.clear()
-        self.listing.clear()
+        getattr(self, "_kit_refs", {}).clear()
+        if getattr(self, "listing", None) is not None:
+            self.listing.clear()
         self._update_order()
+        self._sync_session_drafts()
 
     def _watch(self, node):
         if node is None or node.GetScene() is None or node is self.preview_node:
@@ -387,38 +804,78 @@ class MultiImplantPanel:
     def _mesh(self, key):
         return mesh_from_model_node(self._watch(self.nodes[key].currentNode()))
 
+    def _resolve_insertion_frame(self, rows):
+        axis_mode_box = getattr(self, "axis_mode", None)
+        axis_mode = "auto"
+        if axis_mode_box is not None:
+            raw_mode = getattr(axis_mode_box, "currentData", "auto")
+            axis_mode = raw_mode() if callable(raw_mode) else raw_mode
+        axis_box = getattr(self, "nodes", {}).get("axis")
+        axis_node = axis_box.currentNode() if axis_box is not None else None
+        if axis_mode == "markups" or axis_node is not None:
+            return multi.insertion_frame(self._points("axis", 3))
+        return multi.auto_insertion_frame([r.pose for r in rows])
+
     def _run(self, preview):
         if preview and not self.confirm.checked:
             raise ValueError("Cần xác nhận mão ảo")
         self._reset_result()
         if self.kit.currentData == "local" and self.catalog != multi.local_catalog():
             raise ValueError("Catalog đã đổi. Chọn lại kit và vị trí trụ.")
-        values = {}
-        for key, label, _ in _LIMITS + (_CAD if preview else ()):
-            try:
-                values[key] = float(str(self.fields[key].text).replace(",", "."))
-                if not math.isfinite(values[key]):
-                    raise ValueError
-            except ValueError:
-                raise ValueError(f"Kiểm tra ô {label}") from None
-        kit_ref = self.catalog["drill_kit"]["kit_ref"]
-        rows = tuple(multi.Draft(fdi, ed.current_pose, kit_ref, self.sleeves[fdi])
-                     for fdi, ed in self.editors.items())
-        frame = multi.insertion_frame(self._points("axis", 3))
-        wax = None
+        limit_labels = {key: label for key, label, _ in _LIMITS}
+        raw_limits = {key: self.fields[key].text for key, _, _ in _LIMITS}
+        parsed_limits, missing_limits = multi.parse_multi_limit_fields(raw_limits, limit_labels)
+        if missing_limits and preview:
+            missing_names = ", ".join(limit_labels[k] for k in missing_limits)
+            raise ValueError(f"Thiếu giới hạn đánh giá ({missing_names}) · An toàn UNKNOWN")
+
+        values: Dict[str, Any] = {}
+        if not missing_limits:
+            values.update({k: float(v) for k, v in parsed_limits.items() if v is not None})
         if preview:
-            wax = multi.WaxUp(self._points("centers", 2), self._points("samples", 2),
-                              self._mesh("gingiva"), self._mesh("opposing"),
-                              tuple(self._mesh(k) for k in ("left", "right") if self.nodes[k].currentNode()),
-                              bool(self.confirm.checked))
+            for key, label, _ in _CAD:
+                try:
+                    values[key] = float(str(self.fields[key].text).replace(",", "."))
+                    if not math.isfinite(values[key]):
+                        raise ValueError
+                except ValueError:
+                    raise ValueError(f"Kiểm tra ô {label}") from None
+
+        kit_ref = self.catalog["drill_kit"]["kit_ref"] if isinstance(self.catalog, dict) else ""
+        rows = tuple(multi.Draft(fdi, ed.current_pose, self._kit_refs.get(fdi, kit_ref), self.sleeves[fdi])
+                     for fdi, ed in self.editors.items())
         ctx = self.editor.ctx
-        request = multi.AssessmentRequest.for_session(
-            self.session, self.bundle, ctx, rows, self.catalog, frame, values, wax)
-        self._submitted_canal = (request.clinician_canal, request.clinician_canal_error)
-        self.step.start(request)
-        self.status.setText("Đang đánh giá · An toàn UNKNOWN")
-        self.timer.start()
+        if missing_limits:
+            # Rule 5 / Opus §C.14: never coerce empty limit fields to 0.
+            self.last_limits_status = "UNKNOWN"
+            missing_names = ", ".join(limit_labels[k] for k in missing_limits)
+            msg = f"UNKNOWN · Thiếu giới hạn đánh giá ({missing_names}) — không tự gán 0."
+            self.status.setText(msg)
+            self.report.setPlainText(msg)
+            self._submitted_canal = None
+        else:
+            self.last_limits_status = None
+            frame = self._resolve_insertion_frame(rows)
+            wax = None
+            if preview:
+                wax = multi.WaxUp(self._points("centers", 2), self._points("samples", 2),
+                                  self._mesh("gingiva"), self._mesh("opposing"),
+                                  tuple(self._mesh(k) for k in ("left", "right") if self.nodes[k].currentNode()),
+                                  bool(self.confirm.checked))
+            request = multi.AssessmentRequest.for_session(
+                self.session, self.bundle, ctx, rows, self.catalog, frame, values, wax)
+            self._submitted_canal = (request.clinician_canal, request.clinician_canal_error)
+            self.step.start(request)
+            self.status.setText("Đang đánh giá · An toàn UNKNOWN")
+
         self._start_papilla_qc(ctx)
+        self._start_allonx_qc()
+        if (
+            self.step.future is not None
+            or getattr(self, "_papilla_future", None) is not None
+            or getattr(self, "_allonx_future", None) is not None
+        ):
+            self.timer.start()
         self._sync()
 
     def _start_papilla_qc(self, ctx):
@@ -461,9 +918,57 @@ class MultiImplantPanel:
                     )
                 )
 
+    def _start_allonx_qc(self):
+        """Submit decoupled Wave 25/26 multi-unit / All-on-X QC on background worker (zero MRML/ReviewGraph)."""
+        self._cancel_allonx()
+        sites = tuple((int(fdi), ed.current_pose) for fdi, ed in getattr(self, "editors", {}).items())
+        if len(sites) < 2:
+            return
+        mode = self._selected_mode()
+        cantilever_pair = self._cantilever_pair()
+        cancel_event = Event()
+        self._allonx_cancel = cancel_event
+        self._allonx_submitted_gen = getattr(self, "_allonx_generation", 0)
+        self.allonx_qc_bundles = _empty_allonx_bundles()
+        self._allonx_raw_bundles = {}
+        try:
+            self._allonx_future = _ALLONX_EXECUTOR.submit(
+                _run_allonx_worker,
+                sites,
+                mode,
+                cantilever_pair,
+                cancel_event,
+            )
+        except Exception:
+            self._allonx_future = None
+            self._allonx_cancel = None
+            self._allonx_submitted_gen = None
+            if getattr(self, "allonx_label", None) is not None:
+                self.allonx_label.setText("QC đa trụ / All-on-X: UNKNOWN (chưa tính được)")
+
+    def _cancel_allonx(self):
+        self._allonx_generation = getattr(self, "_allonx_generation", 0) + 1
+        self._allonx_submitted_gen = None
+        cancel_ev = getattr(self, "_allonx_cancel", None)
+        self._allonx_cancel = None
+        if cancel_ev is not None:
+            cancel_ev.set()
+        af = getattr(self, "_allonx_future", None)
+        self._allonx_future = None
+        if af is not None:
+            af.cancel()
+        self.allonx_qc_bundles = _empty_allonx_bundles()
+        self._allonx_raw_bundles = {}
+        if getattr(self, "allonx_label", None) is not None:
+            self.allonx_label.setText("")
+
     def _stop_timer_if_idle(self):
         step_future = getattr(getattr(self, "step", None), "future", None)
-        if step_future is None and getattr(self, "_papilla_future", None) is None:
+        if (
+            step_future is None
+            and getattr(self, "_papilla_future", None) is None
+            and getattr(self, "_allonx_future", None) is None
+        ):
             timer = getattr(self, "timer", None)
             if timer is not None:
                 timer.stop()
@@ -494,6 +999,49 @@ class MultiImplantPanel:
                 preview_node.SetAttribute("ImplantVN.PapillaPlatformQCStatus", pap_status)
             except Exception as exc:
                 _LOG.warning("MultiImplantPanel: failed to tag preview_node papilla status (%s)", type(exc).__name__)
+
+    def _format_allonx_summary(self, raw_results: Dict[str, Any]) -> Tuple[str, str]:
+        """Return ``(badge_text_vi, detail_report_vi)`` with clinician-friendly Vietnamese labels."""
+        formatters = (
+            ("passive_fit", "Thụ động/MUA", passive_step.format_passive_fit_qc_status),
+            ("mua_drawpath", "Trục lắp MUA", mua_step.format_mua_drawpath_qc_status),
+            ("bar_framework", "Khung thanh Bar", bar_step.format_bar_framework_qc_status),
+            ("overdenture_locator", "Hàm phủ Locator", locator_step.format_overdenture_locator_qc_status),
+        )
+        badge_parts = []
+        detail_lines = []
+        for key, label_vi, fmt in formatters:
+            if key not in raw_results:
+                continue
+            item = raw_results[key]
+            if isinstance(item, dict) and "error" in item:
+                badge_parts.append(f"{label_vi}: UNKNOWN")
+                detail_lines.append(_format_clinician_vi_text(fmt(None, error_code="QC_UNAVAILABLE")))
+            elif isinstance(item, dict):
+                st = item.get("status")
+                st_clean = st if st in ("PASS", "FAIL", "UNKNOWN") else "UNKNOWN"
+                badge_parts.append(f"{label_vi}: {st_clean}")
+                detail_lines.append(_format_clinician_vi_text(fmt(item)))
+        if not badge_parts:
+            return "", ""
+        badge = "QC đa trụ (ESTIMATED · cần bác sĩ xác nhận): " + " · ".join(badge_parts)
+        return badge, "\n".join(detail_lines)
+
+    def _apply_allonx_to_report(self):
+        raw_results = getattr(self, "_allonx_raw_bundles", None)
+        if not isinstance(raw_results, dict) or not raw_results:
+            return
+        badge, detail = self._format_allonx_summary(raw_results)
+        if getattr(self, "allonx_label", None) is not None:
+            self.allonx_label.setText(badge)
+        report = getattr(self, "report", None)
+        if report is not None and detail:
+            to_plain = getattr(report, "toPlainText", None)
+            cur = to_plain() if callable(to_plain) else getattr(report, "plainText", "")
+            if cur is None:
+                cur = ""
+            if detail not in cur:
+                report.setPlainText((cur + "\n" + detail) if cur else detail)
 
     def _cancel_papilla(self):
         cancel_ev = getattr(self, "_papilla_cancel", None)
@@ -526,6 +1074,48 @@ class MultiImplantPanel:
         self._guard(self._publish)
         if getattr(self, "_papilla_future", None) is not None:
             self._guard(self._publish_papilla)
+        if getattr(self, "_allonx_future", None) is not None:
+            self._guard(self._publish_allonx)
+
+    def _publish_allonx(self):
+        """Collect decoupled Wave 25/26 All-on-X QC on UI thread only; drop stale/disposed results."""
+        af = getattr(self, "_allonx_future", None)
+        if af is None or not af.done():
+            return
+        self._allonx_future = None
+        cancel_ev = getattr(self, "_allonx_cancel", None)
+        self._allonx_cancel = None
+        submitted_gen = getattr(self, "_allonx_submitted_gen", None)
+        self._allonx_submitted_gen = None
+        if (
+            getattr(self, "_disposed", False)
+            or (cancel_ev is not None and cancel_ev.is_set())
+            or submitted_gen != getattr(self, "_allonx_generation", 0)
+        ):
+            self._stop_timer_if_idle()
+            return
+        try:
+            raw_results = af.result()
+        except Exception:
+            raw_results = None
+        if (
+            getattr(self, "_disposed", False)
+            or submitted_gen != getattr(self, "_allonx_generation", 0)
+            or not isinstance(raw_results, dict)
+        ):
+            self._stop_timer_if_idle()
+            return
+        bundles = _empty_allonx_bundles()
+        for key in ("passive_fit", "mua_drawpath", "bar_framework", "overdenture_locator"):
+            if key in raw_results:
+                item = raw_results[key]
+                bundles[key] = _sanitize_allonx_diag(key, None if isinstance(item, dict) and "error" in item else item)
+        self.allonx_qc_bundles = bundles
+        self._allonx_raw_bundles = raw_results
+        self._apply_allonx_to_report()
+        self._stop_timer_if_idle()
+        if hasattr(self, "editors") and hasattr(self, "add_button"):
+            self._sync()
 
     def _publish_papilla(self):
         """Collect decoupled papilla QC result on UI thread; safe no-op on bare instances."""
@@ -622,11 +1212,15 @@ class MultiImplantPanel:
             or getattr(self, "papilla_qc_error", None) is not None
         ):
             self._apply_papilla_to_report_and_preview()
+        if getattr(self, "_allonx_raw_bundles", None):
+            self._apply_allonx_to_report()
         self._sync()
 
     def _reset_result(self):
         self.timer.stop()
         self._cancel_papilla()
+        self._cancel_allonx()
+        self.last_limits_status = None
         self.step.invalidate()
         for node, tag in self._observers:
             node.RemoveObserver(tag)
@@ -634,8 +1228,10 @@ class MultiImplantPanel:
         old, self.preview_node = self.preview_node, None
         if old is not None and old.GetScene() is not None:
             SlicerImplantScene._remove_owned_node(old)
-        self.report.clear()
-        self.status.clear()
+        if getattr(self, "report", None) is not None:
+            self.report.clear()
+        if getattr(self, "status", None) is not None:
+            self.status.clear()
 
     def invalidate(self, *_):
         if self._disposed:
@@ -647,7 +1243,10 @@ class MultiImplantPanel:
         self._sync()
 
     def dispose(self):
+        if getattr(self, "_disposed", False):
+            return
         self._cancel_papilla()
+        self._cancel_allonx()
         self._clear_rows()
         self._disposed = True
         self.step.dispose()

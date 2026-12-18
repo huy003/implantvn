@@ -83,9 +83,12 @@ def test_independent_insertion_frame(seed):
 
 
 def test_fdi_order_kit_and_size_are_bound():
+    assert multi.MAX_MULTI_SITES == 8
     assert multi.span("maxilla", [14, 16]) == (14, 15, 16)
     assert multi.span("mandible", [42, 32]) == (42, 41, 31, 32)
-    for ids in ([44], [44, 44], [44, 24], [44, 49], list(range(41, 48))):
+    assert len(multi.span("mandible", list(range(41, 48)))) == 7
+    assert len(multi.span("mandible", list(range(41, 49)))) == 8
+    for ids in ([44], [44, 44], [44, 24], [44, 49], [48, 47, 46, 45, 44, 43, 42, 41, 31]):
         with pytest.raises(ValueError):
             multi.span("mandible", ids)
     req = _request()

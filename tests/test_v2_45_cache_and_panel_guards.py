@@ -98,8 +98,9 @@ def test_add_button_disabled_without_implant_and_sleeve(catalog):
 
 def test_add_button_enabled_only_with_complete_catalog_and_below_limit():
     full = {"items": [_ITEM], "components": [_SLEEVE]}
-    assert _enabled(_multi_panel(full, count=5)) is True
-    assert _enabled(_multi_panel(full, count=6)) is False
+    assert multi.MAX_MULTI_SITES == 8
+    assert _enabled(_multi_panel(full, count=multi.MAX_MULTI_SITES - 1)) is True
+    assert _enabled(_multi_panel(full, count=multi.MAX_MULTI_SITES)) is False
     assert _enabled(_multi_panel(multi.simulation_catalog())) is True
 
 

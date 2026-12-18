@@ -107,6 +107,16 @@ def test_multi_implant_drawer_handles_pose_change_and_cleanup(monkeypatch):
 
     owner.session.current_step = 5
     owner._refresh_multi()
+    assert owner.multi_panel is panel
+    owner.multi_box.setEnabled.assert_called_with(False)
+    assert panel._visible is False
+    panel.editors[45].scene.set_model_visible.assert_called_with(False)
+    panel.editors[45].scene.set_handles_visible.assert_called_with(False)
+    panel.dispose.assert_not_called()
+
+    # Changing bundle/context still disposes multi_panel cleanly and collapses multi_box.
+    owner.session.demo_bundle = object()
+    owner._refresh_multi()
     assert owner.multi_panel is None and owner.multi_box.collapsed
     owner._drop_multi()
     owner.multi_layout.removeWidget.assert_called_once_with(panel.widget)
