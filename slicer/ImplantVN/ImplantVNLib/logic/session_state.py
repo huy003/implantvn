@@ -804,15 +804,22 @@ def _has_edit_after_index(log: list[dict], artifact_ids: set[str], after_idx: in
 
 
 def derive_real_decision_pose(state: SessionState, *, bundle: Any = None) -> Optional[EditPose]:
-    """Safely derive ``real_decision_pose`` from verified ReviewGraph approval replay.
+    """Fail-closed derivation of ``real_decision_pose`` from verified bundle + approval replay.
 
-    ``decision_pose`` is never stored as its own field in ``.ivnsess.json``.
-    Returns ``state.cad.implant_pose`` iff:
-    (a) ``approved_plan``, ``implant_candidates``, and all upstream artifacts are ``approved``,
-    (b) neither current version has an ``edited_by_clinician`` event after approval and
-        ``implant_candidates`` was approved before ``approved_plan``, and
-    (c) this is NOT a demo draft (``workflow_mode != "demo"``, ``draft_implant_pose is None``).
+    ``decision_pose`` is never stored as its own field in ``.ivnsess.json``. Because
+    ``content_sha256`` is unkeyed and ``ReviewGraph`` logs do not cryptographically bind
+    pose coordinates, derivation is permitted ONLY for ``SYNTHETIC_PHANTOM`` when an
+    independent ``bundle.selected_implant`` reference is present and matches ``implant_pose``
+    with zero clinician edits to ``implant_candidates``.
+
+    For ``REAL_ANONYMIZED_CBCT``, ``LOCAL_CLINIC_CBCT``, or ``bundle is None``, ALWAYS
+    returns ``None`` so the clinician must reopen and confirm Step 8 live (zero forged-pose
+    export surface).
     """
+    if state.data_kind != "SYNTHETIC_PHANTOM":
+        return None
+    if bundle is None or getattr(bundle, "selected_implant", None) is None:
+        return None
     if state.workflow_mode == "demo":
         return None
     pose = state.cad.implant_pose
@@ -826,6 +833,8 @@ def derive_real_decision_pose(state: SessionState, *, bundle: Any = None) -> Opt
         return None
     if _gate_requires_edit_flags(gate):
         return None
+    if _artifact_current_version_edited(gate, "implant_candidates"):
+        return None
     required = {"implant_candidates", "approved_plan"} | set(graph.upstream("approved_plan"))
     for aid in required:
         if aid not in graph.a or graph.a[aid].state != "approved":
@@ -838,14 +847,8 @@ def derive_real_decision_pose(state: SessionState, *, bundle: Any = None) -> Opt
         return None
     if _has_edit_after_index(graph.log, required, plan_idx):
         return None
-    if (
-        state.data_kind == "SYNTHETIC_PHANTOM"
-        and bundle is not None
-        and getattr(bundle, "selected_implant", None) is not None
-        and not _artifact_current_version_edited(gate, "implant_candidates")
-    ):
-        if not pose.same_as(EditPose.from_pose(bundle.selected_implant)):
-            return None
+    if not pose.same_as(EditPose.from_pose(bundle.selected_implant)):
+        return None
     return pose
 
 

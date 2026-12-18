@@ -282,7 +282,7 @@ QPushButton#ivnStep:checked { background-color: #1d4ed8; color: #ffffff; font-we
 _BONE_SEGMENT_IDS = ("ivn_bone", "ivn_mandible", "ivn_maxilla")
 _AUTO_TRANSLUCENT_BONE_STEPS = frozenset({3, 7})
 _AUTO_TRANSLUCENT_BONE_OPACITY = 0.40
-_DEFAULT_BONE_OPACITY = 0.95
+_DEFAULT_BONE_OPACITY = 0.45
 
 
 def _format_clinician_gate_note(note_vi: str) -> str:
@@ -1420,6 +1420,14 @@ class ImplantVNShellView:
         try:
             self._before_case_change()
             self.demo_loader(key)
+            scene = getattr(self.session, "demo_scene", None)
+            if scene is not None and getattr(scene, "volume_node", None) is not None:
+                from ..logic.view_fit import fit_views
+
+                try:
+                    fit_views(scene.volume_node, _visible_fit_meshes(scene))
+                except ImportError as exc:
+                    _LOGGER.debug("ImplantVNShellView._on_load_demo: fit_views skipped (%s)", type(exc).__name__)
             self.decision_panel.clear()  # ca mới: bỏ bảng quyết định của ca cũ
             self._bind_session_case()  # A11-09: lịch sử Hoàn tác mới cho ca vừa nạp
             loaded = True

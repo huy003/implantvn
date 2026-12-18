@@ -10,6 +10,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, fields as dc_fields
 import json
+import logging
 import math
 import re
 from types import MappingProxyType
@@ -26,6 +27,7 @@ except ImportError:
 
 from ..branding import BrandConfig, DEFAULT_BRAND
 
+_LOGGER = logging.getLogger(__name__)
 _UNSET = object()
 
 
@@ -1923,7 +1925,8 @@ def build_case_qc_dashboard_state(
     return state
 
 
-def _normalize_live_status(data: Mapping[str, Any]) -> Optional[str]:
+def _normalize_live_status(data: Mapping[str, Any]) -> str:
+    """Normalize a live panel diagnostic dict status fail-closed; unrecognized/missing -> ``UNKNOWN``."""
     raw = data.get("status")
     if raw is None or (raw == "ESTIMATED" and "overall_status" in data):
         raw = data.get("overall_status")
@@ -1936,11 +1939,11 @@ def _normalize_live_status(data: Mapping[str, Any]) -> Optional[str]:
             return "PASS"
         if raw in ALLOWED_QC_STATUSES:
             return raw
-        return None
+        return "UNKNOWN"
     passed = data.get("passed")
     if type(passed) is bool:
         return "PASS" if passed else "FAIL"
-    return None
+    return "UNKNOWN"
 
 
 def _extract_allowed_reason_codes(data: Mapping[str, Any]) -> Tuple[str, ...]:
@@ -1976,8 +1979,6 @@ def _aggregate_live_diagnostics(
                 codes.append(default_unknown_code)
             continue
         st = _normalize_live_status(item)
-        if st is None:
-            continue
         statuses.append(st)
         for rc in _extract_allowed_reason_codes(item):
             if rc not in codes:
@@ -1985,6 +1986,10 @@ def _aggregate_live_diagnostics(
     if not statuses:
         return None
     overall = compute_overall_qc_status(statuses)
+    if overall == "UNKNOWN" and codes == ["READY_VERIFIED"]:
+        codes = [default_unknown_code]
+    elif overall == "UNKNOWN" and not any(rc in UNKNOWN_REASON_CODES for rc in codes):
+        codes = [default_unknown_code, *(rc for rc in codes if rc != "READY_VERIFIED")]
     if not codes:
         if overall == "PASS":
             codes = ["READY_VERIFIED"]
@@ -2022,8 +2027,8 @@ def collect_live_case_qc_inputs(shell: Any) -> Dict[str, Any]:
         if isinstance(dicom_qc, Mapping):
             try:
                 _audit_input_tree(dicom_qc, field_name="dicom_qc_summary")
-            except CaseQcDashboardError:
-                pass
+            except CaseQcDashboardError as exc:
+                _LOGGER.debug("collect_live_case_qc_inputs: rejected dicom_qc_summary (%s)", type(exc).__name__)
             else:
                 out["imaging_qc"] = dict(dicom_qc)
 
@@ -2086,7 +2091,7 @@ def collect_live_case_qc_inputs(shell: Any) -> Dict[str, Any]:
     if reg_agg is not None:
         out["registration_qc"] = reg_agg
 
-    # 4. Domain 4 (implant_bone): live primary stability + papilla QC + safety blocker parity.
+    # 4. Domain 4 (implant_bone): read cached panel diagnostics only (zero geometry/re-eval on refresh).
     imp_items: List[Dict[str, Any]] = []
     imp_panel = getattr(shell, "implant_edit_panel", None)
     multi_panel = getattr(imp_panel, "multi_panel", None) if imp_panel is not None else None
@@ -2094,18 +2099,14 @@ def collect_live_case_qc_inputs(shell: Any) -> Dict[str, Any]:
         stab_diag = getattr(imp_panel, "last_primary_stability_diagnostics", None)
         if isinstance(stab_diag, Mapping):
             imp_items.append(dict(stab_diag))
+        cached_editor = getattr(imp_panel, "editor", None)
+        cached_report = getattr(cached_editor, "last_report", None) if cached_editor is not None else None
+        if cached_report is not None and getattr(cached_report, "verdict", None) == "FAIL":
+            imp_items.append({"status": "FAIL", "reason_code": "BONE_ENVELOPE_FAIL"})
     if multi_panel is not None:
         pap_diag = getattr(multi_panel, "last_papilla_diagnostics", None)
         if isinstance(pap_diag, Mapping):
             imp_items.append(dict(pap_diag))
-    if imp_items and session is not None and bundle is not None:
-        safety_fn = getattr(session, "plan_safety_blocker", None)
-        if callable(safety_fn):
-            try:
-                if bool(safety_fn()):
-                    imp_items.append({"status": "FAIL", "reason_code": "BONE_ENVELOPE_FAIL"})
-            except Exception:  # noqa: BLE001 - fail closed
-                imp_items.append({"status": "FAIL", "reason_code": "BONE_ENVELOPE_FAIL"})
     imp_agg = _aggregate_live_diagnostics(
         imp_items,
         default_fail_code="BONE_ENVELOPE_FAIL",
@@ -2113,6 +2114,27 @@ def collect_live_case_qc_inputs(shell: Any) -> Dict[str, Any]:
     )
     if imp_agg is not None:
         out["implant_bone_qc"] = imp_agg
+    elif session is not None and bundle is not None:
+        gate = getattr(session, "gate", None)
+        intake_blocked = bool(gate is not None and getattr(gate, "is_intake_blocked", False) is not False)
+        if not intake_blocked:
+            is_real = bool(getattr(bundle, "is_real", False))
+            cached_pose = (
+                getattr(getattr(session, "plan_edit", None), "current_pose", None)
+                or getattr(session, "real_seed", None)
+                or (getattr(session, "draft_implant_pose", None) if getattr(session, "demo_mode", False) else None)
+            )
+            if is_real and cached_pose is None:
+                out["implant_bone_qc"] = {"status": "UNKNOWN", "reason_code": "POSE_MISSING"}
+            elif not is_real and _step_is_approved(session, 5) and _step_is_approved(session, 7):
+                out["implant_bone_qc"] = {
+                    "status": "PASS",
+                    "reason_code": "READY_VERIFIED",
+                    "checked_count": 2,
+                    "passed_count": 2,
+                }
+            else:
+                out["implant_bone_qc"] = {"status": "UNKNOWN", "reason_code": "DOCTOR_CONFIRMATION_PENDING"}
 
     # 5. Domain 5 (surgical_guide): #195 sleeve fit, #199 print support, #204 package, #213 stackup, #210/#211 digests.
     guide_panel = getattr(shell, "guide_export_panel", None)
@@ -2175,8 +2197,8 @@ def collect_live_case_qc_inputs(shell: Any) -> Dict[str, Any]:
         if type(raw_actor) is str and raw_actor.strip():
             try:
                 out["actor"] = validate_qc_label(raw_actor, field_name="actor", max_len=128)
-            except CaseQcDashboardError:
-                pass
+            except CaseQcDashboardError as exc:
+                _LOGGER.debug("collect_live_case_qc_inputs: omitted invalid actor (%s)", type(exc).__name__)
     seq_provider = getattr(shell, "drilling_sequence_provider", _UNSET)
     if seq_provider is not _UNSET:
         out["drilling_sequence_provider"] = seq_provider

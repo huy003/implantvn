@@ -11,6 +11,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+from ..logic.workflow_gate import WorkflowGateError
 from ..logic.real_sample import CLINIC_DATA_KIND
 from ..logic.session_state import (
     CADCommandStack,
@@ -290,6 +291,10 @@ class SessionPanel:
             action()
         except SessionStateError as exc:
             self._status(str(exc))
+        except WorkflowGateError as exc:
+            from .chairside_panel import _sanitize_ui_status_text
+
+            self._status(_sanitize_ui_status_text(str(exc)))
         except Exception:
             self._status("Không thể hoàn tất thao tác phiên ca. Kiểm tra quyền ghi và tính hợp lệ của tệp phiên.")
         else:

@@ -438,7 +438,7 @@ def test_derive_real_decision_pose_and_tamper_resistance(tmp_path: Path) -> None
         is_real=False,
         selected_implant=orig_pose,
     )
-    # 1. Valid approved Audit session derives real_decision_pose == orig_pose and keeps _decision_inputs=None
+    # 1. Valid approved SYNTHETIC_PHANTOM with matching bundle.selected_implant derives pose & keeps _decision_inputs=None
     sess = ShellSession(workflow_mode="demo")
     loaded = load_session(path)
     restore_shell_session(sess, loaded, bundle)
@@ -446,6 +446,9 @@ def test_derive_real_decision_pose_and_tamper_resistance(tmp_path: Path) -> None
     assert sess.gate.is_preview_mode is False
     assert sess.real_decision_pose == orig_pose
     assert sess._decision_inputs is None
+
+    # 1b. P1-1: SYNTHETIC_PHANTOM with bundle=None MUST fail closed -> None
+    assert derive_real_decision_pose(loaded, bundle=None) is None
 
     # 2. Tamper with implant_pose on disk + recompute content_sha256 -> NOT derived!
     tampered = copy.deepcopy(raw)
@@ -468,6 +471,106 @@ def test_derive_real_decision_pose_and_tamper_resistance(tmp_path: Path) -> None
     restore_shell_session(sess_demo, demo_state, bundle)
     assert sess_demo.workflow_mode == "demo"
     assert sess_demo.gate.is_preview_mode is True
+
+
+@pytest.mark.parametrize("case_key", ["real_lower", "real_upper"])
+def test_p1_1_forged_pose_never_derived_on_real_bundles(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case_key: str
+) -> None:
+    """AUDIT P1-1: REAL_ANONYMIZED_CBCT forged pose + recomputed SHA MUST NEVER derive real_decision_pose."""
+    bdir = _find_real_bundle(case_key)
+    if bdir is None:
+        pytest.skip(f"Local sample bundle {case_key} not available")
+    monkeypatch.setenv("IMPLANTVN_DEMO_BUNDLE_DIR", str(bdir.parent))
+
+    bundle = attach_segmentation(load_real_bundle(bdir), load_segmentation(bdir))
+    pathway = bundle.pathway
+    fdi = 46 if pathway == "mandible" else 16
+    orig_pose = EditPose((10.0, 20.0, 30.0), (0.0, 0.0, -1.0), 4.0, 10.0, "REF-REAL", "none")
+    gate = WorkflowGate(pathway)
+    _approve_steps(gate, 8)
+    sess_path = tmp_path / f"forged_{case_key}.ivnsess.json"
+    st = SessionState(
+        bundle.case_id,
+        REAL_DATA_KIND,
+        f"sample:{case_key}",
+        gate,
+        CADState(implant_pose=orig_pose),
+        current_step=8,
+        site_fdi=fdi,
+        real_fdi_confirmed_by=ACTOR,
+        workflow_mode="audit",
+    )
+    save_session(sess_path, st)
+
+    # Even without tampering, REAL_ANONYMIZED_CBCT fails closed (clinician must confirm Step 8 live)
+    loaded_ok = load_session(sess_path)
+    assert derive_real_decision_pose(loaded_ok, bundle=bundle) is None
+
+    # Tamper implant_pose and recompute content_sha256 -> still NEVER derived!
+    raw = json.loads(sess_path.read_text(encoding="utf-8"))
+    raw["cad"]["implant_pose"]["platform_lps"] = [50.0, -40.0, 12.0]
+    _rehash(sess_path, raw)
+
+    loaded_forged = load_session(sess_path)
+    reloaded_bundle = load_session_bundle(sess_path, loaded_forged)
+    sess = ShellSession(workflow_mode="audit")
+    restore_shell_session(sess, loaded_forged, reloaded_bundle)
+    assert sess.real_decision_pose is None
+    assert sess._decision_inputs is None
+    assert derive_real_decision_pose(loaded_forged, bundle=reloaded_bundle) is None
+
+
+def test_p1_1_forged_pose_never_derived_on_clinic_case(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AUDIT P1-1: LOCAL_CLINIC_CBCT forged pose + recomputed SHA MUST NEVER derive real_decision_pose."""
+    from ivn import mesh_io
+    from ivn.geom import phantom
+    from ImplantVNLib.logic import real_unlock
+    from ImplantVNLib.logic.clinic_case_import import import_clinic_case
+
+    monkeypatch.setenv("IVN_CLINIC_CASE_DIR", str(tmp_path / "clinic-store"))
+    src = tmp_path / "src-phantom"
+    phantom.write_phantom(src, spacing=(1.5, 2.0, 2.5), noise_sd=0.0)
+    ios = src / "ios.ply"
+    mesh_io.write_mesh(
+        ios,
+        np.array([[0.0, 0.0, 0.0], [32.0, 0.0, 0.0], [0.0, 24.0, 0.0], [0.0, 0.0, 12.0]]),
+        np.array([[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]]),
+    )
+    bundle = import_clinic_case(src, ios, "upper", 16)
+    fake_catalog = (NS(ref="REAL-4010", diameter_mm=4.0, length_mm=10.0, kind="tapered"),)
+    monkeypatch.setattr(real_unlock, "real_catalog_status", lambda *a, **k: (fake_catalog, ""))
+
+    orig_pose = EditPose((10.0, 10.0, 10.0), (0.0, 0.0, 1.0), 4.0, 10.0, "REAL-4010", "none", implant_kind="tapered")
+    gate = WorkflowGate("maxilla")
+    _approve_steps(gate, 8)
+    sess_path = tmp_path / "clinic_forged.ivnsess.json"
+    st = SessionState(
+        bundle.case_id,
+        CLINIC_DATA_KIND,
+        bundle.case_key,
+        gate,
+        CADState(implant_pose=orig_pose),
+        current_step=8,
+        site_fdi=16,
+        real_fdi_confirmed_by=ACTOR,
+        workflow_mode="audit",
+    )
+    save_session(sess_path, st)
+
+    raw = json.loads(sess_path.read_text(encoding="utf-8"))
+    raw["cad"]["implant_pose"]["platform_lps"] = [77.0, -33.0, 19.0]
+    _rehash(sess_path, raw)
+
+    loaded_forged = load_session(sess_path)
+    reloaded_bundle = load_session_bundle(sess_path, loaded_forged)
+    sess = ShellSession(workflow_mode="audit")
+    restore_shell_session(sess, loaded_forged, reloaded_bundle)
+    assert sess.real_decision_pose is None
+    assert sess._decision_inputs is None
+    assert derive_real_decision_pose(loaded_forged, bundle=reloaded_bundle) is None
 
 
 # =============================================================================
@@ -742,3 +845,130 @@ def test_chairside_s2_x3_cancel_and_metrics_and_s2_x4_multi_button() -> None:
     cp.show_message = Mock()
     assert cp._open_multi_implant() is True
     open_multi.assert_called_once_with()
+
+
+# =============================================================================
+# 8. R2 Audit Regression Tests (P2-1, P2-2, P2-3, P3-2, P3-4)
+# =============================================================================
+@pytest.mark.parametrize(
+    "unknown_item",
+    [
+        {"status": "NOT_EVALUATED"},
+        {"status": "ESTIMATED"},
+        {"status": "WARNING"},
+        {},
+        {"passed": None},
+    ],
+)
+def test_p2_1_unknown_or_missing_status_never_aggregates_to_pass(unknown_item: dict[str, Any]) -> None:
+    """AUDIT P2-1: [PASS, unrecognized/missing] MUST aggregate to UNKNOWN, never PASS/READY_VERIFIED."""
+    agg = qcd._aggregate_live_diagnostics(
+        [{"status": "PASS", "reason_code": "READY_VERIFIED"}, unknown_item],
+        default_fail_code="GUIDE_TRIPOD_FAIL",
+        default_unknown_code="GUIDE_NOT_BUILT",
+    )
+    assert agg is not None
+    assert agg["status"] == "UNKNOWN"
+    assert agg["checked_count"] == 2
+    assert agg["passed_count"] == 1
+    assert "READY_VERIFIED" not in agg["reason_codes"]
+
+    state = qcd.build_case_qc_dashboard_state(None, surgical_guide_qc=agg)
+    guide_card = {c.domain_key: c for c in state.cards}["surgical_guide"]
+    assert guide_card.status == "UNKNOWN"
+    assert "READY_VERIFIED" not in guide_card.reason_codes
+
+
+def test_p2_2_collect_live_case_qc_inputs_never_calls_plan_safety_blocker() -> None:
+    """AUDIT P2-2: collector + dashboard refresh MUST NEVER call session.plan_safety_blocker()."""
+    session = ShellSession(workflow_mode="demo")
+    bundle = NS(
+        case_key="real_lower",
+        case_id="BLUESKY-LOWER-12345678",
+        site_fdi=None,
+        pathway="mandible",
+        data_kind=REAL_DATA_KIND,
+        is_real=True,
+        volume_data=np.zeros((8, 8, 8), dtype=np.int16),
+        meta={"intensity_unit": "GV_uncalibrated"},
+    )
+    session.load_demo_bundle(bundle)
+    blocker_spy = Mock(side_effect=AssertionError("plan_safety_blocker must not run during QC refresh"))
+    session.plan_safety_blocker = blocker_spy  # type: ignore[method-assign]
+
+    # Case A: with no panel diagnostics yet
+    shell_empty = NS(session=session, implant_edit_panel=None)
+    inputs_empty = qcd.collect_live_case_qc_inputs(shell_empty)
+    st_empty = qcd.build_case_qc_dashboard_state(session, **inputs_empty)
+    assert len(st_empty.cards) == 7
+    blocker_spy.assert_not_called()
+
+    # Case B: with cached primary stability PASS + cached editor report FAIL
+    shell_cached = NS(
+        session=session,
+        implant_edit_panel=NS(
+            last_primary_stability_diagnostics={"status": "PASS"},
+            editor=NS(last_report=NS(verdict="FAIL")),
+            multi_panel=None,
+        ),
+    )
+    inputs_cached = qcd.collect_live_case_qc_inputs(shell_cached)
+    st_cached = qcd.build_case_qc_dashboard_state(session, **inputs_cached)
+    imp_card = {c.domain_key: c for c in st_cached.cards}["implant_bone"]
+    assert imp_card.status == "FAIL"
+    blocker_spy.assert_not_called()
+
+
+def test_p2_3_demo_load_refits_views_with_visible_registered_meshes_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AUDIT P2-3: _on_load_demo triggers post-load fit_views with _visible_fit_meshes only."""
+    from ImplantVNLib.logic import view_fit
+
+    fit_calls: List[tuple[Any, Any]] = []
+    monkeypatch.setattr(view_fit, "fit_views", lambda vol, meshes, **_kw: fit_calls.append((vol, list(meshes))))
+
+    vol = object()
+    floating = NS(GetParentTransformNode=lambda: None, GetDisplayVisibility=lambda: True)
+    registered = NS(GetParentTransformNode=lambda: object(), GetDisplayVisibility=lambda: True)
+    scene = NS(volume_node=vol, mesh_nodes=[floating, registered])
+
+    sess = ShellSession(workflow_mode="demo")
+    shell = ms.ImplantVNShellView(sess)
+    shell._demo_case_combo = NS(currentData="real_lower")
+    shell.decision_panel = NS(clear=Mock())
+    shell.demo_loader = lambda _key: setattr(sess, "demo_scene", scene)
+    shell._before_case_change = Mock()
+    shell._bind_session_case = Mock()
+    shell._set_status = Mock()
+    shell.refresh = Mock()
+
+    shell._on_load_demo()
+    assert fit_calls == [(vol, [registered])]
+
+
+def test_p3_2_bone_opacity_defaults_match_layer_spec_and_p3_4_workflow_gate_error_preserved() -> None:
+    """AUDIT P3-2 & P3-4: default bone opacity is 0.45 (0.40 on Steps 3/7), and WorkflowGateError preserved."""
+    from ImplantVNLib.logic.layers import LAYER_SPECS
+    from ImplantVNLib.logic.workflow_gate import WorkflowGateError
+    from ImplantVNLib.ui.session_panel import SessionPanel
+
+    bone_spec = next(spec for spec in LAYER_SPECS if spec.layer_id == "bone")
+    assert ms._DEFAULT_BONE_OPACITY == bone_spec.default_opacity == 0.45
+    assert ms._AUTO_TRANSLUCENT_BONE_OPACITY == 0.40
+
+    messages: List[str] = []
+    panel = SessionPanel(
+        capture=lambda _p, _c: None,  # type: ignore[arg-type,return-value]
+        install=lambda _s, _b: None,
+        apply_cad=lambda _c: None,
+        actor_provider=lambda: ACTOR,
+        status=messages.append,
+    )
+    panel._run(lambda: (_ for _ in ()).throw(WorkflowGateError("Cần mã bác sĩ để chỉnh sửa")), "OK")
+    assert messages[-1] == "Cần mã bác sĩ để chỉnh sửa"
+
+    panel._run(lambda: (_ for _ in ()).throw(OSError("Permission denied: /Users/secret/patient.dcm")), "OK")
+    assert "/Users/secret" not in messages[-1]
+    assert "Không thể hoàn tất thao tác phiên ca" in messages[-1]
+
