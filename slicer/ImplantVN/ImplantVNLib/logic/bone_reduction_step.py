@@ -457,12 +457,14 @@ def bone_reduction_diagnostics(
             raise BoneReductionStepError("qc_result.min_buccolingual_wall_margin_mm: inconsistent with site_metrics")
         if abs(min_h - exp_min_h) > 1e-12:
             raise BoneReductionStepError("qc_result.min_residual_bone_height_mm: inconsistent with site_metrics")
-        if abs(max_d - exp_max_d) > 1e-12:
+        # Wave19 P1 BR-1: aggregate depth also covers every cut-component bone vertex -> it may exceed
+        # the per-site ray maximum but never fall below it; classify on the larger value (fail closed).
+        if max_d < exp_max_d - 1e-12:
             raise BoneReductionStepError("qc_result.max_bone_reduction_depth_mm: inconsistent with site_metrics")
         cls_min_w = exp_min_w
         cls_min_m = exp_min_m_capped
         cls_min_h = exp_min_h
-        cls_max_d = exp_max_d
+        cls_max_d = max(max_d, exp_max_d)
         if n_vitals > 0:
             assert min_v is not None
             exp_min_v = min(v_clrs)

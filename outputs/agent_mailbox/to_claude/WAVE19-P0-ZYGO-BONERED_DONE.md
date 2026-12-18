@@ -1,0 +1,24 @@
+# WAVE19-P0-ZYGO-BONERED DONE — GULTRA3 batch-2 `Z-1` (P0), `BR-2` (P0), `BR-1` (P1)
+- STATUS: PASS on `team/WAVE19-P0-ZYGO-BONERED` (base `main @ e754939a`). No edits to `tests/contracts/`. No new features. No clinical, F06 or PHI gate weakened. Python 3.9 AST clean.
+- FILES: `ivn/zygomatic_anchorage_qc.py`, `ivn/bone_reduction_qc.py`, `slicer/ImplantVN/ImplantVNLib/logic/bone_reduction_step.py`, `tests/test_wave19_p0_zygomatic_and_bone_reduction.py`, this DONE file.
+- Z-1: `apical_bone_engagement_mm` is now the most-apical contiguous full-circumference enclosed interval, taken only inside the most-apical axis bone segment.
+  - If that segment has no enclosure, the value is 0.0. It never falls back to coronal alveolar bone. `axis_bone_engagement_mm` (total bone on the axis) is unchanged.
+  - On the 2-box maxilla+zygoma mesh the value goes from 15.5 PASS to 0.5 FAIL `APICAL_ANCHORAGE_INSUFFICIENT`.
+- BR-2: the vital hazard cylinder now runs from the cut plane down to the TRUE planned apex (length `L + max(0, -n·(platform - p_anchor))`), covering the implant body plus the osteotomy channel above a subcrestal platform.
+  - A coronal platform keeps the plane-seated cylinder, so the result is never less conservative than before. Projected (u, v) is used only for the plateau and ray lookups.
+  - Subcrestal z=9 goes from +2.0 PASS to -1.0 FAIL.
+- BR-1: `max_bone_reduction_depth_mm = max(site rays, max n·(v - p_anchor) over all vertices of every component the plane cuts)`. Per-site values are unchanged.
+  - The core `validate()` and the step wrapper accept an aggregate at or above the per-site max and classify on the larger value. An aggregate below the site max is still rejected.
+  - Peak between sites goes from 2.0 PASS to 18.0 FAIL.
+- BSR_READ: `/Users/dinhphuhuy/Desktop/blue/x/kb/K5_sinus_graft_bone_dossier.md:69-70` (`BSP.exe!0x1405e6e80` Implant Validation "Nerve - minimum distance"; `BSP.exe!0x1405eb930` "Nerve distance violation"). `/Users/dinhphuhuy/Desktop/blue/x/tech/functions.sqlite` `BlueSkyPlan.exe_7427C8405226/1405eb930.c` (case 8 "Implant is too close to a nerve %1.": the check runs on the placed implant pose, not on a projected pose).
+- OSS_READ: `opensource/dentistry-implant-planner/dentistry/plan_metrics.py` (`canal_clearance`/`structure_clearance`: exact clearance from the true platform-to-apex implant solid), `opensource/dentistry-implant-planner/dentistry/plan_geometry.py` (`implant_frame`, `segment_segment_distance`).
+- BSR_VS_OSS: BSR and OSS both measure nerve distance from the implant at its planned pose. We keep the existing exact flat-cylinder-to-segment SDF and fix only the pose/extent (true apex plus osteotomy channel). Z-1 and BR-1 are QC-definition fixes with no BSR counterpart; they take the conservative reading recommended by the audit.
+- GENERALIZATION: 11 new tests, each at identity plus 10 random `SE(3)` poses with ~1000 mm translations (drift < 1e-11).
+  - Z-1: 0.5 mm FAIL; 12 mm control PASS; single block unchanged (14 mm); through-and-through `[30,40]`, L=42 → 10 mm with a 2 mm protrusion FAIL; unenclosed apical zygoma → 0.0 (no fallback); no bone → 0.0.
+  - BR-2: on-plane 2.0 PASS; subcrestal -1.0 FAIL; 1 mm subcrestal 1.0 FAIL; coronal z=14 → 2.0, not 4.0. BR-1: 18.0 FAIL; flat ridge and an uncut extra component unchanged (2.0); forged aggregate below the site max rejected in core and step.
+- PYTEST: `.venv` 3.14.6 `-n 1` (new + `test_*zygomatic*` + `test_*bone_reduction*`): **124 passed, 0 failed**. Headless `PythonSlicer` 3.9.10 (no `-n`): **146 passed, 0 failed** (the new file matches both globs, so it is collected 3x).
+- REAL_CASES: `IMPLANTVN_DEMO_BUNDLE_DIR=.../outputs/demo_bundles`, `ivn.__file__` points at this worktree, `test_real_lower_and_real_upper_bone_reduction_smoke` PASS in both runtimes.
+  - `real_lower` max depth 7.0721 → 11.2709 (site ray 7.0721), status FAIL unchanged (width, margin, RBH). `real_upper` 2.4275 → 5.1812, status PASS unchanged. Vital clearance 3.5 in both (on-plane sites).
+  - Local technical verification only. No clinical or workstation sign-off.
+- OPEN: BR-1 assumes the bone mesh is a cropped alveolar ROI (the plateau slice and the half-space vital check already assume this). An uncropped mandible with the ramus would report large depths and fail closed.
+  - Z-1 on noisy segmentations with internal voids splits the apical segment and fails closed. HZ-a/b/c remain out of scope.

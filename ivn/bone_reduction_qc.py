@@ -914,12 +914,15 @@ class BoneReductionQC:
                 raise BoneReductionQCError("min_buccolingual_wall_margin_mm does not match site_metrics")
             if abs(min_h - exp_min_h) > 1e-12:
                 raise BoneReductionQCError("min_residual_bone_height_mm does not match site_metrics")
-            if abs(max_d - exp_max_d) > 1e-12:
+            # Wave19 P1 BR-1: the aggregate also covers every cut-component bone vertex, so it may
+            # exceed the per-site ray maximum but can NEVER be below it.  Classification uses the
+            # (larger) reported aggregate, so this lower-bound check stays fail-closed.
+            if max_d < exp_max_d - 1e-12:
                 raise BoneReductionQCError("max_bone_reduction_depth_mm does not match site_metrics")
             cls_min_w = exp_min_w
             cls_min_m = exp_min_m_capped
             cls_min_h = exp_min_h
-            cls_max_d = exp_max_d
+            cls_max_d = max(max_d, exp_max_d)
             if n_vitals > 0:
                 exp_min_v = min(float(s.vital_structure_clearance_mm) for s in site_items if s.vital_structure_clearance_mm is not None)
                 assert min_v is not None
@@ -1637,6 +1640,40 @@ def _site_vertical_bone_depths(
     return max(0.0, residual_height), max(0.0, reduction_depth)
 
 
+def _cut_component_max_reduction_depth(
+    v_rel_plane: np.ndarray,
+    faces: np.ndarray,
+    n_hat: np.ndarray,
+    *,
+    plane_tol: float,
+) -> float:
+    """Wave19 P1 BR-1: ``max(0, max_v n_hat . (v - p_anchor))`` over all vertices of every
+    edge-connected bone component that the reduction plane actually cuts (vertices strictly on
+    both sides beyond ``plane_tol``).  Components entirely apical to the plane contribute 0.
+
+    The bone mesh is assumed to be the cropped alveolar ROI (as for the plateau slice and the
+    half-space vital-structure check): all bone of a cut component coronal to the plane is excised.
+    """
+    if faces.shape[0] == 0:
+        return 0.0
+    h_all = v_rel_plane @ n_hat
+    h_tri = h_all[faces]
+    f_hmax = h_tri.max(axis=1)
+    f_hmin = h_tri.min(axis=1)
+    n_comp, lab = _face_labels(_build_edge_table(faces, int(v_rel_plane.shape[0])))
+    c_hmax = np.full(n_comp, -np.inf, dtype=np.float64)
+    c_hmin = np.full(n_comp, np.inf, dtype=np.float64)
+    np.maximum.at(c_hmax, lab, f_hmax)
+    np.minimum.at(c_hmin, lab, f_hmin)
+    cut = (c_hmax > plane_tol) & (c_hmin < -plane_tol)
+    if not bool(np.any(cut)):
+        return 0.0
+    depth = float(np.max(c_hmax[cut]))
+    if not math.isfinite(depth):
+        raise BoneReductionQCError("non-finite cut-component reduction depth")
+    return max(0.0, depth)
+
+
 def _seg_to_seg_distance_3d(
     p0: np.ndarray,
     p1: np.ndarray,
@@ -1912,8 +1949,24 @@ def _compute_vital_structure_clearances(
     vital_structures: Sequence[VitalStructurePolylineSpec],
     anchor: np.ndarray,
     n_hat: np.ndarray,
+    site_subcrestal_depth_mm: Optional[Sequence[float]] = None,
 ) -> List[Optional[float]]:
-    """Compute exact continuous flat-capped implant-cylinder to vital-polyline clearance per site in mm."""
+    """Compute exact continuous flat-capped implant-cylinder to vital-polyline clearance per site in mm.
+
+    Wave19 P0 BR-2: the hazard cylinder for each site spans from the cut plane down to the TRUE
+    planned apex.  ``site_subcrestal_depth_mm[i] = max(0, -n_hat . (platform - p_anchor))`` extends
+    the cylinder apically by the planned subcrestal depth, so a platform planned 3 mm below the cut
+    plane is evaluated with its true apex (and the osteotomy channel above it) instead of being
+    silently lifted onto the plane.  A platform coronal to the plane keeps the plane-seated
+    cylinder (deeper apex than the literal coronal platform), which can never be less conservative.
+    """
+    depths = (
+        [0.0 for _ in sites_sorted]
+        if site_subcrestal_depth_mm is None
+        else [float(d) for d in site_subcrestal_depth_mm]
+    )
+    if len(depths) != len(sites_sorted) or any((not math.isfinite(d)) or d < 0.0 for d in depths):
+        raise BoneReductionQCError("invalid site subcrestal depth vector")
     if not vital_structures:
         return [None for _ in sites_sorted]
 
@@ -1931,15 +1984,16 @@ def _compute_vital_structure_clearances(
             vital_segs.append((pts_rel[k], pts_rel[k + 1], vs.safety_radius_mm))
 
     out: List[Optional[float]] = []
-    for site, p_top_rel in zip(sites_sorted, site_on_plane_rel):
+    for site, p_top_rel, sub_d in zip(sites_sorted, site_on_plane_rel, depths):
         r_imp = 0.5 * site.planned_implant_diameter_mm
+        hazard_len = site.planned_implant_length_mm + sub_d
         best_clr = global_plane_min_clr
         for a_seg, b_seg, rad in vital_segs:
             d_seg = (
                 _flat_cylinder_to_segment_signed_distance_3d(
                     p_top_rel,
                     n_hat,
-                    site.planned_implant_length_mm,
+                    hazard_len,
                     r_imp,
                     a_seg,
                     b_seg,
@@ -2089,11 +2143,19 @@ def evaluate_bone_reduction_qc(
 
     site_on_plane_rel: List[np.ndarray] = []
     site_uv_list: List[Tuple[float, float]] = []
+    site_subcrestal_depth: List[float] = []
     for s_obj in sites_sorted:
         p_rel = np.asarray(s_obj.platform_lps, dtype=np.float64) - p_anchor
-        p_plane_rel = p_rel - float(np.dot(p_rel, n_hat)) * n_hat
+        h_platform = float(np.dot(p_rel, n_hat))
+        p_plane_rel = p_rel - h_platform * n_hat
         site_on_plane_rel.append(p_plane_rel)
+        # Projected (u, v) is used ONLY for the plateau cross-section / vertical ray lookups.
         site_uv_list.append((float(np.dot(p_plane_rel, e_u)), float(np.dot(p_plane_rel, e_v))))
+        # Wave19 P0 BR-2: keep the true planned subcrestal depth for the vital hazard cylinder
+        # (|h| within the float64 coplanarity tolerance is treated as on-plane roundoff).
+        if not math.isfinite(h_platform):
+            raise BoneReductionQCError("non-finite site platform plane offset")
+        site_subcrestal_depth.append(-h_platform if h_platform < -plane_tol else 0.0)
     try:
         sliced = _slice_closed_mesh_by_plane(v_rel_plane, f_topo, e_u, e_v, n_hat, plane_tol=plane_tol)
     except _MeshTopologyInvalidSignal:
@@ -2148,7 +2210,9 @@ def evaluate_bone_reduction_qc(
         )
 
     loops, plateau_area = sliced
-    vital_clrs = _compute_vital_structure_clearances(sites_sorted, site_on_plane_rel, validated_vitals, p_anchor, n_hat)
+    vital_clrs = _compute_vital_structure_clearances(
+        sites_sorted, site_on_plane_rel, validated_vitals, p_anchor, n_hat, site_subcrestal_depth
+    )
 
     site_metrics_list: List[SiteReductionMetrics] = []
     for s_obj, s_uv, bl_uv, v_clr in zip(sites_sorted, site_uv_list, site_bl_uv, vital_clrs):
@@ -2175,7 +2239,12 @@ def evaluate_bone_reduction_qc(
     min_w = min(s.plateau_width_mm for s in site_metrics_tup)
     min_m = min(s.buccolingual_wall_margin_mm for s in site_metrics_tup)
     min_h = min(s.residual_bone_height_mm for s in site_metrics_tup)
-    max_d = max(s.bone_reduction_depth_mm for s in site_metrics_tup)
+    # Wave19 P1 BR-1: the excised depth is the max over the site rays AND every vertex of each bone
+    # component the plane cuts, so a bony peak removed between sites is never under-reported.
+    max_d = max(
+        max(s.bone_reduction_depth_mm for s in site_metrics_tup),
+        _cut_component_max_reduction_depth(v_rel_plane, f_topo, n_hat, plane_tol=plane_tol),
+    )
     min_v: Optional[float] = (
         min(float(s.vital_structure_clearance_mm) for s in site_metrics_tup if s.vital_structure_clearance_mm is not None)
         if validated_vitals

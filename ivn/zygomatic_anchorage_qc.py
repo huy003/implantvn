@@ -2455,7 +2455,13 @@ def _compute_bone_engagement_and_protrusion(
     bone_bvh: TriangleBVH,
     bone_tri_local: np.ndarray,
 ) -> Tuple[bool, float, float, float]:
-    """Compute exact (has_bone_intersection, apical_bone_engagement_mm, axis_bone_engagement_mm, apical_cortex_protrusion_mm)."""
+    """Compute exact (has_bone_intersection, apical_bone_engagement_mm, axis_bone_engagement_mm, apical_cortex_protrusion_mm).
+
+    ``axis_bone_engagement_mm`` is the total axis length inside bone over [0, L].
+    ``apical_bone_engagement_mm`` is the length of the most-apical contiguous full-circumference
+    enclosed interval inside the most-apical axis bone segment (Wave19 P0 Z-1); coronal
+    alveolar bone separated by a sinus/air gap never counts as apical anchorage.
+    """
     p0 = np.asarray(spec_d["platform_lps"], dtype=np.float64)
     u = np.asarray(_safe_unit_vec3(spec_d["axis_coronal_to_apical_lps"], "axis"), dtype=np.float64)
     L = float(spec_d["length_mm"])
@@ -2528,8 +2534,21 @@ def _compute_bone_engagement_and_protrusion(
         if ivs:
             removed_intervals.extend(ivs)
 
-    enclosed_intervals = _subtract_intervals(axis_intervals, removed_intervals, eps=1e-12)
-    apical_eng = math.fsum(b - a for a, b in enclosed_intervals)
+    # Wave19 P0 Z-1: apical anchorage is ONLY the most-apical contiguous enclosed bone interval.
+    # A real CBCT segmentation is one maxillo-zygomatic mesh (alveolar crest + sinus void + zygoma),
+    # so summing every enclosed interval over [0, L] counted coronal alveolar bone as "apical"
+    # zygomatic anchorage (0.5 mm zygoma + 15 mm crest -> 15.5 mm false PASS).  The apical bone
+    # segment is the most-apical axis/bone interval (axis_intervals are merged, disjoint and
+    # sorted); only full-circumference enclosure inside THAT segment may count, and only its
+    # most-apical contiguous piece.  If the apical segment has no enclosed piece the result is
+    # 0.0 (fail closed) -- we never fall back to a more coronal (alveolar) segment.
+    apical_seg_a, apical_seg_b = axis_intervals[-1]
+    enclosed_intervals = _subtract_intervals([(apical_seg_a, apical_seg_b)], removed_intervals, eps=1e-12)
+    if enclosed_intervals:
+        ap_a, ap_b = max(enclosed_intervals, key=lambda iv: iv[1])
+        apical_eng = max(0.0, ap_b - ap_a)
+    else:
+        apical_eng = 0.0
     apical_eng = min(apical_eng, axis_eng)
 
     # 3. Exact apical cortex protrusion past the most-apical engaged implant-body exit cortex
