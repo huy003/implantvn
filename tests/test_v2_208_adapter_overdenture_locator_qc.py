@@ -779,16 +779,78 @@ def test_14_se3_invariance_with_explicit_frame():
 # ---------------------------------------------------------------------------
 
 
-def test_15_upstream_exception_wrapping_no_open_hemisphere_and_zero_echo():
-    # Antipodal axes -> upstream NO_OPEN_HEMISPHERE_PATH wrapped into static OverdentureLocatorStepError
-    antipodal = [
-        (43, _make_pose((-11.0, -5.0, 0.0), (0.0, 0.0, -1.0))),
+def test_15_upstream_exception_wrapping_coronal_gate_and_hostile_pose():
+    # P2-1: All-inverted coronal axes (convention error) and horizontal axes MUST fail closed
+    inverted_mandible = [
+        (43, _make_pose((-11.0, -5.0, 0.0), (0.0, 0.0, 1.0))),
         (33, _make_pose((11.0, -5.0, 0.0), (0.0, 0.0, 1.0))),
     ]
+    with pytest.raises(ovd_step.OverdentureLocatorStepError) as exc_inv:
+        ovd_step.evaluate_multi_implant_overdenture_locator_qc(
+            inverted_mandible,
+            measured_cuff_heights_mm={43: 2.0, 33: 2.0},
+            measured_opposing_occlusal_plane_offset_mm=10.5,
+            measured_available_flange_half_width_mm=5.5,
+            anterior_dir_lps=(0.0, -1.0, 0.0),
+            occlusal_normal_lps=(0.0, 0.0, 1.0),
+        )
+    assert str(exc_inv.value) == "overdenture_locator_qc: AXIS_NOT_CORONAL"
+    assert exc_inv.value.__cause__ is None
+
+    inverted_maxilla = [
+        (13, _make_pose((-11.0, -5.0, 20.0), (0.0, 0.0, -1.0))),
+        (23, _make_pose((11.0, -5.0, 20.0), (0.0, 0.0, -1.0))),
+    ]
+    with pytest.raises(ovd_step.OverdentureLocatorStepError) as exc_max:
+        ovd_step.evaluate_multi_implant_overdenture_locator_qc(inverted_maxilla)
+    assert str(exc_max.value) == "overdenture_locator_qc: AXIS_NOT_CORONAL"
+    assert exc_max.value.__cause__ is None
+
+    horizontal = [
+        (43, _make_pose((-11.0, -5.0, 0.0), (1.0, 0.0, 0.0))),
+        (33, _make_pose((11.0, -5.0, 0.0), (0.0, 0.0, -1.0))),
+    ]
+    with pytest.raises(ovd_step.OverdentureLocatorStepError) as exc_horiz:
+        ovd_step.evaluate_multi_implant_overdenture_locator_qc(horizontal)
+    assert str(exc_horiz.value) == "overdenture_locator_qc: AXIS_NOT_CORONAL"
+    assert exc_horiz.value.__cause__ is None
+
+    # Near-equatorial antipodal axes (dot > 0 but sum norm <= 1e-12) -> upstream NO_OPEN_HEMISPHERE_PATH
+    near_antipodal = [
+        (43, _make_pose((-11.0, -5.0, 0.0), (1.0, 0.0, -1e-13))),
+        (33, _make_pose((11.0, -5.0, 0.0), (-1.0, 0.0, -1e-13))),
+    ]
     with pytest.raises(ovd_step.OverdentureLocatorStepError) as exc_info:
-        ovd_step.evaluate_multi_implant_overdenture_locator_qc(antipodal)
+        ovd_step.evaluate_multi_implant_overdenture_locator_qc(near_antipodal)
     assert str(exc_info.value) == "overdenture_locator_qc: NO_OPEN_HEMISPHERE_PATH"
     assert exc_info.value.__cause__ is None
+
+    # P3-2: Hostile pose/wrapper property raising arbitrary exception -> zero-echo INVALID_SITE_ENTRY
+    class _HostilePose:
+        @property
+        def platform_lps(self):
+            raise ZeroDivisionError("SECRET_HOSTILE_POSE_208")
+
+        @property
+        def axis_lps(self):
+            return (0.0, 0.0, -1.0)
+
+    with pytest.raises(ovd_step.OverdentureLocatorStepError) as exc_pose:
+        ovd_step.evaluate_multi_implant_overdenture_locator_qc([(43, _HostilePose())])
+    assert str(exc_pose.value) == "sites: INVALID_SITE_ENTRY"
+    assert "SECRET_HOSTILE_POSE_208" not in str(exc_pose.value)
+    assert exc_pose.value.__cause__ is None
+
+    class _HostileEntry:
+        @property
+        def pose(self):
+            raise RuntimeError("SECRET_HOSTILE_WRAPPER_208")
+
+    with pytest.raises(ovd_step.OverdentureLocatorStepError) as exc_entry:
+        ovd_step.evaluate_multi_implant_overdenture_locator_qc([_HostileEntry()])
+    assert str(exc_entry.value) == "sites: INVALID_SITE_ENTRY"
+    assert "SECRET_HOSTILE_WRAPPER_208" not in str(exc_entry.value)
+    assert exc_entry.value.__cause__ is None
 
     # DICOM geometry key & HU token in case_tag rejected with zero echo (X-2)
     for bad_tag in ("ImagePositionPatient", "850 HU"):
@@ -962,21 +1024,28 @@ def test_19_ast_py39_zero_re_zero_numpy_and_x3_no_duplicate_globals():
         sys.modules.pop(probe_name, None)
 
 
-def test_20_standalone_importlib_load_and_monkeypatch_resilience(monkeypatch):
+def test_20_standalone_unregistered_load_preset_immutability_and_monkeypatch_resilience(monkeypatch):
     step_path = (
         _REPO_ROOT / "slicer" / "ImplantVN" / "ImplantVNLib" / "logic" / "overdenture_locator_step.py"
     )
-    spec = importlib.util.spec_from_file_location("_standalone_ovd_step_208", step_path)
+    # P1-1: Standalone spec_from_file_location WITHOUT sys.modules registration (mirrors test_v2_148:79-82)
+    unreg_name = "_standalone_unregistered_ovd_step_208"
+    assert unreg_name not in sys.modules
+    spec = importlib.util.spec_from_file_location(unreg_name, step_path)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
-    sys.modules["_standalone_ovd_step_208"] = mod
-    try:
-        spec.loader.exec_module(mod)
-        loaded = mod.load_overdenture_locator_qc_preset()
-        assert loaded.preset_source == "ivn_estimated_no_bsr_formula"
-        assert "evaluate_multi_implant_overdenture_locator_qc" in mod.__all__
-    finally:
-        sys.modules.pop("_standalone_ovd_step_208", None)
+    spec.loader.exec_module(mod)
+    assert unreg_name not in sys.modules
+    loaded = mod.load_overdenture_locator_qc_preset()
+    loaded2 = mod.load_overdenture_locator_qc_preset()
+    assert loaded.preset_source == "ivn_estimated_no_bsr_formula"
+    assert loaded == loaded2
+    assert "OverdentureLocatorQCPreset(" in repr(loaded)
+    assert "evaluate_multi_implant_overdenture_locator_qc" in mod.__all__
+    with pytest.raises(AttributeError):
+        loaded.preset_id = "tampered"  # type: ignore[misc]
+    with pytest.raises(AttributeError):
+        del loaded.preset_id  # type: ignore[misc]
 
     # Post-import monkeypatching cannot weaken loader, adapter, diagnostics, or PHI guard
     import ivn.overdenture_locator_qc as ovd_core_mod

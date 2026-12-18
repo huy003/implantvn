@@ -1140,7 +1140,6 @@ def overdenture_locator_diagnostics(
 # =============================================================================
 
 from collections.abc import Iterable as _a208_Iterable, Mapping as _a208_Mapping  # noqa: E402
-from dataclasses import dataclass as _a208_dataclass  # noqa: E402
 import os as _a208_os  # noqa: E402
 from pathlib import Path as _a208_Path  # noqa: E402
 import stat as _a208_stat  # noqa: E402
@@ -1255,26 +1254,92 @@ __all__ = [
 ]
 
 
-@_a208_dataclass(frozen=True)
 class OverdentureLocatorQCPreset:
-    """Validated chairside preset for removable overdenture Locator attachment QC."""
+    """Validated immutable chairside preset for removable overdenture Locator attachment QC."""
 
-    schema_version: int
-    preset_id: str
-    preset_source: str
-    thresholds: _THR_CLS
-    attachment_kind: str
-    assumed_cuff_height_mm: float
-    housing_height_mm: float
-    housing_outer_radius_mm: float
-    assumed_opposing_occlusal_plane_offset_mm: float
-    assumed_available_flange_half_width_mm: float
-    disclaimer_vi: str
-    frame: str = "CBCT_LPS"
-    units: str = "mm"
-    evidence_tier: str = "ESTIMATED"
-    review_mode: str = "draft_ai"
-    requires_doctor_confirmation: bool = True
+    __slots__ = (
+        "schema_version",
+        "preset_id",
+        "preset_source",
+        "thresholds",
+        "attachment_kind",
+        "assumed_cuff_height_mm",
+        "housing_height_mm",
+        "housing_outer_radius_mm",
+        "assumed_opposing_occlusal_plane_offset_mm",
+        "assumed_available_flange_half_width_mm",
+        "disclaimer_vi",
+        "frame",
+        "units",
+        "evidence_tier",
+        "review_mode",
+        "requires_doctor_confirmation",
+    )
+
+    def __init__(
+        self,
+        schema_version: int,
+        preset_id: str,
+        preset_source: str,
+        thresholds: _THR_CLS,
+        attachment_kind: str,
+        assumed_cuff_height_mm: float,
+        housing_height_mm: float,
+        housing_outer_radius_mm: float,
+        assumed_opposing_occlusal_plane_offset_mm: float,
+        assumed_available_flange_half_width_mm: float,
+        disclaimer_vi: str,
+        frame: str = "CBCT_LPS",
+        units: str = "mm",
+        evidence_tier: str = "ESTIMATED",
+        review_mode: str = "draft_ai",
+        requires_doctor_confirmation: bool = True,
+    ) -> None:
+        _set = object.__setattr__
+        _set(self, "schema_version", schema_version)
+        _set(self, "preset_id", preset_id)
+        _set(self, "preset_source", preset_source)
+        _set(self, "thresholds", thresholds)
+        _set(self, "attachment_kind", attachment_kind)
+        _set(self, "assumed_cuff_height_mm", assumed_cuff_height_mm)
+        _set(self, "housing_height_mm", housing_height_mm)
+        _set(self, "housing_outer_radius_mm", housing_outer_radius_mm)
+        _set(
+            self,
+            "assumed_opposing_occlusal_plane_offset_mm",
+            assumed_opposing_occlusal_plane_offset_mm,
+        )
+        _set(
+            self,
+            "assumed_available_flange_half_width_mm",
+            assumed_available_flange_half_width_mm,
+        )
+        _set(self, "disclaimer_vi", disclaimer_vi)
+        _set(self, "frame", frame)
+        _set(self, "units", units)
+        _set(self, "evidence_tier", evidence_tier)
+        _set(self, "review_mode", review_mode)
+        _set(self, "requires_doctor_confirmation", requires_doctor_confirmation)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        raise AttributeError("OverdentureLocatorQCPreset is immutable")
+
+    def __delattr__(self, name: str) -> None:
+        raise AttributeError("OverdentureLocatorQCPreset is immutable")
+
+    def _a208_as_tuple(self) -> Tuple[Any, ...]:
+        return tuple(object.__getattribute__(self, f) for f in self.__slots__)
+
+    def __eq__(self, other: object) -> bool:
+        if type(other) is not OverdentureLocatorQCPreset:
+            return NotImplemented
+        return self._a208_as_tuple() == other._a208_as_tuple()
+
+    def __repr__(self) -> str:
+        parts = ", ".join(
+            f"{f}={object.__getattribute__(self, f)!r}" for f in self.__slots__
+        )
+        return f"OverdentureLocatorQCPreset({parts})"
 
 
 def _a208_is_ascii_alnum(ch: str) -> bool:
@@ -1814,28 +1879,33 @@ def _a208_normalize_dir(
 
 
 def _a208_extract_site_entry(entry: Any) -> Tuple[Any, Any]:
-    if type(entry) in (tuple, list):
-        if len(entry) != 2:
+    try:
+        if type(entry) in (tuple, list):
+            if len(entry) != 2:
+                raise OverdentureLocatorStepError("sites: INVALID_SITE_ENTRY")
+            raw_id, pose = entry[0], entry[1]
+        elif (
+            entry is not None
+            and getattr(entry, "pose", _a208_MISSING_SENTINEL) is not _a208_MISSING_SENTINEL
+        ):
+            raw_id = getattr(entry, "fdi", _a208_MISSING_SENTINEL)
+            if raw_id is _a208_MISSING_SENTINEL or raw_id is None:
+                raw_id = getattr(entry, "site_id", _a208_MISSING_SENTINEL)
+            pose = getattr(entry, "pose")
+        elif (
+            entry is not None
+            and getattr(entry, "platform_lps", _a208_MISSING_SENTINEL) is not _a208_MISSING_SENTINEL
+        ):
+            raw_id = getattr(entry, "fdi", _a208_MISSING_SENTINEL)
+            if raw_id is _a208_MISSING_SENTINEL or raw_id is None:
+                raw_id = getattr(entry, "site_id", _a208_MISSING_SENTINEL)
+            pose = entry
+        else:
             raise OverdentureLocatorStepError("sites: INVALID_SITE_ENTRY")
-        raw_id, pose = entry[0], entry[1]
-    elif (
-        entry is not None
-        and getattr(entry, "pose", _a208_MISSING_SENTINEL) is not _a208_MISSING_SENTINEL
-    ):
-        raw_id = getattr(entry, "fdi", _a208_MISSING_SENTINEL)
-        if raw_id is _a208_MISSING_SENTINEL or raw_id is None:
-            raw_id = getattr(entry, "site_id", _a208_MISSING_SENTINEL)
-        pose = getattr(entry, "pose")
-    elif (
-        entry is not None
-        and getattr(entry, "platform_lps", _a208_MISSING_SENTINEL) is not _a208_MISSING_SENTINEL
-    ):
-        raw_id = getattr(entry, "fdi", _a208_MISSING_SENTINEL)
-        if raw_id is _a208_MISSING_SENTINEL or raw_id is None:
-            raw_id = getattr(entry, "site_id", _a208_MISSING_SENTINEL)
-        pose = entry
-    else:
-        raise OverdentureLocatorStepError("sites: INVALID_SITE_ENTRY")
+    except OverdentureLocatorStepError:
+        raise
+    except Exception:
+        raise OverdentureLocatorStepError("sites: INVALID_SITE_ENTRY") from None
 
     if raw_id is _a208_MISSING_SENTINEL or pose is None:
         raise OverdentureLocatorStepError("sites: INVALID_SITE_ENTRY")
@@ -2155,12 +2225,13 @@ def evaluate_multi_implant_overdenture_locator_qc(
             raise OverdentureLocatorStepError("sites: DUPLICATE_SITE_ID")
         seen_site_keys.add(ck)
 
-        plat = _a208_coerce_vec3(
-            getattr(pose, "platform_lps", None), "pose.platform_lps", max_abs=_MAX_COORD_MM
-        )
-        axis_raw = _a208_coerce_vec3(
-            getattr(pose, "axis_lps", None), "pose.axis_lps", max_abs=None
-        )
+        try:
+            raw_plat = getattr(pose, "platform_lps", None)
+            raw_axis = getattr(pose, "axis_lps", None)
+        except Exception:
+            raise OverdentureLocatorStepError("sites: INVALID_SITE_ENTRY") from None
+        plat = _a208_coerce_vec3(raw_plat, "pose.platform_lps", max_abs=_MAX_COORD_MM)
+        axis_raw = _a208_coerce_vec3(raw_axis, "pose.axis_lps", max_abs=None)
         axis_unit = _a208_normalize_dir(axis_raw, "pose.axis_lps")
         # EditPose / ImplantPlan axis_lps points platform -> apex; negate to apical -> coronal.
         u_coronal = (
@@ -2261,6 +2332,11 @@ def evaluate_multi_implant_overdenture_locator_qc(
         raise OverdentureLocatorStepError("arch_frame: COLLINEAR_BASIS_VECTORS")
     e_lat = _safe_unit3(lat_raw, "arch_frame")
     e_ant = _safe_unit3(_cross3(e_lat, e_occ), "arch_frame")
+
+    # P2-1: Fail closed if any negated site axis fails to point coronally along +e_occ.
+    for rec in ordered_sites:
+        if _dot3(rec["axis_coronal_lps"], e_occ) <= 0.0:
+            raise OverdentureLocatorStepError("overdenture_locator_qc: AXIS_NOT_CORONAL") from None
 
     # Build upstream specs & evaluate (X-4: wrap all upstream errors into static codes).
     try:
