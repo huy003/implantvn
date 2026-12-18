@@ -113,6 +113,7 @@ class ProstheticPanel:
         self.backend_combo: Any = None
         self.margin_preview_btn: Any = None
         self.margin_preview_label: Any = None
+        self.print_label: Any = None
         self.status_label: Any = None
         self.report_text: Any = None
         self._nodes: List[Any] = []
@@ -354,20 +355,44 @@ class ProstheticPanel:
         try:
             model = future.result()
             self._publish_draft("PrintModel", model.vertices_lps, model.faces, (0.35, 0.76, 0.94))
+            qc = getattr(model, "readiness_qc", None)
+            qc_status = qc.overall_status if qc is not None else "UNKNOWN"
+            failed_checks = tuple(qc.failed_checks) if qc is not None else ()
+            preset_source = getattr(model, "readiness_preset_source", None) or "unknown"
+            node = self._draft_nodes.get("PrintModel")
+            if node is not None and getattr(node, "SetAttribute", None) is not None:
+                node.SetAttribute("ImplantVN.PrintReadinessStatus", str(qc_status))
+                node.SetAttribute("ImplantVN.PresetSource", str(preset_source))
         except Exception as exc:
             self._drop_print()
             self._show(f"Từ chối mẫu in · {exc}", _ERR_STYLE)
             return
         self.last_print = model
         t = model.topology
-        self.print_label.setText(
-            f"ESTIMATED · Euler {t.euler_characteristic} · {t.n_components} mảnh · "
-            f"{model.self_intersections} tự giao · {t.surface_area:.1f} mm² · {t.signed_volume:.1f} mm³. "
-            f"Thành yêu cầu {model.wall_mm:.2f} mm, nhỏ nhất lấy mẫu {model.min_wall_mm:.3f} mm. "
-            f"Lỗ thoát Ø{2*model.drain_radius_mm:.2f} mm. Đã bỏ {model.removed_scan_faces} mặt IOS, "
-            "chiếu mặt nhai và lấp vùng lẹm. Chỉ xem nháp.")
-        warning = "Thành lấy mẫu mỏng hơn yêu cầu. " if model.min_wall_mm < model.wall_mm else ""
-        self._show(warning + "Mẫu in · ESTIMATED · cần bác sĩ xác nhận.", _WARN_STYLE)
+        qc_detail = f" (lỗi: {', '.join(failed_checks)})" if failed_checks else ""
+        qc_summary = (
+            f" QC in rỗng: {qc_status}{qc_detail} · "
+            f"nguồn {preset_source} · cần bác sĩ xác nhận={bool(model.requires_doctor_confirmation)}."
+        )
+        if self.print_label is not None:
+            self.print_label.setText(
+                f"ESTIMATED · Euler {t.euler_characteristic} · {t.n_components} mảnh · "
+                f"{model.self_intersections} tự giao · {t.surface_area:.1f} mm² · {t.signed_volume:.1f} mm³. "
+                f"Thành yêu cầu {model.wall_mm:.2f} mm, nhỏ nhất lấy mẫu {model.min_wall_mm:.3f} mm. "
+                f"Lỗ thoát Ø{2*model.drain_radius_mm:.2f} mm. Đã bỏ {model.removed_scan_faces} mặt IOS, "
+                "chiếu mặt nhai và lấp vùng lẹm. Chỉ xem nháp." + qc_summary
+            )
+        if qc_status != "PASS":
+            self._show(
+                f"QC mẫu in {qc_status}{qc_detail} · nguồn {preset_source} · ESTIMATED · chỉ xem nháp, cần bác sĩ xác nhận.",
+                _ERR_STYLE,
+            )
+        else:
+            warning = "Thành lấy mẫu mỏng hơn yêu cầu. " if model.min_wall_mm < model.wall_mm else ""
+            self._show(
+                warning + f"Mẫu in · QC {qc_status} · nguồn {preset_source} · ESTIMATED · cần bác sĩ xác nhận.",
+                _WARN_STYLE,
+            )
 
     def _remove_draft(self, key):
         node = self._draft_nodes.pop(key, None)

@@ -50,6 +50,11 @@ class PrintModel(CleanMesh):
     spacing_mm: float
     drain_radius_mm: float
     removed_scan_faces: int = 0
+    build_plate_normal_lps: Optional[Tuple[float, float, float]] = None
+    base_plane_point_lps: Optional[Tuple[float, float, float]] = None
+    drain_center_lps: Optional[Tuple[float, float, float]] = None
+    readiness_qc: Optional["HollowPrintReadinessQC"] = None
+    readiness_preset_source: Optional[str] = None
 
 
 def _number(value, label, *, allow_zero=False):
@@ -707,10 +712,19 @@ def _hollow(v, f, wall, base, iterations, fraction, up, removed, *, _bedges=None
     shell = mesh_offset.iso_surface(shell_phi, s, np.zeros(3))
     if shell.euler != 2:
         raise MeshError("Khoang rỗng không thông duy nhất với đế")
-    fixed = np.flatnonzero(shell.vertices[:, 2] <= shell.vertices[:, 2].min() + 1e-6 * s)
+    z_base_local = float(shell.vertices[:, 2].min())
+    fixed = np.flatnonzero(shell.vertices[:, 2] <= z_base_local + 1e-6 * s)
     local_to_lps = frame.copy()
     local_to_lps[:3, 3] = frames.apply(frame, origin)[0]
     frames.assert_rigid(local_to_lps)
+    n_plate = (float(frame[0, 2]), float(frame[1, 2]), float(frame[2, 2]))
+    drain_pt = tuple(
+        float(c)
+        for c in frames.apply(
+            local_to_lps,
+            np.array([[float(ic) * s, float(jc) * s, z_base_local]], dtype=np.float64),
+        )[0]
+    )
     mesh = _finish(shell.vertices, shell.faces, iterations, fraction, s/4, fixed=fixed, frame=local_to_lps)
     if mesh.topology.n_components != 1:
         raise MeshError("Mẫu in còn mảnh rời")
@@ -728,9 +742,20 @@ def _hollow(v, f, wall, base, iterations, fraction, up, removed, *, _bedges=None
     minimum = mesh_offset.min_unsigned_distance_to_mesh(v_metric, outside, v_metric[inside])
     if not np.isfinite(minimum) or minimum <= 0:
         raise MeshError("Không đo được bề dày")
-    return PrintModel(mesh.vertices_lps, mesh.faces, mesh.topology, mesh.self_intersections,
-                      wall_mm=wall, min_wall_mm=minimum, spacing_mm=s,
-                      drain_radius_mm=radius, removed_scan_faces=removed)
+    return PrintModel(
+        mesh.vertices_lps,
+        mesh.faces,
+        mesh.topology,
+        mesh.self_intersections,
+        wall_mm=wall,
+        min_wall_mm=minimum,
+        spacing_mm=s,
+        drain_radius_mm=radius,
+        removed_scan_faces=removed,
+        build_plate_normal_lps=n_plate,
+        base_plane_point_lps=drain_pt,
+        drain_center_lps=drain_pt,
+    )
 
 
 def hollow_print_model(vertices_lps, faces, *, wall_mm=None, base_offset_mm=4., smooth_iterations=0,
