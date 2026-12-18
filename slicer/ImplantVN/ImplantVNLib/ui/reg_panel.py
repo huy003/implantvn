@@ -1,6 +1,7 @@
 """Bước 4 trong Slicer: đặt cặp mốc, xem tư thế IOS và kiểm tra QC."""
 from __future__ import annotations
 
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import replace
 from functools import partial
 import logging
@@ -102,6 +103,11 @@ class RegistrationPanel:
         self._ext_selected_bite = None
         self._ext_node_observers = []
         self._bite_preview_nodes = []
+        self._auto_executor: Optional[ThreadPoolExecutor] = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="ivn-autoreg"
+        )
+        self._auto_gen: int = 0
+        self._auto_job: Optional[tuple[Future, tuple[Any, ...]]] = None
 
         self.widget = qt.QGroupBox("Khớp hàm IOS ↔ CBCT")
         layout = qt.QVBoxLayout(self.widget)
@@ -146,6 +152,11 @@ class RegistrationPanel:
         auto.clicked.connect(self._auto_propose)
         layout.addWidget(auto)
         self._auto_btn = auto
+        auto_cancel = qt.QPushButton("Hủy ghép tự động")
+        auto_cancel.clicked.connect(self.cancel_auto)
+        auto_cancel.setVisible(False)
+        layout.addWidget(auto_cancel)
+        self._auto_cancel_btn = auto_cancel
         self._auto_pose = None
         self._auto_done_for = None
         self.last_proposal = None
@@ -188,6 +199,11 @@ class RegistrationPanel:
         self._build_bite(layout)
         self._timer = _PoseTimer(self.widget)
         self._timer.timeout.connect(self._recheck_pose)
+        self._auto_timer = qt.QTimer(self.widget)
+        if hasattr(self._auto_timer, "setInterval"):
+            self._auto_timer.setInterval(80)
+        if hasattr(self._auto_timer, "timeout"):
+            self._auto_timer.timeout.connect(self._poll_auto_propose)
         try:
             self._preset = step.load_registration_preset()
             self._bite_preset = step.load_bite_preset()
@@ -559,6 +575,7 @@ class RegistrationPanel:
             self._tooth_count.blockSignals(False)
             if self._preset is not None:
                 self._status.setText("Chọn lưới IOS để bắt đầu.")
+            self._sync_ios_mesh_visibility()
         enabled = self._enabled()
         self.widget.setVisible(self.session.is_real_case())
         self.widget.setEnabled(enabled and self._preset is not None)
@@ -583,7 +600,111 @@ class RegistrationPanel:
         if not self._updating:
             self._display_pose(self._preview_pose if keep else None)
 
+    @property
+    def auto_busy(self) -> bool:
+        """True khi đề xuất ghép tự động IOS–CBCT đang chạy ở luồng nền."""
+        return getattr(self, "_auto_job", None) is not None
+
+    def _ensure_auto_executor(self) -> ThreadPoolExecutor:
+        executor = getattr(self, "_auto_executor", None)
+        if executor is None:
+            executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ivn-autoreg")
+            self._auto_executor = executor
+        return executor
+
+    def _sync_auto_controls(self) -> None:
+        busy = self.auto_busy
+        auto_btn = getattr(self, "_auto_btn", None)
+        if auto_btn is not None and hasattr(auto_btn, "setEnabled"):
+            auto_btn.setEnabled(not busy)
+        cancel_btn = getattr(self, "_auto_cancel_btn", None)
+        if cancel_btn is not None:
+            if hasattr(cancel_btn, "setVisible"):
+                cancel_btn.setVisible(busy)
+            if hasattr(cancel_btn, "setEnabled"):
+                cancel_btn.setEnabled(busy)
+
+    def _invalidate_auto_job(self) -> bool:
+        was_busy = getattr(self, "_auto_job", None) is not None
+        self._auto_gen = getattr(self, "_auto_gen", 0) + 1
+        job = getattr(self, "_auto_job", None)
+        self._auto_job = None
+        timer = getattr(self, "_auto_timer", None)
+        if timer is not None and hasattr(timer, "stop"):
+            timer.stop()
+        if job is not None:
+            try:
+                job[0].cancel()
+            except Exception:  # noqa: BLE001
+                pass
+        self._sync_auto_controls()
+        return was_busy
+
+    def cancel_auto(self, *_args: Any) -> None:
+        """Hủy đề xuất ghép tự động đang chạy bằng cách tăng bộ đếm thế hệ; không chạm ReviewGraph."""
+        was_busy = self._invalidate_auto_job()
+        if was_busy and not getattr(self, "_disposed", False):
+            status = getattr(self, "_status", None)
+            if status is not None and hasattr(status, "setText"):
+                status.setText("Đã hủy ghép tự động. Bấm 'Ghép tự động' hoặc đặt mốc để thử lại.")
+            shell_refresh = getattr(self, "_shell_refresh", None)
+            if callable(shell_refresh):
+                shell_refresh()
+
+    def _sync_ios_mesh_visibility(self, *, active_model: Any = None, active_index: Optional[int] = None) -> None:
+        """Ẩn các lưới IOS phụ chưa được chọn/chưa đăng ký để tránh hàm đối diện trôi lơ lửng trong 3D."""
+        session = getattr(self, "session", None)
+        refs = getattr(session, "demo_scene", None) if session is not None else None
+        nodes = getattr(refs, "mesh_nodes", None) or ()
+        if not nodes:
+            return
+        target = active_model
+        if target is None:
+            if active_index is not None and 0 <= active_index < len(nodes):
+                target = nodes[active_index]
+            elif getattr(self, "_model", None) is not None:
+                target = self._model
+            elif getattr(self, "_bundle", None) is not None and len(nodes) > 1:
+                try:
+                    idx = step.auto_mesh_index(self._bundle)
+                except Exception:  # noqa: BLE001
+                    idx = -1
+                if 0 <= idx < len(nodes):
+                    target = nodes[idx]
+        if target is None:
+            return
+        for node in nodes:
+            if node is None:
+                continue
+            if hasattr(node, "GetScene") and node.GetScene() is None:
+                continue
+            disp = node.GetDisplayNode() if hasattr(node, "GetDisplayNode") else None
+            if disp is None or not hasattr(disp, "SetVisibility"):
+                continue
+            if node is target:
+                disp.SetVisibility(True)
+            else:
+                has_tf = hasattr(node, "GetParentTransformNode") and node.GetParentTransformNode() is not None
+                if not has_tf:
+                    disp.SetVisibility(False)
+
+    def _set_model_mpr_contour(self, visible: bool, *, thickness: int = 2) -> None:
+        """Bật/tắt đường viền giao cắt 2D MPR (Red/Yellow/Green) cho lưới IOS đích."""
+        model = getattr(self, "_model", None)
+        if model is None:
+            return
+        if hasattr(model, "GetScene") and model.GetScene() is None:
+            return
+        disp = model.GetDisplayNode() if hasattr(model, "GetDisplayNode") else None
+        if disp is None:
+            return
+        if hasattr(disp, "SetSliceIntersectionVisibility"):
+            disp.SetSliceIntersectionVisibility(bool(visible))
+        if visible and hasattr(disp, "SetSliceIntersectionThickness"):
+            disp.SetSliceIntersectionThickness(int(thickness))
+
     def clear_scene(self, *_args: Any) -> None:
+        self._invalidate_auto_job()
         self._timer.stop()
         self._clear_bite_preview()
         self._reset_external_selectors()
@@ -619,6 +740,13 @@ class RegistrationPanel:
             return
         self._disposed = True
         self.clear_scene()
+        executor = getattr(self, "_auto_executor", None)
+        self._auto_executor = None
+        if executor is not None:
+            try:
+                executor.shutdown(wait=False)
+            except Exception:  # noqa: BLE001
+                pass
         for combo in (getattr(self, "_ext_reference_node", None), getattr(self, "_ext_bite_node", None)):
             if combo is not None and hasattr(combo, "setMRMLScene"):
                 try:
@@ -627,6 +755,7 @@ class RegistrationPanel:
                     _LOGGER.debug("RegPanel.dispose: setMRMLScene(None) skipped (%s)", type(exc).__name__)
 
     def _drop_pose(self) -> None:
+        self._invalidate_auto_job()
         self._timer.stop()
         self._reset_bite_qc()
         self._hide_dragger()
@@ -673,6 +802,7 @@ class RegistrationPanel:
                 raise reg.RegistrationError("Lưới IOS đã có transform trong cảnh Slicer")
             self._model_name = self._model.GetName()
             self._mesh_index = index
+            self._sync_ios_mesh_visibility(active_model=self._model)
             self._transform_node = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLLinearTransformNode", "Đăng ký IOS nháp")
             self._scene_observer = slicer.mrmlScene.AddObserver(slicer.mrmlScene.StartCloseEvent, self._scene_closing)
             for idx, label in enumerate(_LISTS):
@@ -904,6 +1034,7 @@ class RegistrationPanel:
                 self._model.SetAndObserveTransformNodeID(None)
                 self._model.SetName(self._model_name)
                 mrml.set_linear_transform_from_lps(self._transform_node, np.eye(4))
+                self._set_model_mpr_contour(False)
             else:
                 mrml.set_linear_transform_from_lps(self._transform_node, pose)
                 if self._dragger.checked:
@@ -913,6 +1044,7 @@ class RegistrationPanel:
                 auto = self._auto_pose is not None and pose is self._auto_pose
                 self._model.SetName("IOS đã duyệt" if approved else
                                     "IOS ghép tự động (ESTIMATED, nháp AI)" if auto else "IOS đăng ký nháp")
+                self._set_model_mpr_contour(True, thickness=2)
         finally:
             self._updating = False
 
@@ -1026,8 +1158,84 @@ class RegistrationPanel:
         except _QC_ERRORS as exc:
             self._show_error(exc)
 
+    def _auto_context_valid(self, context: tuple[Any, ...]) -> bool:
+        if getattr(self, "_disposed", False):
+            return False
+        bundle, model, mesh_index, workflow_mode, generation = context
+        if generation != getattr(self, "_auto_gen", 0):
+            return False
+        if (bundle is not self.session.demo_bundle
+                or bundle is not self._bundle
+                or model is not self._model
+                or mesh_index != self._mesh_index
+                or workflow_mode != self.session.workflow_mode
+                or self.session.layers.mode != "clinician"):
+            return False
+        if model is not None and hasattr(model, "GetScene") and model.GetScene() is None:
+            return False
+        if self.session.gate.graph.a["registration"].state == "approved":
+            return False
+        return True
+
+    def _apply_auto_proposal(self, prop: reg_auto.AutoRegProposal) -> None:
+        self.last_proposal = prop
+        m, secs = prop.metrics, prop.seconds
+        lines = []
+        if prop.status == reg_auto.STATUS_ESTIMATED:
+            self._auto_pose = prop.transform_ios_to_cbct
+            self._base_pose = self._preview_pose = self._auto_pose
+            self._sync_ios_mesh_visibility(active_model=self._model)
+            self._display_pose(self._auto_pose)
+            self._manual.setEnabled(True)
+            lines.append("ĐỀ XUẤT ESTIMATED (nháp AI, CHƯA DUYỆT) · bác sĩ đặt mốc kiểm định rồi bấm Chạy khớp để QC")
+        else:
+            lines.append("UNKNOWN (không áp dụng) · " + "; ".join(prop.reasons))
+        lines.append(f"RMS bề mặt {_distance(m.get('surface_rms_mm'))} · fitness {m.get('fitness', 0):.2f} · "
+                     f"overlap {m.get('overlap_fraction', 0):.2f} · phủ răng CBCT {m.get('target_coverage', 0):.2f}")
+        stab = m.get("stability") or {}
+        if stab:
+            lines.append(f"Ổn định: lệch dịch {_distance(stab.get('max_translation_dev_mm'))}, lệch xoay "
+                         f"{stab.get('max_rotation_dev_deg', 0):.3f}° ({stab.get('n_converged')}/{stab.get('n_starts')} hội tụ)")
+        lines.append(f"Nhánh {prop.method} · {secs.get('total', 0):.1f} s")
+        self._status.setText("\n".join(lines))
+        self._shell_refresh()
+        self._refit_views()
+
+    def _poll_auto_propose(self) -> None:
+        job = getattr(self, "_auto_job", None)
+        if job is None:
+            timer = getattr(self, "_auto_timer", None)
+            if timer is not None and hasattr(timer, "stop"):
+                timer.stop()
+            return
+        future, context = job
+        if not self._auto_context_valid(context):
+            self._invalidate_auto_job()
+            return
+        if not future.done():
+            return
+        self._auto_job = None
+        timer = getattr(self, "_auto_timer", None)
+        if timer is not None and hasattr(timer, "stop"):
+            timer.stop()
+        self._sync_auto_controls()
+        if not self._auto_context_valid(context):
+            return
+        try:
+            prop = future.result()
+        except _QC_ERRORS as exc:
+            self._show_error(exc)
+            return
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.warning("RegPanel._poll_auto_propose: worker error (%s)", type(exc).__name__)
+            self._show_error(reg.RegistrationError("Không thể hoàn tất ghép tự động. Thử đặt mốc thủ công."))
+            return
+        self._apply_auto_proposal(prop)
+
     def _auto_propose(self, *_args: Any, from_demo: bool = False) -> None:
-        """A11-16: đề xuất tư thế IOS bằng bề mặt răng AI; áp dụng qua transform node (hoàn tác được), không duyệt."""
+        """A11-16 / S2-4: đề xuất tư thế IOS bất đồng bộ trên luồng nền; áp dụng qua transform node, không duyệt."""
+        if getattr(self, "_disposed", False):
+            return
         try:
             if not self.session.is_real_case():
                 raise reg.RegistrationError("Chỉ dùng cho ca thật có phân đoạn AI")
@@ -1049,44 +1257,41 @@ class RegistrationPanel:
                 self._select_mesh_impl(idx + 1, actor)  # tạo transform node + danh sách mốc
                 if self._model is None:
                     raise reg.RegistrationError("Không chọn được lưới IOS: " + str(self._status.text))
-            import slicer
 
             self._timer.stop()
             self._invalidate(actor, user_edit=False)
             self._drop_pose()
             self.last_proposal = None
             self._display_pose(None)
-            self._status.setText("Đang ghép tự động… (khoảng 15–40 giây)")
-            context = (self._bundle, self._model, self._mesh_index, self.session.workflow_mode)
-            slicer.app.processEvents()
-            if (context[0] is not self.session.demo_bundle or context[1] is not self._model
-                    or context[2:] != (self._mesh_index, self.session.workflow_mode)
-                    or self.session.layers.mode != "clinician"):
-                return
+
+            # Đọc mốc kiểm định và chụp ngữ cảnh thuần Python ngay trên luồng UI (0 MRML ở luồng nền).
             eval_ios, eval_cbct = self._heldout(self._points(0), self._points(1))
-            prop = step.propose_auto_registration(self._bundle, self._mesh_index - 1, self._preset,
-                                                  eval_ios=eval_ios, eval_cbct=eval_cbct)
-            self.last_proposal = prop
-            m, secs = prop.metrics, prop.seconds
-            lines = []
-            if prop.status == reg_auto.STATUS_ESTIMATED:
-                self._auto_pose = prop.transform_ios_to_cbct
-                self._base_pose = self._preview_pose = self._auto_pose
-                self._display_pose(self._auto_pose)
-                self._manual.setEnabled(True)
-                lines.append("ĐỀ XUẤT ESTIMATED (nháp AI, CHƯA DUYỆT) · bác sĩ đặt mốc kiểm định rồi bấm Chạy khớp để QC")
-            else:
-                lines.append("UNKNOWN (không áp dụng) · " + "; ".join(prop.reasons))
-            lines.append(f"RMS bề mặt {_distance(m.get('surface_rms_mm'))} · fitness {m.get('fitness', 0):.2f} · "
-                         f"overlap {m.get('overlap_fraction', 0):.2f} · phủ răng CBCT {m.get('target_coverage', 0):.2f}")
-            stab = m.get("stability") or {}
-            if stab:
-                lines.append(f"Ổn định: lệch dịch {_distance(stab.get('max_translation_dev_mm'))}, lệch xoay "
-                             f"{stab.get('max_rotation_dev_deg', 0):.3f}° ({stab.get('n_converged')}/{stab.get('n_starts')} hội tụ)")
-            lines.append(f"Nhánh {prop.method} · {secs.get('total', 0):.1f} s")
-            self._status.setText("\n".join(lines))
-            self._shell_refresh()
-            self._refit_views()
+            eval_ios_snap = None if eval_ios is None else np.array(eval_ios, dtype=np.float64, copy=True)
+            eval_cbct_snap = None if eval_cbct is None else np.array(eval_cbct, dtype=np.float64, copy=True)
+            self._auto_gen = getattr(self, "_auto_gen", 0) + 1
+            generation = self._auto_gen
+            bundle = self._bundle
+            model = self._model
+            mesh_index = self._mesh_index
+            workflow_mode = self.session.workflow_mode
+            preset = self._preset
+            context = (bundle, model, mesh_index, workflow_mode, generation)
+
+            self._status.setText("Đang ghép tự động IOS–CBCT ở nền… (bấm 'Hủy ghép tự động' để dừng)")
+            executor = self._ensure_auto_executor()
+            future = executor.submit(
+                step.propose_auto_registration,
+                bundle,
+                mesh_index - 1,
+                preset,
+                eval_ios=eval_ios_snap,
+                eval_cbct=eval_cbct_snap,
+            )
+            self._auto_job = (future, context)
+            self._sync_auto_controls()
+            timer = getattr(self, "_auto_timer", None)
+            if timer is not None and hasattr(timer, "start"):
+                timer.start()
         except _QC_ERRORS as exc:
             self._show_error(exc)
 

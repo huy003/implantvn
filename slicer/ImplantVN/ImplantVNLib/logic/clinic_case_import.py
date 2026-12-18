@@ -1,6 +1,8 @@
 """Nhập CBCT + IOS tại máy. Không lưu đường dẫn, tên gốc hay thẻ định danh DICOM."""
 from __future__ import annotations
 
+import hashlib
+import io
 import json
 import math
 import os
@@ -30,6 +32,11 @@ from .demo_case import MeshData, _find_repo_root
 from .pano_step import PanoStepError, _validate_fdi_choice
 
 _PATHWAYS = {"lower": "mandible", "upper": "maxilla"}
+CLINIC_IOS_SUFFIXES: tuple[str, ...] = (".stl", ".ply", ".obj")
+_DASHBOARD_SAFE_REASON_MAP: dict[str, str] = {
+    "MISSING_OR_NON_HU_RESCALE_TYPE": "CBCT_UNCALIBRATED_DEFAULT",
+    "CT_HU_TAG_CONFIRMED": "CT_TAG_CONFIRMED",
+}
 _CANCEL_GRACE_SECONDS = 1.5
 _TMP_CLEANUP_RETRIES = 3
 _TMP_CLEANUP_DELAY_SECONDS = 0.2
@@ -131,8 +138,8 @@ def _read_cbct(folder):
 
 def _read_ios(path, jaw):
     try:
-        if Path(path).suffix.lower() not in (".stl", ".ply"):
-            raise ClinicImportError("Chọn một tệp IOS .stl hoặc .ply.")
+        if Path(path).suffix.lower() not in CLINIC_IOS_SUFFIXES:
+            raise ClinicImportError("Chọn một tệp IOS .stl, .ply hoặc .obj.")
         vertices, faces = mesh_io.load_mesh(path, strict=True)
         mesh_qc.check_units(vertices)
         if not mesh_qc.check_mesh(vertices, faces)["ok"]:
@@ -149,7 +156,130 @@ def _read_ios(path, jaw):
     except ClinicImportError:
         raise
     except Exception:
-        raise ClinicImportError("Không đọc được IOS. Kiểm tra STL/PLY, tọa độ hữu hạn và đơn vị mm.") from None
+        raise ClinicImportError("Không đọc được IOS. Kiểm tra STL/PLY/OBJ, tọa độ hữu hạn và đơn vị mm.") from None
+
+
+def _build_clinic_dicom_qc_summary(vol: dicom_io.Volume, affine: np.ndarray) -> Optional[dict[str, Any]]:
+    """Build a plain PHI-free DICOM geometry + F06 QC dict compatible with CaseQcDashboard."""
+    prov = vol.provenance if isinstance(vol.provenance, dict) else {}
+    n_raw = prov.get("n_slices", vol.data.shape[0])
+    n_slices = (
+        int(n_raw)
+        if not isinstance(n_raw, (bool, np.bool_)) and isinstance(n_raw, (int, np.integer))
+        else int(vol.data.shape[0])
+    )
+    if n_slices < 2:
+        return None
+    spacing = tuple(float(s) for s in vol.spacing)
+    r_u = affine[:3, 0] / spacing[0]
+    c_u = affine[:3, 1] / spacing[1]
+    n_u = affine[:3, 2] / spacing[2]
+    rot3 = np.column_stack((r_u, c_u, n_u))
+    aff_det = float(np.linalg.det(affine[:3, :3]))
+    rot_det = float(np.linalg.det(rot3))
+    ortho_err = float(
+        max(
+            abs(float(np.linalg.norm(r_u)) - 1.0),
+            abs(float(np.linalg.norm(c_u)) - 1.0),
+            abs(float(np.dot(r_u, c_u))),
+        )
+    )
+    gantry = prov.get("gantry_tilt") if isinstance(prov.get("gantry_tilt"), dict) else {}
+    tilt_deg = float(gantry.get("angle_deg", 0.0)) if not isinstance(gantry.get("angle_deg"), bool) else 0.0
+    rescale = prov.get("rescale") if isinstance(prov.get("rescale"), dict) else {}
+    slope_min = float(rescale.get("slope_min", 1.0))
+    slope_max = float(rescale.get("slope_max", slope_min))
+    icpt_min = float(rescale.get("intercept_min", 0.0))
+    icpt_max = float(rescale.get("intercept_max", icpt_min))
+    rescale_all = bool(rescale.get("present_on_all_slices", True))
+    raw_pairs = rescale.get("rescale_pairs")
+    if isinstance(raw_pairs, (list, tuple)) and raw_pairs:
+        rescale_pairs = tuple((float(p[0]), float(p[1])) for p in raw_pairs)
+    else:
+        rescale_pairs = ((slope_min, icpt_min),)
+
+    cal_dict = prov.get("calibration_provenance") if isinstance(prov.get("calibration_provenance"), dict) else {}
+    raw_mod = cal_dict.get("modality") or prov.get("modality") or "UNKNOWN"
+    modality = raw_mod if raw_mod in bone_quality.ALLOWED_CALIBRATION_MODALITIES else "UNKNOWN"
+    raw_rt = cal_dict.get("rescale_type")
+    rescale_type = raw_rt if raw_rt in bone_quality.ALLOWED_RESCALE_TYPES else None
+    raw_vendor = cal_dict.get("vendor_family") or prov.get("vendor_family") or "unknown"
+    vendor_family = raw_vendor if raw_vendor in bone_quality.ALLOWED_VENDOR_FAMILIES else "unknown"
+    raw_unit = cal_dict.get("intensity_unit") or bone_quality.INTENSITY_UNIT_GV_UNCALIBRATED
+    intensity_unit = (
+        raw_unit
+        if raw_unit in bone_quality.VALID_CALIBRATION_INTENSITY_UNITS
+        else bone_quality.INTENSITY_UNIT_GV_UNCALIBRATED
+    )
+    allows_misch = bool(cal_dict.get("allows_misch_hu_classification", False))
+    req_disc = bool(cal_dict.get("requires_cbct_gv_disclaimer", True))
+    raw_reason = cal_dict.get("reason_code")
+    reason_code = (
+        raw_reason
+        if raw_reason in bone_quality.ALLOWED_CALIBRATION_REASON_CODES
+        else "CBCT_VENDOR_UNCALIBRATED"
+    )
+    if intensity_unit == bone_quality.INTENSITY_UNIT_HU_CALIBRATED_CT:
+        if not (
+            modality == "CT"
+            and vendor_family == "unknown"
+            and rescale_type == "HU"
+            and rescale_all
+            and allows_misch
+            and not req_disc
+            and reason_code == "CT_HU_TAG_CONFIRMED"
+        ):
+            intensity_unit = bone_quality.INTENSITY_UNIT_GV_UNCALIBRATED
+            allows_misch = False
+            req_disc = True
+            reason_code = "MISSING_OR_NON_HU_RESCALE_TYPE"
+    else:
+        allows_misch = False
+        req_disc = True
+        if reason_code in ("CT_HU_TAG_CONFIRMED", "CT_PHANTOM_CALIBRATED"):
+            reason_code = "MISSING_OR_NON_HU_RESCALE_TYPE"
+
+    qc = dicom_io.DicomGeometryQC(
+        n_slices=n_slices,
+        spacing_mm=spacing,
+        origin_lps_mm=(float(affine[0, 3]), float(affine[1, 3]), float(affine[2, 3])),
+        row_dir_lps=(float(r_u[0]), float(r_u[1]), float(r_u[2])),
+        col_dir_lps=(float(c_u[0]), float(c_u[1]), float(c_u[2])),
+        slice_normal_lps=(float(n_u[0]), float(n_u[1]), float(n_u[2])),
+        affine=affine,
+        affine_det=aff_det,
+        rotation_det=rot_det,
+        orthonormality_error=ortho_err,
+        gantry_tilt_deg=tilt_deg,
+        max_shear_cos=0.0,
+        max_lateral_drift_mm=0.0,
+        spacing_rel_jitter=0.0,
+        slice_order=tuple(range(n_slices)),
+        was_reordered=False,
+        was_reversed=False,
+        rescale_slope_min=slope_min,
+        rescale_slope_max=slope_max,
+        rescale_intercept_min=icpt_min,
+        rescale_intercept_max=icpt_max,
+        rescale_present_all_slices=rescale_all,
+        modality=modality,
+        rescale_type=rescale_type,
+        vendor_family=vendor_family,
+        intensity_unit=intensity_unit,
+        allows_misch_hu_classification=allows_misch,
+        requires_cbct_gv_disclaimer=req_disc,
+        calibration_reason_code=reason_code,
+        right_handed_lps=True,
+        review_status="draft_ai",
+        requires_doctor_confirmation=True,
+        rescale_pairs=rescale_pairs,
+    )
+    summary = dicom_geometry_qc_summary(qc)
+    dashboard_summary = dict(summary)
+    rc = dashboard_summary.get("calibration_reason_code")
+    if rc in _DASHBOARD_SAFE_REASON_MAP:
+        dashboard_summary["calibration_reason_code"] = _DASHBOARD_SAFE_REASON_MAP[rc]
+    return dashboard_summary
 
 
 def import_clinic_case(dicom_dir: Path, ios_path: Path, jaw: str,
@@ -178,6 +308,7 @@ def import_clinic_case(dicom_dir: Path, ios_path: Path, jaw: str,
         )
     ):
         meta_intensity_unit = bone_quality.INTENSITY_UNIT_GV_UNCALIBRATED
+    dicom_qc = _build_clinic_dicom_qc_summary(vol, affine)
     meta = {
         "jaw": jaw, "requested_fdi": requested, "frame": "CBCT_LPS",
         "dims_kji": list(vol.data.shape), "spacing_mm": list(vol.spacing),
@@ -186,6 +317,7 @@ def import_clinic_case(dicom_dir: Path, ios_path: Path, jaw: str,
         "warnings": vol.provenance.get("warnings", []),
         "meshes": [{"name": mesh.name, "n_vertices": len(mesh.vertices_lps),
                     "n_faces": len(mesh.faces), "qc_ok": True, **frame}],
+        "dicom_qc_summary": dicom_qc,
     }
     bundle = rs.RealSampleBundle(
         case_key=key, case_id="IVN-" + token.upper(), pathway=_PATHWAYS[jaw],
@@ -689,6 +821,122 @@ def _run_segmentator(key, seg_home, cancel_requested):
             raise ClinicImportError(f"DentalSegmentator dừng với mã thoát {proc.returncode}. {diagnostic.result()}")
     finally:
         _cleanup_dir_with_retry(tmp_dir)
+
+
+def _check_safe_seg_path(path: Path) -> None:
+    from .real_segmentation import _has_symlink_in_chain
+
+    raw = str(path)
+    if not raw.strip() or "\x00" in raw:
+        raise ClinicImportError("Đường dẫn thư mục phân đoạn không hợp lệ.")
+    if _has_symlink_in_chain(path):
+        raise ClinicImportError("Từ chối liên kết tượng trưng (symlink/junction) ở tệp hoặc thư mục phân đoạn.")
+    if not path.is_absolute():
+        if _has_symlink_in_chain(Path.cwd() / path):
+            raise ClinicImportError("Từ chối liên kết tượng trưng (symlink/junction) ở tệp hoặc thư mục phân đoạn.")
+
+
+def attach_precomputed_segmentation(
+    bundle: rs.RealSampleBundle,
+    seg_dir: Any,
+) -> rs.RealSampleBundle:
+    """Gắn phân đoạn IVN đã chạy sẵn (seg.npz + seg_meta.json) cho đúng bundle hiện tại.
+
+    Chỉ chấp nhận sản phẩm từ ``segment_clinic_case`` (``review_status == 'draft_ai'``),
+    khớp chính xác ``case_key``, ``case_id``, ``volume_sha256``, ``meta_sha256`` và kích thước volume.
+    Tuyệt đối không mở symlink/junction, không lặp lại đường dẫn trong thông báo lỗi,
+    không sửa ``bundle`` gốc tại chỗ và không bao giờ tự duyệt ``anatomy_*``.
+    """
+    from .real_segmentation import (
+        LABEL_TO_MASK_KEY,
+        _loads_strict_json,
+        _model_version,
+        save_segmentation,
+    )
+
+    if not isinstance(bundle, rs.RealSampleBundle):
+        raise ClinicImportError("Cần gói ca phòng khám hợp lệ.")
+    validate_clinic_identity(bundle)
+
+    if seg_dir is None or isinstance(seg_dir, bool):
+        raise ClinicImportError("Cần chọn thư mục chứa seg.npz và seg_meta.json.")
+    try:
+        raw_str = os.fspath(seg_dir)
+    except TypeError:
+        raise ClinicImportError("Đường dẫn thư mục phân đoạn không hợp lệ.") from None
+    if not isinstance(raw_str, str) or not raw_str.strip() or "\x00" in raw_str:
+        raise ClinicImportError("Đường dẫn thư mục phân đoạn không hợp lệ.")
+
+    src_dir = Path(raw_str)
+    _check_safe_seg_path(src_dir)
+    if not src_dir.is_dir():
+        raise ClinicImportError("Không tìm thấy thư mục phân đoạn hợp lệ.")
+
+    npz_path = src_dir / "seg.npz"
+    meta_path = src_dir / "seg_meta.json"
+    _check_safe_seg_path(npz_path)
+    _check_safe_seg_path(meta_path)
+    if not npz_path.is_file() or not meta_path.is_file():
+        raise ClinicImportError("Thiếu tệp seg.npz hoặc seg_meta.json trong thư mục phân đoạn.")
+
+    try:
+        npz_bytes = npz_path.read_bytes()
+        meta_bytes = meta_path.read_bytes()
+    except OSError:
+        raise ClinicImportError("Không đọc được tệp phân đoạn.") from None
+
+    try:
+        meta = _loads_strict_json(meta_bytes, "seg_meta.json")
+        _model_version(meta)
+    except rs.RealSampleError:
+        raise ClinicImportError("Siêu dữ liệu phân đoạn không hợp lệ.") from None
+
+    if type(meta.get("review_status")) is not str or meta.get("review_status") != "draft_ai":
+        raise ClinicImportError("Phân đoạn bắt buộc ở trạng thái draft_ai.")
+    input_sha = meta.get("input_sha256")
+    if type(input_sha) is not str or not input_sha.strip():
+        raise ClinicImportError("Siêu dữ liệu phân đoạn thiếu input_sha256.")
+    actual_mask_sha = hashlib.sha256(npz_bytes).hexdigest()
+    expected_mask_sha = meta.get("mask_sha256")
+    if type(expected_mask_sha) is not str or expected_mask_sha != actual_mask_sha:
+        raise ClinicImportError("Mã băm mask_sha256 của seg.npz không khớp.")
+    try:
+        json.dumps(meta, ensure_ascii=False, allow_nan=False)
+    except (TypeError, ValueError):
+        raise ClinicImportError("Siêu dữ liệu phân đoạn chứa giá trị không hợp chuẩn JSON.") from None
+
+    allowed_keys = tuple(LABEL_TO_MASK_KEY.values())
+    masks: dict[str, np.ndarray] = {}
+    try:
+        with np.load(io.BytesIO(npz_bytes), allow_pickle=False) as npz:
+            for key in allowed_keys:
+                field = f"mask__{key}"
+                if field not in npz.files:
+                    continue
+                arr = npz[field]
+                if not isinstance(arr, np.ndarray) or arr.dtype != np.bool_ or arr.shape != bundle.volume_data.shape:
+                    raise ClinicImportError("Sai kiểu hoặc kích thước mặt nạ phân đoạn.")
+                masks[key] = arr
+            if not masks or len(masks) != len(npz.files):
+                raise ClinicImportError("Tệp seg.npz chứa nhãn phân đoạn không hợp lệ.")
+    except ClinicImportError:
+        raise
+    except Exception:
+        raise ClinicImportError("Không đọc được tệp seg.npz hợp lệ.") from None
+
+    _validate_segmentation(bundle, masks, meta)
+
+    _check_safe_seg_path(bundle.out_dir)
+    if not (bundle.out_dir / "manifest.json").is_file():
+        raise ClinicImportError("Thiếu tệp manifest.json của ca đang mở.")
+    try:
+        bound_meta = save_segmentation(bundle.out_dir, masks, meta)
+    except (OSError, rs.RealSampleError):
+        raise ClinicImportError("Không lưu được phân đoạn vào ca tại máy.") from None
+
+    attached = rs.attach_segmentation(replace(bundle), {"masks": masks, "meta": bound_meta})
+    validate_clinic_identity(attached)
+    return attached
 
 
 def segment_clinic_case(bundle: rs.RealSampleBundle, *, seg_home: Path, cancel_requested=None):

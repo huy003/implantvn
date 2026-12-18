@@ -1325,10 +1325,16 @@ def propose_auto_registration(
     """Chạy đề xuất tự động cho lưới IOS ``bundle.meshes[mesh_index]``; trả ESTIMATED/draft_ai hoặc UNKNOWN."""
     import time
 
+    meshes = getattr(bundle, "meshes", None)
+    if meshes is None or isinstance(mesh_index, (bool, np.bool_)) or not isinstance(mesh_index, (int, np.integer)):
+        raise reg.RegistrationError("Chỉ số lưới IOS không hợp lệ")
+    idx = int(mesh_index)
+    if idx < 0 or idx >= len(meshes):
+        raise reg.RegistrationError("Chỉ số lưới IOS nằm ngoài danh sách lưới của ca")
     t0 = time.perf_counter()
     pts, nrm, info = teeth_target_from_bundle(bundle, preset, True)
     t_surface = time.perf_counter() - t0
-    mesh = bundle.meshes[mesh_index]
+    mesh = meshes[idx]
     ios = np.asarray(mesh.vertices_lps, dtype=np.float64), np.asarray(mesh.faces)
     if eval_ios is not None or eval_cbct is not None:
         source, target = _pairs(eval_ios, eval_cbct, minimum=1, name="Landmark kiểm định")
