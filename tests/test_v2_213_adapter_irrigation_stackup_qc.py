@@ -1108,17 +1108,26 @@ def test_py39_ast_hygiene_standalone_load_and_monkeypatch_resilience(monkeypatch
                     if alias.asname:
                         assert not alias.asname.startswith("re")
 
-    # Standalone importlib load
-    spec = importlib.util.spec_from_file_location("_standalone_irr_step_213", step_path)
+    # Unregistered standalone importlib load (NO sys.modules[...] assignment!)
+    unreg_name = "_standalone_unregistered_irr_step_213"
+    assert unreg_name not in sys.modules
+    spec = importlib.util.spec_from_file_location(unreg_name, step_path)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
-    sys.modules["_standalone_irr_step_213"] = mod
-    try:
-        spec.loader.exec_module(mod)
-        loaded = mod.load_irrigation_drill_stackup_qc_preset()
-        assert loaded.preset_source == "ivn_estimated_no_bsr_formula"
-    finally:
-        sys.modules.pop("_standalone_irr_step_213", None)
+    assert unreg_name not in sys.modules
+    spec.loader.exec_module(mod)
+    assert unreg_name not in sys.modules
+    loaded = mod.load_irrigation_drill_stackup_qc_preset()
+    loaded2 = mod.load_irrigation_drill_stackup_qc_preset()
+    assert type(loaded) is mod.IrrigationDrillStackupQCPreset
+    assert loaded.preset_source == "ivn_estimated_no_bsr_formula"
+    assert loaded == loaded2
+    assert hash(loaded) == hash(loaded2)
+    assert "IrrigationDrillStackupQCPreset(" in repr(loaded)
+    with pytest.raises(AttributeError):
+        loaded.preset_id = "tampered"
+    with pytest.raises(AttributeError):
+        del loaded.preset_id
 
     # Post-import monkeypatch resilience
     import ivn.irrigation_drill_stackup_qc as core_mod

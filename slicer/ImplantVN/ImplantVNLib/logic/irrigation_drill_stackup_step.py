@@ -666,9 +666,6 @@ def irrigation_drill_stackup_diagnostics(
 from collections.abc import (
     Mapping as _a213_Mapping,
 )
-from dataclasses import (
-    dataclass as _a213_dataclass,
-)
 import os as _a213_os
 from pathlib import (
     Path as _a213_Path,
@@ -845,21 +842,74 @@ __all__ = [
 ]
 
 
-@_a213_dataclass(frozen=True)
 class IrrigationDrillStackupQCPreset:
-    """Validated chairside preset for irrigation vent & guided-drill stack-up QC."""
+    """Validated immutable chairside preset for irrigation vent & guided-drill stack-up QC."""
 
-    schema_version: int
-    preset_id: str
-    preset_source: str
-    thresholds: IrrigationStackupThresholds
-    default_has_irrigation_vent: bool
-    disclaimer_vi: str
-    frame: str = "CBCT_LPS"
-    units: str = "mm"
-    evidence_tier: str = "ESTIMATED"
-    review_mode: str = "draft_ai"
-    requires_doctor_confirmation: bool = True
+    __slots__ = (
+        "schema_version",
+        "preset_id",
+        "preset_source",
+        "thresholds",
+        "default_has_irrigation_vent",
+        "disclaimer_vi",
+        "frame",
+        "units",
+        "evidence_tier",
+        "review_mode",
+        "requires_doctor_confirmation",
+    )
+
+    def __init__(
+        self,
+        schema_version: int,
+        preset_id: str,
+        preset_source: str,
+        thresholds: IrrigationStackupThresholds,
+        default_has_irrigation_vent: bool,
+        disclaimer_vi: str,
+        frame: str = "CBCT_LPS",
+        units: str = "mm",
+        evidence_tier: str = "ESTIMATED",
+        review_mode: str = "draft_ai",
+        requires_doctor_confirmation: bool = True,
+    ) -> None:
+        object.__setattr__(self, "schema_version", schema_version)
+        object.__setattr__(self, "preset_id", preset_id)
+        object.__setattr__(self, "preset_source", preset_source)
+        object.__setattr__(self, "thresholds", thresholds)
+        object.__setattr__(self, "default_has_irrigation_vent", default_has_irrigation_vent)
+        object.__setattr__(self, "disclaimer_vi", disclaimer_vi)
+        object.__setattr__(self, "frame", frame)
+        object.__setattr__(self, "units", units)
+        object.__setattr__(self, "evidence_tier", evidence_tier)
+        object.__setattr__(self, "review_mode", review_mode)
+        object.__setattr__(self, "requires_doctor_confirmation", requires_doctor_confirmation)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        raise AttributeError(f"cannot assign to field {name!r}")
+
+    def __delattr__(self, name: str) -> None:
+        raise AttributeError(f"cannot delete field {name!r}")
+
+    def __eq__(self, other: object) -> bool:
+        if type(other) is not IrrigationDrillStackupQCPreset:
+            return NotImplemented
+        return all(
+            getattr(self, fname) == getattr(other, fname)
+            for fname in IrrigationDrillStackupQCPreset.__slots__
+        )
+
+    def __hash__(self) -> int:
+        return hash(
+            tuple(getattr(self, fname) for fname in IrrigationDrillStackupQCPreset.__slots__)
+        )
+
+    def __repr__(self) -> str:
+        parts = ", ".join(
+            f"{fname}={getattr(self, fname)!r}"
+            for fname in IrrigationDrillStackupQCPreset.__slots__
+        )
+        return f"IrrigationDrillStackupQCPreset({parts})"
 
 
 def _a213_clean_zero(value: float) -> float:
