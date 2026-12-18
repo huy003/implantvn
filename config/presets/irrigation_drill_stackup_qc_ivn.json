@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "preset_id": "irrigation_drill_stackup_qc_ivn_v1",
+  "preset_source": "ivn_estimated_no_bsr_formula",
+  "frame": "CBCT_LPS",
+  "units": "mm",
+  "evidence_tier": "ESTIMATED",
+  "review_mode": "draft_ai",
+  "requires_doctor_confirmation": true,
+  "disclaimer_vi": "ESTIMATED — Kiểm định cửa sổ tưới nguội ống dẫn và cộng dồn dung sai chiều sâu mũi khoan có cữ chặn NHÁP nghiên cứu do ImplantVN ước lượng (KHÔNG phải ngưỡng lâm sàng đã duyệt); KHÔNG tự bịa dung sai cữ chặn, tay khoan hay khoảng an toàn giải phẫu khi chưa đo; bắt buộc bác sĩ đối chiếu bộ mũi khoan thực tế và xác nhận. RESEARCH ONLY.",
+  "assumptions": {
+    "default_has_irrigation_vent": false
+  },
+  "parameters": {
+    "min_vent_height_mm": 1.5,
+    "min_vent_width_mm": 2.0,
+    "min_vent_open_area_mm2": 3.0,
+    "max_vent_axial_offset_from_crest_mm": 2.5,
+    "min_sleeve_wall_around_vent_mm": 1.0,
+    "min_worst_case_vital_clearance_mm": 1.5,
+    "max_cumulative_axial_overshoot_mm": 1.0,
+    "max_angular_play_deg": 2.5,
+    "max_apical_lateral_play_mm": 0.75
+  }
+}
