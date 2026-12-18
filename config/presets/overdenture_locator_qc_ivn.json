@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "preset_id": "overdenture_locator_qc_ivn_v1",
+  "preset_source": "ivn_estimated_no_bsr_formula",
+  "frame": "CBCT_LPS",
+  "units": "mm",
+  "evidence_tier": "ESTIMATED",
+  "review_mode": "draft_ai",
+  "requires_doctor_confirmation": true,
+  "disclaimer_vi": "ESTIMATED — Đánh giá độ phân kỳ trục lắp, cân xứng trục bản lề và khoảng trống vỏ kim loại hàm phủ Locator NHÁP nghiên cứu do ImplantVN ước lượng (KHÔNG phải ngưỡng lâm sàng đã duyệt); giả định: chiều cao cổ xuyên nướu 2.0 mm, vỏ kim loại cao 3.20 mm bán kính 2.75 mm, khoảng hở mặt nhai đối diện 10.0 mm và nửa bề rộng nền hàm 5.50 mm là thông số giả định (khi chưa đo bề dày niêm mạc, khoảng liên hàm và bề rộng nền hàm thực tế thì không thể đạt PASS); cần bác sĩ xác nhận. RESEARCH ONLY.",
+  "assumptions": {
+    "attachment_kind": "locator_stud",
+    "assumed_cuff_height_mm": 2.0,
+    "housing_height_mm": 3.2,
+    "housing_outer_radius_mm": 2.75,
+    "assumed_opposing_occlusal_plane_offset_mm": 10.0,
+    "assumed_available_flange_half_width_mm": 5.5
+  },
+  "parameters": {
+    "min_attachment_count": 2,
+    "max_individual_divergence_deg": 10.0,
+    "max_pairwise_divergence_deg": 20.0,
+    "min_inter_attachment_span_mm": 14.0,
+    "max_inter_attachment_span_mm": 35.0,
+    "max_hinge_line_tilt_deg": 10.0,
+    "max_platform_height_step_mm": 2.5,
+    "min_acrylic_overhead_clearance_mm": 2.0,
+    "min_housing_flange_wall_mm": 2.0
+  }
+}
