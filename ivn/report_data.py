@@ -25,12 +25,11 @@ from collections.abc import Iterator as _AbcIterator, Sequence as _AbcSequence
 from dataclasses import fields as _dc_fields, replace as _dc_replace
 from decimal import ROUND_CEILING, ROUND_FLOOR, Context, Decimal
 from pathlib import Path
-from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 from ivn.bone_quality import BoneQualityError, GRAY_VALUE_LABEL, reject_quantitative_density
 from ivn.decision.constraints import check as _check_constraint
-from ivn.decision.model import Constraint, DecisionError
+from ivn.decision.model import Candidate, Constraint, DecisionError, ImplantPlan
 
 if TYPE_CHECKING:
     from ivn.drill_protocol import DrillingSequence, GuidedStackKinematics
@@ -138,7 +137,7 @@ KNOWN_LIMITATIONS: Tuple[Dict[str, str], ...] = (
              "Không có tuyên bố an toàn lâm sàng; ngưỡng (nếu có) do người dùng khai báo, không phải mặc định."},
     {"id": "L-LOWER-BOUND", "when": "clearance", "ref": "K7/K2/K10",
      "text": "Các khoảng cách tới ống thần kinh/xoang là CẬN DƯỚI BẢO THỦ của mô hình (đã trừ sai số rời rạc hóa "
-             "và error budget): khoảng cách thật có thể lớn hơn nhưng không được nhỏ hơn trong phạm vi mô hình. "
+             "và error budget): khoảng cách thật có thể lớn hơn, không được nhỏ hơn trong phạm vi mô hình. "
              "Số hiển thị được cắt xuống (floor) hai chữ số thập phân."},
     {"id": "L-K7-SHARP", "when": "clearance_mask", "ref": "K7",
      "text": "Cận dưới của mask chỉ được chứng minh cho cấu trúc là hợp các ô voxel của mask. Với cấu trúc có đỉnh "
@@ -1113,6 +1112,27 @@ def build_constraint_table(constraints: List[Constraint]) -> Optional[Dict[str, 
 # ---------------------------------------------------------------------------
 # Cảnh báo an toàn
 # ---------------------------------------------------------------------------
+def _metrics_candidate(metrics: Mapping[str, Any]) -> Candidate:
+    """Bọc dict metric thành ``Candidate`` hợp lệ để gọi ``ivn.decision.constraints.check``.
+
+    ``check`` yêu cầu ``Candidate`` thật (không nhận SimpleNamespace). Báo cáo chỉ cần so metric với
+    ngưỡng nên ``plan`` ở đây là chỗ giữ chỗ trung tính, KHÔNG phải kế hoạch lâm sàng và không được
+    dùng cho quyết định nào khác. Metric sai kiểu vẫn bị ``check`` từ chối (fail closed).
+    """
+    return Candidate(
+        id="report_metrics",
+        plan=ImplantPlan(
+            implant_kind="report_placeholder",
+            diameter_mm=1.0,
+            length_mm=1.0,
+            platform_lps=(0.0, 0.0, 0.0),
+            axis_lps=(0.0, 0.0, 1.0),
+            graft_type="none",
+        ),
+        metrics=dict(metrics),
+    )
+
+
 def _is_missing(v: Any) -> bool:
     if v is None:
         return True
@@ -1148,7 +1168,7 @@ def build_warnings(case: Dict[str, Any], sites: Optional[List[Dict[str, Any]]] =
         covered = set()
         for cons in constraints:
             covered.add(cons.metric)
-            reason = _check_constraint(SimpleNamespace(metrics=metrics), cons)
+            reason = _check_constraint(_metrics_candidate(metrics), cons)
             if reason is None:
                 continue
             v = metrics.get(cons.metric)
@@ -1461,7 +1481,7 @@ def _make_safety_bar(
             status = "UNKNOWN"
         else:
             any_fail = any(
-                _check_constraint(SimpleNamespace(metrics={metric: val}), c) is not None
+                _check_constraint(_metrics_candidate({metric: val}), c) is not None
                 for c in cons_list
             )
             status = "VIOLATION" if any_fail else "WITHIN_THRESHOLD"

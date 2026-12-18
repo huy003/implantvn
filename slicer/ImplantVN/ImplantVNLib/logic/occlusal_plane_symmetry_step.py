@@ -93,6 +93,13 @@ def _storage_layout(cls):
     for base in mro:
         if base is not object and base is not list:
             copyreg._slotnames(base)
+            # Py3.14 (PEP 649) lazily adds __annotate_func__/__annotations_cache__ on first
+            # get_type_hints; prime it before pinning so cross-module import order cannot drift.
+            try:
+                from typing import get_type_hints as _prime_type_hints
+                _prime_type_hints(base)
+            except Exception:
+                pass
             entries.append((base, dict(vars(base))))
     return cls, mro, tuple(entries)
 

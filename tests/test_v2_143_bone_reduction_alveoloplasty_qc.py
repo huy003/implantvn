@@ -1180,11 +1180,23 @@ def test_p2_2_nfkc_duplicate_site_and_vital_ids_rejected_across_all_entrypoints(
     plane = AlveoloplastyPlaneSpec("ALV-NFKC", (0.0, 0.0, 12.0), (0.0, 0.0, 1.0), (0.0, 0.0, 1.0))
     thr = _default_thresholds()
 
+    # V2-105 hardened guard rejects fullwidth digits (and similar) IMMEDIATELY at spec construction with
+    # FORBIDDEN_UNICODE_CATEGORY (zero echo) before the multi-site duplicate check is reachable.
+    for early_id in ("SITE-\uff13\uff14", "SITE-\uff11"):
+        with pytest.raises(BoneReductionQCError) as exc_early:
+            ReductionSiteSpec(early_id, (-5.0, 0.0, 12.0), (0.0, 1.0, 0.0), 4.0, 9.0)
+        assert "FORBIDDEN_UNICODE_CATEGORY" in str(exc_early.value)
+        assert early_id not in str(exc_early.value)
+    with pytest.raises(BoneReductionQCError) as exc_early_v:
+        VitalStructurePolylineSpec("IAN-\uff11", "ian_canal", ((-10.0, 0.0, 0.5), (10.0, 0.0, 0.5)), 0.5)
+    assert "FORBIDDEN_UNICODE_CATEGORY" in str(exc_early_v.value) and "IAN-\uff11" not in str(exc_early_v.value)
+
+    # Guard-clean NFKC/casefold twins still reach (and must trip) every duplicate-site path.
     dup_site_pairs = (
         ("SITE-34", "\uff33ITE-34"),
-        ("SITE-34", "SITE-\uff13\uff14"),
         ("SITE-34", "SITE\uff0d34"),
         ("SITE-2", "SITE-\u00b2"),
+        ("SITE-34", "site-34"),
     )
     for id_a, id_b in dup_site_pairs:
         sites_dup = (
@@ -1196,7 +1208,7 @@ def test_p2_2_nfkc_duplicate_site_and_vital_ids_rejected_across_all_entrypoints(
 
     vitals_dup = (
         VitalStructurePolylineSpec("IAN-1", "ian_canal", ((-10.0, 0.0, 0.5), (10.0, 0.0, 0.5)), 0.5),
-        VitalStructurePolylineSpec("IAN-\uff11", "ian_canal", ((-10.0, 0.0, 0.5), (10.0, 0.0, 0.5)), 0.5),
+        VitalStructurePolylineSpec("IAN-\u00b9", "ian_canal", ((-10.0, 0.0, 0.5), (10.0, 0.0, 0.5)), 0.5),
     )
     with pytest.raises(BoneReductionQCError):
         evaluate_bone_reduction_qc(bv, bf, plane_spec=plane, sites=_default_sites(12.0), vital_structures=vitals_dup, thresholds=thr)

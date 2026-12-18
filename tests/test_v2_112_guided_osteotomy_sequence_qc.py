@@ -2090,6 +2090,10 @@ def test_25_r3_per_slab_jump_unpiloted_plunge_and_nfc_nfd_duplicate_site_id(
     with pytest.raises(DrillSequenceQCStepError):
         guided_osteotomy_sequence_diagnostics([qc_nfc, qc_nfd])
 
+    # Under an identity-normalize monkeypatch the NFD twin is no longer a guard-clean identifier
+    # (V2-105 hardened guard rejects early with FORBIDDEN_UNICODE_CATEGORY); either fail-closed path is
+    # acceptable but it must NEVER succeed and never echo the site_id.
     monkeypatch.setattr(unicodedata, "normalize", lambda form, s: s)
-    with pytest.raises(DrillSequenceQCStepError):
+    with pytest.raises((DrillSequenceQCStepError, PhiF06GuardError)) as exc_mp:
         guided_osteotomy_sequence_diagnostics([qc_nfc, qc_nfd])
+    assert s_nfc not in str(exc_mp.value) and s_nfd not in str(exc_mp.value)

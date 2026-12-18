@@ -497,11 +497,16 @@ def test_diagnostics_multisite_permutation_invariance_and_unicode_dup_rejection(
     with pytest.raises(CrownImplantRatioStepError):
         crown_implant_ratio_diagnostics([qc_nfc, qc_nfd], case_tag="dup-nfc")
 
-    # NFKC compatibility duplicate site_id rejection ("IMP46" vs "IMP４６")
+    # NFKC compatibility twin ("IMP46" vs "IMP４６"): V2-105 hardened guard rejects the fullwidth form
+    # IMMEDIATELY at spec construction (FORBIDDEN_UNICODE_CATEGORY, zero echo), before any duplicate check.
     qc_ascii = evaluate_crown_implant_ratio_qc(_balanced_spec(site_id="IMP46"), thresholds=th)
-    qc_fullwidth = evaluate_crown_implant_ratio_qc(_balanced_spec(site_id="IMP\uff14\uff16"), thresholds=th)
+    with pytest.raises(CrownImplantRatioError) as exc_fw:
+        _balanced_spec(site_id="IMP\uff14\uff16")
+    assert "FORBIDDEN_UNICODE_CATEGORY" in str(exc_fw.value)
+    assert "IMP46" not in str(exc_fw.value) and "\uff14\uff16" not in str(exc_fw.value)
+    # Same-site duplicate (guard-clean) is still rejected by the multi-site duplicate path.
     with pytest.raises(CrownImplantRatioStepError):
-        crown_implant_ratio_diagnostics([qc_ascii, qc_fullwidth], case_tag="dup-nfkc")
+        crown_implant_ratio_diagnostics([qc_ascii, qc_ascii], case_tag="dup-nfkc")
 
     # Reject empty & non-exact containers
     for bad_container in ([], (), UserList([qc_a]), deque([qc_a]), (x for x in [qc_a]), {qc_a}, None):
