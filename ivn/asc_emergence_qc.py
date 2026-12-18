@@ -91,6 +91,27 @@ _MAX_ROOF_INCLINATION = math.radians(20.0)
 _MAX_ROOF_TURN = math.radians(6.0)
 # A step whose chord stays steeper than this is a ledge on the facial wall.
 _STEP_WALL_INCLINATION = math.radians(63.0)
+_STEP_CHORD_BAND = math.radians(3.0)
+_STEP_BAND = 0.05
+_STEP_SETBACK_HI = 0.30
+
+
+def _ramp_down(val: float, lim: float, band: float) -> float:
+    """1 for ``val <= lim``, 0 for ``val >= lim + band``, linear between."""
+    if val <= lim:
+        return 1.0
+    if band <= 0.0 or val >= lim + band:
+        return 0.0
+    return (lim + band - val) / band
+
+
+def _ramp_up(val: float, lo: float, band: float) -> float:
+    """0 for ``val <= lo``, 1 for ``val >= lo + band``, linear between."""
+    if val >= lo + band:
+        return 1.0
+    if val <= lo:
+        return 0.0
+    return (val - lo) / band
 
 _FORBIDDEN_ID_LITERALS: FrozenSet[str] = frozenset(
     {
@@ -2237,6 +2258,7 @@ def _compute_facial_incisal_margin_mm(
     n_seg = len(slopes)
     crown_w = roof[0][0] - roof[-1][0]
     crest = 0
+    blend: Optional[Tuple[float, float]] = None
     i = 0
     while i < n_seg:
         inclination = slopes[i]
@@ -2265,18 +2287,52 @@ def _compute_facial_incisal_margin_mm(
                 if roof[top][1] - c_base >= roof[nxt_top][1] - roof[top][1]:
                     break
                 top = nxt_top
+            # Multi-ripple cervical S-curve: scan the whole chain of narrow
+            # steps inside the facial envelope; take the furthest wall peak
+            # that dominates every intermediate cervical step.
+            scan = top
+            while scan < n_seg:
+                nxt = scan
+                while nxt < n_seg and slopes[nxt] <= steep:
+                    nxt += 1
+                if nxt >= n_seg or roof[scan][0] - roof[nxt][0] > 0.25 * crown_w:
+                    break
+                cand = nxt
+                while cand < n_seg and slopes[cand] > steep:
+                    cand += 1
+                if roof[0][0] - roof[cand][0] > _STEP_SETBACK_HI * crown_w:
+                    break
+                c_step = max(c for _, c in roof[i:nxt + 1])
+                if c_step - c_base < roof[cand][1] - c_step:
+                    top = cand
+                scan = cand
             step = max(c for _, c in roof[i:run_end + 1])
             f_top, c_top = roof[top]
             chord = math.atan2(c_top - roof[i][1], roof[i][0] - f_top)
-            # Only a narrow facial recession is a cervical feature or ledge;
-            # a wide one (occlusal table, fossa between cusps) is not.
-            narrow = (
-                roof[i][0] - roof[run_end][0] <= 0.25 * crown_w
-                and roof[i][0] - roof[run_end][0] <= 0.5 * (c_top - step)
+            # Continuous (piecewise-linear) step gates: a narrow facial
+            # recession is a cervical feature or ledge; a wide one (occlusal
+            # table, fossa, palatal cusp) is not. Each gate ramps 1 -> 0
+            # across a narrow band, so the crest is Lipschitz in the vertices.
+            run_w = roof[i][0] - roof[run_end][0]
+            rise = c_top - step
+            span = max(c_top - c_base, 1.0e-300)
+            w_gate = min(
+                _ramp_down(run_w, 0.25 * crown_w, _STEP_BAND * crown_w),
+                _ramp_down(run_w, 0.5 * rise, 0.5 * _STEP_BAND * 2.0 * max(rise, 0.0)),
+                _ramp_down(roof[0][0] - f_top, 0.25 * crown_w, (_STEP_SETBACK_HI - 0.25) * crown_w),
+                max(
+                    _ramp_down((step - c_base) / span, 0.5, _STEP_BAND),
+                    _ramp_up(chord, _STEP_WALL_INCLINATION - _STEP_CHORD_BAND, _STEP_CHORD_BAND),
+                ),
             )
-            if narrow and (step - c_base < c_top - step or chord > _STEP_WALL_INCLINATION):
+            if w_gate >= 1.0:
                 crest = i = top
                 continue
+            if w_gate > 0.0:
+                f_fi = (1.0 - w_gate) * roof[i][0] + w_gate * f_top
+                c_fi = (1.0 - w_gate) * roof[i][1] + w_gate * c_top
+                blend = (f_fi, c_fi)
+                break
         # A single sloped table may end directly at the opposite
         # wall. Only a flatter roof segment can identify a bevel.
         following = slopes[i + 1] if i + 1 < n_seg else inclination
@@ -2287,7 +2343,10 @@ def _compute_facial_incisal_margin_mm(
         ):
             break
         crest = i = i + 1
-    f_fi, c_fi = roof[crest]
+    if blend is None:
+        f_fi, c_fi = roof[crest]
+    else:
+        f_fi, c_fi = blend
 
     p_fi_rel = m_exit * m_hat + f_fi * facial_normal_hat + c_fi * c_hat
     d_vec = p_fi_rel - piv_delta
