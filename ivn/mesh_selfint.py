@@ -505,8 +505,481 @@ def _exact_coplanar_overlap_pair(t1: np.ndarray, t2: np.ndarray) -> bool:
     return True
 
 
+_DD_SPLIT = 134217729.0  # 2**27 + 1 (Veltkamp-Dekker float64 split constant)
+_DD_COMP_MIN = float(2.0 ** -400)
+_DD_COMP_MAX = float(2.0 ** 400)
+_DD_PROD_MIN = float(2.0 ** -800)
+_DD_PROD_MAX = float(2.0 ** 800)
+_I64_M16 = np.int64(0xFFFF)
+_I64_ONE = np.int64(1)
+_I64_16 = np.int64(16)
+_I64_32 = np.int64(32)
+_I64_48 = np.int64(48)
+_I64_INF = np.int64(10 ** 9)
+
+
+def _vec_to_exact_i64(
+    vec_h: np.ndarray, vec_l: np.ndarray
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Scale exact zero-tail vectors ``vec_h`` (``vec_l == 0``) to exact ``int64`` with ``|V| < 2**62``.
+
+    Requires all TwoDiff tails ``vec_l == 0.0`` and excludes zero components from the
+    exponent min/max calculation (A-4) so ``frexp(0) == (0.0, 0)`` never corrupts ``spread``.
+    For every row with ``ok == True``, ``vec_h == V_i64 * 2**(e_min - 53)`` exactly over Q.
+    """
+    k, d = vec_h.shape
+    if k == 0:
+        return np.zeros((0, d), dtype=np.int64), np.zeros(0, dtype=bool), np.zeros(0, dtype=bool)
+    tails_zero = (vec_l == 0.0).all(axis=1) & np.isfinite(vec_h).all(axis=1)
+    nz = vec_h != 0.0
+    is_zero = ~nz.any(axis=1)
+    mant, exp_i = np.frexp(np.where(tails_zero[:, None], vec_h, 0.0))
+    m_i64 = np.ldexp(mant, 53).astype(np.int64)
+    e_i64 = exp_i.astype(np.int64)
+    e_min = np.where(nz, e_i64, _I64_INF).min(axis=1)
+    e_max = np.where(nz, e_i64, -_I64_INF).max(axis=1)
+    spread = np.where(is_zero, np.int64(0), e_max - e_min)
+    ok = tails_zero & (is_zero | (spread <= np.int64(9)))
+    active = nz & ok[:, None]
+    sh = np.where(active, e_i64 - e_min[:, None], np.int64(0))
+    v_i64 = np.where(active, m_i64 * (_I64_ONE << sh), np.int64(0))
+    return v_i64, is_zero, ok
+
+
+def _split4(x: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Split signed int64 (``|x| < 2**62``) into 4 base-2^16 limbs (L0..L2 in [0,65535], L3 signed)."""
+    return (
+        x & _I64_M16,
+        (x >> _I64_16) & _I64_M16,
+        (x >> _I64_32) & _I64_M16,
+        x >> _I64_48,
+    )
+
+
+def _minor2_limbs(a: np.ndarray, b: np.ndarray, c: np.ndarray, d: np.ndarray) -> list:
+    """Exact 7-limb base-2^16 representation of ``a*b - c*d`` for ``|a|,|b|,|c|,|d| < 2**62``."""
+    al = _split4(a)
+    bl = _split4(b)
+    cl = _split4(c)
+    dl = _split4(d)
+    out = [np.zeros_like(a) for _ in range(7)]
+    for i in range(4):
+        for j in range(4):
+            out[i + j] += al[i] * bl[j] - cl[i] * dl[j]
+    return out
+
+
+def _limbs_sign(limbs: list) -> np.ndarray:
+    """Exact sign ``{-1, 0, +1}`` (int8) of a base-2^16 signed limb list via carry propagation."""
+    n = len(limbs[0])
+    carry = np.zeros(n, dtype=np.int64)
+    low_nz = np.zeros(n, dtype=bool)
+    for limb in limbs:
+        tot = limb + carry
+        rem = tot & _I64_M16
+        carry = tot >> _I64_16
+        low_nz |= rem != 0
+    return np.where(carry < 0, -1, np.where((carry > 0) | low_nz, 1, 0)).astype(np.int8)
+
+
+def _two_sum(a: np.ndarray, b: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """Knuth error-free sum: exact s + e == a + b over R when non-overflowing."""
+    s = a + b
+    v = s - a
+    e = (a - (s - v)) + (b - v)
+    return s, e
+
+
+def _two_diff(a: np.ndarray, b: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """Shewchuk/Knuth error-free difference: exact s + e == a - b over R when non-overflowing."""
+    s = a - b
+    bv = a - s
+    av = s + bv
+    e = (a - av) + (bv - b)
+    return s, e
+
+
+def _two_prod(a: np.ndarray, b: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """Veltkamp-Dekker error-free product: exact p + e == a * b when normal and non-overflowing."""
+    p = a * b
+    ca = _DD_SPLIT * a
+    ah = ca - (ca - a)
+    al = a - ah
+    cb = _DD_SPLIT * b
+    bh = cb - (cb - b)
+    bl = b - bh
+    e = ((ah * bh - p) + ah * bl + al * bh) + al * bl
+    return p, e
+
+
+def _dd_minor2(
+    a_h: np.ndarray, a_l: np.ndarray,
+    b_h: np.ndarray, b_l: np.ndarray,
+    c_h: np.ndarray, c_l: np.ndarray,
+    d_h: np.ndarray, d_l: np.ndarray,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Double-double 2x2 determinant (a_h+a_l)*(b_h+b_l) - (c_h+c_l)*(d_h+d_l)."""
+    p1h, p1l = _two_prod(a_h, b_h)
+    p1e = p1l + (a_h * b_l + a_l * b_h)
+    p2h, p2l = _two_prod(c_h, d_h)
+    p2e = p2l + (c_h * d_l + c_l * d_h)
+    dh, dl = _two_diff(p1h, p2h)
+    return _two_sum(dh, dl + (p1e - p2e))
+
+
+def _cross_dd(
+    a: np.ndarray, b: np.ndarray, c: np.ndarray
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Double-double cross product ``(b - a) x (c - a)`` with rigorous bound and product gate.
+
+    Per-row product gate requires ``coord_max < 2**400``, ``um, vm`` (computed from
+    ``|hi| + |lo|``) in ``[2**-400, 2**400]``, and ``scale2 = um * vm`` in
+    ``[2**-800, 2**800]``. Each 2x2 minor has error ``<= 9 * eps64**2 * scale2``
+    (2 products with cross-tail/dropped ``lo*lo`` ``<= 2.25*eps^2`` each + exact
+    ``_two_diff`` + tail sum ``<= 4.5*eps^2``), bounded by ``256.0 * eps64**2 * scale2``.
+    """
+    k = len(a)
+    if k == 0:
+        z3 = np.zeros((0, 3), dtype=np.float64)
+        z1 = np.zeros(0, dtype=np.float64)
+        return z3, z3, z1, np.zeros(0, dtype=bool)
+    eps64 = float(np.finfo(np.float64).eps)
+    with np.errstate(over="ignore", invalid="ignore", under="ignore"):
+        coord_max = np.maximum(
+            np.abs(a).max(axis=1),
+            np.maximum(np.abs(b).max(axis=1), np.abs(c).max(axis=1)),
+        )
+        uh, ul = _two_diff(b, a)
+        vh, vl = _two_diff(c, a)
+        um = (np.abs(uh) + np.abs(ul)).max(axis=1)
+        vm = (np.abs(vh) + np.abs(vl)).max(axis=1)
+        scale2 = um * vm
+        gate = (
+            np.isfinite(coord_max) & (coord_max < _DD_COMP_MAX)
+            & np.isfinite(um) & (um >= _DD_COMP_MIN) & (um <= _DD_COMP_MAX)
+            & np.isfinite(vm) & (vm >= _DD_COMP_MIN) & (vm <= _DD_COMP_MAX)
+            & np.isfinite(scale2) & (scale2 >= _DD_PROD_MIN) & (scale2 <= _DD_PROD_MAX)
+        )
+        n_h = np.zeros((k, 3), dtype=np.float64)
+        n_l = np.zeros((k, 3), dtype=np.float64)
+        err_n = np.full(k, np.inf, dtype=np.float64)
+        if gate.any():
+            g = np.flatnonzero(gate)
+            ug_h, ug_l = uh[g], ul[g]
+            vg_h, vg_l = vh[g], vl[g]
+            cxh, cxl = _dd_minor2(
+                ug_h[:, 1], ug_l[:, 1], vg_h[:, 2], vg_l[:, 2],
+                ug_h[:, 2], ug_l[:, 2], vg_h[:, 1], vg_l[:, 1],
+            )
+            cyh, cyl = _dd_minor2(
+                ug_h[:, 2], ug_l[:, 2], vg_h[:, 0], vg_l[:, 0],
+                ug_h[:, 0], ug_l[:, 0], vg_h[:, 2], vg_l[:, 2],
+            )
+            czh, czl = _dd_minor2(
+                ug_h[:, 0], ug_l[:, 0], vg_h[:, 1], vg_l[:, 1],
+                ug_h[:, 1], ug_l[:, 1], vg_h[:, 0], vg_l[:, 0],
+            )
+            n_h[g, 0], n_h[g, 1], n_h[g, 2] = cxh, cyh, czh
+            n_l[g, 0], n_l[g, 1], n_l[g, 2] = cxl, cyl, czl
+            err_n[g] = (256.0 * (eps64 * eps64)) * scale2[g]
+            fin = (
+                np.isfinite(n_h[g]).all(axis=1)
+                & np.isfinite(n_l[g]).all(axis=1)
+                & np.isfinite(err_n[g])
+                & (err_n[g] > 0.0)
+            )
+            if not fin.all():
+                gate[g[~fin]] = False
+                err_n[g[~fin]] = np.inf
+    return n_h, n_l, err_n, gate
+
+
+def _cross_nonzero_stage_bc(
+    a: np.ndarray, b: np.ndarray, c: np.ndarray
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Exact Stage-B/C non-degeneracy oracle for ``(b - a) x (c - a) != 0``.
+
+    Returns ``(is_nonzero: bool, decided: bool)``. Rows with ``decided == True`` and
+    ``is_nonzero == False`` are certified exact collinear zero-area triangles.
+    """
+    k = len(a)
+    if k == 0:
+        return np.zeros(0, dtype=bool), np.zeros(0, dtype=bool)
+    n_h, _, err_n, gate = _cross_dd(a, b, c)
+    with np.errstate(over="ignore", invalid="ignore", under="ignore"):
+        dec_b = gate & (np.abs(n_h).max(axis=1) > err_n)
+    is_nz = dec_b.copy()
+    decided = dec_b.copy()
+    surv = np.flatnonzero(~decided)
+    if surv.size:
+        with np.errstate(over="ignore", invalid="ignore", under="ignore"):
+            uh, ul = _two_diff(b[surv], a[surv])
+            vh, vl = _two_diff(c[surv], a[surv])
+            u_i, zu, oku = _vec_to_exact_i64(uh, ul)
+            v_i, zv, okv = _vec_to_exact_i64(vh, vl)
+            ok_c = oku & okv
+            if ok_c.any():
+                sc = surv[ok_c]
+                zero_any = zu[ok_c] | zv[ok_c]
+                if zero_any.any():
+                    decided[sc[zero_any]] = True
+                    is_nz[sc[zero_any]] = False
+                nz_m = ~zero_any
+                if nz_m.any():
+                    sc_nz = sc[nz_m]
+                    U = u_i[ok_c][nz_m]
+                    V = v_i[ok_c][nz_m]
+                    sx = _limbs_sign(_minor2_limbs(U[:, 1], V[:, 2], U[:, 2], V[:, 1]))
+                    sy = _limbs_sign(_minor2_limbs(U[:, 2], V[:, 0], U[:, 0], V[:, 2]))
+                    sz = _limbs_sign(_minor2_limbs(U[:, 0], V[:, 1], U[:, 1], V[:, 0]))
+                    decided[sc_nz] = True
+                    is_nz[sc_nz] = (sx != 0) | (sy != 0) | (sz != 0)
+    return is_nz, decided
+
+
+def _orient3d_stage_b(
+    a: np.ndarray, b: np.ndarray, c: np.ndarray, d: np.ndarray, *, stage_c: bool = False
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Double-double ``orient3d = ((b - a) x (c - a)) . (d - a)`` with optional Stage-C int64 limbs.
+
+    Bound derivation:
+      Edge vectors ``u = b - a``, ``v = c - a``, ``w = d - a`` are formed via exact
+      ``_two_diff`` (``|lo| <= 0.5*eps*|hi|``), and ``um, vm, wm`` are max ``|hi| + |lo|``.
+      Under the per-row product gate (``coord_max < 2**400``, ``um, vm, wm`` in
+      ``[2**-400, 2**400]``, ``scale3 = um * vm * wm`` in ``[2**-800, 2**800]``),
+      Veltkamp split stays below ``2**829 << 2**1024`` and subnormal error is
+      ``<= 2**-1072 * max(1, wm) << 2**-892 * max(1, wm) <= err_B``.
+      Across the 6 triple-product terms (3 DD 2x2 minors, 3 DD products with ``w``,
+      and 2 DD sums: ~20 DD ops, each <= 4*eps64**2 relative error summed over the
+      6 triple-product terms), total error is ``<= 96 * eps64**2 * scale3``.
+      We certify signs against ``err_B = 4096.0 * (eps64 * eps64) * scale3`` (>40x margin).
+      When ``stage_c=True``, Stage-B survivors with all 9 TwoDiff tails ``== 0`` and
+      per-vector nonzero exponent spread ``<= 9`` (A-4) are decided exactly in 10-limb
+      base-2^16 signed ``int64`` arithmetic (max limb ``< 2**55 << 2**63 - 1``).
+    """
+    k = len(a)
+    if k == 0:
+        z = np.zeros(0, dtype=np.float64)
+        return z, z, z, np.zeros(0, dtype=np.int8), np.zeros(0, dtype=bool)
+    eps64 = float(np.finfo(np.float64).eps)
+    with np.errstate(over="ignore", invalid="ignore", under="ignore"):
+        coord_max = np.maximum(
+            np.maximum(np.abs(a).max(axis=1), np.abs(b).max(axis=1)),
+            np.maximum(np.abs(c).max(axis=1), np.abs(d).max(axis=1)),
+        )
+        uh, ul = _two_diff(b, a)
+        vh, vl = _two_diff(c, a)
+        wh, wl = _two_diff(d, a)
+        um = (np.abs(uh) + np.abs(ul)).max(axis=1)
+        vm = (np.abs(vh) + np.abs(vl)).max(axis=1)
+        wm = (np.abs(wh) + np.abs(wl)).max(axis=1)
+        scale3 = um * vm * wm
+        gate = (
+            np.isfinite(coord_max) & (coord_max < _DD_COMP_MAX)
+            & np.isfinite(um) & (um >= _DD_COMP_MIN) & (um <= _DD_COMP_MAX)
+            & np.isfinite(vm) & (vm >= _DD_COMP_MIN) & (vm <= _DD_COMP_MAX)
+            & np.isfinite(wm) & (wm >= _DD_COMP_MIN) & (wm <= _DD_COMP_MAX)
+            & np.isfinite(scale3) & (scale3 >= _DD_PROD_MIN) & (scale3 <= _DD_PROD_MAX)
+        )
+        det_h = np.zeros(k, dtype=np.float64)
+        det_l = np.zeros(k, dtype=np.float64)
+        err_b = np.full(k, np.inf, dtype=np.float64)
+        decided = np.zeros(k, dtype=bool)
+        sgn = np.zeros(k, dtype=np.int8)
+        if gate.any():
+            g = np.flatnonzero(gate)
+            ug_h, ug_l = uh[g], ul[g]
+            vg_h, vg_l = vh[g], vl[g]
+            wg_h, wg_l = wh[g], wl[g]
+            cxh, cxl = _dd_minor2(
+                ug_h[:, 1], ug_l[:, 1], vg_h[:, 2], vg_l[:, 2],
+                ug_h[:, 2], ug_l[:, 2], vg_h[:, 1], vg_l[:, 1],
+            )
+            cyh, cyl = _dd_minor2(
+                ug_h[:, 2], ug_l[:, 2], vg_h[:, 0], vg_l[:, 0],
+                ug_h[:, 0], ug_l[:, 0], vg_h[:, 2], vg_l[:, 2],
+            )
+            czh, czl = _dd_minor2(
+                ug_h[:, 0], ug_l[:, 0], vg_h[:, 1], vg_l[:, 1],
+                ug_h[:, 1], ug_l[:, 1], vg_h[:, 0], vg_l[:, 0],
+            )
+
+            qxh, qxl = _two_prod(cxh, wg_h[:, 0])
+            txh, txl = _two_sum(qxh, qxl + (cxh * wg_l[:, 0] + cxl * wg_h[:, 0]))
+            qyh, qyl = _two_prod(cyh, wg_h[:, 1])
+            tyh, tyl = _two_sum(qyh, qyl + (cyh * wg_l[:, 1] + cyl * wg_h[:, 1]))
+            qzh, qzl = _two_prod(czh, wg_h[:, 2])
+            tzh, tzl = _two_sum(qzh, qzl + (czh * wg_l[:, 2] + czl * wg_h[:, 2]))
+
+            s01h, s01e = _two_sum(txh, tyh)
+            s01h, s01l = _two_sum(s01h, s01e + (txl + tyl))
+            sh, se = _two_sum(s01h, tzh)
+            dh, dl = _two_sum(sh, se + (s01l + tzl))
+
+            eb = (4096.0 * (eps64 * eps64)) * scale3[g]
+            det_h[g] = dh
+            det_l[g] = dl
+            err_b[g] = eb
+            dec_g = (
+                np.isfinite(dh) & np.isfinite(dl) & np.isfinite(eb)
+                & (eb > 0.0) & (np.abs(dh) > eb)
+            )
+            decided[g] = dec_g
+            sgn[g] = np.where(dec_g, np.where(dh > 0.0, 1, -1), 0).astype(np.int8)
+
+        if stage_c:
+            surv = np.flatnonzero(~decided)
+            if surv.size:
+                u_i, zu, oku = _vec_to_exact_i64(uh[surv], ul[surv])
+                v_i, zv, okv = _vec_to_exact_i64(vh[surv], vl[surv])
+                w_i, zw, okw = _vec_to_exact_i64(wh[surv], wl[surv])
+                ok_c = oku & okv & okw
+                if ok_c.any():
+                    sc = surv[ok_c]
+                    zero_any = zu[ok_c] | zv[ok_c] | zw[ok_c]
+                    if zero_any.any():
+                        decided[sc[zero_any]] = True
+                        sgn[sc[zero_any]] = 0
+                    nz_m = ~zero_any
+                    if nz_m.any():
+                        sc_nz = sc[nz_m]
+                        U = u_i[ok_c][nz_m]
+                        V = v_i[ok_c][nz_m]
+                        W = w_i[ok_c][nz_m]
+                        cx = _minor2_limbs(U[:, 1], V[:, 2], U[:, 2], V[:, 1])
+                        cy = _minor2_limbs(U[:, 2], V[:, 0], U[:, 0], V[:, 2])
+                        cz = _minor2_limbs(U[:, 0], V[:, 1], U[:, 1], V[:, 0])
+                        wx = _split4(W[:, 0])
+                        wy = _split4(W[:, 1])
+                        wz = _split4(W[:, 2])
+                        det_limbs = [np.zeros(len(sc_nz), dtype=np.int64) for _ in range(10)]
+                        for p_i in range(7):
+                            cxp, cyp, czp = cx[p_i], cy[p_i], cz[p_i]
+                            for q_i in range(4):
+                                det_limbs[p_i + q_i] += cxp * wx[q_i] + cyp * wy[q_i] + czp * wz[q_i]
+                        sgn[sc_nz] = _limbs_sign(det_limbs)
+                        decided[sc_nz] = True
+    return det_h, det_l, err_b, sgn, decided
+
+
+def _orient2d_stage_b(
+    p: np.ndarray, q: np.ndarray, r: np.ndarray, *, stage_c: bool = True
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Double-double 2D orientation ``(q - p) x (r - p)`` with optional Stage-C int64 limbs."""
+    k = len(p)
+    if k == 0:
+        return np.zeros(0, dtype=np.int8), np.zeros(0, dtype=bool)
+    eps64 = float(np.finfo(np.float64).eps)
+    with np.errstate(over="ignore", invalid="ignore", under="ignore"):
+        coord_max = np.maximum(
+            np.abs(p).max(axis=1),
+            np.maximum(np.abs(q).max(axis=1), np.abs(r).max(axis=1)),
+        )
+        uh, ul = _two_diff(q, p)
+        vh, vl = _two_diff(r, p)
+        um = (np.abs(uh) + np.abs(ul)).max(axis=1)
+        vm = (np.abs(vh) + np.abs(vl)).max(axis=1)
+        scale2 = um * vm
+        gate = (
+            np.isfinite(coord_max) & (coord_max < _DD_COMP_MAX)
+            & np.isfinite(um) & (um >= _DD_COMP_MIN) & (um <= _DD_COMP_MAX)
+            & np.isfinite(vm) & (vm >= _DD_COMP_MIN) & (vm <= _DD_COMP_MAX)
+            & np.isfinite(scale2) & (scale2 >= _DD_PROD_MIN) & (scale2 <= _DD_PROD_MAX)
+        )
+        decided = np.zeros(k, dtype=bool)
+        sgn = np.zeros(k, dtype=np.int8)
+        if gate.any():
+            g = np.flatnonzero(gate)
+            ug_h, ug_l = uh[g], ul[g]
+            vg_h, vg_l = vh[g], vl[g]
+            dh, dl = _dd_minor2(
+                ug_h[:, 0], ug_l[:, 0], vg_h[:, 1], vg_l[:, 1],
+                ug_h[:, 1], ug_l[:, 1], vg_h[:, 0], vg_l[:, 0],
+            )
+            eb = (256.0 * (eps64 * eps64)) * scale2[g]
+            dec_g = (
+                np.isfinite(dh) & np.isfinite(dl) & np.isfinite(eb)
+                & (eb > 0.0) & (np.abs(dh) > eb)
+            )
+            decided[g] = dec_g
+            sgn[g] = np.where(dec_g, np.where(dh > 0.0, 1, -1), 0).astype(np.int8)
+
+        if stage_c:
+            surv = np.flatnonzero(~decided)
+            if surv.size:
+                u_i, zu, oku = _vec_to_exact_i64(uh[surv], ul[surv])
+                v_i, zv, okv = _vec_to_exact_i64(vh[surv], vl[surv])
+                ok_c = oku & okv
+                if ok_c.any():
+                    sc = surv[ok_c]
+                    zero_any = zu[ok_c] | zv[ok_c]
+                    if zero_any.any():
+                        decided[sc[zero_any]] = True
+                        sgn[sc[zero_any]] = 0
+                    nz_m = ~zero_any
+                    if nz_m.any():
+                        sc_nz = sc[nz_m]
+                        U = u_i[ok_c][nz_m]
+                        V = v_i[ok_c][nz_m]
+                        sgn[sc_nz] = _limbs_sign(_minor2_limbs(U[:, 0], V[:, 1], U[:, 1], V[:, 0]))
+                        decided[sc_nz] = True
+    return sgn, decided
+
+
+def _interval_bounds(
+    t_arr: np.ndarray,
+    o_arr: np.ndarray,
+    ob_arr: np.ndarray,
+    s_arr: np.ndarray,
+    ax_s: np.ndarray,
+    eps64: float,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Conservative interval bounds for triangle-plane intersection along projection axis ``ax_s``."""
+    rr = np.arange(len(t_arr))
+    p = t_arr[rr[:, None], np.arange(3)[None, :], ax_s[:, None]]
+    lo_min_list, lo_max_list, hi_min_list, hi_max_list = [], [], [], []
+    for i in range(3):
+        j = (i + 1) % 3
+        on_plane = s_arr[:, i] == 0
+        cross = (s_arr[:, i] * s_arr[:, j]) < 0
+        oi, oj = o_arr[:, i], o_arr[:, j]
+        obi, obj = ob_arr[:, i], ob_arr[:, j]
+        den = np.where(cross, oi - oj, 1.0)
+        den_min = np.where(cross, (np.abs(oi) - obi) + (np.abs(oj) - obj), 1.0)
+        safe_den = (
+            cross
+            & (np.abs(oi) > obi)
+            & (np.abs(oj) > obj)
+            & (den_min > 0.0)
+            & np.isfinite(den)
+            & np.isfinite(den_min)
+        )
+        tt = np.where(safe_den, oi / np.where(safe_den, den, 1.0), 0.0)
+        dt = np.where(safe_den, (obi + obj) / np.where(safe_den, den_min, 1.0) + 4.0 * eps64, 0.0)
+        pi, pj = p[:, i], p[:, j]
+        pt_c = pi + (pj - pi) * tt
+        err_c = np.where(safe_den, np.abs(pj - pi) * dt + 8.0 * eps64 * (np.abs(pi) + np.abs(pj)), np.inf)
+
+        lo_min_list.append(np.where(on_plane, pi, np.inf))
+        lo_max_list.append(np.where(on_plane, pi, np.inf))
+        hi_min_list.append(np.where(on_plane, pi, -np.inf))
+        hi_max_list.append(np.where(on_plane, pi, -np.inf))
+
+        lo_min_list.append(np.where(cross, pt_c - err_c, np.inf))
+        lo_max_list.append(np.where(cross, pt_c + err_c, np.inf))
+        hi_min_list.append(np.where(cross, pt_c - err_c, -np.inf))
+        hi_max_list.append(np.where(cross, pt_c + err_c, -np.inf))
+
+    return (
+        np.min(np.stack(lo_min_list, axis=1), axis=1),
+        np.min(np.stack(lo_max_list, axis=1), axis=1),
+        np.max(np.stack(hi_min_list, axis=1), axis=1),
+        np.max(np.stack(hi_max_list, axis=1), axis=1),
+    )
+
+
 def _tri_tri(t1: np.ndarray, t2: np.ndarray, eps: float = 0.0) -> Tuple[np.ndarray, np.ndarray]:
-    """Filtered Möller predicate with exact rational orient3d/interval fallback: trả (cắt, đồng phẳng)."""
+    """Filtered Möller predicate with Stage-B double-double & exact rational fallback: trả (cắt, đồng phẳng)."""
     _ = eps  # eps pads broad-phase AABBs only; narrow-phase predicates resolve exact binary geometry.
     m = len(t1)
     if m == 0:
@@ -515,7 +988,7 @@ def _tri_tri(t1: np.ndarray, t2: np.ndarray, eps: float = 0.0) -> Tuple[np.ndarr
     tiny64 = float(np.finfo(np.float64).tiny)
     hit = np.zeros(m, dtype=bool)
     cop = np.zeros(m, dtype=bool)
-    with np.errstate(over="ignore", invalid="ignore"):
+    with np.errstate(over="ignore", invalid="ignore", under="ignore"):
         a0, a1, a2 = t1[:, 0], t1[:, 1], t1[:, 2]
         b0, b1, b2 = t2[:, 0], t2[:, 1], t2[:, 2]
         u1, v1 = a1 - a0, a2 - a0
@@ -529,11 +1002,9 @@ def _tri_tri(t1: np.ndarray, t2: np.ndarray, eps: float = 0.0) -> Tuple[np.ndarr
         n1_bnd = 16.0 * eps64 * um1 * vm1 + 16.0 * tiny64
         n2_bnd = 16.0 * eps64 * um2 * vm2 + 16.0 * tiny64
         degen_certain = (um1 == 0.0) | (vm1 == 0.0) | (um2 == 0.0) | (vm2 == 0.0)
-        normal_unc = (~degen_certain) & (
-            (n1_max <= n1_bnd) | (n2_max <= n2_bnd)
-            | ~np.isfinite(n1_max) | ~np.isfinite(n2_max)
-            | ~np.isfinite(n1_bnd) | ~np.isfinite(n2_bnd)
-        )
+        n1_unc = (~degen_certain) & ((n1_max <= n1_bnd) | ~np.isfinite(n1_max) | ~np.isfinite(n1_bnd))
+        n2_unc = (~degen_certain) & ((n2_max <= n2_bnd) | ~np.isfinite(n2_max) | ~np.isfinite(n2_bnd))
+        normal_unc = n1_unc | n2_unc
 
         w2 = t2 - a0[:, None, :]
         w1 = t1 - b0[:, None, :]
@@ -547,10 +1018,10 @@ def _tri_tri(t1: np.ndarray, t2: np.ndarray, eps: float = 0.0) -> Tuple[np.ndarr
         ob1 = 64.0 * eps64 * (um2 * vm2)[:, None] * wm1 + 16.0 * tiny64 * np.maximum(wm1, 1.0)
         o2 = np.where(eq2, 0.0, o2)
         o1 = np.where(eq1, 0.0, o1)
-        unc2 = (~eq2) & ((np.abs(o2) <= ob2) | ~np.isfinite(o2) | ~np.isfinite(ob2))
-        unc1 = (~eq1) & ((np.abs(o1) <= ob1) | ~np.isfinite(o1) | ~np.isfinite(ob1))
-        s2 = np.where(eq2 | unc2, 0, np.where(o2 > ob2, 1, np.where(o2 < -ob2, -1, 0)))
-        s1 = np.where(eq1 | unc1, 0, np.where(o1 > ob1, 1, np.where(o1 < -ob1, -1, 0)))
+        unc2 = (~eq2) & (n1_unc[:, None] | (np.abs(o2) <= ob2) | ~np.isfinite(o2) | ~np.isfinite(ob2))
+        unc1 = (~eq1) & (n2_unc[:, None] | (np.abs(o1) <= ob1) | ~np.isfinite(o1) | ~np.isfinite(ob1))
+        s2 = np.where(eq2 | unc2, 0, np.where(o2 > ob2, 1, np.where(o2 < -ob2, -1, 0))).astype(np.int8)
+        s1 = np.where(eq1 | unc1, 0, np.where(o1 > ob1, 1, np.where(o1 < -ob1, -1, 0))).astype(np.int8)
 
         all_same_axis = (
             (t1 == a0[:, None, :]).all(axis=1) & (t2 == a0[:, None, :]).all(axis=1)
@@ -569,8 +1040,82 @@ def _tri_tri(t1: np.ndarray, t2: np.ndarray, eps: float = 0.0) -> Tuple[np.ndarr
         resolved = degen_certain | cop_certain | ((~normal_unc) & (sep2 | sep1 | one2 | one1))
 
         rem = ~resolved
-        need_exact = rem & (normal_unc | ~certain2 | ~certain1)
-        cand_idx = np.flatnonzero(rem & ~need_exact)
+        stage_a_cand = rem & (~normal_unc) & certain2 & certain1
+        stage_b_idx = np.flatnonzero(rem & (normal_unc | ~certain2 | ~certain1))
+        need_exact = np.zeros(m, dtype=bool)
+        stage_b_cand = np.zeros(m, dtype=bool)
+
+        # Stage B/C: vectorized double-double + int64 multi-limb sign refinement (A-1, A-2, A-4, A-6).
+        if stage_b_idx.size:
+            degen_b = np.zeros(m, dtype=bool)
+            u_n1 = stage_b_idx[n1_unc[stage_b_idx]]
+            if u_n1.size:
+                nz1, dec_n1 = _cross_nonzero_stage_bc(t1[u_n1, 0], t1[u_n1, 1], t1[u_n1, 2])
+                n1_unc[u_n1[dec_n1 & nz1]] = False
+                degen_b[u_n1[dec_n1 & (~nz1)]] = True
+            u_n2 = stage_b_idx[n2_unc[stage_b_idx] & (~degen_b[stage_b_idx])]
+            if u_n2.size:
+                nz2, dec_n2 = _cross_nonzero_stage_bc(t2[u_n2, 0], t2[u_n2, 1], t2[u_n2, 2])
+                n2_unc[u_n2[dec_n2 & nz2]] = False
+                degen_b[u_n2[dec_n2 & (~nz2)]] = True
+            # Exact-zero normal -> (hit=False, cop=False) resolved; remaining n_unc -> Fraction.
+            still_n_unc = (~degen_b[stage_b_idx]) & (n1_unc[stage_b_idx] | n2_unc[stage_b_idx])
+            if still_n_unc.any():
+                need_exact[stage_b_idx[still_n_unc]] = True
+            act = stage_b_idx[(~degen_b[stage_b_idx]) & (~still_n_unc)]
+            if act.size:
+                # Re-evaluate coplanarity on rows whose normals are now certified nonzero (A-6).
+                cop_act = all_same_axis[act] | eq2[act].all(axis=1) | eq1[act].all(axis=1)
+                if cop_act.any():
+                    cop[act[cop_act]] = True
+                    act = act[~cop_act]
+            if act.size:
+                r2, k2 = np.nonzero(unc2[act])
+                if r2.size:
+                    rows2 = act[r2]
+                    _, _, _, sg2, dec2 = _orient3d_stage_b(
+                        t1[rows2, 0], t1[rows2, 1], t1[rows2, 2], t2[rows2, k2], stage_c=True
+                    )
+                    if dec2.any():
+                        s2[rows2[dec2], k2[dec2]] = sg2[dec2]
+                        unc2[rows2[dec2], k2[dec2]] = False
+                s2_a = s2[act]
+                cert2_a = ~unc2[act].any(axis=1)
+                sep2_a = (s2_a > 0).all(axis=1) | (s2_a < 0).all(axis=1)
+                cop2_a = (~sep2_a) & cert2_a & (s2_a == 0).all(axis=1)
+                if cop2_a.any():
+                    cop[act[cop2_a]] = True
+                act = act[~(sep2_a | cop2_a)]
+            if act.size:
+                r1, k1 = np.nonzero(unc1[act])
+                if r1.size:
+                    rows1 = act[r1]
+                    _, _, _, sg1, dec1 = _orient3d_stage_b(
+                        t2[rows1, 0], t2[rows1, 1], t2[rows1, 2], t1[rows1, k1], stage_c=True
+                    )
+                    if dec1.any():
+                        s1[rows1[dec1], k1[dec1]] = sg1[dec1]
+                        unc1[rows1[dec1], k1[dec1]] = False
+                s1_a = s1[act]
+                s2_a = s2[act]
+                cert1_a = ~unc1[act].any(axis=1)
+                cert2_a = ~unc2[act].any(axis=1)
+                sep1_a = (s1_a > 0).all(axis=1) | (s1_a < 0).all(axis=1)
+                cop1_a = (~sep1_a) & cert1_a & (s1_a == 0).all(axis=1)
+                if cop1_a.any():
+                    cop[act[cop1_a]] = True
+                one2_a = cert2_a & ((s2_a >= 0).all(axis=1) | (s2_a <= 0).all(axis=1)) & ((s2_a == 0).sum(axis=1) == 1)
+                one1_a = cert1_a & ((s1_a >= 0).all(axis=1) | (s1_a <= 0).all(axis=1)) & ((s1_a == 0).sum(axis=1) == 1)
+                rem_a = act[~(sep1_a | cop1_a | one2_a | one1_a)]
+                if rem_a.size:
+                    both_cert = (~unc2[rem_a].any(axis=1)) & (~unc1[rem_a].any(axis=1))
+                    if (~both_cert).any():
+                        need_exact[rem_a[~both_cert]] = True
+                    if both_cert.any():
+                        stage_b_cand[rem_a[both_cert]] = True
+
+        # Only pairs certified non-degenerate and non-coplanar enter AABB pruning (preserves cop on disjoint AABBs).
+        cand_idx = np.flatnonzero(stage_a_cand | stage_b_cand)
         if cand_idx.size:
             tc1, tc2 = t1[cand_idx], t2[cand_idx]
             bl1, bh1 = tc1.min(axis=1), tc1.max(axis=1)
@@ -578,66 +1123,124 @@ def _tri_tri(t1: np.ndarray, t2: np.ndarray, eps: float = 0.0) -> Tuple[np.ndarr
             aabb_ok = (bl1 <= bh2).all(axis=1) & (bl2 <= bh1).all(axis=1)
             sub = cand_idx[aabb_ok]
             if sub.size:
-                D = np.cross(n1[sub], n2[sub])
-                ax = np.abs(D).argmax(axis=1)
-                d_max = np.abs(D[np.arange(len(sub)), ax])
-                d_bnd = 128.0 * eps64 * (um1[sub] * vm1[sub]) * (um2[sub] * vm2[sub]) + 16.0 * tiny64
-                d_unc = (d_max <= d_bnd) | ~np.isfinite(d_max) | ~np.isfinite(d_bnd)
-                if d_unc.any():
-                    need_exact[sub[d_unc]] = True
-                ok_d = ~d_unc
-                if ok_d.any():
-                    ss = sub[ok_d]
-                    ax_s = ax[ok_d]
-                    rr = np.arange(len(ss))
-
-                    def interval_bounds(t_arr, o_arr, ob_arr, s_arr):
-                        p = t_arr[rr[:, None], np.arange(3)[None, :], ax_s[:, None]]
-                        lo_min_list, lo_max_list, hi_min_list, hi_max_list = [], [], [], []
-                        for i in range(3):
-                            j = (i + 1) % 3
-                            on_plane = s_arr[:, i] == 0
-                            cross = (s_arr[:, i] * s_arr[:, j]) < 0
-                            oi, oj = o_arr[:, i], o_arr[:, j]
-                            obi, obj = ob_arr[:, i], ob_arr[:, j]
-                            den = np.where(cross, oi - oj, 1.0)
-                            den_min = np.where(cross, (np.abs(oi) - obi) + (np.abs(oj) - obj), 1.0)
-                            safe_den = cross & (den_min > 0.0) & np.isfinite(den) & np.isfinite(den_min)
-                            tt = np.where(safe_den, oi / np.where(safe_den, den, 1.0), 0.0)
-                            dt = np.where(safe_den, (obi + obj) / np.where(safe_den, den_min, 1.0) + 4.0 * eps64, 0.0)
-                            pi, pj = p[:, i], p[:, j]
-                            pt_c = pi + (pj - pi) * tt
-                            err_c = np.where(safe_den, np.abs(pj - pi) * dt + 8.0 * eps64 * (np.abs(pi) + np.abs(pj)), np.inf)
-
-                            lo_min_list.append(np.where(on_plane, pi, np.inf))
-                            lo_max_list.append(np.where(on_plane, pi, np.inf))
-                            hi_min_list.append(np.where(on_plane, pi, -np.inf))
-                            hi_max_list.append(np.where(on_plane, pi, -np.inf))
-
-                            lo_min_list.append(np.where(cross, pt_c - err_c, np.inf))
-                            lo_max_list.append(np.where(cross, pt_c + err_c, np.inf))
-                            hi_min_list.append(np.where(cross, pt_c - err_c, -np.inf))
-                            hi_max_list.append(np.where(cross, pt_c + err_c, -np.inf))
-
-                        return (
-                            np.min(np.stack(lo_min_list, axis=1), axis=1),
-                            np.min(np.stack(lo_max_list, axis=1), axis=1),
-                            np.max(np.stack(hi_min_list, axis=1), axis=1),
-                            np.max(np.stack(hi_max_list, axis=1), axis=1),
+                # Exact shared-edge theorem (A-7): non-degenerate, non-coplanar triangles sharing
+                # 2 distinct vertices have identical exact intersection interval [p_ax, q_ax] -> hit=True.
+                shared_edge = (
+                    (eq2[sub].sum(axis=1) == 2)
+                    & (eq1[sub].sum(axis=1) == 2)
+                    & ((s2[sub] != 0).sum(axis=1) == 1)
+                    & ((s1[sub] != 0).sum(axis=1) == 1)
+                )
+                if shared_edge.any():
+                    hit[sub[shared_edge]] = True
+                sub = sub[~shared_edge]
+            if sub.size:
+                sub_a = sub[stage_a_cand[sub]]
+                sub_b = sub[stage_b_cand[sub]]
+                dd_int_parts = [sub_b] if sub_b.size else []
+                if sub_a.size:
+                    D = np.cross(n1[sub_a], n2[sub_a])
+                    ax = np.abs(D).argmax(axis=1)
+                    d_max = np.abs(D[np.arange(len(sub_a)), ax])
+                    d_bnd = 128.0 * eps64 * (um1[sub_a] * vm1[sub_a]) * (um2[sub_a] * vm2[sub_a]) + 16.0 * tiny64
+                    d_unc = (d_max <= d_bnd) | ~np.isfinite(d_max) | ~np.isfinite(d_bnd)
+                    if d_unc.any():
+                        dd_int_parts.append(sub_a[d_unc])
+                    ok_d = ~d_unc
+                    if ok_d.any():
+                        ss = sub_a[ok_d]
+                        ax_s = ax[ok_d]
+                        lo1_min, lo1_max, hi1_min, hi1_max = _interval_bounds(
+                            t1[ss], o1[ss], ob1[ss], s1[ss], ax_s, eps64
                         )
+                        lo2_min, lo2_max, hi2_min, hi2_max = _interval_bounds(
+                            t2[ss], o2[ss], ob2[ss], s2[ss], ax_s, eps64
+                        )
+                        finite_ok = (
+                            np.isfinite(lo1_min) & np.isfinite(lo1_max) & np.isfinite(hi1_min) & np.isfinite(hi1_max)
+                            & np.isfinite(lo2_min) & np.isfinite(lo2_max) & np.isfinite(hi2_min) & np.isfinite(hi2_max)
+                        )
+                        def_hit = finite_ok & (np.maximum(lo1_max, lo2_max) < np.minimum(hi1_min, hi2_min))
+                        def_miss = finite_ok & (np.maximum(lo1_min, lo2_min) >= np.minimum(hi1_max, hi2_max))
+                        int_unc = ~(def_hit | def_miss)
+                        hit[ss[def_hit]] = True
+                        if int_unc.any():
+                            dd_int_parts.append(ss[int_unc])
 
-                    lo1_min, lo1_max, hi1_min, hi1_max = interval_bounds(t1[ss], o1[ss], ob1[ss], s1[ss])
-                    lo2_min, lo2_max, hi2_min, hi2_max = interval_bounds(t2[ss], o2[ss], ob2[ss], s2[ss])
-                    finite_ok = (
-                        np.isfinite(lo1_min) & np.isfinite(lo1_max) & np.isfinite(hi1_min) & np.isfinite(hi1_max)
-                        & np.isfinite(lo2_min) & np.isfinite(lo2_max) & np.isfinite(hi2_min) & np.isfinite(hi2_max)
+                # Stage B double-double interval refinement (A-3 & T-3).
+                if dd_int_parts:
+                    dd_int_idx = np.concatenate(dd_int_parts) if len(dd_int_parts) > 1 else dd_int_parts[0]
+                    n1_h, n1_l, n1_err, g1 = _cross_dd(t1[dd_int_idx, 0], t1[dd_int_idx, 1], t1[dd_int_idx, 2])
+                    n2_h, n2_l, n2_err, g2 = _cross_dd(t2[dd_int_idx, 0], t2[dd_int_idx, 1], t2[dd_int_idx, 2])
+                    D_dd = np.cross(n1_h, n2_h)
+                    ax_dd = np.abs(D_dd).argmax(axis=1)
+                    d_max_dd = np.abs(D_dd[np.arange(len(dd_int_idx)), ax_dd])
+                    n1_m = np.abs(n1_h).max(axis=1)
+                    n2_m = np.abs(n2_h).max(axis=1)
+                    dn1 = np.abs(n1_l).max(axis=1) + n1_err
+                    dn2 = np.abs(n2_l).max(axis=1) + n2_err
+                    d_bnd_dd = (
+                        8.0 * eps64 * n1_m * n2_m
+                        + 2.0 * (n1_m * dn2 + n2_m * dn1 + dn1 * dn2)
+                        + 16.0 * tiny64
                     )
-                    def_hit = finite_ok & (np.maximum(lo1_max, lo2_max) < np.minimum(hi1_min, hi2_min))
-                    def_miss = finite_ok & (np.maximum(lo1_min, lo2_min) >= np.minimum(hi1_max, hi2_max))
-                    int_unc = ~(def_hit | def_miss)
-                    hit[ss[def_hit]] = True
-                    if int_unc.any():
-                        need_exact[ss[int_unc]] = True
+                    d_ok_dd = g1 & g2 & np.isfinite(d_max_dd) & np.isfinite(d_bnd_dd) & (d_max_dd > d_bnd_dd)
+                    if (~d_ok_dd).any():
+                        need_exact[dd_int_idx[~d_ok_dd]] = True
+                    if d_ok_dd.any():
+                        idx_ok = dd_int_idx[d_ok_dd]
+                        ax_ok = ax_dd[d_ok_dd]
+                        k_ok = len(idx_ok)
+                        o1_h = np.zeros((k_ok, 3), dtype=np.float64)
+                        ob1_dd = np.zeros((k_ok, 3), dtype=np.float64)
+                        o2_h = np.zeros((k_ok, 3), dtype=np.float64)
+                        ob2_dd = np.zeros((k_ok, 3), dtype=np.float64)
+                        all_o_ok = np.ones(k_ok, dtype=bool)
+                        s1_ok = s1[idx_ok]
+                        s2_ok = s2[idx_ok]
+                        for k_v in range(3):
+                            mask1 = s1_ok[:, k_v] != 0
+                            if mask1.any():
+                                r_m = idx_ok[mask1]
+                                dh, dl, eb, sg, dec = _orient3d_stage_b(
+                                    t2[r_m, 0], t2[r_m, 1], t2[r_m, 2], t1[r_m, k_v]
+                                )
+                                ob_v = np.abs(dl) + eb
+                                good = dec & (sg == s1_ok[mask1, k_v]) & np.isfinite(ob_v) & (np.abs(dh) > ob_v)
+                                o1_h[mask1, k_v] = dh
+                                ob1_dd[mask1, k_v] = ob_v
+                                all_o_ok[mask1] &= good
+                            mask2 = s2_ok[:, k_v] != 0
+                            if mask2.any():
+                                r_m = idx_ok[mask2]
+                                dh, dl, eb, sg, dec = _orient3d_stage_b(
+                                    t1[r_m, 0], t1[r_m, 1], t1[r_m, 2], t2[r_m, k_v]
+                                )
+                                ob_v = np.abs(dl) + eb
+                                good = dec & (sg == s2_ok[mask2, k_v]) & np.isfinite(ob_v) & (np.abs(dh) > ob_v)
+                                o2_h[mask2, k_v] = dh
+                                ob2_dd[mask2, k_v] = ob_v
+                                all_o_ok[mask2] &= good
+                        if (~all_o_ok).any():
+                            need_exact[idx_ok[~all_o_ok]] = True
+                        if all_o_ok.any():
+                            ss_dd = idx_ok[all_o_ok]
+                            lo1_min, lo1_max, hi1_min, hi1_max = _interval_bounds(
+                                t1[ss_dd], o1_h[all_o_ok], ob1_dd[all_o_ok], s1_ok[all_o_ok], ax_ok[all_o_ok], eps64
+                            )
+                            lo2_min, lo2_max, hi2_min, hi2_max = _interval_bounds(
+                                t2[ss_dd], o2_h[all_o_ok], ob2_dd[all_o_ok], s2_ok[all_o_ok], ax_ok[all_o_ok], eps64
+                            )
+                            fin_dd = (
+                                np.isfinite(lo1_min) & np.isfinite(lo1_max) & np.isfinite(hi1_min) & np.isfinite(hi1_max)
+                                & np.isfinite(lo2_min) & np.isfinite(lo2_max) & np.isfinite(hi2_min) & np.isfinite(hi2_max)
+                            )
+                            def_hit_dd = fin_dd & (np.maximum(lo1_max, lo2_max) < np.minimum(hi1_min, hi2_min))
+                            def_miss_dd = fin_dd & (np.maximum(lo1_min, lo2_min) >= np.minimum(hi1_max, hi2_max))
+                            int_unc_dd = ~(def_hit_dd | def_miss_dd)
+                            hit[ss_dd[def_hit_dd]] = True
+                            if int_unc_dd.any():
+                                need_exact[ss_dd[int_unc_dd]] = True
 
     for idx in np.flatnonzero(need_exact).tolist():
         h_ex, c_ex = _exact_tri_tri_pair(t1[idx], t2[idx])
@@ -648,13 +1251,13 @@ def _tri_tri(t1: np.ndarray, t2: np.ndarray, eps: float = 0.0) -> Tuple[np.ndarr
 
 
 def _coplanar_overlap(a: np.ndarray, b: np.ndarray) -> np.ndarray:
-    """Strict positive-area overlap via filtered six separating axes with exact rational fallback."""
+    """Strict positive-area overlap via filtered six separating axes with DD & exact rational fallback."""
     m = len(a)
     if m == 0:
         return np.zeros(0, dtype=bool)
     eps64 = float(np.finfo(np.float64).eps)
     tiny64 = float(np.finfo(np.float64).tiny)
-    with np.errstate(over="ignore", invalid="ignore"):
+    with np.errstate(over="ignore", invalid="ignore", under="ignore"):
         u = a[:, 1] - a[:, 0]
         v = a[:, 2] - a[:, 0]
         normal = np.cross(u, v)
@@ -699,6 +1302,58 @@ def _coplanar_overlap(a: np.ndarray, b: np.ndarray) -> np.ndarray:
                 unc |= (~edge_sep) & (~edge_not_sep)
         overlap = ~def_sep
         need_exact = unc & (~def_sep)
+
+        # Stage B vectorized 2D exact orient2d on unc rows whose drop axis is certified equal
+        # to exact argmax(|n(a)|) (A-5: preserves exact drop-axis parity on near-coplanar pairs).
+        idx_u = np.flatnonzero(need_exact)
+        if idx_u.size:
+            an = np.abs(normal[idx_u])
+            nb = n_bnd[idx_u]
+            dr = drop[idx_u]
+            rr = np.arange(len(idx_u))
+            nd = an[rr, dr]
+            drop_cert = (
+                (~proj_unc[idx_u])
+                & np.isfinite(an).all(axis=1)
+                & np.isfinite(nb)
+                & (nd - nb > an[rr, (dr + 1) % 3] + nb)
+                & (nd - nb > an[rr, (dr + 2) % 3] + nb)
+            )
+            idx_c = idx_u[drop_cert]
+            if idx_c.size:
+                a2_c = a2[idx_c]
+                b2_c = b2[idx_c]
+                k = len(idx_c)
+                c_sep = np.zeros(k, dtype=bool)
+                c_unc = np.zeros(k, dtype=bool)
+                for tri, other in ((a2_c, b2_c), (b2_c, a2_c)):
+                    area_sgn, area_dec = _orient2d_stage_b(tri[:, 0], tri[:, 1], tri[:, 2], stage_c=True)
+                    c_sep |= area_dec & (area_sgn == 0)
+                    c_unc |= ~area_dec
+                    valid_tri = area_dec & (area_sgn != 0) & (~c_sep)
+                    for i in range(3):
+                        p = tri[:, i]
+                        q = tri[:, (i + 1) % 3]
+                        def_in = np.zeros(k, dtype=bool)
+                        all_out = np.ones(k, dtype=bool)
+                        for j in range(3):
+                            w = other[:, j]
+                            on_end = (w == p).all(axis=1) | (w == q).all(axis=1)
+                            sgn_w, dec_w = _orient2d_stage_b(p, q, w, stage_c=True)
+                            prod_s = sgn_w * area_sgn
+                            def_in |= (~on_end) & dec_w & (prod_s > 0)
+                            all_out &= on_end | (dec_w & (prod_s <= 0))
+                        edge_sep = valid_tri & all_out
+                        edge_not_sep = valid_tri & def_in
+                        c_sep |= edge_sep
+                        c_unc |= valid_tri & (~edge_sep) & (~edge_not_sep)
+                if c_sep.any():
+                    overlap[idx_c[c_sep]] = False
+                    need_exact[idx_c[c_sep]] = False
+                def_ov = (~c_sep) & (~c_unc)
+                if def_ov.any():
+                    overlap[idx_c[def_ov]] = True
+                    need_exact[idx_c[def_ov]] = False
     for idx in np.flatnonzero(need_exact).tolist():
         overlap[idx] = _exact_coplanar_overlap_pair(a[idx], b[idx])
     return overlap
