@@ -18,6 +18,8 @@ except ImportError:
     qt = None  # type: ignore
     _HAS_QT = False
 
+from ivn.review import ReviewGraph as _REVIEW_GRAPH_CLS
+
 from ..logic.implant_edit import (
     ESTIMATED_POSE_VI,
     FAIL,
@@ -28,6 +30,12 @@ from ..logic.implant_edit import (
     autoplan_preview_key,
     build_editor_for_session,
     prepare_autoplan,
+)
+from ..logic.primary_stability_loading_step import (
+    PrimaryStabilityLoadingStepError,
+    evaluate_draft_primary_stability_qc,
+    format_primary_stability_qc_status,
+    parse_clinician_stability_field,
 )
 
 _VERDICT_STYLE = {
@@ -41,8 +49,22 @@ _COORD_RANGE = 5000.0
 class ImplantEditPanel:
     """Widget chỉnh tay implant; tạo editor khi ca đang nạp đủ điều kiện hiển thị."""
 
+    last_primary_stability_qc: Any = None
+    last_primary_stability_diagnostics: Any = None
+    primary_stability_qc_error: Optional[str] = None
+    _primary_stability_qc_preset_path: Any = None
+    _primary_stability_pose_key: Any = None
+    stability_box: Any = None
+    torque_edit: Any = None
+    isq_edit: Any = None
+    parafunction_check: Any = None
+    major_graft_check: Any = None
+    stability_btn: Any = None
+    primary_stability_label: Any = None
+
     def __init__(self, session: Any, actor_provider: Callable[[], str], shell_refresh: Callable[[], None],
-                 on_commit: Optional[Callable[[Any], None]] = None) -> None:
+                 on_commit: Optional[Callable[[Any], None]] = None,
+                 *, primary_stability_qc_preset_path: Any = None) -> None:
         self.session = session
         self._on_commit = on_commit
         self._actor_provider = actor_provider
@@ -74,6 +96,18 @@ class ImplantEditPanel:
         self._edit_widgets: List[Any] = []
         self.multi_box = None
         self.multi_panel = None
+        self.last_primary_stability_qc = None
+        self.last_primary_stability_diagnostics = None
+        self.primary_stability_qc_error = None
+        self._primary_stability_qc_preset_path = primary_stability_qc_preset_path
+        self._primary_stability_pose_key = None
+        self.stability_box = None
+        self.torque_edit = None
+        self.isq_edit = None
+        self.parafunction_check = None
+        self.major_graft_check = None
+        self.stability_btn = None
+        self.primary_stability_label = None
         if _HAS_QT:
             self._build()
 
@@ -178,6 +212,47 @@ class ImplantEditPanel:
         self.history_text.setReadOnly(True)
         self.history_text.setMaximumHeight(80)
         lay.addWidget(self.history_text)
+
+        if hasattr(qt, "QLineEdit"):
+            self.stability_box = qt.QGroupBox("QC độ ổn định sơ khởi và tải lực tức thì · NHÁP")
+            stab_lay = qt.QVBoxLayout(self.stability_box)
+            stab_note = qt.QLabel(
+                "CBCT không đo được lực siết và ISQ; không suy luận cơ học từ ảnh. "
+                "Chỉ nhập số đo cơ học trong mổ nếu đã đo:"
+            )
+            stab_note.setWordWrap(True)
+            stab_note.setTextFormat(qt.Qt.PlainText)
+            stab_lay.addWidget(stab_note)
+            stab_grid = qt.QGridLayout()
+            stab_grid.addWidget(qt.QLabel("Lực siết trong mổ (Ncm):"), 0, 0)
+            self.torque_edit = qt.QLineEdit()
+            self.torque_edit.setPlaceholderText("Để trống nếu chưa đo; ví dụ 35 hoặc 38,5")
+            self.torque_edit.textChanged.connect(lambda _t="": self._on_stability_input_changed())
+            stab_grid.addWidget(self.torque_edit, 0, 1)
+            stab_grid.addWidget(qt.QLabel("Chỉ số RFA ISQ (1-100):"), 1, 0)
+            self.isq_edit = qt.QLineEdit()
+            self.isq_edit.setPlaceholderText("Để trống nếu chưa đo; ví dụ 72")
+            self.isq_edit.textChanged.connect(lambda _t="": self._on_stability_input_changed())
+            stab_grid.addWidget(self.isq_edit, 1, 1)
+            stab_lay.addLayout(stab_grid)
+            self.parafunction_check = qt.QCheckBox("Có cận chức năng chưa kiểm soát (nghiến răng)")
+            self.parafunction_check.setChecked(False)
+            self.parafunction_check.toggled.connect(lambda _c=False: self._on_stability_input_changed())
+            stab_lay.addWidget(self.parafunction_check)
+            self.major_graft_check = qt.QCheckBox("Cần ghép xương lớn đồng thời")
+            self.major_graft_check.setChecked(False)
+            self.major_graft_check.toggled.connect(lambda _c=False: self._on_stability_input_changed())
+            stab_lay.addWidget(self.major_graft_check)
+            self.stability_btn = qt.QPushButton("Đánh giá QC ổn định sơ khởi và tải lực")
+            self.stability_btn.clicked.connect(lambda _c=False: self._on_evaluate_primary_stability())
+            stab_lay.addWidget(self.stability_btn)
+            self.primary_stability_label = qt.QLabel("")
+            self.primary_stability_label.setWordWrap(True)
+            self.primary_stability_label.setTextFormat(qt.Qt.PlainText)
+            stab_lay.addWidget(self.primary_stability_label)
+            self.stability_box.setEnabled(False)
+            lay.addWidget(self.stability_box)
+
         if self._has_slicer():
             import ctk
 
@@ -282,6 +357,11 @@ class ImplantEditPanel:
     def _drop_editor(self) -> None:
         self._close_multi()
         self._clear_autoplan()
+        self._clear_primary_stability_qc()
+        self._primary_stability_pose_key = None
+        box = getattr(self, "stability_box", None)
+        if box is not None:
+            box.setEnabled(False)
         editor, self.editor = self.editor, None
         if editor is None:
             return
@@ -363,10 +443,176 @@ class ImplantEditPanel:
 
     def dispose(self) -> None:
         self._drop_editor()
-        self._autoplan_timer.stop()
-        if self._autoplan_future is not None:
-            self._autoplan_future.cancel()
+        timer = getattr(self, "_autoplan_timer", None)
+        if timer is not None:
+            timer.stop()
+        future = getattr(self, "_autoplan_future", None)
+        if future is not None:
+            future.cancel()
             self._autoplan_future = None
+
+    # --- QC ổn định sơ khởi và tải lực tức thì (F06-isolated) -----------
+    @staticmethod
+    def _safe_vec_key(raw: Any) -> Any:
+        if raw is None:
+            return None
+        try:
+            return tuple(float(x) for x in raw)
+        except Exception:
+            return None
+
+    def _stability_pose_key(self, editor: Any) -> Any:
+        if editor is None:
+            return None
+        pose = getattr(editor, "current_pose", None)
+        if pose is None:
+            return None
+        session = getattr(self, "session", None)
+        return (
+            id(editor),
+            self._safe_vec_key(getattr(pose, "platform_lps", None)),
+            self._safe_vec_key(getattr(pose, "axis_lps", None)),
+            getattr(pose, "diameter_mm", None),
+            getattr(pose, "length_mm", None),
+            getattr(session, "real_fdi_confirmed", None),
+        )
+
+    def _primary_stability_allowed(self, editor: Any) -> bool:
+        if editor is None:
+            return False
+        if bool(getattr(editor, "preview_only", False)):
+            return False
+        session = getattr(self, "session", None)
+        layers = getattr(session, "layers", None)
+        return getattr(layers, "mode", None) == "clinician"
+
+    def _live_review_graph(self) -> Optional[Any]:
+        session = getattr(self, "session", None)
+        gate = getattr(session, "gate", None)
+        rg = getattr(gate, "graph", None)
+        return rg if type(rg) is _REVIEW_GRAPH_CLS else None
+
+    @staticmethod
+    def _read_clinician_text(widget: Any) -> str:
+        if widget is None:
+            return ""
+        raw = getattr(widget, "text", "")
+        if callable(raw):
+            raw = raw()
+        return raw if type(raw) is str else ""
+
+    @staticmethod
+    def _read_clinician_checked(widget: Any) -> bool:
+        if widget is None:
+            return False
+        is_checked = getattr(widget, "isChecked", None)
+        if callable(is_checked):
+            return bool(is_checked())
+        raw = getattr(widget, "checked", False)
+        if callable(raw):
+            raw = raw()
+        return bool(raw)
+
+    def _set_primary_stability_label(self, text: str, *, status: str = "UNKNOWN") -> None:
+        label = getattr(self, "primary_stability_label", None)
+        if label is None:
+            return
+        label.setText(text)
+        if hasattr(label, "setStyleSheet"):
+            if not text:
+                label.setStyleSheet("")
+            else:
+                style = _VERDICT_STYLE[FAIL] if status == FAIL else _UNKNOWN_STYLE
+                label.setStyleSheet(style)
+
+    def _clear_primary_stability_qc(self) -> None:
+        self.last_primary_stability_qc = None
+        self.last_primary_stability_diagnostics = None
+        self.primary_stability_qc_error = None
+        self._set_primary_stability_label("", status="UNKNOWN")
+
+    def _sync_primary_stability_ui(self, editor: Any) -> None:
+        allowed = self._primary_stability_allowed(editor)
+        pose_key = self._stability_pose_key(editor) if allowed else None
+        if not allowed or (
+            self._primary_stability_pose_key is not None
+            and pose_key != self._primary_stability_pose_key
+        ):
+            self._clear_primary_stability_qc()
+        self._primary_stability_pose_key = pose_key
+        box = getattr(self, "stability_box", None)
+        if box is not None:
+            box.setEnabled(allowed)
+
+    def _on_stability_input_changed(self) -> None:
+        self._clear_primary_stability_qc()
+
+    def _on_evaluate_primary_stability(self) -> Optional[dict]:
+        editor = getattr(self, "editor", None)
+        if not self._primary_stability_allowed(editor):
+            self._clear_primary_stability_qc()
+            self.primary_stability_qc_error = "QC_UNAVAILABLE"
+            self._set_primary_stability_label(
+                format_primary_stability_qc_status(None, error_code="QC_UNAVAILABLE"),
+                status="UNKNOWN",
+            )
+            return None
+
+        try:
+            torque_ncm = parse_clinician_stability_field(
+                self._read_clinician_text(getattr(self, "torque_edit", None)),
+                kind="torque_ncm",
+            )
+            isq_val = parse_clinician_stability_field(
+                self._read_clinician_text(getattr(self, "isq_edit", None)),
+                kind="isq",
+            )
+        except PrimaryStabilityLoadingStepError:
+            self._clear_primary_stability_qc()
+            self.primary_stability_qc_error = "INPUT_INVALID"
+            self._set_primary_stability_label(
+                format_primary_stability_qc_status(None, error_code="INPUT_INVALID"),
+                status="UNKNOWN",
+            )
+            return None
+
+        has_parafunction = self._read_clinician_checked(getattr(self, "parafunction_check", None))
+        has_major_graft = self._read_clinician_checked(getattr(self, "major_graft_check", None))
+        pose = getattr(editor, "current_pose", None)
+        session = getattr(self, "session", None)
+        real_fdi = getattr(session, "real_fdi_confirmed", None)
+        fdi_confirmed = type(real_fdi) is int
+        live_rg = self._live_review_graph()
+
+        try:
+            outcome = evaluate_draft_primary_stability_qc(
+                pose,
+                insertion_torque_ncm=torque_ncm,
+                isq_value=isq_val,
+                has_uncontrolled_parafunction=has_parafunction,
+                requires_major_simultaneous_graft=has_major_graft,
+                site_fdi=real_fdi if fdi_confirmed else None,
+                fdi_confirmed=fdi_confirmed,
+                preset_path=getattr(self, "_primary_stability_qc_preset_path", None),
+                review_graph=live_rg,
+            )
+        except Exception:
+            self._clear_primary_stability_qc()
+            self.primary_stability_qc_error = "QC_UNAVAILABLE"
+            self._set_primary_stability_label(
+                format_primary_stability_qc_status(None, error_code="QC_UNAVAILABLE"),
+                status="UNKNOWN",
+            )
+            return None
+
+        self.last_primary_stability_qc = outcome["qc"]
+        self.last_primary_stability_diagnostics = outcome["diagnostics"]
+        self.primary_stability_qc_error = None
+        self._primary_stability_pose_key = self._stability_pose_key(editor)
+        status = outcome["diagnostics"].get("status", "UNKNOWN")
+        text = format_primary_stability_qc_status(outcome)
+        self._set_primary_stability_label(text, status=status)
+        return outcome
 
     def _on_autoplan(self) -> None:
         key = autoplan_preview_key(self.session, self.editor)
@@ -421,6 +667,10 @@ class ImplantEditPanel:
         editor = getattr(self, "editor", None)
         if editor is None or self._bundle_ref is not self.session.demo_bundle:
             return
+        new_key = self._stability_pose_key(editor)
+        if new_key != self._primary_stability_pose_key:
+            self._clear_primary_stability_qc()
+            self._primary_stability_pose_key = new_key
         if editor.preview_only:
             self._clear_autoplan()
             if not self.session.demo_mode or self.session.real_seed is not None:
@@ -451,6 +701,7 @@ class ImplantEditPanel:
         self.autoplan_btn.setVisible(key is not None)
         self.autoplan_label.setVisible(key is not None)
         self.autoplan_btn.setEnabled(key is not None and self._autoplan_future is None)
+        self._sync_primary_stability_ui(editor)
         if editor is None:
             msg = self._error or (
                 self.session.locked_message(7) if self.session.is_real_case()

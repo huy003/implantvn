@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "preset_id": "primary_stability_loading_qc_ivn_v1",
+  "preset_source": "ivn_estimated_no_bsr_formula",
+  "frame": "CBCT_LPS",
+  "units": "mm",
+  "evidence_tier": "ESTIMATED",
+  "review_mode": "draft_ai",
+  "requires_doctor_confirmation": true,
+  "disclaimer_vi": "ESTIMATED — Kiểm định độ ổn định sơ khởi và tải lực tức thì (Ncm và ISQ thang 1-100) NHÁP nghiên cứu do ImplantVN ước lượng (KHÔNG phải ngưỡng lâm sàng đã duyệt); CBCT không đo được lực siết và ISQ; không suy luận cơ học từ ảnh; chỉ chấp nhận số đo cơ học trong mổ do bác sĩ nhập tay; chế độ mặc định Bước 7 là một trụ đơn lẻ chưa nẹp (single_unsplinted) và cần bác sĩ xác nhận. RESEARCH ONLY.",
+  "assumptions": {
+    "default_loading_mode": "single_unsplinted",
+    "unconfirmed_fdi_default_side": "midline",
+    "cbct_mechanical_inference": "forbidden_f06"
+  },
+  "parameters": {
+    "min_single_site_torque_ncm": 35.0,
+    "max_safe_torque_ncm": 70.0,
+    "min_single_site_isq": 70.0,
+    "min_splinted_site_torque_ncm": 25.0,
+    "min_splinted_mean_torque_ncm": 35.0,
+    "min_splinted_site_isq": 60.0,
+    "min_splinted_implant_count": 4,
+    "min_splinted_cross_arch_span_mm": 20.0,
+    "allow_immediate_load_with_parafunction": false,
+    "allow_immediate_load_with_major_graft": false
+  }
+}
