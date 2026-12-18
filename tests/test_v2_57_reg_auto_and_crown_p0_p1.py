@@ -622,8 +622,13 @@ def test_c1_resolve_collisions_bsr_blocks_induced_self_intersection():
         max_move_mm=1.0,
     )
     snapshot = verts.copy()
-    with pytest.raises(crown.CrownError, match="self-intersecting"):
+    # V2-129 (20c7091a) hardened _validate_closed_outward_mesh with a check_patch
+    # self-intersection scan, so the wall-thickness audit now refuses the folded
+    # envelope before the final _brush_intersection_count. Either gate must fire
+    # and the root cause must still be the induced self-intersection.
+    with pytest.raises(crown.CrownError, match="self-intersecting|closed outward mesh") as err:
         crown.resolve_collisions_bsr((verts, faces), [], opposing_mesh=(v_opp, f_opp), settings=settings)
+    assert "self-intersecting" in str(err.value) or "self-intersecting" in str(err.value.__cause__)
     np.testing.assert_array_equal(verts, snapshot)
 
 

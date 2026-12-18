@@ -228,9 +228,12 @@ def test_lazy_editor_direct_undo_before_first_widget_signal(slicer_path, monkeyp
     from ImplantVNLib.ui.session_adapter import ShellSessionAdapter, _SessionDebounce
 
     initial = implant_edit.EditPose((1., 2., 3.), (0., 0., 1.), 4., 10.)
-    session = ShellSession(workflow_mode="demo")
+    # V2-161 R2 (9e4780bb): demo ("Trải nghiệm") mode may never mutate ReviewGraph through implant edits, so the
+    # debounce/version contract is exercised in audit mode with Step 7 treated as unlocked (gate stays intact).
+    session = ShellSession(workflow_mode="audit")
     session.load_demo_bundle(SimpleNamespace(selected_implant=initial, pathway="mandible", site_fdi=46,
                                             case_id="synthetic", data_kind="SYNTHETIC_PHANTOM"))
+    monkeypatch.setattr(session, "step_available", lambda _idx: True)
     monkeypatch.setattr(implant_edit, "evaluate_pose", lambda *_: SimpleNamespace(verdict="UNKNOWN"))
     adapter = ShellSessionAdapter(session, editor_provider=lambda: session.plan_edit,
                                   window_step_provider=lambda: None, actor_provider=lambda: "tester",

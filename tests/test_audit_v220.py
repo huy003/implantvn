@@ -440,7 +440,9 @@ def test_panel_and_step_invalidate_on_window_or_pose_change_and_never_approve_re
         current_real_pose=lambda: pose_state["val"],
         real_fdi_confirmed=46,
     )
-    guide = SimpleNamespace(session=session, _export_key=lambda: (pose_state["val"], 46))
+    # V2-166 (468cebb2): panels refuse AI/unidentified actors before editing windows; bind a synthetic clinician.
+    guide = SimpleNamespace(session=session, _export_key=lambda: (pose_state["val"], 46),
+                            actor_provider=lambda: "clinician-1")
 
     class SpinStub:
         def __init__(self, value):
