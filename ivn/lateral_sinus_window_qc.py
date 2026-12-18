@@ -253,28 +253,44 @@ def _segment_to_rounded_rect_dist_local(
     half_w: float,
     half_h: float,
     corner_r: float,
+    wall_thickness_mm: float = 0.0,
 ) -> float:
-    """Minimize squared distance to a convex planar patch over the entire segment.
+    """Minimize squared distance to the convex osteotomy prism over the entire segment.
 
-    Its half derivative is the dot product of the segment direction with the
-    residual from the nearest patch point. It is monotone even across straight
-    edges, corner arcs and the interior. No arc discriminants or knot merging.
+    The prism is the rounded rectangle extruded through local
+    ``z in [-wall_thickness_mm, 0]``. Local ``z = 0`` is the outer buccal cortex and
+    ``-z`` points medially (``-buccal_normal_lps``) toward the inner cortex.
+    ``wall_thickness_mm = 0`` reduces exactly to the zero-thickness planar patch.
+
+    The nearest prism point separates into the rounded-rectangle projection of
+    ``(x, y)`` and the clamp of ``z``. The residual is
+    ``(u*gap/rho, v*gap/rho, w)`` with ``w = z - clamp(z, -wall, 0)``. The half
+    derivative of squared distance along the segment is that residual dotted with
+    the segment direction. ``w`` is continuous (zero) at both faces ``z = 0`` and
+    ``z = -wall``, so the derivative is continuous there. Squared distance to a
+    convex set is convex along a line, so the derivative is monotone and
+    bisection on its sign finds the global minimum. Inside the prism the
+    residual is zero and the distance is exactly 0.
     """
     with localcontext(_GEOMETRY_CONTEXT):
         a, b = sorted((tuple(map(Decimal, p0)), tuple(map(Decimal, p1))))
         dx, dy, dz = (end - start for start, end in zip(a, b))
         radius = Decimal(corner_r)
         hx, hy = Decimal(half_w) - radius, Decimal(half_h) - radius
+        zero = Decimal(0)
+        depth = -Decimal(wall_thickness_mm)
 
         def evaluate(x: Decimal, y: Decimal, z: Decimal) -> Tuple[Decimal, Decimal]:
             # Project onto the rectangular core, then extend by the disk radius.
             u = x - min(hx, max(-hx, x))
             v = y - min(hy, max(-hy, y))
+            # Clamp the depth coordinate onto the full lateral-wall slab.
+            w = z - min(zero, max(depth, z))
             rho = (u * u + v * v).sqrt()
             if rho <= radius:
-                return z * dz, z * z
+                return w * dz, w * w
             gap = rho - radius
-            return (u * dx + v * dy) * (gap / rho) + z * dz, gap * gap + z * z
+            return (u * dx + v * dy) * (gap / rho) + w * dz, gap * gap + w * w
 
         # Evaluate original endpoints directly, including zero-length segments.
         left, d0 = evaluate(*a)
@@ -308,6 +324,7 @@ def _polyline_to_rounded_rect_dist(
     half_w: float,
     half_h: float,
     corner_r: float,
+    wall_thickness_mm: float,
 ) -> float:
     # Shift before projecting and keep the original float values through Decimal
     # conversion. A long chord can pass within a fraction of a mm of the window.
@@ -318,7 +335,9 @@ def _polyline_to_rounded_rect_dist(
             rel = _offset(point, center_lps)
             current = (_dot3(rel, m_hat), _dot3(rel, s_hat), _dot3(rel, b_hat))
             if previous is not None:
-                distance = _segment_to_rounded_rect_dist_local(previous, current, half_w, half_h, corner_r)
+                distance = _segment_to_rounded_rect_dist_local(
+                    previous, current, half_w, half_h, corner_r, wall_thickness_mm
+                )
                 best = min(best, distance)
                 if not best:
                     break
@@ -333,7 +352,14 @@ def _polyline_to_rounded_rect_dist(
 
 @dataclass(frozen=True)
 class LateralSinusWindowSpec:
-    """Planned lateral maxillary sinus-lift Caldwell-Luc osteotomy window in ``CBCT_LPS``."""
+    """Planned lateral maxillary sinus-lift Caldwell-Luc osteotomy window in ``CBCT_LPS``.
+
+    ``center_lps`` lies on the outer buccal cortex. ``buccal_normal_lps`` points
+    outward (buccally), away from the sinus. The osteotomy removes the whole
+    lateral wall inside the window outline, so every clearance is measured to the
+    convex rounded-rectangle prism extruded from the outer cortex through
+    ``lateral_wall_thickness_mm`` along ``-buccal_normal_lps`` (Wave19 P0-1).
+    """
 
     window_id: str
     center_lps: Tuple[float, float, float]
@@ -386,7 +412,16 @@ class LateralSinusWindowSpec:
 
 @dataclass(frozen=True)
 class PsaaVesselCanalSpec:
-    """Posterior Superior Alveolar Artery (PSAA) canal polyline in ``CBCT_LPS``."""
+    """Posterior Superior Alveolar Artery (PSAA) canal polyline in ``CBCT_LPS``.
+
+    ``is_intraosseous`` records whether the caller traced the canal inside the
+    lateral wall (``True``) or on the subperiosteal/extraosseous surface
+    (``False``). It is descriptive anatomy and is reported by the diagnostics. It
+    never relaxes the collision test: both kinds use the same full-thickness
+    osteotomy prism distance, so any vessel touching the prism (an intraosseous
+    canal cut by the window or a subperiosteal vessel lying on the outer-cortex
+    footprint) gets ``clearance <= 0`` and fails closed.
+    """
 
     vessel_id: str
     points_lps: Tuple[Tuple[float, float, float], ...]
@@ -839,6 +874,7 @@ def _compute_qc_core(
             half_w,
             half_h,
             r,
+            wall,
         )
         diam = vd["vessel_diameter_mm"]
         clearance = _clean_zero(dist - 0.5 * diam)
@@ -865,6 +901,7 @@ def _compute_qc_core(
             half_w,
             half_h,
             r,
+            wall,
         )
         clearance = _clean_zero(dist - od["safety_radius_mm"])
         kind = od["obstacle_kind"]
