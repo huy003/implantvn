@@ -863,3 +863,912 @@ def custom_abutment_diagnostics(
         raise CustomAbutmentStepError("payload: JSON_SERIALIZATION_FAILED") from None
 
     return payload
+
+
+# =============================================================================
+# Wave 25 Slice 1 (#198): Hardened Preset Loader, Pure-NumPy Gingival ROI Crop,
+# Step 6 Ti-Base Adapter & Plain-Text Vietnamese Status Formatter
+# =============================================================================
+
+from dataclasses import dataclass  # noqa: E402
+import os  # noqa: E402
+from pathlib import Path  # noqa: E402
+import stat  # noqa: E402
+import sys  # noqa: E402
+from typing import Mapping, Union  # noqa: E402
+
+from ivn.custom_abutment_qc import (  # noqa: E402
+    evaluate_custom_abutment_qc as _EVALUATE_CUSTOM_ABUTMENT_QC,
+)
+
+# Bind callables and types at module load time for post-import monkeypatch immunity.
+_JSON_LOADS = json.loads
+_CustomAbutmentSpec = CustomAbutmentSpec
+_CustomAbutmentThresholds = CustomAbutmentThresholds
+_CustomAbutmentError = CustomAbutmentError
+_PhiF06GuardError = PhiF06GuardError
+_CUSTOM_ABUTMENT_DIAGNOSTICS = custom_abutment_diagnostics
+
+DEFAULT_CUSTOM_ABUTMENT_QC_PRESET: Path = (
+    Path(__file__).resolve().parents[4] / "config" / "presets" / "custom_abutment_qc_ivn.json"
+)
+_MAX_PRESET_BYTES: int = 65536
+_MAX_DISCLAIMER_CHARS: int = 1024
+_ALLOWED_PRESET_SOURCES: FrozenSet[str] = frozenset({"ivn_estimated_no_bsr_formula"})
+_PRESET_TOP_KEYS: FrozenSet[str] = frozenset(
+    {
+        "schema_version",
+        "preset_id",
+        "preset_source",
+        "frame",
+        "units",
+        "evidence_tier",
+        "review_mode",
+        "requires_doctor_confirmation",
+        "disclaimer_vi",
+        "assumptions",
+        "parameters",
+    }
+)
+_PRESET_ASSUMPTIONS_KEYS: FrozenSet[str] = frozenset(
+    {
+        "nominal_gingival_cuff_height_mm",
+        "default_indexing_geometry",
+        "esthetic_zone_max_tooth_number",
+        "gingival_roi_radial_padding_mm",
+        "gingival_roi_axial_padding_mm",
+    }
+)
+_ALLOWED_ENGAGING_INDEXING: FrozenSet[str] = frozenset(
+    g for g in _ALLOWED_INDEXING if g != "non_engaging"
+)
+_MIN_ROI_RADIAL_PADDING_MM: float = 3.5
+_MAX_ROI_PADDING_MM: float = 50.0
+_VALID_PERMANENT_FDI: FrozenSet[int] = frozenset(
+    list(range(11, 19))
+    + list(range(21, 29))
+    + list(range(31, 39))
+    + list(range(41, 49))
+)
+_ALLOWED_SCALAR_TYPE_NAMES: FrozenSet[str] = frozenset(
+    {
+        "float16",
+        "float32",
+        "float64",
+        "int8",
+        "int16",
+        "int32",
+        "int64",
+        "uint8",
+        "uint16",
+        "uint32",
+        "uint64",
+    }
+)
+_WINDOWS_SYMLINK_REPARSE_TAGS: FrozenSet[int] = frozenset({0xA000000C, 0xA0000003})
+_MIN_DIRECTION_NORM: float = 1e-12
+
+_UNKNOWN_ABUTMENT_QC_STATUS: str = (
+    "QC trụ phục hình Ti-base: UNKNOWN (QC_UNAVAILABLE) · "
+    "ESTIMATED · draft_ai · cần bác sĩ xác nhận"
+)
+_MISSING_IOS_ABUTMENT_QC_STATUS: str = (
+    "QC trụ phục hình Ti-base: UNKNOWN (QC_UNAVAILABLE) · "
+    "chưa có bề mặt nướu IOS đã ghép · "
+    "ESTIMATED · draft_ai · cần bác sĩ xác nhận"
+)
+
+__all__ = [
+    *__all__,
+    "DEFAULT_CUSTOM_ABUTMENT_QC_PRESET",
+    "CustomAbutmentQCPreset",
+    "load_custom_abutment_qc_preset",
+    "crop_gingival_mesh_roi",
+    "evaluate_draft_custom_abutment_qc",
+    "format_custom_abutment_qc_status",
+]
+
+
+@dataclass(frozen=True)
+class CustomAbutmentQCPreset:
+    """Validated chairside preset for Step 6 Custom Ti-Base / Hybrid Abutment QC."""
+
+    schema_version: int
+    preset_id: str
+    preset_source: str
+    thresholds: CustomAbutmentThresholds
+    nominal_gingival_cuff_height_mm: float
+    default_indexing_geometry: str
+    esthetic_zone_max_tooth_number: int
+    gingival_roi_radial_padding_mm: float
+    gingival_roi_axial_padding_mm: float
+    disclaimer_vi: str
+    frame: str = "CBCT_LPS"
+    units: str = "mm"
+    evidence_tier: str = "ESTIMATED"
+    review_mode: str = "draft_ai"
+    requires_doctor_confirmation: bool = True
+
+
+def _is_ascii_alnum(ch: str) -> bool:
+    code = ord(ch)
+    return (48 <= code <= 57) or (65 <= code <= 90) or (97 <= code <= 122)
+
+
+def _is_valid_preset_token(value: object) -> bool:
+    if type(value) is not str:
+        return False
+    n = len(value)
+    if n < 1 or n > 64:
+        return False
+    if not _is_ascii_alnum(value[0]):
+        return False
+    for ch in value[1:]:
+        if not (_is_ascii_alnum(ch) or ch in ("_", ".", "-")):
+            return False
+    return True
+
+
+def _reject_non_finite_preset_constant(_token: str) -> Any:
+    raise CustomAbutmentStepError("custom_abutment_qc_preset: NON_FINITE_JSON_CONSTANT")
+
+
+def _reject_duplicate_preset_keys(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for key, val in pairs:
+        if key in out:
+            raise CustomAbutmentStepError("custom_abutment_qc_preset: DUPLICATE_JSON_KEY")
+        out[key] = val
+    return out
+
+
+def _preset_exact_float(
+    value: object,
+    *,
+    allow_zero: bool,
+    min_value: float = 0.0,
+    max_value: float,
+) -> float:
+    """Validate built-in int/float (rejecting bool/subclasses/NaN/Inf/-0.0) with static error."""
+    if type(value) not in (int, float):
+        raise CustomAbutmentStepError("custom_abutment_qc_preset: INVALID_NUMERIC_PARAMETER")
+    try:
+        fv = float(value)
+    except OverflowError:
+        raise CustomAbutmentStepError("custom_abutment_qc_preset: NUMERIC_OVERFLOW") from None
+    if not math.isfinite(fv):
+        raise CustomAbutmentStepError("custom_abutment_qc_preset: NON_FINITE_PARAMETER")
+    if fv == 0.0 and math.copysign(1.0, fv) < 0.0:
+        raise CustomAbutmentStepError("custom_abutment_qc_preset: NEGATIVE_ZERO_REJECTED")
+    if fv > max_value:
+        raise CustomAbutmentStepError("custom_abutment_qc_preset: PARAMETER_OUT_OF_RANGE")
+    if allow_zero:
+        if fv < min_value:
+            raise CustomAbutmentStepError("custom_abutment_qc_preset: PARAMETER_BELOW_MIN")
+    else:
+        if fv <= 0.0 or fv < min_value:
+            raise CustomAbutmentStepError("custom_abutment_qc_preset: NON_POSITIVE_OR_BELOW_MIN")
+    return _clean_zero(fv)
+
+
+def _validate_preset_disclaimer(value: object) -> str:
+    if type(value) is not str or not value or not value.strip() or value != value.strip():
+        raise CustomAbutmentStepError("custom_abutment_qc_preset: INVALID_DISCLAIMER")
+    if len(value) > _MAX_DISCLAIMER_CHARS:
+        raise CustomAbutmentStepError("custom_abutment_qc_preset: DISCLAIMER_TOO_LONG")
+    try:
+        return _validate_clean_identifier(
+            value,
+            field_name="disclaimer_vi",
+            ascii_only=False,
+            max_len=_MAX_DISCLAIMER_CHARS,
+            allow_iso_utc=False,
+            allow_dicom_geometry_keys=False,
+        )
+    except _PhiF06GuardError:
+        raise CustomAbutmentStepError("custom_abutment_qc_preset: DISCLAIMER_POLICY_REJECTED") from None
+
+
+def _is_macos_root_alias(path: Path) -> bool:
+    return sys.platform == "darwin" and path.is_absolute() and str(path) in ("/var", "/tmp", "/etc")
+
+
+def _assert_not_symlink_or_junction(cur: Path) -> None:
+    if _is_macos_root_alias(cur):
+        return
+    try:
+        if cur.is_symlink():
+            raise CustomAbutmentStepError("custom_abutment_qc_preset: SYMLINK_PATH_REJECTED")
+        is_junction = getattr(os.path, "isjunction", None)
+        if callable(is_junction) and is_junction(cur):
+            raise CustomAbutmentStepError("custom_abutment_qc_preset: SYMLINK_PATH_REJECTED")
+        lst = os.lstat(cur)
+    except CustomAbutmentStepError:
+        raise
+    except OSError:
+        raise CustomAbutmentStepError("custom_abutment_qc_preset: UNREADABLE_PRESET_FILE") from None
+    if stat.S_ISLNK(lst.st_mode) or getattr(lst, "st_reparse_tag", 0) in _WINDOWS_SYMLINK_REPARSE_TAGS:
+        raise CustomAbutmentStepError("custom_abutment_qc_preset: SYMLINK_PATH_REJECTED")
+
+
+def _assert_no_symlink_chain(path: Path) -> None:
+    """Reject symlinks/junctions anywhere along the lexical parent chain or leaf."""
+    if not path.is_absolute():
+        cur: Optional[Path] = None
+        for part in path.parts:
+            cur = Path(part) if cur is None else (cur / part)
+            if part in ("", ".", ".."):
+                continue
+            _assert_not_symlink_or_junction(cur)
+        try:
+            anchored = Path.cwd() / path
+        except OSError:
+            raise CustomAbutmentStepError("custom_abutment_qc_preset: UNREADABLE_PRESET_FILE") from None
+    else:
+        anchored = path
+
+    parts = anchored.parts
+    if anchored.anchor and len(parts) >= 2:
+        cur_abs = Path(anchored.anchor)
+        for part in parts[1:]:
+            cur_abs = cur_abs / part
+            if part in ("", ".", ".."):
+                continue
+            _assert_not_symlink_or_junction(cur_abs)
+
+
+def _read_regular_preset_text(path: Path) -> str:
+    """Read a regular non-symlink UTF-8 preset file <= 65536 bytes with zero-echo errors."""
+    _assert_no_symlink_chain(path)
+    try:
+        lst = os.lstat(path)
+    except OSError:
+        raise CustomAbutmentStepError("custom_abutment_qc_preset: UNREADABLE_PRESET_FILE") from None
+
+    if (
+        stat.S_ISLNK(lst.st_mode)
+        or getattr(lst, "st_reparse_tag", 0) in _WINDOWS_SYMLINK_REPARSE_TAGS
+        or not stat.S_ISREG(lst.st_mode)
+    ):
+        raise CustomAbutmentStepError("custom_abutment_qc_preset: NOT_REGULAR_FILE")
+    if lst.st_size > _MAX_PRESET_BYTES:
+        raise CustomAbutmentStepError("custom_abutment_qc_preset: PRESET_FILE_TOO_LARGE")
+
+    try:
+        resolved = path.resolve(strict=True)
+        rst = os.lstat(resolved)
+    except OSError:
+        raise CustomAbutmentStepError("custom_abutment_qc_preset: UNREADABLE_PRESET_FILE") from None
+    if (
+        stat.S_ISLNK(rst.st_mode)
+        or getattr(rst, "st_reparse_tag", 0) in _WINDOWS_SYMLINK_REPARSE_TAGS
+        or not stat.S_ISREG(rst.st_mode)
+    ):
+        raise CustomAbutmentStepError("custom_abutment_qc_preset: NOT_REGULAR_FILE")
+    if rst.st_size > _MAX_PRESET_BYTES:
+        raise CustomAbutmentStepError("custom_abutment_qc_preset: PRESET_FILE_TOO_LARGE")
+
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(os.fspath(path), flags)
+    except OSError:
+        raise CustomAbutmentStepError("custom_abutment_qc_preset: UNABLE_TO_OPEN_PRESET") from None
+
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode) or fst.st_size > _MAX_PRESET_BYTES:
+            raise CustomAbutmentStepError("custom_abutment_qc_preset: INVALID_FILE_DESCRIPTOR")
+        chunks: List[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, _MAX_PRESET_BYTES - total + 1)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > _MAX_PRESET_BYTES:
+                raise CustomAbutmentStepError("custom_abutment_qc_preset: PRESET_FILE_TOO_LARGE")
+            chunks.append(chunk)
+        raw_bytes = b"".join(chunks)
+    except CustomAbutmentStepError:
+        raise
+    except OSError:
+        raise CustomAbutmentStepError("custom_abutment_qc_preset: UNREADABLE_PRESET_FILE") from None
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+    try:
+        return raw_bytes.decode("utf-8")
+    except UnicodeError:
+        raise CustomAbutmentStepError("custom_abutment_qc_preset: INVALID_UTF8") from None
+
+
+def load_custom_abutment_qc_preset(
+    preset_path: Optional[Union[Path, str, os.PathLike]] = None,
+) -> CustomAbutmentQCPreset:
+    """Fail-closed, zero-echo loader for ``config/presets/custom_abutment_qc_ivn.json``."""
+    if preset_path is None:
+        path = DEFAULT_CUSTOM_ABUTMENT_QC_PRESET
+    elif type(preset_path) is str:
+        if not preset_path or not preset_path.strip():
+            raise CustomAbutmentStepError("custom_abutment_qc_preset: EMPTY_PRESET_PATH")
+        path = Path(preset_path)
+    elif isinstance(preset_path, os.PathLike):
+        try:
+            raw_fspath = os.fspath(preset_path)
+        except (TypeError, ValueError):
+            raise CustomAbutmentStepError("custom_abutment_qc_preset: INVALID_PRESET_PATH") from None
+        if type(raw_fspath) is not str or not raw_fspath or not raw_fspath.strip():
+            raise CustomAbutmentStepError("custom_abutment_qc_preset: EMPTY_PRESET_PATH")
+        path = Path(raw_fspath)
+    else:
+        raise CustomAbutmentStepError("custom_abutment_qc_preset: INVALID_PRESET_PATH")
+
+    text = _read_regular_preset_text(path)
+    try:
+        raw = _JSON_LOADS(
+            text,
+            parse_constant=_reject_non_finite_preset_constant,
+            object_pairs_hook=_reject_duplicate_preset_keys,
+        )
+    except CustomAbutmentStepError:
+        raise
+    except (json.JSONDecodeError, RecursionError, ValueError, TypeError):
+        raise CustomAbutmentStepError("custom_abutment_qc_preset: INVALID_JSON_SYNTAX") from None
+
+    if type(raw) is not dict:
+        raise CustomAbutmentStepError("custom_abutment_qc_preset: EXPECTED_JSON_OBJECT")
+    if set(raw.keys()) != _PRESET_TOP_KEYS:
+        raise CustomAbutmentStepError("custom_abutment_qc_preset: INVALID_TOP_LEVEL_KEYS")
+
+    schema_version = raw["schema_version"]
+    if type(schema_version) is not int or schema_version != 1:
+        raise CustomAbutmentStepError("custom_abutment_qc_preset: UNSUPPORTED_SCHEMA_VERSION")
+
+    preset_id = raw["preset_id"]
+    if not _is_valid_preset_token(preset_id):
+        raise CustomAbutmentStepError("custom_abutment_qc_preset: INVALID_PRESET_ID")
+    preset_id = _guard_id(preset_id, "preset_id")
+
+    preset_source = raw["preset_source"]
+    if type(preset_source) is not str or preset_source not in _ALLOWED_PRESET_SOURCES:
+        raise CustomAbutmentStepError("custom_abutment_qc_preset: INVALID_PRESET_SOURCE")
+
+    if type(raw["frame"]) is not str or raw["frame"] != "CBCT_LPS":
+        raise CustomAbutmentStepError("custom_abutment_qc_preset: FRAME_MUST_BE_CBCT_LPS")
+    if type(raw["units"]) is not str or raw["units"] != "mm":
+        raise CustomAbutmentStepError("custom_abutment_qc_preset: UNITS_MUST_BE_MM")
+    if type(raw["evidence_tier"]) is not str or raw["evidence_tier"] != "ESTIMATED":
+        raise CustomAbutmentStepError("custom_abutment_qc_preset: EVIDENCE_TIER_MUST_BE_ESTIMATED")
+    if type(raw["review_mode"]) is not str or raw["review_mode"] != "draft_ai":
+        raise CustomAbutmentStepError("custom_abutment_qc_preset: REVIEW_MODE_MUST_BE_DRAFT_AI")
+    if raw["requires_doctor_confirmation"] is not True:
+        raise CustomAbutmentStepError("custom_abutment_qc_preset: CONFIRMATION_MUST_BE_TRUE")
+
+    disclaimer_vi = _validate_preset_disclaimer(raw["disclaimer_vi"])
+
+    assumptions = raw["assumptions"]
+    if type(assumptions) is not dict or set(assumptions.keys()) != _PRESET_ASSUMPTIONS_KEYS:
+        raise CustomAbutmentStepError("custom_abutment_qc_preset: INVALID_ASSUMPTIONS_SECTION")
+
+    nom_cuff = _preset_exact_float(
+        assumptions["nominal_gingival_cuff_height_mm"],
+        allow_zero=True,
+        min_value=0.0,
+        max_value=_MAX_DIM_MM,
+    )
+    def_idx_geom = assumptions["default_indexing_geometry"]
+    if type(def_idx_geom) is not str or def_idx_geom not in _ALLOWED_ENGAGING_INDEXING:
+        raise CustomAbutmentStepError("custom_abutment_qc_preset: INVALID_DEFAULT_INDEXING_GEOMETRY")
+    est_max_tooth = assumptions["esthetic_zone_max_tooth_number"]
+    if type(est_max_tooth) is not int or not (1 <= est_max_tooth <= 8):
+        raise CustomAbutmentStepError("custom_abutment_qc_preset: INVALID_ESTHETIC_ZONE_MAX_TOOTH")
+    roi_rad_pad = _preset_exact_float(
+        assumptions["gingival_roi_radial_padding_mm"],
+        allow_zero=False,
+        min_value=_MIN_ROI_RADIAL_PADDING_MM,
+        max_value=_MAX_ROI_PADDING_MM,
+    )
+    roi_ax_pad = _preset_exact_float(
+        assumptions["gingival_roi_axial_padding_mm"],
+        allow_zero=False,
+        min_value=0.0,
+        max_value=_MAX_ROI_PADDING_MM,
+    )
+
+    params = raw["parameters"]
+    if type(params) is not dict or set(params.keys()) != _THRESHOLDS_FIELDS:
+        raise CustomAbutmentStepError("custom_abutment_qc_preset: INVALID_PARAMETERS_SECTION")
+
+    max_sub = _preset_exact_float(
+        params["max_subgingival_cement_depth_mm"], allow_zero=True, max_value=_MAX_DIM_MM
+    )
+    max_sup = _preset_exact_float(
+        params["max_supragingival_margin_exposure_mm"], allow_zero=True, max_value=_MAX_DIM_MM
+    )
+    min_chim = _preset_exact_float(
+        params["min_chimney_retention_height_mm"], allow_zero=True, max_value=_MAX_DIM_MM
+    )
+    max_flare = _preset_exact_float(
+        params["max_emergence_flare_angle_deg"], allow_zero=True, max_value=_MAX_FLARE_THR_DEG
+    )
+    min_idx = _preset_exact_float(
+        params["min_indexing_clearance_mm"], allow_zero=True, max_value=_MAX_DIM_MM
+    )
+    max_idx = _preset_exact_float(
+        params["max_indexing_clearance_mm"], allow_zero=True, max_value=_MAX_DIM_MM
+    )
+    max_blanch = _preset_exact_float(
+        params["max_soft_tissue_blanching_mm"], allow_zero=True, max_value=_MAX_DIM_MM
+    )
+
+    if max_idx < min_idx:
+        raise CustomAbutmentStepError("custom_abutment_qc_preset: MAX_INDEXING_LESS_THAN_MIN")
+
+    try:
+        thresholds = _CustomAbutmentThresholds(
+            max_subgingival_cement_depth_mm=max_sub,
+            max_supragingival_margin_exposure_mm=max_sup,
+            min_chimney_retention_height_mm=min_chim,
+            max_emergence_flare_angle_deg=max_flare,
+            min_indexing_clearance_mm=min_idx,
+            max_indexing_clearance_mm=max_idx,
+            max_soft_tissue_blanching_mm=max_blanch,
+        )
+    except (_CustomAbutmentError, ValueError, TypeError):
+        raise CustomAbutmentStepError("custom_abutment_qc_preset: INVALID_THRESHOLDS") from None
+
+    return CustomAbutmentQCPreset(
+        schema_version=schema_version,
+        preset_id=preset_id,
+        preset_source=preset_source,
+        thresholds=thresholds,
+        nominal_gingival_cuff_height_mm=nom_cuff,
+        default_indexing_geometry=def_idx_geom,
+        esthetic_zone_max_tooth_number=est_max_tooth,
+        gingival_roi_radial_padding_mm=roi_rad_pad,
+        gingival_roi_axial_padding_mm=roi_ax_pad,
+        disclaimer_vi=disclaimer_vi,
+        frame="CBCT_LPS",
+        units="mm",
+        evidence_tier="ESTIMATED",
+        review_mode="draft_ai",
+        requires_doctor_confirmation=True,
+    )
+
+
+def _coerce_adapter_float(value: object, label: str) -> float:
+    """Accept exact Python int/float or concrete NumPy numeric scalar (reject bool/subclasses/NaN/Inf)."""
+    vtype = type(value)
+    if vtype is bool or vtype.__name__ == "bool_":
+        raise CustomAbutmentStepError(f"{label}: INVALID_NUMERIC_TYPE")
+    if vtype not in (int, float) and not (
+        vtype.__module__.startswith("numpy") and vtype.__name__ in _ALLOWED_SCALAR_TYPE_NAMES
+    ):
+        raise CustomAbutmentStepError(f"{label}: INVALID_NUMERIC_TYPE")
+    try:
+        fv = float(value)  # type: ignore[arg-type]
+    except (OverflowError, TypeError, ValueError):
+        raise CustomAbutmentStepError(f"{label}: INVALID_NUMERIC_VALUE") from None
+    if not math.isfinite(fv):
+        raise CustomAbutmentStepError(f"{label}: NON_FINITE_NUMBER")
+    return _clean_zero(fv)
+
+
+def _coerce_adapter_vec3(
+    value: object,
+    label: str,
+    *,
+    max_abs: Optional[float] = _MAX_COORD_MM,
+) -> Tuple[float, float, float]:
+    """Coerce a duck-typed 3-vector (tuple, list, or 1D non-bool ndarray) into plain float 3-tuple."""
+    vtype = type(value)
+    raw_seq: Any
+    if vtype is tuple or vtype is list:
+        raw_seq = value
+    elif callable(getattr(value, "tolist", None)) and getattr(value, "ndim", None) == 1:
+        shape = getattr(value, "shape", None)
+        dtype = getattr(value, "dtype", None)
+        if shape != (3,) or str(dtype) == "bool":
+            raise CustomAbutmentStepError(f"{label}: INVALID_VEC3")
+        raw_seq = value.tolist()  # type: ignore[union-attr]
+        if type(raw_seq) is not list:
+            raise CustomAbutmentStepError(f"{label}: INVALID_VEC3")
+    else:
+        raise CustomAbutmentStepError(f"{label}: INVALID_VEC3")
+
+    if len(raw_seq) != 3:
+        raise CustomAbutmentStepError(f"{label}: INVALID_VEC3")
+    out = (
+        _coerce_adapter_float(raw_seq[0], f"{label}[0]"),
+        _coerce_adapter_float(raw_seq[1], f"{label}[1]"),
+        _coerce_adapter_float(raw_seq[2], f"{label}[2]"),
+    )
+    if max_abs is not None and max(abs(out[0]), abs(out[1]), abs(out[2])) > max_abs:
+        raise CustomAbutmentStepError(f"{label}: COORD_MAGNITUDE_EXCEEDED")
+    return out
+
+
+def _normalize_adapter_dir(vec: Tuple[float, float, float], label: str) -> Tuple[float, float, float]:
+    raw_norm = math.hypot(vec[0], vec[1], vec[2])
+    if not math.isfinite(raw_norm) or raw_norm <= _MIN_DIRECTION_NORM:
+        raise CustomAbutmentStepError(f"{label}: ZERO_OR_NONFINITE_DIRECTION")
+    return _safe_unit3(vec, label)
+
+
+def _coerce_mesh_vertices(vertices: Any, label: str) -> np.ndarray:
+    if vertices is None:
+        raise CustomAbutmentStepError(f"{label}: MISSING_VERTICES")
+    try:
+        arr_raw = np.asarray(vertices)
+    except (TypeError, ValueError):
+        raise CustomAbutmentStepError(f"{label}: INVALID_VERTICES") from None
+    if arr_raw.ndim != 2 or arr_raw.shape[1] != 3 or arr_raw.shape[0] < 3:
+        raise CustomAbutmentStepError(f"{label}: INVALID_VERTICES_SHAPE")
+    if arr_raw.dtype.kind not in ("i", "u", "f"):
+        raise CustomAbutmentStepError(f"{label}: INVALID_VERTICES_DTYPE")
+    arr = np.asarray(arr_raw, dtype=np.float64)
+    if not np.all(np.isfinite(arr)):
+        raise CustomAbutmentStepError(f"{label}: NON_FINITE_VERTICES")
+    return arr
+
+
+def _coerce_mesh_faces(faces: Any, n_verts: int, label: str) -> np.ndarray:
+    if faces is None:
+        raise CustomAbutmentStepError(f"{label}: MISSING_FACES")
+    try:
+        arr_raw = np.asarray(faces)
+    except (TypeError, ValueError):
+        raise CustomAbutmentStepError(f"{label}: INVALID_FACES") from None
+    if arr_raw.ndim != 2 or arr_raw.shape[1] != 3 or arr_raw.shape[0] < 1:
+        raise CustomAbutmentStepError(f"{label}: INVALID_FACES_SHAPE")
+    if arr_raw.dtype.kind not in ("i", "u"):
+        raise CustomAbutmentStepError(f"{label}: INVALID_FACES_DTYPE")
+    arr = np.asarray(arr_raw, dtype=np.int64)
+    if int(np.min(arr)) < 0 or int(np.max(arr)) >= n_verts:
+        raise CustomAbutmentStepError(f"{label}: FACE_INDEX_OUT_OF_BOUNDS")
+    return arr
+
+
+def crop_gingival_mesh_roi(
+    gingival_vertices_lps: Any,
+    gingival_faces: Any,
+    *,
+    platform_center_lps: Sequence[float],
+    axis_apical_to_coronal_lps: Sequence[float],
+    platform_radius_mm: float,
+    gingival_cuff_height_mm: float,
+    radial_padding_mm: float = _MIN_ROI_RADIAL_PADDING_MM,
+    axial_padding_mm: float = 6.0,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Pure-NumPy local cylindrical ROI crop around ``(platform_center_lps, axis_apical_to_coronal_lps)``.
+
+    - Keeps a triangle ONLY when ALL 3 vertices fall inside the cylinder
+      ``r_perp <= platform_radius_mm + radial_padding_mm`` and
+      ``z_axial in [-axial_padding_mm, gingival_cuff_height_mm + axial_padding_mm]``.
+    - Enforces ``radial_padding_mm >= 3.5`` mm so coverage gaps are never crop artifacts.
+    - Compacts referenced vertices ONLY by integer index — ZERO welding, ZERO repair,
+      and ZERO dropping of non-manifold or self-intersecting faces inside the ROI.
+    - Fails closed with ``CustomAbutmentStepError`` if fewer than 1 face remains.
+    """
+    plat = _coerce_adapter_vec3(platform_center_lps, "platform_center_lps", max_abs=_MAX_COORD_MM)
+    ax_raw = _coerce_adapter_vec3(axis_apical_to_coronal_lps, "axis_apical_to_coronal_lps", max_abs=None)
+    ax_unit = _normalize_adapter_dir(ax_raw, "axis_apical_to_coronal_lps")
+
+    p_rad = _coerce_adapter_float(platform_radius_mm, "platform_radius_mm")
+    if not (0.0 < p_rad <= _MAX_DIM_MM):
+        raise CustomAbutmentStepError("platform_radius_mm: OUT_OF_RANGE")
+    cuff_h = _coerce_adapter_float(gingival_cuff_height_mm, "gingival_cuff_height_mm")
+    if not (0.0 <= cuff_h <= _MAX_DIM_MM):
+        raise CustomAbutmentStepError("gingival_cuff_height_mm: OUT_OF_RANGE")
+    rad_pad = _coerce_adapter_float(radial_padding_mm, "radial_padding_mm")
+    if not (_MIN_ROI_RADIAL_PADDING_MM <= rad_pad <= _MAX_ROI_PADDING_MM):
+        raise CustomAbutmentStepError("radial_padding_mm: OUT_OF_RANGE")
+    ax_pad = _coerce_adapter_float(axial_padding_mm, "axial_padding_mm")
+    if not (0.0 < ax_pad <= _MAX_ROI_PADDING_MM):
+        raise CustomAbutmentStepError("axial_padding_mm: OUT_OF_RANGE")
+
+    v_arr = _coerce_mesh_vertices(gingival_vertices_lps, "gingival_vertices_lps")
+    f_arr = _coerce_mesh_faces(gingival_faces, int(v_arr.shape[0]), "gingival_faces")
+
+    u_hat, v_hat, w_arr = _build_frame(ax_unit)
+    plat_arr = np.array(plat, dtype=np.float64)
+    with np.errstate(over="ignore", invalid="ignore"):
+        rel = v_arr - plat_arr[None, :]
+        z_v = rel @ w_arr
+        r_v = np.hypot(rel @ u_hat, rel @ v_hat)
+    if not (np.all(np.isfinite(z_v)) and np.all(np.isfinite(r_v))):
+        raise CustomAbutmentStepError("gingival_roi: NON_FINITE_PROJECTION")
+
+    r_limit = p_rad + rad_pad
+    z_min = -ax_pad
+    z_max = cuff_h + ax_pad
+    vert_in = (r_v <= r_limit) & (z_v >= z_min) & (z_v <= z_max)
+    face_in = vert_in[f_arr[:, 0]] & vert_in[f_arr[:, 1]] & vert_in[f_arr[:, 2]]
+    if not bool(np.any(face_in)):
+        raise CustomAbutmentStepError("gingival_roi: EMPTY_ROI_MESH")
+
+    kept_faces_orig = f_arr[face_in]
+    used_verts, inverse = np.unique(kept_faces_orig, return_inverse=True)
+    roi_verts = np.ascontiguousarray(v_arr[used_verts], dtype=np.float64)
+    roi_faces = np.ascontiguousarray(inverse.reshape(-1, 3), dtype=np.int64)
+    return roi_verts, roi_faces
+
+
+def evaluate_draft_custom_abutment_qc(
+    *,
+    platform_center_lps: Sequence[float],
+    axis_apical_to_coronal_lps: Sequence[float],
+    tibase_vertices_lps: Any,
+    gingival_vertices_lps: Any,
+    gingival_faces: Any,
+    platform_diameter_mm: Optional[float] = None,
+    screw_channel_enabled: bool = False,
+    screw_channel_diameter_mm: Optional[float] = None,
+    site_fdi: Optional[int] = None,
+    fdi_confirmed: bool = False,
+    manual_axis_origin: bool = False,
+    preset_path: Optional[Union[Path, str, os.PathLike]] = None,
+    case_tag: str = "step6_abutment_qc",
+    review_graph: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Evaluate draft Custom Ti-Base / Hybrid Abutment QC for Step 6 ``ProstheticPanel._on_tibase``.
+
+    Clinical honesty & safety invariants:
+    - Gingival surface MUST be the registered IOS mesh (cropped to a local cylindrical ROI via
+      pure NumPy keeping faces only if all 3 vertices lie inside, with zero repair or welding).
+    - ``margin_curve_lps`` is ALWAYS ``()`` in this slice (analytic cuff at ``r=platform_radius``
+      and ``z=preset.nominal_gingival_cuff_height_mm``).
+    - Unconfirmed FDI (``fdi_confirmed=False`` or ``site_fdi is None``) ALWAYS forces
+      ``is_esthetic_zone=True`` (stricter supragingival exposure rule).
+    - Engaging ``indexing_geometry=preset.default_indexing_geometry`` (never ``"non_engaging"``)
+      with ``indexing_radial_clearance_mm=None`` (never fabricated -> ``INDEXING_CLEARANCE_UNVERIFIED``).
+    - Never mutates ``review_graph`` and fails closed with zero-echo errors.
+    """
+    if type(fdi_confirmed) is not bool:
+        raise CustomAbutmentStepError("fdi_confirmed: INVALID_BOOL_FIELD")
+    if type(manual_axis_origin) is not bool:
+        raise CustomAbutmentStepError("manual_axis_origin: INVALID_BOOL_FIELD")
+    if type(screw_channel_enabled) is not bool:
+        raise CustomAbutmentStepError("screw_channel_enabled: INVALID_BOOL_FIELD")
+
+    if fdi_confirmed:
+        if type(site_fdi) is not int or site_fdi not in _VALID_PERMANENT_FDI:
+            raise CustomAbutmentStepError("site_fdi: INVALID_PERMANENT_FDI")
+    elif site_fdi is not None:
+        if type(site_fdi) is not int or site_fdi not in _VALID_PERMANENT_FDI:
+            raise CustomAbutmentStepError("site_fdi: INVALID_PERMANENT_FDI")
+
+    preset = load_custom_abutment_qc_preset(preset_path)
+    idx_geom = preset.default_indexing_geometry
+    if idx_geom == "non_engaging" or idx_geom not in _ALLOWED_ENGAGING_INDEXING:
+        raise CustomAbutmentStepError("custom_abutment_qc: NON_ENGAGING_FORBIDDEN")
+    assert idx_geom != "non_engaging"
+
+    plat = _coerce_adapter_vec3(platform_center_lps, "platform_center_lps", max_abs=_MAX_COORD_MM)
+    ax_raw = _coerce_adapter_vec3(axis_apical_to_coronal_lps, "axis_apical_to_coronal_lps", max_abs=None)
+    ax_unit = _normalize_adapter_dir(ax_raw, "axis_apical_to_coronal_lps")
+
+    tv_arr = _coerce_mesh_vertices(tibase_vertices_lps, "tibase_vertices_lps")
+    u_hat, v_hat, w_arr = _build_frame(ax_unit)
+    plat_arr = np.array(plat, dtype=np.float64)
+    with np.errstate(over="ignore", invalid="ignore"):
+        rel_tv = tv_arr - plat_arr[None, :]
+        z_tv = rel_tv @ w_arr
+        r_tv = np.hypot(rel_tv @ u_hat, rel_tv @ v_hat)
+    if not (np.all(np.isfinite(z_tv)) and np.all(np.isfinite(r_tv))):
+        raise CustomAbutmentStepError("tibase_vertices_lps: NON_FINITE_PROJECTION")
+
+    z_min_tv = float(np.min(z_tv))
+    z_max_tv = float(np.max(z_tv))
+    z_span_tv = max(z_max_tv - z_min_tv, 1e-6)
+    chimney_height_mm = _clean_zero(z_max_tv - max(0.0, z_min_tv))
+    if not (0.0 < chimney_height_mm <= _MAX_DIM_MM):
+        raise CustomAbutmentStepError("chimney_height_mm: OUT_OF_RANGE")
+
+    if platform_diameter_mm is not None:
+        p_diam = _coerce_adapter_float(platform_diameter_mm, "platform_diameter_mm")
+        if not (0.0 < p_diam <= 2.0 * _MAX_DIM_MM):
+            raise CustomAbutmentStepError("platform_diameter_mm: OUT_OF_RANGE")
+        platform_radius_mm = _clean_zero(0.5 * p_diam)
+    else:
+        base_band = z_tv <= (z_min_tv + max(0.25, 0.15 * z_span_tv))
+        base_r = float(np.max(r_tv[base_band])) if bool(np.any(base_band)) else float(np.max(r_tv))
+        if base_r <= 0.0:
+            base_r = float(np.max(r_tv))
+        platform_radius_mm = _clean_zero(base_r)
+    if not (0.0 < platform_radius_mm <= _MAX_DIM_MM):
+        raise CustomAbutmentStepError("platform_radius_mm: OUT_OF_RANGE")
+
+    chimney_radius_mm: float
+    if screw_channel_enabled and screw_channel_diameter_mm is not None:
+        ch_d = _coerce_adapter_float(screw_channel_diameter_mm, "screw_channel_diameter_mm")
+        if ch_d > 0.0:
+            chimney_radius_mm = _clean_zero(0.5 * ch_d)
+        else:
+            top_band = z_tv >= (z_max_tv - max(0.25, 0.15 * z_span_tv))
+            chimney_radius_mm = _clean_zero(
+                float(np.max(r_tv[top_band])) if bool(np.any(top_band)) else float(np.max(r_tv))
+            )
+    else:
+        top_band = z_tv >= (z_max_tv - max(0.25, 0.15 * z_span_tv))
+        chimney_radius_mm = _clean_zero(
+            float(np.max(r_tv[top_band])) if bool(np.any(top_band)) else float(np.max(r_tv))
+        )
+    if not (0.0 < chimney_radius_mm <= _MAX_DIM_MM):
+        raise CustomAbutmentStepError("chimney_radius_mm: OUT_OF_RANGE")
+
+    # 198-3: Unconfirmed FDI ALWAYS forces is_esthetic_zone=True (stricter check).
+    if fdi_confirmed and site_fdi is not None:
+        is_esthetic_zone = (site_fdi % 10) <= preset.esthetic_zone_max_tooth_number
+        site_id = f"FDI-{site_fdi}"
+        case_id = f"STEP6-FDI-{site_fdi}"
+    else:
+        is_esthetic_zone = True
+        site_id = f"FDI-{site_fdi}" if site_fdi is not None else "SITE-UNCONFIRMED"
+        case_id = f"STEP6-FDI-{site_fdi}" if site_fdi is not None else "STEP6-ABUTMENT-UNCONFIRMED"
+
+    roi_verts, roi_faces = crop_gingival_mesh_roi(
+        gingival_vertices_lps,
+        gingival_faces,
+        platform_center_lps=plat,
+        axis_apical_to_coronal_lps=ax_unit,
+        platform_radius_mm=platform_radius_mm,
+        gingival_cuff_height_mm=preset.nominal_gingival_cuff_height_mm,
+        radial_padding_mm=preset.gingival_roi_radial_padding_mm,
+        axial_padding_mm=preset.gingival_roi_axial_padding_mm,
+    )
+
+    # X-2: Exact plain Python float 3-tuples; 198-2: margin_curve_lps=() ALWAYS;
+    # 198-4: indexing_radial_clearance_mm=None ALWAYS.
+    plat_exact = tuple(float(x) for x in plat)
+    axis_exact = tuple(float(x) for x in ax_unit)
+    try:
+        spec = _CustomAbutmentSpec(
+            site_id=site_id,
+            platform_center_lps=plat_exact,
+            axis_apical_to_coronal_lps=axis_exact,
+            platform_radius_mm=float(platform_radius_mm),
+            gingival_cuff_height_mm=float(preset.nominal_gingival_cuff_height_mm),
+            chimney_height_mm=float(chimney_height_mm),
+            chimney_radius_mm=float(chimney_radius_mm),
+            indexing_geometry=idx_geom,
+            indexing_radial_clearance_mm=None,
+            margin_curve_lps=(),
+        )
+        qc = _EVALUATE_CUSTOM_ABUTMENT_QC(
+            spec,
+            roi_verts,
+            roi_faces,
+            thresholds=preset.thresholds,
+            is_esthetic_zone=is_esthetic_zone,
+            case_id=case_id,
+        )
+    except (_CustomAbutmentError, ValueError, TypeError):
+        raise CustomAbutmentStepError("custom_abutment_qc: EVALUATION_FAILED") from None
+
+    diag = _CUSTOM_ABUTMENT_DIAGNOSTICS((qc,), case_tag=case_tag, review_graph=review_graph)
+    return {
+        "qc": qc,
+        "diagnostics": diag,
+        "site_fdi": site_fdi,
+        "fdi_confirmed": fdi_confirmed,
+        "is_esthetic_zone": is_esthetic_zone,
+        "manual_axis_origin": manual_axis_origin,
+        "preset_id": preset.preset_id,
+        "preset_source": preset.preset_source,
+        "nominal_gingival_cuff_height_mm": preset.nominal_gingival_cuff_height_mm,
+        "indexing_geometry": idx_geom,
+        "indexing_radial_clearance_mm": None,
+        "used_explicit_margin_curve": False,
+        "roi_face_count": int(roi_faces.shape[0]),
+        "roi_vertex_count": int(roi_verts.shape[0]),
+        "disclaimer_vi": preset.disclaimer_vi,
+    }
+
+
+def format_custom_abutment_qc_status(
+    bundle: Optional[Mapping[str, Any]],
+    *,
+    error_code: Optional[str] = None,
+) -> str:
+    """Format plain-text Vietnamese chairside status for Step 6 Custom Ti-Base Abutment QC.
+
+    - Zero forward slashes and zero F06 banned tokens (validated against ``ivn.phi_f06_guard``).
+    - Discloses unmeasured anti-rotation indexing clearance (``None``), nominal gingival cuff
+      height without explicit margin curve, illustrative CAD Ti-base dimensions, unconfirmed FDI,
+      and manual-axis platform origin when applicable.
+    - Fails closed to a static zero-echo ``UNKNOWN (QC_UNAVAILABLE)`` line on any error.
+    """
+    if error_code == "MISSING_REGISTERED_IOS":
+        return _MISSING_IOS_ABUTMENT_QC_STATUS
+    if bundle is None or error_code is not None or not isinstance(bundle, Mapping):
+        return _UNKNOWN_ABUTMENT_QC_STATUS
+
+    diag = bundle.get("diagnostics")
+    preset_source = bundle.get("preset_source")
+    disclaimer_vi = bundle.get("disclaimer_vi")
+    cuff_h = bundle.get("nominal_gingival_cuff_height_mm")
+    fdi_confirmed = bundle.get("fdi_confirmed")
+    manual_axis_origin = bundle.get("manual_axis_origin")
+    is_esthetic_zone = bundle.get("is_esthetic_zone")
+
+    if (
+        type(diag) is not dict
+        or type(preset_source) is not str
+        or preset_source not in _ALLOWED_PRESET_SOURCES
+        or type(cuff_h) is not float
+        or not math.isfinite(cuff_h)
+        or cuff_h < 0.0
+        or type(fdi_confirmed) is not bool
+        or type(manual_axis_origin) is not bool
+        or type(is_esthetic_zone) is not bool
+    ):
+        return _UNKNOWN_ABUTMENT_QC_STATUS
+
+    try:
+        _validate_preset_disclaimer(disclaimer_vi)
+    except CustomAbutmentStepError:
+        return _UNKNOWN_ABUTMENT_QC_STATUS
+
+    status = diag.get("status")
+    if type(status) is not str or status not in ("PASS", "FAIL", "UNKNOWN"):
+        return _UNKNOWN_ABUTMENT_QC_STATUS
+
+    reasons = diag.get("blocking_reasons")
+    if not isinstance(reasons, (list, tuple)) or any(
+        type(r) is not str or r not in _ALLOWED_REASONS for r in reasons
+    ):
+        return _UNKNOWN_ABUTMENT_QC_STATUS
+
+    sites = diag.get("sites")
+    if not isinstance(sites, list) or len(sites) != 1 or type(sites[0]) is not dict:
+        return _UNKNOWN_ABUTMENT_QC_STATUS
+    site_row = sites[0]
+
+    chim_h = site_row.get("chimney_height_mm")
+    flare = site_row.get("max_emergence_flare_angle_deg")
+    cov = site_row.get("margin_coverage_fraction")
+    sub_d = site_row.get("max_subgingival_cement_depth_mm")
+    sup_e = site_row.get("max_supragingival_margin_exposure_mm")
+    blanch = site_row.get("max_soft_tissue_blanching_mm")
+
+    for req_val in (chim_h, flare, cov):
+        if type(req_val) is not float or not math.isfinite(req_val):
+            return _UNKNOWN_ABUTMENT_QC_STATUS
+    for opt_val in (sub_d, sup_e, blanch):
+        if opt_val is not None and (type(opt_val) is not float or not math.isfinite(opt_val)):
+            return _UNKNOWN_ABUTMENT_QC_STATUS
+
+    fdi_suffix = "" if fdi_confirmed else " · FDI chưa xác nhận"
+    axis_suffix = " · tâm platform theo trục chọn tay" if manual_axis_origin else ""
+    line1 = (
+        f"QC trụ phục hình Ti-base: {status} · ESTIMATED · draft_ai · "
+        f"nguồn {preset_source} · cần bác sĩ xác nhận{fdi_suffix}{axis_suffix}"
+    )
+
+    sub_txt = f"{sub_d:.2f} mm" if sub_d is not None else "chưa đo"
+    sup_txt = f"{sup_e:.2f} mm" if sup_e is not None else "chưa đo"
+    blanch_txt = f"{blanch:.2f} mm" if blanch is not None else "chưa đo"
+    zone_txt = "vùng thẩm mỹ" if is_esthetic_zone else "vùng răng sau"
+    reasons_suffix = f" · Lý do: {', '.join(reasons)}" if reasons else ""
+    line2 = (
+        f"Sâu xi măng dưới nướu: {sub_txt} · Lộ bờ trên nướu: {sup_txt} · "
+        f"Ống khói: {chim_h:.2f} mm · Góc loe: {flare:.1f} độ · "
+        f"Chèn mô mềm: {blanch_txt} · Phủ nướu: {100.0 * cov:.1f}% ({zone_txt}){reasons_suffix}"
+    )
+
+    disclosures: List[str] = [
+        "khe chống xoay chưa đo",
+        f"cổ nướu danh định {cuff_h:.1f} mm (không dùng đường viền khép kín)",
+        "kích thước Ti-base minh họa",
+    ]
+    if not fdi_confirmed:
+        disclosures.append("vùng thẩm mỹ bật mặc định do FDI chưa xác nhận")
+    if manual_axis_origin:
+        disclosures.append("tâm platform theo trục chọn tay")
+    line3 = "Giả định chưa đo: " + ", ".join(disclosures) + " — cần bác sĩ xác nhận."
+    return "\n".join((line1, line2, line3))
+

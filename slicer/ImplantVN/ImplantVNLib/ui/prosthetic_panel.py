@@ -25,6 +25,10 @@ from ..logic.crown_implant_ratio_step import (
     evaluate_draft_crown_implant_ratio_qc,
     format_crown_implant_ratio_qc_status,
 )
+from ..logic.custom_abutment_step import (
+    evaluate_draft_custom_abutment_qc,
+    format_custom_abutment_qc_status,
+)
 from ..logic.guide_export_step import registered_ios_key
 from ..logic.prosthetic_step import (
     PROSTHETIC_LABELS_VI,
@@ -48,6 +52,12 @@ _COLOR_MARGIN = (1.0, 0.2, 0.2)
 _COLOR_BOTTOM = (0.2, 0.7, 1.0)
 _COLOR_CROWN = (0.95, 0.9, 0.4)
 _MARGIN_DEBOUNCE_MS = 120
+_VALID_PERMANENT_FDI = frozenset(
+    list(range(11, 19))
+    + list(range(21, 29))
+    + list(range(31, 39))
+    + list(range(41, 49))
+)
 _MARGIN_NODE_EVENTS = (
     "PointStartInteractionEvent",
     "PointModifiedEvent",
@@ -80,12 +90,18 @@ class ProstheticPanel:
     ci_ratio_qc_error: Optional[str] = None
     _ci_ratio_qc_preset_path: Any = None
     ci_ratio_label: Any = None
+    last_custom_abutment_qc: Any = None
+    last_custom_abutment_diagnostics: Any = None
+    custom_abutment_qc_error: Optional[str] = None
+    _custom_abutment_qc_preset_path: Any = None
+    custom_abutment_qc_label: Any = None
 
     def __init__(self, session: Any, actor_provider: Callable[[], str], shell_refresh: Callable[[], None],
                  ios_provider: Optional[Callable[[], Any]] = None, *,
                  margin_debounce_ms: int = _MARGIN_DEBOUNCE_MS,
                  margin_timer_factory: Optional[Callable[[], Any]] = None,
-                 ci_ratio_qc_preset_path: Any = None) -> None:
+                 ci_ratio_qc_preset_path: Any = None,
+                 custom_abutment_qc_preset_path: Any = None) -> None:
         if isinstance(margin_debounce_ms, bool) or not isinstance(margin_debounce_ms, int) or margin_debounce_ms < 0:
             raise ProstheticStepError("margin_debounce_ms phải là số nguyên >= 0")
         self.session = session
@@ -118,6 +134,11 @@ class ProstheticPanel:
         self.ci_ratio_qc_error: Optional[str] = None
         self._ci_ratio_qc_preset_path: Any = ci_ratio_qc_preset_path
         self.ci_ratio_label: Any = None
+        self.last_custom_abutment_qc: Any = None
+        self.last_custom_abutment_diagnostics: Any = None
+        self.custom_abutment_qc_error: Optional[str] = None
+        self._custom_abutment_qc_preset_path: Any = custom_abutment_qc_preset_path
+        self.custom_abutment_qc_label: Any = None
         self.last_margin_preview: Optional[MarginPreviewResult] = None
         self.presenter = ProstheticStepPresenter()
         self.widget: Any = None
@@ -238,6 +259,10 @@ class ProstheticPanel:
         self.status_label = qt.QLabel("")
         self.status_label.setWordWrap(True)
         lay.addWidget(self.status_label)
+        self.custom_abutment_qc_label = qt.QLabel("")
+        if hasattr(self.custom_abutment_qc_label, "setWordWrap"):
+            self.custom_abutment_qc_label.setWordWrap(True)
+        lay.addWidget(self.custom_abutment_qc_label)
         self.report_text = qt.QPlainTextEdit()
         self.report_text.setReadOnly(True)
         self.report_text.setMinimumHeight(140)
@@ -491,6 +516,21 @@ class ProstheticPanel:
             self._print_future = None
         self._remove_draft("PrintModel")
         self.last_print = None
+
+    def _drop_custom_abutment_qc(self, *_args) -> None:
+        self.last_custom_abutment_qc = None
+        self.last_custom_abutment_diagnostics = None
+        self.custom_abutment_qc_error = None
+        if self.custom_abutment_qc_label is not None:
+            self.custom_abutment_qc_label.clear()
+
+    def _registered_ios_gingival_mesh(self) -> Optional[tuple]:
+        from ..logic.guide_export_step import mesh_from_model_node
+
+        model = self._ios_provider() if self._ios_provider is not None else None
+        if model is None or registered_ios_key(model) is None or model.GetScene() is None:
+            return None
+        return mesh_from_model_node(model)
 
     # --- hành động ---
     def _selected(self, label: str) -> Any:
@@ -749,6 +789,7 @@ class ProstheticPanel:
         self._show("Đã tạo đáy mão (nháp).", _OK_STYLE)
 
     def _on_tibase(self) -> None:
+        self._drop_custom_abutment_qc()
         self.refresh()
         crown = self._selected("Mão ngoài (model kín)")
         tibase = self._selected("Ti-base (model kín)")
@@ -756,6 +797,8 @@ class ProstheticPanel:
         auto = self.session.demo_mode and self.session.is_real_case() and any(
             node is None for node in (crown, tibase, manual_axis)
         )
+        pose = None
+        cached_gingival_mesh = None
         if auto:
             from ..logic.guide_export_step import mesh_from_model_node
 
@@ -773,7 +816,9 @@ class ProstheticPanel:
                 model = self._ios_provider() if self._ios_provider is not None else None
                 if model is None or model.GetParentTransformNode() is None:
                     raise ProstheticStepError("Cần ghép IOS–CBCT ở Bước 4 trước khi tạo mão từ vị trí implant")
-                vertices, _ = mesh_from_model_node(model)
+                vertices, faces = mesh_from_model_node(model)
+                if registered_ios_key(model) is not None and model.GetScene() is not None:
+                    cached_gingival_mesh = (vertices, faces)
                 # FDI mặc định chỉ chọn dạng mão ảo minh họa, không ghi nhận vị trí mất răng.
                 site = self.session.real_fdi_confirmed or (46 if self.session.demo_bundle.pathway == "mandible" else 16)
                 draft_crown, draft_base = draft_tibase_inputs(vertices, pose, site_fdi=site)
@@ -814,8 +859,101 @@ class ProstheticPanel:
             self._tibase_node.GetScene().RemoveNode(self._tibase_node)
         self._tibase_node = node
         self._tibase_auto = bool(auto)
-        self._show("Đã tạo mão trên Ti-base (nháp)." + (" CÓ CẢNH BÁO — xem bên dưới." if res.warnings else ""),
-                   _WARN_STYLE if res.warnings else _OK_STYLE)
+
+        # #198: Custom Ti-base / hybrid abutment QC (registered IOS only, nominal cuff, fail closed).
+        rg = getattr(getattr(self.session, "gate", None), "graph", None)
+        live_rg = rg if type(rg) is _REVIEW_GRAPH_CLS else None
+        raw_fdi = getattr(self.session, "real_fdi_confirmed", None)
+        if type(raw_fdi) is int and raw_fdi in _VALID_PERMANENT_FDI:
+            qc_site_fdi: Optional[int] = raw_fdi
+            qc_fdi_confirmed = True
+        else:
+            qc_site_fdi = None
+            qc_fdi_confirmed = False
+
+        manual_axis_origin = (manual_axis is not None) or (pose is None)
+        if not manual_axis_origin and pose is not None and getattr(pose, "diameter_mm", None):
+            qc_platform_diameter: Optional[float] = float(pose.diameter_mm)
+        else:
+            qc_platform_diameter = None
+
+        axis_coronal = getattr(self.presenter.state, "axis_lps", None)
+        axis_origin = getattr(self.presenter.state, "axis_origin_lps", None)
+        gingival_mesh = cached_gingival_mesh
+        gingival_extract_failed = False
+        if gingival_mesh is None:
+            try:
+                gingival_mesh = self._registered_ios_gingival_mesh()
+            except Exception:  # noqa: BLE001 - fail-closed QC must never discard _tibase_node
+                gingival_mesh = None
+                gingival_extract_failed = True
+
+        if gingival_mesh is None and not gingival_extract_failed:
+            self.last_custom_abutment_qc = None
+            self.last_custom_abutment_diagnostics = None
+            self.custom_abutment_qc_error = "QC_UNAVAILABLE"
+            abt_txt = format_custom_abutment_qc_status(None, error_code="MISSING_REGISTERED_IOS")
+            abt_status = "UNKNOWN"
+            abt_src = "unknown"
+        elif gingival_mesh is None or axis_coronal is None or axis_origin is None:
+            self.last_custom_abutment_qc = None
+            self.last_custom_abutment_diagnostics = None
+            self.custom_abutment_qc_error = "QC_UNAVAILABLE"
+            abt_txt = format_custom_abutment_qc_status(None, error_code="QC_UNAVAILABLE")
+            abt_status = "UNKNOWN"
+            abt_src = "unknown"
+        else:
+            try:
+                screw_enabled = bool(self.channel_check.isChecked()) if self.channel_check is not None else False
+                screw_diam = (
+                    float(self.channel_d_spin.value)
+                    if (screw_enabled and self.channel_d_spin is not None)
+                    else None
+                )
+                abt_bundle = evaluate_draft_custom_abutment_qc(
+                    platform_center_lps=axis_origin,
+                    axis_apical_to_coronal_lps=axis_coronal,
+                    tibase_vertices_lps=tv,
+                    gingival_vertices_lps=gingival_mesh[0],
+                    gingival_faces=gingival_mesh[1],
+                    platform_diameter_mm=qc_platform_diameter,
+                    screw_channel_enabled=screw_enabled,
+                    screw_channel_diameter_mm=screw_diam,
+                    site_fdi=qc_site_fdi,
+                    fdi_confirmed=qc_fdi_confirmed,
+                    manual_axis_origin=manual_axis_origin,
+                    preset_path=self._custom_abutment_qc_preset_path,
+                    review_graph=live_rg,
+                )
+                abt_txt = format_custom_abutment_qc_status(abt_bundle)
+                abt_status = abt_bundle["diagnostics"]["status"]
+                abt_src = abt_bundle["preset_source"]
+                self.last_custom_abutment_qc = abt_bundle["qc"]
+                self.last_custom_abutment_diagnostics = abt_bundle["diagnostics"]
+                self.custom_abutment_qc_error = None
+            except Exception:  # noqa: BLE001 - fail-closed QC must never discard _tibase_node or echo raw exception
+                self.last_custom_abutment_qc = None
+                self.last_custom_abutment_diagnostics = None
+                self.custom_abutment_qc_error = "QC_UNAVAILABLE"
+                abt_txt = format_custom_abutment_qc_status(None, error_code="QC_UNAVAILABLE")
+                abt_status = "UNKNOWN"
+                abt_src = "unknown"
+
+        if callable(getattr(node, "SetAttribute", None)):
+            try:
+                node.SetAttribute("ImplantVN.CustomAbutmentQCStatus", str(abt_status))
+                node.SetAttribute("ImplantVN.CustomAbutmentPresetSource", str(abt_src))
+            except Exception:  # noqa: BLE001 - MRML metadata failure must not abort Step 6 draft or lose QC state
+                pass
+        if self.custom_abutment_qc_label is not None:
+            self.custom_abutment_qc_label.setText(abt_txt)
+        qc_note = f" QC trụ Ti-base: {abt_status}."
+        if res.warnings:
+            self._show("Đã tạo mão trên Ti-base (nháp). CÓ CẢNH BÁO — xem bên dưới." + qc_note, _WARN_STYLE)
+        elif abt_status == "FAIL":
+            self._show("Đã tạo mão trên Ti-base (nháp)." + qc_note, _ERR_STYLE)
+        else:
+            self._show("Đã tạo mão trên Ti-base (nháp)." + qc_note, _WARN_STYLE)
 
     def _show(self, text: str, style: str) -> None:
         if self.status_label is not None:
@@ -851,6 +989,7 @@ class ProstheticPanel:
     def dispose(self) -> None:
         self._drop_crown()
         self._drop_print()
+        self._drop_custom_abutment_qc()
         self._drop_margin_preview(remove_owned_control=True)
         if self._worker is not None:
             self._worker.shutdown(wait=False, cancel_futures=True)
@@ -886,6 +1025,9 @@ class ProstheticPanel:
                 or self.last_ci_ratio_qc is not None
                 or self.last_ci_ratio_diagnostics is not None
                 or self.ci_ratio_qc_error is not None
+                or self.last_custom_abutment_qc is not None
+                or self.last_custom_abutment_diagnostics is not None
+                or self.custom_abutment_qc_error is not None
                 or self._margin_observers
                 or self._margin_preview_node is not None
                 or self._margin_timer is not None
@@ -896,6 +1038,7 @@ class ProstheticPanel:
         ):
             self._drop_crown()
             self._drop_print()
+            self._drop_custom_abutment_qc()
             self._drop_margin_preview()
             if not keep_auto_tibase_watch:
                 self._unwatch_ios()

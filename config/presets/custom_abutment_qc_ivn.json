@@ -1,0 +1,27 @@
+{
+  "schema_version": 1,
+  "preset_id": "custom_abutment_qc_ivn_v1",
+  "preset_source": "ivn_estimated_no_bsr_formula",
+  "frame": "CBCT_LPS",
+  "units": "mm",
+  "evidence_tier": "ESTIMATED",
+  "review_mode": "draft_ai",
+  "requires_doctor_confirmation": true,
+  "disclaimer_vi": "ESTIMATED — Kiểm định cổ nướu, chiều sâu đường hoàn tất xi măng, góc loe thoát nướu, chèn ép mô mềm và khe chống xoay trụ phục hình Ti-base cá nhân hóa NHÁP nghiên cứu do ImplantVN ước lượng (KHÔNG phải ngưỡng lâm sàng đã duyệt); giả định chưa đo: khe hở chống xoay chưa đo trên ảnh (luôn ở trạng thái chưa xác minh), chiều cao cổ nướu danh định không dùng đường viền khép kín, kích thước Ti-base minh họa và vùng thẩm mỹ áp dụng mức nghiêm ngặt khi FDI chưa xác nhận; KHÔNG thay thế kiểm tra lâm sàng và cần bác sĩ xác nhận. RESEARCH ONLY.",
+  "assumptions": {
+    "nominal_gingival_cuff_height_mm": 1.5,
+    "default_indexing_geometry": "internal_hex",
+    "esthetic_zone_max_tooth_number": 5,
+    "gingival_roi_radial_padding_mm": 3.5,
+    "gingival_roi_axial_padding_mm": 6.0
+  },
+  "parameters": {
+    "max_subgingival_cement_depth_mm": 1.5,
+    "max_supragingival_margin_exposure_mm": 0.5,
+    "min_chimney_retention_height_mm": 4.0,
+    "max_emergence_flare_angle_deg": 45.0,
+    "min_indexing_clearance_mm": 0.01,
+    "max_indexing_clearance_mm": 0.05,
+    "max_soft_tissue_blanching_mm": 0.5
+  }
+}
