@@ -296,3 +296,142 @@ def test_certified_protrusion_is_se3_invariant():
         for length, expected in ((9.8, 0.2), (10.0, 0.4), (10.3, 0.7)):
             got = sinus.implant_sinus_protrusion_mm(r, p(0.0), tuple(float(c) for c in ax), length)
             assert got == pytest.approx(expected, abs=1e-9)
+
+
+# ------------------------------------------------------------------ R2 P1-1: float64 cancellation on rotated slivers
+# Elongated triangles (both edges O(L), height h = L / aspect) make float64 ``n`` / ``det`` in
+# ``_near_coplanar_shared`` cancel with error ~eps*L^3, far above the 1-ulp sensitivity ~ulp*L*h.
+# Exact-Fraction fallback in the uncertain band must give ZERO misses and ZERO false positives.
+
+_L_MM = 10.0
+
+
+def _sliver_case(kind: str, aspect: float):
+    """Overlapping coplanar sliver pair (analytic: B lies strictly inside A, positive area)."""
+    L, h = _L_MM, _L_MM / aspect
+    a = [[0, 0, 0], [L, 0, 0], [0.7 * L, h, 0]]
+    if kind == "edge":      # shares edge 0-1
+        b, f = [[0, 0, 0], [L, 0, 0], [0.7 * L, 0.5 * h, 0]], [[0, 1, 2], [0, 1, 5]]
+    elif kind == "vertex":  # shares vertex 0 only
+        b, f = [[0, 0, 0], [0.8 * L, 0.05 * h, 0], [0.5 * L, 0.2 * h, 0]], [[0, 1, 2], [0, 4, 5]]
+    elif kind == "disjoint":
+        b, f = [[0.2 * L, 0.05 * h, 0], [0.6 * L, 0.05 * h, 0], [0.5 * L, 0.3 * h, 0]], [[0, 1, 2], [3, 4, 5]]
+    elif kind == "normal":  # sliver + small normal-aspect triangle of size h/5
+        s = 0.2 * h
+        b = [[0.7 * L, 0.4 * h, 0], [0.7 * L + s, 0.4 * h, 0], [0.7 * L, 0.4 * h + s, 0]]
+        f = [[0, 1, 2], [3, 4, 5]]
+    else:
+        raise AssertionError(kind)
+    v = np.array(a + b, dtype=np.float64)
+    if kind == "edge":
+        v[3], v[4] = v[0], v[1]
+    elif kind == "vertex":
+        v[3] = v[0]
+    return v, np.array(f, dtype=np.int64)
+
+
+def _fixed_poses(seed: int, t_norm: float, n: int):
+    rng = np.random.default_rng(seed)
+    out = []
+    for _ in range(n):
+        t = rng.normal(size=3)
+        out.append((_rot(rng), t * (t_norm / np.linalg.norm(t)) if t_norm else np.zeros(3)))
+    return out
+
+
+# (translation norm mm, aspect ratios) - the exact regimes reported by the audit
+_SLIVER_REGIMES = [
+    (0.0, (500.0, 1e4)),
+    (100.0, (5000.0, 1e4)),
+    (1000.0, (1e5, 1e6)),
+]
+
+
+@pytest.mark.parametrize("kind", ["edge", "vertex", "disjoint", "normal"])
+@pytest.mark.parametrize("t_norm, aspects", _SLIVER_REGIMES)
+def test_rotated_sliver_coplanar_overlap_has_zero_misses(kind, t_norm, aspects):
+    for aspect in aspects:
+        v0, f = _sliver_case(kind, aspect)
+        assert self_intersections(v0, f, check_patch=True)[0] == 1
+        miss = []
+        for i, p in enumerate(_fixed_poses(19100 + int(aspect) % 1000, t_norm, 40)):
+            if self_intersections(_apply(v0, p), f, check_patch=True)[0] != 1:
+                miss.append(i)
+        assert miss == [], f"{kind} aspect={aspect:g} |T|={t_norm:g}: missed {len(miss)}/40 poses"
+
+
+def test_sliver_hit_survives_reversed_faces_and_query():
+    v0, f = _sliver_case("disjoint", 1e5)
+    for p in _fixed_poses(19120, 1000.0, 15):
+        vv = _apply(v0, p)
+        assert self_intersections(vv, f[::-1], check_patch=True)[0] == 1
+        assert self_intersections(vv, f, check_patch=True, query=np.array([1]))[0] == 1
+
+
+@pytest.mark.parametrize("aspect", [1e3, 1e5])
+def test_sliver_parallel_sheets_1e3mm_apart_are_never_hits(aspect):
+    L, h = _L_MM, _L_MM / aspect
+    sheet = np.array([[0, 0, 0], [L, 0, 0], [0.7 * L, h, 0]], dtype=np.float64)
+    gap = np.array([0.0, 0.0, 1e-3])
+    other = sheet * 0.5 + np.array([0.1 * L, 0.0, 0.0]) + gap      # inside in projection, 1 um above
+    for second in (sheet + gap, other):
+        v = np.vstack([sheet, second])
+        f = np.array([[0, 1, 2], [3, 4, 5]], dtype=np.int64)
+        for t_norm in (0.0, 1000.0):
+            for p in _fixed_poses(19130, t_norm, 25):
+                vv = _apply(v, p)
+                assert self_intersections(vv, f, check_patch=True)[0] == 0
+                assert _brush_intersection_count(vv, f) == 0
+
+
+def test_near_coplanar_shared_exact_fallback_matches_exact_oracle():
+    """Direct unit check: float fast path + Fraction band must equal the pure-Fraction verdict."""
+    from ivn.mesh_selfint import _exact_tip_near_plane, _near_coplanar_shared
+
+    rng = np.random.default_rng(19140)
+    t1s, t2s, want = [], [], []
+    for _ in range(300):
+        aspect = 10.0 ** rng.uniform(1, 6)
+        v0, _f = _sliver_case(("disjoint", "normal")[int(rng.integers(2))], aspect)
+        vv = _apply(v0, (_rot(rng), rng.normal(size=3) * 300.0))
+        if rng.random() < 0.3:      # push one tip off the plane by 0..1e-6 mm to straddle the threshold
+            vv[int(rng.integers(3, 6))] += rng.normal(size=3) * 10.0 ** rng.uniform(-10, -6)
+        t1s.append(vv[:3])
+        t2s.append(vv[3:])
+    t1, t2 = np.array(t1s), np.array(t2s)
+    fa = np.tile(np.array([0, 1, 2]), (len(t1), 1))
+    fb = np.tile(np.array([3, 4, 5]), (len(t1), 1))
+    got = _near_coplanar_shared(t1, t2, fa, fb)
+    for i in range(len(t1)):
+        ok = True
+        for side, (ta, tb) in enumerate(((t1[i], t2[i]), (t2[i], t1[i]))):
+            ulp = float(np.spacing(max(np.abs(t1[i]).max(), np.abs(t2[i]).max())))
+            ok = ok and all(_exact_tip_near_plane(ta, tb[k], ulp) for k in range(3))
+        want.append(ok)
+    assert got.tolist() == want
+
+
+# ------------------------------------------------------------------ R2 P3-1: sinus hand-built contradictory result
+
+def _bad_rbh(lb, status="CERTIFIED"):
+    return sinus.ResidualBoneHeightResult(
+        rbh_mm=10.0, rbh_after_budget_mm=9.5, error_budget_mm=0.5, discretization_mm=0.4,
+        crest_point_lps=(0.0, 0.0, 0.0), sinus_floor_point_lps=(0.0, 0.0, 10.0), site_lps=(0.0, 0.0, 0.0),
+        axis_lps=(0.0, 0.0, 1.0), provenance={"rbh_status": status},
+        rbh_lower_bound_mm=lb, rbh_lower_bound_after_budget_mm=None,
+        sinus_floor_lower_bound_point_lps=(0.0, 0.0, 9.6),
+    )
+
+
+@pytest.mark.parametrize("lb", [None, float("nan"), float("inf"), -float("inf"), True, np.bool_(True)])
+@pytest.mark.parametrize("length", [5.0, 9.8, 10.3])
+def test_contradictory_certified_rbh_without_finite_bound_fails_closed(lb, length):
+    r = _bad_rbh(lb)
+    assert sinus.implant_sinus_protrusion_mm(r, (0.0, 0.0, 0.0), (0.0, 0.0, 1.0), length) is None
+
+
+def test_nonfinite_bound_without_certified_status_fails_closed_and_valid_bound_unchanged():
+    assert sinus.implant_sinus_protrusion_mm(
+        _bad_rbh(float("nan"), status="UNKNOWN"), (0.0, 0.0, 0.0), (0.0, 0.0, 1.0), 10.3) is None
+    ok = _bad_rbh(9.6)
+    assert sinus.implant_sinus_protrusion_mm(ok, (0.0, 0.0, 0.0), (0.0, 0.0, 1.0), 10.0) == pytest.approx(0.4)
