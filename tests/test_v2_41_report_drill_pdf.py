@@ -184,6 +184,26 @@ def _flat_pdf_text(pdf_bytes: bytes) -> str:
     return re.sub(r"\s+", " ", " ".join(lines))
 
 
+def _v241_approved_values() -> real_unlock.ApprovedValues:
+    """Synthetic doctor-approved measurement/safety values (same set as test_v2_65; no PHI)."""
+    vals = {
+        "measurement.error_budget_mm": 0.35,
+        "measurement.min_wall_mm": 1.0,
+        "safety.min_implant_nerve_distance_mm": 1.5,
+        "safety.min_sinus_distance_mm": 1.0,
+        "safety.min_adjacent_tooth_distance_mm": 1.5,
+        "safety.min_buccal_plate_mm": 1.5,
+        "safety.min_lingual_plate_mm": 1.5,
+        "layers.safety_margin_mm": 1.5,
+        "plan_tolerance.position_mm": 0.5,
+        "plan_tolerance.angle_deg": 2.0,
+    }
+    keys = list(vals) + ["decision.min_bone_wall_effective_mm"]
+    prov = {k: {"approved_by": "SYNTHETIC-REVIEWER-1", "approved_at": "2026-12-16T00:00:00Z"} for k in keys}
+    return real_unlock.ApprovedValues(values=vals, provenance=prov, rejected={}, source_path=None,
+                                      source_sha256_16="a1b2c3d4e5f60708")
+
+
 def _synthetic_bundle(
     jaw: str = "lower",
     *,
@@ -406,6 +426,13 @@ def test_p0_1_export_real_report_refuses_post_gate_bad_kit_without_writing_or_ov
 
     session = shell_logic.ShellSession(workflow_mode="audit")
     bundle = _synthetic_bundle("lower", data_kind=CLINIC_DATA_KIND, case_key="clinic_lower_p01")
+    # V2-161 R2 (9e4780bb) made the nerve measurement mandatory before export: supply doctor-approved
+    # error_budget_mm/min_wall_mm and keep the synthetic canal slab clear below the 10 mm apex (z = 6 mm),
+    # so the post-gate kit refusals below are exercised for their own reason, not masked by UNKNOWN canal.
+    canal = bundle.masks["mandibular_canal"]
+    canal[...] = False
+    canal[1:3, 8:24, 8:24] = True
+    session._approved = _v241_approved_values()
     session.demo_bundle = bundle
     session.site_fdi = session.real_fdi_confirmed = 46
     session.real_fdi_confirmed_by = "SYNTHETIC-REVIEWER-1"

@@ -94,6 +94,14 @@ _BINDING_FIELDS = frozenset({
 def _storage_layout(cls):
     # Materialize the cache that deepcopy would otherwise add after pinning.
     copyreg._slotnames(cls)
+    # Py3.14 (PEP 649) lazily adds __annotate_func__/__annotations_cache__ to the class on first
+    # get_type_hints (another step module does this at import). Prime it BEFORE pinning so import
+    # order across modules/tests cannot change the pinned namespace.
+    try:
+        from typing import get_type_hints as _prime_type_hints
+        _prime_type_hints(cls)
+    except Exception:
+        pass
     # Snapshot the complete namespaces, including attributes that are not descriptors.
     # PythonSlicer 3.9 has a native list.__getattribute__. Only pin user-defined bases.
     mro = type.__getattribute__(cls, "__mro__")

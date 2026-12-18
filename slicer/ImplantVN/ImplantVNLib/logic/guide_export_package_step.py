@@ -151,8 +151,11 @@ def _validate_review_graph(review_graph: Optional[ReviewGraph]) -> None:
     if _ORIG_REVIEW_GRAPH.__dict__.get("log") is not _ORIG_RG_LOG_PROP:
         raise GuideExportPackageStepError("review_graph: INVALID_LOG_PROPERTY")
     for cls, mro, entries in _REVIEW_LAYOUTS:
-        # Only built-in bases (object/list) are present in the original MROs.
-        if cls.__mro__ is not mro or any(
+        # Only built-in bases (object/list) are present in the original MROs. Compare the MRO
+        # element-wise by identity: a legitimately restored ``__bases__`` rebuilds ``__mro__`` as a
+        # fresh (but identical) tuple, so tuple identity alone would be an order-dependent false alarm.
+        current_mro = cls.__mro__
+        if len(current_mro) != len(mro) or any(a is not b for a, b in zip(current_mro, mro)) or any(
             cls.__dict__.get(name, _MISSING) is not original for name, original in entries.items()
         ):
             raise GuideExportPackageStepError("review_graph: INVALID_CLASS_LAYOUT")

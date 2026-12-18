@@ -1757,20 +1757,25 @@ def test_17_r3_p1_1_plane_touching_boxes_64x_se3_and_recentered_convex_poly_dist
 
 
 @pytest.mark.parametrize(
-    ("sid_a", "sid_b"),
+    ("sid_a", "sid_b", "guard_rejects_early"),
     [
-        ("R46", "\uff32\uff14\uff16"),
-        ("fi_46", "\ufb01_46"),
-        ("R46_2", "R46_\u00b2"),
-        ("IV_46", "\u2163_46"),
+        ("R46", "\uff32\uff14\uff16", True),
+        ("fi_46", "\ufb01_46", False),
+        ("R46_2", "R46_\u00b2", False),
+        ("IV_46", "\u2163_46", False),
     ],
 )
 def test_18_r3_p1_2_nfkc_compatibility_duplicate_site_ids_rejected(
     sid_a: str,
     sid_b: str,
+    guard_rejects_early: bool,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """P1-2: NFKC compatibility-equivalent duplicate site_ids (fullwidth, ligature, superscript, Roman numeral) are blocked."""
+    """P1-2 (V2-105 aligned): NFKC compatibility twins (fullwidth, ligature, superscript, Roman numeral) never
+    succeed. Fullwidth digits are rejected IMMEDIATELY at spec construction with FORBIDDEN_UNICODE_CATEGORY
+    (zero echo) by the hardened canonical guard; guard-clean compatibility twins (ligature / superscript /
+    Roman numeral) still hit the multi-site DUPLICATE_SITE_ID path, and an identity-normalize monkeypatch
+    can only make them fail closed (never pass)."""
     import unicodedata as _ud
 
     assert _ud.normalize("NFC", sid_a) != _ud.normalize("NFC", sid_b)
@@ -1778,16 +1783,50 @@ def test_18_r3_p1_2_nfkc_compatibility_duplicate_site_ids_rejected(
 
     thr = _make_thresholds(available_inter_arch_opening_mm=50.0)
     qa = evaluate_guided_mouth_opening_and_key_qc(_make_stack(site_id=sid_a), thresholds=thr)
+
+    if guard_rejects_early:
+        # Rejected IMMEDIATELY at construction, before any multi-site duplicate check; zero echo.
+        with pytest.raises(PhiF06GuardError) as exc_info:
+            _make_stack(site_id=sid_b)
+        assert "FORBIDDEN_UNICODE_CATEGORY" in str(exc_info.value)
+        assert sid_b not in str(exc_info.value) and sid_a not in str(exc_info.value)
+        return
+
+    qb = evaluate_guided_mouth_opening_and_key_qc(_make_stack(site_id=sid_b), thresholds=thr)
+    for pair in ([qa, qb], [qb, qa]):
+        with pytest.raises(DrillKeyStepError, match="DUPLICATE_SITE_ID") as exc_dup:
+            guided_mouth_opening_and_key_diagnostics(pair)
+        assert sid_b not in str(exc_dup.value)
+
+    # Monkeypatching unicodedata.normalize after import cannot make the compatibility twin succeed
+    # (hardened guard fails closed with FORBIDDEN_UNICODE_CATEGORY or the duplicate path fires).
+    monkeypatch.setattr(_ud, "normalize", lambda form, s: s)
+    with pytest.raises((DrillKeyStepError, PhiF06GuardError)):
+        guided_mouth_opening_and_key_diagnostics([qa, qb])
+
+
+def test_18b_r3_p1_2_nfc_nfd_duplicate_site_ids_still_rejected_in_multisite_diagnostics(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1-2 (V2-105 aligned): canonically-equivalent NFC/NFD site_ids pass the guard individually but MUST be
+    rejected by the multi-site duplicate path (both orders, zero echo, even with normalize monkeypatched)."""
+    import unicodedata as _ud
+
+    sid_a = _ud.normalize("NFC", "R\u0103ng_46")
+    sid_b = "Ra\u0306ng_46"
+    assert sid_a != sid_b and _ud.normalize("NFC", sid_b) == sid_a
+    thr = _make_thresholds(available_inter_arch_opening_mm=50.0)
+    qa = evaluate_guided_mouth_opening_and_key_qc(_make_stack(site_id=sid_a), thresholds=thr)
     qb = evaluate_guided_mouth_opening_and_key_qc(_make_stack(site_id=sid_b), thresholds=thr)
 
-    with pytest.raises(DrillKeyStepError, match="DUPLICATE_SITE_ID"):
-        guided_mouth_opening_and_key_diagnostics([qa, qb])
-    with pytest.raises(DrillKeyStepError, match="DUPLICATE_SITE_ID"):
-        guided_mouth_opening_and_key_diagnostics([qb, qa])
+    for pair in ([qa, qb], [qb, qa]):
+        with pytest.raises(DrillKeyStepError, match="DUPLICATE_SITE_ID") as exc_info:
+            guided_mouth_opening_and_key_diagnostics(pair)
+        assert sid_a not in str(exc_info.value) and sid_b not in str(exc_info.value)
 
-    # Monkeypatching unicodedata.normalize after import cannot bypass NFKC duplicate detection.
+    # Monkeypatching unicodedata.normalize after import cannot bypass duplicate detection (fail closed).
     monkeypatch.setattr(_ud, "normalize", lambda form, s: s)
-    with pytest.raises(DrillKeyStepError, match="DUPLICATE_SITE_ID"):
+    with pytest.raises((DrillKeyStepError, PhiF06GuardError)):
         guided_mouth_opening_and_key_diagnostics([qa, qb])
 
 
