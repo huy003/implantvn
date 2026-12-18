@@ -1610,10 +1610,16 @@ def test_16_audit_v2133_r2_closures(monkeypatch: pytest.MonkeyPatch) -> None:
     assert sid_nfc not in str(exc_dup1.value) and sid_nfd not in str(exc_dup1.value)
 
     qc_ascii = evaluate_crestal_platform_depth_qc(_default_spec(site_id="IMP-46"), v_b1, f_b1, thresholds=thr)
-    qc_fw = evaluate_crestal_platform_depth_qc(_default_spec(site_id="ＩＭＰ－４６"), v_b1, f_b1, thresholds=thr)
+    # V2-105 hardened guard rejects the fullwidth compatibility twin IMMEDIATELY at spec construction
+    # (FORBIDDEN_UNICODE_CATEGORY, zero echo) before any multi-site duplicate check can be reached.
+    with pytest.raises(CrestalDepthQCError) as exc_fw:
+        _default_spec(site_id="ＩＭＰ－４６")
+    assert "FORBIDDEN_UNICODE_CATEGORY" in str(exc_fw.value)
+    assert "IMP-46" not in str(exc_fw.value) and "ＩＭＰ－４６" not in str(exc_fw.value)
+    # Guard-clean case/dash twins (NFC vs NFD above; ASCII vs same ASCII) still hit the duplicate path.
     with pytest.raises(CrestalDepthStepError) as exc_dup2:
-        crestal_platform_depth_diagnostics([qc_ascii, qc_fw])
-    assert "IMP-46" not in str(exc_dup2.value) and "ＩＭＰ－４６" not in str(exc_dup2.value)
+        crestal_platform_depth_diagnostics([qc_ascii, qc_ascii])
+    assert "IMP-46" not in str(exc_dup2.value)
 
     # P2-1: Monkeypatching CrestalDepthThresholds.validate & CrestalPlatformSpec.validate STILL fails closed!
     monkeypatch.setattr(CrestalDepthThresholds, "validate", lambda self: None)
