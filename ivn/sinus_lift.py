@@ -1870,8 +1870,14 @@ def _tenting_grid(source: object, rbh_status: str) -> np.ndarray:
         if (
             any(type(x) is not float or not math.isfinite(x) or x < 0.0 for x in (budget, elev_h, p_vol_mm3, p_vol_cm3, unc_mm3))
             or not math.isclose(p_vol_cm3, p_vol_mm3 / 1000.0, rel_tol=1e-9, abs_tol=1e-12)
+            or (elev_h == 0.0) != (p_vol_mm3 == 0.0)
+            or (p_vol_mm3 == 0.0 and unc_mm3 != 0.0)
+            or (p_vol_mm3 > 0.0 and Fraction(unc_mm3) > Fraction(1, 10) * Fraction(p_vol_mm3))
         ):
-            raise SinusLiftError("SinusLiftResult carries invalid budget, elevation, or planned volume fields")
+            raise SinusLiftError("SinusLiftResult carries invalid budget, elevation, uncertainty, or planned volume fields")
+        disp_rbh = source.residual_bone_height_display_mm
+        if disp_rbh is not None and (type(disp_rbh) is not float or not math.isfinite(disp_rbh) or disp_rbh < 0.0):
+            raise SinusLiftError("SinusLiftResult residual_bone_height_display_mm must be None or finite non-negative float")
         if rbh_status == "CERTIFIED":
             rbh_val = source.residual_bone_height_mm
             lb_val = source.rbh_lower_bound_mm
@@ -1900,6 +1906,9 @@ def _tenting_grid(source: object, rbh_status: str) -> np.ndarray:
                     "Certified SinusLiftResult post-budget RBH fields violate rbh - error_budget_mm"
                 )
         else:
+            for opt_rbh in (source.residual_bone_height_mm, source.rbh_lower_bound_mm):
+                if opt_rbh is not None and (type(opt_rbh) is not float or not math.isfinite(opt_rbh) or opt_rbh < 0.0):
+                    raise SinusLiftError("SinusLiftResult RBH field must be None or finite non-negative float")
             for opt_after in (source.rbh_after_budget_mm, source.rbh_lower_bound_after_budget_mm):
                 if opt_after is not None and (type(opt_after) is not float or not math.isfinite(opt_after)):
                     raise SinusLiftError("SinusLiftResult post-budget RBH field must be None or finite float")
@@ -1919,12 +1928,14 @@ def _tenting_grid(source: object, rbh_status: str) -> np.ndarray:
     if np.any(h < 0.0):
         raise SinusLiftError("Lift heights must be nonnegative")
     if lift_result is not None:
-        if (
-            float(h.max()) <= _TENTING_ABS_FLOOR_MM
-            and lift_result.elevation_height_mm > _TENTING_ABS_FLOOR_MM
-            and lift_result.planned_volume_mm3 > lift_result.discretization_uncertainty_mm3 + 1e-12
-        ):
-            raise SinusLiftError("All-zero lift height grid conflicts with positive planned elevation volume")
+        peak_grid = float(h.max())
+        f_peak = Fraction(peak_grid)
+        f_elev = Fraction(lift_result.elevation_height_mm)
+        f_tol_h = max(Fraction(1, 1_000_000), Fraction(1, 1_000_000) * f_elev)
+        if abs(f_peak - f_elev) > f_tol_h:
+            raise SinusLiftError(
+                "Lift height grid max elevation materially contradicts declared elevation_height_mm"
+            )
     return h
 
 
@@ -2018,6 +2029,21 @@ def evaluate_sinus_membrane_tenting_qc(
             volume_cc = volume / 1000.0
             if not all(math.isfinite(x) for x in (peak, slope, area, diameter, aspect, volume, volume_cc)):
                 raise SinusLiftError("Tenting metrics overflowed float64")
+            if isinstance(lift_heights_mm, SinusLiftResult):
+                if (Fraction(peak) <= Fraction(height_limit)) != (
+                    Fraction(lift_heights_mm.elevation_height_mm) <= Fraction(height_limit)
+                ):
+                    raise SinusLiftError(
+                        "Lift height grid max elevation contradicts declared elevation_height_mm at max_lift_height_mm boundary"
+                    )
+                f_vol = Fraction(volume)
+                f_pvol = Fraction(lift_heights_mm.planned_volume_mm3)
+                f_unc = Fraction(lift_heights_mm.discretization_uncertainty_mm3)
+                f_tol_v = f_unc + max(Fraction(1, 1_000_000), Fraction(1, 1_000_000_000) * f_pvol)
+                if abs(f_vol - f_pvol) > f_tol_v:
+                    raise SinusLiftError(
+                        "Lift height grid integrated volume materially contradicts declared planned_volume_mm3"
+                    )
     except SinusLiftError:
         raise
     except (ArithmeticError, TypeError, ValueError, AttributeError, IndexError):

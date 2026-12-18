@@ -295,8 +295,22 @@ def test_extent_gate():
 GOLDEN_SHA256 = "473b25b0a79c3fdf56684f737756b4e51b88530243b3128aa5504179191f09b4"  # planner TRƯỚC K24 + K11h (wp/K11h@d434cb9, Lead tính lại 10/12; trước K11h: 9414094577f5...)
 
 
+_POST_GOLDEN_OPTIONAL_PLAN_FIELDS = ("platform_diameter_mm", "collar_height_mm", "apex_diameter_mm", "apical_dome_height_mm")
+
+
+def _plan_dict(plan):
+    # V2-174+V2-164 (2f555410, merged e46bc6a4) appended four optional catalog-dimension fields to
+    # ImplantPlan after this golden was frozen. They are None for every candidate here; drop them ONLY
+    # when None so the pre-K24 golden still proves bit-identical poses and metrics (a value would count).
+    d = dataclasses.asdict(plan)
+    for k in _POST_GOLDEN_OPTIONAL_PLAN_FIELDS:
+        if k in d and d[k] is None:
+            del d[k]
+    return d
+
+
 def _digest(out):
-    parts = [repr((c.id, dataclasses.asdict(c.plan), sorted(c.metrics.items()))) for c in out.candidates]
+    parts = [repr((c.id, _plan_dict(c.plan), sorted(c.metrics.items()))) for c in out.candidates]
     parts.append(repr(sorted((k, val) for k, val in out.provenance.items() if k != "series_uid")))
     parts.append(repr((out.pose_count, out.catalog_count, out.scenario_count, out.roi_bbox_ijk)))
     return hashlib.sha256("\n".join(parts).encode()).hexdigest()

@@ -72,6 +72,10 @@ def test_estimated_seed_uses_oblique_volume_center(session):
 
 def test_real_seed_creates_edit_scene_and_restores_l8_as_clinician_edit(session):
     actor = "SYNTHETIC-REVIEWER-1"
+    session.set_workflow_mode("audit")
+    session.real_missing = lambda _step: []
+    for step_idx in range(1, 7):
+        session.gate.approve_step(step_idx, actor)
     p = estimated_view_pose(session.demo_bundle)
     session.set_real_implant_seed(p.platform_lps, p.axis_lps, p.diameter_mm, p.length_mm, actor)
     editor = build_editor_for_session(session, actor_provider=lambda: actor, scene_factory=Scene.for_real_case)

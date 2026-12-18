@@ -16,6 +16,7 @@ from ivn import guide_pipeline, ios_close, mesh_io
 from ivn.crown_tibase import cylinder_mesh
 from ivn.guide_body import min_wall_thickness
 from ivn.mesh_selfint import self_intersections
+from tests.test_guide_pipeline import guide_inputs  # noqa: F401
 
 _EXTENSION = str(Path(__file__).resolve().parents[1] / "slicer" / "ImplantVN")
 if _EXTENSION not in sys.path:
@@ -241,14 +242,23 @@ def test_auto_tibase_removed_when_leaving_demo(session):
     node.GetScene().RemoveNode.assert_called_once_with(node)
 
 
-def test_stl_relabel_failure_leaves_no_unmarked_preview(tmp_path, monkeypatch):
+def test_stl_relabel_failure_leaves_no_unmarked_preview(tmp_path, monkeypatch, guide_inputs):  # noqa: F811
     panel = object.__new__(GuideExportPanel)
-    v, f = cylinder_mesh(2., 4., (0, 0, 0), (0, 0, 1), sides=12)
-    guide = NS(body=NS(vertices=v, faces=f))
     out = tmp_path / "draft"
 
+    # V2-121 (24ab4eec/895d5fa6/4044b26c): _export only publishes genuine GuideWindowResult/GuideBodyResult
+    # objects. The old duck-typed stub is now refused before any file is written (nothing unmarked).
+    v_stub, f_stub = cylinder_mesh(2., 4., (0, 0, 0), (0, 0, 1), sides=12)
+    stub = NS(body=NS(vertices=v_stub, faces=f_stub))
+    with pytest.raises(guide_pipeline.GuidePipelineError, match="GuideWindowResult/GuideBodyResult"):
+        guide_pipeline._export(out, stub, {"timings_s": {}}, perf_counter())
+    assert not out.exists()
+
+    # Relabel failure on a genuine PreparedGuide from the real pipeline (export_guide_preview requires it).
+    v, f, _, params = guide_inputs
+
     def run(*args, **kwargs):
-        return guide_pipeline._export(out, guide, {"timings_s": {}}, perf_counter())
+        return guide_pipeline.run_guide_pipeline(v, f, **{**params, "output_dir": out, "prepare_only": True})
 
     write = mesh_io.write_stl_binary
 

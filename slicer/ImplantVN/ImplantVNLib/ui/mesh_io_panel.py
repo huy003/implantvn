@@ -86,8 +86,8 @@ class MeshIOPanel:
         gate = getattr(session, "gate", None)
         return (
             getattr(session, "demo_bundle", None) is not None
-            and getattr(layers, "mode", "clinician") == "clinician"
-            and not bool(getattr(gate, "is_intake_blocked", False))
+            and getattr(layers, "mode", None) == "clinician"
+            and getattr(gate, "is_intake_blocked", None) is False
         )
 
     def __init__(

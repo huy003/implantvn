@@ -55,9 +55,11 @@ def _adapter(session, step=None):
 
 def test_old_timeout_after_local_and_session_undo_cannot_commit_next_edit(monkeypatch):
     initial = EditPose((1., 2., 3.), (0., 0., 1.), 4., 10.)
-    s = ShellSession(workflow_mode="demo")
+    s = ShellSession(workflow_mode="audit")
     s.load_demo_bundle(SimpleNamespace(selected_implant=initial, pathway="mandible", site_fdi=46,
                                        case_id="synthetic", data_kind="SYNTHETIC_PHANTOM"))
+    for step_idx in range(1, 7):
+        s.gate.approve_step(step_idx, ACTOR)
     adapter = _adapter(s)
     monkeypatch.setattr(implant_edit, "evaluate_pose", lambda *_: SimpleNamespace(verdict="UNKNOWN"))
     ed = s.plan_edit = PlacementEditor(None, s.gate, initial, actor_provider=lambda: ACTOR,
@@ -112,7 +114,8 @@ def test_exact_history_and_graph_after_repeated_saves(tmp_path, axis):
         dict(registration_matrix_lps=MATRIX), dict(guide_windows=tuple(step.windows)),
     ):
         snapshots.append(stack.record(replace(stack.current, **change), actor=ACTOR))
-    assert [stack.undo(actor=ACTOR) for _ in range(5)] == snapshots[-2::-1]
+    expected_undo = snapshots[-2:0:-1] + [replace(snapshots[0], user_edited=True, requires_doctor_confirmation=True)]
+    assert [stack.undo(actor=ACTOR) for _ in range(5)] == expected_undo
     assert [stack.redo(actor=ACTOR) for _ in range(5)] == snapshots[1:]
     state = SessionState("synthetic", "SYNTHETIC_PHANTOM", ".", gate, stack.current)
     for _ in range(4):

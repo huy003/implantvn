@@ -1844,9 +1844,22 @@ def _provenance(
 from collections.abc import Iterable as _Iterable_ml, Mapping as _Mapping_ml
 from fractions import Fraction as _Fraction_ml
 
+from ivn.phi_f06_guard import (
+    PhiF06GuardError as _PhiF06GuardError_ml,
+    validate_closed_failure_reasons as _validate_closed_failure_reasons_ml,
+    validate_strict_dataclass_dict as _validate_strict_dataclass_dict_ml,
+)
+
 _ML_MAX_FINITE_MAGNITUDE = 1e30
 _ML_MAX_CONTAINER_NODES = 2_000_000
 _ML_MAX_CONTAINER_DEPTH = 8
+_ML_F64_EPS = float(np.finfo(np.float64).eps)
+
+
+def _ml_is_forbidden_uint64_dtype(dt: np.dtype) -> bool:
+    return dt.kind == "u" and dt.itemsize == 8
+
+
 _ML_ALLOWED_NUMPY_REAL_TYPES: Tuple[type, ...] = tuple(
     dict.fromkeys(
         t
@@ -1866,7 +1879,7 @@ _ML_ALLOWED_NUMPY_REAL_TYPES: Tuple[type, ...] = tuple(
             np.float32,
             np.float64,
         )
-        if np.dtype(t) != np.dtype(np.uint64)
+        if not _ml_is_forbidden_uint64_dtype(np.dtype(t))
     )
 )
 _ML_ALLOWED_REAL_TYPES: Tuple[type, ...] = (int, float) + _ML_ALLOWED_NUMPY_REAL_TYPES
@@ -1876,6 +1889,7 @@ _ML_CONTINUITY_FAILURE_REASON_ALLOWLIST: Tuple[str, ...] = (
     "loop_perimeter_below_min",
     "vertical_step_exceeds_max",
 )
+_ML_CONTINUITY_FAILURE_REASON_SET = frozenset(_ML_CONTINUITY_FAILURE_REASON_ALLOWLIST)
 _ML_CONTINUITY_QC_FIELDS = frozenset(
     {
         "n_points",
@@ -1944,7 +1958,12 @@ def _ml_materialize_real_nested(obj: Any, name: str, *, depth: int, counter: Lis
     if isinstance(obj, np.ndarray):
         if type(obj) is not np.ndarray:
             raise MarginLineError(f"{name}: không chấp nhận lớp con của ndarray")
-        if obj.dtype == np.dtype(bool) or obj.dtype == np.dtype(np.uint64) or np.iscomplexobj(obj) or obj.dtype.kind not in "fiu":
+        if (
+            obj.dtype == np.dtype(bool)
+            or _ml_is_forbidden_uint64_dtype(obj.dtype)
+            or np.iscomplexobj(obj)
+            or obj.dtype.kind not in "fiu"
+        ):
             raise MarginLineError(f"{name}: dtype mảng không hợp lệ (từ chối bool/uint64/object/complex)")
         counter[0] += int(obj.size)
         if counter[0] > _ML_MAX_CONTAINER_NODES:
@@ -1963,7 +1982,12 @@ def _ml_materialize_real_nested(obj: Any, name: str, *, depth: int, counter: Lis
 
 def _ml_coerce_vec3(vec: Any, name: str) -> np.ndarray:
     if type(vec) is np.ndarray:
-        if vec.dtype == np.dtype(bool) or vec.dtype == np.dtype(np.uint64) or np.iscomplexobj(vec) or vec.dtype.kind not in "fiu":
+        if (
+            vec.dtype == np.dtype(bool)
+            or _ml_is_forbidden_uint64_dtype(vec.dtype)
+            or np.iscomplexobj(vec)
+            or vec.dtype.kind not in "fiu"
+        ):
             raise MarginLineError(f"{name}: dtype vector 3D không hợp lệ")
         arr = vec.astype(np.float64, copy=True)
     else:
@@ -1979,7 +2003,12 @@ def _ml_coerce_vec3(vec: Any, name: str) -> np.ndarray:
 
 def _ml_coerce_points_n3(pts: Any, name: str, *, min_rows: int = 3) -> np.ndarray:
     if type(pts) is np.ndarray:
-        if pts.dtype == np.dtype(bool) or pts.dtype == np.dtype(np.uint64) or np.iscomplexobj(pts) or pts.dtype.kind not in "fiu":
+        if (
+            pts.dtype == np.dtype(bool)
+            or _ml_is_forbidden_uint64_dtype(pts.dtype)
+            or np.iscomplexobj(pts)
+            or pts.dtype.kind not in "fiu"
+        ):
             raise MarginLineError(f"{name}: dtype mảng điểm không hợp lệ (từ chối bool/uint64/object/complex)")
         if pts.size > _ML_MAX_CONTAINER_NODES:
             raise MarginLineError(f"{name}: số phần tử vượt giới hạn xử lý an toàn")
@@ -2113,6 +2142,54 @@ def _ml_closed_polygon_has_self_intersection_2d(uv: np.ndarray) -> bool:
     return False
 
 
+def _ml_record_boundary_err(threshold: float) -> float:
+    return 64.0 * _ML_F64_EPS * max(1.0, abs(threshold))
+
+
+def _ml_eval_margin_decision(
+    *,
+    max_seg: float,
+    max_seg_thr: float,
+    max_kap: float,
+    max_kap_thr: float,
+    perim: float,
+    min_perim_thr: float,
+    max_vstep: float,
+    max_vstep_thr: float,
+    err_seg: Optional[float] = None,
+    err_kap: Optional[float] = None,
+    err_perim: Optional[float] = None,
+    err_vstep: Optional[float] = None,
+) -> Tuple[Tuple[str, ...], bool, str]:
+    """Quy tắc quyết định ngưỡng có biên sai số tiến (G08), dùng chung cho evaluator, record và UI."""
+    e_seg = _ml_record_boundary_err(max_seg_thr) if err_seg is None else max(float(err_seg), _ml_record_boundary_err(max_seg_thr))
+    e_kap = _ml_record_boundary_err(max_kap_thr) if err_kap is None else max(float(err_kap), _ml_record_boundary_err(max_kap_thr))
+    e_per = _ml_record_boundary_err(min_perim_thr) if err_perim is None else max(float(err_perim), _ml_record_boundary_err(min_perim_thr))
+    e_vst = _ml_record_boundary_err(max_vstep_thr) if err_vstep is None else max(float(err_vstep), _ml_record_boundary_err(max_vstep_thr))
+
+    if abs(max_seg - max_seg_thr) <= e_seg:
+        raise MarginLineError("max_segment_length_mm_measured nằm trong vùng bất định làm tròn tại đúng ngưỡng")
+    if abs(max_kap - max_kap_thr) <= e_kap:
+        raise MarginLineError("max_curvature_inv_mm_measured nằm trong vùng bất định làm tròn tại đúng ngưỡng")
+    if abs(perim - min_perim_thr) <= e_per:
+        raise MarginLineError("perimeter_mm nằm trong vùng bất định làm tròn tại đúng ngưỡng")
+    if abs(max_vstep - max_vstep_thr) <= e_vst:
+        raise MarginLineError("max_vertical_step_mm_measured nằm trong vùng bất định làm tròn tại đúng ngưỡng")
+
+    reasons: List[str] = []
+    if max_seg > max_seg_thr + e_seg:
+        reasons.append("segment_length_exceeds_max")
+    if max_kap > max_kap_thr + e_kap:
+        reasons.append("curvature_exceeds_max")
+    if perim < min_perim_thr - e_per:
+        reasons.append("loop_perimeter_below_min")
+    if max_vstep > max_vstep_thr + e_vst:
+        reasons.append("vertical_step_exceeds_max")
+    r_tuple = tuple(reasons)
+    passed = len(r_tuple) == 0
+    return r_tuple, passed, ("PASS" if passed else "FAIL")
+
+
 @dataclass(frozen=True)
 class MarginLineContinuityQC:
     """Báo cáo QC tính liên tục và độ cong Menger rời rạc của đường hoàn tất margin (BSP-M7 / V2-100)."""
@@ -2138,38 +2215,41 @@ class MarginLineContinuityQC:
         MarginLineContinuityQC.validate(self)
 
     def validate(self) -> None:
-        if type(self) is not MarginLineContinuityQC:
-            raise MarginLineError("MarginLineContinuityQC không chấp nhận lớp con")
-        inst_dict = object.__getattribute__(self, "__dict__")
-        if (
-            "validate" in inst_dict
-            or not all(type(k) is str for k in inst_dict.keys())
-            or set(inst_dict.keys()) != _ML_CONTINUITY_QC_FIELDS
-        ):
-            raise MarginLineError("MarginLineContinuityQC chứa thuộc tính lạ, khóa không phải str thuần hoặc ghi đè validate")
+        try:
+            snap = _validate_strict_dataclass_dict_ml(
+                self,
+                _ML_CONTINUITY_QC_FIELDS,
+                label="margin_qc",
+                expected_type=MarginLineContinuityQC,
+            )
+        except _PhiF06GuardError_ml:
+            raise MarginLineError(
+                "MarginLineContinuityQC không chấp nhận lớp con, lớp con dict, thuộc tính lạ hoặc descriptor giả mạo"
+            ) from None
 
         def _req_float(val: Any, name: str) -> float:
             if type(val) is not float or not math.isfinite(val) or abs(val) > _ML_MAX_FINITE_MAGNITUDE:
                 raise MarginLineError(f"{name}: phải là float hữu hạn thuần")
             return val
 
-        if type(self.n_points) is not int or self.n_points < 3 or self.n_points > 10_000_000:
+        n_pts = snap["n_points"]
+        if type(n_pts) is not int or n_pts < 3 or n_pts > 10_000_000:
             raise MarginLineError("n_points phải là int thuộc [3, 10000000]")
-        perim = _req_float(self.perimeter_mm, "perimeter_mm")
-        max_seg = _req_float(self.max_segment_length_mm_measured, "max_segment_length_mm_measured")
-        max_seg_thr = _req_float(self.max_segment_length_mm_threshold, "max_segment_length_mm_threshold")
-        max_kap = _req_float(self.max_curvature_inv_mm_measured, "max_curvature_inv_mm_measured")
-        mean_kap = _req_float(self.mean_curvature_inv_mm_measured, "mean_curvature_inv_mm_measured")
-        max_kap_thr = _req_float(self.max_curvature_inv_mm_threshold, "max_curvature_inv_mm_threshold")
-        min_perim_thr = _req_float(self.min_loop_perimeter_mm_threshold, "min_loop_perimeter_mm_threshold")
-        max_vstep = _req_float(self.max_vertical_step_mm_measured, "max_vertical_step_mm_measured")
-        max_vstep_thr = _req_float(self.max_vertical_step_mm_threshold, "max_vertical_step_mm_threshold")
+        perim = _req_float(snap["perimeter_mm"], "perimeter_mm")
+        max_seg = _req_float(snap["max_segment_length_mm_measured"], "max_segment_length_mm_measured")
+        max_seg_thr = _req_float(snap["max_segment_length_mm_threshold"], "max_segment_length_mm_threshold")
+        max_kap = _req_float(snap["max_curvature_inv_mm_measured"], "max_curvature_inv_mm_measured")
+        mean_kap = _req_float(snap["mean_curvature_inv_mm_measured"], "mean_curvature_inv_mm_measured")
+        max_kap_thr = _req_float(snap["max_curvature_inv_mm_threshold"], "max_curvature_inv_mm_threshold")
+        min_perim_thr = _req_float(snap["min_loop_perimeter_mm_threshold"], "min_loop_perimeter_mm_threshold")
+        max_vstep = _req_float(snap["max_vertical_step_mm_measured"], "max_vertical_step_mm_measured")
+        max_vstep_thr = _req_float(snap["max_vertical_step_mm_threshold"], "max_vertical_step_mm_threshold")
 
         if perim <= 0.0 or max_seg <= 0.0:
             raise MarginLineError("perimeter_mm và max_segment_length_mm_measured phải > 0")
         if max_seg > 0.5 * perim + max(1e-9, 1e-9 * perim):
             raise MarginLineError("max_segment_length_mm_measured vi phạm bất đẳng thức tam giác vòng kín (> 0.5 * perimeter_mm)")
-        if perim > float(self.n_points) * max_seg + max(1e-9, 1e-9 * perim):
+        if perim > float(n_pts) * max_seg + max(1e-9, 1e-9 * perim):
             raise MarginLineError("perimeter_mm vượt quá n_points * max_segment_length_mm_measured")
         if max_vstep < 0.0 or max_vstep > max_seg + max(1e-9, 1e-9 * max_seg):
             raise MarginLineError("max_vertical_step_mm_measured không hợp lệ so với độ dài đoạn lớn nhất")
@@ -2177,37 +2257,43 @@ class MarginLineContinuityQC:
             raise MarginLineError("Độ cong Menger không được âm")
         if mean_kap > max_kap + max(1e-9, 1e-9 * max_kap):
             raise MarginLineError("mean_curvature_inv_mm_measured không được lớn hơn max_curvature_inv_mm_measured")
+        min_mean_kap = max_kap / float(n_pts)
+        if mean_kap < min_mean_kap - max(1e-12, 1e-9 * max_kap):
+            raise MarginLineError("mean_curvature_inv_mm_measured nhỏ hơn cận dưới đại số max_curvature / n_points")
         if max_seg_thr <= 0.0 or max_kap_thr <= 0.0 or min_perim_thr <= 0.0 or max_vstep_thr < 0.0:
             raise MarginLineError("Ngưỡng đánh giá margin không hợp lệ")
 
-        if type(self.status) is not str or type(self.passed) is not bool:
+        status_val = snap["status"]
+        passed_val = snap["passed"]
+        if type(status_val) is not str or type(passed_val) is not bool:
             raise MarginLineError("status/passed không đúng kiểu thuần")
-        if type(self.failure_reasons) is not tuple:
-            raise MarginLineError("failure_reasons phải là tuple")
-        for r in self.failure_reasons:
-            if type(r) is not str or r not in _ML_CONTINUITY_FAILURE_REASON_ALLOWLIST:
-                raise MarginLineError("failure_reasons chứa mã không nằm trong danh sách cho phép")
+        try:
+            reasons_val = _validate_closed_failure_reasons_ml(
+                snap["failure_reasons"],
+                _ML_CONTINUITY_FAILURE_REASON_SET,
+                field_name="failure_reasons",
+            )
+        except _PhiF06GuardError_ml:
+            raise MarginLineError("failure_reasons chứa kiểu hoặc mã không nằm trong danh sách cho phép") from None
 
-        expected_reasons: List[str] = []
-        if max_seg > max_seg_thr:
-            expected_reasons.append("segment_length_exceeds_max")
-        if max_kap > max_kap_thr:
-            expected_reasons.append("curvature_exceeds_max")
-        if perim < min_perim_thr:
-            expected_reasons.append("loop_perimeter_below_min")
-        if max_vstep > max_vstep_thr:
-            expected_reasons.append("vertical_step_exceeds_max")
-        expected_tuple = tuple(expected_reasons)
-        expected_passed = len(expected_tuple) == 0
-        expected_status = "PASS" if expected_passed else "FAIL"
-        if self.failure_reasons != expected_tuple or self.passed is not expected_passed or self.status != expected_status:
+        expected_tuple, expected_passed, expected_status = _ml_eval_margin_decision(
+            max_seg=max_seg,
+            max_seg_thr=max_seg_thr,
+            max_kap=max_kap,
+            max_kap_thr=max_kap_thr,
+            perim=perim,
+            min_perim_thr=min_perim_thr,
+            max_vstep=max_vstep,
+            max_vstep_thr=max_vstep_thr,
+        )
+        if reasons_val != expected_tuple or passed_val is not expected_passed or status_val != expected_status:
             raise MarginLineError("Trạng thái PASS/FAIL hoặc failure_reasons không khớp ngưỡng đo")
 
-        if type(self.measurement_label) is not str or self.measurement_label != "ESTIMATED":
+        if type(snap["measurement_label"]) is not str or snap["measurement_label"] != "ESTIMATED":
             raise MarginLineError("measurement_label phải là 'ESTIMATED'")
-        if type(self.review_status) is not str or self.review_status != "draft_ai":
+        if type(snap["review_status"]) is not str or snap["review_status"] != "draft_ai":
             raise MarginLineError("review_status phải là 'draft_ai'")
-        if self.requires_doctor_confirmation is not True:
+        if snap["requires_doctor_confirmation"] is not True:
             raise MarginLineError("requires_doctor_confirmation phải là True")
 
 
@@ -2308,6 +2394,22 @@ def evaluate_margin_line_continuity_and_curvature(
     if not np.all(np.isfinite(kappa)):
         raise MarginLineError("Độ cong Menger không hữu hạn")
 
+    # G09: Chặn bộ ba đỉnh gần trùng nhau gây bất định độ cong Menger vượt ngưỡng từ sai số tọa độ gốc
+    raw_scale = max(1.0, float(np.max(np.abs(pts))))
+    sigma_v = 8.0 * _ML_F64_EPS * raw_scale
+    err_kappa_arr = (
+        (2.0 * sigma_v * (len_a + len_b)) / denom
+        + kappa * (sigma_v * (1.0 / len_a + 1.0 / len_b + 1.0 / len_c) + 64.0 * _ML_F64_EPS)
+        + 64.0 * _ML_F64_EPS * np.maximum(1.0, kappa)
+    )
+    if not np.all(np.isfinite(err_kappa_arr)):
+        raise MarginLineError("Sai số độ cong Menger không hữu hạn")
+    max_err_kappa = float(np.max(err_kappa_arr))
+    if max_err_kappa > 1e-3:
+        raise MarginLineError(
+            "Bộ ba đỉnh vòng margin quá gần nhau gây bất định độ cong Menger vượt ngưỡng an toàn (ill-conditioned triplet)"
+        )
+
     max_seg = float(np.max(seg_lens))
     max_kappa = float(np.max(kappa))
     mean_kappa = float(_ml_safe_fsum(kappa) / float(n))
@@ -2321,16 +2423,24 @@ def evaluate_margin_line_continuity_and_curvature(
     if max_vstep > max_seg and max_vstep <= max_seg + 1e-12:
         max_vstep = max_seg
 
-    reasons: List[str] = []
-    if max_seg > max_seg_thr:
-        reasons.append("segment_length_exceeds_max")
-    if max_kappa > max_kap_thr:
-        reasons.append("curvature_exceeds_max")
-    if perimeter_mm < min_perim_thr:
-        reasons.append("loop_perimeter_below_min")
-    if max_vstep > max_vstep_thr:
-        reasons.append("vertical_step_exceeds_max")
-    passed = len(reasons) == 0
+    # G08: Quyết định ngưỡng dùng chung có biên sai số tiến từ thang tọa độ gốc
+    err_seg = 64.0 * _ML_F64_EPS * raw_scale
+    err_perim = 64.0 * _ML_F64_EPS * raw_scale * math.sqrt(float(n))
+    err_vstep = 64.0 * _ML_F64_EPS * raw_scale
+    reasons_tuple, passed, status_str = _ml_eval_margin_decision(
+        max_seg=max_seg,
+        max_seg_thr=max_seg_thr,
+        max_kap=max_kappa,
+        max_kap_thr=max_kap_thr,
+        perim=perimeter_mm,
+        min_perim_thr=min_perim_thr,
+        max_vstep=max_vstep,
+        max_vstep_thr=max_vstep_thr,
+        err_seg=err_seg,
+        err_kap=max_err_kappa,
+        err_perim=err_perim,
+        err_vstep=err_vstep,
+    )
 
     return MarginLineContinuityQC(
         n_points=n,
@@ -2343,9 +2453,9 @@ def evaluate_margin_line_continuity_and_curvature(
         min_loop_perimeter_mm_threshold=float(min_perim_thr),
         max_vertical_step_mm_measured=float(max_vstep),
         max_vertical_step_mm_threshold=float(max_vstep_thr),
-        status="PASS" if passed else "FAIL",
+        status=status_str,
         passed=bool(passed),
-        failure_reasons=tuple(reasons),
+        failure_reasons=reasons_tuple,
         measurement_label="ESTIMATED",
         review_status="draft_ai",
         requires_doctor_confirmation=True,

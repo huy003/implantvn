@@ -1007,9 +1007,13 @@ def test_p2_undo_redo_refuse_before_flush_without_a_bound_stack(tmp_path):
     assert panel.undo() is None and panel.redo() is None and flushed == []
     pending.append(_cad(1.0))  # an editor change still waiting for its debounce
     assert panel.undo() is not None and flushed == [1]  # flushed into history, then undone
-    assert panel.current_cad == CADState() and panel._stack.can_redo
+    # V2-153 (55fcbac2/76fa82c2): every undo/redo-restored CAD state is re-flagged as a doctor edit that
+    # still needs doctor confirmation; geometry is restored exactly, the confirmation gate stays armed.
+    assert panel.current_cad == replace(CADState(), user_edited=True, requires_doctor_confirmation=True)
+    assert panel._stack.can_redo
     assert panel.redo() is not None and flushed == [1, 1]
     assert panel.current_cad.canal_radius_mm == 1.0
+    assert panel.current_cad.user_edited is True and panel.current_cad.requires_doctor_confirmation is True
 
 
 @pytest.mark.parametrize("fail_at", ["on_installed", "apply_cad"])
