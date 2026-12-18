@@ -1997,7 +1997,19 @@ def implant_sinus_protrusion_mm(
         t_floor_cert = float(np.dot(cert_floor_vec - platform_vec, axis_unit))
         if length <= t_floor and length > (t_floor_cert - d_apex_perp - 1e-9):
             return None
-    elif rbh_result.rbh_lower_bound_mm is not None:
+    elif (
+        rbh_result.rbh_lower_bound_mm is not None
+        or rbh_result.provenance.get("rbh_status") == RBH_STATUS_CERTIFIED
+    ):
+        # Wave19-Geom R2 (P3-1): a hand-built result claiming CERTIFIED with no lower bound is
+        # contradictory, and a NaN/inf/bool lower bound is not a bound: fail closed (None) instead
+        # of falling back to the display floor.
+        if rbh_result.rbh_lower_bound_mm is None:
+            return None
+        try:
+            _validate_finite_float(rbh_result.rbh_lower_bound_mm, "rbh_result.rbh_lower_bound_mm")
+        except SinusError:
+            return None
         # Wave19-Geom (Audit part 2, P2-1): the certified path must not measure against the
         # DISPLAY floor (``rbh_mm`` may exceed the true height by ~one voxel step). Use the K11
         # proven floor on the measurement ray: protrusion = L - min(t_floor, t_floor_cert).
