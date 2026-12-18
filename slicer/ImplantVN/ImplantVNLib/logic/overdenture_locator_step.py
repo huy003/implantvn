@@ -1132,3 +1132,1548 @@ def overdenture_locator_diagnostics(
         raise OverdentureLocatorStepError("payload: JSON_SERIALIZATION_FAILED") from None
 
     return payload
+
+
+# =============================================================================
+# Wave 26 Slice 3 (#208 ADAPTER-OVERDENTURE-LOCATOR-QC):
+# Hardened Preset Loader, Multi-Implant Pose Adapter & Chairside Status Formatter
+# =============================================================================
+
+from collections.abc import Iterable as _a208_Iterable, Mapping as _a208_Mapping  # noqa: E402
+import os as _a208_os  # noqa: E402
+from pathlib import Path as _a208_Path  # noqa: E402
+import stat as _a208_stat  # noqa: E402
+import sys as _a208_sys  # noqa: E402
+from typing import Union as _a208_Union  # noqa: E402
+
+from ivn.overdenture_locator_qc import (  # noqa: E402
+    evaluate_overdenture_locator_qc as _a208_EVAL_OVERDENTURE_QC,
+)
+
+# Module-load bindings immune to post-import attribute monkeypatching (zero collision with L1-1134).
+_a208_JSON_LOADS = _json_mod.loads
+_a208_JSON_DECODE_ERROR = _json_mod.JSONDecodeError
+_a208_COPYSIGN = _math_mod.copysign
+_a208_PHI_F06_GUARD_ERROR = PhiF06GuardError
+_a208_OVERDENTURE_DIAGNOSTICS = overdenture_locator_diagnostics
+
+DEFAULT_OVERDENTURE_LOCATOR_QC_PRESET: _a208_Path = (
+    _a208_Path(__file__).resolve().parents[4]
+    / "config"
+    / "presets"
+    / "overdenture_locator_qc_ivn.json"
+)
+_a208_MAX_PRESET_BYTES: int = 65536
+_a208_MAX_DISCLAIMER_CHARS: int = 1024
+_a208_ALLOWED_PRESET_SOURCES: FrozenSet[str] = frozenset({"ivn_estimated_no_bsr_formula"})
+_a208_PRESET_TOP_KEYS: FrozenSet[str] = frozenset(
+    {
+        "schema_version",
+        "preset_id",
+        "preset_source",
+        "frame",
+        "units",
+        "evidence_tier",
+        "review_mode",
+        "requires_doctor_confirmation",
+        "disclaimer_vi",
+        "assumptions",
+        "parameters",
+    }
+)
+_a208_PRESET_ASSUMPTIONS_KEYS: FrozenSet[str] = frozenset(
+    {
+        "attachment_kind",
+        "assumed_cuff_height_mm",
+        "housing_height_mm",
+        "housing_outer_radius_mm",
+        "assumed_opposing_occlusal_plane_offset_mm",
+        "assumed_available_flange_half_width_mm",
+    }
+)
+_a208_MANDIBLE_FDI_SEQ: Tuple[int, ...] = (
+    48, 47, 46, 45, 44, 43, 42, 41, 31, 32, 33, 34, 35, 36, 37, 38
+)
+_a208_MAXILLA_FDI_SEQ: Tuple[int, ...] = (
+    18, 17, 16, 15, 14, 13, 12, 11, 21, 22, 23, 24, 25, 26, 27, 28
+)
+_a208_MANDIBLE_FDI_ORDER: Dict[int, int] = {
+    fdi: idx for idx, fdi in enumerate(_a208_MANDIBLE_FDI_SEQ)
+}
+_a208_MAXILLA_FDI_ORDER: Dict[int, int] = {
+    fdi: idx for idx, fdi in enumerate(_a208_MAXILLA_FDI_SEQ)
+}
+_a208_ALLOWED_SCALAR_TYPE_NAMES: FrozenSet[str] = frozenset(
+    {
+        "float16",
+        "float32",
+        "float64",
+        "int8",
+        "int16",
+        "int32",
+        "int64",
+        "uint8",
+        "uint16",
+        "uint32",
+        "uint64",
+    }
+)
+_a208_WINDOWS_SYMLINK_REPARSE_TAGS: FrozenSet[int] = frozenset({0xA000000C, 0xA0000003})
+_a208_MIN_DIRECTION_NORM: float = 1e-12
+_a208_COINCIDENT_PLATFORM_TOL_MM: float = 1e-6
+_a208_COLLINEAR_SIN_TOL: float = 1e-6
+_a208_MIN_ADAPTER_IMPLANTS: int = 1
+_a208_MAX_ADAPTER_IMPLANTS: int = 16
+_a208_ALLOWED_ORDERING_MODES: FrozenSet[str] = frozenset({"canonical_fdi_arch", "caller_sequence"})
+_a208_MISSING_SENTINEL: object = object()
+
+_a208_REASON_FRAME_ASSUMED: str = "OCCLUSAL_FRAME_ASSUMED_FROM_CBCT_AXES"
+_a208_REASON_CUFF_UNMEASURED: str = "MUCOSAL_CUFF_HEIGHT_UNMEASURED"
+_a208_REASON_OPPOSING_UNMEASURED: str = "OPPOSING_OCCLUSAL_SPACE_UNMEASURED"
+_a208_REASON_FLANGE_UNMEASURED: str = "DENTURE_FLANGE_WIDTH_UNMEASURED"
+_a208_ADAPTER_REASON_ORDER: Tuple[str, ...] = (
+    _a208_REASON_FRAME_ASSUMED,
+    _a208_REASON_CUFF_UNMEASURED,
+    _a208_REASON_OPPOSING_UNMEASURED,
+    _a208_REASON_FLANGE_UNMEASURED,
+)
+_a208_ADAPTER_REASON_SET: FrozenSet[str] = frozenset(_a208_ADAPTER_REASON_ORDER)
+
+_a208_UNKNOWN_QC_STATUS: str = (
+    "QC hàm phủ Locator (trục lắp và không gian vỏ kim loại): UNKNOWN (QC_UNAVAILABLE) · "
+    "ESTIMATED · draft_ai · cần bác sĩ xác nhận"
+)
+
+__all__ = [
+    *__all__,
+    "DEFAULT_OVERDENTURE_LOCATOR_QC_PRESET",
+    "OverdentureLocatorQCPreset",
+    "load_overdenture_locator_qc_preset",
+    "evaluate_multi_implant_overdenture_locator_qc",
+    "format_overdenture_locator_qc_status",
+]
+
+
+class OverdentureLocatorQCPreset:
+    """Validated immutable chairside preset for removable overdenture Locator attachment QC."""
+
+    __slots__ = (
+        "schema_version",
+        "preset_id",
+        "preset_source",
+        "thresholds",
+        "attachment_kind",
+        "assumed_cuff_height_mm",
+        "housing_height_mm",
+        "housing_outer_radius_mm",
+        "assumed_opposing_occlusal_plane_offset_mm",
+        "assumed_available_flange_half_width_mm",
+        "disclaimer_vi",
+        "frame",
+        "units",
+        "evidence_tier",
+        "review_mode",
+        "requires_doctor_confirmation",
+    )
+
+    def __init__(
+        self,
+        schema_version: int,
+        preset_id: str,
+        preset_source: str,
+        thresholds: _THR_CLS,
+        attachment_kind: str,
+        assumed_cuff_height_mm: float,
+        housing_height_mm: float,
+        housing_outer_radius_mm: float,
+        assumed_opposing_occlusal_plane_offset_mm: float,
+        assumed_available_flange_half_width_mm: float,
+        disclaimer_vi: str,
+        frame: str = "CBCT_LPS",
+        units: str = "mm",
+        evidence_tier: str = "ESTIMATED",
+        review_mode: str = "draft_ai",
+        requires_doctor_confirmation: bool = True,
+    ) -> None:
+        _set = object.__setattr__
+        _set(self, "schema_version", schema_version)
+        _set(self, "preset_id", preset_id)
+        _set(self, "preset_source", preset_source)
+        _set(self, "thresholds", thresholds)
+        _set(self, "attachment_kind", attachment_kind)
+        _set(self, "assumed_cuff_height_mm", assumed_cuff_height_mm)
+        _set(self, "housing_height_mm", housing_height_mm)
+        _set(self, "housing_outer_radius_mm", housing_outer_radius_mm)
+        _set(
+            self,
+            "assumed_opposing_occlusal_plane_offset_mm",
+            assumed_opposing_occlusal_plane_offset_mm,
+        )
+        _set(
+            self,
+            "assumed_available_flange_half_width_mm",
+            assumed_available_flange_half_width_mm,
+        )
+        _set(self, "disclaimer_vi", disclaimer_vi)
+        _set(self, "frame", frame)
+        _set(self, "units", units)
+        _set(self, "evidence_tier", evidence_tier)
+        _set(self, "review_mode", review_mode)
+        _set(self, "requires_doctor_confirmation", requires_doctor_confirmation)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        raise AttributeError("OverdentureLocatorQCPreset is immutable")
+
+    def __delattr__(self, name: str) -> None:
+        raise AttributeError("OverdentureLocatorQCPreset is immutable")
+
+    def _a208_as_tuple(self) -> Tuple[Any, ...]:
+        return tuple(object.__getattribute__(self, f) for f in self.__slots__)
+
+    def __eq__(self, other: object) -> bool:
+        if type(other) is not OverdentureLocatorQCPreset:
+            return NotImplemented
+        return self._a208_as_tuple() == other._a208_as_tuple()
+
+    def __repr__(self) -> str:
+        parts = ", ".join(
+            f"{f}={object.__getattribute__(self, f)!r}" for f in self.__slots__
+        )
+        return f"OverdentureLocatorQCPreset({parts})"
+
+
+def _a208_is_ascii_alnum(ch: str) -> bool:
+    code = ord(ch)
+    return (48 <= code <= 57) or (65 <= code <= 90) or (97 <= code <= 122)
+
+
+def _a208_is_valid_preset_token(value: object) -> bool:
+    if type(value) is not str:
+        return False
+    n = len(value)
+    if n < 1 or n > 64:
+        return False
+    if not _a208_is_ascii_alnum(value[0]):
+        return False
+    for ch in value[1:]:
+        if not (_a208_is_ascii_alnum(ch) or ch in ("_", ".", "-")):
+            return False
+    return True
+
+
+def _a208_reject_non_finite_preset_constant(_token: str) -> Any:
+    raise OverdentureLocatorStepError("overdenture_locator_qc_preset: NON_FINITE_JSON_CONSTANT")
+
+
+def _a208_reject_duplicate_preset_keys(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for key, val in pairs:
+        if key in out:
+            raise OverdentureLocatorStepError("overdenture_locator_qc_preset: DUPLICATE_JSON_KEY")
+        out[key] = val
+    return out
+
+
+def _a208_preset_exact_float(
+    value: object,
+    *,
+    allow_zero: bool,
+    min_value: float = 0.0,
+    max_value: float,
+) -> float:
+    """Validate built-in int/float (rejecting bool/subclasses/NaN/Inf/-0.0) with static error."""
+    if type(value) not in (int, float):
+        raise OverdentureLocatorStepError(
+            "overdenture_locator_qc_preset: INVALID_NUMERIC_PARAMETER"
+        )
+    try:
+        fv = float(value)
+    except OverflowError:
+        raise OverdentureLocatorStepError(
+            "overdenture_locator_qc_preset: NUMERIC_OVERFLOW"
+        ) from None
+    if not _ISFINITE(fv):
+        raise OverdentureLocatorStepError("overdenture_locator_qc_preset: NON_FINITE_PARAMETER")
+    if fv == 0.0 and _a208_COPYSIGN(1.0, fv) < 0.0:
+        raise OverdentureLocatorStepError("overdenture_locator_qc_preset: NEGATIVE_ZERO_REJECTED")
+    if fv > max_value:
+        raise OverdentureLocatorStepError("overdenture_locator_qc_preset: PARAMETER_OUT_OF_RANGE")
+    if allow_zero:
+        if fv < min_value:
+            raise OverdentureLocatorStepError("overdenture_locator_qc_preset: PARAMETER_BELOW_MIN")
+    else:
+        if fv <= 0.0 or fv < min_value:
+            raise OverdentureLocatorStepError(
+                "overdenture_locator_qc_preset: NON_POSITIVE_OR_BELOW_MIN"
+            )
+    return _clean_zero(fv)
+
+
+def _a208_preset_exact_int(
+    value: object,
+    *,
+    min_value: int,
+    max_value: int,
+) -> int:
+    """Validate built-in int (rejecting bool/float/subclasses) with static error."""
+    if type(value) is not int:
+        raise OverdentureLocatorStepError("overdenture_locator_qc_preset: INVALID_INT_PARAMETER")
+    if value < min_value or value > max_value:
+        raise OverdentureLocatorStepError(
+            "overdenture_locator_qc_preset: INT_PARAMETER_OUT_OF_RANGE"
+        )
+    return value
+
+
+def _a208_validate_preset_disclaimer(value: object) -> str:
+    if type(value) is not str or not value or not value.strip() or value != value.strip():
+        raise OverdentureLocatorStepError("overdenture_locator_qc_preset: INVALID_DISCLAIMER")
+    if len(value) > _a208_MAX_DISCLAIMER_CHARS:
+        raise OverdentureLocatorStepError("overdenture_locator_qc_preset: DISCLAIMER_TOO_LONG")
+    if "/" in value or "\\" in value or "\u00b5" in value or "\u03bc" in value:
+        raise OverdentureLocatorStepError(
+            "overdenture_locator_qc_preset: DISCLAIMER_POLICY_REJECTED"
+        )
+    try:
+        return _VALIDATE_CLEAN_ID(
+            value,
+            field_name="disclaimer_vi",
+            ascii_only=False,
+            max_len=_a208_MAX_DISCLAIMER_CHARS,
+            allow_iso_utc=False,
+            allow_dicom_geometry_keys=False,
+        )
+    except _a208_PHI_F06_GUARD_ERROR:
+        raise OverdentureLocatorStepError(
+            "overdenture_locator_qc_preset: DISCLAIMER_POLICY_REJECTED"
+        ) from None
+
+
+def _a208_is_macos_root_alias(path: _a208_Path) -> bool:
+    return (
+        _a208_sys.platform == "darwin"
+        and path.is_absolute()
+        and str(path) in ("/var", "/tmp", "/etc")
+    )
+
+
+def _a208_assert_not_symlink_or_junction(cur: _a208_Path) -> None:
+    if _a208_is_macos_root_alias(cur):
+        return
+    try:
+        if cur.is_symlink():
+            raise OverdentureLocatorStepError(
+                "overdenture_locator_qc_preset: SYMLINK_PATH_REJECTED"
+            )
+        is_junction = getattr(_a208_os.path, "isjunction", None)
+        if callable(is_junction) and is_junction(cur):
+            raise OverdentureLocatorStepError(
+                "overdenture_locator_qc_preset: SYMLINK_PATH_REJECTED"
+            )
+        lst = _a208_os.lstat(cur)
+    except OverdentureLocatorStepError:
+        raise
+    except OSError:
+        raise OverdentureLocatorStepError(
+            "overdenture_locator_qc_preset: UNREADABLE_PRESET_FILE"
+        ) from None
+    if (
+        _a208_stat.S_ISLNK(lst.st_mode)
+        or getattr(lst, "st_reparse_tag", 0) in _a208_WINDOWS_SYMLINK_REPARSE_TAGS
+    ):
+        raise OverdentureLocatorStepError("overdenture_locator_qc_preset: SYMLINK_PATH_REJECTED")
+
+
+def _a208_assert_no_symlink_chain(path: _a208_Path) -> None:
+    """Reject symlinks/junctions anywhere along the lexical parent chain or leaf."""
+    if not path.is_absolute():
+        cur: Optional[_a208_Path] = None
+        for part in path.parts:
+            cur = _a208_Path(part) if cur is None else (cur / part)
+            if part in ("", ".", ".."):
+                continue
+            _a208_assert_not_symlink_or_junction(cur)
+        try:
+            anchored = _a208_Path.cwd() / path
+        except OSError:
+            raise OverdentureLocatorStepError(
+                "overdenture_locator_qc_preset: UNREADABLE_PRESET_FILE"
+            ) from None
+    else:
+        anchored = path
+
+    parts = anchored.parts
+    if anchored.anchor and len(parts) >= 2:
+        cur_abs = _a208_Path(anchored.anchor)
+        for part in parts[1:]:
+            cur_abs = cur_abs / part
+            if part in ("", ".", ".."):
+                continue
+            _a208_assert_not_symlink_or_junction(cur_abs)
+
+
+def _a208_read_regular_preset_text(path: _a208_Path) -> str:
+    """Read a regular non-symlink UTF-8 preset file <= 65536 bytes with TOCTOU & zero-echo checks."""
+    _a208_assert_no_symlink_chain(path)
+    try:
+        lst = _a208_os.lstat(path)
+    except OSError:
+        raise OverdentureLocatorStepError(
+            "overdenture_locator_qc_preset: UNREADABLE_PRESET_FILE"
+        ) from None
+
+    if (
+        _a208_stat.S_ISLNK(lst.st_mode)
+        or getattr(lst, "st_reparse_tag", 0) in _a208_WINDOWS_SYMLINK_REPARSE_TAGS
+        or not _a208_stat.S_ISREG(lst.st_mode)
+    ):
+        raise OverdentureLocatorStepError("overdenture_locator_qc_preset: NOT_REGULAR_FILE")
+    if lst.st_size > _a208_MAX_PRESET_BYTES:
+        raise OverdentureLocatorStepError("overdenture_locator_qc_preset: PRESET_FILE_TOO_LARGE")
+
+    try:
+        resolved = path.resolve(strict=True)
+        rst = _a208_os.lstat(resolved)
+    except OSError:
+        raise OverdentureLocatorStepError(
+            "overdenture_locator_qc_preset: UNREADABLE_PRESET_FILE"
+        ) from None
+    if (
+        _a208_stat.S_ISLNK(rst.st_mode)
+        or getattr(rst, "st_reparse_tag", 0) in _a208_WINDOWS_SYMLINK_REPARSE_TAGS
+        or not _a208_stat.S_ISREG(rst.st_mode)
+        or (rst.st_dev, rst.st_ino) != (lst.st_dev, lst.st_ino)
+    ):
+        raise OverdentureLocatorStepError("overdenture_locator_qc_preset: NOT_REGULAR_FILE")
+    if rst.st_size > _a208_MAX_PRESET_BYTES:
+        raise OverdentureLocatorStepError("overdenture_locator_qc_preset: PRESET_FILE_TOO_LARGE")
+
+    flags = _a208_os.O_RDONLY | getattr(_a208_os, "O_NOFOLLOW", 0)
+    try:
+        fd = _a208_os.open(_a208_os.fspath(path), flags)
+    except OSError:
+        raise OverdentureLocatorStepError(
+            "overdenture_locator_qc_preset: UNABLE_TO_OPEN_PRESET"
+        ) from None
+
+    try:
+        fst = _a208_os.fstat(fd)
+        if (
+            not _a208_stat.S_ISREG(fst.st_mode)
+            or fst.st_size > _a208_MAX_PRESET_BYTES
+            or (lst.st_dev, lst.st_ino) != (fst.st_dev, fst.st_ino)
+        ):
+            raise OverdentureLocatorStepError(
+                "overdenture_locator_qc_preset: INVALID_FILE_DESCRIPTOR"
+            )
+        chunks: List[bytes] = []
+        total = 0
+        while True:
+            chunk = _a208_os.read(fd, _a208_MAX_PRESET_BYTES - total + 1)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > _a208_MAX_PRESET_BYTES:
+                raise OverdentureLocatorStepError(
+                    "overdenture_locator_qc_preset: PRESET_FILE_TOO_LARGE"
+                )
+            chunks.append(chunk)
+        raw_bytes = b"".join(chunks)
+    except OverdentureLocatorStepError:
+        raise
+    except OSError:
+        raise OverdentureLocatorStepError(
+            "overdenture_locator_qc_preset: UNREADABLE_PRESET_FILE"
+        ) from None
+    finally:
+        try:
+            _a208_os.close(fd)
+        except OSError:
+            pass
+
+    try:
+        return raw_bytes.decode("utf-8")
+    except UnicodeError:
+        raise OverdentureLocatorStepError("overdenture_locator_qc_preset: INVALID_UTF8") from None
+
+
+def load_overdenture_locator_qc_preset(
+    preset_path: Optional[_a208_Union[_a208_Path, str, _a208_os.PathLike]] = None,
+) -> OverdentureLocatorQCPreset:
+    """Fail-closed, zero-echo loader for ``config/presets/overdenture_locator_qc_ivn.json``."""
+    if preset_path is None:
+        path = DEFAULT_OVERDENTURE_LOCATOR_QC_PRESET
+    elif type(preset_path) is str:
+        if not preset_path or not preset_path.strip():
+            raise OverdentureLocatorStepError("overdenture_locator_qc_preset: EMPTY_PRESET_PATH")
+        path = _a208_Path(preset_path)
+    elif isinstance(preset_path, _a208_os.PathLike):
+        try:
+            raw_fspath = _a208_os.fspath(preset_path)
+        except (TypeError, ValueError):
+            raise OverdentureLocatorStepError(
+                "overdenture_locator_qc_preset: INVALID_PRESET_PATH"
+            ) from None
+        if type(raw_fspath) is not str:
+            raise OverdentureLocatorStepError("overdenture_locator_qc_preset: INVALID_PRESET_PATH")
+        if not raw_fspath or not raw_fspath.strip():
+            raise OverdentureLocatorStepError("overdenture_locator_qc_preset: EMPTY_PRESET_PATH")
+        path = _a208_Path(raw_fspath)
+    else:
+        raise OverdentureLocatorStepError("overdenture_locator_qc_preset: INVALID_PRESET_PATH")
+
+    text = _a208_read_regular_preset_text(path)
+    try:
+        raw = _a208_JSON_LOADS(
+            text,
+            parse_constant=_a208_reject_non_finite_preset_constant,
+            object_pairs_hook=_a208_reject_duplicate_preset_keys,
+        )
+    except OverdentureLocatorStepError:
+        raise
+    except (_a208_JSON_DECODE_ERROR, RecursionError, ValueError, TypeError):
+        raise OverdentureLocatorStepError(
+            "overdenture_locator_qc_preset: INVALID_JSON_SYNTAX"
+        ) from None
+
+    if type(raw) is not dict:
+        raise OverdentureLocatorStepError("overdenture_locator_qc_preset: EXPECTED_JSON_OBJECT")
+    if set(raw.keys()) != _a208_PRESET_TOP_KEYS:
+        raise OverdentureLocatorStepError("overdenture_locator_qc_preset: INVALID_TOP_LEVEL_KEYS")
+
+    schema_version = raw["schema_version"]
+    if type(schema_version) is not int or schema_version != 1:
+        raise OverdentureLocatorStepError(
+            "overdenture_locator_qc_preset: UNSUPPORTED_SCHEMA_VERSION"
+        )
+
+    preset_id = raw["preset_id"]
+    if not _a208_is_valid_preset_token(preset_id):
+        raise OverdentureLocatorStepError("overdenture_locator_qc_preset: INVALID_PRESET_ID")
+    try:
+        preset_id = _VALIDATE_CLEAN_ID(
+            preset_id,
+            field_name="preset_id",
+            ascii_only=False,
+            max_len=64,
+            allow_iso_utc=False,
+            allow_dicom_geometry_keys=False,
+        )
+    except _a208_PHI_F06_GUARD_ERROR:
+        raise OverdentureLocatorStepError(
+            "overdenture_locator_qc_preset: INVALID_PRESET_ID"
+        ) from None
+
+    preset_source = raw["preset_source"]
+    if type(preset_source) is not str or preset_source not in _a208_ALLOWED_PRESET_SOURCES:
+        raise OverdentureLocatorStepError("overdenture_locator_qc_preset: INVALID_PRESET_SOURCE")
+
+    if type(raw["frame"]) is not str or raw["frame"] != "CBCT_LPS":
+        raise OverdentureLocatorStepError("overdenture_locator_qc_preset: FRAME_MUST_BE_CBCT_LPS")
+    if type(raw["units"]) is not str or raw["units"] != "mm":
+        raise OverdentureLocatorStepError("overdenture_locator_qc_preset: UNITS_MUST_BE_MM")
+    if type(raw["evidence_tier"]) is not str or raw["evidence_tier"] != "ESTIMATED":
+        raise OverdentureLocatorStepError(
+            "overdenture_locator_qc_preset: EVIDENCE_TIER_MUST_BE_ESTIMATED"
+        )
+    if type(raw["review_mode"]) is not str or raw["review_mode"] != "draft_ai":
+        raise OverdentureLocatorStepError(
+            "overdenture_locator_qc_preset: REVIEW_MODE_MUST_BE_DRAFT_AI"
+        )
+    if raw["requires_doctor_confirmation"] is not True:
+        raise OverdentureLocatorStepError(
+            "overdenture_locator_qc_preset: CONFIRMATION_MUST_BE_TRUE"
+        )
+
+    disclaimer_vi = _a208_validate_preset_disclaimer(raw["disclaimer_vi"])
+
+    assumptions = raw["assumptions"]
+    if type(assumptions) is not dict or set(assumptions.keys()) != _a208_PRESET_ASSUMPTIONS_KEYS:
+        raise OverdentureLocatorStepError(
+            "overdenture_locator_qc_preset: INVALID_ASSUMPTIONS_SECTION"
+        )
+
+    att_kind = assumptions["attachment_kind"]
+    if type(att_kind) is not str or att_kind not in _ALLOWED_KIND_SET:
+        raise OverdentureLocatorStepError(
+            "overdenture_locator_qc_preset: INVALID_ATTACHMENT_KIND"
+        )
+    assumed_cuff_h = _a208_preset_exact_float(
+        assumptions["assumed_cuff_height_mm"], allow_zero=True, max_value=_MAX_DIM_MM
+    )
+    housing_h = _a208_preset_exact_float(
+        assumptions["housing_height_mm"], allow_zero=False, max_value=_MAX_DIM_MM
+    )
+    housing_r = _a208_preset_exact_float(
+        assumptions["housing_outer_radius_mm"], allow_zero=False, max_value=_MAX_DIM_MM
+    )
+    assumed_opp_off = _a208_preset_exact_float(
+        assumptions["assumed_opposing_occlusal_plane_offset_mm"],
+        allow_zero=False,
+        max_value=_MAX_DIM_MM,
+    )
+    assumed_flange_hw = _a208_preset_exact_float(
+        assumptions["assumed_available_flange_half_width_mm"],
+        allow_zero=False,
+        max_value=_MAX_DIM_MM,
+    )
+
+    params = raw["parameters"]
+    if type(params) is not dict or set(params.keys()) != _THR_FIELDS:
+        raise OverdentureLocatorStepError(
+            "overdenture_locator_qc_preset: INVALID_PARAMETERS_SECTION"
+        )
+
+    min_att_cnt = _a208_preset_exact_int(
+        params["min_attachment_count"], min_value=1, max_value=_MAX_ATTACHMENTS
+    )
+    max_ind_div = _a208_preset_exact_float(
+        params["max_individual_divergence_deg"], allow_zero=True, max_value=90.0
+    )
+    max_pair_div = _a208_preset_exact_float(
+        params["max_pairwise_divergence_deg"], allow_zero=True, max_value=180.0
+    )
+    min_span = _a208_preset_exact_float(
+        params["min_inter_attachment_span_mm"], allow_zero=True, max_value=_MAX_DIM_MM
+    )
+    max_span = _a208_preset_exact_float(
+        params["max_inter_attachment_span_mm"], allow_zero=False, max_value=_MAX_DIM_MM
+    )
+    if max_span < min_span:
+        raise OverdentureLocatorStepError("overdenture_locator_qc_preset: MAX_SPAN_LESS_THAN_MIN")
+    max_hinge = _a208_preset_exact_float(
+        params["max_hinge_line_tilt_deg"], allow_zero=True, max_value=90.0
+    )
+    max_step = _a208_preset_exact_float(
+        params["max_platform_height_step_mm"], allow_zero=True, max_value=_MAX_DIM_MM
+    )
+    min_over = _a208_preset_exact_float(
+        params["min_acrylic_overhead_clearance_mm"], allow_zero=True, max_value=_MAX_DIM_MM
+    )
+    min_wall = _a208_preset_exact_float(
+        params["min_housing_flange_wall_mm"], allow_zero=True, max_value=_MAX_DIM_MM
+    )
+
+    try:
+        thresholds = _THR_CLS(
+            min_attachment_count=min_att_cnt,
+            max_individual_divergence_deg=max_ind_div,
+            max_pairwise_divergence_deg=max_pair_div,
+            min_inter_attachment_span_mm=min_span,
+            max_inter_attachment_span_mm=max_span,
+            max_hinge_line_tilt_deg=max_hinge,
+            max_platform_height_step_mm=max_step,
+            min_acrylic_overhead_clearance_mm=min_over,
+            min_housing_flange_wall_mm=min_wall,
+        )
+    except (_CORE_ERROR_CLS, _a208_PHI_F06_GUARD_ERROR, ValueError, TypeError):
+        raise OverdentureLocatorStepError(
+            "overdenture_locator_qc_preset: INVALID_THRESHOLDS"
+        ) from None
+
+    return OverdentureLocatorQCPreset(
+        schema_version=schema_version,
+        preset_id=preset_id,
+        preset_source=preset_source,
+        thresholds=thresholds,
+        attachment_kind=att_kind,
+        assumed_cuff_height_mm=assumed_cuff_h,
+        housing_height_mm=housing_h,
+        housing_outer_radius_mm=housing_r,
+        assumed_opposing_occlusal_plane_offset_mm=assumed_opp_off,
+        assumed_available_flange_half_width_mm=assumed_flange_hw,
+        disclaimer_vi=disclaimer_vi,
+        frame="CBCT_LPS",
+        units="mm",
+        evidence_tier="ESTIMATED",
+        review_mode="draft_ai",
+        requires_doctor_confirmation=True,
+    )
+
+
+def _a208_coerce_float(value: object, code_prefix: str) -> float:
+    """Accept Python int/float or duck-typed NumPy numeric scalar (pure stdlib; rejects bool)."""
+    vtype = type(value)
+    if vtype is bool or vtype.__name__ == "bool_":
+        raise OverdentureLocatorStepError(f"{code_prefix}: INVALID_NUMERIC_TYPE")
+    mod_name = getattr(vtype, "__module__", "")
+    if vtype not in (int, float) and not (
+        (mod_name == "numpy" or mod_name.startswith("numpy."))
+        and vtype.__name__ in _a208_ALLOWED_SCALAR_TYPE_NAMES
+    ):
+        raise OverdentureLocatorStepError(f"{code_prefix}: INVALID_NUMERIC_TYPE")
+    try:
+        fv = float(value)  # type: ignore[arg-type]
+    except (OverflowError, TypeError, ValueError):
+        raise OverdentureLocatorStepError(f"{code_prefix}: INVALID_NUMERIC_VALUE") from None
+    if not _ISFINITE(fv):
+        raise OverdentureLocatorStepError(f"{code_prefix}: NON_FINITE_NUMBER")
+    return _clean_zero(fv)
+
+
+def _a208_coerce_vec3(
+    value: object,
+    code_prefix: str,
+    *,
+    max_abs: Optional[float] = _MAX_COORD_MM,
+) -> Tuple[float, float, float]:
+    """Coerce tuple, list, or duck-typed 1D (3,) numeric NumPy ndarray into plain float 3-tuple."""
+    vtype = type(value)
+    mod_name = getattr(vtype, "__module__", "")
+    if vtype is tuple or vtype is list:
+        if len(value) != 3:  # type: ignore[arg-type]
+            raise OverdentureLocatorStepError(f"{code_prefix}: INVALID_VEC3")
+        out = (
+            _a208_coerce_float(value[0], code_prefix),  # type: ignore[index]
+            _a208_coerce_float(value[1], code_prefix),  # type: ignore[index]
+            _a208_coerce_float(value[2], code_prefix),  # type: ignore[index]
+        )
+    elif (
+        (mod_name == "numpy" or mod_name.startswith("numpy."))
+        and vtype.__name__ == "ndarray"
+        and getattr(value, "ndim", None) == 1
+        and getattr(value, "shape", None) == (3,)
+    ):
+        dtype = getattr(value, "dtype", None)
+        if str(dtype) == "bool" or getattr(dtype, "kind", None) not in ("i", "u", "f"):
+            raise OverdentureLocatorStepError(f"{code_prefix}: INVALID_VEC3")
+        try:
+            elems = tuple(value)  # type: ignore[arg-type]
+        except TypeError:
+            raise OverdentureLocatorStepError(f"{code_prefix}: INVALID_VEC3") from None
+        if len(elems) != 3:
+            raise OverdentureLocatorStepError(f"{code_prefix}: INVALID_VEC3")
+        out = (
+            _a208_coerce_float(elems[0], code_prefix),
+            _a208_coerce_float(elems[1], code_prefix),
+            _a208_coerce_float(elems[2], code_prefix),
+        )
+    else:
+        raise OverdentureLocatorStepError(f"{code_prefix}: INVALID_VEC3")
+
+    if max_abs is not None and max(abs(out[0]), abs(out[1]), abs(out[2])) > max_abs:
+        raise OverdentureLocatorStepError(f"{code_prefix}: COORD_MAGNITUDE_EXCEEDED")
+    return out
+
+
+def _a208_normalize_dir(
+    vec: Tuple[float, float, float], code_prefix: str
+) -> Tuple[float, float, float]:
+    """Scale-safe unit normalization rejecting vectors with norm <= 1e-12."""
+    x, y, z = vec
+    scale = max(abs(x), abs(y), abs(z))
+    if not _ISFINITE(scale) or scale <= _a208_MIN_DIRECTION_NORM:
+        raw_norm = _HYPOT(x, y, z)
+        if not _ISFINITE(raw_norm) or raw_norm <= _a208_MIN_DIRECTION_NORM:
+            raise OverdentureLocatorStepError(f"{code_prefix}: ZERO_OR_NONFINITE_DIRECTION")
+    sx, sy, sz = x / scale, y / scale, z / scale
+    if not (_ISFINITE(sx) and _ISFINITE(sy) and _ISFINITE(sz)):
+        raise OverdentureLocatorStepError(f"{code_prefix}: ZERO_OR_NONFINITE_DIRECTION")
+    sn = _HYPOT(sx, sy, sz)
+    if not _ISFINITE(sn) or sn <= 0.0:
+        raise OverdentureLocatorStepError(f"{code_prefix}: ZERO_OR_NONFINITE_DIRECTION")
+    ux, uy, uz = _clean_zero(sx / sn), _clean_zero(sy / sn), _clean_zero(sz / sn)
+    if not (_ISFINITE(ux) and _ISFINITE(uy) and _ISFINITE(uz)):
+        raise OverdentureLocatorStepError(f"{code_prefix}: ZERO_OR_NONFINITE_DIRECTION")
+    return (ux, uy, uz)
+
+
+def _a208_extract_site_entry(entry: Any) -> Tuple[Any, Any]:
+    try:
+        if type(entry) in (tuple, list):
+            if len(entry) != 2:
+                raise OverdentureLocatorStepError("sites: INVALID_SITE_ENTRY")
+            raw_id, pose = entry[0], entry[1]
+        elif (
+            entry is not None
+            and getattr(entry, "pose", _a208_MISSING_SENTINEL) is not _a208_MISSING_SENTINEL
+        ):
+            raw_id = getattr(entry, "fdi", _a208_MISSING_SENTINEL)
+            if raw_id is _a208_MISSING_SENTINEL or raw_id is None:
+                raw_id = getattr(entry, "site_id", _a208_MISSING_SENTINEL)
+            pose = getattr(entry, "pose")
+        elif (
+            entry is not None
+            and getattr(entry, "platform_lps", _a208_MISSING_SENTINEL) is not _a208_MISSING_SENTINEL
+        ):
+            raw_id = getattr(entry, "fdi", _a208_MISSING_SENTINEL)
+            if raw_id is _a208_MISSING_SENTINEL or raw_id is None:
+                raw_id = getattr(entry, "site_id", _a208_MISSING_SENTINEL)
+            pose = entry
+        else:
+            raise OverdentureLocatorStepError("sites: INVALID_SITE_ENTRY")
+    except OverdentureLocatorStepError:
+        raise
+    except Exception:
+        raise OverdentureLocatorStepError("sites: INVALID_SITE_ENTRY") from None
+
+    if raw_id is _a208_MISSING_SENTINEL or pose is None:
+        raise OverdentureLocatorStepError("sites: INVALID_SITE_ENTRY")
+    return raw_id, pose
+
+
+def _a208_fdi_default_side(fdi: int) -> str:
+    quadrant = fdi // 10
+    if quadrant in (1, 4):
+        return "right"
+    if quadrant in (2, 3):
+        return "left"
+    raise OverdentureLocatorStepError("sites: INVALID_PERMANENT_FDI")
+
+
+def _a208_resolve_per_site_mapping_index(
+    key: Any,
+    fdi_to_idx: Dict[int, int],
+    canon_id_to_idx: Dict[str, int],
+    code_prefix: str,
+) -> int:
+    if type(key) is int:
+        idx_opt = fdi_to_idx.get(key)
+    elif type(key) is str:
+        try:
+            clean_key = _VALIDATE_CLEAN_ID(
+                key,
+                field_name="site_key",
+                ascii_only=False,
+                max_len=128,
+                allow_iso_utc=False,
+                allow_dicom_geometry_keys=False,
+            )
+        except _a208_PHI_F06_GUARD_ERROR:
+            raise OverdentureLocatorStepError(f"{code_prefix}: INVALID_SITE_KEY") from None
+        idx_opt = canon_id_to_idx.get(_canon_key(clean_key))
+    else:
+        raise OverdentureLocatorStepError(f"{code_prefix}: INVALID_SITE_KEY")
+    if idx_opt is None:
+        raise OverdentureLocatorStepError(f"{code_prefix}: UNKNOWN_SITE_KEY")
+    return idx_opt
+
+
+def _a208_resolve_site_cuffs(
+    measured_cuff_heights_mm: Any,
+    parsed_sites: List[Dict[str, Any]],
+) -> List[float]:
+    n = len(parsed_sites)
+    if isinstance(measured_cuff_heights_mm, _a208_Mapping):
+        if len(measured_cuff_heights_mm) != n:
+            raise OverdentureLocatorStepError("measured_cuff_heights_mm: SITE_COUNT_MISMATCH")
+        fdi_to_idx: Dict[int, int] = {}
+        canon_id_to_idx: Dict[str, int] = {}
+        for idx, rec in enumerate(parsed_sites):
+            if rec["fdi"] is not None:
+                fdi_to_idx[rec["fdi"]] = idx
+            canon_id_to_idx[_canon_key(rec["site_id"])] = idx
+
+        resolved: Dict[int, float] = {}
+        for key, raw_cuff in measured_cuff_heights_mm.items():
+            idx_val = _a208_resolve_per_site_mapping_index(
+                key, fdi_to_idx, canon_id_to_idx, "measured_cuff_heights_mm"
+            )
+            if idx_val in resolved:
+                raise OverdentureLocatorStepError("measured_cuff_heights_mm: DUPLICATE_SITE_KEY")
+            cuff = _a208_coerce_float(raw_cuff, "measured_cuff_heights_mm")
+            if cuff < 0.0 or cuff > _MAX_DIM_MM:
+                raise OverdentureLocatorStepError("measured_cuff_heights_mm: OUT_OF_RANGE")
+            resolved[idx_val] = cuff
+        if len(resolved) != n:
+            raise OverdentureLocatorStepError("measured_cuff_heights_mm: MISSING_SITE_CUFF")
+        return [resolved[i] for i in range(n)]
+
+    if type(measured_cuff_heights_mm) in (tuple, list):
+        if len(measured_cuff_heights_mm) != n:
+            raise OverdentureLocatorStepError("measured_cuff_heights_mm: LENGTH_MISMATCH")
+        out: List[float] = []
+        for raw_cuff in measured_cuff_heights_mm:
+            cuff = _a208_coerce_float(raw_cuff, "measured_cuff_heights_mm")
+            if cuff < 0.0 or cuff > _MAX_DIM_MM:
+                raise OverdentureLocatorStepError("measured_cuff_heights_mm: OUT_OF_RANGE")
+            out.append(cuff)
+        return out
+
+    raise OverdentureLocatorStepError("measured_cuff_heights_mm: INVALID_TYPE")
+
+
+def _a208_resolve_site_sides(
+    site_sides: Any,
+    parsed_sites: List[Dict[str, Any]],
+) -> List[str]:
+    n = len(parsed_sites)
+    if isinstance(site_sides, _a208_Mapping):
+        if len(site_sides) != n:
+            raise OverdentureLocatorStepError("site_sides: SITE_COUNT_MISMATCH")
+        fdi_to_idx: Dict[int, int] = {}
+        canon_id_to_idx: Dict[str, int] = {}
+        for idx, rec in enumerate(parsed_sites):
+            if rec["fdi"] is not None:
+                fdi_to_idx[rec["fdi"]] = idx
+            canon_id_to_idx[_canon_key(rec["site_id"])] = idx
+
+        resolved: Dict[int, str] = {}
+        for key, raw_side in site_sides.items():
+            idx_val = _a208_resolve_per_site_mapping_index(
+                key, fdi_to_idx, canon_id_to_idx, "site_sides"
+            )
+            if idx_val in resolved:
+                raise OverdentureLocatorStepError("site_sides: DUPLICATE_SITE_KEY")
+            if type(raw_side) is not str or raw_side not in _ALLOWED_SIDE_SET:
+                raise OverdentureLocatorStepError("site_sides: INVALID_SIDE")
+            resolved[idx_val] = raw_side
+        if len(resolved) != n:
+            raise OverdentureLocatorStepError("site_sides: MISSING_SITE_SIDE")
+        return [resolved[i] for i in range(n)]
+
+    if type(site_sides) in (tuple, list):
+        if len(site_sides) != n:
+            raise OverdentureLocatorStepError("site_sides: LENGTH_MISMATCH")
+        out: List[str] = []
+        for raw_side in site_sides:
+            if type(raw_side) is not str or raw_side not in _ALLOWED_SIDE_SET:
+                raise OverdentureLocatorStepError("site_sides: INVALID_SIDE")
+            out.append(raw_side)
+        return out
+
+    raise OverdentureLocatorStepError("site_sides: INVALID_TYPE")
+
+
+def evaluate_multi_implant_overdenture_locator_qc(
+    sites: Sequence[Any],
+    *,
+    measured_cuff_heights_mm: Optional[_a208_Union[_a208_Mapping[Any, float], Sequence[float]]] = None,
+    measured_opposing_occlusal_plane_offset_mm: Optional[float] = None,
+    measured_available_flange_half_width_mm: Optional[float] = None,
+    housing_height_mm: Optional[float] = None,
+    housing_outer_radius_mm: Optional[float] = None,
+    attachment_kind: Optional[str] = None,
+    site_sides: Optional[_a208_Union[_a208_Mapping[Any, str], Sequence[str]]] = None,
+    anterior_dir_lps: Optional[Sequence[float]] = None,
+    occlusal_normal_lps: Optional[Sequence[float]] = None,
+    preferred_insertion_axis_lps: Optional[Sequence[float]] = None,
+    preset_path: Optional[_a208_Union[_a208_Path, str, _a208_os.PathLike]] = None,
+    case_tag: str = "step7_overdenture_locator_qc",
+    review_graph: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Pure-stdlib chairside adapter for V2-148 overdenture Locator attachment QC.
+
+    Geometry & sign conventions:
+    - ``EditPose.axis_lps`` / ``ImplantPlan.axis_lps`` points platform -> apex; this adapter
+      normalizes and negates each site axis into ``axis_apical_to_coronal_lps``.
+    - ``arch_frame.origin_lps`` is the centroid of all attachment ``platform_lps`` points.
+    - ``measured_opposing_occlusal_plane_offset_mm`` is measured strictly from
+      ``origin_lps`` (the platform centroid) along ``+occlusal_normal_lps`` (``+e_occ``),
+      so a vertical attachment at height ``plat_h = dot(platform - origin, e_occ)`` with
+      stack ``cuff + housing`` has overhead clearance
+      ``measured_opposing_occlusal_plane_offset_mm - (plat_h + stack)``.
+    - The arch lateral basis ``e_lat = normalize(e_occ x e_ant)`` is NEVER derived from
+      ``c_left - c_right``; hinge-line asymmetry is always evaluated against the true
+      anterior direction ``e_ant``.
+
+    Rule 5 (Clinical Honesty — No Forged PASS):
+    - Closed ``adapter_reasons`` in fixed order:
+      1. ``OCCLUSAL_FRAME_ASSUMED_FROM_CBCT_AXES`` (either ``anterior_dir_lps`` or
+         ``occlusal_normal_lps`` omitted and defaulted to FDI CBCT axes).
+      2. ``MUCOSAL_CUFF_HEIGHT_UNMEASURED`` (``measured_cuff_heights_mm is None``).
+      3. ``OPPOSING_OCCLUSAL_SPACE_UNMEASURED``
+         (``measured_opposing_occlusal_plane_offset_mm is None``).
+      4. ``DENTURE_FLANGE_WIDTH_UNMEASURED``
+         (``measured_available_flange_half_width_mm is None``).
+    - Upstream ``FAIL`` always stays ``FAIL`` with upstream ``failure_reasons`` preserved
+      unchanged (and unmeasured ``adapter_reasons`` still recorded for disclosure).
+    - Upstream ``PASS`` is downgraded to ``UNKNOWN`` whenever ``adapter_reasons`` is
+      non-empty; ``PASS`` is reachable ONLY when all 4 measurements/frame inputs are
+      explicitly provided.
+    - Custom string site IDs require explicit ``site_sides``, ``anterior_dir_lps``, and
+      ``occlusal_normal_lps`` (fail closed if omitted).
+    """
+    try:
+        clean_case_tag = _VALIDATE_CLEAN_ID(
+            case_tag,
+            field_name="case_tag",
+            ascii_only=False,
+            max_len=128,
+            allow_iso_utc=False,
+            allow_dicom_geometry_keys=False,
+        )
+    except _a208_PHI_F06_GUARD_ERROR:
+        raise OverdentureLocatorStepError("case_tag: INVALID_CASE_TAG") from None
+
+    preset = load_overdenture_locator_qc_preset(preset_path)
+
+    if housing_height_mm is None:
+        eff_hous_h = preset.housing_height_mm
+    else:
+        eff_hous_h = _a208_coerce_float(housing_height_mm, "housing_height_mm")
+        if not (0.0 < eff_hous_h <= _MAX_DIM_MM):
+            raise OverdentureLocatorStepError("housing_height_mm: OUT_OF_RANGE")
+
+    if housing_outer_radius_mm is None:
+        eff_hous_r = preset.housing_outer_radius_mm
+    else:
+        eff_hous_r = _a208_coerce_float(housing_outer_radius_mm, "housing_outer_radius_mm")
+        if not (0.0 < eff_hous_r <= _MAX_DIM_MM):
+            raise OverdentureLocatorStepError("housing_outer_radius_mm: OUT_OF_RANGE")
+
+    if attachment_kind is None:
+        eff_kind = preset.attachment_kind
+    else:
+        if type(attachment_kind) is not str or attachment_kind not in _ALLOWED_KIND_SET:
+            raise OverdentureLocatorStepError("attachment_kind: INVALID_ATTACHMENT_KIND")
+        eff_kind = attachment_kind
+
+    if measured_opposing_occlusal_plane_offset_mm is None:
+        opposing_space_measured = False
+        eff_opp_offset = preset.assumed_opposing_occlusal_plane_offset_mm
+    else:
+        opposing_space_measured = True
+        eff_opp_offset = _a208_coerce_float(
+            measured_opposing_occlusal_plane_offset_mm,
+            "measured_opposing_occlusal_plane_offset_mm",
+        )
+        if not (0.0 < eff_opp_offset <= _MAX_DIM_MM):
+            raise OverdentureLocatorStepError(
+                "measured_opposing_occlusal_plane_offset_mm: OUT_OF_RANGE"
+            )
+
+    if measured_available_flange_half_width_mm is None:
+        flange_width_measured = False
+        eff_flange_hw = preset.assumed_available_flange_half_width_mm
+    else:
+        flange_width_measured = True
+        eff_flange_hw = _a208_coerce_float(
+            measured_available_flange_half_width_mm,
+            "measured_available_flange_half_width_mm",
+        )
+        if not (0.0 < eff_flange_hw <= _MAX_DIM_MM):
+            raise OverdentureLocatorStepError(
+                "measured_available_flange_half_width_mm: OUT_OF_RANGE"
+            )
+
+    eff_pref_axis: Optional[Tuple[float, float, float]]
+    if preferred_insertion_axis_lps is None:
+        eff_pref_axis = None
+    else:
+        eff_pref_axis = _a208_normalize_dir(
+            _a208_coerce_vec3(
+                preferred_insertion_axis_lps, "preferred_insertion_axis_lps", max_abs=None
+            ),
+            "preferred_insertion_axis_lps",
+        )
+
+    # Bounded sites extraction (reject non-sequences & enforce 1 <= n <= 16).
+    if (
+        sites is None
+        or isinstance(sites, (bool, str, bytes, bytearray, _a208_Mapping, set, frozenset))
+        or not isinstance(sites, _a208_Iterable)
+    ):
+        raise OverdentureLocatorStepError("sites: EXPECTED_ORDERED_SEQUENCE")
+
+    raw_items: List[Any] = []
+    for item in sites:
+        if len(raw_items) >= _a208_MAX_ADAPTER_IMPLANTS:
+            raise OverdentureLocatorStepError("overdenture_locator_qc: TOO_MANY_IMPLANTS")
+        raw_items.append(item)
+    if len(raw_items) < _a208_MIN_ADAPTER_IMPLANTS:
+        raise OverdentureLocatorStepError("overdenture_locator_qc: AT_LEAST_1_IMPLANT_REQUIRED")
+
+    parsed_sites: List[Dict[str, Any]] = []
+    seen_site_keys: set = set()
+    seen_arches: set = set()
+    has_fdi = False
+    has_custom = False
+
+    for item in raw_items:
+        raw_id, pose = _a208_extract_site_entry(item)
+        if type(raw_id) is int:
+            has_fdi = True
+            if raw_id in _a208_MANDIBLE_FDI_ORDER:
+                arch = "mandible"
+                order_key = _a208_MANDIBLE_FDI_ORDER[raw_id]
+            elif raw_id in _a208_MAXILLA_FDI_ORDER:
+                arch = "maxilla"
+                order_key = _a208_MAXILLA_FDI_ORDER[raw_id]
+            else:
+                raise OverdentureLocatorStepError("sites: INVALID_PERMANENT_FDI")
+            seen_arches.add(arch)
+            site_id = f"FDI-{raw_id}"
+            fdi_val: Optional[int] = raw_id
+            default_side: Optional[str] = _a208_fdi_default_side(raw_id)
+        elif type(raw_id) is str:
+            has_custom = True
+            try:
+                site_id = _VALIDATE_CLEAN_ID(
+                    raw_id,
+                    field_name="site_id",
+                    ascii_only=False,
+                    max_len=128,
+                    allow_iso_utc=False,
+                    allow_dicom_geometry_keys=False,
+                )
+            except _a208_PHI_F06_GUARD_ERROR:
+                raise OverdentureLocatorStepError("sites: INVALID_SITE_ID") from None
+            order_key = len(parsed_sites)
+            fdi_val = None
+            default_side = None
+        else:
+            raise OverdentureLocatorStepError("sites: INVALID_SITE_ID")
+
+        if has_fdi and has_custom:
+            raise OverdentureLocatorStepError("sites: MIXED_FDI_AND_CUSTOM_IDS")
+        if len(seen_arches) > 1:
+            raise OverdentureLocatorStepError("sites: MIXED_ARCH_FDI_REJECTED")
+
+        ck = _canon_key(site_id)
+        if ck in seen_site_keys:
+            raise OverdentureLocatorStepError("sites: DUPLICATE_SITE_ID")
+        seen_site_keys.add(ck)
+
+        try:
+            raw_plat = getattr(pose, "platform_lps", None)
+            raw_axis = getattr(pose, "axis_lps", None)
+        except Exception:
+            raise OverdentureLocatorStepError("sites: INVALID_SITE_ENTRY") from None
+        plat = _a208_coerce_vec3(raw_plat, "pose.platform_lps", max_abs=_MAX_COORD_MM)
+        axis_raw = _a208_coerce_vec3(raw_axis, "pose.axis_lps", max_abs=None)
+        axis_unit = _a208_normalize_dir(axis_raw, "pose.axis_lps")
+        # EditPose / ImplantPlan axis_lps points platform -> apex; negate to apical -> coronal.
+        u_coronal = (
+            _clean_zero(-axis_unit[0]),
+            _clean_zero(-axis_unit[1]),
+            _clean_zero(-axis_unit[2]),
+        )
+
+        parsed_sites.append(
+            {
+                "fdi": fdi_val,
+                "site_id": site_id,
+                "order_key": order_key,
+                "default_side": default_side,
+                "platform_lps": plat,
+                "axis_coronal_lps": u_coronal,
+            }
+        )
+
+    # Reject coincident platforms (<= 1e-6 mm).
+    n_sites = len(parsed_sites)
+    for i in range(n_sites):
+        pi = parsed_sites[i]["platform_lps"]
+        for j in range(i + 1, n_sites):
+            pj = parsed_sites[j]["platform_lps"]
+            dist_ij = _HYPOT(pj[0] - pi[0], pj[1] - pi[1], pj[2] - pi[2])
+            if not _ISFINITE(dist_ij) or dist_ij <= _a208_COINCIDENT_PLATFORM_TOL_MM:
+                raise OverdentureLocatorStepError("overdenture_locator_qc: COINCIDENT_PLATFORMS")
+
+    # Resolve positional per-site measurements & sides BEFORE canonical FDI sorting.
+    if measured_cuff_heights_mm is None:
+        cuff_height_measured = False
+        site_cuffs = [preset.assumed_cuff_height_mm] * n_sites
+    else:
+        cuff_height_measured = True
+        site_cuffs = _a208_resolve_site_cuffs(measured_cuff_heights_mm, parsed_sites)
+
+    if site_sides is None:
+        if has_custom:
+            raise OverdentureLocatorStepError("site_sides: REQUIRED_FOR_CUSTOM_SITES")
+        resolved_sides = [str(r["default_side"]) for r in parsed_sites]
+    else:
+        resolved_sides = _a208_resolve_site_sides(site_sides, parsed_sites)
+
+    for rec, cuff_val, side_val in zip(parsed_sites, site_cuffs, resolved_sides):
+        rec["cuff_height_mm"] = cuff_val
+        rec["side"] = side_val
+
+    if has_fdi:
+        ordered_sites = sorted(parsed_sites, key=lambda r: r["order_key"])
+        ordering_mode = "canonical_fdi_arch"
+        arch_label = next(iter(seen_arches))
+    else:
+        ordered_sites = parsed_sites
+        ordering_mode = "caller_sequence"
+        arch_label = "custom"
+
+    # Arch frame: origin_lps = platform centroid; custom sites require explicit directions.
+    if has_custom and (anterior_dir_lps is None or occlusal_normal_lps is None):
+        raise OverdentureLocatorStepError(
+            "arch_frame: EXPLICIT_FRAME_REQUIRED_FOR_CUSTOM_SITES"
+        )
+
+    n_f = float(len(ordered_sites))
+    origin_lps = (
+        _clean_zero(_FSUM(r["platform_lps"][0] for r in ordered_sites) / n_f),
+        _clean_zero(_FSUM(r["platform_lps"][1] for r in ordered_sites) / n_f),
+        _clean_zero(_FSUM(r["platform_lps"][2] for r in ordered_sites) / n_f),
+    )
+    if (
+        not all(_ISFINITE(c) for c in origin_lps)
+        or max(abs(origin_lps[0]), abs(origin_lps[1]), abs(origin_lps[2])) > _MAX_COORD_MM
+    ):
+        raise OverdentureLocatorStepError("arch_frame: ORIGIN_OUT_OF_RANGE")
+
+    occlusal_frame_explicit = (anterior_dir_lps is not None) and (occlusal_normal_lps is not None)
+
+    if occlusal_normal_lps is None:
+        e_occ = (0.0, 0.0, 1.0) if arch_label == "mandible" else (0.0, 0.0, -1.0)
+    else:
+        e_occ = _a208_normalize_dir(
+            _a208_coerce_vec3(occlusal_normal_lps, "occlusal_normal_lps", max_abs=None),
+            "occlusal_normal_lps",
+        )
+
+    if anterior_dir_lps is None:
+        ant_raw = (0.0, -1.0, 0.0)
+    else:
+        ant_raw = _a208_normalize_dir(
+            _a208_coerce_vec3(anterior_dir_lps, "anterior_dir_lps", max_abs=None),
+            "anterior_dir_lps",
+        )
+
+    # Project ant_raw orthogonal to e_occ (never derive e_lat from c_left - c_right).
+    lat_raw = _cross3(e_occ, ant_raw)
+    sin_ang = _HYPOT(lat_raw[0], lat_raw[1], lat_raw[2])
+    if not _ISFINITE(sin_ang) or sin_ang <= _a208_COLLINEAR_SIN_TOL:
+        raise OverdentureLocatorStepError("arch_frame: COLLINEAR_BASIS_VECTORS")
+    e_lat = _safe_unit3(lat_raw, "arch_frame")
+    e_ant = _safe_unit3(_cross3(e_lat, e_occ), "arch_frame")
+
+    # P2-1: Fail closed if any negated site axis fails to point coronally along +e_occ.
+    for rec in ordered_sites:
+        if _dot3(rec["axis_coronal_lps"], e_occ) <= 0.0:
+            raise OverdentureLocatorStepError("overdenture_locator_qc: AXIS_NOT_CORONAL") from None
+
+    # Build upstream specs & evaluate (X-4: wrap all upstream errors into static codes).
+    try:
+        arch_frame = _ARCH_FRAME_CLS(
+            origin_lps=origin_lps,
+            anterior_dir_lps=e_ant,
+            occlusal_normal_lps=e_occ,
+            opposing_occlusal_plane_offset_mm=eff_opp_offset,
+            available_flange_half_width_mm=eff_flange_hw,
+        )
+        attachments = tuple(
+            _ATT_CLS(
+                site_id=rec["site_id"],
+                platform_lps=rec["platform_lps"],
+                axis_apical_to_coronal_lps=rec["axis_coronal_lps"],
+                side=rec["side"],
+                cuff_height_mm=rec["cuff_height_mm"],
+                housing_height_mm=eff_hous_h,
+                housing_outer_radius_mm=eff_hous_r,
+                attachment_kind=eff_kind,
+            )
+            for rec in ordered_sites
+        )
+        qc = _a208_EVAL_OVERDENTURE_QC(
+            attachments,
+            arch_frame=arch_frame,
+            thresholds=preset.thresholds,
+            preferred_insertion_axis_lps=eff_pref_axis,
+            case_id=clean_case_tag,
+        )
+    except _CORE_ERROR_CLS as exc:
+        if "OPEN_HEMISPHERE" in str(exc):
+            raise OverdentureLocatorStepError(
+                "overdenture_locator_qc: NO_OPEN_HEMISPHERE_PATH"
+            ) from None
+        raise OverdentureLocatorStepError("overdenture_locator_qc: EVALUATION_FAILED") from None
+    except (OverdentureLocatorStepError, _a208_PHI_F06_GUARD_ERROR, ValueError, TypeError):
+        raise OverdentureLocatorStepError("overdenture_locator_qc: EVALUATION_FAILED") from None
+
+    # 208-4: Pass (qc,) 1-tuple to diagnostics; NEVER pass adapter_reasons into diagnostics.
+    try:
+        diag = _a208_OVERDENTURE_DIAGNOSTICS(
+            (qc,), case_tag=clean_case_tag, review_graph=review_graph
+        )
+    except OverdentureLocatorStepError:
+        raise
+    except (_CORE_ERROR_CLS, _a208_PHI_F06_GUARD_ERROR, ValueError, TypeError):
+        raise OverdentureLocatorStepError("overdenture_locator_qc: DIAGNOSTICS_FAILED") from None
+
+    # 208-1 & X-5: Apply closed Rule 5 adapter reasons AFTER diagnostics in fixed order.
+    adapter_reasons_list: List[str] = []
+    if not occlusal_frame_explicit:
+        adapter_reasons_list.append(_a208_REASON_FRAME_ASSUMED)
+    if not cuff_height_measured:
+        adapter_reasons_list.append(_a208_REASON_CUFF_UNMEASURED)
+    if not opposing_space_measured:
+        adapter_reasons_list.append(_a208_REASON_OPPOSING_UNMEASURED)
+    if not flange_width_measured:
+        adapter_reasons_list.append(_a208_REASON_FLANGE_UNMEASURED)
+    adapter_reasons = tuple(adapter_reasons_list)
+
+    if diag["status"] == "FAIL":
+        effective_status = "FAIL"
+        effective_passed = False
+        effective_failure_reasons = tuple(diag["blocking_reasons"])
+    elif adapter_reasons:
+        effective_status = "UNKNOWN"
+        effective_passed = False
+        effective_failure_reasons = adapter_reasons
+    else:
+        effective_status = "PASS"
+        effective_passed = True
+        effective_failure_reasons = ()
+
+    return {
+        "qc": qc,
+        "diagnostics": diag,
+        "status": effective_status,
+        "passed": effective_passed,
+        "failure_reasons": effective_failure_reasons,
+        "adapter_reasons": adapter_reasons,
+        "preset_id": preset.preset_id,
+        "preset_source": preset.preset_source,
+        "arch": arch_label,
+        "ordering_mode": ordering_mode,
+        "ordered_site_ids": tuple(r["site_id"] for r in ordered_sites),
+        "occlusal_frame_explicit": occlusal_frame_explicit,
+        "cuff_height_measured": cuff_height_measured,
+        "opposing_space_measured": opposing_space_measured,
+        "flange_width_measured": flange_width_measured,
+        "attachment_kind": eff_kind,
+        "housing_height_mm": eff_hous_h,
+        "housing_outer_radius_mm": eff_hous_r,
+        "opposing_occlusal_plane_offset_mm": eff_opp_offset,
+        "available_flange_half_width_mm": eff_flange_hw,
+        "disclaimer_vi": preset.disclaimer_vi,
+    }
+
+
+def format_overdenture_locator_qc_status(
+    bundle: Optional[_a208_Mapping[str, Any]],
+    *,
+    error_code: Optional[str] = None,
+) -> str:
+    """Format plain-text Vietnamese chairside status for overdenture Locator QC.
+
+    - Zero slashes, zero micro symbols, zero F06 banned tokens (re-verified per output line).
+    - Independently re-verifies Rule 5 downgrade consistency against ``diagnostics`` so
+      tampered bundles fail closed to static ``UNKNOWN (QC_UNAVAILABLE)``.
+    - Always discloses unmeasured/assumed ``adapter_reasons`` on line 3, including on
+      upstream ``FAIL`` (``FAIL tính trên giá trị giả định``).
+    """
+    if bundle is None or error_code is not None or not isinstance(bundle, _a208_Mapping):
+        return _a208_UNKNOWN_QC_STATUS
+
+    diag = bundle.get("diagnostics")
+    preset_source = bundle.get("preset_source")
+    disclaimer_vi = bundle.get("disclaimer_vi")
+    ordering_mode = bundle.get("ordering_mode")
+    occlusal_frame_explicit = bundle.get("occlusal_frame_explicit")
+    cuff_height_measured = bundle.get("cuff_height_measured")
+    opposing_space_measured = bundle.get("opposing_space_measured")
+    flange_width_measured = bundle.get("flange_width_measured")
+    att_kind = bundle.get("attachment_kind")
+    hous_h = bundle.get("housing_height_mm")
+    hous_r = bundle.get("housing_outer_radius_mm")
+    opp_off = bundle.get("opposing_occlusal_plane_offset_mm")
+    flange_hw = bundle.get("available_flange_half_width_mm")
+    bundle_status = bundle.get("status")
+    bundle_passed = bundle.get("passed")
+    bundle_reasons = bundle.get("failure_reasons")
+    bundle_adapter_reasons = bundle.get("adapter_reasons")
+
+    if (
+        type(diag) is not dict
+        or type(preset_source) is not str
+        or preset_source not in _a208_ALLOWED_PRESET_SOURCES
+        or type(ordering_mode) is not str
+        or ordering_mode not in _a208_ALLOWED_ORDERING_MODES
+        or type(occlusal_frame_explicit) is not bool
+        or type(cuff_height_measured) is not bool
+        or type(opposing_space_measured) is not bool
+        or type(flange_width_measured) is not bool
+        or type(att_kind) is not str
+        or att_kind not in _ALLOWED_KIND_SET
+        or type(bundle_status) is not str
+        or type(bundle_passed) is not bool
+        or not isinstance(bundle_reasons, (list, tuple))
+        or not isinstance(bundle_adapter_reasons, (list, tuple))
+    ):
+        return _a208_UNKNOWN_QC_STATUS
+
+    for val in (hous_h, hous_r, opp_off, flange_hw):
+        if type(val) is not float or not _ISFINITE(val) or not (0.0 < val <= _MAX_DIM_MM):
+            return _a208_UNKNOWN_QC_STATUS
+
+    try:
+        _a208_validate_preset_disclaimer(disclaimer_vi)
+    except OverdentureLocatorStepError:
+        return _a208_UNKNOWN_QC_STATUS
+
+    diag_status = diag.get("status")
+    diag_passed = diag.get("passed")
+    if type(diag_status) is not str or diag_status not in ("PASS", "FAIL"):
+        return _a208_UNKNOWN_QC_STATUS
+    if type(diag_passed) is not bool or diag_passed is not (diag_status == "PASS"):
+        return _a208_UNKNOWN_QC_STATUS
+
+    diag_reasons = diag.get("blocking_reasons")
+    if not isinstance(diag_reasons, (list, tuple)) or any(
+        type(r) is not str or r not in _ALLOWED_REASON_SET for r in diag_reasons
+    ):
+        return _a208_UNKNOWN_QC_STATUS
+    if (diag_status == "PASS" and len(diag_reasons) != 0) or (
+        diag_status == "FAIL" and len(diag_reasons) == 0
+    ):
+        return _a208_UNKNOWN_QC_STATUS
+
+    cases = diag.get("cases")
+    if type(cases) is not list or len(cases) != 1 or type(cases[0]) is not dict:
+        return _a208_UNKNOWN_QC_STATUS
+    case_row = cases[0]
+    case_reasons = case_row.get("failure_reasons")
+    if not isinstance(case_reasons, (list, tuple)) or tuple(case_reasons) != tuple(diag_reasons):
+        return _a208_UNKNOWN_QC_STATUS
+
+    arch_frame_row = case_row.get("arch_frame")
+    if type(arch_frame_row) is not dict:
+        return _a208_UNKNOWN_QC_STATUS
+    af_opp = arch_frame_row.get("opposing_occlusal_plane_offset_mm")
+    af_flange = arch_frame_row.get("available_flange_half_width_mm")
+    if (
+        type(af_opp) is not float
+        or type(af_flange) is not float
+        or not _fmatch(af_opp, opp_off)
+        or not _fmatch(af_flange, flange_hw)
+    ):
+        return _a208_UNKNOWN_QC_STATUS
+
+    # Independently re-verify Rule 5 downgrade consistency (blocks tampered PASS bundles).
+    exp_adapter_list: List[str] = []
+    if not occlusal_frame_explicit:
+        exp_adapter_list.append(_a208_REASON_FRAME_ASSUMED)
+    if not cuff_height_measured:
+        exp_adapter_list.append(_a208_REASON_CUFF_UNMEASURED)
+    if not opposing_space_measured:
+        exp_adapter_list.append(_a208_REASON_OPPOSING_UNMEASURED)
+    if not flange_width_measured:
+        exp_adapter_list.append(_a208_REASON_FLANGE_UNMEASURED)
+    expected_adapter_reasons = tuple(exp_adapter_list)
+
+    if diag_status == "FAIL":
+        expected_status = "FAIL"
+        expected_passed = False
+        expected_reasons = tuple(diag_reasons)
+    elif expected_adapter_reasons:
+        expected_status = "UNKNOWN"
+        expected_passed = False
+        expected_reasons = expected_adapter_reasons
+    else:
+        expected_status = "PASS"
+        expected_passed = True
+        expected_reasons = ()
+
+    if (
+        bundle_status != expected_status
+        or bundle_passed is not expected_passed
+        or tuple(bundle_adapter_reasons) != expected_adapter_reasons
+        or tuple(bundle_reasons) != expected_reasons
+    ):
+        return _a208_UNKNOWN_QC_STATUS
+
+    metrics = case_row.get("metrics")
+    if type(metrics) is not dict:
+        return _a208_UNKNOWN_QC_STATUS
+
+    max_ind = metrics.get("max_individual_divergence_deg")
+    max_pair = metrics.get("max_pairwise_divergence_deg")
+    min_span = metrics.get("min_pairwise_span_mm")
+    max_span = metrics.get("max_pairwise_span_mm")
+    hinge_tilt = metrics.get("hinge_line_tilt_deg")
+    plat_step = metrics.get("platform_height_step_mm")
+    min_over = metrics.get("min_acrylic_overhead_clearance_mm")
+    min_wall = metrics.get("min_housing_flange_wall_mm")
+
+    for req_nonneg in (max_ind, plat_step):
+        if type(req_nonneg) is not float or not _ISFINITE(req_nonneg) or req_nonneg < 0.0:
+            return _a208_UNKNOWN_QC_STATUS
+    for req_signed in (min_over, min_wall):
+        if type(req_signed) is not float or not _ISFINITE(req_signed):
+            return _a208_UNKNOWN_QC_STATUS
+    for opt_nonneg in (max_pair, min_span, max_span, hinge_tilt):
+        if opt_nonneg is not None and (
+            type(opt_nonneg) is not float or not _ISFINITE(opt_nonneg) or opt_nonneg < 0.0
+        ):
+            return _a208_UNKNOWN_QC_STATUS
+    if (min_span is None) != (max_span is None):
+        return _a208_UNKNOWN_QC_STATUS
+
+    status_badge = (
+        f"UNKNOWN ({', '.join(expected_adapter_reasons)})"
+        if expected_status == "UNKNOWN"
+        else expected_status
+    )
+    line1 = (
+        f"QC hàm phủ Locator (trục lắp và không gian vỏ kim loại): {status_badge} · "
+        f"ESTIMATED · draft_ai · nguồn {preset_source} · cần bác sĩ xác nhận"
+    )
+
+    pair_txt = f"{max_pair:.1f} độ" if max_pair is not None else "không có"
+    span_txt = (
+        f"{min_span:.1f}-{max_span:.1f} mm"
+        if (min_span is not None and max_span is not None)
+        else "không có"
+    )
+    hinge_txt = f"{hinge_tilt:.1f} độ" if hinge_tilt is not None else "chưa đủ hai bên"
+    reasons_suffix = f" · Lý do: {', '.join(expected_reasons)}" if expected_reasons else ""
+    line2 = (
+        f"Phân kỳ lớn nhất: {max_ind:.1f} độ (cặp {pair_txt}) · "
+        f"Nhịp liên trụ: {span_txt} · "
+        f"Lệch bản lề trước-sau: {hinge_txt} · "
+        f"Chênh cao bệ: {plat_step:.2f} mm · "
+        f"Khoảng hở nhựa trên vỏ: {min_over:.2f} mm · "
+        f"Vách nền hàm: {min_wall:.2f} mm{reasons_suffix}"
+    )
+
+    unmeasured_parts: List[str] = []
+    if not occlusal_frame_explicit:
+        unmeasured_parts.append("hệ trục mặt nhai giả định theo trục CBCT (chưa xác nhận tư thế đầu)")
+    if not cuff_height_measured:
+        unmeasured_parts.append("chiều cao cổ xuyên nướu giả định (chưa đo bề dày niêm mạc)")
+    if not opposing_space_measured:
+        unmeasured_parts.append(
+            f"khoảng hở mặt nhai đối diện {opp_off:.1f} mm giả định (chưa đo khoảng liên hàm)"
+        )
+    if not flange_width_measured:
+        unmeasured_parts.append(
+            f"nửa bề rộng nền hàm {flange_hw:.2f} mm giả định (chưa đo bề rộng nền hàm)"
+        )
+
+    order_phrase = (
+        "; thứ tự vị trí theo trình tự đầu vào tùy chỉnh"
+        if ordering_mode == "caller_sequence"
+        else ""
+    )
+    housing_phrase = f"vỏ kim loại cao {hous_h:.2f} mm bán kính {hous_r:.2f} mm ({att_kind})"
+    if expected_status == "FAIL" and unmeasured_parts:
+        line3 = (
+            f"Cảnh báo: FAIL tính trên giá trị giả định ({', '.join(expected_adapter_reasons)}): "
+            f"{'; '.join(unmeasured_parts)}; {housing_phrase}{order_phrase} — cần bác sĩ xác nhận."
+        )
+    elif unmeasured_parts:
+        line3 = (
+            f"Giả định chưa đo ({', '.join(expected_adapter_reasons)}): "
+            f"{'; '.join(unmeasured_parts)}; {housing_phrase}{order_phrase} — cần bác sĩ xác nhận."
+        )
+    else:
+        line3 = (
+            f"Thông số đã đo đầu vào: khung mặt nhai xác nhận, cổ xuyên nướu đã đo, "
+            f"khoảng mặt nhai đối diện {opp_off:.1f} mm, nửa bề rộng nền hàm {flange_hw:.2f} mm, "
+            f"{housing_phrase}{order_phrase} — cần bác sĩ xác nhận."
+        )
+
+    lines = (line1, line2, line3)
+    for line in lines:
+        if "/" in line or "\\" in line or "\u00b5" in line or "\u03bc" in line:
+            return _a208_UNKNOWN_QC_STATUS
+        try:
+            _VALIDATE_CLEAN_ID(
+                line,
+                field_name="status_line",
+                ascii_only=False,
+                max_len=_a208_MAX_DISCLAIMER_CHARS,
+                allow_iso_utc=False,
+                allow_dicom_geometry_keys=False,
+            )
+        except _a208_PHI_F06_GUARD_ERROR:
+            return _a208_UNKNOWN_QC_STATUS
+
+    return "\n".join(lines)
