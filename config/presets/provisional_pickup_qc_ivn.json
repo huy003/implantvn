@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "preset_id": "provisional_pickup_qc_ivn_v1",
+  "preset_source": "ivn_estimated_no_bsr_formula",
+  "frame": "CBCT_LPS",
+  "units": "mm",
+  "evidence_tier": "ESTIMATED",
+  "review_mode": "draft_ai",
+  "requires_doctor_confirmation": true,
+  "disclaimer_vi": "ESTIMATED — Kiểm định ống titanium pick-up chuyển đổi hàm tạm tức thì All-on-X NHÁP nghiên cứu do ImplantVN ước lượng (KHÔNG phải ngưỡng lâm sàng đã duyệt); giả định: ống bán kính ngoài 2.00 mm đặt trực tiếp trên tâm bệ implant (chưa qua MUA), chiều cao ống sau cắt 5.0 mm với 2 rãnh lưu, độ lệch tâm ngoài-trong 0.0 mm, khoảng mặt nhai đối diện 10.0 mm và nửa bề rộng hàm tạm 5.50 mm là thông số giả định (khi chưa đo thực tế tại ghế thì không thể đạt PASS); cần bác sĩ xác nhận. RESEARCH ONLY.",
+  "assumptions": {
+    "cylinder_outer_radius_mm": 2.0,
+    "assumed_trimmed_height_mm": 5.0,
+    "assumed_retention_groove_count": 2,
+    "assumed_base_buccolingual_offset_mm": 0.0,
+    "assumed_opposing_plane_offset_mm": 10.0,
+    "assumed_provisional_buccolingual_half_width_mm": 5.5,
+    "labial_emergence_margin_deg": 75.0
+  },
+  "parameters": {
+    "min_trimmed_retention_height_mm": 4.0,
+    "min_retention_grooves": 2,
+    "min_opposing_occlusal_clearance_mm": 1.5,
+    "min_surrounding_acrylic_wall_mm": 1.5,
+    "min_inter_cylinder_clearance_mm": 2.0,
+    "max_labial_flare_component_cos": 0.258819
+  }
+}
