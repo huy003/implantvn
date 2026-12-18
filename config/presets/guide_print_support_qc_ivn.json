@@ -1,0 +1,27 @@
+{
+  "schema_version": 1,
+  "preset_id": "guide_print_support_qc_ivn_v1",
+  "preset_source": "ivn_estimated_no_bsr_formula",
+  "frame": "CBCT_LPS",
+  "units": "mm",
+  "evidence_tier": "ESTIMATED",
+  "review_mode": "draft_ai",
+  "requires_doctor_confirmation": true,
+  "disclaimer_vi": "ESTIMATED — Kiểm tra hướng in SLA-DLP, vùng nghiêng và vị trí chân đỡ cho máng hướng dẫn phẫu thuật NHÁP nghiên cứu do ImplantVN ước lượng (KHÔNG phải ngưỡng lâm sàng hay máy in đã hiệu chuẩn); Bước 7 chưa sinh chân đỡ in (máy cắt lớp ngoài), giả định mặt ngoài hướng lên ngược hướng lắp và khoảng hở nền in danh nghĩa 5.0 mm; KHÔNG xác nhận hiệu chuẩn máy in hay nhựa in và cần bác sĩ xác nhận. RESEARCH ONLY.",
+  "assumptions": {
+    "build_volume_xyz_mm": [120.0, 68.0, 120.0],
+    "nominal_build_plate_standoff_mm": 5.0,
+    "orientation_policy": "cameo_up_opposite_insertion",
+    "intaglio_normal_dot_min": 0.15,
+    "sleeve_keepout_radial_margin_mm": 0.5
+  },
+  "parameters": {
+    "max_unsupported_overhang_deg": 45.0,
+    "min_support_spacing_for_overhang_mm": 4.0,
+    "min_intaglio_support_clearance_mm": 1.0,
+    "min_sleeve_bore_support_clearance_mm": 0.8,
+    "min_build_plate_standoff_mm": 3.0,
+    "max_unsupported_island_area_mm2": 0.0,
+    "max_support_tip_angle_from_vertical_deg": 35.0
+  }
+}
