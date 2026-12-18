@@ -68,6 +68,13 @@ def _review_namespace(cls):
     # Populate CPython's lazy __slotnames__ cache before pinning the exact keys.
     # Otherwise a legitimate deepcopy of an Artifact or log changes its class layout.
     _slotnames(cls)
+    # Py3.14 (PEP 649) lazily adds __annotate_func__/__annotations_cache__ on first get_type_hints;
+    # prime it before pinning so cross-module import order cannot drift the namespace.
+    try:
+        from typing import get_type_hints as _prime_type_hints
+        _prime_type_hints(cls)
+    except Exception:
+        pass
     namespace = type.__getattribute__(cls, "__dict__")
     return cls, type.__getattribute__(cls, "__mro__"), MappingProxyType(dict(namespace))
 
