@@ -1250,8 +1250,21 @@ def _tri_tri(t1: np.ndarray, t2: np.ndarray, eps: float = 0.0) -> Tuple[np.ndarr
     return hit, cop
 
 
-def _coplanar_overlap(a: np.ndarray, b: np.ndarray) -> np.ndarray:
-    """Strict positive-area overlap via filtered six separating axes with DD & exact rational fallback."""
+def _coplanar_overlap(
+    a: np.ndarray,
+    b: np.ndarray,
+    *,
+    exact_coplanar_rows: bool = False,
+) -> np.ndarray:
+    """Strict positive-area overlap via filtered six separating axes with DD & exact rational fallback.
+
+    When ``exact_coplanar_rows=True`` (only for rows certified exact coplanar by ``_tri_tri``),
+    projecting along any axis with certified nonzero ``n[drop]`` is an exact affine bijection so
+    Stage A only requires ``n_max > n_bnd``. When ``exact_coplanar_rows=False`` (near-coplanar
+    rows and direct calls), Stage A and Stage B (``_cross_dd``) certify strict ``argmax(|n(a)|)``
+    separation and route uncertified ties to ``_exact_coplanar_overlap_pair`` for first-index
+    tie-break parity.
+    """
     m = len(a)
     if m == 0:
         return np.zeros(0, dtype=bool)
@@ -1263,10 +1276,23 @@ def _coplanar_overlap(a: np.ndarray, b: np.ndarray) -> np.ndarray:
         normal = np.cross(u, v)
         um = np.abs(u).max(axis=1)
         vm = np.abs(v).max(axis=1)
-        drop = np.abs(normal).argmax(axis=1)
-        n_max = np.abs(normal[np.arange(m), drop])
+        an = np.abs(normal)
+        drop = an.argmax(axis=1)
+        rr_m = np.arange(m)
+        n_max = an[rr_m, drop]
         n_bnd = 16.0 * eps64 * um * vm + 16.0 * tiny64
-        proj_unc = (n_max <= n_bnd) | ~np.isfinite(n_max) | ~np.isfinite(n_bnd)
+        if exact_coplanar_rows:
+            proj_unc = (n_max <= n_bnd) | ~np.isfinite(n_max) | ~np.isfinite(n_bnd)
+            drop_cert = ~proj_unc
+        else:
+            drop_cert = (
+                (n_max > n_bnd)
+                & np.isfinite(an).all(axis=1)
+                & np.isfinite(n_bnd)
+                & (n_max - n_bnd > an[rr_m, (drop + 1) % 3] + n_bnd)
+                & (n_max - n_bnd > an[rr_m, (drop + 2) % 3] + n_bnd)
+            )
+            proj_unc = ~drop_cert
         axes = (drop[:, None, None] + np.array([1, 2])) % 3
         a2 = np.take_along_axis(a, axes, axis=2)
         b2 = np.take_along_axis(b, axes, axis=2)
@@ -1303,26 +1329,65 @@ def _coplanar_overlap(a: np.ndarray, b: np.ndarray) -> np.ndarray:
         overlap = ~def_sep
         need_exact = unc & (~def_sep)
 
-        # Stage B vectorized 2D exact orient2d on unc rows whose drop axis is certified equal
-        # to exact argmax(|n(a)|) (A-5: preserves exact drop-axis parity on near-coplanar pairs).
+        # Stage B vectorized 2D exact orient2d on unc rows with certified drop axis.
         idx_u = np.flatnonzero(need_exact)
         if idx_u.size:
-            an = np.abs(normal[idx_u])
-            nb = n_bnd[idx_u]
-            dr = drop[idx_u]
-            rr = np.arange(len(idx_u))
-            nd = an[rr, dr]
-            drop_cert = (
-                (~proj_unc[idx_u])
-                & np.isfinite(an).all(axis=1)
-                & np.isfinite(nb)
-                & (nd - nb > an[rr, (dr + 1) % 3] + nb)
-                & (nd - nb > an[rr, (dr + 2) % 3] + nb)
-            )
-            idx_c = idx_u[drop_cert]
-            if idx_c.size:
-                a2_c = a2[idx_c]
-                b2_c = b2[idx_c]
+            cert_u = drop_cert[idx_u]
+            idx_c_parts = []
+            a2_parts = []
+            b2_parts = []
+            idx_a = idx_u[cert_u]
+            if idx_a.size:
+                idx_c_parts.append(idx_a)
+                a2_parts.append(a2[idx_a])
+                b2_parts.append(b2[idx_a])
+            if not exact_coplanar_rows:
+                idx_nc = idx_u[~cert_u]
+                if idx_nc.size:
+                    # Tier B: certify strict argmax(|n(a)|) via double-double _cross_dd.
+                    n_h, n_l, err_n, gate = _cross_dd(a[idx_nc, 0], a[idx_nc, 1], a[idx_nc, 2])
+                    if gate.any():
+                        ah = np.abs(n_h)
+                        al = np.where(n_h > 0.0, n_l, np.where(n_h < 0.0, -n_l, np.abs(n_l)))
+                        gt10 = (ah[:, 1] > ah[:, 0]) | ((ah[:, 1] == ah[:, 0]) & (al[:, 1] > al[:, 0]))
+                        dr_b = np.where(gt10, 1, 0)
+                        bh = np.where(gt10, ah[:, 1], ah[:, 0])
+                        bl = np.where(gt10, al[:, 1], al[:, 0])
+                        gt2b = (ah[:, 2] > bh) | ((ah[:, 2] == bh) & (al[:, 2] > bl))
+                        dr_b = np.where(gt2b, 2, dr_b)
+                        rr_b = np.arange(len(idx_nc))
+                        max_h = ah[rr_b, dr_b]
+                        max_l = al[rr_b, dr_b]
+                        o1 = (dr_b + 1) % 3
+                        o2 = (dr_b + 2) % 3
+                        d1h, d1l = _two_diff(max_h, ah[rr_b, o1])
+                        d2h, d2l = _two_diff(max_h, ah[rr_b, o2])
+                        gap1 = d1h + (d1l + (max_l - al[rr_b, o1]))
+                        gap2 = d2h + (d2l + (max_l - al[rr_b, o2]))
+                        m1 = 4.0 * err_n + 4.0 * eps64 * np.abs(d1h)
+                        m2 = 4.0 * err_n + 4.0 * eps64 * np.abs(d2h)
+                        cert_b = (
+                            gate
+                            & (np.abs(n_l) <= ah).all(axis=1)
+                            & (max_h > 4.0 * err_n)
+                            & np.isfinite(gap1) & np.isfinite(m1) & (gap1 > m1)
+                            & np.isfinite(gap2) & np.isfinite(m2) & (gap2 > m2)
+                        )
+                        if cert_b.any():
+                            idx_b = idx_nc[cert_b]
+                            axes_b = (dr_b[cert_b, None, None] + np.array([1, 2])) % 3
+                            idx_c_parts.append(idx_b)
+                            a2_parts.append(np.take_along_axis(a[idx_b], axes_b, axis=2))
+                            b2_parts.append(np.take_along_axis(b[idx_b], axes_b, axis=2))
+            if idx_c_parts:
+                if len(idx_c_parts) == 1:
+                    idx_c = idx_c_parts[0]
+                    a2_c = a2_parts[0]
+                    b2_c = b2_parts[0]
+                else:
+                    idx_c = np.concatenate(idx_c_parts)
+                    a2_c = np.concatenate(a2_parts, axis=0)
+                    b2_c = np.concatenate(b2_parts, axis=0)
                 k = len(idx_c)
                 c_sep = np.zeros(k, dtype=bool)
                 c_unc = np.zeros(k, dtype=bool)
@@ -1545,7 +1610,7 @@ def self_intersections(v: np.ndarray, f: np.ndarray, *, query: Optional[np.ndarr
             shared = (fa[:, :, None] == fb[:, None, :]).sum(axis=(1, 2))
             h &= shared < 2  # planes intersect only on the shared edge
             if c.any():
-                h[c] = _coplanar_overlap(tri[pp[c, 0]], tri[pp[c, 1]])
+                h[c] = _coplanar_overlap(tri[pp[c, 0]], tri[pp[c, 1]], exact_coplanar_rows=True)
             # Fail closed on coplanar overlaps that rigid rounding lifted off exact
             # coplanarity: shared-simplex folds (shared 1..2) AND disjoint-vertex
             # double sheets / face-to-face contact (shared == 0, Wave19-Geom P1-1).

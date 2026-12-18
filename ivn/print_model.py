@@ -2091,7 +2091,11 @@ def _single_component_min_wall_thickness(
 
     use_bvh = m > 128
     if use_bvh:
-        order, leaf_bounds, leaf_min, leaf_max = _build_leaf_clusters(tri_min, tri_max, centroids, leaf_size=64)
+        max_span = float(np.max(tri_max - tri_min))
+        eff_pad = max(1e-6, 4.0 * _BARY_EPS * max_span) if math.isfinite(max_span) else 1e-6
+        order, leaf_bounds, leaf_min, leaf_max = _build_leaf_clusters(
+            tri_min, tri_max, centroids, leaf_size=64, pad=eff_pad
+        )
         v0_o = v0[order]
         e1_o = e1[order]
         e2_o = e2[order]
