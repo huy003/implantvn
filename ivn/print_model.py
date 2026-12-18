@@ -17,6 +17,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 from scipy import ndimage as ndi
+from scipy.sparse import csr_matrix
+from scipy.sparse.csgraph import dijkstra as _csgraph_dijkstra
 from scipy.spatial import cKDTree
 
 from . import frames, ios_close, mesh_offset
@@ -1701,6 +1703,8 @@ def _build_leaf_clusters(
     tri_max: np.ndarray,
     centroids: np.ndarray,
     leaf_size: int = 32,
+    *,
+    pad: float = 1e-9,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Partition triangles into spatially coherent AABB leaf clusters via median split."""
     m = len(centroids)
@@ -1726,7 +1730,6 @@ def _build_leaf_clusters(
     leaf_ends = np.empty(k, dtype=np.int64)
     leaf_min = np.empty((k, 3), dtype=np.float64)
     leaf_max = np.empty((k, 3), dtype=np.float64)
-    pad = 1e-9
     for li, (lo, hi) in enumerate(ranges):
         leaf_starts[li] = lo
         leaf_ends[li] = hi
@@ -1734,6 +1737,209 @@ def _build_leaf_clusters(
         leaf_min[li] = tri_min[idx].min(axis=0) - pad
         leaf_max[li] = tri_max[idx].max(axis=0) + pad
     return order, np.column_stack((leaf_starts, leaf_ends)), leaf_min, leaf_max
+
+
+def _build_super_boxes(
+    leaf_min: np.ndarray,
+    leaf_max: np.ndarray,
+    group_size: int = 32,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Group consecutive padded leaf AABBs in DFS order into exact enclosing super-boxes."""
+    k = len(leaf_min)
+    if k == 0:
+        return (
+            np.empty((0, 2), dtype=np.int64),
+            np.empty(0, dtype=np.int64),
+            np.empty((0, 3), dtype=np.float64),
+            np.empty((0, 3), dtype=np.float64),
+        )
+    n_super = (k + group_size - 1) // group_size
+    super_bounds = np.empty((n_super, 2), dtype=np.int64)
+    super_min = np.empty((n_super, 3), dtype=np.float64)
+    super_max = np.empty((n_super, 3), dtype=np.float64)
+    for si in range(n_super):
+        lo = si * group_size
+        hi = min(lo + group_size, k)
+        super_bounds[si, 0] = lo
+        super_bounds[si, 1] = hi
+        super_min[si] = leaf_min[lo:hi].min(axis=0)
+        super_max[si] = leaf_max[lo:hi].max(axis=0)
+    super_sizes = super_bounds[:, 1] - super_bounds[:, 0]
+    return super_bounds, super_sizes, super_min, super_max
+
+
+def _rays_hit_mesh_any_bvh(
+    origins: np.ndarray,
+    direction: np.ndarray,
+    v_rel: np.ndarray,
+    sub_faces: np.ndarray,
+    *,
+    t_min: float = _RAY_HIT_EPS_MM,
+    leaf_pad: float = 1e-6,
+) -> np.ndarray:
+    """Exact batched boolean mask matching bool(_ray_hits_mesh_all(origins[i], direction, ...))."""
+    n_rays = len(origins)
+    hits = np.zeros(n_rays, dtype=bool)
+    m = len(sub_faces)
+    if n_rays == 0 or m == 0:
+        return hits
+
+    v0 = v_rel[sub_faces[:, 0]]
+    v1 = v_rel[sub_faces[:, 1]]
+    v2 = v_rel[sub_faces[:, 2]]
+    e1 = v1 - v0
+    e2 = v2 - v0
+    d = np.asarray(direction, dtype=np.float64)
+
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        pvec_all = np.cross(d[None, :], e2)
+        det_all = np.einsum("ij,ij->i", e1, pvec_all)
+        non_par = np.abs(det_all) > 1e-15
+        if not np.any(non_par):
+            return hits
+        np_idx = np.flatnonzero(non_par)
+        v0_np = v0[np_idx]
+        v1_np = v1[np_idx]
+        v2_np = v2[np_idx]
+        e1_np = e1[np_idx]
+        e2_np = e2[np_idx]
+        pvec_np = pvec_all[np_idx]
+        inv_det_np = 1.0 / det_all[np_idx]
+
+        m_np = len(np_idx)
+        use_bvh = m_np > 128
+        if use_bvh:
+            tri_min = np.minimum(np.minimum(v0_np, v1_np), v2_np)
+            tri_max = np.maximum(np.maximum(v0_np, v1_np), v2_np)
+            centroids_np = (v0_np + v1_np + v2_np) * (1.0 / 3.0)
+            max_span = float(np.max(tri_max - tri_min)) if m_np > 0 else 0.0
+            eff_pad = max(float(leaf_pad), 4.0 * _BARY_EPS * max_span) if math.isfinite(max_span) else float(leaf_pad)
+            order, leaf_bounds, leaf_min, leaf_max = _build_leaf_clusters(
+                tri_min, tri_max, centroids_np, leaf_size=64, pad=eff_pad
+            )
+            v0_o = v0_np[order]
+            e1_o = e1_np[order]
+            e2_o = e2_np[order]
+            pvec_o = pvec_np[order]
+            inv_det_o = inv_det_np[order]
+            leaf_sizes = leaf_bounds[:, 1] - leaf_bounds[:, 0]
+            super_bounds, super_sizes, super_min, super_max = _build_super_boxes(leaf_min, leaf_max, group_size=32)
+            n_super = len(super_sizes)
+        else:
+            v0_o = v0_np
+            e1_o = e1_np
+            e2_o = e2_np
+            pvec_o = pvec_np
+            inv_det_o = inv_det_np
+            leaf_bounds = np.empty((0, 2), dtype=np.int64)
+            leaf_min = np.empty((0, 3), dtype=np.float64)
+            leaf_max = np.empty((0, 3), dtype=np.float64)
+            leaf_sizes = np.empty(0, dtype=np.int64)
+            super_bounds = np.empty((0, 2), dtype=np.int64)
+            super_sizes = np.empty(0, dtype=np.int64)
+            super_min = np.empty((0, 3), dtype=np.float64)
+            super_max = np.empty((0, 3), dtype=np.float64)
+            n_super = 0
+
+        inv_d = np.where(np.abs(d) > 1e-15, 1.0 / np.where(np.abs(d) > 1e-15, d, 1.0), np.inf)
+        par_d = np.abs(d) <= 1e-15
+        batch_size = 256 if use_bvh else min(n_rays, 256)
+
+        for r_start in range(0, n_rays, batch_size):
+            r_end = min(r_start + batch_size, n_rays)
+            n_b = r_end - r_start
+            ro = origins[r_start:r_end]
+
+            if use_bvh:
+                if n_super > 1:
+                    st1 = (super_min[None, :, :] - ro[:, None, :]) * inv_d[None, None, :]
+                    st2 = (super_max[None, :, :] - ro[:, None, :]) * inv_d[None, None, :]
+                    in_par_s = (ro[:, None, :] >= super_min[None, :, :]) & (ro[:, None, :] <= super_max[None, :, :])
+                    stmin = np.where(par_d[None, None, :], np.where(in_par_s, -np.inf, np.inf), np.minimum(st1, st2))
+                    stmax = np.where(par_d[None, None, :], np.where(in_par_s, np.inf, -np.inf), np.maximum(st1, st2))
+                    s_enter = np.max(stmin, axis=2)
+                    s_exit = np.min(stmax, axis=2)
+                    hit_super = s_exit >= np.maximum(s_enter, 0.0)
+                    hs_r, hs_s = np.nonzero(hit_super)
+                    if len(hs_r) == 0:
+                        continue
+                    s_counts = super_sizes[hs_s]
+                    total_rl = int(s_counts.sum())
+                    if total_rl == 0:
+                        continue
+                    cand_r = np.repeat(hs_r, s_counts)
+                    s_starts_rep = np.repeat(super_bounds[hs_s, 0], s_counts)
+                    s_offsets = np.arange(total_rl, dtype=np.int64) - np.repeat(
+                        np.cumsum(s_counts) - s_counts, s_counts
+                    )
+                    cand_l = s_starts_rep + s_offsets
+
+                    ro_c = ro[cand_r]
+                    lmin_c = leaf_min[cand_l]
+                    lmax_c = leaf_max[cand_l]
+                    lt1 = (lmin_c - ro_c) * inv_d[None, :]
+                    lt2 = (lmax_c - ro_c) * inv_d[None, :]
+                    in_par_l = (ro_c >= lmin_c) & (ro_c <= lmax_c)
+                    ltmin = np.where(par_d[None, :], np.where(in_par_l, -np.inf, np.inf), np.minimum(lt1, lt2))
+                    ltmax = np.where(par_d[None, :], np.where(in_par_l, np.inf, -np.inf), np.maximum(lt1, lt2))
+                    t_enter = np.max(ltmin, axis=1)
+                    t_exit = np.min(ltmax, axis=1)
+                    ok_leaf = t_exit >= np.maximum(t_enter, 0.0)
+                    if not np.any(ok_leaf):
+                        continue
+                    hit_r = cand_r[ok_leaf]
+                    hit_l = cand_l[ok_leaf]
+                else:
+                    lt1 = (leaf_min[None, :, :] - ro[:, None, :]) * inv_d[None, None, :]
+                    lt2 = (leaf_max[None, :, :] - ro[:, None, :]) * inv_d[None, None, :]
+                    in_par_l = (ro[:, None, :] >= leaf_min[None, :, :]) & (ro[:, None, :] <= leaf_max[None, :, :])
+                    ltmin = np.where(par_d[None, None, :], np.where(in_par_l, -np.inf, np.inf), np.minimum(lt1, lt2))
+                    ltmax = np.where(par_d[None, None, :], np.where(in_par_l, np.inf, -np.inf), np.maximum(lt1, lt2))
+                    t_enter = np.max(ltmin, axis=2)
+                    t_exit = np.min(ltmax, axis=2)
+                    hit_r, hit_l = np.nonzero(t_exit >= np.maximum(t_enter, 0.0))
+                    if len(hit_r) == 0:
+                        continue
+                counts = leaf_sizes[hit_l]
+                total_pairs = int(counts.sum())
+                if total_pairs == 0:
+                    continue
+                ray_local = np.repeat(hit_r, counts)
+                starts_rep = np.repeat(leaf_bounds[hit_l, 0], counts)
+                offsets = np.arange(total_pairs, dtype=np.int64) - np.repeat(np.cumsum(counts) - counts, counts)
+                tri_ord = starts_rep + offsets
+            else:
+                ray_local = np.repeat(np.arange(n_b, dtype=np.int64), m_np)
+                tri_ord = np.tile(np.arange(m_np, dtype=np.int64), n_b)
+
+            tvec = ro[ray_local] - v0_o[tri_ord]
+            inv_det_p = inv_det_o[tri_ord]
+            u = np.einsum("ij,ij->i", tvec, pvec_o[tri_ord]) * inv_det_p
+            in_u = (u >= -_BARY_EPS) & (u <= 1.0 + _BARY_EPS)
+            if not np.any(in_u):
+                continue
+            ray_local = ray_local[in_u]
+            tri_ord = tri_ord[in_u]
+            tvec = tvec[in_u]
+            inv_det_p = inv_det_p[in_u]
+            u = u[in_u]
+
+            qvec = np.cross(tvec, e1_o[tri_ord])
+            v_b = np.einsum("ij,ij->i", np.broadcast_to(d[None, :], qvec.shape), qvec) * inv_det_p
+            in_v = (v_b >= -_BARY_EPS) & (u + v_b <= 1.0 + _BARY_EPS)
+            if not np.any(in_v):
+                continue
+            ray_local = ray_local[in_v]
+            tri_ord = tri_ord[in_v]
+            qvec = qvec[in_v]
+            inv_det_p = inv_det_p[in_v]
+
+            t_hit = np.einsum("ij,ij->i", e2_o[tri_ord], qvec) * inv_det_p
+            valid = np.isfinite(t_hit) & (t_hit > t_min)
+            if np.any(valid):
+                hits[r_start + ray_local[valid]] = True
+
+    return hits
 
 
 def _signed_volume_faces(v_rel: np.ndarray, sub_faces: np.ndarray) -> float:
@@ -1893,6 +2099,8 @@ def _single_component_min_wall_thickness(
         f_o = faces[order]
         orig_id_o = order
         leaf_sizes = leaf_bounds[:, 1] - leaf_bounds[:, 0]
+        super_bounds, super_sizes, super_min, super_max = _build_super_boxes(leaf_min, leaf_max, group_size=32)
+        n_super = len(super_sizes)
     else:
         order = np.arange(m, dtype=np.int64)
         leaf_bounds = np.empty((0, 2), dtype=np.int64)
@@ -1905,6 +2113,11 @@ def _single_component_min_wall_thickness(
         f_o = faces
         orig_id_o = order
         leaf_sizes = np.empty(0, dtype=np.int64)
+        super_bounds = np.empty((0, 2), dtype=np.int64)
+        super_sizes = np.empty(0, dtype=np.int64)
+        super_min = np.empty((0, 3), dtype=np.float64)
+        super_max = np.empty((0, 3), dtype=np.float64)
+        n_super = 0
 
     # Combine face-centroid inward rays + vertex-normal inward rays (eliminating angled-dimple blind spot)
     v_norms = _vertex_area_normals(v_rel, faces, cross_2a)
@@ -1929,18 +2142,61 @@ def _single_component_min_wall_thickness(
 
             if use_bvh:
                 inv_d = np.where(np.abs(rd) > 1e-15, 1.0 / np.where(np.abs(rd) > 1e-15, rd, 1.0), np.inf)
-                t1 = (leaf_min[None, :, :] - ro[:, None, :]) * inv_d[:, None, :]
-                t2 = (leaf_max[None, :, :] - ro[:, None, :]) * inv_d[:, None, :]
-                parallel = np.abs(rd)[:, None, :] <= 1e-15
-                inside_par = (ro[:, None, :] >= leaf_min[None, :, :]) & (ro[:, None, :] <= leaf_max[None, :, :])
-                tmin_c = np.where(parallel, np.where(inside_par, -np.inf, np.inf), np.minimum(t1, t2))
-                tmax_c = np.where(parallel, np.where(inside_par, np.inf, -np.inf), np.maximum(t1, t2))
-                t_enter = np.max(tmin_c, axis=2)
-                t_exit = np.min(tmax_c, axis=2)
-                hit_leaf = (t_exit >= np.maximum(t_enter, _RAY_HIT_EPS_MM)) & (t_enter < global_min_t + 1e-6)
-                hit_r, hit_l = np.nonzero(hit_leaf)
-                if len(hit_r) == 0:
-                    continue
+                parallel_r = np.abs(rd) <= 1e-15
+                if n_super > 1:
+                    st1 = (super_min[None, :, :] - ro[:, None, :]) * inv_d[:, None, :]
+                    st2 = (super_max[None, :, :] - ro[:, None, :]) * inv_d[:, None, :]
+                    par_s = parallel_r[:, None, :]
+                    inside_par_s = (ro[:, None, :] >= super_min[None, :, :]) & (ro[:, None, :] <= super_max[None, :, :])
+                    stmin = np.where(par_s, np.where(inside_par_s, -np.inf, np.inf), np.minimum(st1, st2))
+                    stmax = np.where(par_s, np.where(inside_par_s, np.inf, -np.inf), np.maximum(st1, st2))
+                    s_enter = np.max(stmin, axis=2)
+                    s_exit = np.min(stmax, axis=2)
+                    hit_super = (s_exit >= np.maximum(s_enter, _RAY_HIT_EPS_MM)) & (s_enter < global_min_t + 1e-6)
+                    hs_r, hs_s = np.nonzero(hit_super)
+                    if len(hs_r) == 0:
+                        continue
+                    s_counts = super_sizes[hs_s]
+                    total_rl = int(s_counts.sum())
+                    if total_rl == 0:
+                        continue
+                    cand_r = np.repeat(hs_r, s_counts)
+                    s_starts_rep = np.repeat(super_bounds[hs_s, 0], s_counts)
+                    s_offsets = np.arange(total_rl, dtype=np.int64) - np.repeat(
+                        np.cumsum(s_counts) - s_counts, s_counts
+                    )
+                    cand_l = s_starts_rep + s_offsets
+
+                    ro_c = ro[cand_r]
+                    inv_c = inv_d[cand_r]
+                    lmin_c = leaf_min[cand_l]
+                    lmax_c = leaf_max[cand_l]
+                    t1 = (lmin_c - ro_c) * inv_c
+                    t2 = (lmax_c - ro_c) * inv_c
+                    parallel = parallel_r[cand_r]
+                    inside_par = (ro_c >= lmin_c) & (ro_c <= lmax_c)
+                    tmin_c = np.where(parallel, np.where(inside_par, -np.inf, np.inf), np.minimum(t1, t2))
+                    tmax_c = np.where(parallel, np.where(inside_par, np.inf, -np.inf), np.maximum(t1, t2))
+                    t_enter = np.max(tmin_c, axis=1)
+                    t_exit = np.min(tmax_c, axis=1)
+                    ok_leaf = (t_exit >= np.maximum(t_enter, _RAY_HIT_EPS_MM)) & (t_enter < global_min_t + 1e-6)
+                    if not np.any(ok_leaf):
+                        continue
+                    hit_r = cand_r[ok_leaf]
+                    hit_l = cand_l[ok_leaf]
+                else:
+                    t1 = (leaf_min[None, :, :] - ro[:, None, :]) * inv_d[:, None, :]
+                    t2 = (leaf_max[None, :, :] - ro[:, None, :]) * inv_d[:, None, :]
+                    parallel = parallel_r[:, None, :]
+                    inside_par = (ro[:, None, :] >= leaf_min[None, :, :]) & (ro[:, None, :] <= leaf_max[None, :, :])
+                    tmin_c = np.where(parallel, np.where(inside_par, -np.inf, np.inf), np.minimum(t1, t2))
+                    tmax_c = np.where(parallel, np.where(inside_par, np.inf, -np.inf), np.maximum(t1, t2))
+                    t_enter = np.max(tmin_c, axis=2)
+                    t_exit = np.min(tmax_c, axis=2)
+                    hit_leaf = (t_exit >= np.maximum(t_enter, _RAY_HIT_EPS_MM)) & (t_enter < global_min_t + 1e-6)
+                    hit_r, hit_l = np.nonzero(hit_leaf)
+                    if len(hit_r) == 0:
+                        continue
                 counts = leaf_sizes[hit_l]
                 total_pairs = int(counts.sum())
                 if total_pairs == 0:
@@ -2213,12 +2469,15 @@ def _opposing_sheet_min_distance(
     sample_is_vert = np.concatenate(isv_parts)
 
     # Lazy graph structures built only if at least one candidate pair survives Steps 1-4
+    graph_csr: Optional[csr_matrix] = None
+    vert_tree: Optional[cKDTree] = None
     adj: Optional[Dict[int, List[Tuple[int, float]]]] = None
     vert_to_faces: Optional[Dict[int, List[int]]] = None
 
     use_bvh = m > 128
-    leaf_tree: Optional[cKDTree] = None
-    leaf_r_max = 0.0
+    n_samples = len(sample_pts)
+    sl_indptr: Optional[np.ndarray] = None
+    sl_indices: Optional[np.ndarray] = None
     if use_bvh:
         order, leaf_bounds, leaf_min, leaf_max = _build_leaf_clusters(tri_min, tri_max, centroids, leaf_size=64)
         v0_o = v0[order]
@@ -2231,8 +2490,40 @@ def _opposing_sheet_min_distance(
         leaf_sizes = leaf_bounds[:, 1] - leaf_bounds[:, 0]
         leaf_centers = 0.5 * (leaf_min + leaf_max)
         leaf_radii = 0.5 * np.linalg.norm(leaf_max - leaf_min, axis=1)
-        leaf_r_max = float(leaf_radii.max())
-        leaf_tree = cKDTree(leaf_centers)
+        sample_tree = cKDTree(sample_pts)
+        ub2 = upper_bound_mm * upper_bound_mm
+        pair_s_parts: List[np.ndarray] = []
+        pair_l_parts: List[np.ndarray] = []
+        for li in range(len(leaf_centers)):
+            cand_s = sample_tree.query_ball_point(
+                leaf_centers[li],
+                float(upper_bound_mm + leaf_radii[li] + 1e-6),
+                return_sorted=False,
+            )
+            if not cand_s:
+                continue
+            s_idx = np.asarray(cand_s, dtype=np.int64)
+            p_sel = sample_pts[s_idx]
+            dx_l = np.maximum(np.maximum(leaf_min[li] - p_sel, 0.0), p_sel - leaf_max[li])
+            d2_l = np.sum(dx_l * dx_l, axis=1)
+            ok_ub = d2_l < ub2
+            if np.any(ok_ub):
+                s_ok = s_idx[ok_ub]
+                pair_s_parts.append(s_ok)
+                pair_l_parts.append(np.full(len(s_ok), li, dtype=np.int64))
+        if pair_s_parts:
+            all_s = np.concatenate(pair_s_parts)
+            all_l = np.concatenate(pair_l_parts)
+            ord_s = np.argsort(all_s, kind="mergesort")
+            all_s = all_s[ord_s]
+            sl_indices = all_l[ord_s]
+            sl_counts = np.bincount(all_s, minlength=n_samples)
+            sl_indptr = np.empty(n_samples + 1, dtype=np.int64)
+            sl_indptr[0] = 0
+            sl_indptr[1:] = np.cumsum(sl_counts, dtype=np.int64)
+        else:
+            sl_indptr = np.zeros(n_samples + 1, dtype=np.int64)
+            sl_indices = np.empty(0, dtype=np.int64)
     else:
         v0_o = v0
         v1_o = v1
@@ -2247,7 +2538,6 @@ def _opposing_sheet_min_distance(
         leaf_sizes = np.empty(0, dtype=np.int64)
 
     best_d = upper_bound_mm
-    n_samples = len(sample_pts)
     batch_size = 512 if use_bvh else n_samples
 
     with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
@@ -2261,14 +2551,15 @@ def _opposing_sheet_min_distance(
             isv_b = sample_is_vert[s_start:s_end]
             r2 = best_d * best_d
 
-            if use_bvh and leaf_tree is not None:
-                cand_lists = leaf_tree.query_ball_point(p_b, best_d + leaf_r_max + 1e-6)
-                lens = np.fromiter((len(cl) for cl in cand_lists), dtype=np.int64, count=nb_pts)
-                total_pl = int(lens.sum())
+            if use_bvh and sl_indptr is not None and sl_indices is not None:
+                row_start_pos = int(sl_indptr[s_start])
+                row_end_pos = int(sl_indptr[s_end])
+                total_pl = row_end_pos - row_start_pos
                 if total_pl == 0:
                     continue
+                lens = sl_indptr[s_start + 1 : s_end + 1] - sl_indptr[s_start:s_end]
                 hit_p_raw = np.repeat(np.arange(nb_pts, dtype=np.int64), lens)
-                hit_l_raw = np.fromiter((li for cl in cand_lists for li in cl), dtype=np.int64, count=total_pl)
+                hit_l_raw = sl_indices[row_start_pos:row_end_pos]
                 p_sel = p_b[hit_p_raw]
                 dx_l = np.maximum(np.maximum(leaf_min[hit_l_raw] - p_sel, 0.0), p_sel - leaf_max[hit_l_raw])
                 d2_l = np.sum(dx_l * dx_l, axis=1)
@@ -2358,19 +2649,101 @@ def _opposing_sheet_min_distance(
             u_pq = u_pq[ok_dir]
             d_arr = d_arr[ok_dir]
 
-            if adj is None or vert_to_faces is None:
-                adj = {}
-                for ei in range(n_e):
-                    u_i = int(ue_u[ei])
-                    w_i = int(ue_w[ei])
-                    el = float(ue_len[ei])
-                    adj.setdefault(u_i, []).append((w_i, el))
-                    adj.setdefault(w_i, []).append((u_i, el))
+            if graph_csr is None:
+                non_self = ue_u != ue_w
+                gu = ue_u[non_self]
+                gw = ue_w[non_self]
+                gl = np.maximum(ue_len[non_self], np.finfo(np.float64).tiny)
+                n_v_total = len(v_rel)
+                g_rows = np.concatenate((gu, gw))
+                g_cols = np.concatenate((gw, gu))
+                g_data = np.concatenate((gl, gl))
+                graph_csr = csr_matrix((g_data, (g_rows, g_cols)), shape=(n_v_total, n_v_total), dtype=np.float64)
+                if n_v_total > 4096:
+                    vert_tree = cKDTree(v_rel)
+            if vert_to_faces is None and np.any(isv_b[p_local]):
                 vert_to_faces = {}
                 for fi in range(m):
                     vert_to_faces.setdefault(int(faces[fi, 0]), []).append(fi)
                     vert_to_faces.setdefault(int(faces[fi, 1]), []).append(fi)
                     vert_to_faces.setdefault(int(faces[fi, 2]), []).append(fi)
+
+            # In-batch compiled-C csgraph.dijkstra exact detour prefilter (0-ULP equivalent via ±1e-9 tie fallback)
+            n_cand = len(p_local)
+            src_mat = sv_b[p_local]
+            tgt_mat = f_o[tri_ord]
+            valid_src = src_mat >= 0
+            u_srcs = np.unique(src_mat[valid_src])
+            src_local = np.where(
+                valid_src,
+                np.searchsorted(u_srcs, np.where(valid_src, src_mat, u_srcs[0])),
+                -1,
+            )
+            dmax = float(d_arr.max())
+            d_limit = 3.0 * dmax + 2e-9
+            n_u = len(u_srcs)
+            n_v_total = len(v_rel)
+            d_pair = np.full(n_cand, np.inf, dtype=np.float64)
+            chunk_rows = max(1, min(256, 16_000_000 // max(1, n_v_total)))
+
+            for c0 in range(0, n_u, chunk_rows):
+                c1 = min(c0 + chunk_rows, n_u)
+                chunk_u = u_srcs[c0:c1]
+                use_sub = False
+                vr = np.empty(0, dtype=np.int64)
+                if vert_tree is not None:
+                    vr_lists = vert_tree.query_ball_point(
+                        v_rel[chunk_u],
+                        3.0 * dmax + 1e-6,
+                        return_sorted=False,
+                    )
+                    vr_cand = np.unique(np.fromiter((vi for lst in vr_lists for vi in lst), dtype=np.int64))
+                    if len(vr_cand) > 0 and len(vr_cand) < (n_v_total // 2):
+                        vr = vr_cand
+                        use_sub = True
+                if use_sub:
+                    g_sub = graph_csr[vr][:, vr]
+                    sub_srcs = np.searchsorted(vr, chunk_u)
+                    dist_chunk = _csgraph_dijkstra(g_sub, directed=False, indices=sub_srcs, limit=d_limit)
+                else:
+                    dist_chunk = _csgraph_dijkstra(graph_csr, directed=False, indices=chunk_u, limit=d_limit)
+                if dist_chunk.ndim == 1:
+                    dist_chunk = dist_chunk[None, :]
+                for slot in range(3):
+                    sl = src_local[:, slot]
+                    in_chunk = (sl >= c0) & (sl < c1)
+                    if not np.any(in_chunk):
+                        continue
+                    ci = np.flatnonzero(in_chunk)
+                    r_idx = sl[ci] - c0
+                    if use_sub:
+                        t0_c = tgt_mat[ci, 0]
+                        t1_c = tgt_mat[ci, 1]
+                        t2_c = tgt_mat[ci, 2]
+                        n_vr = len(vr)
+                        p0 = np.searchsorted(vr, t0_c)
+                        p0c = np.minimum(p0, n_vr - 1)
+                        in0 = (p0 < n_vr) & (vr[p0c] == t0_c)
+                        d0 = np.where(in0, dist_chunk[r_idx, np.where(in0, p0c, 0)], np.inf)
+                        p1 = np.searchsorted(vr, t1_c)
+                        p1c = np.minimum(p1, n_vr - 1)
+                        in1 = (p1 < n_vr) & (vr[p1c] == t1_c)
+                        d1 = np.where(in1, dist_chunk[r_idx, np.where(in1, p1c, 0)], np.inf)
+                        p2 = np.searchsorted(vr, t2_c)
+                        p2c = np.minimum(p2, n_vr - 1)
+                        in2 = (p2 < n_vr) & (vr[p2c] == t2_c)
+                        d2 = np.where(in2, dist_chunk[r_idx, np.where(in2, p2c, 0)], np.inf)
+                    else:
+                        d0 = dist_chunk[r_idx, tgt_mat[ci, 0]]
+                        d1 = dist_chunk[r_idx, tgt_mat[ci, 1]]
+                        d2 = dist_chunk[r_idx, tgt_mat[ci, 2]]
+                    d_slot = np.minimum(np.minimum(d0, d1), d2)
+                    d_pair[ci] = np.minimum(d_pair[ci], d_slot)
+
+            cutoff_arr = 3.0 * d_arr
+            detour_reject = d_pair <= cutoff_arr - 1e-9
+            detour_keep = d_pair > cutoff_arr + 1e-9
+            detour_tie = ~(detour_reject | detour_keep)
 
             # 5. Sort surviving pairs ascending by d and stop immediately at the first confirmed opposing sheet
             order_c = np.argsort(d_arr)
@@ -2389,11 +2762,22 @@ def _opposing_sheet_min_distance(
                         for fi_inc in vert_to_faces[vid]
                     ):
                         continue
-                src_v_tuple = tuple(int(v_i) for v_i in sv_b[pl] if int(v_i) >= 0)
-                tgt_v_tuple = (int(f_o[to, 0]), int(f_o[to, 1]), int(f_o[to, 2]))
                 # Reject local convex ridges / same-sheet creases where shortest surface path <= 3.0 * d
-                if _surface_within_detour_cutoff(src_v_tuple, tgt_v_tuple, v_rel, adj, 3.0 * d_val):
+                if detour_reject[idx_c]:
                     continue
+                if detour_tie[idx_c]:
+                    if adj is None:
+                        adj = {}
+                        for ei in range(n_e):
+                            u_i = int(ue_u[ei])
+                            w_i = int(ue_w[ei])
+                            el = float(ue_len[ei])
+                            adj.setdefault(u_i, []).append((w_i, el))
+                            adj.setdefault(w_i, []).append((u_i, el))
+                    src_v_tuple = tuple(int(v_i) for v_i in sv_b[pl] if int(v_i) >= 0)
+                    tgt_v_tuple = (int(f_o[to, 0]), int(f_o[to, 1]), int(f_o[to, 2]))
+                    if _surface_within_detour_cutoff(src_v_tuple, tgt_v_tuple, v_rel, adj, 3.0 * d_val):
+                        continue
                 p_pt = p_pair[idx_c]
                 q_pt = q_pair[idx_c]
                 mid_pt = 0.5 * (p_pt + q_pt)
@@ -3314,6 +3698,13 @@ def evaluate_hollow_print_readiness(
     raw_cand = np.flatnonzero(
         outer_mask & (down_align >= _BASE_PATCH_COS_MIN) & (face_cent_h <= h_min_model + 0.5 * model_height + 1e-9)
     )
+    down_hit_by_face = np.zeros(len(f), dtype=bool)
+    if len(raw_cand) > 0:
+        elev_cand_idx = raw_cand[face_cent_h[raw_cand] > h_min_model + 1e-3]
+        if len(elev_cand_idx) > 0:
+            down_hit_by_face[elev_cand_idx] = _rays_hit_mesh_any_bvh(
+                centroids[elev_cand_idx], -n_hat, v_rel, f_outer, t_min=_RAY_HIT_EPS_MM, leaf_pad=1e-6
+            )
     check_interior_ceilings = is_hollow and (f_inner is None or outer_has_self_cavity)
     if not check_interior_ceilings:
         kept_solid: List[int] = []
@@ -3322,7 +3713,7 @@ def evaluate_hollow_print_readiness(
             if float(face_cent_h[fi]) <= h_min_model + 1e-3:
                 kept_solid.append(fi)
                 continue
-            if _ray_hits_mesh_all(centroids[fi], -n_hat, v_rel, f_outer, n_outer):
+            if down_hit_by_face[fi]:
                 continue
             kept_solid.append(fi)
         base_cand = np.asarray(kept_solid, dtype=np.int64)
@@ -3388,7 +3779,7 @@ def evaluate_hollow_print_readiness(
                     if float(face_cent_h[fi]) <= h_min_model + 1e-3:
                         kept.append(fi)
                         continue
-                    if _ray_hits_mesh_all(centroids[fi], -n_hat, v_rel, f_outer, n_outer):
+                    if down_hit_by_face[fi]:
                         continue
                     kept.append(fi)
         base_cand = np.asarray(kept, dtype=np.int64)
