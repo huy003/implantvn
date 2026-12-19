@@ -38,7 +38,7 @@ namespace {
 constexpr uint32_t kLeafSize = 4;
 constexpr double kEps = std::numeric_limits<double>::epsilon();
 constexpr double kCrossRoundoff = 64.0 * kEps;
-constexpr double kNormalErrFactor = 4.0 * kEps;
+constexpr double kNormalErrFactor = 8.0 * kEps;
 constexpr double kMaxNormalCond2 = 1024.0;
 constexpr double kFastHRelTol = 1e-13;
 constexpr double kFastHRelTol2 = kFastHRelTol * kFastHRelTol;
@@ -267,6 +267,19 @@ inline double vec2_max_abs_hi(const Vec2& v) noexcept {
 
 inline double vec2_norm(const Vec2& v) noexcept {
     return safe_vec_norm(v.x.hi, v.y.hi, v.z.hi);
+}
+
+inline bool rescale_vec2_unit(Vec2& v, int& shift_exp) noexcept {
+    const double s = vec2_max_abs_hi(v);
+    if (!(s > 0.0) || !std::isfinite(s)) {
+        return false;
+    }
+    const int e = -std::ilogb(s);
+    if (e != 0) {
+        scale_vec2(v, e);
+    }
+    shift_exp = e;
+    return true;
 }
 
 template <size_t Cap>
@@ -531,47 +544,75 @@ inline double exact_segment_dist_two(
     const Vec2& ep,
     const Vec2& se
 ) noexcept {
-    bool underflow = false;
-    bool overflow = false;
-    const Exp<32> d_start = exact_dot_two(sp, se, underflow, overflow);
-    if (!overflow && d_start.sign() <= 0) {
-        return vec2_norm(sp);
+    const double seg_scale = std::max(
+        vec2_max_abs_hi(sp),
+        std::max(vec2_max_abs_hi(ep), vec2_max_abs_hi(se))
+    );
+    if (!(seg_scale > 0.0) || !std::isfinite(seg_scale)) {
+        return 0.0;
     }
-    const Exp<32> d_end = exact_dot_two(ep, se, underflow, overflow);
-    if (!overflow && d_end.sign() >= 0) {
-        return vec2_norm(ep);
+    Vec2 sp_s = sp;
+    Vec2 ep_s = ep;
+    Vec2 se_s = se;
+    int e_seg = 0;
+    if (seg_scale < 0.5 || seg_scale > 2.0) {
+        e_seg = -std::ilogb(seg_scale);
+        scale_vec2(sp_s, e_seg);
+        scale_vec2(ep_s, e_seg);
+        scale_vec2(se_s, e_seg);
     }
-    const double se_norm = vec2_norm(se);
+
+    bool start_uf = false;
+    bool start_of = false;
+    const Exp<32> d_start = exact_dot_two(sp_s, se_s, start_uf, start_of);
+    if (!start_of && d_start.sign() <= 0) {
+        return std::scalbn(vec2_norm(sp_s), -e_seg);
+    }
+    bool end_uf = false;
+    bool end_of = false;
+    const Exp<32> d_end = exact_dot_two(ep_s, se_s, end_uf, end_of);
+    if (!end_of && d_end.sign() >= 0) {
+        return std::scalbn(vec2_norm(ep_s), -e_seg);
+    }
+    const double se_norm = vec2_norm(se_s);
     if (!(se_norm > 0.0) || !std::isfinite(se_norm)) {
-        return vec2_norm(sp);
+        return std::scalbn(vec2_norm(sp_s), -e_seg);
     }
+
+    bool cross_uf = false;
+    bool cross_of = false;
     Exp<16> cx, cy, cz;
-    exact_cross_two(sp, se, cx, cy, cz, underflow, overflow);
+    exact_cross_two(sp_s, se_s, cx, cy, cz, cross_uf, cross_of);
     double cfx = 0.0, cfy = 0.0, cfz = 0.0;
     int e_c = 0;
-    if (!overflow && exact_rescale_vec_exp16(cx, cy, cz, cfx, cfy, cfz, e_c, overflow)) {
-        if (!(underflow && e_c >= 930)) {
+    if (!cross_of && exact_rescale_vec_exp16(cx, cy, cz, cfx, cfy, cfz, e_c, cross_of)) {
+        if (!(cross_uf && e_c >= 930)) {
             const double d_line = std::scalbn(safe_vec_norm(cfx, cfy, cfz) / se_norm, -e_c);
             if (std::isfinite(d_line)) {
-                return d_line;
+                return std::scalbn(d_line, -e_seg);
             }
         }
-    } else if (!overflow) {
+    } else if (!cross_of) {
         // Exact collinear point strictly inside segment [start, end].
-        return underflow ? std::min(vec2_norm(sp), vec2_norm(ep)) : 0.0;
+        const double d_col = cross_uf ? std::min(vec2_norm(sp_s), vec2_norm(ep_s)) : 0.0;
+        return std::scalbn(d_col, -e_seg);
     }
-    const double d_ab2 = dot3(se.x.hi, se.y.hi, se.z.hi, se.x.hi, se.y.hi, se.z.hi);
-    const double num = dot3(sp.x.hi, sp.y.hi, sp.z.hi, se.x.hi, se.y.hi, se.z.hi);
-    if (!(d_ab2 > 0.0) || !std::isfinite(d_ab2)) {
-        return vec2_norm(sp);
+
+    const double sx = se_s.x.hi / se_norm;
+    const double sy = se_s.y.hi / se_norm;
+    const double sz = se_s.z.hi / se_norm;
+    double t_len = dot3(sp_s.x.hi, sp_s.y.hi, sp_s.z.hi, sx, sy, sz);
+    if (!(t_len > 0.0)) {
+        t_len = 0.0;
+    } else if (t_len > se_norm) {
+        t_len = se_norm;
     }
-    double t = num / d_ab2;
-    if (!(t > 0.0)) {
-        t = 0.0;
-    } else if (t > 1.0) {
-        t = 1.0;
-    }
-    return safe_vec_norm(sp.x.hi - se.x.hi * t, sp.y.hi - se.y.hi * t, sp.z.hi - se.z.hi * t);
+    const double d_fb = safe_vec_norm(
+        sp_s.x.hi - sx * t_len,
+        sp_s.y.hi - sy * t_len,
+        sp_s.z.hi - sz * t_len
+    );
+    return std::scalbn(d_fb, -e_seg);
 }
 
 inline double exact_min_edge_dist_two(
@@ -590,10 +631,17 @@ inline bool exact_edge_halfspace_positive(
     const Vec2& delta,
     double nfx, double nfy, double nfz
 ) noexcept {
+    Vec2 edge_s = edge;
+    Vec2 delta_s = delta;
+    int e_edge = 0;
+    int e_delta = 0;
+    if (!rescale_vec2_unit(edge_s, e_edge) || !rescale_vec2_unit(delta_s, e_delta)) {
+        return false;
+    }
     bool underflow = false;
     bool overflow = false;
     Exp<16> cx, cy, cz;
-    exact_cross_two(edge, delta, cx, cy, cz, underflow, overflow);
+    exact_cross_two(edge_s, delta_s, cx, cy, cz, underflow, overflow);
     double cfx = 0.0, cfy = 0.0, cfz = 0.0;
     int e_c = 0;
     if (overflow || !exact_rescale_vec_exp16(cx, cy, cz, cfx, cfy, cfz, e_c, overflow)) {
@@ -664,26 +712,36 @@ inline double point_triangle_dist_exact(
     const double d_edges = exact_min_edge_dist_two(ap, bp, cp, ab, bc, ac);
     double d_best = d_edges;
 
-    bool underflow = false;
-    bool overflow = false;
-    Exp<16> nx, ny, nz;
-    exact_cross_two(ab, ac, nx, ny, nz, underflow, overflow);
-    double nfx = 0.0, nfy = 0.0, nfz = 0.0;
-    int e_n = 0;
-    if (!overflow && exact_rescale_vec_exp16(nx, ny, nz, nfx, nfy, nfz, e_n, overflow) &&
-        !(underflow && e_n >= 930)) {
-        const bool vc_pos = exact_edge_halfspace_positive(ab, ap, nfx, nfy, nfz);
-        const bool vb_pos = exact_edge_halfspace_positive(ap, ac, nfx, nfy, nfz);
-        const bool va_pos = exact_edge_halfspace_positive(bc, bp, nfx, nfy, nfz);
-        if (va_pos && vb_pos && vc_pos) {
-            bool dot_uf = false;
-            bool dot_of = false;
-            const Exp<192> ap_dot_n = exact_dot_two_exp16(ap, nx, ny, nz, dot_uf, dot_of);
-            if (!dot_of && !(dot_uf && e_n >= 930)) {
-                const double n_norm = safe_vec_norm(nfx, nfy, nfz);
-                const double h = std::abs(ap_dot_n.approx()) / n_norm;
-                if (std::isfinite(h) && h < d_best) {
-                    d_best = h;
+    Vec2 ab_n = ab;
+    Vec2 ac_n = ac;
+    int e_ab = 0;
+    int e_ac = 0;
+    if (rescale_vec2_unit(ab_n, e_ab) && rescale_vec2_unit(ac_n, e_ac)) {
+        bool underflow = false;
+        bool overflow = false;
+        Exp<16> nx, ny, nz;
+        exact_cross_two(ab_n, ac_n, nx, ny, nz, underflow, overflow);
+        double nfx = 0.0, nfy = 0.0, nfz = 0.0;
+        int e_n = 0;
+        if (!overflow && exact_rescale_vec_exp16(nx, ny, nz, nfx, nfy, nfz, e_n, overflow) &&
+            !(underflow && e_n >= 930)) {
+            const bool vc_pos = exact_edge_halfspace_positive(ab, ap, nfx, nfy, nfz);
+            const bool vb_pos = exact_edge_halfspace_positive(ap, ac, nfx, nfy, nfz);
+            const bool va_pos = exact_edge_halfspace_positive(bc, bp, nfx, nfy, nfz);
+            if (va_pos && vb_pos && vc_pos) {
+                Vec2 ap_n = ap;
+                int e_ap = 0;
+                if (rescale_vec2_unit(ap_n, e_ap)) {
+                    bool dot_uf = false;
+                    bool dot_of = false;
+                    const Exp<192> ap_dot_n = exact_dot_two_exp16(ap_n, nx, ny, nz, dot_uf, dot_of);
+                    if (!dot_of && !(dot_uf && e_n >= 930)) {
+                        const double n_norm = safe_vec_norm(nfx, nfy, nfz);
+                        const double h = std::scalbn(std::abs(ap_dot_n.approx()) / n_norm, -e_ap);
+                        if (std::isfinite(h) && h < d_best) {
+                            d_best = h;
+                        }
+                    }
                 }
             }
         }
@@ -781,7 +839,8 @@ inline double point_triangle_dist_sq(
     const double d4 = dot3(acx, acy, acz, bpx, bpy, bpz);
     const double vc = d1 * d4 - d3 * d2;
     const double err_vc = kCrossRoundoff * max_edge2 * std::max(ap2, bp2);
-    if (!std::isfinite(vc) || !std::isfinite(err_vc) || std::abs(vc) <= err_vc) {
+    if (!std::isfinite(vc) || !std::isfinite(err_vc) ||
+        !(err_vc > std::numeric_limits<double>::min()) || std::abs(vc) <= err_vc) {
         const double d = point_triangle_dist_exact(px, py, pz, tri);
         return d * d;
     }
@@ -797,7 +856,8 @@ inline double point_triangle_dist_sq(
     const double d5 = dot3(abx, aby, abz, cpx, cpy, cpz);
     const double vb = d5 * d2 - d1 * d6;
     const double err_vb = kCrossRoundoff * max_edge2 * std::max(ap2, cp2);
-    if (!std::isfinite(vb) || !std::isfinite(err_vb) || std::abs(vb) <= err_vb) {
+    if (!std::isfinite(vb) || !std::isfinite(err_vb) ||
+        !(err_vb > std::numeric_limits<double>::min()) || std::abs(vb) <= err_vb) {
         const double d = point_triangle_dist_exact(px, py, pz, tri);
         return d * d;
     }
@@ -812,7 +872,8 @@ inline double point_triangle_dist_sq(
 
     const double va = d3 * d6 - d5 * d4;
     const double err_va = kCrossRoundoff * max_edge2 * std::max(bp2, cp2);
-    if (!std::isfinite(va) || !std::isfinite(err_va) || std::abs(va) <= err_va) {
+    if (!std::isfinite(va) || !std::isfinite(err_va) ||
+        !(err_va > std::numeric_limits<double>::min()) || std::abs(va) <= err_va) {
         const double d = point_triangle_dist_exact(px, py, pz, tri);
         return d * d;
     }

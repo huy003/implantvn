@@ -928,13 +928,36 @@ def test_codex_sliver_counterexample_and_extreme_aspect_se3(bvh_lib_path: Path) 
             f"Codex sweep k={k}: cpp={cpp_k!r} exact={ex_k!r}"
         )
 
-    # 2. Extreme-scale slivers (1e300 in-plane & off-plane, L=1500 aspect=1e15, tiny BC).
+    # 2. Extreme-scale slivers, tiny edges, and interior halfspaces (1e60..1e307).
     extreme_cases = [
         ("huge_sliver_inplane", [[0.0, 0.0, 0.0], [1e300, 0.0, 0.0], [0.5e300, 1.0, 0.0]], [0.25e300, 0.25, 0.0], 1e308),
         ("huge_sliver_offplane", [[0.0, 0.0, 0.0], [1e300, 0.0, 0.0], [0.5e300, 1.0, 0.0]], [0.25e300, 0.25, 5.0], 1e308),
         ("huge_L1500_aspect_1e15", [[0.0, 0.0, 0.0], [1500.0, 0.0, 0.0], [750.0, 1.5e-12, 0.0]], [375.0, 3.75e-13, 0.0], 100.0),
         ("tiny_BC_L1000", [[0.0, 0.0, 0.0], [1000.0, 0.0, 0.0], [1000.0, 1e-14, 0.0]], [500.0, 0.25e-14, 0.0], 100.0),
         ("mixed_1e-295_off", [[1e-295, 0.0, 0.0], [1.0, 0.0, 0.0], [0.5, 1.0, 0.0]], [0.25, 0.25, 1.0], 10.0),
+        # Regression: exact_segment_dist_two local rescaling (previously +50 mm fail-open).
+        ("edge_BC_1e200_on", [[0.0, 0.0, 0.0], [1e200, 0.0, 0.0], [1e200, 100.0, 0.0]], [1e200, 50.0, 0.0], 1e205),
+        ("edge_BC_1e200_off1", [[0.0, 0.0, 0.0], [1e200, 0.0, 0.0], [1e200, 100.0, 0.0]], [1e200, 50.0, 1.0], 1e205),
+        ("edge_BC_1e150_tiny", [[0.0, 0.0, 0.0], [1e150, 0.0, 0.0], [1e150, 1e-10, 0.0]], [1e150, 0.5e-10, 0.0], 1e155),
+        ("edge_BC_1e60_safe", [[0.0, 0.0, 0.0], [1e60, 0.0, 0.0], [1e60, 1e-90, 0.0]], [1e60, 0.5e-90, 0.0], 100.0),
+        ("edge_BC_1e307_tiny", [[-1e307, 0.0, 0.0], [1e307, 0.0, 0.0], [1e307, 1e-10, 0.0]], [1e307, 0.5e-10, 0.0], 1e308),
+        # Regression: exact_edge_halfspace_positive + normal independent rescaling (previously +50 mm fail-open).
+        ("interior_1e200_BC_z0", [[1e200, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 100.0, 0.0]], [1.0, 50.0, 0.0], 1e205),
+        ("interior_1e200_BC_z5", [[1e200, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 100.0, 0.0]], [1.0, 50.0, 5.0], 1e205),
+        ("interior_1e300_smallC_z0", [[0.0, 0.0, 0.0], [1e300, 0.0, 0.0], [0.0, 1.0, 0.0]], [1.0, 0.5, 0.0], 1e308),
+        ("interior_1e300_smallC_z5", [[0.0, 0.0, 0.0], [1e300, 0.0, 0.0], [0.0, 1.0, 0.0]], [1.0, 0.5, 5.0], 1e308),
+        ("interior_1e308_AC_z0", [[0.0, 0.0, 0.0], [1e308, 0.0, 0.0], [0.0, 100.0, 0.0]], [1.0, 50.0, 0.0], 1e308),
+        ("interior_1e308_AC_z5", [[0.0, 0.0, 0.0], [1e308, 0.0, 0.0], [0.0, 100.0, 0.0]], [1.0, 50.0, 5.0], 1e308),
+        # Regression: Codex literal float64 coordinates [1.7, 1.1, 1.2].
+        ("codex_literal", [
+            [0.0, 0.0, 0.0],
+            [1.7, 1.1, 1.2],
+            [1.7 / 2.0 + math.ldexp(1.0, -44), 1.1 / 2.0 - 2.0 * math.ldexp(1.0, -44), 1.2 / 2.0 + math.ldexp(1.0, -44)],
+        ], [
+            (1.7 + 1.7 / 2.0 + math.ldexp(1.0, -44)) / 4.0,
+            (1.1 + 1.1 / 2.0 - 2.0 * math.ldexp(1.0, -44)) / 4.0,
+            (1.2 + 1.2 / 2.0 + math.ldexp(1.0, -44)) / 4.0,
+        ], 1e6),
     ]
     for name, tri_list, pt_list, md in extreme_cases:
         tri_e = np.asarray(tri_list, dtype=np.float64)
@@ -945,36 +968,56 @@ def test_codex_sliver_counterexample_and_extreme_aspect_se3(bvh_lib_path: Path) 
             f"Extreme sliver {name}: cpp={cpp_e!r} exact={ex_e!r}"
         )
 
-    # 3. 500 randomized extreme-aspect slivers (aspect 1e6..1e15) at +/-1500 mm SE(3) offsets.
+    # 3. 1,000 randomized adversarial triangles (aspect 1e4..1e15, needle, obtuse,
+    #    collinear, collapsed, boundary, interior, exterior) at +/-1500 mm SE(3) offsets.
     rng = np.random.default_rng(20261219)
     worst_abs = 0.0
     worst_over = 0.0
     worst_cpp_vs_py_valid = 0.0
     py_bad_count = 0
-    for i in range(500):
+    for i in range(1000):
         rot = _random_rotation_matrix(rng)
         shift = rng.uniform(-1500.0, 1500.0, size=(3,))
         length = 10.0 ** float(rng.uniform(-1.0, 2.0))
-        aspect = 10.0 ** float(rng.uniform(6.0, 15.0))
+        aspect = 10.0 ** float(rng.uniform(4.0, 15.0))
         height = length / aspect
-        skew = float(rng.uniform(-0.5, 1.5))  # covers both acute and obtuse slivers
+        kind = i % 6
         a0 = np.array([0.0, 0.0, 0.0], dtype=np.float64)
-        b0 = np.array([length, 0.0, 0.0], dtype=np.float64)
-        c0 = np.array([skew * length, height, 0.0], dtype=np.float64)
-        mode = i % 4
-        if mode == 0:
+        if kind in (0, 1):  # acute/obtuse sliver
+            skew = float(rng.uniform(-0.8, 1.8))
+            b0 = np.array([length, 0.0, 0.0], dtype=np.float64)
+            c0 = np.array([skew * length, height, 0.0], dtype=np.float64)
+        elif kind == 2:  # needle triangle (long edges, tiny BC)
+            ang = 1.0 / aspect
+            b0 = np.array([length, 0.0, 0.0], dtype=np.float64)
+            c0 = np.array([length * math.cos(ang), length * math.sin(ang), 0.0], dtype=np.float64)
+        elif kind == 3:  # extreme obtuse (~180 deg)
+            b0 = np.array([0.49 * length, 0.0, 0.0], dtype=np.float64)
+            c0 = np.array([length, height, 0.0], dtype=np.float64)
+        elif kind == 4:  # strictly collinear
+            b0 = np.array([length, 0.0, 0.0], dtype=np.float64)
+            c0 = np.array([float(rng.uniform(-0.5, 1.5)) * length, 0.0, 0.0], dtype=np.float64)
+        else:  # collapsed edge or collapsed point
+            b0 = np.array([0.0, 0.0, 0.0], dtype=np.float64)
+            c0 = np.array([0.0, 0.0, 0.0], dtype=np.float64) if (i % 12 == 5) else np.array([length, 0.0, 0.0], dtype=np.float64)
+
+        mode = i % 5
+        if mode == 0:  # interior
             u = float(rng.uniform(0.1, 0.7))
             v = float(rng.uniform(0.1, 0.9 - u))
             p0 = (1.0 - u - v) * a0 + u * b0 + v * c0
-        elif mode == 1:
+        elif mode == 1:  # off-plane above interior
             u = float(rng.uniform(0.1, 0.7))
             v = float(rng.uniform(0.1, 0.9 - u))
             p0 = (1.0 - u - v) * a0 + u * b0 + v * c0 + np.array([0.0, 0.0, 10.0 ** float(rng.uniform(-14.0, 1.0))])
-        elif mode == 2:
+        elif mode == 2:  # slightly exterior perpendicular to AB
             p0 = np.array([float(rng.uniform(0.1, 0.9)) * length, -(10.0 ** float(rng.uniform(-14.0, 0.0))), 0.0])
-        else:
-            t = float(rng.uniform(0.05, 0.95))
+        elif mode == 3:  # exact edge boundary
+            t = float(rng.uniform(0.0, 1.0))
             p0 = (1.0 - t) * a0 + t * b0
+        else:  # exact vertex or exterior offset
+            p0 = c0.copy() if (i % 10 == 4) else (b0 + np.array([0.0, 10.0 ** float(rng.uniform(-10.0, 1.0)), 0.0]))
+
         tri_s = np.vstack([a0, b0, c0]) @ rot.T + shift
         pt_s = p0 @ rot.T + shift
         ex_s = _exact_fraction_point_tri_distance(pt_s, tri_s[0], tri_s[1], tri_s[2])
@@ -986,7 +1029,7 @@ def test_codex_sliver_counterexample_and_extreme_aspect_se3(bvh_lib_path: Path) 
         worst_abs = max(worst_abs, err_ex)
         worst_over = max(worst_over, over_ex)
         assert cpp_s <= ex_s + 1e-13 and err_ex <= 1e-13, (
-            f"sliver[{i}] mode={mode} L={length:.3f} aspect={aspect:.2e} skew={skew:.2f}: "
+            f"sliver[{i}] kind={kind} mode={mode} L={length:.3f} aspect={aspect:.2e}: "
             f"cpp={cpp_s!r} exact={ex_s!r} diff={over_ex:+.3e}"
         )
         # Note: pure-Python ivn/mesh_offset.py uses uncompensated np.cross and itself
@@ -1002,7 +1045,7 @@ def test_codex_sliver_counterexample_and_extreme_aspect_se3(bvh_lib_path: Path) 
             py_bad_count += 1
 
     print(
-        f"\n[HOTFIX-CPP-BVH-SLIVER] 500 extreme SE(3) slivers: "
+        f"\n[HOTFIX-CPP-BVH-SLIVER] 1000 adversarial SE(3) triangles: "
         f"worst_abs={worst_abs:.3e}, worst_over={worst_over:.3e}, "
         f"worst_cpp_vs_py_accurate={worst_cpp_vs_py_valid:.3e}, "
         f"python_cross_cancel_cases={py_bad_count}"
