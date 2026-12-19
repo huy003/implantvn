@@ -176,25 +176,141 @@ def _check_input(V: Any, F: Any) -> Tuple[np.ndarray, np.ndarray]:
     return v, f
 
 
+_INT32_MAX = 0x7FFFFFFF
+_MAX_PACK_NV = 3_037_000_499  # floor(sqrt(2^63 - 1)): a * nv + b fits signed int64
+
+
+def _used_vertices(f: np.ndarray, nv: int) -> np.ndarray:
+    """Sorted unique vertex indices referenced by ``f`` (exact match to ``np.unique(f)`` for ``0 <= f < nv``)."""
+    if f.size == 0 or nv <= 0:
+        return np.empty(0, dtype=np.int64)
+    mask = np.zeros(nv, dtype=bool)
+    mask[f.ravel()] = True
+    return np.flatnonzero(mask)
+
+
+def _count_used_vertices(f: np.ndarray, nv: int) -> int:
+    if f.size == 0 or nv <= 0:
+        return 0
+    mask = np.zeros(nv, dtype=bool)
+    mask[f.ravel()] = True
+    return int(mask.sum())
+
+
+def _isin_sorted(query: np.ndarray, sorted_vals: np.ndarray) -> np.ndarray:
+    if query.size == 0 or sorted_vals.size == 0:
+        return np.zeros(query.shape, dtype=bool)
+    pos = np.searchsorted(sorted_vals, query)
+    idx = np.minimum(pos, sorted_vals.size - 1)
+    return (pos < sorted_vals.size) & (sorted_vals[idx] == query)
+
+
+def _count_unique_int64(arr: np.ndarray) -> int:
+    if arr.size == 0:
+        return 0
+    s = np.sort(arr.ravel())
+    return int(1 + np.count_nonzero(s[1:] != s[:-1]))
+
+
+def _has_duplicate_directed_edges(f: np.ndarray, nv: int) -> bool:
+    """Exact duplicate check for directed edges ``(f0,f1), (f1,f2), (f2,f0)`` without ``_unique_hash``."""
+    nf = int(f.shape[0])
+    if nf == 0:
+        return False
+    m = 3 * nf
+    in_range = nv > 0 and int(f.min()) >= 0 and int(f.max()) < nv
+    if in_range and nv < _INT32_MAX and m <= _INT32_MAX and nv <= max(65536, 4 * m):
+        try:
+            from scipy.sparse import csr_matrix
+            u = np.empty(m, dtype=np.int32)
+            v = np.empty(m, dtype=np.int32)
+            u[:nf], v[:nf] = f[:, 0], f[:, 1]
+            u[nf:2 * nf], v[nf:2 * nf] = f[:, 1], f[:, 2]
+            u[2 * nf:], v[2 * nf:] = f[:, 2], f[:, 0]
+            mat = csr_matrix((np.ones(m, dtype=np.int32), (u, v)), shape=(nv, nv))
+            return bool(mat.nnz != m)
+        except Exception:  # noqa: BLE001 - fall back to pure NumPy sort
+            pass
+    if in_range and nv <= _MAX_PACK_NV:
+        ks = np.sort(_dir_edges(f, nv))
+        return bool(np.any(ks[1:] == ks[:-1]))
+    u = np.concatenate([f[:, 0], f[:, 1], f[:, 2]])
+    v = np.concatenate([f[:, 1], f[:, 2], f[:, 0]])
+    order = np.lexsort((v, u))
+    us, vs = u[order], v[order]
+    return bool(np.any((us[1:] == us[:-1]) & (vs[1:] == vs[:-1])))
+
+
 def _weld_exact(v: np.ndarray, f: np.ndarray) -> Tuple[np.ndarray, np.ndarray, int]:
     """Gộp đỉnh trùng TỌA ĐỘ TUYỆT ĐỐI (không có dung sai) rồi bỏ mặt suy biến đỉnh lặp (cặp mặt sliver do đỉnh
     đôi trong file quét). Lỗ do bỏ mặt được vá bởi bước vá lỗ thường."""
+    n = int(v.shape[0])
+    if n > 0 and v.ndim == 2 and v.shape[1] == 3 and v.dtype == np.float64 and not np.any(np.isnan(v)):
+        # Normalize -0.0 -> +0.0 only for comparison keys so -0.0 == +0.0,
+        # and tie-break by original row index so the first occurrence's sign bits are kept.
+        v2 = np.where(v == 0.0, 0.0, v)
+        order = np.argsort(v2[:, 0])
+        xs = v2[order, 0]
+        ties = np.flatnonzero(xs[1:] == xs[:-1])
+        if ties.size:
+            tmask = np.zeros(n, dtype=bool)
+            tmask[ties] = True
+            tmask[ties + 1] = True
+            t_idx = np.flatnonzero(tmask)
+            brk = np.diff(t_idx) > 1
+            starts = t_idx[np.concatenate(([True], brk))]
+            ends = t_idx[np.concatenate((brk, [True]))] + 1
+            for s0, s1 in zip(starts.tolist(), ends.tolist()):
+                sub = order[s0:s1]
+                # Include v2[sub, 0] in case adjacent equal-x runs share tmask; sub breaks exact ties stably.
+                sub_o = np.lexsort((sub, v2[sub, 2], v2[sub, 1], v2[sub, 0]))
+                order[s0:s1] = sub[sub_o]
+        s = v2[order]
+        diff = np.empty(n, dtype=bool)
+        diff[0] = True
+        diff[1:] = (s[1:, 0] != s[:-1, 0]) | (s[1:, 1] != s[:-1, 1]) | (s[1:, 2] != s[:-1, 2])
+        if np.all(diff):
+            bad = (f[:, 0] == f[:, 1]) | (f[:, 1] == f[:, 2]) | (f[:, 0] == f[:, 2])
+            n_bad = int(bad.sum())
+            if n_bad == 0:
+                return v, f, 0
+            return v, np.ascontiguousarray(f[~bad]), n_bad
+        u = np.ascontiguousarray(v[order[diff]])
+        inv = np.empty(n, dtype=np.int64)
+        inv[order] = np.cumsum(diff) - 1
+        w = inv[f]
+        bad = (w[:, 0] == w[:, 1]) | (w[:, 1] == w[:, 2]) | (w[:, 0] == w[:, 2])
+        n_bad = int(bad.sum())
+        return u, np.ascontiguousarray(w[~bad]), n_bad
     u, inv = np.unique(v, axis=0, return_inverse=True)
     inv = np.asarray(inv).reshape(-1)
     if u.shape[0] == v.shape[0]:
-        w = f
-    else:
-        w = inv[f]
+        bad = (f[:, 0] == f[:, 1]) | (f[:, 1] == f[:, 2]) | (f[:, 0] == f[:, 2])
+        n_bad = int(bad.sum())
+        if n_bad == 0:
+            return v, f, 0
+        return v, np.ascontiguousarray(f[~bad]), n_bad
+    if v.dtype.kind == "f" and np.any((v == 0.0) & np.signbit(v)):
+        # Keep the first occurrence's sign bits deterministically across NumPy versions.
+        _, first_occ = np.unique(inv, return_index=True)
+        u = np.ascontiguousarray(v[first_occ])
+    w = inv[f]
     bad = (w[:, 0] == w[:, 1]) | (w[:, 1] == w[:, 2]) | (w[:, 0] == w[:, 2])
     n_bad = int(bad.sum())
-    if u.shape[0] == v.shape[0] and n_bad == 0:
-        return v, f, 0
     return u, np.ascontiguousarray(w[~bad]), n_bad
 
 
 def _dir_edges(f: np.ndarray, nv: int) -> np.ndarray:
-    d = np.concatenate([f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]]])
-    return d[:, 0] * nv + d[:, 1]
+    nf = int(f.shape[0])
+    out = np.empty(3 * nf, dtype=np.int64)
+    nv64 = np.int64(nv)
+    f0 = f[:, 0].astype(np.int64, copy=False)
+    f1 = f[:, 1].astype(np.int64, copy=False)
+    f2 = f[:, 2].astype(np.int64, copy=False)
+    out[:nf] = f0 * nv64 + f1
+    out[nf:2 * nf] = f1 * nv64 + f2
+    out[2 * nf:] = f2 * nv64 + f0
+    return out
 
 
 def _area(v: np.ndarray, f: np.ndarray) -> float:
@@ -229,18 +345,57 @@ def _drop_small_components(v: np.ndarray, f: np.ndarray, min_faces: int, labels:
     keep = counts[fl] >= min_faces
     if not np.any(keep):
         raise IOSCloseError("min_component_faces loại hết mọi thành phần")
-    dropped = int(np.unique(fl[~keep]).shape[0])
+    dropped = int(np.count_nonzero((counts > 0) & (counts < min_faces)))
     return (f[keep], dropped) if labels is None else (f[keep], dropped, labels[keep])
+
+
+def _boundary_directed_edges(f: np.ndarray, nv: int) -> np.ndarray:
+    """Directed edges ``(a, c)`` whose reverse ``(c, a)`` does not appear in ``f`` (exact match to ``~np.isin(k, rk)``)."""
+    nf = int(f.shape[0])
+    if nf == 0:
+        return np.empty((0, 2), dtype=np.int64)
+    m = 3 * nf
+    in_range = nv > 0 and int(f.min()) >= 0 and int(f.max()) < nv
+    if in_range and nv < _INT32_MAX and m <= _INT32_MAX and nv <= max(65536, 4 * m):
+        try:
+            from scipy.sparse import csr_matrix
+            u = np.empty(m, dtype=np.int32)
+            v = np.empty(m, dtype=np.int32)
+            u[:nf], v[:nf] = f[:, 0], f[:, 1]
+            u[nf:2 * nf], v[nf:2 * nf] = f[:, 1], f[:, 2]
+            u[2 * nf:], v[2 * nf:] = f[:, 2], f[:, 0]
+            # Build directed count CSR (m <= INT32_MAX guarantees int32 counts never overflow),
+            # then filter in the exact original occurrence order of d (including duplicates).
+            mat = csr_matrix((np.ones(m, dtype=np.int32), (u, v)), shape=(nv, nv))
+            has_rev = np.asarray(mat[v, u]).ravel() != 0
+            keep = ~has_rev
+            if not np.any(keep):
+                return np.empty((0, 2), dtype=np.int64)
+            be = np.empty((int(np.count_nonzero(keep)), 2), dtype=np.int64)
+            be[:, 0] = u[keep]
+            be[:, 1] = v[keep]
+            return be
+        except Exception:  # noqa: BLE001 - fall back to pure NumPy sort
+            pass
+    d = np.concatenate([f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]]])
+    if in_range and nv <= _MAX_PACK_NV:
+        nv64 = np.int64(nv)
+        d0 = d[:, 0].astype(np.int64, copy=False)
+        d1 = d[:, 1].astype(np.int64, copy=False)
+        k = d0 * nv64 + d1
+        rk_s = np.sort(d1 * nv64 + d0)
+        return d[~_isin_sorted(k, rk_s)]
+    dt = np.uint64 if d.dtype == np.uint64 else np.int64
+    pair_dt = [("a", dt), ("b", dt)]
+    k_pair = np.ascontiguousarray(d, dtype=dt).view(pair_dt).ravel()
+    rk_pair = np.sort(np.ascontiguousarray(d[:, ::-1], dtype=dt).view(pair_dt).ravel())
+    return d[~_isin_sorted(k_pair, rk_pair)]
 
 
 def boundary_loops(f: np.ndarray, nv: int) -> List[np.ndarray]:
     """Vòng biên theo CHIỀU CỦA MẢNG VÁ (ngược chiều cạnh có hướng của mesh). Đỉnh thắt (nhiều cạnh biên ra)
     được tách thành các vòng đơn bằng cách cắt khi lặp đỉnh trong đường đi hiện tại."""
-    k = _dir_edges(f, nv)
-    d = np.concatenate([f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]]])
-    rk = d[:, 1] * nv + d[:, 0]
-    bmask = ~np.isin(k, rk)
-    be = d[bmask]
+    be = _boundary_directed_edges(f, nv)
     if be.shape[0] == 0:
         return []
     out: Dict[int, List[int]] = {}
@@ -377,7 +532,7 @@ def _orient_patches(f2: np.ndarray, n0: int, nv: int) -> np.ndarray:
     if n_new <= 0:
         return f2
     new = f2[n0:]
-    old_keys = np.unique(_dir_edges(f2[:n0], nv))
+    old_keys = np.sort(_dir_edges(f2[:n0], nv))
     parent = list(range(n_new))
 
     def find(x: int) -> int:
@@ -397,8 +552,8 @@ def _orient_patches(f2: np.ndarray, n0: int, nv: int) -> np.ndarray:
     root = np.asarray([find(i) for i in range(n_new)])
     dn = np.concatenate([new[:, [0, 1]], new[:, [1, 2]], new[:, [2, 0]]])
     fid = np.tile(np.arange(n_new), 3)
-    same = np.isin(dn[:, 0] * nv + dn[:, 1], old_keys)       # chiều trùng cạnh gốc => sai
-    opp = np.isin(dn[:, 1] * nv + dn[:, 0], old_keys)        # ngược chiều cạnh gốc => đúng
+    same = _isin_sorted(dn[:, 0] * np.int64(nv) + dn[:, 1], old_keys)       # chiều trùng cạnh gốc => sai
+    opp = _isin_sorted(dn[:, 1] * np.int64(nv) + dn[:, 0], old_keys)        # ngược chiều cạnh gốc => đúng
     bad = np.bincount(root[fid[same]], minlength=n_new)
     good = np.bincount(root[fid[opp]], minlength=n_new)
     flip = (bad > good)[root]
@@ -762,7 +917,7 @@ def _roi_cut_level(v: np.ndarray, f: np.ndarray, roi: CropROI) -> Tuple[np.ndarr
         if isinstance(x, (bool, np.bool_)) or not isinstance(x, (int, float, np.integer, np.floating)) \
                 or not math.isfinite(float(x)) or float(x) <= 0.0:
             raise IOSCloseError(f"crop_roi.{nm}: cần số hữu hạn > 0")
-    used = np.unique(f)
+    used = _used_vertices(f, v.shape[0])
     pts = v[used]
     sel = np.ones(len(pts), dtype=bool)
     if roi.points_lps is not None:
@@ -788,67 +943,162 @@ def refine_long_interior_edges(v: np.ndarray, f: np.ndarray, start: int, max_edg
     """Chia nhỏ các cạnh dài > ``max_edge`` của tập mặt ``f[start:]`` mà cả hai mặt kề đều thuộc tập đó (cạnh trong); cạnh biên
     của tập (giáp lưới gốc) giữ nguyên nên lưới vẫn kín/đa tạp. Chia điểm giữa, 1/2/3 cạnh => 2/3/4 tam giác; lặp tới khi hết.
     ``labels`` (một nhãn cho mỗi mặt của ``f[start:]``): trả thêm nhãn của các mặt sau khi chia (theo mặt cha)."""
-    head, tail = f[:start], f[start:]
-    pts = [v]
-    nv = v.shape[0]
+    head, tail = f[:start], np.asarray(f[start:], dtype=np.int64)
+    n_orig = int(v.shape[0])
+    n_now = n_orig
+    vv = v
+    cap_buf = n_orig
     for _ in range(40):
-        if tail.shape[0] == 0:
+        m = int(tail.shape[0])
+        if m == 0:
             break
-        vv = np.vstack(pts) if len(pts) > 1 else pts[0]
-        e = np.concatenate([tail[:, [0, 1]], tail[:, [1, 2]], tail[:, [2, 0]]])
-        key = np.sort(e, axis=1)
-        k1 = key[:, 0] * vv.shape[0] + key[:, 1]
-        uk, cnt = np.unique(k1, return_counts=True)
-        interior = {int(k) for k in uk[cnt == 2]}
-        ln = np.linalg.norm(vv[key[:, 0]] - vv[key[:, 1]], axis=1)
+        cur_v = vv[:n_now]
+        if n_now <= _MAX_PACK_NV:
+            nv64 = np.int64(n_now)
+            k1 = np.empty(3 * m, dtype=np.int64)
+            t0, t1, t2 = tail[:, 0], tail[:, 1], tail[:, 2]
+            k1[:m] = np.minimum(t0, t1) * nv64 + np.maximum(t0, t1)
+            k1[m:2 * m] = np.minimum(t1, t2) * nv64 + np.maximum(t1, t2)
+            k1[2 * m:] = np.minimum(t2, t0) * nv64 + np.maximum(t2, t0)
+            order = np.argsort(k1)
+            ks = k1[order]
+            is_start = np.empty(ks.size, dtype=bool)
+            is_start[0] = True
+            is_start[1:] = ks[1:] != ks[:-1]
+            starts = np.flatnonzero(is_start)
+            ends = np.empty_like(starts)
+            ends[:-1] = starts[1:]
+            ends[-1] = ks.size
+            uk = ks[starts]
+            cnt = ends - starts
+            inv = np.empty(ks.size, dtype=np.int64)
+            inv[order] = np.cumsum(is_start) - 1
+            ua, ub = np.divmod(uk, nv64)
+        else:
+            e = np.empty((3 * m, 2), dtype=np.int64)
+            e[:m, 0], e[:m, 1] = tail[:, 0], tail[:, 1]
+            e[m:2 * m, 0], e[m:2 * m, 1] = tail[:, 1], tail[:, 2]
+            e[2 * m:, 0], e[2 * m:, 1] = tail[:, 2], tail[:, 0]
+            ea = np.minimum(e[:, 0], e[:, 1])
+            eb = np.maximum(e[:, 0], e[:, 1])
+            order = np.lexsort((eb, ea))
+            sa, sb = ea[order], eb[order]
+            is_start = np.empty(sa.size, dtype=bool)
+            is_start[0] = True
+            is_start[1:] = (sa[1:] != sa[:-1]) | (sb[1:] != sb[:-1])
+            starts = np.flatnonzero(is_start)
+            ends = np.empty_like(starts)
+            ends[:-1] = starts[1:]
+            ends[-1] = sa.size
+            ua, ub = sa[starts], sb[starts]
+            cnt = ends - starts
+            inv = np.empty(sa.size, dtype=np.int64)
+            inv[order] = np.cumsum(is_start) - 1
+
+        edge_uid = inv.reshape(3, m).T
         # tam giác suy biến (3 đỉnh gần thẳng hàng): chia điểm giữa sẽ đẻ ra mặt diện tích 0 => không chia cạnh của chúng
-        ta, tb, tc = vv[tail[:, 0]], vv[tail[:, 1]], vv[tail[:, 2]]
-        emax2 = np.max(np.stack([np.einsum("ij,ij->i", x, x) for x in (tb - ta, tc - tb, ta - tc)]), axis=0)
-        deg = np.linalg.norm(np.cross(tb - ta, tc - ta), axis=1) <= 1e-4 * np.maximum(emax2, 1e-30)
-        bad_keys = {int(k) for k in k1[np.tile(deg, 3)]}
-        long_keys = {int(k) for k, l in zip(k1, ln) if l > max_edge and int(k) in interior and int(k) not in bad_keys}
-        if not long_keys:
+        ta, tb, tc = cur_v[tail[:, 0]], cur_v[tail[:, 1]], cur_v[tail[:, 2]]
+        e01 = tb - ta
+        e12 = tc - tb
+        e20 = ta - tc
+        emax2 = np.maximum(
+            np.maximum(np.einsum("ij,ij->i", e01, e01), np.einsum("ij,ij->i", e12, e12)),
+            np.einsum("ij,ij->i", e20, e20),
+        )
+        deg = np.linalg.norm(np.cross(e01, tc - ta), axis=1) <= 1e-4 * np.maximum(emax2, 1e-30)
+        is_bad_u = np.zeros(ua.size, dtype=bool)
+        if np.any(deg):
+            is_bad_u[edge_uid[deg]] = True
+        cand = np.flatnonzero((cnt == 2) & (~is_bad_u))
+        if cand.size == 0:
             break
-        mid: Dict[int, int] = {}
-        newp: List[np.ndarray] = []
-        n_now = vv.shape[0]
-        for k in sorted(long_keys):
-            a, b = divmod(k, n_now)
-            mid[k] = n_now + len(newp)
-            newp.append(0.5 * (vv[a] + vv[b]))
-        pts.append(np.asarray(newp))
-        out: List[List[int]] = []
-        counts: List[int] = []
-        for tri in tail.tolist():
-            before = len(out)
-            m = []
-            for j in range(3):
-                a, b = tri[j], tri[(j + 1) % 3]
-                kk = min(a, b) * n_now + max(a, b)
-                m.append(mid.get(kk))
-            ns = [j for j in range(3) if m[j] is not None]
-            if not ns:
-                out.append(tri)
-            elif len(ns) == 3:
-                a, b, c = tri
-                out += [[a, m[0], m[2]], [m[0], b, m[1]], [m[2], m[1], c], [m[0], m[1], m[2]]]
-            elif len(ns) == 2:
-                j0 = [j for j in range(3) if m[j] is None][0]          # cạnh nguyên p0-p1
-                p0, p1, p2 = tri[j0], tri[(j0 + 1) % 3], tri[(j0 + 2) % 3]
-                m12, m20 = m[(j0 + 1) % 3], m[(j0 + 2) % 3]        # cạnh p1-p2, p2-p0
-                out += [[m12, p2, m20], [p0, p1, m12], [p0, m12, m20]]
-            else:
-                j = ns[0]
-                p0, p1, p2 = tri[j], tri[(j + 1) % 3], tri[(j + 2) % 3]
-                out += [[p0, m[j], p2], [m[j], p1, p2]]
-            counts.append(len(out) - before)
-        tail = np.asarray(out, dtype=np.int64)
+        cln = np.linalg.norm(cur_v[ua[cand]] - cur_v[ub[cand]], axis=1)
+        # Derive runtime scalar comparison dtype so vectorized > matches base's scalar l > max_edge
+        # on both NumPy 1.26.x (value-based promotion) and NumPy 2.x (NEP 50).
+        cmp_dt = np.asarray(cln.dtype.type(0) - max_edge).dtype
+        split_ids = cand[cln.astype(cmp_dt, copy=False) > cmp_dt.type(max_edge)]
+        if split_ids.size == 0:
+            break
+        newp = 0.5 * (vv[ua[split_ids]] + vv[ub[split_ids]])
+        out_dt = np.result_type(vv.dtype, newp.dtype)
+        n_new = int(split_ids.size)
+        new_end = n_now + n_new
+        if new_end > cap_buf or out_dt != vv.dtype:
+            new_cap = max(new_end, 2 * cap_buf, 16)
+            buf = np.empty((new_cap, 3), dtype=out_dt)
+            buf[:n_now] = vv[:n_now]
+            vv = buf
+            cap_buf = new_cap
+        # split_ids is strictly sorted by (a, b), matching sorted(long_keys) midpoint numbering identically.
+        vv[n_now:new_end] = newp
+        u_to_mid = np.full(ua.size, -1, dtype=np.int64)
+        u_to_mid[split_ids] = n_now + np.arange(n_new, dtype=np.int64)
+        n_now = new_end
+        m_tri = u_to_mid[edge_uid]
+        has = m_tri >= 0
+        ns = has.sum(axis=1)
+        counts = ns + 1
+        offsets = np.empty(m, dtype=np.int64)
+        offsets[0] = 0
+        if m > 1:
+            np.cumsum(counts[:-1], out=offsets[1:])
+        total_out = int(offsets[-1] + counts[-1])
+        out = np.empty((total_out, 3), dtype=np.int64)
+        idx0 = np.flatnonzero(ns == 0)
+        if idx0.size:
+            out[offsets[idx0]] = tail[idx0]
+        idx1 = np.flatnonzero(ns == 1)
+        if idx1.size:
+            j = np.argmax(has[idx1], axis=1)
+            j1 = (j + 1) % 3
+            j2 = (j + 2) % 3
+            r1 = np.arange(idx1.size)
+            t_s = tail[idx1]
+            m_s = m_tri[idx1]
+            p0, p1, p2 = t_s[r1, j], t_s[r1, j1], t_s[r1, j2]
+            mj = m_s[r1, j]
+            o1 = offsets[idx1]
+            out[o1, 0], out[o1, 1], out[o1, 2] = p0, mj, p2
+            out[o1 + 1, 0], out[o1 + 1, 1], out[o1 + 1, 2] = mj, p1, p2
+        idx2 = np.flatnonzero(ns == 2)
+        if idx2.size:
+            j0 = np.argmin(has[idx2], axis=1)
+            j1 = (j0 + 1) % 3
+            j2 = (j0 + 2) % 3
+            r2 = np.arange(idx2.size)
+            t_s = tail[idx2]
+            m_s = m_tri[idx2]
+            p0, p1, p2 = t_s[r2, j0], t_s[r2, j1], t_s[r2, j2]
+            m12, m20 = m_s[r2, j1], m_s[r2, j2]
+            o2 = offsets[idx2]
+            out[o2, 0], out[o2, 1], out[o2, 2] = m12, p2, m20
+            out[o2 + 1, 0], out[o2 + 1, 1], out[o2 + 1, 2] = p0, p1, m12
+            out[o2 + 2, 0], out[o2 + 2, 1], out[o2 + 2, 2] = p0, m12, m20
+        idx3 = np.flatnonzero(ns == 3)
+        if idx3.size:
+            t_s = tail[idx3]
+            m_s = m_tri[idx3]
+            o3 = offsets[idx3]
+            out[o3, 0], out[o3, 1], out[o3, 2] = t_s[:, 0], m_s[:, 0], m_s[:, 2]
+            out[o3 + 1, 0], out[o3 + 1, 1], out[o3 + 1, 2] = m_s[:, 0], t_s[:, 1], m_s[:, 1]
+            out[o3 + 2, 0], out[o3 + 2, 1], out[o3 + 2, 2] = m_s[:, 2], m_s[:, 1], t_s[:, 2]
+            out[o3 + 3] = m_s
+        tail = out
         if labels is not None:
             labels = np.repeat(labels, counts)
-    vout = np.vstack(pts) if len(pts) > 1 else v
+    if n_now > n_orig:
+        vout = np.ascontiguousarray(vv[:n_now])
+        if head.dtype == np.uint64 and head.size > 0 and int(head.max()) >= (1 << 63):
+            fout = np.vstack([head, tail.astype(np.uint64)])
+        else:
+            fout = np.vstack([head.astype(np.int64, copy=False), tail.astype(np.int64, copy=False)])
+    else:
+        vout = v
+        # Preserve exact original face dtype (never promote uint64 + int64 -> float64).
+        fout = f.copy()
     if labels is None:
-        return vout, np.vstack([head, tail])
-    return vout, np.vstack([head, tail]), labels
+        return vout, fout
+    return vout, fout, labels
 
 
 CAP_NEAR_PLANE_MM = 0.05   # A11-26: chỉ còn là TRẦN của cận chạm đo từ dữ liệu; nắp lệch mặt phẳng hơn mức này => quét đầy đủ (không rút gọn)
@@ -908,8 +1158,11 @@ def _selfint_new_faces(v: np.ndarray, f: np.ndarray, n_keep: int, n_cap: int,
         if q_idx.size == 0:
             continue
         keep = np.concatenate([q_idx, flat])
-        used, inv = np.unique(f[keep], return_inverse=True)
-        sub_f = np.asarray(inv).reshape(-1, 3)
+        fk = f[keep]
+        used = _used_vertices(fk, v.shape[0])
+        remap = np.empty(v.shape[0], dtype=np.int64)
+        remap[used] = np.arange(used.size, dtype=np.int64)
+        sub_f = remap[fk]
         _, _, hp = self_intersections(v[used], sub_f, query=np.arange(q_idx.size), eps=eps, return_pairs=True, check_patch=True)
         if len(hp):
             pairs.append(keep[hp])
@@ -918,7 +1171,9 @@ def _selfint_new_faces(v: np.ndarray, f: np.ndarray, n_keep: int, n_cap: int,
         return 0
     allp = np.sort(np.concatenate(pairs), axis=1)
     allp = allp[allp[:, 1] >= n_keep]           # ít nhất một mặt MỚI
-    return int(len(np.unique(allp[:, 0] * nf + allp[:, 1])))
+    if nf <= _MAX_PACK_NV:
+        return _count_unique_int64(allp[:, 0] * np.int64(nf) + allp[:, 1])
+    return int(len(np.unique(allp, axis=0)))
 
 
 def _overlap_area_2d(a: np.ndarray, b: np.ndarray) -> float:
@@ -999,17 +1254,62 @@ def _coplanar_cap_overlap(v: np.ndarray, f: np.ndarray, cap_slices: List[Tuple[i
 
 
 def _validate_closed(v: np.ndarray, f: np.ndarray) -> Tuple[int, float]:
-    nv = v.shape[0]
-    k = _dir_edges(f, nv)
-    if np.unique(k).shape[0] != k.shape[0]:
-        raise IOSCloseError("kết quả không đa tạp/không định hướng nhất quán (cạnh có hướng lặp)")
-    d = np.concatenate([f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]]])
-    if not np.all(np.isin(d[:, 1] * nv + d[:, 0], k)):
-        raise IOSCloseError("kết quả vẫn còn cạnh biên (không kín)")
+    nv = int(v.shape[0])
+    nf = int(f.shape[0])
+    m = 3 * nf
+    if nf > 0 and (nv <= 0 or int(f.min()) < 0 or int(f.max()) >= nv):
+        raise IOSCloseError("faces chứa chỉ số ngoài phạm vi")
+    checked_csr = False
+    if nf > 0 and nv < _INT32_MAX and m <= _INT32_MAX and nv <= max(65536, 4 * m):
+        try:
+            from scipy.sparse import csr_matrix
+            u = np.empty(m, dtype=np.int32)
+            vv = np.empty(m, dtype=np.int32)
+            u[:nf], vv[:nf] = f[:, 0], f[:, 1]
+            u[nf:2 * nf], vv[nf:2 * nf] = f[:, 1], f[:, 2]
+            u[2 * nf:], vv[2 * nf:] = f[:, 2], f[:, 0]
+            mat = csr_matrix((np.ones(m, dtype=np.int32), (u, vv)), shape=(nv, nv))
+            if mat.nnz != m:
+                raise IOSCloseError("kết quả không đa tạp/không định hướng nhất quán (cạnh có hướng lặp)")
+            diff = mat - mat.T
+            diff.eliminate_zeros()
+            if diff.nnz != 0:
+                raise IOSCloseError("kết quả vẫn còn cạnh biên (không kín)")
+            checked_csr = True
+        except IOSCloseError:
+            raise
+        except Exception:  # noqa: BLE001 - fall back to pure NumPy sort
+            pass
+    if not checked_csr and nf > 0:
+        if nv <= _MAX_PACK_NV:
+            nv64 = np.int64(nv)
+            f0 = f[:, 0].astype(np.int64, copy=False)
+            f1 = f[:, 1].astype(np.int64, copy=False)
+            f2 = f[:, 2].astype(np.int64, copy=False)
+            k = _dir_edges(f, nv)
+            ks = np.sort(k)
+            if ks.size > 1 and np.any(ks[1:] == ks[:-1]):
+                raise IOSCloseError("kết quả không đa tạp/không định hướng nhất quán (cạnh có hướng lặp)")
+            rk = np.empty(m, dtype=np.int64)
+            rk[:nf] = f1 * nv64 + f0
+            rk[nf:2 * nf] = f2 * nv64 + f1
+            rk[2 * nf:] = f0 * nv64 + f2
+            if not np.array_equal(ks, np.sort(rk)):
+                raise IOSCloseError("kết quả vẫn còn cạnh biên (không kín)")
+        else:
+            u = np.concatenate([f[:, 0], f[:, 1], f[:, 2]])
+            vv = np.concatenate([f[:, 1], f[:, 2], f[:, 0]])
+            o1 = np.lexsort((vv, u))
+            o2 = np.lexsort((u, vv))
+            u1, v1 = u[o1], vv[o1]
+            if np.any((u1[1:] == u1[:-1]) & (v1[1:] == v1[:-1])):
+                raise IOSCloseError("kết quả không đa tạp/không định hướng nhất quán (cạnh có hướng lặp)")
+            if not (np.array_equal(u1, vv[o2]) and np.array_equal(v1, u[o2])):
+                raise IOSCloseError("kết quả vẫn còn cạnh biên (không kín)")
     if _has_pinch(f, nv):
         raise IOSCloseError("kết quả có đỉnh thắt (non-manifold vertex)")
-    used = np.unique(f).shape[0]
-    chi = int(used - k.shape[0] // 2 + f.shape[0])
+    used = _count_used_vertices(f, nv)
+    chi = int(used - m // 2 + nf)
     vol = _signed_volume_closed(v, f)
     return chi, vol
 
@@ -1029,7 +1329,7 @@ def close_open_scan(V: Any, F: Any, *, params: IOSCloseParams, crop_roi: Optiona
     n_in = int(f.shape[0])
     v, f, n_degenerate_removed = _weld_exact(v, f)
     nv0 = v.shape[0]
-    if np.unique(_dir_edges(f, nv0)).shape[0] != 3 * f.shape[0]:
+    if _has_duplicate_directed_edges(f, nv0):
         raise IOSCloseError("đầu vào không đa tạp/định hướng nhất quán (cạnh có hướng lặp): không đóng được an toàn")
     f, n_drop = _drop_small_components(v, f, int(params.min_component_faces))
     crop_info = {"applied": False, "level": 0.0, "removed_fraction": 0.0, "n_capped": 0}
@@ -1122,7 +1422,7 @@ def close_open_scan(V: Any, F: Any, *, params: IOSCloseParams, crop_roi: Optiona
         if use_vtk:
             try:
                 v2, f2 = _vtk_fill(v, f, params.max_hole_diameter_mm / 2.0)
-                if v2.shape[0] == nv0 and np.unique(_dir_edges(f2, nv0)).shape[0] == 3 * f2.shape[0]:
+                if v2.shape[0] == nv0 and not _has_duplicate_directed_edges(f2, nv0):
                     rest = [lp for lp in boundary_loops(f2, nv0) if _loop_diameter(v2, lp) <= params.max_hole_diameter_mm]
                     if rest:
                         v2, f2 = _fill_small_loops(v2, f2, rest)
@@ -1153,7 +1453,7 @@ def close_open_scan(V: Any, F: Any, *, params: IOSCloseParams, crop_roi: Optiona
     if big:
         # các vòng lớn còn lại sau bước vá nhỏ (đỉnh gốc không đổi chỉ số)
         big_loops = [lp for lp in boundary_loops(f, v.shape[0]) if _loop_diameter(v, lp) > params.max_hole_diameter_mm]
-        cen = v[np.unique(f)].mean(axis=0)
+        cen = v[_used_vertices(f, v.shape[0])].mean(axis=0)
         for lp in big_loops:
             pts = v[lp]
             lc = pts.mean(axis=0)
@@ -1227,7 +1527,7 @@ def close_open_scan(V: Any, F: Any, *, params: IOSCloseParams, crop_roi: Optiona
         raise IOSCloseError(
             f"diện tích vá {filled:.1f} mm² = {frac:.3f} diện tích gốc > max_filled_area_fraction="
             f"{params.max_filled_area_fraction}")
-    used = np.unique(f)
+    used = _used_vertices(f, v.shape[0])
     remap = -np.ones(v.shape[0], dtype=np.int64)
     remap[used] = np.arange(used.shape[0])
     v_out, f_out = v[used], remap[f]
