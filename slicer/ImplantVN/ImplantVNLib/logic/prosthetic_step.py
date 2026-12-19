@@ -16,6 +16,8 @@ from __future__ import annotations
 import json
 import math
 import re
+import threading
+import weakref
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple
@@ -41,6 +43,7 @@ from ivn.crown_tibase import (
     DEFAULT_TIBASE_PRESET,
     CrownTiBaseError,
     CrownTiBaseResult,
+    DraftTiBasePrism,
     EmergenceProfileSpec,
     ScrewChannelSpec,
     build_crown_on_tibase,
@@ -125,6 +128,60 @@ def axis_from_points(p0_lps: Any, p1_lps: Any) -> Tuple[np.ndarray, np.ndarray]:
     return d / n, p0
 
 
+class _DraftTiBaseVertices(np.ndarray):
+    """Private ``np.ndarray`` subtype tagging vertex buffers minted by ``draft_tibase_inputs``."""
+
+
+class _DraftTiBaseFaces(np.ndarray):
+    """Private ``np.ndarray`` subtype tagging face buffers minted by ``draft_tibase_inputs``."""
+
+
+_DRAFT_TIBASE_LOCK = threading.RLock()
+_DRAFT_TIBASE_REGISTRY: Dict[int, Tuple[Any, Any, DraftTiBasePrism]] = {}
+
+
+def _register_draft_tibase_prism(
+    vertices: np.ndarray,
+    faces: np.ndarray,
+    token: DraftTiBasePrism,
+) -> Tuple[_DraftTiBaseVertices, _DraftTiBaseFaces]:
+    """Attach weakref-backed ``DraftTiBasePrism`` provenance to exact ``cylinder_mesh`` buffers."""
+    tv = vertices.view(_DraftTiBaseVertices)
+    tf = faces.view(_DraftTiBaseFaces)
+    key = id(tv)
+
+    def _evict(
+        dead_ref: Any,
+        _key: int = key,
+        _lock: Any = _DRAFT_TIBASE_LOCK,
+        _registry: Dict[int, Tuple[Any, Any, DraftTiBasePrism]] = _DRAFT_TIBASE_REGISTRY,
+    ) -> None:
+        with _lock:
+            entry = _registry.get(_key)
+            if entry is not None and (entry[0] is dead_ref or entry[1] is dead_ref):
+                _registry.pop(_key, None)
+
+    ref_v = weakref.ref(tv, _evict)
+    ref_f = weakref.ref(tf, _evict)
+    with _DRAFT_TIBASE_LOCK:
+        _DRAFT_TIBASE_REGISTRY[key] = (ref_v, ref_f, token)
+    return tv, tf
+
+
+def _lookup_draft_tibase_prism(vertices: Any, faces: Any) -> Optional[DraftTiBasePrism]:
+    """Return ``DraftTiBasePrism`` only for live, uncopied arrays minted by ``draft_tibase_inputs``."""
+    if type(vertices) is not _DraftTiBaseVertices or type(faces) is not _DraftTiBaseFaces:
+        return None
+    with _DRAFT_TIBASE_LOCK:
+        entry = _DRAFT_TIBASE_REGISTRY.get(id(vertices))
+        if entry is None:
+            return None
+        ref_v, ref_f, token = entry
+        if ref_v() is vertices and ref_f() is faces:
+            return token
+        return None
+
+
 def draft_tibase_inputs(ios_vertices_lps: Any, pose: Any, *, site_fdi: int) -> Tuple[tuple, tuple]:
     """Mão ảo và Ti-base minh họa ở platform, giới hạn chiều cao theo IOS đã ghép."""
     from ivn.crown import CrownError, VirtualCrownSpec, generate_virtual_crown
@@ -152,7 +209,22 @@ def draft_tibase_inputs(ios_vertices_lps: Any, pose: Any, *, site_fdi: int) -> T
     except CrownError as exc:
         raise ProstheticStepError(f"Không tạo được mão ESTIMATED: {exc}") from exc
     # Hình trụ minh họa: đường kính platform, chiều cao bằng nửa khoảng phục hình đo từ IOS.
-    base = cylinder_mesh(pose.diameter_mm / 2.0, height / 2.0, origin - axis * (height / 4.0), -axis)
+    tb_radius = float(pose.diameter_mm / 2.0)
+    tb_length = float(height / 2.0)
+    tb_center_arr = np.asarray(origin - axis * (height / 4.0), dtype=np.float64).reshape(3)
+    tb_dir_arr = np.asarray(-axis, dtype=np.float64).reshape(3)
+    tb_center = (float(tb_center_arr[0]), float(tb_center_arr[1]), float(tb_center_arr[2]))
+    tb_dir = (float(tb_dir_arr[0]), float(tb_dir_arr[1]), float(tb_dir_arr[2]))
+    tb_sides = 100
+    base_v, base_f = cylinder_mesh(tb_radius, tb_length, tb_center, tb_dir, sides=tb_sides)
+    prism_token = DraftTiBasePrism(
+        radius=tb_radius,
+        length=tb_length,
+        center=tb_center,
+        direction=tb_dir,
+        sides=tb_sides,
+    )
+    base = _register_draft_tibase_prism(base_v, base_f, prism_token)
     return crown, base
 
 
@@ -287,6 +359,7 @@ def compute_crown_tibase(
     tibase_diameter_mm: Optional[float] = None,
     emergence_profile: Optional[EmergenceProfileSpec] = None,
     tibase_preset_path: Path = DEFAULT_TIBASE_PRESET,
+    _analytic_tibase: Optional[DraftTiBasePrism] = None,
 ) -> Tuple[CrownTiBaseResult, List[str]]:
     """Hàm thuần không chạm ``self``/state: tính mão trên Ti-base và trả ``(result, messages)``."""
     gap = _positive("Khe xi măng", cement_spacer_mm)
@@ -309,8 +382,22 @@ def compute_crown_tibase(
         raise ProstheticStepError("trục: cần vectơ khác 0 và gốc 3D hữu hạn")
     if abs(axis_norm - 1.0) > 1e-12:
         axis_arr = axis_arr / axis_norm
+    raw_prism_token: Optional[Any] = None
+    if type(frame) is str and frame == "CBCT_LPS":
+        raw_prism_token = (
+            _lookup_draft_tibase_prism(tibase_vertices, tibase_faces)
+            if _analytic_tibase is None
+            else _analytic_tibase
+        )
     cv, cf = mesh_arrays_to_lps(crown_vertices, crown_faces, frame=frame, name="mão ngoài")
     tv, tf = mesh_arrays_to_lps(tibase_vertices, tibase_faces, frame=frame, name="Ti-base")
+    if raw_prism_token is not None:
+        tv = np.array(tv, dtype=np.float64, copy=True)
+        tf = np.array(tf, dtype=np.int64, copy=True)
+        tv.setflags(write=False)
+        tf.setflags(write=False)
+        # Re-validate the immutable snapshot so a concurrent writer cannot inject NaN/OOB indices before channel sizing.
+        tv, tf = mesh_arrays_to_lps(tv, tf, frame="CBCT_LPS", name="Ti-base")
     try:
         params = load_crown_tibase_params(
             Path(tibase_preset_path),
@@ -332,6 +419,9 @@ def compute_crown_tibase(
                 diameter_mm=screw_channel_diameter_mm,
                 extension_mm=params.chimney_extension_mm,
             )
+        build_kwargs: Dict[str, Any] = {}
+        if raw_prism_token is not None:
+            build_kwargs["_analytic_tibase"] = raw_prism_token
         r = build_crown_on_tibase(
             cv,
             cf,
@@ -341,6 +431,7 @@ def compute_crown_tibase(
             axis_origin_lps=origin_arr,
             params=params,
             screw_channel=spec,
+            **build_kwargs,
         )
     except CrownTiBaseError as exc:
         raise ProstheticStepError(f"Tạo mão trên Ti-base thất bại: {exc}") from exc
@@ -493,9 +584,13 @@ class ProstheticStepPresenter:
                            min_thickness_mm: Optional[float] = None, chimney_reach: Optional[str] = None,
                            backend: Optional[str] = None, frame: str = "CBCT_LPS",
                            tibase_diameter_mm: Optional[float] = None,
-                           emergence_profile: Optional[EmergenceProfileSpec] = None) -> CrownTiBaseResult:
+                           emergence_profile: Optional[EmergenceProfileSpec] = None,
+                           _analytic_tibase: Optional[DraftTiBasePrism] = None) -> CrownTiBaseResult:
         st = self.state
         try:
+            extra_kwargs: Dict[str, Any] = {}
+            if _analytic_tibase is not None:
+                extra_kwargs["_analytic_tibase"] = _analytic_tibase
             r, messages = compute_crown_tibase(
                 crown_vertices,
                 crown_faces,
@@ -513,6 +608,7 @@ class ProstheticStepPresenter:
                 tibase_diameter_mm=tibase_diameter_mm,
                 emergence_profile=emergence_profile,
                 tibase_preset_path=self.tibase_preset_path,
+                **extra_kwargs,
             )
         except ProstheticStepError:
             st.crown_tibase = None
