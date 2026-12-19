@@ -1,7 +1,18 @@
-"""Step 5 controls for implant-axis views, manual rulers, and bone morphology."""
+"""Step 5 controls for implant-axis views, manual rulers, 3D clinical tools, and bone morphology.
+
+DoD #9 clean-room wiring backed strictly by ``ivn.clinical_measurements`` in ``CBCT_LPS`` (mm):
+- 3D Euclidean Ruler, view-independent ``atan2`` Angle Protractor, Alveolar Ridge Caliper
+  (``ESTIMATED``, clinician confirmation required), Hazard Proximity Probe (IAN / sinus / tooth),
+  and bounded Undo/Redo history with zero-echo non-PHI ``dibix.measurements.v1`` JSON export.
+- Preset defaults displayed transparently for clinician confirmation (``canal_bsr_observed.json``
+  observed example radius ``1.25 mm`` noted in tooltip; ``socket_engagement_qc_ivn.json`` ``1.5 mm``
+  bone plate; ``CImplantValidator`` observed ``2.0 mm`` nerve safety margin).
+"""
 from __future__ import annotations
 
-from typing import Any, Callable
+import math
+import re
+from typing import Any, Callable, Sequence
 
 import numpy as np
 
@@ -13,6 +24,22 @@ from ivn.bone_quality import (
     UNCALIBRATED_GV_UNIT,
     implant_concentric_gv_profile,
     implant_gray_profile,
+)
+from ivn.clinical_measurements import (
+    DEFAULT_APICAL_SAFETY_MARGIN_MM,
+    DEFAULT_MIN_BONE_PLATE_MM,
+    DEFAULT_SAFETY_MARGIN_MM,
+    AngleProtractorMeasurement,
+    ClinicalMeasurement,
+    ClinicalMeasurementError,
+    HazardDistanceProbe,
+    LinearRulerMeasurement,
+    MeasurementAnnotationSet,
+    RidgeCrossSectionCaliper,
+    measure_3d_distance,
+    measure_3point_angle,
+    measure_point_to_hazard_curve,
+    measure_ridge_caliper,
 )
 from ivn.frames import FrameError
 
@@ -60,6 +87,360 @@ GV_PROFILE_TABLE_HEADERS_VI: tuple[str, ...] = (
     "Tương đối (GV chưa hiệu chuẩn)",
 )
 _EMPTY_CONCENTRIC_SUMMARY_VI = f"{UNCALIBRATED_GV_UNIT} · 3 lớp đồng tâm (chưa lấy mẫu)"
+_EMPTY_MEASUREMENT_SUMMARY_VI = "Chưa có phép đo 3D nào (CBCT_LPS, mm)."
+_EMPTY_TOOLS_BANNER_VI = (
+    "Hệ tọa độ CBCT_LPS (mm) · Giá trị đo chỉ hỗ trợ lập kế hoạch nháp, "
+    "KHÔNG tự động duyệt hồ sơ lâm sàng."
+)
+_HAZARD_KIND_OPTIONS: tuple[tuple[str, str], ...] = (
+    ("IAN", "Ống thần kinh IAN"),
+    ("SINUS", "Xoang hàm"),
+    ("TOOTH", "Răng kế cận"),
+)
+_SAFETY_BAND_VI: dict[str, str] = {
+    "SAFE": "AN TOÀN",
+    "CAUTION": "THẬN TRỌNG",
+    "DANGER_BREACH": "NGUY HIỂM / XÂM PHẠM",
+}
+_TOOL_MARKUPS: dict[str, tuple[str, int, str]] = {
+    "ruler3d": ("vtkMRMLMarkupsLineNode", 2, "Đặt 2 điểm P1→P2 trên cảnh 3D (mm)"),
+    "angle3d": ("vtkMRMLMarkupsFiducialNode", 3, "Đặt 3 điểm A→Đỉnh B→C (đo góc atan2)"),
+    "caliper": ("vtkMRMLMarkupsFiducialNode", 4, "Đặt 4 mốc: Mào→Ngoài→Trong→Đáy xương"),
+    "hazard_curve": ("vtkMRMLMarkupsCurveNode", 0, "Đặt ≥2 điểm dọc IAN/xoang/răng"),
+}
+_POLYLINE_SPLIT_RE = re.compile(r"[,\s;]+")
+_SIDE_PANEL_INNER_PX = 342
+
+
+# ---------------------------------------------------------------------------
+# PythonQt property-vs-method safety helpers (Slicer 5.8 + PyQt + mocks)
+# ---------------------------------------------------------------------------
+def _qt_read_value(widget: Any, default: float = 0.0) -> float:
+    if widget is None:
+        return default
+    raw = getattr(widget, "value", default)
+    if callable(raw):
+        raw = raw()
+    if type(raw) is bool:
+        return default
+    try:
+        out = float(raw)
+    except (TypeError, ValueError):
+        return default
+    return out
+
+
+def _qt_set_value(widget: Any, value: float) -> None:
+    if widget is not None and hasattr(widget, "setValue"):
+        widget.setValue(float(value))
+
+
+def _qt_read_checked(widget: Any) -> bool:
+    if widget is None:
+        return False
+    is_chk = getattr(widget, "isChecked", None)
+    if callable(is_chk):
+        return bool(is_chk())
+    raw = getattr(widget, "checked", False)
+    if callable(raw):
+        raw = raw()
+    return bool(raw)
+
+
+def _qt_set_checked(widget: Any, checked: bool) -> None:
+    if widget is None:
+        return
+    blk = getattr(widget, "blockSignals", None)
+    if callable(blk):
+        blk(True)
+    try:
+        if hasattr(widget, "setChecked"):
+            widget.setChecked(bool(checked))
+    finally:
+        if callable(blk):
+            blk(False)
+
+
+def _qt_read_text(widget: Any) -> str:
+    if widget is None:
+        return ""
+    to_plain = getattr(widget, "toPlainText", None)
+    if callable(to_plain):
+        return str(to_plain())
+    raw = getattr(widget, "text", "")
+    if callable(raw):
+        return str(raw())
+    return str(raw)
+
+
+def _qt_set_text(widget: Any, text: str) -> None:
+    if widget is None:
+        return
+    val = str(text)
+    if hasattr(widget, "setPlainText"):
+        widget.setPlainText(val)
+    elif hasattr(widget, "setText"):
+        widget.setText(val)
+
+
+def _qt_clear_widget(widget: Any) -> None:
+    if widget is None:
+        return
+    if hasattr(widget, "clear"):
+        widget.clear()
+    elif hasattr(widget, "setPlainText"):
+        widget.setPlainText("")
+    elif hasattr(widget, "setText"):
+        widget.setText("")
+
+
+def _qt_combo_data(combo: Any, default: Any = None) -> Any:
+    if combo is None:
+        return default
+    raw = getattr(combo, "currentData", None)
+    if callable(raw):
+        try:
+            raw = raw()
+        except TypeError:
+            idx_attr = getattr(combo, "currentIndex", -1)
+            idx = idx_attr() if callable(idx_attr) else idx_attr
+            item_fn = getattr(combo, "itemData", None)
+            raw = item_fn(int(idx)) if callable(item_fn) and int(idx) >= 0 else None
+    elif raw is None:
+        idx_attr = getattr(combo, "currentIndex", -1)
+        idx = idx_attr() if callable(idx_attr) else idx_attr
+        item_fn = getattr(combo, "itemData", None)
+        if callable(item_fn) and type(idx) is int and idx >= 0:
+            raw = item_fn(idx)
+    return default if raw is None else raw
+
+
+def _qt_combo_index(combo: Any) -> int:
+    if combo is None:
+        return -1
+    raw = getattr(combo, "currentIndex", -1)
+    if callable(raw):
+        raw = raw()
+    if type(raw) is int:
+        return raw
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return -1
+
+
+def _qt_configure_label(label: Any, qt_mod: Any) -> None:
+    qt_ns = getattr(qt_mod, "Qt", None)
+    plain = getattr(qt_ns, "PlainText", None)
+    if plain is not None and hasattr(label, "setTextFormat"):
+        label.setTextFormat(plain)
+    if hasattr(label, "setWordWrap"):
+        label.setWordWrap(True)
+    if hasattr(label, "setMaximumWidth"):
+        label.setMaximumWidth(_SIDE_PANEL_INNER_PX)
+
+
+def _qt_configure_wrapped_edit(edit: Any, qt_mod: Any, *, max_height: int) -> None:
+    if hasattr(edit, "setMaximumHeight"):
+        edit.setMaximumHeight(max_height)
+    if hasattr(edit, "setMaximumWidth"):
+        edit.setMaximumWidth(_SIDE_PANEL_INNER_PX)
+    plain_cls = getattr(qt_mod, "QPlainTextEdit", None)
+    wrap_mode = getattr(plain_cls, "WidgetWidth", None)
+    if wrap_mode is not None and hasattr(edit, "setLineWrapMode"):
+        edit.setLineWrapMode(wrap_mode)
+
+
+def _fmt_lps_point(pt: Sequence[float]) -> str:
+    return ", ".join(f"{0.0 if float(v) == 0.0 else float(v):.3f}" for v in pt)
+
+
+def _qt_configure_form_wrap(layout: Any, qt_mod: Any) -> None:
+    form_cls = getattr(qt_mod, "QFormLayout", None)
+    wrap_policy = getattr(form_cls, "WrapLongRows", None)
+    if wrap_policy is not None and hasattr(layout, "setRowWrapPolicy"):
+        layout.setRowWrapPolicy(wrap_policy)
+
+
+def _qt_set_tooltip(widget: Any, text: str) -> None:
+    if widget is not None and hasattr(widget, "setToolTip"):
+        widget.setToolTip(text)
+
+
+def _qt_set_enabled(widget: Any, enabled: bool) -> None:
+    if widget is not None and hasattr(widget, "setEnabled"):
+        widget.setEnabled(bool(enabled))
+
+
+def _qt_make_spin(
+    qt_mod: Any,
+    *,
+    low: float = -10000.0,
+    high: float = 10000.0,
+    value: float = 0.0,
+    decimals: int = 2,
+    step: float = 0.5,
+    suffix: str = "",
+    tooltip: str = "",
+) -> Any:
+    spin = qt_mod.QDoubleSpinBox()
+    if hasattr(spin, "setDecimals"):
+        spin.setDecimals(decimals)
+    if hasattr(spin, "setRange"):
+        spin.setRange(low, high)
+    if hasattr(spin, "setSingleStep"):
+        spin.setSingleStep(step)
+    if suffix and hasattr(spin, "setSuffix"):
+        spin.setSuffix(suffix)
+    if hasattr(spin, "setKeyboardTracking"):
+        spin.setKeyboardTracking(False)
+    if hasattr(spin, "setMinimumWidth"):
+        spin.setMinimumWidth(0)
+    if tooltip:
+        _qt_set_tooltip(spin, tooltip)
+    _qt_set_value(spin, value)
+    return spin
+
+
+def _qt_make_row_widget(qt_mod: Any, widgets: Sequence[Any]) -> Any | None:
+    qwidget_cls = getattr(qt_mod, "QWidget", None)
+    hbox_cls = getattr(qt_mod, "QHBoxLayout", None)
+    if qwidget_cls is None or hbox_cls is None:
+        return None
+    holder = qwidget_cls()
+    row_layout = hbox_cls(holder)
+    if hasattr(row_layout, "setContentsMargins"):
+        row_layout.setContentsMargins(0, 0, 0, 0)
+    if hasattr(row_layout, "setSpacing"):
+        row_layout.setSpacing(4)
+    for w in widgets:
+        if hasattr(row_layout, "addWidget"):
+            row_layout.addWidget(w)
+    if hasattr(holder, "setMaximumWidth"):
+        holder.setMaximumWidth(_SIDE_PANEL_INNER_PX)
+    return holder
+
+
+def _qt_add_pair(layout: Any, qt_mod: Any, first: Any, second: Any) -> None:
+    holder = _qt_make_row_widget(qt_mod, (first, second))
+    if holder is not None:
+        layout.addRow(holder)
+    else:
+        layout.addRow(first)
+        layout.addRow(second)
+
+
+def _qt_add_coord_row(
+    layout: Any,
+    qt_mod: Any,
+    title: str,
+    initial: tuple[float, float, float] = (0.0, 0.0, 0.0),
+) -> tuple[Any, Any, Any]:
+    spins = (
+        _qt_make_spin(qt_mod, value=initial[0], tooltip=f"{title} — X (LPS, mm)"),
+        _qt_make_spin(qt_mod, value=initial[1], tooltip=f"{title} — Y (LPS, mm)"),
+        _qt_make_spin(qt_mod, value=initial[2], tooltip=f"{title} — Z (LPS, mm)"),
+    )
+    holder = _qt_make_row_widget(qt_mod, spins)
+    if holder is not None:
+        layout.addRow(title, holder)
+    else:
+        layout.addRow(f"{title} X", spins[0])
+        layout.addRow(f"{title} Y", spins[1])
+        layout.addRow(f"{title} Z", spins[2])
+    return spins
+
+
+def _qt_make_text_input(qt_mod: Any, placeholder: str = "") -> Any:
+    line_cls = getattr(qt_mod, "QLineEdit", None)
+    if line_cls is not None:
+        edit = line_cls()
+        if placeholder and hasattr(edit, "setPlaceholderText"):
+            edit.setPlaceholderText(placeholder)
+        return edit
+    edit = qt_mod.QPlainTextEdit()
+    if placeholder and hasattr(edit, "setPlaceholderText"):
+        edit.setPlaceholderText(placeholder)
+    _qt_configure_wrapped_edit(edit, qt_mod, max_height=38)
+    return edit
+
+
+def _parse_polyline_text(raw_text: str) -> tuple[tuple[float, float, float], ...]:
+    """Parse one ``x, y, z`` CBCT_LPS point per non-blank line without echoing invalid text."""
+    points: list[tuple[float, float, float]] = []
+    for line_no, raw_line in enumerate(raw_text.splitlines(), start=1):
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        tokens = [tok for tok in _POLYLINE_SPLIT_RE.split(stripped) if tok]
+        if len(tokens) != 3:
+            raise ClinicalMeasurementError(
+                f"polyline_lps: dòng {line_no} phải có đúng 3 tọa độ x, y, z (LPS mm)"
+            )
+        coords: list[float] = []
+        for tok in tokens:
+            try:
+                val = float(tok)
+            except ValueError as exc:
+                raise ClinicalMeasurementError(
+                    f"polyline_lps: dòng {line_no} chứa giá trị không phải số"
+                ) from exc
+            if not math.isfinite(val):
+                raise ClinicalMeasurementError(
+                    f"polyline_lps: dòng {line_no} phải là số hữu hạn"
+                )
+            coords.append(val)
+        points.append((coords[0], coords[1], coords[2]))
+    if len(points) < 2:
+        raise ClinicalMeasurementError("polyline_lps: cần ít nhất 2 điểm (mỗi dòng x, y, z)")
+    return tuple(points)
+
+
+def format_clinical_measurement_line(item: ClinicalMeasurement) -> str:
+    """Format a single ``ivn.clinical_measurements`` record in concise Vietnamese (F06-clean)."""
+    mid = item.measurement_id or "nháp"
+    if isinstance(item, LinearRulerMeasurement):
+        base = f"[{mid}] Thước 3D · {item.label}: {item.distance_mm:.2f} mm"
+        if item.vertical_mm is not None and item.horizontal_mm is not None:
+            return f"{base} (dọc {item.vertical_mm:.2f}, ngang {item.horizontal_mm:.2f} mm)"
+        return base
+    if isinstance(item, AngleProtractorMeasurement):
+        return (
+            f"[{mid}] Góc atan2 · {item.label}: {item.angle_deg:.2f}° "
+            f"(cạnh {item.leg_a_mm:.2f} / {item.leg_c_mm:.2f} mm)"
+        )
+    if isinstance(item, RidgeCrossSectionCaliper):
+        d_txt = (
+            f"{item.recommended_max_diameter_mm:.2f} mm"
+            if item.recommended_max_diameter_mm is not None
+            else "không đủ biên"
+        )
+        l_txt = (
+            f"{item.recommended_max_length_mm:.2f} mm"
+            if item.recommended_max_length_mm is not None
+            else "không đủ cao"
+        )
+        return (
+            f"[{mid}] Sống hàm (ESTIMATED) · {item.label}: "
+            f"rộng {item.ridge_width_mm:.2f} mm, cao {item.vertical_height_mm:.2f} mm, "
+            f"Ø max {d_txt}, L max {l_txt} · cần bác sĩ duyệt"
+        )
+    if isinstance(item, HazardDistanceProbe):
+        band_vi = _SAFETY_BAND_VI.get(item.safety_band, item.safety_band)
+        breach = " · XUYÊN VÙNG" if item.penetrates_hazard else ""
+        return (
+            f"[{mid}] Cảnh báo ({band_vi}{breach}) · {item.label}: "
+            f"hở bề mặt {item.surface_clearance_mm:.2f} mm "
+            f"(tâm {item.center_distance_mm:.2f}, R {item.hazard_radius_mm:.2f} mm)"
+        )
+    return f"[{mid}] Phép đo · {item.label}"
+
+
+def format_measurement_summary(store: MeasurementAnnotationSet) -> str:
+    """Format the full measurement annotation list for the wrap-safe summary widget."""
+    if not store.items:
+        return _EMPTY_MEASUREMENT_SUMMARY_VI
+    return "\n".join(format_clinical_measurement_line(item) for item in store.items)
 
 
 def _relative_gv_bar(value: float, gv_min: float, gv_max: float, width: int = 5) -> str:
@@ -120,12 +501,17 @@ class ResliceMeasurePanel:
         self._views: list[tuple[Any, Any, Any, Any, str]] = []
         self._rulers: dict[str, Any] = {}
         self._ruler_tags: dict[str, list[Any]] = {}
+        self._tool_markups: dict[str, Any] = {}
+        self._tool_markup_tags: dict[str, list[Any]] = {}
+        self._measurement_set = MeasurementAnnotationSet()
+        self._measure_item_ids: list[str] = []
         self._last_concentric_profile: ConcentricGvProfile | None = None
         self._preview_editor: Callable[[], Any] | None = None
         self._preview_transform = self._preview_tag = None
         self._mpr_key = self._profile_key = None
         self.widget = qt.QGroupBox("MPR implant và đo xương")
         layout = qt.QFormLayout(self.widget)
+        _qt_configure_form_wrap(layout, qt)
 
         self.follow = qt.QCheckBox("Bám theo implant (gần–xa, ngoài–trong, ngang trục)")
         self.follow.toggled.connect(self._follow_toggled)
@@ -186,6 +572,7 @@ class ResliceMeasurePanel:
 
         form = qt.QGroupBox("Chất lượng xương định tính")
         form_layout = qt.QFormLayout(form)
+        _qt_configure_form_wrap(form_layout, qt)
         self._choices = {}
         for key, (title, options) in _OPTIONS.items():
             combo = self._choices[key] = qt.QComboBox()
@@ -208,7 +595,195 @@ class ResliceMeasurePanel:
         self.assessment_status.setWordWrap(True)
         form_layout.addRow(self.assessment_status)
         layout.addRow(form)
+        self._build_3d_tools_section(qt, layout)
+        self._refresh_measurement_views()
         self._set_controls_enabled(self._edit_block_reason() is None)
+
+    def _build_3d_tools_section(self, qt: Any, parent_layout: Any) -> None:
+        tools_group = qt.QGroupBox("Công cụ đo 3D & Lịch sử (CBCT_LPS, mm)")
+        self.tools_group = tools_group
+        tools_layout = qt.QFormLayout(tools_group)
+        _qt_configure_form_wrap(tools_layout, qt)
+
+        banner = qt.QLabel(_EMPTY_TOOLS_BANNER_VI)
+        _qt_configure_label(banner, qt)
+        tools_layout.addRow(banner)
+        self.tools_banner = banner
+
+        self.measure_label_input = _qt_make_text_input(qt, "Nhãn đo (tùy chọn, không PHI)")
+        tools_layout.addRow("Nhãn đo", self.measure_label_input)
+
+        # (a) 3D Linear Ruler
+        r_box = qt.QGroupBox("1. Thước đo 3D (mm)")
+        r_lay = qt.QFormLayout(r_box)
+        _qt_configure_form_wrap(r_lay, qt)
+        self.ruler3d_p1 = _qt_add_coord_row(r_lay, qt, "P1 (X,Y,Z mm)", (0.0, 0.0, 0.0))
+        self.ruler3d_p2 = _qt_add_coord_row(r_lay, qt, "P2 (X,Y,Z mm)", (10.0, 0.0, 0.0))
+        self.ruler3d_button = qt.QPushButton("Đo thước 3D")
+        self.ruler3d_button.clicked.connect(lambda _c=False: self.add_3d_ruler())
+        self.ruler3d_pick_button = qt.QPushButton("Chấm 2 điểm 3D")
+        self.ruler3d_pick_button.clicked.connect(lambda _c=False: self._place_tool_markup("ruler3d"))
+        _qt_add_pair(r_lay, qt, self.ruler3d_button, self.ruler3d_pick_button)
+        self.ruler3d_result = qt.QLabel("Chưa đo thước 3D.")
+        _qt_configure_label(self.ruler3d_result, qt)
+        r_lay.addRow(self.ruler3d_result)
+        tools_layout.addRow(r_box)
+
+        # (b) 3-point atan2 Angle Protractor
+        a_box = qt.QGroupBox("2. Đo góc atan2 (độ)")
+        a_lay = qt.QFormLayout(a_box)
+        _qt_configure_form_wrap(a_lay, qt)
+        self.angle3d_pa = _qt_add_coord_row(a_lay, qt, "A (X,Y,Z mm)", (1.0, 0.0, 0.0))
+        self.angle3d_vertex = _qt_add_coord_row(a_lay, qt, "Đỉnh B (mm)", (0.0, 0.0, 0.0))
+        self.angle3d_pc = _qt_add_coord_row(a_lay, qt, "C (X,Y,Z mm)", (0.0, 1.0, 0.0))
+        self.angle3d_button = qt.QPushButton("Đo góc atan2")
+        self.angle3d_button.clicked.connect(lambda _c=False: self.add_3point_angle())
+        self.angle3d_pick_button = qt.QPushButton("Chấm 3 điểm 3D")
+        self.angle3d_pick_button.clicked.connect(lambda _c=False: self._place_tool_markup("angle3d"))
+        _qt_add_pair(a_lay, qt, self.angle3d_button, self.angle3d_pick_button)
+        self.angle3d_result = qt.QLabel("Chưa đo góc 3 điểm.")
+        _qt_configure_label(self.angle3d_result, qt)
+        a_lay.addRow(self.angle3d_result)
+        tools_layout.addRow(a_box)
+
+        # (c) Alveolar Ridge Caliper
+        c_box = qt.QGroupBox("3. Đo bề rộng sống hàm (mm · ESTIMATED)")
+        c_lay = qt.QFormLayout(c_box)
+        _qt_configure_form_wrap(c_lay, qt)
+        self.caliper_crest = _qt_add_coord_row(c_lay, qt, "Mào (X,Y,Z mm)", (0.0, 0.0, 10.0))
+        self.caliper_buccal = _qt_add_coord_row(c_lay, qt, "Ngoài (mm)", (3.5, 0.0, 8.0))
+        self.caliper_lingual = _qt_add_coord_row(c_lay, qt, "Trong (mm)", (-3.5, 0.0, 8.0))
+        self.caliper_floor = _qt_add_coord_row(c_lay, qt, "Đáy/IAN (mm)", (0.0, 0.0, 0.0))
+        self.caliper_up = _qt_add_coord_row(c_lay, qt, "Trục lên", (0.0, 0.0, 1.0))
+        self.caliper_plate_spin = _qt_make_spin(
+            qt,
+            low=0.1,
+            high=20.0,
+            value=DEFAULT_MIN_BONE_PLATE_MM,
+            step=0.1,
+            suffix=" mm",
+            tooltip="Ước lượng bản xương (socket_engagement_qc_ivn.json: 1.5 mm) · cần bác sĩ xác nhận",
+        )
+        c_lay.addRow("Bản xương tối thiểu", self.caliper_plate_spin)
+        self.caliper_apical_spin = _qt_make_spin(
+            qt,
+            low=0.1,
+            high=20.0,
+            value=DEFAULT_APICAL_SAFETY_MARGIN_MM,
+            step=0.1,
+            suffix=" mm",
+            tooltip="Biên an toàn chóp quan sát (CImplantValidator BSR: 2.0 mm) · cần bác sĩ xác nhận",
+        )
+        c_lay.addRow("An toàn chóp", self.caliper_apical_spin)
+        self.caliper_button = qt.QPushButton("Đo sống hàm")
+        self.caliper_button.clicked.connect(lambda _c=False: self.add_ridge_caliper())
+        self.caliper_pick_button = qt.QPushButton("Chấm 4 mốc 3D")
+        self.caliper_pick_button.clicked.connect(lambda _c=False: self._place_tool_markup("caliper"))
+        _qt_add_pair(c_lay, qt, self.caliper_button, self.caliper_pick_button)
+        self.caliper_result = qt.QLabel("Chưa đo sống hàm. Kết quả là ESTIMATED, cần bác sĩ duyệt.")
+        _qt_configure_label(self.caliper_result, qt)
+        c_lay.addRow(self.caliper_result)
+        tools_layout.addRow(c_box)
+
+        # (d) Hazard Proximity Probe (IAN / Sinus / Tooth)
+        h_box = qt.QGroupBox("4. Cảnh báo khoảng cách (IAN / xoang / răng)")
+        h_lay = qt.QFormLayout(h_box)
+        _qt_configure_form_wrap(h_lay, qt)
+        self.hazard_kind_combo = qt.QComboBox()
+        for code, label_vi in _HAZARD_KIND_OPTIONS:
+            self.hazard_kind_combo.addItem(label_vi, code)
+        h_lay.addRow("Cấu trúc", self.hazard_kind_combo)
+        self.hazard_point = _qt_add_coord_row(h_lay, qt, "Điểm dò (mm)", (0.0, 0.0, 3.0))
+        self.hazard_from_pose_button = qt.QPushButton("Lấy chóp implant")
+        self.hazard_from_pose_button.clicked.connect(lambda _c=False: self.fill_hazard_point_from_pose())
+        h_lay.addRow(self.hazard_from_pose_button)
+        self.hazard_curve_edit = qt.QPlainTextEdit()
+        if hasattr(self.hazard_curve_edit, "setPlaceholderText"):
+            self.hazard_curve_edit.setPlaceholderText("Mỗi dòng 1 điểm LPS (mm): x, y, z")
+        _qt_configure_wrapped_edit(self.hazard_curve_edit, qt, max_height=76)
+        h_lay.addRow("Đường cong", self.hazard_curve_edit)
+        self.hazard_load_canal_button = qt.QPushButton("Nạp IAN đang vẽ")
+        self.hazard_load_canal_button.clicked.connect(lambda _c=False: self.load_hazard_curve_from_canal())
+        self.hazard_pick_curve_button = qt.QPushButton("Chấm đường cong")
+        self.hazard_pick_curve_button.clicked.connect(
+            lambda _c=False: self._place_tool_markup("hazard_curve")
+        )
+        _qt_add_pair(h_lay, qt, self.hazard_load_canal_button, self.hazard_pick_curve_button)
+        self.hazard_radius_spin = _qt_make_spin(
+            qt,
+            low=0.0,
+            high=50.0,
+            value=0.0,
+            step=0.05,
+            suffix=" mm",
+            tooltip="Mặc định 0.0 (đường tâm). Ví dụ thủ công BSR (canal_bsr_observed.json): 1.25 mm · cần bác sĩ xác nhận",
+        )
+        h_lay.addRow("Bán kính vùng", self.hazard_radius_spin)
+        self.hazard_margin_spin = _qt_make_spin(
+            qt,
+            low=0.05,
+            high=50.0,
+            value=DEFAULT_SAFETY_MARGIN_MM,
+            step=0.1,
+            suffix=" mm",
+            tooltip="Biên an toàn quan sát (CImplantValidator BSR: 2.0 mm) · cần bác sĩ xác nhận",
+        )
+        h_lay.addRow("Biên an toàn", self.hazard_margin_spin)
+        self.hazard_button = qt.QPushButton("Kiểm khoảng cách")
+        self.hazard_button.clicked.connect(lambda _c=False: self.add_hazard_probe())
+        h_lay.addRow(self.hazard_button)
+        self.hazard_result = qt.QLabel("Chưa kiểm khoảng cách tới cấu trúc nguy hiểm.")
+        _qt_configure_label(self.hazard_result, qt)
+        h_lay.addRow(self.hazard_result)
+        tools_layout.addRow(h_box)
+
+        # (e) Undo/Redo History + Summary List + Copy-Safe Non-PHI JSON Export
+        u_box = qt.QGroupBox("5. Hoàn tác / Làm lại & Xuất JSON không PHI")
+        u_lay = qt.QFormLayout(u_box)
+        _qt_configure_form_wrap(u_lay, qt)
+        self.history_status = qt.QLabel("Tổng: 0 mục · Hoàn tác: 0 · Làm lại: 0")
+        _qt_configure_label(self.history_status, qt)
+        u_lay.addRow(self.history_status)
+        self.undo_measure_button = qt.QPushButton("Hoàn tác")
+        self.undo_measure_button.clicked.connect(lambda _c=False: self.undo_measurement())
+        self.redo_measure_button = qt.QPushButton("Làm lại")
+        self.redo_measure_button.clicked.connect(lambda _c=False: self.redo_measurement())
+        _qt_add_pair(u_lay, qt, self.undo_measure_button, self.redo_measure_button)
+
+        self.measure_summary_view = qt.QPlainTextEdit()
+        self.measure_summary_view.setReadOnly(True)
+        _qt_configure_wrapped_edit(self.measure_summary_view, qt, max_height=140)
+        u_lay.addRow(self.measure_summary_view)
+
+        self.measure_item_combo = qt.QComboBox()
+        u_lay.addRow("Mục đang chọn", self.measure_item_combo)
+        self.measure_rename_input = _qt_make_text_input(qt, "Nhãn mới (không PHI)")
+        u_lay.addRow("Nhãn mới", self.measure_rename_input)
+        self.rename_measure_button = qt.QPushButton("Đổi nhãn")
+        self.rename_measure_button.clicked.connect(lambda _c=False: self.rename_selected_measurement())
+        self.remove_measure_button = qt.QPushButton("Xóa mục")
+        self.remove_measure_button.clicked.connect(lambda _c=False: self.remove_selected_measurement())
+        _qt_add_pair(u_lay, qt, self.rename_measure_button, self.remove_measure_button)
+        self.clear_measure_button = qt.QPushButton("Xóa tất cả phép đo")
+        self.clear_measure_button.clicked.connect(lambda _c=False: self.clear_measurements())
+        u_lay.addRow(self.clear_measure_button)
+
+        self.export_json_button = qt.QPushButton("Xuất JSON không PHI")
+        self.export_json_button.clicked.connect(lambda _c=False: self.export_measurements_json())
+        u_lay.addRow(self.export_json_button)
+        self.measure_json_view = qt.QPlainTextEdit()
+        self.measure_json_view.setReadOnly(True)
+        if hasattr(self.measure_json_view, "setPlaceholderText"):
+            self.measure_json_view.setPlaceholderText("JSON dibix.measurements.v1 (không PHI)")
+        _qt_configure_wrapped_edit(self.measure_json_view, qt, max_height=120)
+        u_lay.addRow(self.measure_json_view)
+
+        self.tools_status = qt.QLabel("")
+        _qt_configure_label(self.tools_status, qt)
+        u_lay.addRow(self.tools_status)
+        tools_layout.addRow(u_box)
+
+        parent_layout.addRow(tools_group)
 
     def _edit_block_reason(self) -> str | None:
         step = getattr(self, "step", None)
@@ -230,6 +805,13 @@ class ResliceMeasurePanel:
             return "BLOCKED: AI/agent hoặc người dùng chưa định danh không được thao tác Bước 5."
         return None
 
+    def _ensure_measurement_store(self) -> MeasurementAnnotationSet:
+        store = getattr(self, "_measurement_set", None)
+        if store is None:
+            store = MeasurementAnnotationSet()
+            self._measurement_set = store
+        return store
+
     def _set_controls_enabled(self, enabled: bool) -> None:
         controls = [
             getattr(self, "follow", None),
@@ -241,22 +823,55 @@ class ResliceMeasurePanel:
             *getattr(self, "_choices", {}).values(),
             getattr(self, "notes", None),
             getattr(self, "sign_button", None),
+            getattr(self, "measure_label_input", None),
+            *getattr(self, "ruler3d_p1", ()),
+            *getattr(self, "ruler3d_p2", ()),
+            getattr(self, "ruler3d_button", None),
+            getattr(self, "ruler3d_pick_button", None),
+            *getattr(self, "angle3d_pa", ()),
+            *getattr(self, "angle3d_vertex", ()),
+            *getattr(self, "angle3d_pc", ()),
+            getattr(self, "angle3d_button", None),
+            getattr(self, "angle3d_pick_button", None),
+            *getattr(self, "caliper_crest", ()),
+            *getattr(self, "caliper_buccal", ()),
+            *getattr(self, "caliper_lingual", ()),
+            *getattr(self, "caliper_floor", ()),
+            *getattr(self, "caliper_up", ()),
+            getattr(self, "caliper_plate_spin", None),
+            getattr(self, "caliper_apical_spin", None),
+            getattr(self, "caliper_button", None),
+            getattr(self, "caliper_pick_button", None),
+            getattr(self, "hazard_kind_combo", None),
+            *getattr(self, "hazard_point", ()),
+            getattr(self, "hazard_from_pose_button", None),
+            getattr(self, "hazard_curve_edit", None),
+            getattr(self, "hazard_load_canal_button", None),
+            getattr(self, "hazard_pick_curve_button", None),
+            getattr(self, "hazard_radius_spin", None),
+            getattr(self, "hazard_margin_spin", None),
+            getattr(self, "hazard_button", None),
+            getattr(self, "measure_item_combo", None),
+            getattr(self, "measure_rename_input", None),
+            getattr(self, "export_json_button", None),
         ]
         for ctrl in controls:
-            if ctrl is not None and hasattr(ctrl, "setEnabled"):
-                ctrl.setEnabled(enabled)
+            _qt_set_enabled(ctrl, enabled)
+        store = self._ensure_measurement_store()
+        has_items = len(store.items) > 0
+        _qt_set_enabled(getattr(self, "undo_measure_button", None), enabled and store.can_undo)
+        _qt_set_enabled(getattr(self, "redo_measure_button", None), enabled and store.can_redo)
+        _qt_set_enabled(getattr(self, "rename_measure_button", None), enabled and has_items)
+        _qt_set_enabled(getattr(self, "remove_measure_button", None), enabled and has_items)
+        _qt_set_enabled(getattr(self, "clear_measure_button", None), enabled and has_items)
 
     def refresh(self) -> None:
         if self.step.sync_case():
-            if hasattr(self.follow, "blockSignals"):
-                self.follow.blockSignals(True)
-            try:
-                self.follow.setChecked(False)
-            finally:
-                if hasattr(self.follow, "blockSignals"):
-                    self.follow.blockSignals(False)
+            _qt_set_checked(self.follow, False)
             self._restore_views()
             self._drop_rulers_internal()
+            self._drop_tool_markups_internal()
+            self._reset_measurements_internal()
             self.angle.setValue(0.0)
             self.depth.setValue(0.0)
             for combo in self._choices.values():
@@ -266,16 +881,11 @@ class ResliceMeasurePanel:
             self.mpr_status.clear()
             self._clear_concentric_profile()
         editable = self._edit_block_reason() is None
-        if not editable and getattr(self, "follow", None) is not None and getattr(self.follow, "checked", False):
-            if hasattr(self.follow, "blockSignals"):
-                self.follow.blockSignals(True)
-            try:
-                self.follow.setChecked(False)
-            finally:
-                if hasattr(self.follow, "blockSignals"):
-                    self.follow.blockSignals(False)
+        if not editable and _qt_read_checked(getattr(self, "follow", None)):
+            _qt_set_checked(self.follow, False)
             self._restore_views()
             self.mpr_status.clear()
+        self._refresh_measurement_views()
         self._set_controls_enabled(editable)
         self.step.bind_editor(self._on_implant_changed)
         editor = self._preview_editor() if self._preview_editor else None
@@ -310,16 +920,8 @@ class ResliceMeasurePanel:
     def _follow_toggled(self, checked: bool) -> None:
         reason = self._edit_block_reason()
         if reason is not None:
-            follow = getattr(self, "follow", None)
-            if follow is not None and checked:
-                if hasattr(follow, "blockSignals"):
-                    follow.blockSignals(True)
-                try:
-                    if hasattr(follow, "setChecked"):
-                        follow.setChecked(False)
-                finally:
-                    if hasattr(follow, "blockSignals"):
-                        follow.blockSignals(False)
+            if checked:
+                _qt_set_checked(getattr(self, "follow", None), False)
             mpr_status = getattr(self, "mpr_status", None)
             if mpr_status is not None and hasattr(mpr_status, "setText"):
                 mpr_status.setText(reason)
@@ -344,7 +946,7 @@ class ResliceMeasurePanel:
         return widgets
 
     def _sync_mpr(self, *_args: Any) -> None:
-        if not self.follow.checked or self._edit_block_reason() is not None:
+        if not _qt_read_checked(self.follow) or self._edit_block_reason() is not None:
             return
         try:
             pose = self.step.pose()
@@ -357,12 +959,14 @@ class ResliceMeasurePanel:
             widgets = self._slice_widgets()
             nodes = {key: widget.mrmlSliceNode() for key, widget in widgets.items()}
             volume = self.step.volume_node
+            angle_val = _qt_read_value(self.angle, 0.0)
+            depth_val = _qt_read_value(self.depth, 0.0)
             key = (tuple(pose.platform_lps), tuple(pose.axis_lps), tuple(bl) if bl is not None else None,
-                   self.angle.value, self.depth.value, volume, tuple(nodes.values()))
+                   angle_val, depth_val, volume, tuple(nodes.values()))
             if key == self._mpr_key:
                 return
             planes = implant_mpr(pose.platform_lps, pose.axis_lps, bl,
-                                 angle_deg=self.angle.value, depth_mm=self.depth.value)
+                                 angle_deg=angle_val, depth_mm=depth_val)
             if not self._views or tuple(row[0] for row in self._views) != tuple(nodes.values()):
                 self._restore_views()
                 self._capture_views(widgets)
@@ -459,6 +1063,14 @@ class ResliceMeasurePanel:
                 text = f"{reading.raw_intensity[0]:g} {GRAY_VALUE_LABEL}"
             elif kind == "distance":
                 text = f"Khoảng cách thẳng giữa hai điểm đã chọn · {measure_distance_mm(*points):.3f} mm"
+                if self._edit_block_reason() is None and len(points) == 2:
+                    try:
+                        record = measure_3d_distance(points[0], points[1], label="Thước 2 điểm")
+                        self._ensure_measurement_store().add(record)
+                        self._refresh_measurement_views(clear_json=True)
+                        self._set_controls_enabled(True)
+                    except ClinicalMeasurementError as exc:
+                        _qt_set_text(getattr(self, "tools_status", None), str(exc))
             else:
                 text = f"{measure_angle_deg(*points):.2f} °"
         except _GEOMETRY_ERRORS as exc:
@@ -585,8 +1197,8 @@ class ResliceMeasurePanel:
             if st is not None and hasattr(st, "setText"):
                 st.setText(reason)
             return
-        payload = {key: combo.currentData for key, combo in self._choices.items()}
-        payload["notes"] = self.notes.toPlainText()
+        payload = {key: _qt_combo_data(combo, None) for key, combo in self._choices.items()}
+        payload["notes"] = _qt_read_text(self.notes)
         try:
             signed = self.step.save_assessment(payload, actor=self._actor())
         except (BoneQualityError, WorkflowGateError, ResliceMeasureError) as exc:
@@ -596,11 +1208,592 @@ class ResliceMeasurePanel:
         if self._on_saved is not None:
             self._on_saved()
 
+    def _reset_measurements_internal(self) -> None:
+        self._measurement_set = MeasurementAnnotationSet()
+        self._measure_item_ids = []
+        for attr, default_txt in (
+            ("ruler3d_result", "Chưa đo thước 3D."),
+            ("angle3d_result", "Chưa đo góc 3 điểm."),
+            ("caliper_result", "Chưa đo sống hàm. Kết quả là ESTIMATED, cần bác sĩ duyệt."),
+            ("hazard_result", "Chưa kiểm khoảng cách tới cấu trúc nguy hiểm."),
+            ("tools_status", ""),
+        ):
+            _qt_set_text(getattr(self, attr, None), default_txt)
+        for attr in ("measure_label_input", "measure_rename_input", "hazard_curve_edit", "measure_json_view"):
+            _qt_clear_widget(getattr(self, attr, None))
+        self._refresh_measurement_views(clear_json=True)
+
+    def _drop_tool_markups_internal(self) -> None:
+        tags_map = getattr(self, "_tool_markup_tags", None)
+        nodes_map = getattr(self, "_tool_markups", None)
+        if nodes_map:
+            import slicer  # type: ignore
+
+            for key, node in nodes_map.items():
+                if tags_map and key in tags_map:
+                    for tag in tags_map[key]:
+                        if tag is not None and hasattr(node, "RemoveObserver"):
+                            node.RemoveObserver(tag)
+                scene = node.GetScene()
+                if scene is not None:
+                    self._stop_placing_ruler(slicer, node)
+                    scene.RemoveNode(node)
+            nodes_map.clear()
+        if tags_map is not None:
+            tags_map.clear()
+
+    def _tool_label(self, default_label: str) -> str:
+        raw = _qt_read_text(getattr(self, "measure_label_input", None)).strip()
+        return raw if raw else default_label
+
+    @staticmethod
+    def _read_point_spins(spins: Any, fallback: tuple[float, float, float]) -> tuple[float, float, float]:
+        if not spins or len(spins) != 3:
+            return fallback
+        return (
+            _qt_read_value(spins[0], fallback[0]),
+            _qt_read_value(spins[1], fallback[1]),
+            _qt_read_value(spins[2], fallback[2]),
+        )
+
+    @staticmethod
+    def _set_point_spins(spins: Any, pt: Sequence[float]) -> None:
+        if not spins or len(spins) != 3:
+            return
+        for spin, coord in zip(spins, pt):
+            _qt_set_value(spin, float(coord))
+
+    def _refresh_measurement_views(self, *, clear_json: bool = False) -> None:
+        store = self._ensure_measurement_store()
+        hist = getattr(self, "history_status", None)
+        _qt_set_text(
+            hist,
+            f"Tổng: {len(store.items)} mục · Hoàn tác: {store.undo_depth} · Làm lại: {store.redo_depth}",
+        )
+        summary = getattr(self, "measure_summary_view", None)
+        _qt_set_text(summary, format_measurement_summary(store))
+
+        combo = getattr(self, "measure_item_combo", None)
+        prev_id = self._selected_measurement_id()
+        self._measure_item_ids = [str(m.measurement_id or "") for m in store.items]
+        if combo is not None:
+            if hasattr(combo, "clear"):
+                combo.clear()
+            if hasattr(combo, "removeItem") and hasattr(combo, "count"):
+                cnt_raw = combo.count() if callable(combo.count) else combo.count
+                while int(cnt_raw) > 0:
+                    combo.removeItem(0)
+                    cnt_raw = combo.count() if callable(combo.count) else combo.count
+            for item in store.items:
+                mid = str(item.measurement_id or "")
+                combo.addItem(f"{mid} · {item.label}", mid)
+            if prev_id and prev_id in self._measure_item_ids:
+                idx = self._measure_item_ids.index(prev_id)
+                if hasattr(combo, "setCurrentIndex"):
+                    combo.setCurrentIndex(idx)
+            elif self._measure_item_ids and hasattr(combo, "setCurrentIndex"):
+                combo.setCurrentIndex(0)
+
+        if clear_json:
+            _qt_clear_widget(getattr(self, "measure_json_view", None))
+
+    def _selected_measurement_id(self) -> str | None:
+        combo = getattr(self, "measure_item_combo", None)
+        if combo is None:
+            return None
+        data = _qt_combo_data(combo, default=None)
+        if type(data) is str and data:
+            return data
+        idx = _qt_combo_index(combo)
+        ids = getattr(self, "_measure_item_ids", [])
+        if 0 <= idx < len(ids) and ids[idx]:
+            return ids[idx]
+        return None
+
+    def _report_tool_block(self, target_attr: str, reason: str) -> None:
+        _qt_set_text(getattr(self, target_attr, None), reason)
+        _qt_set_text(getattr(self, "tools_status", None), reason)
+
+    def _place_tool_markup(self, tool_key: str) -> None:
+        reason = self._edit_block_reason()
+        target_map = {
+            "ruler3d": "ruler3d_result",
+            "angle3d": "angle3d_result",
+            "caliper": "caliper_result",
+            "hazard_curve": "hazard_result",
+        }
+        target_attr = target_map.get(tool_key, "tools_status")
+        if reason is not None:
+            self._report_tool_block(target_attr, reason)
+            return
+
+        import slicer  # type: ignore
+
+        cls_name, count, prompt = _TOOL_MARKUPS[tool_key]
+        try:
+            volume_affine_lps(self.step.volume_node)
+        except _GEOMETRY_ERRORS as exc:
+            _qt_set_text(getattr(self, target_attr, None), str(exc))
+            return
+
+        nodes_map = getattr(self, "_tool_markups", None)
+        if nodes_map is None:
+            nodes_map = {}
+            self._tool_markups = nodes_map
+        tags_map = getattr(self, "_tool_markup_tags", None)
+        if tags_map is None:
+            tags_map = {}
+            self._tool_markup_tags = tags_map
+
+        node = nodes_map.get(tool_key)
+        if node is None or node.GetScene() is None:
+            node = slicer.mrmlScene.AddNewNodeByClass(cls_name, "ImplantVN " + prompt)
+            nodes_map[tool_key] = node
+            node.CreateDefaultDisplayNodes()
+            if tool_key not in ("ruler3d", "hazard_curve") and count > 0:
+                if hasattr(node, "SetMaximumNumberOfControlPoints"):
+                    node.SetMaximumNumberOfControlPoints(count)
+                if hasattr(node, "SetRequiredNumberOfControlPoints"):
+                    node.SetRequiredNumberOfControlPoints(count)
+            if hasattr(node, "SetControlPointLabelFormat"):
+                node.SetControlPointLabelFormat("%d")
+            tags = tags_map.setdefault(tool_key, [])
+            for event in (
+                node.PointModifiedEvent,
+                node.PointPositionDefinedEvent,
+                node.PointPositionUndefinedEvent,
+            ):
+                tags.append(
+                    node.AddObserver(event, lambda *_, key=tool_key: self._read_tool_markup(key))
+                )
+        node.RemoveAllControlPoints()
+        if hasattr(node, "SetLastUsedControlPointNumber"):
+            node.SetLastUsedControlPointNumber(0)
+        markups = slicer.modules.markups.logic()
+        markups.SetActiveList(node)
+        persistent = tool_key == "hazard_curve"
+        started = markups.StartPlaceMode(persistent)
+        _qt_set_text(
+            getattr(self, target_attr, None),
+            prompt if started else "Không mở được chế độ đặt điểm đo 3D",
+        )
+
+    def _read_tool_markup(self, tool_key: str) -> None:
+        if self._edit_block_reason() is not None:
+            return
+        nodes_map = getattr(self, "_tool_markups", None)
+        if not nodes_map or tool_key not in nodes_map:
+            return
+
+        import slicer  # type: ignore
+
+        node = nodes_map[tool_key]
+        _, expected_count, prompt = _TOOL_MARKUPS[tool_key]
+        defined = int(node.GetNumberOfDefinedControlPoints())
+        if tool_key == "hazard_curve":
+            total = int(node.GetNumberOfControlPoints()) if hasattr(node, "GetNumberOfControlPoints") else defined
+            if defined < 2 or defined != total:
+                _qt_set_text(getattr(self, "hazard_result", None), prompt)
+                return
+            try:
+                pts = defined_markup_points_lps(node, defined)
+            except _GEOMETRY_ERRORS as exc:
+                _qt_set_text(getattr(self, "hazard_result", None), str(exc))
+                return
+            text = "\n".join(_fmt_lps_point(p) for p in pts)
+            _qt_set_text(getattr(self, "hazard_curve_edit", None), text)
+            _qt_set_text(getattr(self, "hazard_result", None), f"Đã nạp {len(pts)} điểm LPS.")
+            return
+
+        if defined != expected_count:
+            target_attr = {
+                "ruler3d": "ruler3d_result",
+                "angle3d": "angle3d_result",
+                "caliper": "caliper_result",
+            }.get(tool_key, "tools_status")
+            _qt_set_text(getattr(self, target_attr, None), prompt)
+            return
+
+        self._stop_placing_ruler(slicer, node)
+        try:
+            pts = defined_markup_points_lps(node, expected_count)
+        except _GEOMETRY_ERRORS as exc:
+            _qt_set_text(getattr(self, "tools_status", None), str(exc))
+            return
+
+        if tool_key == "ruler3d":
+            self._set_point_spins(getattr(self, "ruler3d_p1", None), pts[0])
+            self._set_point_spins(getattr(self, "ruler3d_p2", None), pts[1])
+            self.add_3d_ruler()
+        elif tool_key == "angle3d":
+            self._set_point_spins(getattr(self, "angle3d_pa", None), pts[0])
+            self._set_point_spins(getattr(self, "angle3d_vertex", None), pts[1])
+            self._set_point_spins(getattr(self, "angle3d_pc", None), pts[2])
+            self.add_3point_angle()
+        elif tool_key == "caliper":
+            self._set_point_spins(getattr(self, "caliper_crest", None), pts[0])
+            self._set_point_spins(getattr(self, "caliper_buccal", None), pts[1])
+            self._set_point_spins(getattr(self, "caliper_lingual", None), pts[2])
+            self._set_point_spins(getattr(self, "caliper_floor", None), pts[3])
+            self.add_ridge_caliper()
+
+    def add_3d_ruler(self) -> LinearRulerMeasurement | None:
+        reason = self._edit_block_reason()
+        if reason is not None:
+            self._report_tool_block("ruler3d_result", reason)
+            return None
+        p1 = self._read_point_spins(getattr(self, "ruler3d_p1", None), (0.0, 0.0, 0.0))
+        p2 = self._read_point_spins(getattr(self, "ruler3d_p2", None), (0.0, 0.0, 0.0))
+        label = self._tool_label("Thước đo 3D")
+        try:
+            record = measure_3d_distance(p1, p2, label=label)
+            stored = self._ensure_measurement_store().add(record)
+        except ClinicalMeasurementError as exc:
+            _qt_set_text(getattr(self, "ruler3d_result", None), f"Lỗi thước 3D: {exc}")
+            _qt_set_text(getattr(self, "tools_status", None), str(exc))
+            return None
+        assert isinstance(stored, LinearRulerMeasurement)
+        _qt_set_text(
+            getattr(self, "ruler3d_result", None),
+            f"[{stored.measurement_id}] Khoảng cách 3D: {stored.distance_mm:.3f} mm (CBCT_LPS)",
+        )
+        _qt_set_text(getattr(self, "tools_status", None), f"Đã lưu thước 3D {stored.measurement_id}.")
+        self._refresh_measurement_views(clear_json=True)
+        self._set_controls_enabled(True)
+        return stored
+
+    def add_3point_angle(self) -> AngleProtractorMeasurement | None:
+        reason = self._edit_block_reason()
+        if reason is not None:
+            self._report_tool_block("angle3d_result", reason)
+            return None
+        pa = self._read_point_spins(getattr(self, "angle3d_pa", None), (0.0, 0.0, 0.0))
+        vx = self._read_point_spins(getattr(self, "angle3d_vertex", None), (0.0, 0.0, 0.0))
+        pc = self._read_point_spins(getattr(self, "angle3d_pc", None), (0.0, 0.0, 0.0))
+        label = self._tool_label("Góc atan2")
+        try:
+            record = measure_3point_angle(pa, vx, pc, label=label)
+            stored = self._ensure_measurement_store().add(record)
+        except ClinicalMeasurementError as exc:
+            _qt_set_text(getattr(self, "angle3d_result", None), f"Lỗi đo góc: {exc}")
+            _qt_set_text(getattr(self, "tools_status", None), str(exc))
+            return None
+        assert isinstance(stored, AngleProtractorMeasurement)
+        _qt_set_text(
+            getattr(self, "angle3d_result", None),
+            f"[{stored.measurement_id}] Góc atan2: {stored.angle_deg:.2f}° "
+            f"(cạnh BA {stored.leg_a_mm:.2f} mm, BC {stored.leg_c_mm:.2f} mm)",
+        )
+        _qt_set_text(getattr(self, "tools_status", None), f"Đã lưu góc {stored.measurement_id}.")
+        self._refresh_measurement_views(clear_json=True)
+        self._set_controls_enabled(True)
+        return stored
+
+    def add_ridge_caliper(self) -> RidgeCrossSectionCaliper | None:
+        reason = self._edit_block_reason()
+        if reason is not None:
+            self._report_tool_block("caliper_result", reason)
+            return None
+        crest = self._read_point_spins(getattr(self, "caliper_crest", None), (0.0, 0.0, 0.0))
+        buccal = self._read_point_spins(getattr(self, "caliper_buccal", None), (0.0, 0.0, 0.0))
+        lingual = self._read_point_spins(getattr(self, "caliper_lingual", None), (0.0, 0.0, 0.0))
+        floor = self._read_point_spins(getattr(self, "caliper_floor", None), (0.0, 0.0, 0.0))
+        up = self._read_point_spins(getattr(self, "caliper_up", None), (0.0, 0.0, 1.0))
+        plate = _qt_read_value(getattr(self, "caliper_plate_spin", None), DEFAULT_MIN_BONE_PLATE_MM)
+        apical = _qt_read_value(getattr(self, "caliper_apical_spin", None), DEFAULT_APICAL_SAFETY_MARGIN_MM)
+        label = self._tool_label("Sống hàm")
+        try:
+            record = measure_ridge_caliper(
+                crest,
+                buccal,
+                lingual,
+                floor,
+                up,
+                label=label,
+                min_bone_plate_mm=plate,
+                apical_safety_margin_mm=apical,
+            )
+            stored = self._ensure_measurement_store().add(record)
+        except ClinicalMeasurementError as exc:
+            _qt_set_text(getattr(self, "caliper_result", None), f"Lỗi đo sống hàm: {exc}")
+            _qt_set_text(getattr(self, "tools_status", None), str(exc))
+            return None
+        assert isinstance(stored, RidgeCrossSectionCaliper)
+        d_txt = (
+            f"{stored.recommended_max_diameter_mm:.2f} mm"
+            if stored.recommended_max_diameter_mm is not None
+            else "không đủ biên xương"
+        )
+        l_txt = (
+            f"{stored.recommended_max_length_mm:.2f} mm"
+            if stored.recommended_max_length_mm is not None
+            else "không đủ chiều cao"
+        )
+        _qt_set_text(
+            getattr(self, "caliper_result", None),
+            f"[{stored.measurement_id}] ESTIMATED · rộng {stored.ridge_width_mm:.2f} mm · "
+            f"cao {stored.vertical_height_mm:.2f} mm · Ø max {d_txt} · L max {l_txt} · "
+            "cần bác sĩ duyệt",
+        )
+        _qt_set_text(getattr(self, "tools_status", None), f"Đã lưu sống hàm {stored.measurement_id}.")
+        self._refresh_measurement_views(clear_json=True)
+        self._set_controls_enabled(True)
+        return stored
+
+    def fill_hazard_point_from_pose(self) -> bool:
+        reason = self._edit_block_reason()
+        if reason is not None:
+            self._report_tool_block("hazard_result", reason)
+            return False
+        try:
+            pose = self.step.pose()
+            frame = build_implant_frame(pose.platform_lps, pose.axis_lps)
+            apex = np.asarray(frame.platform_lps, dtype=float) + float(pose.length_mm) * np.asarray(
+                frame.axis_lps, dtype=float
+            )
+            if not np.all(np.isfinite(apex)):
+                raise ResliceMeasureError("Tọa độ chóp implant không hữu hạn")
+        except _GEOMETRY_ERRORS as exc:
+            _qt_set_text(getattr(self, "hazard_result", None), str(exc))
+            return False
+        self._set_point_spins(getattr(self, "hazard_point", None), tuple(float(v) for v in apex))
+        _qt_set_text(
+            getattr(self, "hazard_result", None),
+            f"Đã nạp chóp implant LPS: ({apex[0]:.2f}, {apex[1]:.2f}, {apex[2]:.2f}) mm.",
+        )
+        return True
+
+    def load_hazard_curve_from_canal(self) -> bool:
+        reason = self._edit_block_reason()
+        if reason is not None:
+            self._report_tool_block("hazard_result", reason)
+            return False
+        try:
+            from ..logic.implant_edit import clinician_canal_for
+
+            canal_path, canal_err = clinician_canal_for(getattr(self.step, "session", None))
+        except (ImportError, ValueError, RuntimeError):
+            _qt_set_text(getattr(self, "hazard_result", None), "Không đọc được ống thần kinh IAN từ phiên.")
+            return False
+        if canal_err or canal_path is None:
+            _qt_set_text(
+                getattr(self, "hazard_result", None),
+                "Chưa có đường cong IAN hợp lệ do bác sĩ vẽ ở Bước 3.",
+            )
+            return False
+        pts = getattr(canal_path, "points", None)
+        if pts is None:
+            _qt_set_text(getattr(self, "hazard_result", None), "Đường cong IAN thiếu tọa độ điểm.")
+            return False
+        arr = np.asarray(pts, dtype=float)
+        if arr.ndim != 2 or arr.shape[1] != 3 or arr.shape[0] < 2 or not np.all(np.isfinite(arr)):
+            _qt_set_text(getattr(self, "hazard_result", None), "Đường cong IAN không hợp lệ.")
+            return False
+        lines = [_fmt_lps_point(row) for row in arr]
+        _qt_set_text(getattr(self, "hazard_curve_edit", None), "\n".join(lines))
+        radii = getattr(canal_path, "radii_mm", None)
+        if radii is not None:
+            rad_arr = np.asarray(radii, dtype=float)
+            if rad_arr.size > 0 and np.all(np.isfinite(rad_arr)):
+                max_r = float(np.max(rad_arr))
+                if max_r >= 0.0:
+                    _qt_set_value(getattr(self, "hazard_radius_spin", None), max_r)
+        _qt_set_text(
+            getattr(self, "hazard_result", None),
+            f"Đã nạp {arr.shape[0]} điểm IAN (CBCT_LPS, mm) · cần bác sĩ xác nhận bán kính.",
+        )
+        return True
+
+    def add_hazard_probe(self) -> HazardDistanceProbe | None:
+        reason = self._edit_block_reason()
+        if reason is not None:
+            self._report_tool_block("hazard_result", reason)
+            return None
+        pt = self._read_point_spins(getattr(self, "hazard_point", None), (0.0, 0.0, 0.0))
+        curve_raw = _qt_read_text(getattr(self, "hazard_curve_edit", None))
+        radius = _qt_read_value(getattr(self, "hazard_radius_spin", None), 0.0)
+        margin = _qt_read_value(getattr(self, "hazard_margin_spin", None), DEFAULT_SAFETY_MARGIN_MM)
+        kind_code = str(_qt_combo_data(getattr(self, "hazard_kind_combo", None), "IAN"))
+        default_label = {
+            "IAN": "Cảnh báo IAN",
+            "SINUS": "Cảnh báo xoang hàm",
+            "TOOTH": "Cảnh báo răng kế cận",
+        }.get(kind_code, "Cảnh báo cấu trúc")
+        label = self._tool_label(default_label)
+        try:
+            polyline = _parse_polyline_text(curve_raw)
+            record = measure_point_to_hazard_curve(
+                pt,
+                polyline,
+                hazard_radius_mm=radius,
+                safety_margin_mm=margin,
+                label=label,
+            )
+            stored = self._ensure_measurement_store().add(record)
+        except ClinicalMeasurementError as exc:
+            _qt_set_text(getattr(self, "hazard_result", None), f"Lỗi cảnh báo: {exc}")
+            _qt_set_text(getattr(self, "tools_status", None), str(exc))
+            return None
+        assert isinstance(stored, HazardDistanceProbe)
+        band_vi = _SAFETY_BAND_VI.get(stored.safety_band, stored.safety_band)
+        breach_txt = " · XUYÊN VÀO VÙNG NGUY HIỂM" if stored.penetrates_hazard else ""
+        cp = stored.closest_lps
+        _qt_set_text(
+            getattr(self, "hazard_result", None),
+            f"[{stored.measurement_id}] {band_vi}{breach_txt} · hở bề mặt {stored.surface_clearance_mm:.2f} mm "
+            f"(tâm {stored.center_distance_mm:.2f} mm, đoạn #{stored.closest_segment_index}, "
+            f"gần nhất {cp[0]:.2f}, {cp[1]:.2f}, {cp[2]:.2f})",
+        )
+        _qt_set_text(getattr(self, "tools_status", None), f"Đã lưu cảnh báo {stored.measurement_id}.")
+        self._refresh_measurement_views(clear_json=True)
+        self._set_controls_enabled(True)
+        return stored
+
+    def apply_measurement_pose_transform(self, transform_4x4: Any) -> bool:
+        """Rigidly transform all stored annotations in CBCT_LPS via ``ivn.frames`` (undoable)."""
+        reason = self._edit_block_reason()
+        if reason is not None:
+            _qt_set_text(getattr(self, "tools_status", None), reason)
+            return False
+        store = self._ensure_measurement_store()
+        before_depth = store.undo_depth
+        try:
+            store.transform_se3(transform_4x4)
+        except ClinicalMeasurementError as exc:
+            _qt_set_text(getattr(self, "tools_status", None), f"Lỗi biến đổi SE(3): {exc}")
+            return False
+        changed = store.undo_depth != before_depth
+        if changed:
+            _qt_set_text(getattr(self, "tools_status", None), "Đã áp biến đổi cứng SE(3) cho các phép đo.")
+            self._refresh_measurement_views(clear_json=True)
+            self._set_controls_enabled(True)
+        return changed
+
+    def undo_measurement(self) -> bool:
+        reason = self._edit_block_reason()
+        if reason is not None:
+            _qt_set_text(getattr(self, "tools_status", None), reason)
+            return False
+        ok = self._ensure_measurement_store().undo()
+        _qt_set_text(
+            getattr(self, "tools_status", None),
+            "Đã hoàn tác 1 bước đo 3D." if ok else "Không còn bước đo nào để hoàn tác.",
+        )
+        self._refresh_measurement_views(clear_json=True)
+        self._set_controls_enabled(True)
+        return ok
+
+    def redo_measurement(self) -> bool:
+        reason = self._edit_block_reason()
+        if reason is not None:
+            _qt_set_text(getattr(self, "tools_status", None), reason)
+            return False
+        ok = self._ensure_measurement_store().redo()
+        _qt_set_text(
+            getattr(self, "tools_status", None),
+            "Đã làm lại 1 bước đo 3D." if ok else "Không còn bước đo nào để làm lại.",
+        )
+        self._refresh_measurement_views(clear_json=True)
+        self._set_controls_enabled(True)
+        return ok
+
+    def rename_selected_measurement(self, new_label: str | None = None) -> bool:
+        reason = self._edit_block_reason()
+        if reason is not None:
+            _qt_set_text(getattr(self, "tools_status", None), reason)
+            return False
+        mid = self._selected_measurement_id()
+        if not mid:
+            _qt_set_text(getattr(self, "tools_status", None), "Chưa chọn phép đo để đổi nhãn.")
+            return False
+        label = (
+            new_label
+            if new_label is not None
+            else _qt_read_text(getattr(self, "measure_rename_input", None))
+        )
+        try:
+            self._ensure_measurement_store().rename(mid, label)
+        except ClinicalMeasurementError as exc:
+            _qt_set_text(getattr(self, "tools_status", None), f"Lỗi đổi nhãn: {exc}")
+            return False
+        _qt_clear_widget(getattr(self, "measure_rename_input", None))
+        _qt_set_text(getattr(self, "tools_status", None), f"Đã đổi nhãn {mid}.")
+        self._refresh_measurement_views(clear_json=True)
+        self._set_controls_enabled(True)
+        return True
+
+    def remove_selected_measurement(self) -> bool:
+        reason = self._edit_block_reason()
+        if reason is not None:
+            _qt_set_text(getattr(self, "tools_status", None), reason)
+            return False
+        mid = self._selected_measurement_id()
+        if not mid:
+            _qt_set_text(getattr(self, "tools_status", None), "Chưa chọn phép đo để xóa.")
+            return False
+        try:
+            self._ensure_measurement_store().remove(mid)
+        except ClinicalMeasurementError as exc:
+            _qt_set_text(getattr(self, "tools_status", None), f"Lỗi xóa phép đo: {exc}")
+            return False
+        _qt_set_text(getattr(self, "tools_status", None), f"Đã xóa phép đo {mid}.")
+        self._refresh_measurement_views(clear_json=True)
+        self._set_controls_enabled(True)
+        return True
+
+    def clear_measurements(self) -> int:
+        reason = self._edit_block_reason()
+        if reason is not None:
+            _qt_set_text(getattr(self, "tools_status", None), reason)
+            return 0
+        count = self._ensure_measurement_store().clear()
+        _qt_set_text(
+            getattr(self, "tools_status", None),
+            f"Đã xóa {count} phép đo (có thể Hoàn tác)." if count else "Danh sách phép đo đang trống.",
+        )
+        self._refresh_measurement_views(clear_json=True)
+        self._set_controls_enabled(True)
+        return count
+
+    def export_measurements_json(self) -> str | None:
+        reason = self._edit_block_reason()
+        if reason is not None:
+            _qt_set_text(getattr(self, "tools_status", None), reason)
+            return None
+        try:
+            raw_json = self._ensure_measurement_store().to_json(indent=2)
+        except ClinicalMeasurementError as exc:
+            _qt_clear_widget(getattr(self, "measure_json_view", None))
+            _qt_set_text(getattr(self, "tools_status", None), f"Lỗi xuất JSON không PHI: {exc}")
+            return None
+        _qt_set_text(getattr(self, "measure_json_view", None), raw_json)
+        copied = False
+        try:
+            import qt  # type: ignore
+
+            app_cls = getattr(qt, "QApplication", None)
+            clipboard_fn = getattr(app_cls, "clipboard", None)
+            if callable(clipboard_fn):
+                clip = clipboard_fn()
+                if clip is not None and hasattr(clip, "setText"):
+                    clip.setText(raw_json)
+                    copied = True
+        except (ImportError, RuntimeError):
+            copied = False
+        msg = (
+            "Đã xuất & sao chép JSON không PHI (dibix.measurements.v1)."
+            if copied
+            else "Đã xuất JSON không PHI (dibix.measurements.v1) — chọn và sao chép trong khung."
+        )
+        _qt_set_text(getattr(self, "tools_status", None), msg)
+        return raw_json
+
     def dispose(self) -> None:
         self.step.unbind_editor()
         self._bind_preview(None)
         self._restore_views()
         self._drop_rulers_internal()
+        self._drop_tool_markups_internal()
         self._clear_concentric_profile()
 
 
