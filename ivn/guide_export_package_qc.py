@@ -3207,7 +3207,7 @@ def evaluate_guide_export_package_qc(
     All coordinates are in ``CBCT_LPS`` (mm). Returns a self-verifying, tamper-evident
     :class:`GuideExportPackageQC` with deterministic ``mesh_sha256`` and ``manifest_sha256``.
     """
-    return _evaluate_guide_export_package_qc_impl(
+    return _EVAL_GUIDE_EXPORT_PACKAGE_QC_IMPL_BOUND(
         guide_vertices_lps,
         guide_faces,
         embossed_label=embossed_label,
@@ -3253,6 +3253,11 @@ def _evaluate_guide_export_package_qc_impl(
         seen_sids.add(dk)
         bom_list.append(entry)
         bom_dicts.append(bd)
+
+    if type(_skip_bore_indices) is not frozenset or not all(
+        type(idx_s) is int and 0 <= idx_s < len(bom_dicts) for idx_s in _skip_bore_indices
+    ):
+        raise GuideExportPackageError("_skip_bore_indices: INVALID_SKIP_INDICES")
 
     v_raw = _coerce_vertices_n3(guide_vertices_lps, "guide_vertices_lps")
     f_raw = _coerce_faces_m3(guide_faces, int(v_raw.shape[0]), "guide_faces")
@@ -3645,3 +3650,6 @@ def _evaluate_guide_export_package_qc_impl(
         phi_free=True,
         not_for_clinical_use=True,
     )
+
+
+_EVAL_GUIDE_EXPORT_PACKAGE_QC_IMPL_BOUND = _evaluate_guide_export_package_qc_impl

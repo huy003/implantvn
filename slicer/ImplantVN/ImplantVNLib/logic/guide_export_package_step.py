@@ -1007,7 +1007,9 @@ import numpy as _np
 from ivn.guide_body import bore_diameter_mm as _bore_diameter_mm
 from ivn.guide_export_package_qc import (
     GuideExportPackageError as _GuideExportPackageError,
+    _check_bore_slice_2d as _check_bore_slice_2d_core,
     _evaluate_guide_export_package_qc_impl as _evaluate_guide_export_package_qc_impl,
+    _orthonormal_basis as _orthonormal_basis_core,
     evaluate_guide_export_package_qc as _evaluate_guide_export_package_qc,
 )
 
@@ -1015,6 +1017,8 @@ from ivn.guide_export_package_qc import (
 # monkeypatching on json or core QC modules cannot weaken validation.
 _EVAL_EXPORT_PKG_QC = _evaluate_guide_export_package_qc
 _EVAL_EXPORT_PKG_QC_IMPL = _evaluate_guide_export_package_qc_impl
+_CHECK_BORE_SLICE_2D = _check_bore_slice_2d_core
+_ORTHONORMAL_BASIS = _orthonormal_basis_core
 _JSON_LOADS = _json.loads
 _BORE_DIAMETER_MM = _bore_diameter_mm
 _LABEL_SPEC_CLS = EmbossedGuideLabelSpec
@@ -1608,6 +1612,128 @@ def _resolve_sleeve_catalog_ref(
     return _UNSPECIFIED_SLEEVE_REF, "unspecified_fallback"
 
 
+def _stepped_channel_confirmed_obstructed(
+    vertices: Any,
+    faces: Any,
+    *,
+    bottom_arr: _np.ndarray,
+    u_cor: _np.ndarray,
+    height_mm: float,
+    shoulder_mm: float,
+    opening_side: str,
+    expected_bore_r: float,
+    max_bore_err_thr: float,
+) -> bool:
+    """Confirm via one exact 2D slice in the stepped drill channel that a closed inward wall
+    genuinely blocks ``expected_bore_r - max_bore_err_thr``.
+
+    Returns ``False`` on any malformed input, open/inverted slice, oversized/un-stepped bore,
+    or ambiguous geometry so the caller falls back to full ``_evaluate_sleeve_bore``.
+    """
+    r_env = expected_bore_r - max_bore_err_thr
+    if (not _math_isfinite(r_env)) or r_env <= 0.0:
+        return False
+    if opening_side == "coronal":
+        z_ch_lo, z_ch_hi = 0.0, shoulder_mm
+    elif opening_side == "apical":
+        z_ch_lo, z_ch_hi = shoulder_mm, height_mm
+    else:
+        return False
+    if (not (_math_isfinite(z_ch_lo) and _math_isfinite(z_ch_hi))) or (z_ch_hi - z_ch_lo) <= 1e-4:
+        return False
+    if type(vertices) is not _np.ndarray or type(faces) is not _np.ndarray:
+        return False
+    if (
+        vertices.ndim != 2
+        or vertices.shape[1] != 3
+        or vertices.shape[0] < 4
+        or vertices.shape[0] > _MAX_VERTICES
+        or vertices.dtype == _np.dtype(bool)
+        or (vertices.dtype.kind == "u" and vertices.dtype.itemsize == 8)
+        or _np.iscomplexobj(vertices)
+        or vertices.dtype.kind not in "fiu"
+    ):
+        return False
+    if (
+        faces.ndim != 2
+        or faces.shape[1] != 3
+        or faces.shape[0] < 4
+        or faces.shape[0] > _MAX_FACES
+        or faces.dtype == _np.dtype(bool)
+        or (faces.dtype.kind == "u" and faces.dtype.itemsize == 8)
+        or faces.dtype.kind not in "iu"
+    ):
+        return False
+    f_arr = faces if faces.dtype == _np.int64 else faces.astype(_np.int64, copy=False)
+    if int(f_arr.min()) < 0 or int(f_arr.max()) >= int(vertices.shape[0]):
+        return False
+    v_arr = vertices if vertices.dtype == _np.float64 else vertices.astype(_np.float64, copy=False)
+    if not bool(_np.all(_np.isfinite(v_arr))) or float(_np.max(_np.abs(v_arr))) > 1e9:
+        return False
+
+    z_ch = 0.5 * (z_ch_lo + z_ch_hi)
+    p_ch = bottom_arr + z_ch * u_cor
+    vz = (v_arr - p_ch[None, :]) @ u_cor
+    fz = vz[f_arr]
+    above = fz > 0.0
+    n_ab = above.sum(axis=1)
+    strad = _np.flatnonzero((n_ab == 1) | (n_ab == 2))
+    if strad.size < 3:
+        return False
+
+    f_strad = f_arr[strad]
+    uniq_v, inv_f = _np.unique(f_strad.ravel(), return_inverse=True)
+    f_local = inv_f.reshape(-1, 3)
+    rel_sub = v_arr[uniq_v] - p_ch[None, :]
+    e1, e2 = _ORTHONORMAL_BASIS(u_cor)
+    vx_sub = _np.ascontiguousarray(rel_sub @ e1, dtype=_np.float64)
+    vy_sub = _np.ascontiguousarray(rel_sub @ e2, dtype=_np.float64)
+    vz_sub = _np.ascontiguousarray(vz[uniq_v], dtype=_np.float64)
+
+    r_capture = expected_bore_r + max_bore_err_thr + 2.0
+    fx = vx_sub[f_local]
+    fy = vy_sub[f_local]
+    in_xy = (
+        (fx.max(axis=1) >= -r_capture)
+        & (fx.min(axis=1) <= r_capture)
+        & (fy.max(axis=1) >= -r_capture)
+        & (fy.min(axis=1) <= r_capture)
+    )
+    cand_local = _np.flatnonzero(in_xy)
+    if cand_local.size < 3:
+        return False
+
+    p0 = rel_sub[f_local[:, 0]]
+    fn = _np.cross(rel_sub[f_local[:, 1]] - p0, rel_sub[f_local[:, 2]] - p0)
+    fn_len = _np.linalg.norm(fn, axis=1)
+    valid_fn = fn_len > 1e-12
+    cand_local = cand_local[valid_fn[cand_local]]
+    if cand_local.size < 3:
+        return False
+    safe_len = _np.where(valid_fn, fn_len, 1.0)
+    fn_unit = fn / safe_len[:, None]
+    fn_nx = _np.ascontiguousarray(fn_unit @ e1, dtype=_np.float64)
+    fn_ny = _np.ascontiguousarray(fn_unit @ e2, dtype=_np.float64)
+
+    sl = _CHECK_BORE_SLICE_2D(
+        0.0,
+        cand_fids=cand_local,
+        f_weld=f_local,
+        vx=vx_sub,
+        vy=vy_sub,
+        vz=vz_sub,
+        fn_nx=fn_nx,
+        fn_ny=fn_ny,
+        comp_labels=None,
+        r_capture=r_capture,
+    )
+    if sl is None:
+        return False
+    r_slice_max = sl[3]
+    margin = max(1e-4, 1e-4 * r_env)
+    return _math_isfinite(r_slice_max) and (r_slice_max < r_env - margin)
+
+
 def evaluate_guide_result_export_package_qc(
     result: Any,
     *,
@@ -1700,6 +1826,7 @@ def evaluate_guide_result_export_package_qc(
     bom_entries: List[GuideSleeveBomEntry] = []
     catalog_ref_sources: List[str] = []
     stepped_seat_unsupported_flags: List[bool] = []
+    skip_bore_indices_list: List[int] = []
 
     for idx in range(n_sleeves_gp):
         s_md = sleeves_md[idx]
@@ -1743,6 +1870,18 @@ def evaluate_guide_result_export_package_qc(
             # V2-156 cannot model the stepped bore.
             if 0.5 * chan_d < expected_bore_r - thresholds.max_bore_radius_error_mm:
                 is_stepped_unsupported = True
+                if _stepped_channel_confirmed_obstructed(
+                    vertices,
+                    faces,
+                    bottom_arr=bottom_arr,
+                    u_cor=u_cor,
+                    height_mm=height_mm,
+                    shoulder_mm=shoulder,
+                    opening_side=opening,
+                    expected_bore_r=expected_bore_r,
+                    max_bore_err_thr=thresholds.max_bore_radius_error_mm,
+                ):
+                    skip_bore_indices_list.append(idx)
         else:
             z0 = trim_mm
             z1 = height_mm - trim_mm
@@ -1800,9 +1939,7 @@ def evaluate_guide_result_export_package_qc(
         except (_CORE_ERROR_CLS, ValueError, TypeError):
             raise GuideExportPackageStepError("guide_export_package_qc: INVALID_BOM_ENTRY") from None
 
-    skip_bore_indices = frozenset(
-        idx for idx, is_stepped in enumerate(stepped_seat_unsupported_flags) if is_stepped
-    )
+    skip_bore_indices = frozenset(skip_bore_indices_list)
     try:
         if skip_bore_indices:
             # Stepped-seat sleeves whose narrower drill channel is incompatible with V2-156's

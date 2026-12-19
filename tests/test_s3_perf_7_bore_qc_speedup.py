@@ -170,7 +170,7 @@ def _scalar_check_bore_slice_2d_ref(
                 best_s = s_i
         if best_s < 0:
             return None
-        ax, ay, bx, by, ex, ey, r_seg_b, nx_b, ny_b, fi_b, cid_b = seg_list[best_s]
+        ax_b, ay_b, bx_b, by_b, ex_b, ey_b, r_seg_b, nx_b, ny_b, fi_b, cid_b = seg_list[best_s]
         nxy_b = math.hypot(nx_b, ny_b)
         if nxy_b <= 1e-12 or -(nx_b * dx + ny_b * dy) / nxy_b <= 1e-6:
             return None
@@ -180,20 +180,20 @@ def _scalar_check_bore_slice_2d_ref(
             return None
         if comp_labels is not None:
             hit_cids = set()
-            for ax, ay, bx, by, ex, ey, _rs, nx_o, ny_o, _fi, cid_o in seg_list:
+            for ax_o, ay_o, bx_o, by_o, ex_o, ey_o, _rs, nx_o, ny_o, _fi, cid_o in seg_list:
                 if cid_o == slice_bore_cid:
                     continue
-                cA = ax * dy - ay * dx
-                cB = bx * dy - by * dx
+                cA = ax_o * dy - ay_o * dx
+                cB = bx_o * dy - by_o * dx
                 if (cA > 0.0) == (cB > 0.0):
                     continue
                 s_val = cA / (cA - cB)
-                t_hit = (ax + s_val * ex) * dx + (ay + s_val * ey) * dy
+                t_hit = (ax_o + s_val * ex_o) * dx + (ay_o + s_val * ey_o) * dy
                 if best_t + 1e-9 < t_hit <= r_capture and -(nx_o * dx + ny_o * dy) > 0.0:
                     hit_cids.add(cid_o)
             for cid_o in hit_cids:
                 other_inward_ang[cid_o] = other_inward_ang.get(cid_o, 0.0) + d_w
-        chosen.append((fi_b, ax, ay, bx, by, ex, ey, r_seg_b))
+        chosen.append((fi_b, ax_b, ay_b, bx_b, by_b, ex_b, ey_b, r_seg_b))
 
     if comp_labels is not None and any(a >= math.pi - 1e-6 for a in other_inward_ang.values()):
         return None
@@ -621,3 +621,270 @@ def test_public_signatures_and_py39_ast_and_speed():
     assert evaluate_guide_sleeve_bore_fit_qc(v_2s, f_2s, spec1, check_self_intersections=False).status == "PASS"
     assert evaluate_guide_sleeve_bore_fit_qc(v_2s, f_2s, spec2, check_self_intersections=False).status == "PASS"
     assert (time.perf_counter() - t1) < 10.0
+
+
+# ---------------------------------------------------------------------------
+# 5. Adversarial safety & parity regressions from pre-audit
+# ---------------------------------------------------------------------------
+
+
+def _make_open_tube(
+    r: float,
+    z_levels: Tuple[float, ...],
+    *,
+    n_seg: int = 24,
+    inward: bool = True,
+) -> Tuple[np.ndarray, np.ndarray]:
+    verts = [
+        [r * math.cos(2.0 * math.pi * i / n_seg), r * math.sin(2.0 * math.pi * i / n_seg), zv]
+        for zv in z_levels
+        for i in range(n_seg)
+    ]
+    faces: List[List[int]] = []
+    for iz in range(len(z_levels) - 1):
+        b0, b1 = iz * n_seg, (iz + 1) * n_seg
+        for i in range(n_seg):
+            j = (i + 1) % n_seg
+            if inward:
+                faces.append([b0 + i, b1 + j, b0 + j])
+                faces.append([b0 + i, b1 + i, b1 + j])
+            else:
+                faces.append([b0 + i, b0 + j, b1 + j])
+                faces.append([b0 + i, b1 + j, b1 + i])
+    return np.asarray(verts, dtype=np.float64), np.asarray(faces, dtype=np.int64)
+
+
+def test_stepped_seat_skip_never_masks_defective_or_unstepped_bores(tmp_path: Path):
+    orig_impl = pkg_step._EVAL_EXPORT_PKG_QC_IMPL
+
+    def _no_skip(*args, **kwargs):
+        kwargs["_skip_bore_indices"] = frozenset()
+        return orig_impl(*args, **kwargs)
+
+    seat = SleeveSeatSpec(
+        seat_diameter_mm=7.1,
+        channel_diameter_mm=5.3,
+        opening_side="coronal",
+        shoulder_from_bottom_mm=3.5,
+    )
+    slv_cfg = [
+        {
+            "inner_diameter_mm": 3.0,
+            "outer_diameter_mm": 8.0,
+            "height_mm": 8.0,
+            "offset_mm": 4.0,
+            "bottom_center_lps": [0.0, 0.0, 0.0],
+            "platform_lps": [0.0, 0.0, -4.0],
+            "axis_lps": [0.0, 0.0, -1.0],
+            "seat": seat,
+        }
+    ]
+
+    # (a) Oversized plain bore (r=4.5) on stepped-seat metadata must FAIL with SLEEVE_BORE_RADIUS_MISMATCH
+    v_over, f_over = _make_annular_cylinder_mesh(r_in=4.5, r_out=6.0, height=8.0, n_seg=72)
+    res_over = _make_synthetic_guide_result(v_over, f_over, sleeves_cfg=slv_cfg, tmp_path=tmp_path)
+    b_over = pkg_step.evaluate_guide_result_export_package_qc(res_over, case_tag="S3P7-OVR")
+    with mock.patch.object(pkg_step, "_EVAL_EXPORT_PKG_QC_IMPL", side_effect=_no_skip):
+        b_over_full = pkg_step.evaluate_guide_result_export_package_qc(res_over, case_tag="S3P7-OVR")
+    assert b_over["overall_status"] == "FAIL"
+    assert "SLEEVE_BORE_RADIUS_MISMATCH" in b_over["effective_failure_reasons"]
+    _assert_pkg_bundles_identical(b_over, b_over_full)
+
+    # (b) Un-stepped bore at seat radius (r=3.55 straight through) matches full evaluator bit-for-bit
+    v_str, f_str = _make_annular_cylinder_mesh(r_in=3.55, r_out=5.5, height=8.0, n_seg=72)
+    res_str = _make_synthetic_guide_result(v_str, f_str, sleeves_cfg=slv_cfg, tmp_path=tmp_path)
+    b_str = pkg_step.evaluate_guide_result_export_package_qc(res_str, case_tag="S3P7-STR")
+    with mock.patch.object(pkg_step, "_EVAL_EXPORT_PKG_QC_IMPL", side_effect=_no_skip):
+        b_str_full = pkg_step.evaluate_guide_result_export_package_qc(res_str, case_tag="S3P7-STR")
+    _assert_pkg_bundles_identical(b_str, b_str_full)
+
+    # (c) Mixed overlapping stepped-seat metadata + plain bore matches full evaluator bit-for-bit
+    v_dup, f_dup = _make_annular_cylinder_mesh(r_in=3.55, r_out=6.5, height=8.0, n_seg=72)
+    slv_dup = [
+        slv_cfg[0],
+        {
+            "inner_diameter_mm": 3.0,
+            "outer_diameter_mm": 8.0,
+            "height_mm": 8.0,
+            "offset_mm": 4.0,
+            "bottom_center_lps": [0.5, 0.0, 0.0],
+            "platform_lps": [0.5, 0.0, -4.0],
+            "axis_lps": [0.0, 0.0, -1.0],
+            "seat": None,
+        },
+    ]
+    res_dup = _make_synthetic_guide_result(v_dup, f_dup, sleeves_cfg=slv_dup, tmp_path=tmp_path)
+    b_dup = pkg_step.evaluate_guide_result_export_package_qc(res_dup, case_tag="S3P7-DUP")
+    with mock.patch.object(pkg_step, "_EVAL_EXPORT_PKG_QC_IMPL", side_effect=_no_skip):
+        b_dup_full = pkg_step.evaluate_guide_result_export_package_qc(res_dup, case_tag="S3P7-DUP")
+    _assert_pkg_bundles_identical(b_dup, b_dup_full)
+
+    # (d) Boundary 0.5 * chan_d == expected_bore_r - max_bore_radius_error_mm must NOT skip
+    thr = pkg_step.load_guide_export_package_qc_preset().profile("export")
+    chan_d_eq = 2.0 * (3.55 - thr.max_bore_radius_error_mm)
+    seat_eq = SleeveSeatSpec(
+        seat_diameter_mm=7.1,
+        channel_diameter_mm=chan_d_eq,
+        opening_side="coronal",
+        shoulder_from_bottom_mm=3.5,
+    )
+    v_eq, f_eq = _make_stepped_bore_cylinder_mesh(
+        r_lower=0.5 * chan_d_eq, r_upper=3.55, r_out=5.5, z_shoulder=3.5, height=8.0, n_seg=72
+    )
+    res_eq = _make_synthetic_guide_result(
+        v_eq, f_eq, sleeves_cfg=[dict(slv_cfg[0], seat=seat_eq)], tmp_path=tmp_path
+    )
+    with mock.patch.object(pkg_qc, "_evaluate_sleeve_bore", wraps=pkg_qc._evaluate_sleeve_bore) as spy_b:
+        pkg_step.evaluate_guide_result_export_package_qc(res_eq, case_tag="S3P7-BEQ")
+        assert spy_b.call_count >= 1
+
+    # (e) Monkeypatching pkg_qc._evaluate_guide_export_package_qc_impl cannot hijack public API
+    with mock.patch.object(
+        pkg_qc, "_evaluate_guide_export_package_qc_impl", side_effect=RuntimeError("HIJACKED")
+    ):
+        got_pub = pkg_qc.evaluate_guide_export_package_qc(
+            v_str,
+            f_str,
+            embossed_label=b_str["qc"].embossed_label,
+            sleeve_bom=b_str["qc"].sleeve_bom,
+            thresholds=b_str["qc"].thresholds,
+            case_id="S3P7-STR",
+        )
+        assert got_pub.manifest_sha256 == b_str["manifest_sha256"]
+
+    # (f) Invalid _skip_bore_indices raises GuideExportPackageError (fail-closed)
+    for bad_skip in ("0", {0}, frozenset({True}), frozenset({1})):
+        with pytest.raises(pkg_qc.GuideExportPackageError):
+            pkg_qc._evaluate_guide_export_package_qc_impl(
+                v_str,
+                f_str,
+                embossed_label=b_str["qc"].embossed_label,
+                sleeve_bom=b_str["qc"].sleeve_bom,
+                thresholds=b_str["qc"].thresholds,
+                case_id="S3P7-BAD",
+                _skip_bore_indices=bad_skip,  # type: ignore[arg-type]
+            )
+
+
+def test_check_bore_slice_2d_dense_and_partial_multicomponent():
+    v_d, f_d = _make_annular_cylinder_mesh(r_in=2.55, r_out=4.55, height=6.0, n_seg=600)
+    v_d2, f_d2 = _make_annular_cylinder_mesh(r_in=5.0, r_out=5.5, height=6.0, n_seg=400)
+    f_part = f_d2[: len(f_d2) // 4]
+    vm, fm = _merge_disjoint_meshes([(v_d, f_d), (v_d2, f_part)])
+    cl = np.concatenate((np.zeros(len(f_d), dtype=np.int64), np.ones(len(f_part), dtype=np.int64)))
+    inp = _prep_slice_inputs(vm, fm, comp_labels=cl)
+    got = _check_bore_slice_2d(2.31, r_capture=8.0, **inp)
+    ref = _scalar_check_bore_slice_2d_ref(2.31, r_capture=8.0, **inp)
+    assert got is not None and ref is not None
+    assert got[0] == ref[0] and got[1] == ref[1]
+    assert abs(got[2] - ref[2]) <= 1e-12
+    assert abs(got[3] - ref[3]) <= 1e-12
+
+
+def test_sleeve_fit_qc_adversarial_fast_split_jordan_subnormal_and_topocache():
+    import gc
+    from ivn import sleeve_fit_qc as slv_qc
+
+    spec = _default_spec()
+    z_sneaky = (-1.0, 0.04, 0.3, 0.5, 0.7, 1.0, 2.0, 3.0, 3.96, 5.0)
+    v_in, f_in = _make_open_tube(2.55, z_sneaky, n_seg=24, inward=True)
+    v_out, f_out = _make_open_tube(5.20, z_sneaky, n_seg=24, inward=False)
+
+    # 1. Outer defects strictly between the 5 probe heights must NEVER bypass full sweep
+    keep_band = np.array([not (0.49 < v_out[tri, 2].mean() < 0.71) for tri in f_out])
+    keep_win = np.array(
+        [not (0.49 < v_out[tri, 2].mean() < 0.71 and v_out[tri, 0].mean() > 4.0) for tri in f_out]
+    )
+    v_cw53, f_cw53 = _make_open_tube(5.30, (0.5, 0.7), n_seg=24, inward=True)
+    drop_idx = next(i for i, tri in enumerate(f_out) if 0.49 < v_out[tri, 2].mean() < 0.71)
+    f_out_miss1 = np.delete(f_out, drop_idx, axis=0)
+    f_out_flip1 = f_out.copy()
+    f_out_flip1[drop_idx] = f_out_flip1[drop_idx, [0, 2, 1]]
+
+    for v_pair, f_pair in (
+        _merge_meshes((v_in, f_in), (v_out, f_out[keep_band])),
+        _merge_meshes((v_in, f_in), (v_out, f_out[keep_win])),
+        _merge_meshes((v_in, f_in), (v_out, f_out_miss1)),
+        _merge_meshes((v_in, f_in), (v_out, f_out_flip1)),
+    ):
+        _assert_slv_fast_eq_oracle(v_pair, f_pair, spec, tol_mm=1e-12)
+
+    v_tmp, f_tmp = _merge_meshes((v_in, f_in), (v_out, f_out))
+    v_3, f_3 = _merge_meshes((v_tmp, f_tmp), (v_cw53, f_cw53))
+    _assert_slv_fast_eq_oracle(v_3, f_3, spec, tol_mm=1e-12)
+
+    # 2. Inverted-normal CCW outer loop must NOT trigger jordan_ok / all_exit_covered=True
+    v_icw, f_icw = _make_open_tube(2.55, (-1.0, 5.0), n_seg=32, inward=True)
+    v_occw, f_occw = _make_open_tube(4.55, (-1.0, 5.0), n_seg=32, inward=False)
+    vm_inv, fm_inv = _merge_meshes((v_icw, f_icw), (v_occw, f_occw))
+    pa, pb, pc = vm_inv[fm_inv[:, 0]], vm_inv[fm_inv[:, 1]], vm_inv[fm_inv[:, 2]]
+    fn = np.cross(pb - pa, pc - pa)
+    n2_hack = (fn / np.linalg.norm(fn, axis=1, keepdims=True))[:, :2].copy()
+    n2_hack[len(f_icw) :] *= -1.0
+    r_enc = (spec.outer_diameter_mm / 2.0 + spec.max_radial_fit_clearance_mm) + max(
+        2.0 * spec.min_surrounding_wall_mm, spec.outer_diameter_mm / 2.0
+    )
+    res_inv = slv_qc._slice_plane_polar_analysis(
+        vm_inv[:, :2], vm_inv[:, 2], fm_inv, n2_hack, np.arange(len(fm_inv), dtype=np.int64),
+        2.0, _compact=True, _r_enc_lb=r_enc, _r_wall_ub=2.5,
+    )
+    assert not res_inv.get("all_exit_covered", False)
+    assert res_inv.get("wall_params") is None
+
+    # 3. Subnormal dz produces zero NaNs in compact single-slice and slab-shared paths
+    v_sub, f_sub = _make_annular_ring(2.55, 4.55, 4.0, n_seg=16, z_levels=(0.0, 1e-312, 4.0))
+    pa_s, pb_s, pc_s = v_sub[f_sub[:, 0]], v_sub[f_sub[:, 1]], v_sub[f_sub[:, 2]]
+    fn_s = np.cross(pb_s - pa_s, pc_s - pa_s)
+    l_s = np.linalg.norm(fn_s, axis=1, keepdims=True)
+    n2_sub = np.where(l_s > 0.0, fn_s / np.where(l_s > 0.0, l_s, 1.0), 0.0)[:, :2]
+    act_sub = np.arange(len(f_sub), dtype=np.int64)
+    rc = slv_qc._slice_plane_polar_analysis(
+        v_sub[:, :2], v_sub[:, 2], f_sub, n2_sub, act_sub, 0.0, _compact=True
+    )
+    rl = slv_qc._slice_plane_polar_analysis_legacy(v_sub[:, :2], v_sub[:, 2], f_sub, n2_sub, act_sub, 0.0)
+    assert len(rc["loops"]) == len(rl["loops"])
+    for lc, ll in zip(rc["loops"], rl["loops"]):
+        assert math.isfinite(lc["r_min"]) and math.isfinite(lc["area"])
+        assert lc["winding"] == ll["winding"]
+        assert abs(lc["r_min"] - ll["r_min"]) <= 1e-12
+    rs = slv_qc._slice_slab_shared_compact(
+        v_sub[:, :2], v_sub[:, 2], f_sub, n2_sub, act_sub, 0.5e-312, 0.2e-312, 0.8e-312
+    )
+    assert rs is not None
+    for rh in rs:
+        assert all(math.isfinite(lp["r_min"]) and math.isfinite(lp["area"]) for lp in rh["loops"])
+
+    # 4. _topo_cache immune to in-place mutation and distinct-mesh GC reuse
+    v1, f1 = _make_annular_ring(2.55, 4.55, 4.0, n_seg=24)
+    v2, f2 = _make_annular_ring(3.10, 5.20, 4.0, n_seg=24)
+    z1, q1 = v1[:, 2].copy(), v1[:, :2].copy()
+    fn1 = np.cross(v1[f1[:, 1]] - v1[f1[:, 0]], v1[f1[:, 2]] - v1[f1[:, 0]])
+    n2_1 = (fn1 / np.linalg.norm(fn1, axis=1, keepdims=True))[:, :2].copy()
+    act1 = np.arange(len(f1), dtype=np.int64)
+    tc: List = [None]
+    slv_qc._slice_plane_polar_analysis(q1, z1, f1, n2_1, act1, 2.0, _compact=True, _topo_cache=tc)
+    q1[:] = v2[:, :2]
+    rb = slv_qc._slice_plane_polar_analysis(q1, z1, f1, n2_1, act1, 2.0, _compact=True, _topo_cache=tc)
+    rb_ref = slv_qc._slice_plane_polar_analysis(q1, z1, f1, n2_1, act1, 2.0, _compact=True, _topo_cache=None)
+    assert abs(rb["loops"][0]["r_min"] - rb_ref["loops"][0]["r_min"]) <= 1e-12
+    del v1, f1, q1, z1, n2_1
+    gc.collect()
+    z2, q2 = v2[:, 2].copy(), v2[:, :2].copy()
+    fn2 = np.cross(v2[f2[:, 1]] - v2[f2[:, 0]], v2[f2[:, 2]] - v2[f2[:, 0]])
+    n2_2 = (fn2 / np.linalg.norm(fn2, axis=1, keepdims=True))[:, :2].copy()
+    rc2 = slv_qc._slice_plane_polar_analysis(q2, z2, f2, n2_2, act1, 2.0, _compact=True, _topo_cache=tc)
+    rc2_ref = slv_qc._slice_plane_polar_analysis(q2, z2, f2, n2_2, act1, 2.0, _compact=True, _topo_cache=None)
+    assert abs(rc2["loops"][0]["r_min"] - rc2_ref["loops"][0]["r_min"]) <= 1e-12
+
+    # 5. _wall_pairs_for_inner_vs_outer handles non-monotonic v_in from sub-1e-11 overlap
+    u_ov = np.array([-math.pi, -0.5, 0.0, -4e-12, 0.5], dtype=np.float64)
+    v_ov = np.array([-0.5, 2e-11, 1e-11, 0.5, math.pi], dtype=np.float64)
+    d1_ov = np.array([2.5, 1.5, 2.5, 2.5, 2.5], dtype=np.float64)
+    p1_ov = np.array([-1.5, -0.25, 0.0, 0.25, 1.5], dtype=np.float64)
+    o_ov = (
+        np.array([5e-12]), np.array([0.4]), np.array([4.5]), np.array([0.2]),
+        np.array([4.5]), np.array([0.0]), np.array([4.5]), np.array([2.0]), np.array([9.0]),
+    )
+    r_ov = slv_qc._wall_pairs_for_inner_vs_outer(u_ov, v_ov, d1_ov, p1_ov, o_ov)
+    assert r_ov is not None
+    assert 1.5 in r_ov[0].tolist()

@@ -1972,6 +1972,7 @@ def _polar_fast_closed_inner(
     *,
     r_enc_lb: float,
     r_wall_ub: float,
+    edge_out_ok: Optional[np.ndarray] = None,
 ) -> Optional[Dict[str, Any]]:
     """Exact O(K_bore + K_near log K_near) fast path for a strictly isolated star-shaped CW bore loop.
 
@@ -2085,13 +2086,19 @@ def _polar_fast_closed_inner(
     # without running trig/sort on hundreds of far outer-arch segments!
     # Check that no segment on L_outer is degenerate/horizontal or dropped with non-negligible angle.
     jordan_ok = False
-    for lp_o in ccwo:
-        if lp_o["area"] <= abs(cl["area"]) or lp_o["r_min"] <= cl_rmax + 1e-9:
-            continue
-        is_outer = tri_loop_id_arr == lp_o["loop_id"]
-        if not is_outer.any():
-            continue
-        if (valid_nm[is_outer] & (seg_d_orig[is_outer] > 1e-13) & (seg_len[is_outer] > 1e-15)).all():
+    if edge_out_ok is not None:
+        for lp_o in ccwo:
+            if lp_o["area"] <= abs(cl["area"]) or lp_o["r_min"] <= cl_rmax + 1e-9:
+                continue
+            is_outer = tri_loop_id_arr == lp_o["loop_id"]
+            if not is_outer.any():
+                continue
+            if not (
+                bool(edge_out_ok[is_outer].all())
+                and bool((signed_dot[is_outer] > 0.0).any())
+                and bool((valid_nm[is_outer] & (seg_d_orig[is_outer] > 1e-13) & (seg_len[is_outer] > 1e-15)).all())
+            ):
+                continue
             if keep_base[is_outer].all():
                 jordan_ok = True
                 break
@@ -2505,6 +2512,7 @@ def _polar_compact_from_segments(
     *,
     r_enc_lb: float = 0.0,
     r_wall_ub: float = math.inf,
+    edge_out_ok: Optional[np.ndarray] = None,
 ) -> Dict[str, Any]:
     """Run vectorized sparse polar sweep from pre-chained (p_a, p_b), deferring wall evaluation."""
     p_mid = 0.5 * (p_a + p_b)
@@ -2556,6 +2564,7 @@ def _polar_compact_from_segments(
             loops,
             r_enc_lb=r_enc_lb,
             r_wall_ub=r_wall_ub,
+            edge_out_ok=edge_out_ok,
         )
         if fast_res is not None:
             return fast_res
@@ -2868,8 +2877,12 @@ def _slice_slab_shared_compact(
             tc[0].size == c_ids.size
             and np.array_equal(c_ids, tc[0])
             and np.array_equal(lone_is_above, tc[1])
+            and np.array_equal(fc, tc[3])
+            and np.array_equal(zc, tc[4])
+            and np.array_equal(qc, tc[5])
+            and np.array_equal(n2c, tc[6])
         ):
-            nxt_seg, prev_seg, use_ps, tri_loop_id_arr, n_closed_loops, row, zl, inv_dz1, inv_dz2, ql, dq1, dq2, n2_norm = tc[2]
+            nxt_seg, prev_seg, use_ps, tri_loop_id_arr, n_closed_loops, row, zl, dz1, dz2, ql, dq1, dq2, n2_norm = tc[2]
             cached_ok = True
 
     if not cached_ok:
@@ -2935,8 +2948,8 @@ def _slice_slab_shared_compact(
         use_ps = row <= prev_seg
 
         zl = zc[row, lone_idx]
-        inv_dz1 = 1.0 / (zc[row, other1] - zl)
-        inv_dz2 = 1.0 / (zc[row, other2] - zl)
+        dz1 = zc[row, other1] - zl
+        dz2 = zc[row, other2] - zl
         ql = qc[row, lone_idx]
         dq1 = qc[row, other1] - ql
         dq2 = qc[row, other2] - ql
@@ -2945,13 +2958,17 @@ def _slice_slab_shared_compact(
             _topo_cache[0] = (
                 c_ids,
                 lone_is_above,
-                (nxt_seg, prev_seg, use_ps, tri_loop_id_arr, n_closed_loops, row, zl, inv_dz1, inv_dz2, ql, dq1, dq2, n2_norm),
+                (nxt_seg, prev_seg, use_ps, tri_loop_id_arr, n_closed_loops, row, zl, dz1, dz2, ql, dq1, dq2, n2_norm),
+                fc,
+                zc,
+                qc,
+                n2c,
             )
 
     # Compute loop geometry for all 3 heights in ONE stacked NumPy pass (3x fewer dispatches)
     zs_3 = np.array([z_mid, z_lo, z_hi], dtype=np.float64)[:, None]  # (3, 1)
-    t1_3 = (zs_3 - zl[None, :]) * inv_dz1[None, :]  # (3, k)
-    t2_3 = (zs_3 - zl[None, :]) * inv_dz2[None, :]  # (3, k)
+    t1_3 = (zs_3 - zl[None, :]) / dz1[None, :]  # (3, k)
+    t2_3 = (zs_3 - zl[None, :]) / dz2[None, :]  # (3, k)
     p_a_3 = ql[None, :, :] + t1_3[:, :, None] * dq1[None, :, :]  # (3, k, 2)
     p_b_3 = ql[None, :, :] + t2_3[:, :, None] * dq2[None, :, :]  # (3, k, 2)
 
@@ -3069,6 +3086,10 @@ def _slice_slab_shared_compact(
                     loops_3[0],
                     r_enc_lb=r_enc_lb,
                     r_wall_ub=r_wall_ub,
+                    edge_out_ok=(
+                        n2c[:, 0] * (pe_3[0, :, 1] - ps_3[0, :, 1])
+                        - n2c[:, 1] * (pe_3[0, :, 0] - ps_3[0, :, 0])
+                    ) > 0.0,
                 )
                 if not res_mid_only["axis_blocked"]:
                     return [
@@ -3083,53 +3104,60 @@ def _slice_slab_shared_compact(
     if r_enc_lb > 0.0 and n_closed_loops >= 2 and not blocked_3[0] and not blocked_3[1] and not blocked_3[2]:
         fast_3: List[Dict[str, Any]] = []
         all_fast = True
-        for idx_h in range(3):
-            pa_h = p_a_3[idx_h]
-            pb_h = p_b_3[idx_h]
-            pm_h = 0.5 * (pa_h + pb_h)
-            sd_h = n2c[:, 0] * pm_h[:, 0] + n2c[:, 1] * pm_h[:, 1]
-            vnm_h = n2_norm > 1e-12
-            sdx_h = pb_h[:, 0] - pa_h[:, 0]
-            sdy_h = pb_h[:, 1] - pa_h[:, 1]
-            sdd_h = sdx_h * sdx_h + sdy_h * sdy_h
-            slam_h = np.where(sdd_h > 0.0, np.clip(-(pa_h[:, 0] * sdx_h + pa_h[:, 1] * sdy_h) / sdd_h, 0.0, 1.0), 0.0)
-            sdo_h = np.where(
-                sdd_h > 0.0,
-                np.hypot(pa_h[:, 0] + slam_h * sdx_h, pa_h[:, 1] + slam_h * sdy_h),
-                np.hypot(pa_h[:, 0], pa_h[:, 1]),
-            )
-            if (vnm_h & (sdo_h <= 1e-12)).any():
-                all_fast = False
-                break
-            slen_h = np.hypot(sdx_h, sdy_h)
-            rm_h = np.hypot(pm_h[:, 0], pm_h[:, 1])
-            keep_h = (
-                vnm_h
-                & (sdo_h > 1e-13)
-                & (np.abs(sd_h) > 1e-11 * n2_norm * np.maximum(rm_h, 1e-12))
-                & (slen_h > 1e-15)
-            )
-            fr_h = _polar_fast_closed_inner(
-                c_ids,
-                n2_norm,
-                pa_h[:, 0],
-                pa_h[:, 1],
-                pb_h[:, 0],
-                pb_h[:, 1],
-                sd_h,
-                vnm_h,
-                sdo_h,
-                slen_h,
-                keep_h,
-                tri_loop_id_arr,
-                loops_3[idx_h],
-                r_enc_lb=r_enc_lb,
-                r_wall_ub=r_wall_ub,
-            )
-            if fr_h is None:
-                all_fast = False
-                break
-            fast_3.append(fr_h)
+        with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+            for idx_h in range(3):
+                pa_h = p_a_3[idx_h]
+                pb_h = p_b_3[idx_h]
+                ps_h = ps_3[idx_h]
+                pe_h = pe_3[idx_h]
+                edge_out_h = (n2c[:, 0] * (pe_h[:, 1] - ps_h[:, 1]) - n2c[:, 1] * (pe_h[:, 0] - ps_h[:, 0])) > 0.0
+                pm_h = 0.5 * (pa_h + pb_h)
+                sd_h = n2c[:, 0] * pm_h[:, 0] + n2c[:, 1] * pm_h[:, 1]
+                vnm_h = n2_norm > 1e-12
+                sdx_h = pb_h[:, 0] - pa_h[:, 0]
+                sdy_h = pb_h[:, 1] - pa_h[:, 1]
+                sdd_h = sdx_h * sdx_h + sdy_h * sdy_h
+                pos_sdd_h = sdd_h > 0.0
+                safe_sdd_h = np.where(pos_sdd_h, sdd_h, 1.0)
+                slam_h = np.where(pos_sdd_h, np.clip(-(pa_h[:, 0] * sdx_h + pa_h[:, 1] * sdy_h) / safe_sdd_h, 0.0, 1.0), 0.0)
+                sdo_h = np.where(
+                    pos_sdd_h,
+                    np.hypot(pa_h[:, 0] + slam_h * sdx_h, pa_h[:, 1] + slam_h * sdy_h),
+                    np.hypot(pa_h[:, 0], pa_h[:, 1]),
+                )
+                if (vnm_h & (sdo_h <= 1e-12)).any():
+                    all_fast = False
+                    break
+                slen_h = np.hypot(sdx_h, sdy_h)
+                rm_h = np.hypot(pm_h[:, 0], pm_h[:, 1])
+                keep_h = (
+                    vnm_h
+                    & (sdo_h > 1e-13)
+                    & (np.abs(sd_h) > 1e-11 * n2_norm * np.maximum(rm_h, 1e-12))
+                    & (slen_h > 1e-15)
+                )
+                fr_h = _polar_fast_closed_inner(
+                    c_ids,
+                    n2_norm,
+                    pa_h[:, 0],
+                    pa_h[:, 1],
+                    pb_h[:, 0],
+                    pb_h[:, 1],
+                    sd_h,
+                    vnm_h,
+                    sdo_h,
+                    slen_h,
+                    keep_h,
+                    tri_loop_id_arr,
+                    loops_3[idx_h],
+                    r_enc_lb=r_enc_lb,
+                    r_wall_ub=r_wall_ub,
+                    edge_out_ok=edge_out_h,
+                )
+                if fr_h is None:
+                    all_fast = False
+                    break
+                fast_3.append(fr_h)
         if all_fast:
             return fast_3
 
@@ -3906,13 +3934,17 @@ def _slice_plane_polar_analysis(
             tc[0].size == c_ids.size
             and np.array_equal(c_ids, tc[0])
             and np.array_equal(lone_is_above, tc[1])
+            and np.array_equal(fc, tc[3])
+            and np.array_equal(zc, tc[4])
+            and np.array_equal(qc, tc[5])
+            and np.array_equal(n2c, tc[6])
         ):
-            nxt_seg, prev_seg, use_ps, tri_loop_id_arr, n_closed_loops, row, zl, inv_dz1, inv_dz2, ql, dq1, dq2, n2_norm = tc[2]
+            nxt_seg, prev_seg, use_ps, tri_loop_id_arr, n_closed_loops, row, zl, dz1, dz2, ql, dq1, dq2, n2_norm = tc[2]
             cached_ok = True
 
     if cached_ok:
-        t1 = (z_slice - zl) * inv_dz1
-        t2 = (z_slice - zl) * inv_dz2
+        t1 = (z_slice - zl) / dz1
+        t2 = (z_slice - zl) / dz2
         p_a = ql + t1[:, None] * dq1
         p_b = ql + t2[:, None] * dq2
         ps_arr = np.where(lone_is_above[:, None], p_a, p_b)
@@ -3970,6 +4002,10 @@ def _slice_plane_polar_analysis(
             loops,
             r_enc_lb=_r_enc_lb,
             r_wall_ub=_r_wall_ub,
+            edge_out_ok=(
+                n2c[:, 0] * (pe_arr[:, 1] - ps_arr[:, 1])
+                - n2c[:, 1] * (pe_arr[:, 0] - ps_arr[:, 0])
+            ) > 0.0,
         )
 
     lone_mask = np.where(lone_is_above[:, None], ab, ~ab)
@@ -3981,10 +4017,10 @@ def _slice_plane_polar_analysis(
     zl = zc[row, lone_idx]
     z1 = zc[row, other1]
     z2 = zc[row, other2]
-    inv_dz1 = 1.0 / (z1 - zl)
-    inv_dz2 = 1.0 / (z2 - zl)
-    t1 = (z_slice - zl) * inv_dz1
-    t2 = (z_slice - zl) * inv_dz2
+    dz1 = z1 - zl
+    dz2 = z2 - zl
+    t1 = (z_slice - zl) / dz1
+    t2 = (z_slice - zl) / dz2
     ql = qc[row, lone_idx]
     dq1 = qc[row, other1] - ql
     dq2 = qc[row, other2] - ql
@@ -4095,7 +4131,11 @@ def _slice_plane_polar_analysis(
                 _topo_cache[0] = (
                     c_ids,
                     lone_is_above,
-                    (nxt_seg, prev_seg, use_ps, tri_loop_id_arr, n_closed_loops, row, zl, inv_dz1, inv_dz2, ql, dq1, dq2, n2_norm),
+                    (nxt_seg, prev_seg, use_ps, tri_loop_id_arr, n_closed_loops, row, zl, dz1, dz2, ql, dq1, dq2, n2_norm),
+                    fc,
+                    zc,
+                    qc,
+                    n2c,
                 )
             loop_w = np.bincount(tri_loop_id_arr, weights=w_step, minlength=n_closed_loops)
             loop_area2 = np.bincount(tri_loop_id_arr, weights=cross_01, minlength=n_closed_loops)
@@ -4134,6 +4174,10 @@ def _slice_plane_polar_analysis(
                 loops,
                 r_enc_lb=_r_enc_lb,
                 r_wall_ub=_r_wall_ub,
+                edge_out_ok=(
+                    n2c[:, 0] * (pe_arr[:, 1] - ps_arr[:, 1])
+                    - n2c[:, 1] * (pe_arr[:, 0] - ps_arr[:, 0])
+                ) > 0.0,
             )
 
     visited = [False] * k
@@ -4730,8 +4774,17 @@ def _extract_single_inner_cw_loop(
 
     cached_ok = False
     tc = topo_cache[0]
-    if tc is not None and tc[0].size == k and np.array_equal(c_ids, tc[0]) and np.array_equal(lone_is_above, tc[1]):
-        nxt_seg, prev_seg, use_ps, n_closed_loops, zl, inv_dz1, inv_dz2, ql, dq1, dq2, n2_norm = tc[2]
+    if (
+        tc is not None
+        and tc[0].size == k
+        and np.array_equal(c_ids, tc[0])
+        and np.array_equal(lone_is_above, tc[1])
+        and np.array_equal(fc, tc[3])
+        and np.array_equal(zc, tc[4])
+        and np.array_equal(qc, tc[5])
+        and np.array_equal(n2c, tc[6])
+    ):
+        nxt_seg, prev_seg, use_ps, n_closed_loops, zl, dz1, dz2, ql, dq1, dq2, n2_norm = tc[2]
         cached_ok = True
 
     if not cached_ok:
@@ -4774,8 +4827,8 @@ def _extract_single_inner_cw_loop(
         prev_seg[nxt_seg] = row
         use_ps = row <= prev_seg
         zl = zc[row, lone_idx]
-        inv_dz1 = 1.0 / (zc[row, other1] - zl)
-        inv_dz2 = 1.0 / (zc[row, other2] - zl)
+        dz1 = zc[row, other1] - zl
+        dz2 = zc[row, other2] - zl
         ql = qc[row, lone_idx]
         dq1 = qc[row, other1] - ql
         dq2 = qc[row, other2] - ql
@@ -4783,11 +4836,15 @@ def _extract_single_inner_cw_loop(
         topo_cache[0] = (
             c_ids,
             lone_is_above,
-            (nxt_seg, prev_seg, use_ps, n_closed_loops, zl, inv_dz1, inv_dz2, ql, dq1, dq2, n2_norm),
+            (nxt_seg, prev_seg, use_ps, n_closed_loops, zl, dz1, dz2, ql, dq1, dq2, n2_norm),
+            fc,
+            zc,
+            qc,
+            n2c,
         )
 
-    t1 = (z_slice - zl) * inv_dz1
-    t2 = (z_slice - zl) * inv_dz2
+    t1 = (z_slice - zl) / dz1
+    t2 = (z_slice - zl) / dz2
     p_a = ql + t1[:, None] * dq1
     p_b = ql + t2[:, None] * dq2
     ps_arr = np.where(lone_is_above[:, None], p_a, p_b)
@@ -5058,7 +5115,12 @@ def _wall_pairs_for_inner_vs_outer(
         if disjoint:
             dpo_s = dp_o if oo is None else dp_o[oo]
             pho_s = phi_o if oo is None else phi_o[oo]
-            i0_a = v_in.searchsorted(uo_s + 1e-11, side="right")
+            v_in_mon = (
+                v_in
+                if (v_in.size <= 1 or bool((v_in[1:] >= v_in[:-1]).all()))
+                else np.maximum.accumulate(v_in)
+            )
+            i0_a = v_in_mon.searchsorted(uo_s + 1e-11, side="right")
             i1_a = u_in.searchsorted(vo_s - 1e-11, side="left")
             cnt_a = np.maximum(0, i1_a - i0_a)
             tp_a = int(cnt_a.sum())
@@ -5213,6 +5275,36 @@ def _try_isolated_bore_fast_sweep(
     outer_rt_min = _tri_2d_r_min(q2[out_f])
     min_outer_r = float(outer_rt_min.min())
     if min_outer_r <= inner_rmax_3d + 1e-6:
+        return None
+
+    # Verify outer_ids forms a closed, consistently oriented 2-manifold strictly inside
+    # (z_cluster_tol, height - z_cluster_tol) via exact directed half-edge cancellation.
+    # Without this, open-boundary bands/windows, flipped faces, or open nested shells
+    # between the 5 probe heights could bypass winding/closure checks in Step 3.
+    n_v_all = int(q2.shape[0])
+    if n_v_all >= (1 << 31):
+        return None
+    he_u = np.concatenate((out_f[:, 0], out_f[:, 1], out_f[:, 2])).astype(np.int64, copy=False)
+    he_v = np.concatenate((out_f[:, 1], out_f[:, 2], out_f[:, 0])).astype(np.int64, copy=False)
+    he_z_max = np.maximum(z[he_u], z[he_v])
+    he_z_min = np.minimum(z[he_u], z[he_v])
+    he_int = (he_z_max > z_cluster_tol) & (he_z_min < height - z_cluster_tol)
+    he_ui = he_u[he_int]
+    he_vi = he_v[he_int]
+    if he_ui.size == 0 or (he_ui.size % 2) != 0:
+        return None
+    he_lo = np.minimum(he_ui, he_vi)
+    he_hi = np.maximum(he_ui, he_vi)
+    he_key = he_lo * n_v_all + he_hi
+    he_sgn = np.where(he_ui < he_vi, 1, -1)
+    he_ord = he_key.argsort()
+    he_ks = he_key[he_ord]
+    he_ss = he_sgn[he_ord]
+    if not bool((he_ks[0::2] == he_ks[1::2]).all()):
+        return None
+    if not bool(((he_ss[0::2] + he_ss[1::2]) == 0).all()):
+        return None
+    if he_ks.size >= 4 and bool((he_ks[2::2] == he_ks[1:-1:2]).any()):
         return None
 
     # 1. Exact inner-bore continuous Z-event sweep strictly on inner_ids.
