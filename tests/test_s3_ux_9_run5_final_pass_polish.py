@@ -1189,7 +1189,7 @@ def test_r3_p2_2_sinus_short_fiducial_labels_and_text_scale(
 
     assert sp.SINUS_POINT_LABELS_VI["seed"] == "ImplantVN • Hạt giống xoang"
     assert sp.SINUS_POINT_LABELS_VI["site"] == "ImplantVN • Điểm mào xương"
-    assert sp.SINUS_POINT_TEXT_SCALE == pytest.approx(2.4)
+    assert sp.SINUS_POINT_TEXT_SCALE == pytest.approx(1.65)
 
     class _FakeDisp:
         def __init__(self) -> None:
@@ -1249,7 +1249,7 @@ def test_r3_p2_2_sinus_short_fiducial_labels_and_text_scale(
     seed = _FakeMarkups("ImplantVN • Hạt giống xoang", "ImplantVN • Hạt giống xoang-1")
     site = _FakeMarkups("ImplantVN • Điểm mào xương", "ImplantVN • Điểm mào xương-1")
     assert sp.ensure_sinus_point_label_and_font(seed, "seed") is True
-    assert seed.disp.text_scales == [2.4]
+    assert seed.disp.text_scales == [1.65]
     assert seed.GetName() == "ImplantVN • Hạt giống xoang"
 
     assert sp.shorten_sinus_control_point_labels(seed, "seed", font_ok=True) is True
@@ -1527,7 +1527,7 @@ def test_r4_p2_1_camera_focus_and_sinus_high_contrast_labels(monkeypatch: pytest
     assert ("color", (0.95, 0.98, 1.0)) in style_calls
     assert ("bold", 1) in style_calls
     assert ("shadow", 1) in style_calls
-    assert ("bg_op", 0.65) in style_calls
+    assert ("bg_op", 0.45) in style_calls
 
 
 def test_r4_p2_2_direction_vector_hidden_in_auto_and_stability_align_top() -> None:

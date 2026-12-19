@@ -805,7 +805,7 @@ def format_hud_status(
     """
     _ = resolve_layout_preset(layout_key)
     if session is None or getattr(session, "demo_bundle", None) is None:
-        return "HUD: Chưa mở ca · PDF: Khóa (CS-2) · Ctrl+1/2/3 Bố cục"
+        return "HUD: Chưa mở ca · PDF: Khóa · Ctrl+1/2/3 Bố cục"
 
     layers = getattr(session, "layers", None)
     readonly = getattr(layers, "mode", None) != "clinician"
@@ -834,11 +834,11 @@ def format_hud_status(
             approved_segment = ""
 
     if pdf_state is None:
-        pdf_tag = "PDF: Khóa (CS-2)"
+        pdf_tag = "PDF: Khóa"
     elif pdf_state.enabled:
         pdf_tag = "PDF: Nháp sẵn sàng" if "nháp" in pdf_state.label_vi.lower() else "PDF: Sẵn sàng"
     else:
-        pdf_tag = "PDF: Khóa (CS-2)"
+        pdf_tag = "PDF: Khóa"
 
     return f"HUD: {mode_tag} · Bước {step}/9{approved_segment} · {pdf_tag}"
 

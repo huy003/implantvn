@@ -216,10 +216,10 @@ STEPS: Tuple[StepSpec, ...] = (
     ),
     StepSpec(
         index=8,
-        title_vi="So sánh phương án (I017) & Chốt kế hoạch",
+        title_vi="So sánh phương án & Chốt kế hoạch",
         f_codes=("F12", "F13"),
         artifacts=("approved_plan",),
-        gate_note_vi="Slot nhúng decision_panel.py theo SPEC WP16b (I017).",
+        gate_note_vi="So sánh các phương án ứng viên và chốt kế hoạch trước khi xuất báo cáo.",
     ),
     StepSpec(
         index=9,

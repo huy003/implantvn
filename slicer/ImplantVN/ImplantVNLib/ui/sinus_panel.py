@@ -50,7 +50,7 @@ _SINUS_POLL_MS = 80
 _BUSY_SINUS_TEXT = "Đang tính xoang hàm… (đang phân đoạn ROI và đo RBH)"
 _STALE_SINUS_TEXT = "Đầu vào đã thay đổi — vui lòng chạy lại phân đoạn xoang."
 
-SINUS_POINT_TEXT_SCALE: float = 2.4
+SINUS_POINT_TEXT_SCALE: float = 1.65
 SINUS_POINT_LABELS_VI: dict[str, str] = {
     "seed": unicodedata.normalize("NFC", "ImplantVN • Hạt giống xoang"),
     "site": unicodedata.normalize("NFC", "ImplantVN • Điểm mào xương"),
@@ -286,9 +286,12 @@ def apply_vtk_vietnamese_font(display_node: Any, font_path: str | None = None) -
 
 
 def _apply_high_contrast_fiducial_text(display_node: Any, *, modify: bool = True) -> None:
-    """Style markups fiducial labels with bright white-cyan text + bold shadow so they pop over bone."""
+    """Style markups fiducial labels with bright white-cyan text + compact pill so they stay legible."""
     if display_node is None:
         return
+    set_glyph_scale = getattr(display_node, "SetGlyphScale", None)
+    if callable(set_glyph_scale):
+        set_glyph_scale(1.5)
     set_sel_col = getattr(display_node, "SetSelectedColor", None)
     if callable(set_sel_col):
         set_sel_col(0.95, 0.98, 1.0)
@@ -316,7 +319,7 @@ def _apply_high_contrast_fiducial_text(display_node: Any, *, modify: bool = True
             set_bg(0.05, 0.09, 0.16)
         set_bg_op = getattr(tp, "SetBackgroundOpacity", None)
         if callable(set_bg_op):
-            set_bg_op(0.65)
+            set_bg_op(0.45)
     if modify:
         modified = getattr(display_node, "Modified", None)
         if callable(modified):
@@ -1660,6 +1663,12 @@ class SinusPanel:
         )
         self._sinus_stale = None
         self._notify_sinus_change()
+        on_applied = getattr(self, "on_result_applied", None)
+        if callable(on_applied):
+            try:
+                on_applied(result)
+            except Exception as exc:  # noqa: BLE001 - pure UX camera focus hook must not fail sinus result
+                _LOGGER.debug("SinusPanel: on_result_applied skipped (%s)", type(exc).__name__)
         axis = "Đo từ mào xương tới hạt giống" if site is not None else "Đo theo trục implant"
         self._status.setText("\n".join(([axis] if site is not None or implant_present else []) + result.display_lines()))
 

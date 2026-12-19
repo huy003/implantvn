@@ -772,7 +772,9 @@ class ResliceMeasurePanel:
         layout = qt.QFormLayout(self.widget)
         _qt_configure_form_wrap(layout, qt)
 
-        self.follow = qt.QCheckBox("Bám theo implant (gần–xa, ngoài–trong, ngang trục)")
+        self.follow = qt.QCheckBox("Bám theo trục implant (gần–xa / ngoài–trong)")
+        if hasattr(self.follow, "setToolTip") and callable(self.follow.setToolTip):
+            self.follow.setToolTip("Bám theo implant (gần–xa, ngoài–trong, ngang trục)")
         self.follow.toggled.connect(self._follow_toggled)
         layout.addRow(self.follow)
         self.angle = qt.QDoubleSpinBox()

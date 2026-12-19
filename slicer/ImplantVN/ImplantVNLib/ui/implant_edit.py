@@ -1336,7 +1336,7 @@ class ImplantEditPanel:
             info = "BLOCKED: " + safe_last_error
         if editor.preview_only:
             info = (f"{ESTIMATED_POSE_VI} · Kéo/xoay hoặc nhập số để xem thử. "
-                    "Xác nhận vị trí và kích thước ở Bước 5 (L8) để lập kế hoạch."
+                    "Xác nhận vị trí và kích thước ở Bước 5 để lập kế hoạch."
                     + (f" {safe_last_error}" if safe_last_error else ""))
         pose = editor.current_pose
         bone_warn = _check_pose_bone_envelope(self.session, pose)

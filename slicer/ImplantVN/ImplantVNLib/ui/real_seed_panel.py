@@ -22,7 +22,9 @@ class RealSeedPanel:
         self._seed = None
         if not _HAS_QT:
             return
-        box = qt.QGroupBox("Vị trí implant ban đầu (L8)")
+        box = qt.QGroupBox("Vị trí implant ban đầu")
+        if hasattr(box, "setToolTip") and callable(box.setToolTip):
+            box.setToolTip("Mốc tham chiếu ban đầu (mã kiểm định: L8 · CBCT_LPS, mm)")
         lay = qt.QGridLayout(box)
 
         def spin(lo: float, hi: float, step: float, val: float = 0.0) -> Any:
@@ -50,7 +52,9 @@ class RealSeedPanel:
             lay.addWidget(self.axis[i], 3, i)
         lay.addWidget(self.diameter, 5, 0)
         lay.addWidget(self.length, 5, 1)
-        self.button = qt.QPushButton("Xác nhận vị trí ban đầu (L8)")
+        self.button = qt.QPushButton("Xác nhận vị trí ban đầu")
+        if hasattr(self.button, "setToolTip") and callable(self.button.setToolTip):
+            self.button.setToolTip("Xác nhận mốc vị trí implant ban đầu (mã kiểm định: L8)")
         self.button.clicked.connect(lambda _c=False: self.place())
         lay.addWidget(self.button, 6, 0, 1, 3)
         self.status = qt.QLabel("")
@@ -92,4 +96,6 @@ class RealSeedPanel:
         if seed is None:
             self.status.setText(f"{ESTIMATED_POSE_VI} · Tâm CBCT và kích thước minh họa. Bác sĩ kiểm tra trước khi xác nhận.")
         else:
-            self.status.setText("Đã đặt mốc L8. Có thể kéo/xoay implant ở Bước 7 khi bước này mở.")
+            self.status.setText("Đã đặt vị trí ban đầu. Có thể kéo/xoay implant ở Bước 7 khi bước này mở.")
+            if hasattr(self.status, "setToolTip") and callable(self.status.setToolTip):
+                self.status.setToolTip("Đã đặt mốc L8 (CBCT_LPS, mm)")

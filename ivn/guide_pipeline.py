@@ -67,7 +67,7 @@ class GuidePipelineSettings:
     max_grid_bound_fraction: float
     undercut_mode: str = "block"
     thin_opening: bool = False        # A11-20: mở hình thái bán kính thickness/2 - nửa cận lưới trước khi iso (K28); bật cho ca thật
-    insertion_backend: str = "auto"   # A11-18: "auto" (VTK C++ nếu có) | "vtk" | "numpy"; ghi vào metadata.insertion.backend
+    insertion_backend: str = "auto"   # A11-18/S3-PERF-17: "auto" (ưu tiên native_bvh nếu có, rồi VTK C++, rồi numpy) | "native_bvh" | "vtk" | "numpy"; ghi vào metadata.insertion.backend
 
 
 @dataclass(frozen=True)
@@ -2558,7 +2558,7 @@ def footprint_with_levels(site: ArchSite, ios_vertices_lps: Any, shell_mm: float
         # ca thật: mô phẳng trong footprint chỉ cao hơn nắp vài mm (< bề dày vỏ + biên) thì mặt apical ở trên sẽ nằm TRÊN bề mặt nhai và loại cả vỏ;
         # hạ mặt apical xuống ``h_occ - biên`` (vẫn trên tấm vỏ phía đáy nắp; nêm mỏng do cắt xiên đã có phép mở hình thái xử lý)
         if h_apical > h_occ - 0.25 * shell_mm:          # chỉ khi mặt apical sát/trên bề mặt nhai (sống hàm thấp); ca sống hàm cao giữ công thức A11-13
-            # Nắp phẳng nằm ở crop_cap_h (vỏ đáy nằm DƯỚI crop_cap_h); giữ tối thiểu apical_margin_mm trên nắp thay vì cắt quá sát đỉnh múi làm mất ôm răng kề.
+            # Nắp phẳng nằm ở crop_cap_h (vỏ đáy nằm DƯỚI crop_cap_h); giữ tối đa apical_margin_mm trên nắp thay vì cắt quá sát đỉnh múi làm mất ôm răng kề.
             h_apical = min(h_occ - 0.5 * shell_mm, float(crop_cap_h) + params.apical_margin_mm)
         h_apical = max(h_apical, float(crop_cap_h) - 0.2 * shell_mm)   # không hạ sát/ dưới tấm vỏ đáy nắp (nằm ở [cap - shell - ..., cap - offset])
     else:

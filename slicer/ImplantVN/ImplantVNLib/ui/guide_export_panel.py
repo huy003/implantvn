@@ -122,6 +122,7 @@ class _GuideWorkerPayload:
     sleeve_qc: Optional[Tuple[Optional[str], Optional[Dict[str, Any]]]] = None
     print_qc: Optional[Tuple[Optional[str], Optional[Dict[str, Any]]]] = None
     extra_qc: Optional[Dict[str, Tuple[Optional[str], Optional[Dict[str, Any]]]]] = None
+    selected_site_params: Any = None
 
 
 def _clean_plain_float(value: Any) -> Optional[float]:
@@ -233,6 +234,31 @@ def _candidate_arch_site_params() -> Tuple[Any, ...]:
     )
 
 
+def _site_params_from_metadata(metadata: Any) -> Any:
+    """Recover immutable ArchSiteParams from serialized guide metadata if valid."""
+    if not isinstance(metadata, dict):
+        return None
+    sp = metadata.get("site_params")
+    if not isinstance(sp, dict):
+        return None
+    margin = _clean_plain_float(sp.get("arch_margin_mm"))
+    band = _clean_plain_float(sp.get("band_half_width_mm"))
+    if margin is None or band is None or margin <= 0.0 or band <= 0.0:
+        return None
+    return replace(default_arch_site_params(), arch_margin_mm=margin, band_half_width_mm=band)
+
+
+def _format_footprint_span_line(site_params: Any) -> str:
+    """Human-readable Vietnamese line showing the chosen guide footprint span."""
+    if site_params is None:
+        return ""
+    margin = _clean_plain_float(getattr(site_params, "arch_margin_mm", None))
+    band = _clean_plain_float(getattr(site_params, "band_half_width_mm", None))
+    if margin is None or band is None:
+        return ""
+    return f"Biên độ máng: ±{margin:.1f} / ±{band:.1f} mm"
+
+
 def _is_ios_registration_error(message: Any) -> bool:
     low = str(message or "").lower()
     return (
@@ -297,6 +323,9 @@ class GuideExportPanel:
     _package_job = None
     _package_plan: Any = None
     _suggestion_job = None
+    _preview_inputs: Any = None
+    _preview_plan: Any = None
+    _preview_site_params: Any = None
     preview_node: Any = None
     last_preview: Any = None
     undercut_heatmap_node: Any = None
@@ -367,6 +396,7 @@ class GuideExportPanel:
         self._executor = ThreadPoolExecutor(max_workers=1)
         self._preview_inputs: Any = None
         self._preview_plan: Any = None
+        self._preview_site_params: Any = None
         self._package_job = None
         self._package_plan: Any = None
         self._observers = []
@@ -884,7 +914,7 @@ class GuideExportPanel:
             plan = pose.to_plan()
             teeth, jaw = self._cached_teeth_and_jaw(s.demo_bundle, plan)
             demo, sleeve, kit, review, opening = simulated_drill_inputs(plan, teeth, jaw)
-            panel.refresh(demo, sleeve, kit, review, opening_direction_lps=opening)
+            panel.refresh(demo, sleeve, kit, review, opening_direction_lps=opening, defer_preview=True)
         except Exception as exc:  # No partial table or collar on missing catalog/preset data.
             panel.clear(_sanitize_status(str(exc)))
 
@@ -1571,7 +1601,8 @@ class GuideExportPanel:
     @staticmethod
     def _run_from_pose(bundle: Any, plan: ImplantPlan, mesh: tuple, output_dir: Path, undercut: float,
                        eps: float, spacing: float, *, preset_path: Any = None, publish: bool = False,
-                       options: Any = None) -> Any:
+                       options: Any = None, pinned_site_params: Any = None,
+                       selected_site_params_out: Optional[list] = None) -> Any:
         # Only detached inputs cross the thread boundary.
         teeth, jaw = GuideExportPanel._teeth_and_jaw(bundle, plan)
         ref_up = (0.0, 0.0, 1.0 if jaw == "lower" else -1.0)
@@ -1580,11 +1611,12 @@ class GuideExportPanel:
         window_drafts = tuple(getattr(bundle, "window_drafts", ()) or ())
         manual_rim = bool(options and (options.gingival_curve is not None or options.edited_rim is not None))
         use_options_path = bool((options and options.active) or extra_plans or window_drafts)
-        candidates = (
-            (default_arch_site_params(),)
-            if (extra_plans or window_drafts or manual_rim)
-            else _candidate_arch_site_params()
-        )
+        if pinned_site_params is not None:
+            candidates: Tuple[Any, ...] = (pinned_site_params,)
+        elif extra_plans or window_drafts or manual_rim:
+            candidates = (default_arch_site_params(),)
+        else:
+            candidates = _candidate_arch_site_params()
         last_exc: Optional[Exception] = None
         parent_dir = output_dir.parent if (output_dir is not None and output_dir.parent.exists()) else None
         with TemporaryDirectory(prefix=".ivn-span-", dir=parent_dir) as span_root:
@@ -1631,9 +1663,16 @@ class GuideExportPanel:
                                 updates["metadata_path"] = output_dir / Path(md_p).name
                             if updates:
                                 res = replace(res, **updates)
+                    if selected_site_params_out is not None:
+                        selected_site_params_out.append(cand_prm)
                     return res
                 except (GuidePipelineError, GuideError) as exc:
                     last_exc = exc
+                    if pinned_site_params is not None:
+                        span_txt = _format_footprint_span_line(pinned_site_params) or "đã xem trước"
+                        raise GuidePipelineError(
+                            f"Không dựng được máng đúng {span_txt} — không tự thu hẹp phạm vi so với xem trước. ({exc})"
+                        ) from exc
                     if idx + 1 >= len(candidates):
                         raise
             if last_exc is not None:
@@ -1641,7 +1680,8 @@ class GuideExportPanel:
             raise GuidePipelineError("Không dựng được máng từ vị trí implant")
 
     def _run_preview(self, bundle: Any, plan: ImplantPlan, mesh: tuple, output_dir: Path,
-                     undercut: float, eps: float) -> Any:
+                     undercut: float, eps: float, *,
+                     selected_site_params_out: Optional[list] = None) -> Any:
         started = perf_counter()
         if output_dir.exists() or output_dir.is_symlink():
             raise GuidePipelineError("Thư mục xem thử đã tồn tại")
@@ -1656,8 +1696,14 @@ class GuideExportPanel:
         with TemporaryDirectory(prefix=".ivn-preview-", dir=output_dir.parent) as folder:
             path = Path(folder) / "guide_preview_draft.json"
             path.write_text(json.dumps(preset, ensure_ascii=False, allow_nan=False), encoding="utf-8")
-            result = self._run_from_pose(
-                bundle, plan, mesh, Path(folder) / "build", undercut, eps, PREVIEW_SPACING_MM, preset_path=path)
+            if selected_site_params_out is not None:
+                result = self._run_from_pose(
+                    bundle, plan, mesh, Path(folder) / "build", undercut, eps, PREVIEW_SPACING_MM,
+                    preset_path=path, selected_site_params_out=selected_site_params_out)
+            else:
+                result = self._run_from_pose(
+                    bundle, plan, mesh, Path(folder) / "build", undercut, eps, PREVIEW_SPACING_MM,
+                    preset_path=path)
             # Discard files from an eager adapter if it wrote directly to the requested
             # destination. Only the prepared geometry is used for the atomic publication.
             if (getattr(result, "stl_path", None) == output_dir / "guide.stl"
@@ -1711,8 +1757,12 @@ class GuideExportPanel:
         self,
         *args: Any,
         qc_preset_path: Any = None,
+        selected_site_params_out: Optional[list] = None,
     ) -> Tuple[Any, Tuple[Optional[str], Optional[Dict[str, Any]]]]:
-        result = self._run_preview(*args)
+        if selected_site_params_out is not None:
+            result = self._run_preview(*args, selected_site_params_out=selected_site_params_out)
+        else:
+            result = self._run_preview(*args)
         qc_outcome = self._compute_sleeve_qc_worker(
             result,
             preset_path=qc_preset_path,
@@ -1732,9 +1782,13 @@ class GuideExportPanel:
         *,
         publish: bool = True,
         qc_preset_path: Any = None,
+        pinned_site_params: Any = None,
+        selected_site_params_out: Optional[list] = None,
     ) -> Tuple[Any, Tuple[Optional[str], Optional[Dict[str, Any]]]]:
         result = self._run_from_pose(
             bundle, plan, mesh, output_dir, undercut, eps, spacing, publish=publish,
+            pinned_site_params=pinned_site_params,
+            selected_site_params_out=selected_site_params_out,
         )
         qc_outcome = self._compute_sleeve_qc_worker(
             result,
@@ -1803,6 +1857,8 @@ class GuideExportPanel:
         publish: bool = True,
         qc_preset_path: Any = None,
         print_qc_preset_path: Any = None,
+        pinned_site_params: Any = None,
+        selected_site_params_out: Optional[list] = None,
     ) -> Tuple[
         Any,
         Tuple[Optional[str], Optional[Dict[str, Any]]],
@@ -1818,6 +1874,8 @@ class GuideExportPanel:
             spacing,
             publish=publish,
             qc_preset_path=qc_preset_path,
+            pinned_site_params=pinned_site_params,
+            selected_site_params_out=selected_site_params_out,
         )
         print_qc_outcome = self._compute_print_support_qc_worker(
             result,
@@ -2073,8 +2131,11 @@ class GuideExportPanel:
         sterilization_preset_path: Any = None,
         shrinkage_preset_path: Any = None,
     ) -> _GuideWorkerPayload:
+        selected: list = []
         result, sleeve_qc_outcome = self._run_preview_with_qc(
-            bundle, plan, mesh, output_dir, undercut, eps, qc_preset_path=qc_preset_path,
+            bundle, plan, mesh, output_dir, undercut, eps,
+            qc_preset_path=qc_preset_path,
+            selected_site_params_out=selected,
         )
         all_plans = (plan, *tuple(getattr(bundle, "extra_plans", ()) or ()))
         extra_qc = self._compute_extended_guide_qc_worker(
@@ -2087,7 +2148,14 @@ class GuideExportPanel:
             sterilization_preset_path=sterilization_preset_path,
             shrinkage_preset_path=shrinkage_preset_path,
         )
-        return _GuideWorkerPayload(result=result, sleeve_qc=sleeve_qc_outcome, print_qc=None, extra_qc=extra_qc)
+        chosen_sp = selected[-1] if selected else _site_params_from_metadata(getattr(result, "metadata", None))
+        return _GuideWorkerPayload(
+            result=result,
+            sleeve_qc=sleeve_qc_outcome,
+            print_qc=None,
+            extra_qc=extra_qc,
+            selected_site_params=chosen_sp,
+        )
 
     def _run_package_with_extended_qc(
         self,
@@ -2107,7 +2175,9 @@ class GuideExportPanel:
         irrigation_preset_path: Any = None,
         sterilization_preset_path: Any = None,
         shrinkage_preset_path: Any = None,
+        pinned_site_params: Any = None,
     ) -> _GuideWorkerPayload:
+        selected: list = []
         result, sleeve_qc_outcome, print_qc_outcome = self._run_package_with_all_qc(
             bundle,
             plan,
@@ -2119,6 +2189,8 @@ class GuideExportPanel:
             publish=publish,
             qc_preset_path=qc_preset_path,
             print_qc_preset_path=print_qc_preset_path,
+            pinned_site_params=pinned_site_params,
+            selected_site_params_out=selected,
         )
         all_plans = (plan, *tuple(getattr(bundle, "extra_plans", ()) or ()))
         extra_qc = self._compute_extended_guide_qc_worker(
@@ -2131,11 +2203,17 @@ class GuideExportPanel:
             sterilization_preset_path=sterilization_preset_path,
             shrinkage_preset_path=shrinkage_preset_path,
         )
+        chosen_sp = (
+            pinned_site_params
+            if pinned_site_params is not None
+            else (selected[-1] if selected else _site_params_from_metadata(getattr(result, "metadata", None)))
+        )
         return _GuideWorkerPayload(
             result=result,
             sleeve_qc=sleeve_qc_outcome,
             print_qc=print_qc_outcome,
             extra_qc=extra_qc,
+            selected_site_params=chosen_sp,
         )
 
     @classmethod
@@ -2487,6 +2565,15 @@ class GuideExportPanel:
         provider = getattr(self, "actor_provider", None)
         return str(provider()) if callable(provider) else ""
 
+    def _pinned_preview_site_params(self) -> Any:
+        """Return the preview-chosen ArchSiteParams only if it matches the live pose & options."""
+        sp = getattr(self, "_preview_site_params", None)
+        if sp is None or getattr(self, "last_preview", None) is None:
+            return None
+        if getattr(self, "_preview_inputs", None) is None:
+            return None
+        return sp if self._preview_inputs == self._preview_key() else None
+
     def _export_from_pose(self, bundle: Any, *, actor: Optional[str] = None) -> None:
         """Máng từ pose implant bác sĩ kéo + ghép IOS-CBCT tự động (A11-20, K28)."""
         import qt
@@ -2496,6 +2583,7 @@ class GuideExportPanel:
         require_export(self.session, export_actor)
         require_plan_matches_approved(self.session, self._implant_plan())
         inputs = (self._revision, self._export_key())
+        pinned_sp = self._pinned_preview_site_params()
         if self.output_dir_provider is not None:
             folder = self.output_dir_provider()
         else:
@@ -2509,11 +2597,15 @@ class GuideExportPanel:
         plan, mesh = self._implant_plan(), self._registered_mesh()
         self._require_multi_sleeve_allowed(primary_plan=plan)
         require_plan_matches_approved(self.session, plan)
+        selected_sp: list = []
         result = self._run_from_pose(bundle, plan, mesh, output_dir, self._opt("undercut", 0.5),
                                      self._opt("eps", 0.05), self._opt("spacing", 0.23), publish=True,
-                                     options=self._options())
+                                     options=self._options(), pinned_site_params=pinned_sp,
+                                     selected_site_params_out=selected_sp)
         self.last_result = result
         md = result.metadata
+        chosen_sp = pinned_sp or (selected_sp[-1] if selected_sp else _site_params_from_metadata(md))
+        span_line = _format_footprint_span_line(chosen_sp)
         crop = (md.get("ios_close") or {}).get("crop")
         tm = md["timings_s"]
         lines = [STATUS_TEXT, POSE_LABEL,
@@ -2521,6 +2613,8 @@ class GuideExportPanel:
                      tm["total"], tm.get("research_prepare", 0.0), tm.get("insertion", 0.0), tm.get("build", 0.0)),
                  "Độ dày tối thiểu đo %.2f mm (yêu cầu %.1f mm)" % (md.get("min_thickness_mm", float("nan")),
                                                                     md["guide_parameters"]["thickness_mm"])]
+        if span_line:
+            lines.append(span_line)
         if crop:
             lines.append(provenance_text(crop))
         lines.extend(self._clearance_lines(md))
@@ -2702,7 +2796,9 @@ class GuideExportPanel:
             # explicit mismatch check below preserves a freshly finished preview whose
             # _preview_inputs already matches context (test_audit_a1121_22).
             if self._preview_inputs is None and (
-                self.preview_node is not None or self.last_preview is not None
+                self.preview_node is not None
+                or self.last_preview is not None
+                or getattr(self, "_preview_site_params", None) is not None
             ):
                 self._clear_preview()
             self._clear_sleeve_fit_qc()
@@ -2803,6 +2899,12 @@ class GuideExportPanel:
 
     def clear_scene(self) -> None:
         self._teeth_jaw_cache = None
+        try:
+            from ..logic.reg_step import clear_teeth_target_cache
+
+            clear_teeth_target_cache()
+        except Exception as exc:  # noqa: BLE001 - cache clear must never block teardown
+            logging.getLogger(__name__).debug("GuideExportPanel: clear_teeth_target_cache skipped (%s)", type(exc).__name__)
         self._cancel_insertion()
         self._dispose_drill()
         self.drill_box.collapsed = True
@@ -2890,6 +2992,7 @@ class GuideExportPanel:
         self._preview_timer.stop()
         self._preview_inputs = None
         self._preview_plan = None
+        self._preview_site_params = None
         future, self._preview_future = self._preview_future, None
         folder, self._preview_dir = getattr(self, "_preview_dir", None), None
         if future is not None:
@@ -3000,12 +3103,22 @@ class GuideExportPanel:
                     self._clear_preview()
                     self.status.setText("")
                     return
-            result, qc_outcome, print_qc_outcome, extra_qc = self._unpack_extended_worker_results(future.result())
+            raw_worker = future.result()
+            payload_site_params = (
+                raw_worker.selected_site_params if isinstance(raw_worker, _GuideWorkerPayload) else None
+            )
+            result, qc_outcome, print_qc_outcome, extra_qc = self._unpack_extended_worker_results(raw_worker)
             # A geometry-only preview can omit the optional processing summary.
             # Publishing always rebuilds the guide and validates its own metadata.
             metadata = getattr(result, "metadata", None)
             if metadata is None and any(self._processing_flags()):
                 raise GuidePipelineError("Thiếu thông tin xử lý máng xem thử.")
+            chosen_sp = (
+                payload_site_params
+                if payload_site_params is not None
+                else _site_params_from_metadata(metadata)
+            )
+            span_line = _format_footprint_span_line(chosen_sp)
             details = self._option_lines(metadata) if metadata is not None else []
             body = result.guide.body
             node = publish_mesh(body.vertices, body.faces, name=PREVIEW_LABEL, color_rgb=(1.0, 0.65, 0.15), opacity=0.7)
@@ -3014,7 +3127,12 @@ class GuideExportPanel:
             node.SetSaveWithScene(False)
             self._hide_step6_drafts_for_preview()
             self.last_preview = result
-            self.status.setText("\n".join([PREVIEW_LABEL, "Đã hiển thị máng xem thử trong cảnh 3D.", *details]))
+            self._preview_site_params = chosen_sp
+            status_lines = [PREVIEW_LABEL, "Đã hiển thị máng xem thử trong cảnh 3D."]
+            if span_line:
+                status_lines.append(span_line)
+            status_lines.extend(details)
+            self.status.setText("\n".join(status_lines))
             focus_cb = getattr(self, "on_preview_published", None)
             if callable(focus_cb):
                 try:
@@ -3087,6 +3205,7 @@ class GuideExportPanel:
         plan = self._implant_plan()
         self._require_multi_sleeve_allowed(primary_plan=plan)
         require_plan_matches_approved(self.session, plan)
+        pinned_sp = self._pinned_preview_site_params()
         mesh = tuple(a.copy() for a in self._registered_mesh())
         snapshot = self._snapshot(primary_plan=plan)
         package = Package(Path(folder), self._opt("spacing", 0.23), options=snapshot.guide_options)
@@ -3111,6 +3230,7 @@ class GuideExportPanel:
                 irrigation_preset_path=getattr(self, "_irrigation_stackup_qc_preset_path", None),
                 sterilization_preset_path=getattr(self, "_sterilization_qc_preset_path", None),
                 shrinkage_preset_path=getattr(self, "_shrinkage_qc_preset_path", None),
+                pinned_site_params=pinned_sp,
             )
         except Exception:
             self._package_plan = None
@@ -3165,10 +3285,23 @@ class GuideExportPanel:
             return self.session.export_demo_report(folder, actor)
 
         try:
-            raw_result, qc_outcome, print_qc_outcome, extra_qc = self._unpack_extended_worker_results(future.result())
+            raw_worker = future.result()
+            payload_site_params = (
+                raw_worker.selected_site_params if isinstance(raw_worker, _GuideWorkerPayload) else None
+            )
+            raw_result, qc_outcome, print_qc_outcome, extra_qc = self._unpack_extended_worker_results(raw_worker)
             self.last_result = package.publish(raw_result, render, check)
-            self.status.setText("\n".join([f"Đã lưu STL nghiên cứu, metadata và PDF ({Path(package.destination).name})",
-                                           *self._option_lines(self.last_result.metadata)]))
+            chosen_sp = (
+                payload_site_params
+                if payload_site_params is not None
+                else _site_params_from_metadata(getattr(self.last_result, "metadata", None))
+            )
+            span_line = _format_footprint_span_line(chosen_sp)
+            lines = [f"Đã lưu STL nghiên cứu, metadata và PDF ({Path(package.destination).name})"]
+            if span_line:
+                lines.append(span_line)
+            lines.extend(self._option_lines(self.last_result.metadata))
+            self.status.setText("\n".join(lines))
             self._apply_sleeve_fit_qc_outcome(qc_outcome, case_tag="guide_step7_package")
             self._apply_print_support_qc_outcome(print_qc_outcome, case_tag="guide_step7_package_print")
             self._apply_extended_qc_outcomes(extra_qc, case_tag_prefix="guide_step7_package")

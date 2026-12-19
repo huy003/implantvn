@@ -691,7 +691,9 @@ class ChairsidePanel:
             self._open_multi_implant,
         )
         self.multi_implant_btn.setToolTip("Mở bảng đa trụ / cầu / All-on-X tại Bước 7 (ESTIMATED).")
-        self.use_pose = _button(self.implant_layout, "UsePose", "Dùng vị trí này làm mốc L8", self._use_pose)
+        self.use_pose = _button(self.implant_layout, "UsePose", "Dùng vị trí này làm vị trí ban đầu", self._use_pose)
+        if hasattr(self.use_pose, "setToolTip") and callable(self.use_pose.setToolTip):
+            self.use_pose.setToolTip("Dùng vị trí implant hiện tại làm mốc ban đầu (mã kiểm định: L8)")
         self.tools, tools = _section(body)
         self.tool_buttons = {}
         for group in ((2, 3, 4), (5, 6, 7, 8)):
@@ -976,7 +978,7 @@ class ChairsidePanel:
             p = editor.current_pose
             s.set_real_implant_seed(p.platform_lps, p.axis_lps, p.diameter_mm, p.length_mm, self.shell._actor_id())
             self.shell.refresh()
-            self.show_message("Đã đặt mốc L8. Kế hoạch vẫn cần rà soát.")
+            self.show_message("Đã đặt vị trí ban đầu. Kế hoạch vẫn cần rà soát.")
         except Exception as exc:
             self._block(str(exc), 5)
 
@@ -1181,13 +1183,6 @@ class ChairsidePanel:
                     return
                 if reveal_target is drill_table:
                     _activate_chain_layouts(drill_table)
-                    app_cls = getattr(qt, "QApplication", None)
-                    proc = getattr(app_cls, "processEvents", None) if app_cls is not None else None
-                    if callable(proc):
-                        try:
-                            proc()
-                        except (RuntimeError, TypeError, ValueError):
-                            _LOGGER.debug("ChairsidePanel.open_drill_protocol: processEvents skipped")
                 for scroller in _iter_scroll_areas():
                     _activate_and_reveal(scroller, reveal_target)
 
