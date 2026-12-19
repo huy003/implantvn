@@ -4,7 +4,9 @@ from __future__ import annotations
 from concurrent.futures import CancelledError, ThreadPoolExecutor
 from dataclasses import dataclass, fields as _dc_fields, replace
 from fractions import Fraction
+from itertools import combinations
 import json
+import logging
 import math
 from pathlib import Path
 import re
@@ -39,9 +41,18 @@ from ivn.decision.model import DecisionError
 from ivn.fdi_assign import _ARCH_FDI
 from ivn.geom.grid import GeometryError, LabelMap
 from ivn.guide import DrillKitSpec, LipSpec, SleeveSpec
-from ivn.multi_implant import EXACT, ImplantSite, check_common_insertion_path
+from ivn.multi_implant import EXACT, CommonPathCheck, ImplantSite, check_common_insertion_path
 
-from .implant_edit import CLINICIAN_CANAL_INPUT, EditPose, _unit, clinician_canal_for
+from .implant_edit import CLINICIAN_CANAL_INPUT, EditPose, _unit, clinician_canal_for, perpendicular_basis
+
+MAX_MULTI_SITES = 8
+_LOG = logging.getLogger(__name__)
+_GUIDE_BSR_PRESET_PATH = (
+    Path(__file__).resolve().parents[4]
+    / "config"
+    / "presets"
+    / "guide_bsr_observed.json"
+)
 
 
 DEFAULT_BRIDGE_BIOMECHANICS_PRESET = (
@@ -215,8 +226,8 @@ def span(pathway, fdis):
     """Keep the first two supports' direction, including pontics across the midline."""
     order = arch(pathway)
     indices = [order.index(fdi) for fdi in fdis]
-    if not 2 <= len(indices) <= 6 or len(set(indices)) != len(indices):
-        raise ValueError("Cần 2–6 trụ FDI khác nhau trên cùng hàm")
+    if not 2 <= len(indices) <= MAX_MULTI_SITES or len(set(indices)) != len(indices):
+        raise ValueError(f"Cần 2–{MAX_MULTI_SITES} trụ FDI khác nhau trên cùng hàm")
     teeth = order[min(indices):max(indices)+1]
     return teeth if indices[0] < indices[1] else teeth[::-1]
 
@@ -231,6 +242,135 @@ def insertion_frame(points):
     pose[:3, 3] = origin
     frames.assert_rigid(pose)
     return pose
+
+
+def auto_insertion_frame(poses: Sequence[EditPose]) -> np.ndarray:
+    """Compute a rigid CBCT_LPS insertion frame from the normalized mean implant axis (+Z = apical).
+
+    Used as the default chairside insertion path when no external 3-point Markups node is provided.
+    Fail closed if poses are empty, degenerate, or have canceling axes.
+    """
+    pose_list = tuple(poses)
+    if len(pose_list) < 2:
+        raise ValueError("Cần ít nhất 2 trụ để tính hướng lắp tự động")
+    axes = np.asarray([_unit(p.axis_lps) for p in pose_list], dtype=float)
+    platforms = np.asarray([p.platform_lps for p in pose_list], dtype=float)
+    if not (np.all(np.isfinite(axes)) and np.all(np.isfinite(platforms))):
+        raise ValueError("Tọa độ hoặc trục trụ không hữu hạn")
+    z = _unit(np.sum(axes, axis=0))
+    origin = np.mean(platforms, axis=0)
+    span_vec = platforms[-1] - platforms[0]
+    x_proj = span_vec - z * float(np.dot(span_vec, z))
+    if float(np.linalg.norm(x_proj)) < 1e-6:
+        x_proj, _ = perpendicular_basis(z)
+    x = _unit(x_proj)
+    y = _unit(np.cross(z, x))
+    x = _unit(np.cross(y, z))
+    pose = np.eye(4, dtype=float)
+    pose[:3, :3] = np.column_stack((x, y, z))
+    pose[:3, 3] = origin
+    frames.assert_rigid(pose, name="auto_insertion_frame")
+    return pose
+
+
+def load_multi_limits_bsr_preset(preset_path: Optional[Path] = None) -> Dict[str, Any]:
+    """Return ESTIMATED multi-implant limit suggestions with per-field source provenance.
+
+    Reads ``guide.tube_gap_g_mm`` (BSR GuideTubeDistance -> ``sleeve``) and ``guide.offset_mm``
+    (BSR SurgicalGuideOffset -> ``budget``) from ``config/presets/guide_bsr_observed.json`` when
+    available; the other 6 defaults come from the IVN V2-21 bench (``ivn_bench_v2_21``).
+    On missing/corrupt preset JSON, logs the exception class name (zero path echo) and falls back
+    honestly with ``preset_source='ivn_default'``.
+    """
+    path = _GUIDE_BSR_PRESET_PATH if preset_path is None else Path(preset_path)
+    sleeve_gap = 0.2
+    budget_mm = 0.2
+    sleeve_source = "ivn_default"
+    budget_source = "ivn_default"
+    bsr_loaded = False
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise ValueError("preset_root_not_dict")
+        vals = raw.get("values")
+        if not isinstance(vals, dict):
+            raise ValueError("preset_values_not_dict")
+        g_gap = (vals.get("guide.tube_gap_g_mm") or {}).get("value")
+        g_off = (vals.get("guide.offset_mm") or {}).get("value")
+        if isinstance(g_gap, (int, float)) and not isinstance(g_gap, bool) and math.isfinite(g_gap) and g_gap > 0:
+            sleeve_gap = float(g_gap)
+            sleeve_source = "bsr_observed"
+            bsr_loaded = True
+        if isinstance(g_off, (int, float)) and not isinstance(g_off, bool) and math.isfinite(g_off) and g_off > 0:
+            budget_mm = float(g_off)
+            budget_source = "bsr_observed"
+            bsr_loaded = True
+    except Exception as exc:
+        _LOG.warning("load_multi_limits_bsr_preset: falling back to ivn_default (%s)", type(exc).__name__)
+        sleeve_source = "ivn_default"
+        budget_source = "ivn_default"
+        bsr_loaded = False
+    return {
+        "preset_source": "bsr_observed" if bsr_loaded else "ivn_default",
+        "evidence_tier": "ESTIMATED",
+        "requires_doctor_confirmation": True,
+        "values": {
+            "surface": 2.0,
+            "angle": 15.0,
+            "correction": 8.0,
+            "sleeve": sleeve_gap,
+            "canal": 1.0,
+            "sinus": 1.0,
+            "bone": 1.0,
+            "budget": budget_mm,
+        },
+        "value_sources": {
+            "surface": "ivn_bench_v2_21",
+            "angle": "ivn_bench_v2_21",
+            "correction": "ivn_bench_v2_21",
+            "sleeve": sleeve_source,
+            "canal": "ivn_bench_v2_21",
+            "sinus": "ivn_bench_v2_21",
+            "bone": "ivn_bench_v2_21",
+            "budget": budget_source,
+        },
+        "source_mapping": {
+            "sleeve": "guide.tube_gap_g_mm (GuideTubeDistance)" if sleeve_source == "bsr_observed" else "ivn_default",
+            "budget": "guide.offset_mm (SurgicalGuideOffset)" if budget_source == "bsr_observed" else "ivn_default",
+        },
+    }
+
+
+def parse_multi_limit_fields(
+    raw_fields: Dict[str, Any],
+    labels: Dict[str, str],
+) -> Tuple[Dict[str, Optional[float]], Tuple[str, ...]]:
+    """Parse clinician limit inputs without ever coercing empty/None fields to 0.0.
+
+    Empty or None entries remain ``None`` and are returned in ``missing_keys`` so callers report
+    ``UNKNOWN`` (Rule 5 fail-closed honesty). Invalid non-empty text raises ``ValueError``.
+    """
+    parsed: Dict[str, Optional[float]] = {}
+    missing: List[str] = []
+    for key, label in labels.items():
+        raw = raw_fields.get(key)
+        if raw is None:
+            parsed[key] = None
+            missing.append(key)
+            continue
+        text = str(raw).strip()
+        if not text:
+            parsed[key] = None
+            missing.append(key)
+            continue
+        try:
+            val = float(text.replace(",", "."))
+        except ValueError:
+            raise ValueError(f"Kiểm tra ô {label}") from None
+        if not math.isfinite(val) or val < 0.0:
+            raise ValueError(f"Kiểm tra ô {label}")
+        parsed[key] = val
+    return parsed, tuple(missing)
 
 
 def resolve_clinician_canal(
@@ -483,6 +623,70 @@ class _Cancellable(Sequence):
         return self.items[key]
 
 
+def _check_common_path_extended(
+    rows: Tuple[Draft, ...],
+    catalog: dict,
+    max_correction: float,
+    frame: np.ndarray,
+    limits: planner.MultiImplantLimits,
+    cancel: Event,
+) -> CommonPathCheck:
+    """Delegate 7..MAX_MULTI_SITES evaluation pairwise to unmodified ``check_common_insertion_path``."""
+    n = len(rows)
+    if not (2 <= n <= MAX_MULTI_SITES):
+        raise ValueError(f"Cần 2–{MAX_MULTI_SITES} trụ FDI khác nhau trên cùng hàm")
+    deviations: List[Optional[float]] = [None] * n
+    depths: List[Any] = [None] * n
+    site_violations: List[List[str]] = [[] for _ in range(n)]
+    pair_violations: List[str] = []
+    pairs = []
+    jaw = None
+    insertion_axis = None
+    for i, j in combinations(range(n), 2):
+        if cancel.is_set():
+            raise CancelledError()
+        pair_rows = (rows[i], rows[j])
+        pair_sites, pair_review, pair_kit = checked_sites(pair_rows, catalog, max_correction)
+        sub = check_common_insertion_path(
+            pair_sites,
+            catalog_review=pair_review,
+            kit=pair_kit,
+            insertion_pose_lps=frame,
+            min_surface_distance_mm=limits.min_surface_distance_mm,
+            max_axis_angle_deg=limits.max_axis_angle_deg,
+            min_sleeve_gap_mm=limits.min_sleeve_gap_mm,
+        )
+        if jaw is None:
+            jaw = sub.jaw
+            insertion_axis = sub.insertion_axis_lps
+        for local_idx, global_idx in ((0, i), (1, j)):
+            if deviations[global_idx] is None:
+                deviations[global_idx] = sub.deviations_deg[local_idx]
+                depths[global_idx] = sub.drill_depths[local_idx]
+                prefix = f"R{rows[global_idx].fdi}:"
+                for v in sub.violations:
+                    if v.startswith(prefix) and v not in site_violations[global_idx]:
+                        site_violations[global_idx].append(v)
+        pair_obj = sub.pairs[0]
+        pairs.append(pair_obj)
+        pair_prefix = f"R{pair_obj.implant.id_a}/R{pair_obj.implant.id_b}:"
+        for v in sub.violations:
+            if v.startswith(pair_prefix):
+                pair_violations.append(v)
+    all_violations: List[str] = []
+    for sv in site_violations:
+        all_violations.extend(sv)
+    all_violations.extend(pair_violations)
+    return CommonPathCheck(
+        str(jaw),
+        tuple(insertion_axis),
+        tuple(float(d) for d in deviations),
+        tuple(depths),
+        tuple(pairs),
+        tuple(all_violations),
+    )
+
+
 @dataclass(frozen=True)
 class AssessmentRequest:
     pathway: str
@@ -535,14 +739,21 @@ class AssessmentRequest:
         if self.wax_up is None:
             # The combined API requires confirmed supports. For the implants-only
             # button run its same two measurements, with no placeholder bridge.
-            path = check_common_insertion_path(sites, **args, min_surface_distance_mm=limits.min_surface_distance_mm,
-                                               max_axis_angle_deg=limits.max_axis_angle_deg,
-                                               min_sleeve_gap_mm=limits.min_sleeve_gap_mm)
+            if len(self.rows) <= 6:
+                path = check_common_insertion_path(sites, **args, min_surface_distance_mm=limits.min_surface_distance_mm,
+                                                   max_axis_angle_deg=limits.max_axis_angle_deg,
+                                                   min_sleeve_gap_mm=limits.min_sleeve_gap_mm)
+            else:
+                path = _check_common_path_extended(
+                    self.rows, self.catalog, v["correction"], self.frame, limits, cancel
+                )
             if cancel.is_set():
                 raise CancelledError()
             distances = planner._site_clearances(sites, path.jaw, review, self.volume, self.masks, limits)
             result = planner.MultiImplantAssessment(path, tuple(distances), None)
         else:
+            if len(self.rows) > 6:
+                raise ValueError("Cầu ảo chỉ hỗ trợ 2–6 trụ; với 7–8 trụ hãy dùng đánh giá trụ hoặc All-on-X Bar + MUA.")
             bridge_qc_limits = load_bridge_biomechanics_preset(self.bridge_qc_preset_path)
             if cancel.is_set():
                 raise CancelledError()
