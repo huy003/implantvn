@@ -443,7 +443,7 @@ def build_case_readiness_summary(
         reg_status_vi = "Thiếu lưới IOS để ghép CBCT"
     else:
         reg_state = "pending"
-        reg_status_vi = "Chưa ghép IOS–CBCT (mở Bước 4)"
+        reg_status_vi = "Chưa ghép IOS–CBCT"
 
     if readonly:
         action_id = "readonly"
@@ -482,7 +482,7 @@ def build_case_readiness_summary(
     elif is_real and reg_state == "pending":
         action_id = "review_registration"
         action_label = "Kiểm tra khớp IOS–CBCT"
-        next_hint = "Mở Bước 4 để ghép tự động hoặc xác nhận khớp IOS–CBCT."
+        next_hint = "Bấm 'Kiểm tra khớp IOS–CBCT' để ghép tự động hoặc xác nhận khớp IOS–CBCT."
     else:
         action_id = "place_implant"
         action_label = "Đặt implant (Bước 2/4)"
@@ -1522,7 +1522,7 @@ class ChairsidePanel:
                 )
                 self._last_dispose_error = type(exc).__name__
 
-    def cancel(self, *, wait_seconds: float = 0.0):
+    def cancel(self, *, wait_seconds: float = 0.0, user_initiated: bool = False):
         thread = getattr(self, "_seg_thread", None) or getattr(self, "_seg_cancelling_thread", None)
         self._seg_thread = None
         if self._seg_job:
@@ -1549,10 +1549,13 @@ class ChairsidePanel:
         reg_panel = getattr(self.shell, "reg_panel", None)
         cancel_auto = getattr(reg_panel, "cancel_auto", None)
         if callable(cancel_auto):
-            cancel_auto()
+            try:
+                cancel_auto(user_initiated=user_initiated)
+            except TypeError:
+                cancel_auto()
 
     def _cancel_clicked(self):
-        self.cancel()
+        self.cancel(user_initiated=True)
         cancelling_thread = getattr(self, "_seg_cancelling_thread", None)
         if cancelling_thread is not None and cancelling_thread.is_alive():
             self._seg_cancelling = True

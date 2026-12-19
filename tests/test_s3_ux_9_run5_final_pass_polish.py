@@ -876,7 +876,7 @@ def test_r2_p1_1_prosthetic_draft_box_uses_vbox_and_dynamic_label_heights(
     )
     panel._set_draft_label_text(lbl, long_collision)
     assert lbl.wordWrap is True
-    assert lbl.size_policy == (fake_qt.QSizePolicy.Preferred, fake_qt.QSizePolicy.Minimum)
+    assert lbl.size_policy == (fake_qt.QSizePolicy.Preferred, fake_qt.QSizePolicy.MinimumExpanding)
     assert "padding: 4px 2px" in lbl.styleSheet
     assert lbl.minimumHeight >= 67
     assert lbl.update_geom_count >= 1
@@ -1027,16 +1027,16 @@ def test_r3_p1_1_ci_ratio_label_width_aware_height_and_wall_form_spacing(
     panel._set_draft_label_text(lbl, ci_text)
     assert _FakeFontMetrics.calls
     measured_w, _h, wrap_flag, _txt = _FakeFontMetrics.calls[-1]
-    assert measured_w == 280
+    assert measured_w == 205
     assert wrap_flag == 0x1000
     expected_lines = sum(
         max(1, (len(p) + max(12, measured_w // 9) - 1) // max(12, measured_w // 9))
         for p in ci_text.splitlines()
     )
-    fb_lines = sum(max(1, (len(p) + 33) // 34) for p in ci_text.splitlines())
-    assert lbl.minimumHeight >= max(26, expected_lines * 18 + 16, fb_lines * 19 + 16)
+    fb_lines = sum(max(1, (len(p) + 27) // 28) for p in ci_text.splitlines())
+    assert lbl.minimumHeight >= max(30, expected_lines * 18 + 28, fb_lines * 21 + 26)
     assert lbl.max_height == 16777215
-    assert lbl.size_policy == (fake_qt.QSizePolicy.Preferred, fake_qt.QSizePolicy.Minimum)
+    assert lbl.size_policy == (fake_qt.QSizePolicy.Preferred, fake_qt.QSizePolicy.MinimumExpanding)
     assert align_calls and align_calls[-1] == (0x0001 | 0x0020)
     assert margins_calls and margins_calls[-1] == (2, 4, 2, 4)
     assert "padding: 4px 2px;" in lbl.styleSheet
@@ -1045,26 +1045,26 @@ def test_r3_p1_1_ci_ratio_label_width_aware_height_and_wall_form_spacing(
     assert box_lay.activated >= 1
     assert ancestor.update_geom_count >= 1
 
-    # Shown wide widget clamps avail_w <= 310 px; narrow clamps >= 210 px
+    # Shown wide widget clamps avail_w <= 215 px; narrow clamps >= 165 px
     _FakeFontMetrics.calls.clear()
     lbl.width = 420
     panel._set_draft_label_text(lbl, ci_text)
-    assert _FakeFontMetrics.calls[-1][0] == 310
+    assert _FakeFontMetrics.calls[-1][0] == 215
     _FakeFontMetrics.calls.clear()
     lbl.width = 120
     panel._set_draft_label_text(lbl, ci_text)
-    assert _FakeFontMetrics.calls[-1][0] == 210
+    assert _FakeFontMetrics.calls[-1][0] == 165
 
     # Native heightForWidth wins when larger than QFontMetrics & fallback estimates
     lbl.heightForWidth = lambda _w: 420  # type: ignore[attr-defined]
     panel._set_draft_label_text(lbl, ci_text)
-    assert lbl.minimumHeight == 434
+    assert lbl.minimumHeight == 444
     delattr(lbl, "heightForWidth")
 
-    # Headless fallback (no QFontMetrics): 34 chars/line * 19 px + 16 px
+    # Headless fallback (no QFontMetrics): 28 chars/line * 21 px + 26 px
     monkeypatch.setattr(pp, "qt", NS(QSizePolicy=fake_qt.QSizePolicy))
     panel._set_draft_label_text(lbl, ci_text)
-    assert lbl.minimumHeight == fb_lines * 19 + 16
+    assert lbl.minimumHeight == fb_lines * 21 + 26
 
     # Wall form container spacing & fixed height guard
     src = (_EXT / "ImplantVNLib" / "ui" / "prosthetic_panel.py").read_text(encoding="utf-8")
@@ -1964,10 +1964,11 @@ def test_r6_p2_1_2_3_heights_word_boundary_step3_and_cache(monkeypatch: pytest.M
     from ImplantVNLib.ui import reslice_measure_panel as rmp
     from ImplantVNLib.logic.workflow_gate import STEPS
 
-    # P2-1: Tighter wrapped label heuristic (no 60-90 px dead bottom space) & autofit QPlainTextEdit
+    # P2-1 / R7 P1-1: Pill-aware wrapped label heuristic prevents overlap with wall_row_widget
+    # while staying compact (< 130 px for 100 chars; old heuristic was >= 134 px).
     sample = "A" * 100
     h = pp.ProstheticPanel._measure_draft_label_height(NS(width=lambda: 340, font=lambda: None), sample)
-    assert h < 100  # 3 lines * 19 + 16 = 73 px (old heuristic was >= 134 px)
+    assert 90 <= h <= 130
 
     prof = _FakeWidget()
     prof.setMaximumHeight = lambda val: setattr(prof, "max_h", val)  # type: ignore[attr-defined]

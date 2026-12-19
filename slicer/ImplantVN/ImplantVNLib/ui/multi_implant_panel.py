@@ -790,6 +790,14 @@ class MultiImplantPanel:
                 box.noneDisplay = "Chưa chọn"
             box.setMRMLScene(slicer.mrmlScene)
             box.setCurrentNode(None)
+            if callable(getattr(box, "setMinimumHeight", None)):
+                box.setMinimumHeight(28)
+            sp_cls = getattr(qt, "QSizePolicy", None)
+            if sp_cls is not None and callable(getattr(box, "setSizePolicy", None)):
+                h_pol = getattr(sp_cls, "Expanding", getattr(sp_cls, "Preferred", None))
+                v_pol = getattr(sp_cls, "Fixed", None)
+                if h_pol is not None and v_pol is not None:
+                    box.setSizePolicy(h_pol, v_pol)
             self._configure_mrml_combo_vi(qt, box, key)
             if key in _GLYPH_SCALE_MARKUPS_KEYS:
                 box.connect(
@@ -1308,9 +1316,13 @@ class MultiImplantPanel:
         if hasattr(inner, "setEditable") and hasattr(inner, "lineEdit"):
             try:
                 inner.setEditable(True)
+                if callable(getattr(inner, "setMinimumHeight", None)):
+                    inner.setMinimumHeight(26)
                 le = inner.lineEdit()
                 if le is not None and hasattr(le, "setReadOnly"):
                     le.setReadOnly(True)
+                    if callable(getattr(le, "setMinimumHeight", None)):
+                        le.setMinimumHeight(24)
             except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
                 _LOG.debug("MultiImplantPanel: read-only combo lineEdit skipped (%s)", type(exc).__name__)
 

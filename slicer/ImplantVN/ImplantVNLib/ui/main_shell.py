@@ -1958,8 +1958,8 @@ class ImplantVNShellView:
 
             if _reg_key(reg_model) is not None:
                 return
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.debug("ImplantVNShellView: registered_ios_key check skipped (%s)", type(exc).__name__)
         candidates: List[Any] = []
         seen_ids: set = set()
         scene = getattr(getattr(self, "session", None), "demo_scene", None)
@@ -2021,21 +2021,43 @@ class ImplantVNShellView:
             pathway = getattr(bundle, "pathway", None)
             scene = getattr(getattr(self, "session", None), "demo_scene", None)
             seg_node = getattr(scene, "segmentation_node", None) if scene is not None else None
+            # Hide opposing-jaw 3D anatomy at Step 3 (including ivn_canal on maxilla) so Step 3
+            # renders only the active jaw + nerve/sinus ROI without detached opposing tubes.
+            if pathway in ("mandible", "maxilla") and seg_node is not None:
+                get_disp = getattr(seg_node, "GetDisplayNode", None)
+                sdisp = get_disp() if callable(get_disp) else None
+                set_vis3d = getattr(sdisp, "SetSegmentVisibility3D", None) if sdisp is not None else None
+                if callable(set_vis3d):
+                    seg_obj = seg_node.GetSegmentation() if callable(getattr(seg_node, "GetSegmentation", None)) else None
+                    s3_hide = ("ivn_upper_teeth", "ivn_maxilla") if pathway == "mandible" else ("ivn_lower_teeth", "ivn_mandible", "ivn_canal")
+                    s3_show = ("ivn_lower_teeth", "ivn_mandible", "ivn_canal") if pathway == "mandible" else ("ivn_upper_teeth", "ivn_maxilla", "ivn_sinus")
+                    for sid in s3_hide:
+                        if seg_obj is not None and callable(getattr(seg_obj, "GetSegment", None)) and seg_obj.GetSegment(sid) is None:
+                            continue
+                        set_vis3d(sid, False)
+                    for sid in s3_show:
+                        if seg_obj is not None and callable(getattr(seg_obj, "GetSegment", None)) and seg_obj.GetSegment(sid) is None:
+                            continue
+                        set_vis3d(sid, True)
             target_ids = (
                 ("ivn_mandible", "ivn_canal", "ivn_lower_teeth")
                 if pathway == "mandible"
-                else ("ivn_maxilla", "ivn_sinus", "ivn_upper_teeth")
+                else ("ivn_sinus", "ivn_upper_teeth")
             )
+            fallback_ids = ("ivn_maxilla",) if pathway == "maxilla" else ()
             bounds_list: List[List[float]] = []
             if seg_node is not None and callable(getattr(seg_node, "GetSegmentBounds", None)):
                 seg = seg_node.GetSegmentation() if callable(getattr(seg_node, "GetSegmentation", None)) else None
-                for sid in target_ids:
-                    if seg is not None and callable(getattr(seg, "GetSegment", None)) and seg.GetSegment(sid) is None:
-                        continue
-                    b = [0.0] * 6
-                    seg_node.GetSegmentBounds(sid, b)
-                    if all(math.isfinite(x) for x in b) and b[1] > b[0] and b[3] > b[2] and b[5] > b[4]:
-                        bounds_list.append(b)
+                for id_group in (target_ids, fallback_ids):
+                    for sid in id_group:
+                        if seg is not None and callable(getattr(seg, "GetSegment", None)) and seg.GetSegment(sid) is None:
+                            continue
+                        b = [0.0] * 6
+                        seg_node.GetSegmentBounds(sid, b)
+                        if all(math.isfinite(x) for x in b) and b[1] > b[0] and b[3] > b[2] and b[5] > b[4]:
+                            bounds_list.append(b)
+                    if bounds_list:
+                        break
             if bounds_list:
                 xmin = min(b[0] for b in bounds_list)
                 xmax = max(b[1] for b in bounds_list)
@@ -2044,10 +2066,10 @@ class ImplantVNShellView:
                 zmin = min(b[4] for b in bounds_list)
                 zmax = max(b[5] for b in bounds_list)
                 center = np.array([(xmin + xmax) * 0.5, (ymin + ymax) * 0.5, (zmin + zmax) * 0.5], dtype=np.float64)
-                span = max(xmax - xmin, ymax - ymin, zmax - zmin, 40.0)
+                span = max(xmax - xmin, ymax - ymin, zmax - zmin, 36.0)
                 az = math.radians(32.0)
                 el = math.radians(20.0 if pathway == "mandible" else -14.0)
-                dist = 1.65 * span
+                dist = 1.08 * span
                 cam_dir = np.array([math.cos(el) * math.sin(az), -math.cos(el) * math.cos(az), math.sin(el)], dtype=np.float64)
                 pos = center + dist * cam_dir
                 cam.SetFocalPoint(float(center[0]), float(center[1]), float(center[2]))
@@ -2120,8 +2142,16 @@ class ImplantVNShellView:
                 if disp is not None:
                     get_seg = getattr(seg_node, "GetSegmentation", None)
                     seg = get_seg() if callable(get_seg) else None
-                    hide_ids = ("ivn_upper_teeth", "ivn_maxilla") if pathway == "mandible" else ("ivn_lower_teeth", "ivn_mandible")
-                    show_ids = ("ivn_lower_teeth", "ivn_mandible", "ivn_canal") if pathway == "mandible" else ("ivn_upper_teeth", "ivn_maxilla")
+                    hide_ids = (
+                        ("ivn_upper_teeth", "ivn_maxilla")
+                        if pathway == "mandible"
+                        else ("ivn_lower_teeth", "ivn_mandible", "ivn_canal")
+                    )
+                    show_ids = (
+                        ("ivn_lower_teeth", "ivn_mandible", "ivn_canal")
+                        if pathway == "mandible"
+                        else ("ivn_upper_teeth", "ivn_maxilla", "ivn_sinus")
+                    )
                     set_vis3d = getattr(disp, "SetSegmentVisibility3D", None)
                     set_op3d = getattr(disp, "SetSegmentOpacity3D", None)
                     for sid in hide_ids:
@@ -3870,16 +3900,16 @@ class ImplantVNShellView:
         if session is not None:
             try:
                 setattr(session, "_shell_refreshing", True)
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # noqa: BLE001
+                _LOGGER.debug("ImplantVNShellView: set _shell_refreshing=True skipped (%s)", type(exc).__name__)
         try:
             self._refresh_impl_body()
         finally:
             if session is not None:
                 try:
                     setattr(session, "_shell_refreshing", False)
-                except Exception:  # noqa: BLE001
-                    pass
+                except Exception as exc:  # noqa: BLE001
+                    _LOGGER.debug("ImplantVNShellView: set _shell_refreshing=False skipped (%s)", type(exc).__name__)
 
     def _refresh_impl_body(self) -> None:
         demo = self.session.demo_mode

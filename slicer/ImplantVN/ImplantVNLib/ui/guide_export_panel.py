@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 import json
+import logging
 import math
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
@@ -847,8 +848,8 @@ class GuideExportPanel:
                     res = self._teeth_and_jaw(bundle, plan)
                     self._teeth_jaw_cache = (cache_key, res)
                     return res
-                except Exception:  # noqa: BLE001 - fall back to uncached path on unexpected types
-                    pass
+                except Exception as exc:  # noqa: BLE001 - fall back to uncached path on unexpected types
+                    logging.getLogger(__name__).debug("GuideExportPanel: teeth/jaw cache fallback (%s)", type(exc).__name__)
         return self._teeth_and_jaw(bundle, plan)
 
     def _refresh_drill(self, *_args):
@@ -2853,8 +2854,8 @@ class GuideExportPanel:
                         if nname in _STEP6_DRAFT_NODE_NAMES:
                             seen_ids.add(id(node))
                             found.append(node)
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # noqa: BLE001
+                logging.getLogger(__name__).debug("GuideExportPanel: scan draft nodes skipped (%s)", type(exc).__name__)
         hidden: list = []
         for node in found:
             set_vis = getattr(node, "SetDisplayVisibility", None)
@@ -3018,8 +3019,8 @@ class GuideExportPanel:
             if callable(focus_cb):
                 try:
                     focus_cb(self.session.current_real_pose())
-                except Exception:  # noqa: BLE001 - camera focus failure must never drop guide preview
-                    pass
+                except Exception as exc:  # noqa: BLE001 - camera focus failure must never drop guide preview
+                    logging.getLogger(__name__).debug("GuideExportPanel: preview camera focus skipped (%s)", type(exc).__name__)
             self._apply_sleeve_fit_qc_outcome(qc_outcome, case_tag="guide_step7_preview")
             if print_qc_outcome is not None:
                 self._apply_print_support_qc_outcome(print_qc_outcome, case_tag="guide_step7_preview_print")

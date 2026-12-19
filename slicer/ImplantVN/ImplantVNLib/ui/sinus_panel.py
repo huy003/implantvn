@@ -1098,6 +1098,15 @@ class SinusPanel:
         self._graft_height = qt.QLineEdit()
         self._graft_thickness = qt.QLineEdit()
         self._graft_angle = qt.QLineEdit()
+        for field, ph in (
+            (self._graft_height, "VD: 5.0 (mm)"),
+            (self._graft_thickness, "VD: 2.0 (mm)"),
+            (self._graft_angle, "VD: 30 (°)"),
+        ):
+            if callable(getattr(field, "setMinimumHeight", None)):
+                field.setMinimumHeight(26)
+            if callable(getattr(field, "setPlaceholderText", None)):
+                field.setPlaceholderText(ph)
         graft_form.addRow("Chiều cao (mm)", self._graft_height)
         graft_form.addRow("Dày ngoài trụ (mm)", self._graft_thickness)
         graft_form.addRow("Góc mở (°)", self._graft_angle)

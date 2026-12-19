@@ -576,7 +576,7 @@ class ProstheticPanel:
         sp_cls = getattr(qt, "QSizePolicy", None)
         if sp_cls is not None and hasattr(label, "setSizePolicy") and callable(label.setSizePolicy):
             h_pol = getattr(sp_cls, "Preferred", None)
-            v_pol = getattr(sp_cls, "Minimum", None)
+            v_pol = getattr(sp_cls, "MinimumExpanding", getattr(sp_cls, "Minimum", None))
             if h_pol is not None and v_pol is not None:
                 label.setSizePolicy(h_pol, v_pol)
 
@@ -588,7 +588,10 @@ class ProstheticPanel:
             w_int = int(w_val) if w_val is not None and not isinstance(w_val, bool) else 0
         except (RuntimeError, TypeError, ValueError):
             w_int = 0
-        avail_w = min(310, max(210, w_int - 16)) if w_int > 20 else 280
+        # Inside the 374px rail -> QScrollArea -> draft_box -> pill border/padding (left 4px + 8px*2),
+        # real inner text wrap width is ~210-220px. Keep conservative width + vertical pad so wrapped
+        # lines NEVER collide with wall_row_widget below.
+        avail_w = min(215, max(165, w_int - 28)) if w_int > 20 else 205
         fm_h = 0
         fm_cls = getattr(qt, "QFontMetrics", None)
         qt_ns = getattr(qt, "Qt", None)
@@ -605,7 +608,7 @@ class ProstheticPanel:
                     h_val = raw_h() if callable(raw_h) else raw_h
                     h_int = int(h_val) if h_val is not None and not isinstance(h_val, bool) else 0
                     if h_int > 0:
-                        fm_h = h_int + 16
+                        fm_h = h_int + 28
             except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
                 _LOGGER.debug("ProstheticPanel: QFontMetrics height fallback (%s)", type(exc).__name__)
         hfw_h = 0
@@ -615,11 +618,11 @@ class ProstheticPanel:
                 raw_hfw = hfw_fn(int(avail_w))
                 hfw_int = int(raw_hfw) if raw_hfw is not None and not isinstance(raw_hfw, bool) else 0
                 if hfw_int > 0:
-                    hfw_h = hfw_int + 14
+                    hfw_h = hfw_int + 24
             except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
                 _LOGGER.debug("ProstheticPanel: heightForWidth fallback (%s)", type(exc).__name__)
-        fallback_h = sum(max(1, (len(p) + 33) // 34) for p in (clean.splitlines() or [""])) * 19 + 16
-        return max(26, fm_h, hfw_h, fallback_h)
+        fallback_h = sum(max(1, (len(p) + 27) // 28) for p in (clean.splitlines() or [""])) * 21 + 26
+        return max(30, fm_h, hfw_h, fallback_h)
 
     def _set_draft_label_text(self, label: Any, text: str, *, style: Optional[str] = None) -> None:
         if label is None:
@@ -769,43 +772,81 @@ class ProstheticPanel:
         return mesh_from_model_node(model)
 
     def _hide_ios_3d_for_print(self) -> None:
-        """Hide only the base registered IOS 3D surface while keeping 2D MPR slice contour ON."""
-        if getattr(self, "_ios_3d_hidden_by_print", None) is not None:
-            return
-        provider = getattr(self, "_ios_provider", None)
-        model = provider() if callable(provider) else None
-        if model is None:
-            return
-        get_disp = getattr(model, "GetDisplayNode", None)
-        disp = get_disp() if callable(get_disp) else None
-        if disp is None or not callable(getattr(disp, "SetVisibility3D", None)):
-            return
-        prev_vis = True
-        get_vis = getattr(disp, "GetVisibility3D", None)
-        if callable(get_vis):
-            try:
-                prev_vis = bool(get_vis())
-            except Exception:  # noqa: BLE001
-                prev_vis = True
-        if prev_vis:
-            disp.SetVisibility3D(False)
-            self._ios_3d_hidden_by_print = (model, prev_vis)
+        """Hide base registered IOS 3D surface and coplanar CBCT teeth 3D segment while keeping 2D MPR slices ON."""
+        if getattr(self, "_ios_3d_hidden_by_print", None) is None:
+            provider = getattr(self, "_ios_provider", None)
+            model = provider() if callable(provider) else None
+            if model is not None:
+                get_disp = getattr(model, "GetDisplayNode", None)
+                disp = get_disp() if callable(get_disp) else None
+                if disp is not None and callable(getattr(disp, "SetVisibility3D", None)):
+                    prev_vis = True
+                    get_vis = getattr(disp, "GetVisibility3D", None)
+                    if callable(get_vis):
+                        try:
+                            prev_vis = bool(get_vis())
+                        except Exception:  # noqa: BLE001
+                            prev_vis = True
+                    if prev_vis:
+                        disp.SetVisibility3D(False)
+                        self._ios_3d_hidden_by_print = (model, prev_vis)
+        if getattr(self, "_teeth_seg_3d_hidden_by_print", None) is None:
+            scene = getattr(getattr(self, "session", None), "demo_scene", None)
+            seg_node = getattr(scene, "segmentation_node", None) if scene is not None else None
+            get_disp = getattr(seg_node, "GetDisplayNode", None) if seg_node is not None else None
+            sdisp = get_disp() if callable(get_disp) else None
+            set_vis3d = getattr(sdisp, "SetSegmentVisibility3D", None) if sdisp is not None else None
+            if callable(set_vis3d):
+                get_seg = getattr(seg_node, "GetSegmentation", None)
+                seg = get_seg() if callable(get_seg) else None
+                get_vis3d = getattr(sdisp, "GetSegmentVisibility3D", None)
+                saved_segs: list[tuple[str, bool]] = []
+                for sid in ("ivn_lower_teeth", "ivn_upper_teeth"):
+                    if seg is not None and callable(getattr(seg, "GetSegment", None)) and seg.GetSegment(sid) is None:
+                        continue
+                    prev_s = True
+                    if callable(get_vis3d):
+                        try:
+                            prev_s = bool(get_vis3d(sid))
+                        except Exception:  # noqa: BLE001
+                            prev_s = True
+                    if prev_s:
+                        try:
+                            set_vis3d(sid, False)
+                            saved_segs.append((sid, prev_s))
+                        except Exception as exc:  # noqa: BLE001
+                            _LOGGER.debug("ProstheticPanel: hide teeth segment skipped (%s)", type(exc).__name__)
+                if saved_segs:
+                    self._teeth_seg_3d_hidden_by_print = (seg_node, tuple(saved_segs))
 
     def _restore_ios_3d_for_print(self) -> None:
         saved = getattr(self, "_ios_3d_hidden_by_print", None)
         self._ios_3d_hidden_by_print = None
-        if saved is None:
-            return
-        model, prev_vis = saved
-        if model is None:
-            return
-        get_scene = getattr(model, "GetScene", None)
-        if callable(get_scene) and get_scene() is None:
-            return
-        get_disp = getattr(model, "GetDisplayNode", None)
-        disp = get_disp() if callable(get_disp) else None
-        if disp is not None and callable(getattr(disp, "SetVisibility3D", None)):
-            disp.SetVisibility3D(bool(prev_vis))
+        if saved is not None:
+            model, prev_vis = saved
+            if model is not None:
+                get_scene = getattr(model, "GetScene", None)
+                if not (callable(get_scene) and get_scene() is None):
+                    get_disp = getattr(model, "GetDisplayNode", None)
+                    disp = get_disp() if callable(get_disp) else None
+                    if disp is not None and callable(getattr(disp, "SetVisibility3D", None)):
+                        disp.SetVisibility3D(bool(prev_vis))
+        saved_segs = getattr(self, "_teeth_seg_3d_hidden_by_print", None)
+        self._teeth_seg_3d_hidden_by_print = None
+        if saved_segs is not None:
+            seg_node, items = saved_segs
+            if seg_node is not None:
+                get_scene = getattr(seg_node, "GetScene", None)
+                if not (callable(get_scene) and get_scene() is None):
+                    get_disp = getattr(seg_node, "GetDisplayNode", None)
+                    sdisp = get_disp() if callable(get_disp) else None
+                    set_vis3d = getattr(sdisp, "SetSegmentVisibility3D", None) if sdisp is not None else None
+                    if callable(set_vis3d):
+                        for sid, prev_s in items:
+                            try:
+                                set_vis3d(sid, bool(prev_s))
+                            except Exception as exc:  # noqa: BLE001
+                                _LOGGER.debug("ProstheticPanel: restore teeth segment skipped (%s)", type(exc).__name__)
 
     def _publish_draft(self, key, v, f, color):
         from ivn.frames import lps_to_ras_points
