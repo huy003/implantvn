@@ -34,6 +34,9 @@ _AI_APPLY_BTN_TEXT = "Áp dụng nháp AI vào điểm điều khiển (chưa du
 _AI_CONFIRM_TEXT = "Tôi đã kiểm tra nháp AI trên CBCT trước khi áp dụng"
 _AI_DRAFT_HEADER = "BẢN NHÁP AI (draft_ai / ESTIMATED) · Cần bác sĩ xác nhận · CHƯA duyệt CS-2."
 _AI_MAX_INTERACTIVE_POINTS = 60
+# Full-arch clinic CBCT bilateral IAN bboxes exceed 4M voxels (e.g. real_lower ~5.97M);
+# cap at 16M to stay fail-closed against oversized/OOM masks.
+_CANAL_AI_MAX_BBOX_VOXELS = 16_000_000
 _SIDE_LABELS_VI = {"left": "Trái", "right": "Phải", "midline": "Giữa"}
 
 
@@ -983,6 +986,7 @@ class CanalPanel:
                 canal_data,
                 canal_aff,
                 mandible_mask=mand_data,
+                max_bbox_voxels=_CANAL_AI_MAX_BBOX_VOXELS,
             )
         except (AnatomyExtractionError, *GEOMETRY_ERRORS, ValueError, RuntimeError, TypeError) as exc:
             msg = _sanitize_status(f"BLOCKED · Không trích xuất được ống thần kinh IAN: {exc}")

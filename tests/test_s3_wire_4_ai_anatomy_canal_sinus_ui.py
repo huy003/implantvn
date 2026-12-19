@@ -1537,3 +1537,87 @@ def test_sinus_panel_collapsible_full_floor_hazards_stale_and_bad_implant_inputs
     panel.dispose()
     assert panel._ai_sinus_box.collapsed is True
     assert panel._ai_graft_box.collapsed is True
+
+
+def _make_spanning_canal_mask(shape: Tuple[int, int, int]) -> np.ndarray:
+    """Build one 6-connected staircase tube spanning the full 3D bounding box."""
+    nk, nj, ni = shape
+    mask = np.zeros(shape, dtype=bool)
+    mask[:, 0:2, 0:2] = True
+    mask[nk - 2 : nk, :, 0:2] = True
+    mask[nk - 2 : nk, nj - 2 : nj, :] = True
+    return mask
+
+
+def test_canal_panel_ai_extract_max_bbox_voxels_cap_and_fail_closed(
+    _ui_modules: NS,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+
+    cp_mod = _ui_modules.canal_panel
+    wg_mod = _ui_modules.workflow_gate
+    assert cp_mod._CANAL_AI_MAX_BBOX_VOXELS == 16_000_000
+
+    scene = _install_qt_slicer(monkeypatch, with_ctk=True)
+    monkeypatch.setattr(cp_mod, "SlicerCanalScene", _FakeCanalScene)
+    import ImplantVNLib.logic.implant_edit as imp_edit
+
+    monkeypatch.setattr(imp_edit, "sync_clinician_canal", lambda _s: None)
+    aff = _make_affine((0.5, 0.5, 0.5), (0.0, 0.0, 0.0))
+
+    # (a) Synthetic >4M-voxel bbox (~6.22M, above extractor default 4M and real_lower's ~5.97M)
+    #     succeeds via CanalPanel.extract_ai_canal() and returns a draft canal (never approves CS-2).
+    canal_6m = _make_spanning_canal_mask((100, 200, 300))
+    bundle_6m = NS(
+        pathway="mandible",
+        masks={"mandibular_canal": canal_6m},
+        volume_affine_lps=aff,
+        selected_implant=None,
+    )
+    session = _make_gate_and_session(wg_mod, bundle_6m, scene)
+    panel = cp_mod.CanalPanel(session, lambda: "DR-TEST-01")
+    panel._ai_box.collapsed = False
+
+    rep_6m = panel.extract_ai_canal()
+    assert rep_6m is not None
+    assert panel.ai_canal_error is None
+    assert len(rep_6m.canals) == 1
+    assert "BẢN NHÁP AI" in panel._ai_status.text
+    assert session.gate.graph.a["anatomy_canal"].state != "approved"
+
+    # (b) Oversized >16M-voxel bbox (~17.15M) still fails closed with BLOCKED.
+    canal_17m = _make_spanning_canal_mask((180, 300, 310))
+    bundle_17m = NS(
+        pathway="mandible",
+        masks={"mandibular_canal": canal_17m},
+        volume_affine_lps=aff,
+        selected_implant=None,
+    )
+    session.demo_bundle = bundle_17m
+    rep_17m = panel.extract_ai_canal()
+    assert rep_17m is None
+    assert panel.last_ai_canal_report is None
+    assert panel.ai_canal_error is not None
+    assert "BLOCKED" in panel._ai_status.text
+    assert "max_bbox_voxels=16000000" in panel._ai_status.text
+
+    # (c) When IMPLANTVN_DEMO_BUNDLE_DIR is set, verify the real_lower bundle directly through CanalPanel.
+    bundle_root = (os.environ.get("IMPLANTVN_DEMO_BUNDLE_DIR") or "").strip()
+    if bundle_root:
+        real_lower_dir = Path(bundle_root) / "real_lower"
+        if real_lower_dir.is_dir():
+            from ImplantVNLib.logic.real_sample import attach_segmentation, load_real_bundle
+            from ImplantVNLib.logic.real_segmentation import load_segmentation
+
+            real_bundle = attach_segmentation(
+                load_real_bundle(real_lower_dir),
+                load_segmentation(real_lower_dir),
+            )
+            session.demo_bundle = real_bundle
+            rep_real = panel.extract_ai_canal()
+            assert rep_real is not None, panel._ai_status.text
+            assert panel.ai_canal_error is None
+            assert len(rep_real.canals) == 2
+            assert "BẢN NHÁP AI" in panel._ai_status.text
+            assert session.gate.graph.a["anatomy_canal"].state != "approved"
