@@ -914,7 +914,7 @@ class ImplantVNShellView:
         flow_layout.addWidget(sess_box)
 
         # Chú giải lớp (10 lớp) + Trước/Sau ghép xương: gập sẵn.
-        layers_box = self._collapsible("Lớp hiển thị 3D/MPR & Trước/Sau ghép xương", collapsed=True)
+        layers_box = self._collapsible(_mn("Lớp hiển thị 3D/MPR & Trước/Sau ghép xương"), collapsed=True)
         layers_layout = layers_box.layout()
         self._margin_status_label = qt.QLabel("")
         self._margin_status_label.setWordWrap(True)
@@ -1067,7 +1067,7 @@ class ImplantVNShellView:
             layout.addWidget(box)
             self._demo_texts[step.index] = text
         if step.index == 2:
-            self.pano_box = self._collapsible("Cung hàm & Pano / CPR · NHÁP", collapsed=True)
+            self.pano_box = self._collapsible(_mn("Cung hàm & Pano / CPR · NHÁP"), collapsed=True)
             self.pano_box.toggled.connect(self._refresh_pano)
             layout.addWidget(self.pano_box)
             self._build_real_fdi_box(layout)
@@ -1126,7 +1126,7 @@ class ImplantVNShellView:
         if step.index == 4:  # A11-07: đóng lưới IOS hở (ESTIMATED) + V2-46: nhập/xuất & QC lưới tùy chọn
             self.ios_close_panel = IOSClosePanel(self.session, self.request_refresh)
             layout.addWidget(self.ios_close_panel.widget)
-            self.mesh_io_box = self._collapsible("Nhập / Xuất & QC lưới (STL / PLY / OBJ · NHÁP)", collapsed=True)
+            self.mesh_io_box = self._collapsible(_mn("Nhập / Xuất & QC lưới (STL / PLY / OBJ · NHÁP)"), collapsed=True)
             self.mesh_io_box.toggled.connect(self._refresh_mesh_io)
             layout.addWidget(self.mesh_io_box)
         if step.index == 8 and self.decision_panel.widget is not None:

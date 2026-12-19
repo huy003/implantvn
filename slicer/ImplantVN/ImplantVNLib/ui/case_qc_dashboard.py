@@ -2414,18 +2414,34 @@ class StudioCaseQcDashboard:
                 self.widget.setSizePolicy(pref, min_p)
         root_layout = q.QVBoxLayout(self.widget)
         root_layout.setContentsMargins(10, 4 if not self._compact else 6, 10, 4 if not self._compact else 6)
-        root_layout.setSpacing(2 if not self._compact else 3)
+        root_layout.setSpacing(2 if not self._compact else 4)
+
+        sp_cls = getattr(q, "QSizePolicy", None)
+        pref_pol = getattr(sp_cls, "Preferred", None) if sp_cls is not None else None
+        max_pol = getattr(sp_cls, "Maximum", None) if sp_cls is not None else None
+        min_pol = getattr(sp_cls, "Minimum", pref_pol) if sp_cls is not None else None
+
+        def _set_policy(w: Any, h_pol: Any, v_pol: Any) -> None:
+            if (
+                h_pol is not None
+                and v_pol is not None
+                and hasattr(w, "setSizePolicy")
+                and callable(w.setSizePolicy)
+            ):
+                w.setSizePolicy(h_pol, v_pol)
 
         header_row = q.QVBoxLayout() if self._compact else q.QHBoxLayout()
-        header_row.setSpacing(4 if self._compact else 8)
+        header_row.setSpacing(3 if self._compact else 8)
         self.title_label = q.QLabel(f"{brand.studio_name} — Bảng kiểm tra QC 7 phân hệ")
         self.title_label.setObjectName("dibixQcDashboardTitle")
         self.title_label.setWordWrap(True)
+        _set_policy(self.title_label, pref_pol, max_pol)
         header_row.addWidget(self.title_label)
 
         self.overall_badge = q.QLabel("QC: CHƯA ĐỦ DỮ LIỆU (0/7) · ESTIMATED")
         self.overall_badge.setObjectName("dibixQcOverallBadge")
         self.overall_badge.setWordWrap(True)
+        _set_policy(self.overall_badge, pref_pol, max_pol)
         header_row.addWidget(self.overall_badge)
 
         if not self._compact:
@@ -2442,9 +2458,11 @@ class StudioCaseQcDashboard:
         self.meta_label = q.QLabel("Chưa mở ca · Chưa xác định")
         self.meta_label.setObjectName("dibixQcMetaLabel")
         self.meta_label.setWordWrap(True)
+        _set_policy(self.meta_label, pref_pol, max_pol)
         root_layout.addWidget(self.meta_label)
 
         self.cards_scroll: Any = None
+        cards_container: Any = None
         cards_layout = root_layout
         if self._use_inner_scroll and hasattr(q, "QScrollArea") and hasattr(q, "QWidget"):
             scroll = q.QScrollArea()
@@ -2499,23 +2517,37 @@ class StudioCaseQcDashboard:
                 cards_container.setObjectName("dibixQcCardsContainer")
             if hasattr(cards_container, "setAutoFillBackground") and callable(cards_container.setAutoFillBackground):
                 cards_container.setAutoFillBackground(False)
+            _set_policy(cards_container, pref_pol, min_pol)
             cards_layout = q.QVBoxLayout(cards_container)
             cards_layout.setContentsMargins(0, 0, 0, 0)
-            cards_layout.setSpacing(2 if not self._compact else 3)
+            cards_layout.setSpacing(2 if not self._compact else 4)
             root_layout.addWidget(cards_container)
 
+        self.cards_container = cards_container
+        self._root_layout = root_layout
         self.card_rows: Dict[str, Dict[str, Any]] = {}
         for domain_key in QC_DOMAIN_KEYS:
             step_id = QC_DOMAIN_STEP_MAP[domain_key]
             row_frame = q.QFrame()
             row_frame.setObjectName(f"dibixQcRow_{domain_key}")
+            _set_policy(row_frame, pref_pol, min_pol)
             domain_label = q.QLabel(QC_DOMAIN_TITLES_VI[domain_key])
             domain_label.setObjectName(f"dibixQcDomain_{domain_key}")
             domain_label.setWordWrap(True)
+            _set_policy(domain_label, pref_pol, min_pol)
+            if hasattr(domain_label, "setMinimumHeight") and callable(domain_label.setMinimumHeight):
+                domain_label.setMinimumHeight(24)
+            if hasattr(domain_label, "setStyleSheet") and callable(domain_label.setStyleSheet):
+                domain_label.setStyleSheet("padding: 3px 4px;")
 
             status_label = q.QLabel("CHƯA ĐỦ DỮ LIỆU")
             status_label.setObjectName(f"dibixQcStatus_{domain_key}")
             status_label.setWordWrap(True)
+            _set_policy(status_label, pref_pol, min_pol)
+            if hasattr(status_label, "setMinimumHeight") and callable(status_label.setMinimumHeight):
+                status_label.setMinimumHeight(24)
+            if hasattr(status_label, "setStyleSheet") and callable(status_label.setStyleSheet):
+                status_label.setStyleSheet("padding: 3px 4px;")
 
             nav_btn = q.QPushButton(f"Bước {step_id}")
             nav_btn.setObjectName("dibixActionBtn")
@@ -2525,8 +2557,8 @@ class StudioCaseQcDashboard:
 
             if self._compact:
                 row_layout = q.QVBoxLayout(row_frame)
-                row_layout.setContentsMargins(6, 3, 6, 3)
-                row_layout.setSpacing(2)
+                row_layout.setContentsMargins(8, 6, 8, 6)
+                row_layout.setSpacing(4)
                 top_row = q.QHBoxLayout()
                 top_row.setSpacing(6)
                 top_row.addWidget(domain_label)
@@ -2536,7 +2568,7 @@ class StudioCaseQcDashboard:
                 row_layout.addWidget(status_label)
             else:
                 row_layout = q.QHBoxLayout(row_frame)
-                row_layout.setContentsMargins(8, 1, 8, 1)
+                row_layout.setContentsMargins(8, 4, 8, 4)
                 row_layout.setSpacing(6)
                 row_layout.addWidget(domain_label)
                 row_layout.addWidget(status_label)
@@ -2554,6 +2586,7 @@ class StudioCaseQcDashboard:
         self.disclaimer_label = q.QLabel(DASHBOARD_DISCLAIMER_VI)
         self.disclaimer_label.setObjectName("dibixQcDisclaimer")
         self.disclaimer_label.setWordWrap(True)
+        _set_policy(self.disclaimer_label, pref_pol, max_pol)
         root_layout.addWidget(self.disclaimer_label)
 
         self.apply_state(build_case_qc_dashboard_state(None))
@@ -2595,6 +2628,16 @@ class StudioCaseQcDashboard:
             widgets["status_label"].setText(f"[{_STATUS_BADGE_VI[card.status]}] {card.reason_summary_vi}")
             widgets["status_label"].setToolTip(card.reason_summary_vi)
             widgets["nav_btn"].setText(f"Bước {card.target_step_id}")
+            for key in ("domain_label", "status_label", "frame"):
+                w = widgets.get(key)
+                if w is not None and callable(getattr(w, "updateGeometry", None)):
+                    w.updateGeometry()
+        for obj in (getattr(self, "cards_container", None), getattr(self, "widget", None)):
+            if obj is not None and callable(getattr(obj, "updateGeometry", None)):
+                obj.updateGeometry()
+        root_lay = getattr(self, "_root_layout", None)
+        if root_lay is not None and callable(getattr(root_lay, "activate", None)):
+            root_lay.activate()
 
     def sync_from_session(self, session: Any, **kwargs: Any) -> CaseQcDashboardState:
         """Recompute dashboard state from *session* and apply it to the widget."""

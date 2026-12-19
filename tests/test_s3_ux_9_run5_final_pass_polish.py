@@ -823,6 +823,9 @@ def test_no_callable_widget_property_bug_in_modified_files() -> None:
         _EXT / "ImplantVNLib" / "ui" / "case_qc_dashboard.py",
         _EXT / "ImplantVNLib" / "ui" / "prosthetic_panel.py",
         _EXT / "ImplantVNLib" / "ui" / "main_shell.py",
+        _EXT / "ImplantVNLib" / "ui" / "multi_implant_panel.py",
+        _EXT / "ImplantVNLib" / "ui" / "ai_studio_panel.py",
+        _EXT / "ImplantVNLib" / "ui" / "mesh_io_panel.py",
         _EXT / "ImplantVNLib" / "logic" / "reslice.py",
     ]
     bad_props = ("height", "width", "value", "minimum", "maximum", "y", "visible", "collapsed")
@@ -839,3 +842,125 @@ def test_no_callable_widget_property_bug_in_modified_files() -> None:
                 and node.args[0].attr in bad_props
             ):
                 pytest.fail(f"Forbidden callable(x.{node.args[0].attr}) in {path.name}:{node.lineno}")
+
+
+# ---------------------------------------------------------------------------
+# R2 (Doctor-QA Run #6 -> Run #7): 2 P1 + 3 P2 surgical polish tests
+# ---------------------------------------------------------------------------
+def test_r2_p1_1_prosthetic_draft_box_uses_vbox_and_dynamic_label_heights(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ImplantVNLib.ui import prosthetic_panel as pp
+
+    fake_qt = NS(
+        QSizePolicy=NS(Preferred=3, Minimum=4, MinimumExpanding=5),
+    )
+    monkeypatch.setattr(pp, "qt", fake_qt)
+
+    panel = object.__new__(pp.ProstheticPanel)
+    box = _FakeWidget()
+    box_lay = _FakeLayout(box)
+    lbl = _FakeWidget(box)
+    panel.draft_box = box
+    panel.widget = box
+
+    long_collision = (
+        "ESTIMATED · Hình bầu dục · 3 bước · dịch 0.120 mm · co M-D 0.00%. "
+        "Khe minh họa gần / xa / đối khớp 0.250 / 0.240 / 0.150 mm."
+    )
+    panel._set_draft_label_text(lbl, long_collision)
+    assert lbl.wordWrap is True
+    assert lbl.size_policy == (fake_qt.QSizePolicy.Preferred, fake_qt.QSizePolicy.Minimum)
+    assert "padding: 3px 2px" in lbl.styleSheet
+    assert lbl.minimumHeight >= 67
+    assert lbl.update_geom_count >= 1
+    assert box_lay.activated >= 1
+
+    panel._set_draft_label_text(lbl, "")
+    assert lbl.minimumHeight == 0
+
+    src = (_EXT / "ImplantVNLib" / "ui" / "prosthetic_panel.py").read_text(encoding="utf-8")
+    assert "draft_vbox = qt.QVBoxLayout(self.draft_box)" in src
+    assert "qt.QFormLayout(self.draft_box)" not in src
+    assert "draft_vbox.addWidget(note)" in src
+    assert "draft_vbox.addWidget(self.collision_label)" in src
+    assert "draft_vbox.addWidget(self.ci_ratio_label)" in src
+    assert "draft_vbox.addWidget(self.print_label)" in src
+
+
+def test_r2_p1_2_qc_dashboard_prevents_header_stretch_and_diacritics_clipping() -> None:
+    from ImplantVNLib.ui import case_qc_dashboard as qcd
+
+    fake_qt = NS(
+        Qt=NS(ScrollBarAsNeeded=1, ScrollBarAlwaysOff=2),
+        QSizePolicy=NS(Ignored=0, Fixed=1, Expanding=2, Preferred=3, Minimum=4, Maximum=5),
+        QWidget=_FakeWidget,
+        QFrame=_FakeWidget,
+        QScrollArea=_FakeScrollArea,
+        QLabel=_FakeWidget,
+        QPushButton=_FakeWidget,
+        QHBoxLayout=_FakeLayout,
+        QVBoxLayout=_FakeLayout,
+    )
+    dash = qcd.StudioCaseQcDashboard(
+        qt_module=fake_qt,
+        max_height=None,
+        compact=True,
+        use_inner_scroll=False,
+    )
+    assert dash.cards_scroll is None
+    assert dash.widget.max_height is None
+    assert dash.title_label.size_policy == (fake_qt.QSizePolicy.Preferred, fake_qt.QSizePolicy.Maximum)
+    assert dash.overall_badge.size_policy == (fake_qt.QSizePolicy.Preferred, fake_qt.QSizePolicy.Maximum)
+    assert dash.meta_label.size_policy == (fake_qt.QSizePolicy.Preferred, fake_qt.QSizePolicy.Maximum)
+    assert dash.disclaimer_label.size_policy == (fake_qt.QSizePolicy.Preferred, fake_qt.QSizePolicy.Maximum)
+    assert len(dash.card_rows) == 7
+    for dk, row in dash.card_rows.items():
+        dom_lbl = row["domain_label"]
+        st_lbl = row["status_label"]
+        frame = row["frame"]
+        assert dom_lbl.minimumHeight >= 24, dk
+        assert st_lbl.minimumHeight >= 24, dk
+        assert "padding: 3px 4px" in dom_lbl.styleSheet, dk
+        assert "padding: 3px 4px" in st_lbl.styleSheet, dk
+        assert "line-height" not in dom_lbl.styleSheet, dk
+        assert dom_lbl.size_policy == (fake_qt.QSizePolicy.Preferred, fake_qt.QSizePolicy.Minimum), dk
+        assert st_lbl.size_policy == (fake_qt.QSizePolicy.Preferred, fake_qt.QSizePolicy.Minimum), dk
+        assert frame.layout().margins == (8, 6, 8, 6), dk
+        assert dom_lbl.update_geom_count >= 1
+        assert st_lbl.update_geom_count >= 1
+
+
+def test_r2_p2_1_zero_unescaped_ampersand_mnemonics_on_ui_buttons_and_headers() -> None:
+    checks = {
+        "implant_edit.py": ('"Đa-Implant && All-on-X"', '"Đa-Implant & All-on-X"'),
+        "prosthetic_panel.py": ('"Kiểm && giải va chạm mão đơn"', '"Kiểm & giải va chạm mão đơn"'),
+        "ai_studio_panel.py": ('"Phân tích sống hàm && mật độ"', '"Phân tích sống hàm & mật độ"'),
+        "mesh_io_panel.py": ('"Xuất && Kiểm Roundtrip"', '"Xuất & Kiểm Roundtrip"'),
+    }
+    for fname, (must_have, must_not) in checks.items():
+        src = (_EXT / "ImplantVNLib" / "ui" / fname).read_text(encoding="utf-8")
+        assert must_have in src, fname
+        assert must_not not in src, fname
+
+    prosth_src = (_EXT / "ImplantVNLib" / "ui" / "prosthetic_panel.py").read_text(encoding="utf-8")
+    assert '"Làm rỗng mẫu in && QC"' in prosth_src
+    assert '"Làm rỗng mẫu in & QC"' not in prosth_src
+
+    shell_src = (_EXT / "ImplantVNLib" / "ui" / "main_shell.py").read_text(encoding="utf-8")
+    assert '_collapsible(_mn("Lớp hiển thị 3D/MPR & Trước/Sau ghép xương")' in shell_src
+    assert '_collapsible(_mn("Cung hàm & Pano / CPR · NHÁP")' in shell_src
+    assert '_collapsible(_mn("Nhập / Xuất & QC lưới (STL / PLY / OBJ · NHÁP)")' in shell_src
+
+
+def test_r2_p2_2_multi_implant_buttons_and_bridge_box_padding() -> None:
+    src = (_EXT / "ImplantVNLib" / "ui" / "multi_implant_panel.py").read_text(encoding="utf-8")
+    assert "btn.setMinimumHeight(28)" in src
+    assert "self.preview_button.setMinimumHeight(30)" in src
+    assert "cad.setContentsMargins(8, 6, 8, 10)" in src
+
+
+def test_r2_p2_3_doctor_qa_shot04_scrolls_to_gv_profile_readout() -> None:
+    qa_src = (_ROOT / "scripts" / "doctor_qa_e2e.py").read_text(encoding="utf-8")
+    assert 'self._scroll_widget_into_view(getattr(rmp, "profile", None) or getattr(rmp, "profile_button", None))' in qa_src
+    assert 'self._scroll_widget_into_view(getattr(rmp, "profile_button", None) or getattr(rmp, "mpr_status", None))' not in qa_src

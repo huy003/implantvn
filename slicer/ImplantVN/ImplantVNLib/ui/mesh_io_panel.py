@@ -16,12 +16,15 @@ from __future__ import annotations
 
 import dataclasses
 import io
+import logging
 import math
 import os
 import re
 import stat
 import sys
 import unicodedata
+
+_LOGGER = logging.getLogger(__name__)
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -1363,7 +1366,7 @@ class MeshIOPanel:
         self.export_path_edit.setPlaceholderText("Đường dẫn tệp xuất (.stl / .ply / .obj)")
         self.export_browse_button = qt.QPushButton("Lưu tới…")
         self.export_browse_button.clicked.connect(lambda _c=False: self.on_browse_export())
-        self.export_button = qt.QPushButton("Xuất & Kiểm Roundtrip")
+        self.export_button = qt.QPushButton("Xuất && Kiểm Roundtrip")
         self.export_button.clicked.connect(lambda _c=False: self.on_export_clicked())
         exp_row.addWidget(self.export_path_edit)
         exp_row.addWidget(self.export_browse_button)
@@ -1552,8 +1555,8 @@ class MeshIOPanel:
                 elif hasattr(self.bundle_mesh_combo, "currentIndex"):
                     try:
                         self.bundle_mesh_combo.currentIndex = -1
-                    except AttributeError:
-                        pass
+                    except AttributeError as exc:
+                        _LOGGER.debug("MeshIOPanel: clear bundle_mesh_combo skipped (%s)", type(exc).__name__)
                 if hasattr(self.bundle_mesh_combo, "blockSignals"):
                     self.bundle_mesh_combo.blockSignals(False)
             self._set_status("CHẶN CHỌN NGUỒN (FAIL-CLOSED): Chỉ số lưới bundle không hợp lệ.", is_error=True)
@@ -1661,8 +1664,8 @@ class MeshIOPanel:
             elif hasattr(self.bundle_mesh_combo, "currentIndex"):
                 try:
                     self.bundle_mesh_combo.currentIndex = -1
-                except AttributeError:
-                    pass
+                except AttributeError as exc:
+                    _LOGGER.debug("MeshIOPanel: reset bundle_mesh_combo skipped (%s)", type(exc).__name__)
             if hasattr(self.bundle_mesh_combo, "blockSignals"):
                 self.bundle_mesh_combo.blockSignals(False)
         if self.import_path_edit is not None:

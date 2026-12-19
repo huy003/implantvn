@@ -539,6 +539,48 @@ class ProstheticPanel:
         self.widget = box
         self.refresh()
 
+    def _configure_draft_label(self, label: Any) -> None:
+        if label is None:
+            return
+        if hasattr(label, "setWordWrap") and callable(label.setWordWrap):
+            label.setWordWrap(True)
+        if hasattr(label, "setStyleSheet") and callable(label.setStyleSheet):
+            label.setStyleSheet("padding: 3px 2px;")
+        sp_cls = getattr(qt, "QSizePolicy", None)
+        if sp_cls is not None and hasattr(label, "setSizePolicy") and callable(label.setSizePolicy):
+            h_pol = getattr(sp_cls, "Preferred", None)
+            v_pol = getattr(sp_cls, "Minimum", getattr(sp_cls, "MinimumExpanding", None))
+            if h_pol is not None and v_pol is not None:
+                label.setSizePolicy(h_pol, v_pol)
+
+    def _set_draft_label_text(self, label: Any, text: str) -> None:
+        if label is None:
+            return
+        clean = str(text or "")
+        if hasattr(label, "setText") and callable(label.setText):
+            label.setText(clean)
+        elif hasattr(label, "clear") and callable(label.clear) and not clean:
+            label.clear()
+        self._configure_draft_label(label)
+        if hasattr(label, "setMinimumHeight") and callable(label.setMinimumHeight):
+            if clean.strip():
+                est_lines = 0
+                for para in clean.splitlines() or [""]:
+                    est_lines += max(1, (len(para) + 35) // 36)
+                label.setMinimumHeight(max(24, est_lines * 19 + 10))
+            else:
+                label.setMinimumHeight(0)
+        if hasattr(label, "updateGeometry") and callable(label.updateGeometry):
+            label.updateGeometry()
+        for owner in (getattr(self, "draft_box", None), getattr(self, "widget", None)):
+            lay_fn = getattr(owner, "layout", None) if owner is not None else None
+            lay = lay_fn() if callable(lay_fn) else None
+            if lay is not None and callable(getattr(lay, "activate", None)):
+                try:
+                    lay.activate()
+                except (RuntimeError, TypeError, ValueError) as exc:
+                    _LOGGER.debug("ProstheticPanel: draft layout.activate skipped (%s)", type(exc).__name__)
+
     def _build_drafts(self, layout):
         import ctk
         from ..logic.demo_case import DEMO_CROWN_BUCCOLINGUAL_MM, DEMO_CROWN_MESIODISTAL_MM
@@ -547,11 +589,19 @@ class ProstheticPanel:
         self.draft_box.text = "Hình thái mão, va chạm và Mẫu in 3D · NHÁP"
         self.draft_box.collapsed = True
         layout.addWidget(self.draft_box)
-        form = qt.QFormLayout(self.draft_box)
-        note = qt.QLabel("ESTIMATED · Mão, hai răng bên và đối khớp đều là mẫu minh họa. "
-                         "Khe âm mô phỏng xuyên lấn. Cần bác sĩ xác nhận.")
-        note.setWordWrap(True)
-        form.addRow(note)
+        draft_vbox = qt.QVBoxLayout(self.draft_box)
+        if hasattr(draft_vbox, "setContentsMargins") and callable(draft_vbox.setContentsMargins):
+            draft_vbox.setContentsMargins(6, 6, 6, 8)
+        if hasattr(draft_vbox, "setSpacing") and callable(draft_vbox.setSpacing):
+            draft_vbox.setSpacing(6)
+        note = qt.QLabel("")
+        self._set_draft_label_text(
+            note,
+            "ESTIMATED · Mão, hai răng bên và đối khớp đều là mẫu minh họa. "
+            "Khe âm mô phỏng xuyên lấn. Cần bác sĩ xác nhận.",
+        )
+        draft_vbox.addWidget(note)
+        form = qt.QFormLayout()
         self.shape_combo = qt.QComboBox()
         for label, key in (("Hình vuông", "square"), ("Hình bầu dục", "oval"), ("Tam giác", "triangle")):
             self.shape_combo.addItem(label, key)
@@ -566,28 +616,34 @@ class ProstheticPanel:
         form.addRow("Chiều cao", self.height_spin)
         form.addRow("Khe hai bên minh họa", self.proximal_spin)
         form.addRow("Khe đối khớp minh họa", self.gap_spin)
-        self.collision_btn = qt.QPushButton("Kiểm & giải va chạm mão đơn")
+        draft_vbox.addLayout(form)
+        self.collision_btn = qt.QPushButton("Kiểm && giải va chạm mão đơn")
+        if hasattr(self.collision_btn, "setMinimumHeight") and callable(self.collision_btn.setMinimumHeight):
+            self.collision_btn.setMinimumHeight(28)
         self.collision_btn.clicked.connect(lambda _c=False: self._run(self._start_collision))
-        form.addRow(self.collision_btn)
+        draft_vbox.addWidget(self.collision_btn)
         self.collision_label = qt.QLabel("")
-        self.collision_label.setWordWrap(True)
-        form.addRow(self.collision_label)
+        self._configure_draft_label(self.collision_label)
+        draft_vbox.addWidget(self.collision_label)
         self.ci_ratio_label = qt.QLabel("")
-        if hasattr(self.ci_ratio_label, "setWordWrap"):
-            self.ci_ratio_label.setWordWrap(True)
-        form.addRow(self.ci_ratio_label)
+        self._configure_draft_label(self.ci_ratio_label)
+        draft_vbox.addWidget(self.ci_ratio_label)
         self.shape_combo.connect("currentIndexChanged(int)", self._drop_crown)
         for spin in (self.md_spin, self.bl_spin, self.height_spin, self.gap_spin, self.proximal_spin, self.min_thk_spin):
             spin.connect("valueChanged(double)", self._drop_crown)
         self.wall_spin = self._spin(0., 10., 0.1, 0.)
         self.wall_spin.connect("valueChanged(double)", self._drop_print)
-        form.addRow("Thành mẫu in (bắt buộc)", self.wall_spin)
-        self.print_btn = qt.QPushButton("Làm rỗng mẫu in & QC")
+        wall_form = qt.QFormLayout()
+        wall_form.addRow("Thành mẫu in (bắt buộc)", self.wall_spin)
+        draft_vbox.addLayout(wall_form)
+        self.print_btn = qt.QPushButton("Làm rỗng mẫu in && QC")
+        if hasattr(self.print_btn, "setMinimumHeight") and callable(self.print_btn.setMinimumHeight):
+            self.print_btn.setMinimumHeight(28)
         self.print_btn.clicked.connect(lambda _c=False: self._run(self._on_print))
-        form.addRow(self.print_btn)
+        draft_vbox.addWidget(self.print_btn)
         self.print_label = qt.QLabel("")
-        self.print_label.setWordWrap(True)
-        form.addRow(self.print_label)
+        self._configure_draft_label(self.print_label)
+        draft_vbox.addWidget(self.print_label)
         self._print_timer = qt.QTimer(self.draft_box)
         self._print_timer.setInterval(150)
         self._print_timer.timeout.connect(self._finish_print)
@@ -658,7 +714,7 @@ class ProstheticPanel:
         if prev is not None:
             collision_label = getattr(self, "collision_label", None)
             if collision_label is not None and hasattr(collision_label, "setText"):
-                collision_label.setText(prev)
+                self._set_draft_label_text(collision_label, prev)
 
     def _invalidate_tibase_job(self) -> bool:
         was_busy = bool(getattr(self, "tibase_busy", False)) or getattr(self, "_tibase_future", None) is not None
@@ -859,13 +915,15 @@ class ProstheticPanel:
         qc = result.qc_reports["collision"]
         collision_label = getattr(self, "collision_label", None)
         if collision_label is not None:
-            collision_label.setText(
+            self._set_draft_label_text(
+                collision_label,
                 f"ESTIMATED · {job['shape_text']} · {len(qc['modes'])} bước · "
                 f"dịch {qc['translation_mm']:.3f} mm · co M-D {100 * qc['shrink_fraction']:.2f}%. "
                 "Khe minh họa gần / xa / đối khớp "
                 f"{result.mesial_contact.min_signed_distance_mm:.3f} / "
                 f"{result.distal_contact.min_signed_distance_mm:.3f} / "
-                f"{result.occlusal_contact.min_signed_distance_mm:.3f} mm.")
+                f"{result.occlusal_contact.min_signed_distance_mm:.3f} mm.",
+            )
         if ci_bundle is not None and ci_error is None:
             ci_txt = format_crown_implant_ratio_qc_status(ci_bundle)
             ci_status = ci_bundle["diagnostics"]["status"]
@@ -888,7 +946,7 @@ class ProstheticPanel:
             except Exception:  # noqa: BLE001 - MRML metadata failure must not abort Step 6 draft or lose QC state
                 _LOGGER.debug("ProstheticPanel._publish_collision: SetAttribute skipped")
         if self.ci_ratio_label is not None:
-            self.ci_ratio_label.setText(_localize_prosthetic_qc_text_vi(ci_txt))
+            self._set_draft_label_text(self.ci_ratio_label, _localize_prosthetic_qc_text_vi(ci_txt))
         if ci_status == "PASS":
             ci_src_vi = _localize_prosthetic_qc_text_vi(str(ci_src))
             self._show(
@@ -1022,12 +1080,13 @@ class ProstheticPanel:
             f"nguồn {preset_source} · cần bác sĩ xác nhận={bool(model.requires_doctor_confirmation)}."
         )
         if self.print_label is not None:
-            self.print_label.setText(
+            self._set_draft_label_text(
+                self.print_label,
                 f"ESTIMATED · Euler {t.euler_characteristic} · {t.n_components} mảnh · "
                 f"{model.self_intersections} tự giao · {t.surface_area:.1f} mm² · {t.signed_volume:.1f} mm³. "
                 f"Thành yêu cầu {model.wall_mm:.2f} mm, nhỏ nhất lấy mẫu {model.min_wall_mm:.3f} mm. "
                 f"Lỗ thoát Ø{2*model.drain_radius_mm:.2f} mm. Đã bỏ {model.removed_scan_faces} mặt IOS, "
-                "chiếu mặt nhai và lấp vùng lẹm. Chỉ xem nháp." + qc_summary
+                "chiếu mặt nhai và lấp vùng lẹm. Chỉ xem nháp." + qc_summary,
             )
         preset_src_vi = _localize_prosthetic_qc_text_vi(str(preset_source))
         qc_detail_vi = _localize_prosthetic_qc_text_vi(qc_detail)
@@ -1059,15 +1118,15 @@ class ProstheticPanel:
         self.last_ci_ratio_diagnostics = None
         self.ci_ratio_qc_error = None
         if self._print_timer is not None:
-            self.collision_label.clear()
+            self._set_draft_label_text(self.collision_label, "")
         if self.ci_ratio_label is not None:
-            self.ci_ratio_label.clear()
+            self._set_draft_label_text(self.ci_ratio_label, "")
 
     def _drop_print(self, *_args):
         if self._print_timer is not None:
             self._print_timer.stop()
             self.print_btn.enabled = True
-            self.print_label.clear()
+            self._set_draft_label_text(self.print_label, "")
         if self._print_future is not None:
             self._print_future.cancel()
             self._print_future = None

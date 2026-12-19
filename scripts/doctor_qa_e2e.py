@@ -133,8 +133,8 @@ def _git_short_sha(root: Path = ROOT) -> str:
         sha = _validate_git_sha(res.stdout or "")
         if res.returncode == 0 and sha is not None:
             return sha
-    except (OSError, subprocess.SubprocessError):
-        pass
+    except (OSError, subprocess.SubprocessError) as exc:
+        _LOGGER.debug("_git_short_sha skipped (%s)", type(exc).__name__)
     return "nogit"
 
 
@@ -177,8 +177,8 @@ def atomic_write_text(path: Path, content: str) -> None:
     except BaseException:
         try:
             tmp_path.unlink()
-        except OSError:
-            pass
+        except OSError as cleanup_exc:
+            _LOGGER.debug("atomic_write_text: temp cleanup skipped (%s)", type(cleanup_exc).__name__)
         raise
 
 
@@ -1686,7 +1686,7 @@ class _InSlicerDoctorQARunner:
             self._run_timed(f"persona_a.{key}.gv_profile", rmp.profile_button.click)
             _pump(self.slicer, cycles=2)
         if key == "real_lower":
-            self._scroll_widget_into_view(getattr(rmp, "profile_button", None) or getattr(rmp, "mpr_status", None))
+            self._scroll_widget_into_view(getattr(rmp, "profile", None) or getattr(rmp, "profile_button", None))
             self._capture("04_persona_a_real_lower_step4_reg_step5_mpr.png")
 
         # DQA-03: On real_upper, run Step 3 maxillary sinus segmentation + QC #3 AFTER _drag_pose & L8 seed!
@@ -2605,8 +2605,8 @@ class _InSlicerDoctorQARunner:
                 self._watchdog_timer = None
             try:
                 self.work_tmp.cleanup()
-            except OSError:
-                pass
+            except OSError as exc:
+                _LOGGER.debug("run.finally: work_tmp cleanup skipped (%s)", type(exc).__name__)
             if self.cw is not None:
                 self.cw.shutdown(rc)
         return rc

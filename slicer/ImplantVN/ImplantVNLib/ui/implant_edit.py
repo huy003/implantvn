@@ -522,7 +522,7 @@ class ImplantEditPanel:
             import ctk
 
             multi_box = self.multi_box = ctk.ctkCollapsibleButton()
-            multi_box.text = "Đa-Implant & All-on-X"
+            multi_box.text = "Đa-Implant && All-on-X"
             multi_box.collapsed = True
             self.multi_layout = qt.QVBoxLayout(multi_box)
             multi_box.toggled.connect(self._refresh_multi)

@@ -683,6 +683,8 @@ class MultiImplantPanel:
 
         def button(parent, title, action):
             btn = qt.QPushButton(title)
+            if hasattr(btn, "setMinimumHeight") and callable(btn.setMinimumHeight):
+                btn.setMinimumHeight(28)
             btn.clicked.connect(lambda _checked=False: self._guard(action))
             parent.addWidget(btn)
             return btn
@@ -806,6 +808,10 @@ class MultiImplantPanel:
         self.bridge_box.collapsed = True
         layout.addWidget(self.bridge_box)
         cad = qt.QVBoxLayout(self.bridge_box)
+        if hasattr(cad, "setContentsMargins") and callable(cad.setContentsMargins):
+            cad.setContentsMargins(8, 6, 8, 10)
+        if hasattr(cad, "setSpacing") and callable(cad.setSpacing):
+            cad.setSpacing(6)
         note(cad, "Mão ảo cùng cỡ (2–6 trụ), kể cả nhịp giữa trụ. Dùng các lưới kín đã đăng ký "
              "với CBCT. Chỉ để trống răng kề khi không có răng bên đó.")
         node(cad, "centers", "Tâm từng đơn vị theo thứ tự trên", "MarkupsFiducial")
@@ -818,6 +824,8 @@ class MultiImplantPanel:
         self.confirm.toggled.connect(lambda _: self._guard(self._confirmation_changed))
         cad.addWidget(self.confirm)
         self.preview_button = button(cad, "Xem trước cầu phục hình (ESTIMATED)", lambda: self._run(True))
+        if hasattr(self.preview_button, "setMinimumHeight") and callable(self.preview_button.setMinimumHeight):
+            self.preview_button.setMinimumHeight(30)
         self.cancel_button = button(layout, "Hủy / xóa kết quả", self.invalidate)
         self.status = note(layout, "")
         self.allonx_label = note(layout, "")
