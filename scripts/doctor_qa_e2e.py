@@ -1410,6 +1410,24 @@ class _InSlicerDoctorQARunner:
         if not btn.enabled:
             raise AssertionError(f"Button disabled: {label}")
 
+    def _scroll_widget_into_view(self, widget: Any) -> None:
+        if widget is None or self.cw is None:
+            return
+        chair = getattr(self.cw.shell, "chairside", None)
+        scroll = getattr(chair, "scroll", None)
+        if scroll is None or not callable(getattr(scroll, "ensureWidgetVisible", None)):
+            return
+        try:
+            scroll.ensureWidgetVisible(widget, 0, 24)
+        except TypeError:
+            try:
+                scroll.ensureWidgetVisible(widget)
+            except (RuntimeError, ValueError, TypeError, AttributeError):
+                return
+        except (RuntimeError, ValueError, AttributeError):
+            return
+        _pump(self.slicer, cycles=1)
+
     def _click_step(self, step_num: int) -> None:
         shell = self.cw.shell
         btn = shell._step_buttons[step_num]
@@ -1634,7 +1652,9 @@ class _InSlicerDoctorQARunner:
             and demo_preview_ok
         )
 
-        # Step 5 MPR follow & F06 GV profile
+        # Step 5 MPR follow & F06 GV profile (switch to Step 5 so shot 04 differs from Step 7 shot 05)
+        if key == "real_lower":
+            self._click_step(5)
         rmp = shell.reslice_measure_panel
         if hasattr(rmp, "follow") and not rmp.follow.checked:
             rmp.follow.setChecked(True)
@@ -1642,12 +1662,17 @@ class _InSlicerDoctorQARunner:
             self._run_timed(f"persona_a.{key}.gv_profile", rmp.profile_button.click)
             _pump(self.slicer, cycles=2)
         if key == "real_lower":
+            self._scroll_widget_into_view(getattr(rmp, "profile_button", None) or getattr(rmp, "mpr_status", None))
             self._capture("04_persona_a_real_lower_step4_reg_step5_mpr.png")
 
         # DQA-03: On real_upper, run Step 3 maxillary sinus segmentation + QC #3 AFTER _drag_pose & L8 seed!
         if key == "real_upper":
             self._click_step(3)
             sinus = shell.sinus_panel
+            # Expand _draft BEFORE sinus_run so _toggle_draft -> _invalidate() never wipes the preview/result.
+            if sinus._draft is not None:
+                sinus._draft.collapsed = False
+                _pump(self.slicer, cycles=2)
             _mark(sinus, "site", sinus._site_button, pose.platform_lps)
             vol = sinus_step.volume_from_mrml(sinus._volume)
             seeds = _air_seeds(vol, pose, sinus._preset)
@@ -1660,20 +1685,35 @@ class _InSlicerDoctorQARunner:
                 and str(sinus.result.rbh_status) != "PASS"
                 and sinus.result.rbh_lower_bound_after_budget_mm is None
             )
-            if sinus._draft is not None:
-                sinus._draft.collapsed = False
-                _pump(self.slicer, cycles=2)
             sinus._window_width.setText("8")
             sinus._window_height.setText("6")
             sinus._window_corner_radius.setText("1.5")
             sinus._window_wall_thickness.setText("1.8")
-            self._run_timed(f"persona_a.{key}.lateral_window_maxilla", sinus._window_run_button.click)
-            _pump(self.slicer, cycles=2)
-            win_txt = str(getattr(sinus._window_status, "text", "") or "")
+            win_box_enabled = sinus._window_box is not None and bool(_qt_attr_value(sinus._window_box, "enabled", False))
+            win_btn_enabled = sinus._window_run_button is not None and bool(_qt_attr_value(sinus._window_run_button, "enabled", False))
+            if win_box_enabled and win_btn_enabled:
+                self._run_timed(f"persona_a.{key}.lateral_window_maxilla", sinus._window_run_button.click)
+                _pump(self.slicer, cycles=2)
+            win_txt = str(_qt_attr_value(sinus._window_status, "text", "") or "")
+            win_err = getattr(sinus, "lateral_window_qc_error", None)
             checks["maxilla_sinus_and_lateral_window_fail_closed"] = bool(
-                rbh_ok and ("MISSING_CERTIFIED_FLOOR" in win_txt)
+                rbh_ok
+                and win_box_enabled
+                and win_btn_enabled
+                and win_err == "MISSING_CERTIFIED_FLOOR"
+                and ("UNKNOWN" in win_txt)
+                and ("chưa có sàn xoang đã chứng nhận" in win_txt)
             )
+            if not checks["maxilla_sinus_and_lateral_window_fail_closed"]:
+                if len(self.error_counters["sanitized_error_samples"]) < 12:
+                    self.error_counters["sanitized_error_samples"].append(
+                        self.auditor.sanitize_text(
+                            f"{key}:lateral_window_fail(rbh_ok={rbh_ok},box={win_box_enabled},"
+                            f"btn={win_btn_enabled},err={win_err},msg={win_txt[:120]})"
+                        )
+                    )
             self._record_qc("lateral_sinus", key, win_txt or "UNKNOWN")
+            self._scroll_widget_into_view(getattr(sinus, "_window_status", None) or getattr(sinus, "_window_box", None))
             self._capture("11_persona_a_real_upper_step3_sinus_lateral_window_qc.png")
 
         # Step 7 QC #4 Primary Stability
@@ -1689,6 +1729,7 @@ class _InSlicerDoctorQARunner:
         checks["primary_stability_qc"] = bool(stab_txt)
         self._record_qc("primary_stability", key, stab_txt)
         if key == "real_lower":
+            self._scroll_widget_into_view(getattr(ie, "primary_stability_label", None) or getattr(ie, "stability_btn", None))
             self._capture("05_persona_a_real_lower_step7_implant_stability_qc.png")
 
         # Step 6 ProstheticPanel: QCs #5 (Custom Abutment), #1 (C-I Ratio), #9 (Print Readiness on real_lower)
@@ -1731,6 +1772,7 @@ class _InSlicerDoctorQARunner:
                 self._record_qc("print_readiness", key, print_txt)
             else:
                 self._record_qc("print_readiness", key, "SKIPPED_FAST")
+            self._scroll_widget_into_view(getattr(pro, "ci_ratio_label", None) or getattr(pro, "custom_abutment_qc_label", None))
             self._capture("06_persona_a_real_lower_step6_crown_ci_abutment_print_qc.png")
 
         # T4: Multi-Implant & Bridge (QCs #6 & #8) on real_lower only
@@ -1802,6 +1844,7 @@ class _InSlicerDoctorQARunner:
                     self._record_qc("bridge_biomechanics", key, str(getattr(mp.status, "text", "") or ""))
                 else:
                     self._record_qc("bridge_biomechanics", key, "SKIPPED_FAST")
+                self._scroll_widget_into_view(getattr(mp, "papilla_label", None) or getattr(mp, "bridge_box", None))
                 self._capture("07_persona_a_real_lower_step7_multi_papilla_bridge_qc.png")
             finally:
                 scene = self.slicer.mrmlScene
@@ -1834,6 +1877,9 @@ class _InSlicerDoctorQARunner:
         drill_txt = str(getattr(dp.status, "text", "") or "") if dp is not None else "UNKNOWN"
         self._record_qc("drill_sequence", key, drill_txt)
         if key == "real_lower":
+            self._scroll_widget_into_view(
+                getattr(dp, "status", None) if dp is not None else getattr(guide, "drill_box", None)
+            )
             self._capture("08_persona_a_real_lower_step7_drill_sequence_3d_collar.png")
 
         # Step 7 Guide Insertion, Sleeve Check & Preview (QC #7 Guide Sleeve Fit)
@@ -2178,6 +2224,53 @@ class _InSlicerDoctorQARunner:
         if getattr(shell.session.demo_bundle, "case_key", None) != key:
             self._run_timed(f"persona_c.{key}.reopen_case", lambda: shell.open_case(key))
             _pump(self.slicer, cycles=2)
+
+        # Ensure Step 4 auto-registration completed with an applied transform before _drag_pose
+        # (Persona B reopened real_lower then switched to audit mode, invalidating auto_reg).
+        reg = shell.reg_panel
+        reg_wait_timeout = max(180.0, float(self.args.step_timeout))
+        if shell.session.real_seed is None:
+            def _reg_ready() -> bool:
+                mdl = getattr(reg, "_model", None)
+                prop = getattr(reg, "last_proposal", None)
+                has_tf = (
+                    mdl is not None
+                    and callable(getattr(mdl, "GetParentTransformNode", None))
+                    and mdl.GetParentTransformNode() is not None
+                )
+                return bool(
+                    prop is not None
+                    and getattr(prop, "status", None) == "ESTIMATED"
+                    and has_tf
+                )
+
+            if getattr(reg, "auto_busy", False) or not _reg_ready():
+                self._click_step(4)
+                if getattr(reg, "auto_busy", False) and hasattr(reg, "wait_auto"):
+                    reg.wait_auto(timeout_s=reg_wait_timeout)
+                    _pump(self.slicer, cycles=2)
+                if (not _reg_ready()) and getattr(reg, "_auto_btn", None) is not None and bool(_qt_attr_value(reg._auto_btn, "enabled", False)):
+                    self._run_timed(f"persona_c.{key}.auto_reg_step4", reg._auto_btn.click)
+                    if getattr(reg, "auto_busy", False) and hasattr(reg, "wait_auto"):
+                        reg.wait_auto(timeout_s=reg_wait_timeout)
+                    _pump(self.slicer, cycles=2)
+            if getattr(reg, "auto_busy", False):
+                raise TimeoutError(f"persona_c {key}: auto-registration still busy before _drag_pose")
+            if not _reg_ready():
+                mdl = getattr(reg, "_model", None)
+                has_tf = (
+                    mdl is not None
+                    and callable(getattr(mdl, "GetParentTransformNode", None))
+                    and mdl.GetParentTransformNode() is not None
+                )
+                reg_status_txt = self.auditor.sanitize_text(
+                    str(_qt_attr_value(getattr(reg, "_status", None), "text", "") or "")[:180]
+                )
+                raise AssertionError(
+                    f"persona_c {key}: registration missing/unapplied before _drag_pose "
+                    f"(status={getattr(getattr(reg, 'last_proposal', None), 'status', None)}, "
+                    f"has_model={mdl is not None}, has_tf={has_tf}, msg={reg_status_txt})"
+                )
 
         # Ensure baseline active L8 seed + stability QC + guide preview
         self._click_step(7)
