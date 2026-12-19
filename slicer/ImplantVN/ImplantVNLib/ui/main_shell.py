@@ -1923,17 +1923,76 @@ class ImplantVNShellView:
     def _registered_ios_model(self) -> Any:
         return getattr(getattr(self, "reg_panel", None), "_model", None)
 
+    def _begin_sync_busy(self) -> None:
+        """Refcounted WaitCursor + busy bar for short synchronous UI operations (no processEvents)."""
+        depth = int(getattr(self, "_sync_busy_depth", 0) or 0) + 1
+        self._sync_busy_depth = depth
+        if depth > 1:
+            return
+        bar = getattr(self, "_busy_progress", None)
+        if bar is not None and callable(getattr(bar, "setVisible", None)):
+            try:
+                bar.setVisible(True)
+            except (RuntimeError, ValueError) as exc:
+                _LOGGER.debug("ImplantVNShellView._begin_sync_busy: setVisible skipped (%s)", type(exc).__name__)
+        app = getattr(qt, "QApplication", None) if qt is not None else None
+        qt_ns = getattr(qt, "Qt", None) if qt is not None else None
+        wait_cursor = getattr(qt_ns, "WaitCursor", None)
+        set_cursor = getattr(app, "setOverrideCursor", None)
+        if wait_cursor is not None and callable(set_cursor):
+            cursor_arg = wait_cursor
+            qcursor_cls = getattr(qt, "QCursor", None)
+            if callable(qcursor_cls):
+                try:
+                    cursor_arg = qcursor_cls(wait_cursor)
+                except (RuntimeError, TypeError, ValueError):
+                    cursor_arg = wait_cursor
+            try:
+                set_cursor(cursor_arg)
+                self._sync_busy_cursor_set = True
+            except (RuntimeError, TypeError, ValueError, AttributeError) as exc:
+                _LOGGER.debug("ImplantVNShellView._begin_sync_busy: setOverrideCursor skipped (%s)", type(exc).__name__)
+
+    def _end_sync_busy(self) -> None:
+        depth = int(getattr(self, "_sync_busy_depth", 0) or 0)
+        if depth <= 0:
+            self._sync_busy_depth = 0
+            return
+        depth -= 1
+        self._sync_busy_depth = depth
+        if depth > 0:
+            return
+        app = getattr(qt, "QApplication", None) if qt is not None else None
+        restore_cursor = getattr(app, "restoreOverrideCursor", None)
+        if getattr(self, "_sync_busy_cursor_set", False) and callable(restore_cursor):
+            try:
+                restore_cursor()
+            except (RuntimeError, TypeError, ValueError, AttributeError) as exc:
+                _LOGGER.debug("ImplantVNShellView._end_sync_busy: restoreOverrideCursor skipped (%s)", type(exc).__name__)
+            self._sync_busy_cursor_set = False
+        if int(getattr(self, "_busy_depth", 0) or 0) == 0:
+            bar = getattr(self, "_busy_progress", None)
+            if bar is not None and callable(getattr(bar, "setVisible", None)):
+                try:
+                    bar.setVisible(False)
+                except (RuntimeError, ValueError) as exc:
+                    _LOGGER.debug("ImplantVNShellView._end_sync_busy: setVisible skipped (%s)", type(exc).__name__)
+
     def _on_pose_change(self) -> None:
-        # Invalidate now, even if drag and Undo occur in the same Qt event loop.
-        if self.session.is_real_case() and (
-            self.session.real_decision_pose is not None
-            or getattr(self.decision_panel, "context", None) is not None
-        ):
-            self.session.clear_decision()
-            self.decision_panel.clear()
-        if self.guide_export_panel is not None:
-            self.guide_export_panel.refresh()
-        self.request_refresh()
+        self._begin_sync_busy()
+        try:
+            # Invalidate now, even if drag and Undo occur in the same Qt event loop.
+            if self.session.is_real_case() and (
+                self.session.real_decision_pose is not None
+                or getattr(self.decision_panel, "context", None) is not None
+            ):
+                self.session.clear_decision()
+                self.decision_panel.clear()
+            if self.guide_export_panel is not None:
+                self.guide_export_panel.refresh()
+            self.request_refresh()
+        finally:
+            self._end_sync_busy()
 
     def _on_windows_changed(self) -> None:
         if self.session_adapter is not None:
@@ -3044,33 +3103,37 @@ class ImplantVNShellView:
         """Open/focus the guarded Step 7 drill protocol panel (called by StudioTopBar)."""
         if self._loading or self._closing:
             return False
-        if self.chairside is not None and hasattr(self.chairside, "open_drill_protocol"):
-            return bool(self.chairside.open_drill_protocol())
-        if self.session is None or self.session.demo_bundle is None:
-            self._set_status("Chưa mở ca: hãy mở ca mẫu hoặc ca phòng khám trước khi xem Bảng khoan.")
-            return False
-        if self.session.layers.mode != "clinician" or self.session.gate.is_intake_blocked is not False:
-            self._set_status("Bảng khoan chỉ khả dụng ở chế độ bác sĩ khi hồ sơ không bị khóa QC.")
-            return False
-        self._on_select_step(7)
-        if self.session.current_step != 7:
-            return False
-        guide = self.guide_export_panel
-        if guide is not None:
-            drill_avail_fn = getattr(guide, "_drill_available", None)
-            can_drill = bool(drill_avail_fn()) if callable(drill_avail_fn) else False
-            drill_box = getattr(guide, "drill_box", None)
-            if can_drill and drill_box is not None:
-                drill_box.collapsed = False
-                refresh_drill = getattr(guide, "_refresh_drill", None)
-                if callable(refresh_drill) and getattr(guide, "drill_panel", None) is None:
-                    refresh_drill()
-            elif not can_drill:
-                self._set_status(
-                    "Đã mở Bước 7 · Bảng khoan: ca phòng khám / kiểm định cần bộ kit hãng đã đối chiếu "
-                    "(không tự kích hoạt kit mô phỏng V2-03)."
-                )
-        return True
+        self._begin_sync_busy()
+        try:
+            if self.chairside is not None and hasattr(self.chairside, "open_drill_protocol"):
+                return bool(self.chairside.open_drill_protocol())
+            if self.session is None or self.session.demo_bundle is None:
+                self._set_status("Chưa mở ca: hãy mở ca mẫu hoặc ca phòng khám trước khi xem Bảng khoan.")
+                return False
+            if self.session.layers.mode != "clinician" or self.session.gate.is_intake_blocked is not False:
+                self._set_status("Bảng khoan chỉ khả dụng ở chế độ bác sĩ khi hồ sơ không bị khóa QC.")
+                return False
+            self._on_select_step(7)
+            if self.session.current_step != 7:
+                return False
+            guide = self.guide_export_panel
+            if guide is not None:
+                drill_avail_fn = getattr(guide, "_drill_available", None)
+                can_drill = bool(drill_avail_fn()) if callable(drill_avail_fn) else False
+                drill_box = getattr(guide, "drill_box", None)
+                if can_drill and drill_box is not None:
+                    drill_box.collapsed = False
+                    refresh_drill = getattr(guide, "_refresh_drill", None)
+                    if callable(refresh_drill) and getattr(guide, "drill_panel", None) is None:
+                        refresh_drill()
+                elif not can_drill:
+                    self._set_status(
+                        "Đã mở Bước 7 · Bảng khoan: ca phòng khám / kiểm định cần bộ kit hãng đã đối chiếu "
+                        "(không tự kích hoạt kit mô phỏng V2-03)."
+                    )
+            return True
+        finally:
+            self._end_sync_busy()
 
     def _poll_export_pdf(self) -> None:
         import time

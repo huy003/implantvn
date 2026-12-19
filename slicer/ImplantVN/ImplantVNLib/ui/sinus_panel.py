@@ -50,6 +50,7 @@ _SINUS_POLL_MS = 80
 _BUSY_SINUS_TEXT = "Đang tính xoang hàm… (đang phân đoạn ROI và đo RBH)"
 _STALE_SINUS_TEXT = "Đầu vào đã thay đổi — vui lòng chạy lại phân đoạn xoang."
 
+SINUS_POINT_TEXT_SCALE: float = 2.4
 SINUS_POINT_LABELS_VI: dict[str, str] = {
     "seed": unicodedata.normalize("NFC", "ImplantVN • Hạt giống xoang"),
     "site": unicodedata.normalize("NFC", "ImplantVN • Điểm mào xương"),
@@ -61,6 +62,18 @@ SINUS_POINT_LABELS_ASCII: dict[str, str] = {
     "site": "ImplantVN - Diem mao xuong",
     "direction": "ImplantVN - Huong ghep song ham",
     "window_center": "ImplantVN - Tam cua so xoang ben",
+}
+SINUS_CONTROL_POINT_LABELS_VI: dict[str, str] = {
+    "seed": unicodedata.normalize("NFC", "Xoang"),
+    "site": unicodedata.normalize("NFC", "Mào"),
+    "direction": unicodedata.normalize("NFC", "Hướng"),
+    "window_center": unicodedata.normalize("NFC", "Cửa sổ"),
+}
+SINUS_CONTROL_POINT_LABELS_ASCII: dict[str, str] = {
+    "seed": "Xoang",
+    "site": "Mao",
+    "direction": "Huong",
+    "window_center": "Cua so",
 }
 _VTK_VIET_SENTINELS: tuple[str, ...] = tuple(
     dict.fromkeys(
@@ -296,6 +309,10 @@ def ensure_sinus_point_label_and_font(
             modified = getattr(dn, "Modified", None)
             if changed and callable(modified):
                 modified()
+    if dn is not None:
+        set_text_scale = getattr(dn, "SetTextScale", None)
+        if callable(set_text_scale):
+            set_text_scale(SINUS_POINT_TEXT_SCALE)
     vi_base = SINUS_POINT_LABELS_VI[kind]
     ascii_base = SINUS_POINT_LABELS_ASCII[kind]
     target_base = vi_base if font_ok else ascii_base
@@ -321,6 +338,76 @@ def ensure_sinus_point_label_and_font(
                 if cur_nfc.startswith(alt_base):
                     set_label(idx, target_base + cur_nfc[len(alt_base):])
     return font_ok
+
+
+def shorten_sinus_control_point_labels(
+    node: Any,
+    kind: str,
+    *,
+    font_ok: bool | None = None,
+) -> bool:
+    """Shorten on-slice/3D fiducial labels (e.g. ``Xoang-1``, ``Mào-1``) without altering node names."""
+    if node is None or kind not in SINUS_CONTROL_POINT_LABELS_VI:
+        return False
+    get_dn = getattr(node, "GetDisplayNode", None)
+    dn = get_dn() if callable(get_dn) else None
+    if dn is not None:
+        set_text_scale = getattr(dn, "SetTextScale", None)
+        if callable(set_text_scale):
+            set_text_scale(SINUS_POINT_TEXT_SCALE)
+    if font_ok is None:
+        get_name = getattr(node, "GetName", None)
+        cur_name = get_name() if callable(get_name) else ""
+        if isinstance(cur_name, str) and cur_name == SINUS_POINT_LABELS_ASCII[kind]:
+            use_vi = False
+        elif dn is not None:
+            vtk_mod = sys.modules.get("vtk")
+            vtk_font_file = getattr(vtk_mod, "VTK_FONT_FILE", None) if vtk_mod is not None else None
+            get_tp = getattr(dn, "GetTextProperty", None)
+            tp = get_tp() if callable(get_tp) else None
+            get_family = getattr(tp, "GetFontFamily", None) if tp is not None else None
+            if vtk_font_file is not None and callable(get_family):
+                use_vi = get_family() == vtk_font_file
+            else:
+                use_vi = True
+        else:
+            use_vi = True
+    else:
+        use_vi = bool(font_ok)
+    short_base = SINUS_CONTROL_POINT_LABELS_VI[kind] if use_vi else SINUS_CONTROL_POINT_LABELS_ASCII[kind]
+    set_fmt = getattr(node, "SetControlPointLabelFormat", None)
+    if callable(set_fmt):
+        set_fmt(f"{short_base}-%d")
+    get_count = getattr(node, "GetNumberOfControlPoints", None)
+    get_label = getattr(node, "GetNthControlPointLabel", None)
+    set_label = getattr(node, "SetNthControlPointLabel", None)
+    if not (callable(get_count) and callable(get_label) and callable(set_label)):
+        return False
+    try:
+        count = int(get_count())
+    except (TypeError, ValueError):
+        count = 0
+    prefixes = (
+        SINUS_POINT_LABELS_VI[kind],
+        SINUS_POINT_LABELS_ASCII[kind],
+        SINUS_CONTROL_POINT_LABELS_ASCII[kind] if use_vi else SINUS_CONTROL_POINT_LABELS_VI[kind],
+    )
+    changed = False
+    for idx in range(max(0, count)):
+        cur = get_label(idx)
+        cur_nfc = unicodedata.normalize("NFC", cur) if isinstance(cur, str) else ""
+        target = None
+        for prefix in prefixes:
+            if cur_nfc.startswith(prefix):
+                suffix = cur_nfc[len(prefix):]
+                target = short_base + (suffix if suffix else f"-{idx + 1}")
+                break
+        if target is None and not cur_nfc:
+            target = f"{short_base}-{idx + 1}"
+        if target is not None and target != cur:
+            set_label(idx, target)
+            changed = True
+    return changed
 
 
 def create_sinus_point_node(kind: str, *, font_path: str | None = None) -> Any:
@@ -1212,11 +1299,40 @@ class SinusPanel:
     def _point_handler(self, kind: str) -> Callable[..., Any]:
         return self._clear_lateral_window_qc if kind == "window_center" else self._invalidate
 
-    def _watch_point(self, node: Any, handler: Callable[..., Any] | None = None) -> None:
+    def _watch_point(
+        self,
+        node: Any,
+        handler: Callable[..., Any] | None = None,
+        *,
+        kind: str | None = None,
+    ) -> None:
         cb = self._invalidate if handler is None else handler
+
+        def _on_point_added(*args: Any, **kwargs: Any) -> Any:
+            if not getattr(self, "_shortening_label", False):
+                eff_kind = kind
+                if eff_kind is None:
+                    for k, n in getattr(self, "_points", {}).items():
+                        if n is node:
+                            eff_kind = k
+                            break
+                if eff_kind is not None:
+                    self._shortening_label = True
+                    try:
+                        shorten_sinus_control_point_labels(node, eff_kind)
+                    finally:
+                        self._shortening_label = False
+            return cb(*args, **kwargs)
+
+        def _on_point_event(*args: Any, **kwargs: Any) -> Any:
+            if getattr(self, "_shortening_label", False):
+                return None
+            return cb(*args, **kwargs)
+
         for event in (node.PointAddedEvent, node.PointModifiedEvent, node.PointRemovedEvent,
                       node.TransformModifiedEvent):
-            self._observers.append((node, node.AddObserver(event, cb)))
+            target_cb = _on_point_added if event == node.PointAddedEvent else _on_point_event
+            self._observers.append((node, node.AddObserver(event, target_cb)))
 
     def _reset_fields(self) -> None:
         self._set_draft_collapsed(True)
@@ -1335,11 +1451,24 @@ class SinusPanel:
                     self._observers.append((volume, volume.AddObserver(event, self._on_volume_modified)))
             for kind, node in self._points.items():
                 if node.GetScene() is not None:
-                    self._watch_point(node, handler=self._point_handler(kind))
+                    self._watch_point(node, handler=self._point_handler(kind), kind=kind)
+                    self._shortening_label = True
+                    try:
+                        shorten_sinus_control_point_labels(node, kind)
+                    finally:
+                        self._shortening_label = False
                     node.SetDisplayVisibility(
                         kind not in ("direction", "window_center") or not self._draft_collapsed()
                     )
             self._active = True
+        elif active:
+            for kind, node in self._points.items():
+                if node.GetScene() is not None:
+                    self._shortening_label = True
+                    try:
+                        shorten_sinus_control_point_labels(node, kind)
+                    finally:
+                        self._shortening_label = False
         if volume_changed or implant_key != self._implant_key:
             self._coronal_offset.clear()
             self._invalidate()
@@ -1388,10 +1517,15 @@ class SinusPanel:
         node = self._points.get(kind)
         if node is None or node.GetScene() is None:
             node = create_sinus_point_node(kind)
-            self._watch_point(node, handler=self._point_handler(kind))
+            self._watch_point(node, handler=self._point_handler(kind), kind=kind)
             self._points[kind] = node
         else:
             ensure_sinus_point_label_and_font(node, kind)
+        self._shortening_label = True
+        try:
+            shorten_sinus_control_point_labels(node, kind)
+        finally:
+            self._shortening_label = False
         node.RemoveAllControlPoints()
         if kind == "window_center":
             self._clear_lateral_window_qc()

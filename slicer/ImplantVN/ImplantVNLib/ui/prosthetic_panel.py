@@ -544,14 +544,50 @@ class ProstheticPanel:
             return
         if hasattr(label, "setWordWrap") and callable(label.setWordWrap):
             label.setWordWrap(True)
+        if hasattr(label, "setContentsMargins") and callable(label.setContentsMargins):
+            label.setContentsMargins(2, 3, 2, 3)
         if hasattr(label, "setStyleSheet") and callable(label.setStyleSheet):
             label.setStyleSheet("padding: 3px 2px;")
+        if hasattr(label, "setMaximumHeight") and callable(label.setMaximumHeight):
+            label.setMaximumHeight(16777215)
         sp_cls = getattr(qt, "QSizePolicy", None)
         if sp_cls is not None and hasattr(label, "setSizePolicy") and callable(label.setSizePolicy):
             h_pol = getattr(sp_cls, "Preferred", None)
-            v_pol = getattr(sp_cls, "Minimum", getattr(sp_cls, "MinimumExpanding", None))
+            v_pol = getattr(sp_cls, "MinimumExpanding", getattr(sp_cls, "Minimum", None))
             if h_pol is not None and v_pol is not None:
                 label.setSizePolicy(h_pol, v_pol)
+
+    @staticmethod
+    def _measure_draft_label_height(label: Any, clean: str) -> int:
+        raw_w = getattr(label, "width", 0)
+        try:
+            w_val = raw_w() if callable(raw_w) else raw_w
+            w_int = int(w_val) if w_val is not None and not isinstance(w_val, bool) else 0
+        except (RuntimeError, TypeError, ValueError):
+            w_int = 0
+        avail_w = max(180, min(250, w_int - 8)) if w_int > 20 else 235
+        fm_cls = getattr(qt, "QFontMetrics", None)
+        qt_ns = getattr(qt, "Qt", None)
+        wrap_flag = getattr(qt_ns, "TextWordWrap", None) if qt_ns is not None else None
+        raw_font = getattr(label, "font", None)
+        if callable(fm_cls) and wrap_flag is not None and raw_font is not None:
+            try:
+                font_obj = raw_font() if callable(raw_font) else raw_font
+                if font_obj is not None:
+                    rect = fm_cls(font_obj).boundingRect(
+                        0, 0, int(avail_w), 100000, int(wrap_flag), clean
+                    )
+                    raw_h = getattr(rect, "height", 0)
+                    h_val = raw_h() if callable(raw_h) else raw_h
+                    h_int = int(h_val) if h_val is not None and not isinstance(h_val, bool) else 0
+                    if h_int > 0:
+                        return max(24, h_int + 14)
+            except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+                _LOGGER.debug("ProstheticPanel: QFontMetrics height fallback (%s)", type(exc).__name__)
+        est_lines = 0
+        for para in clean.splitlines() or [""]:
+            est_lines += max(1, (len(para) + 23) // 24)
+        return max(24, est_lines * 22 + 16)
 
     def _set_draft_label_text(self, label: Any, text: str) -> None:
         if label is None:
@@ -564,15 +600,21 @@ class ProstheticPanel:
         self._configure_draft_label(label)
         if hasattr(label, "setMinimumHeight") and callable(label.setMinimumHeight):
             if clean.strip():
-                est_lines = 0
-                for para in clean.splitlines() or [""]:
-                    est_lines += max(1, (len(para) + 35) // 36)
-                label.setMinimumHeight(max(24, est_lines * 19 + 10))
+                label.setMinimumHeight(self._measure_draft_label_height(label, clean))
             else:
                 label.setMinimumHeight(0)
         if hasattr(label, "updateGeometry") and callable(label.updateGeometry):
             label.updateGeometry()
-        for owner in (getattr(self, "draft_box", None), getattr(self, "widget", None)):
+        draft_box = getattr(self, "draft_box", None)
+        if draft_box is not None:
+            if hasattr(draft_box, "updateGeometry") and callable(draft_box.updateGeometry):
+                draft_box.updateGeometry()
+            if hasattr(draft_box, "adjustSize") and callable(draft_box.adjustSize):
+                try:
+                    draft_box.adjustSize()
+                except (RuntimeError, TypeError, ValueError) as exc:
+                    _LOGGER.debug("ProstheticPanel: draft_box.adjustSize skipped (%s)", type(exc).__name__)
+        for owner in (draft_box, getattr(self, "widget", None)):
             lay_fn = getattr(owner, "layout", None) if owner is not None else None
             lay = lay_fn() if callable(lay_fn) else None
             if lay is not None and callable(getattr(lay, "activate", None)):
@@ -580,6 +622,24 @@ class ProstheticPanel:
                     lay.activate()
                 except (RuntimeError, TypeError, ValueError) as exc:
                     _LOGGER.debug("ProstheticPanel: draft layout.activate skipped (%s)", type(exc).__name__)
+        seen: set[int] = set()
+        cur = draft_box if draft_box is not None else getattr(self, "widget", None)
+        for _ in range(24):
+            if cur is None or id(cur) in seen:
+                break
+            seen.add(id(cur))
+            if hasattr(cur, "updateGeometry") and callable(cur.updateGeometry):
+                try:
+                    cur.updateGeometry()
+                except (RuntimeError, TypeError, ValueError):
+                    break
+            parent_fn = getattr(cur, "parentWidget", None)
+            if not callable(parent_fn):
+                break
+            try:
+                cur = parent_fn()
+            except (RuntimeError, TypeError, ValueError):
+                break
 
     def _build_drafts(self, layout):
         import ctk
@@ -633,9 +693,27 @@ class ProstheticPanel:
             spin.connect("valueChanged(double)", self._drop_crown)
         self.wall_spin = self._spin(0., 10., 0.1, 0.)
         self.wall_spin.connect("valueChanged(double)", self._drop_print)
-        wall_form = qt.QFormLayout()
-        wall_form.addRow("Thành mẫu in (bắt buộc)", self.wall_spin)
-        draft_vbox.addLayout(wall_form)
+        if hasattr(draft_vbox, "addSpacing") and callable(draft_vbox.addSpacing):
+            draft_vbox.addSpacing(10)
+        if hasattr(qt, "QWidget") and callable(qt.QWidget):
+            self.wall_row_widget = qt.QWidget()
+            sp_cls = getattr(qt, "QSizePolicy", None)
+            if sp_cls is not None and hasattr(self.wall_row_widget, "setSizePolicy") and callable(self.wall_row_widget.setSizePolicy):
+                h_pol = getattr(sp_cls, "Preferred", None)
+                v_pol = getattr(sp_cls, "Fixed", None)
+                if h_pol is not None and v_pol is not None:
+                    self.wall_row_widget.setSizePolicy(h_pol, v_pol)
+            if hasattr(self.wall_row_widget, "setMinimumHeight") and callable(self.wall_row_widget.setMinimumHeight):
+                self.wall_row_widget.setMinimumHeight(34)
+            wall_form = qt.QFormLayout(self.wall_row_widget)
+            if hasattr(wall_form, "setContentsMargins") and callable(wall_form.setContentsMargins):
+                wall_form.setContentsMargins(0, 2, 0, 2)
+            wall_form.addRow("Thành mẫu in (bắt buộc)", self.wall_spin)
+            draft_vbox.addWidget(self.wall_row_widget)
+        else:
+            wall_form = qt.QFormLayout()
+            wall_form.addRow("Thành mẫu in (bắt buộc)", self.wall_spin)
+            draft_vbox.addLayout(wall_form)
         self.print_btn = qt.QPushButton("Làm rỗng mẫu in && QC")
         if hasattr(self.print_btn, "setMinimumHeight") and callable(self.print_btn.setMinimumHeight):
             self.print_btn.setMinimumHeight(28)

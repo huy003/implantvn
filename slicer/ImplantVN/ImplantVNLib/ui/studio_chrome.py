@@ -931,7 +931,7 @@ QLabel#dibixBrandLabel {{
     border-radius: 5px;
     font-weight: bold;
     font-size: 13px;
-    padding: 4px 10px;
+    padding: 2px 9px;
 }}
 QLabel#dibixCaseStatus {{
     color: {p['text_primary']};
@@ -940,7 +940,7 @@ QLabel#dibixCaseStatus {{
     border-radius: 5px;
     font-weight: 600;
     font-size: 11px;
-    padding: 4px 9px;
+    padding: 2px 8px;
 }}
 QLabel#dibixResearchBadge {{
     color: {p['badge_text']};
@@ -949,15 +949,15 @@ QLabel#dibixResearchBadge {{
     border-radius: 5px;
     font-weight: bold;
     font-size: 11px;
-    padding: 4px 9px;
+    padding: 2px 8px;
 }}
 QPushButton#dibixLayoutBtn {{
     color: {p['text_secondary']};
     background-color: {p['bg_elevated']};
     border: 1px solid {p['border']};
     border-radius: 4px;
-    padding: 4px 10px;
-    min-height: 26px;
+    padding: 2px 8px;
+    min-height: 22px;
     font-weight: 600;
     font-size: 11px;
 }}
@@ -976,8 +976,8 @@ QPushButton#dibixActionBtn, QPushButton#dibixModeToggle {{
     background-color: {p['bg_elevated']};
     border: 1px solid {p['border']};
     border-radius: 4px;
-    padding: 4px 10px;
-    min-height: 26px;
+    padding: 2px 8px;
+    min-height: 22px;
     font-weight: 600;
     font-size: 11px;
 }}
@@ -995,8 +995,8 @@ QPushButton#dibixAppBtn {{
     background-color: {p['bg_input']};
     border: 1px solid {p['border']};
     border-radius: 4px;
-    padding: 4px 8px;
-    min-height: 26px;
+    padding: 2px 7px;
+    min-height: 22px;
     font-weight: 600;
     font-size: 11px;
 }}
@@ -1015,8 +1015,8 @@ QPushButton#dibixPdfBtn {{
     background-color: {p['accent_active']};
     border: 1px solid {p['border_focus']};
     border-radius: 4px;
-    padding: 4px 10px;
-    min-height: 26px;
+    padding: 2px 8px;
+    min-height: 22px;
     font-weight: bold;
     font-size: 11px;
 }}
@@ -1124,7 +1124,7 @@ QLabel#dibixFooterHud {{
     border-radius: 4px;
     font-size: 11px;
     font-weight: 600;
-    padding: 1px 8px;
+    padding: 0px 8px;
 }}
 QSplitter::handle {{
     background-color: {p['border']};
@@ -1174,6 +1174,10 @@ QWidget#ImplantVNPanelRoot QDoubleSpinBox {{
     border-radius: 4px;
     padding: 3px 6px;
 }}
+QWidget#ImplantVNPanelRoot QComboBox {{
+    min-height: 26px;
+    padding: 4px 8px;
+}}
 QWidget#ImplantVNPanelRoot QComboBox QAbstractItemView {{
     background-color: {p['bg_elevated']};
     color: {p['text_primary']};
@@ -1196,6 +1200,18 @@ QWidget#ImplantVNPanelRoot QTabBar::tab:selected {{
 }}
 QWidget#ImplantVNPanelRoot QCheckBox {{
     color: {p['text_primary']};
+    spacing: 6px;
+}}
+QWidget#ImplantVNPanelRoot QCheckBox::indicator {{
+    width: 15px;
+    height: 15px;
+    border: 1.5px solid #64748b;
+    border-radius: 3px;
+    background: #0f172a;
+}}
+QWidget#ImplantVNPanelRoot QCheckBox::indicator:checked {{
+    border: 1.5px solid #38bdf8;
+    background: #0284c7;
 }}
 """
 
@@ -1242,9 +1258,9 @@ class StudioTopBar:
 
         self.widget = q.QFrame()
         self.widget.setObjectName("DibixStudioTopBar")
-        self.widget.setFixedHeight(44)
+        self.widget.setFixedHeight(38)
         row = q.QHBoxLayout(self.widget)
-        row.setContentsMargins(10, 4, 10, 4)
+        row.setContentsMargins(10, 2, 10, 2)
         row.setSpacing(6)
 
         self.brand_label = q.QLabel(brand.topbar_title)
@@ -1575,9 +1591,9 @@ class StudioFooter:
         q = _require_qt(qt_module)
         self.widget = q.QFrame()
         self.widget.setObjectName("DibixStudioFooter")
-        self.widget.setFixedHeight(26)
+        self.widget.setFixedHeight(22)
         row = q.QHBoxLayout(self.widget)
-        row.setContentsMargins(10, 2, 10, 2)
+        row.setContentsMargins(10, 1, 10, 1)
         row.setSpacing(8)
 
         self.left_label = q.QLabel(f"{brand.footer_title} (Nền tảng: {brand.internal_engine})")

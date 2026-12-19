@@ -943,6 +943,8 @@ class GuideExportPanel:
             else:
                 text = f"Chưa đo vùng lẹm trên IOS đã ghép. {source.get(mode, '')}"
             self.insertion_status.setText(text)
+            if hasattr(self.insertion_status, "setToolTip") and callable(self.insertion_status.setToolTip):
+                self.insertion_status.setToolTip("")
         if hasattr(self, "sleeve_check_status"):
             if missing_ios:
                 self.sleeve_check_status.setText(
@@ -1034,7 +1036,10 @@ class GuideExportPanel:
                 extra += "."
             message = (f"ESTIMATED · Vùng lẹm cần block-out {check.fraction:.3%} "
                        f"({check.undercut_area_mm2:.2f}/{check.region_area_mm2:.2f} mm²), "
-                       f"giới hạn {check.max_fraction:.3%}.{extra}\nLPS ({vector}) · Cần bác sĩ xác nhận.")
+                       f"giới hạn {check.max_fraction:.3%}.{extra}\n"
+                       "Hướng lắp trục máng: đã chọn (di chuột xem vector LPS) · Cần bác sĩ xác nhận.")
+            if hasattr(self.insertion_status, "setToolTip") and callable(self.insertion_status.setToolTip):
+                self.insertion_status.setToolTip(f"Vector hướng lắp LPS (đơn vị): ({vector})")
             if hasattr(self, "sleeve_check_status") and self.last_sleeve_check is not None:
                 self.sleeve_check_status.setText(
                     _humanize_guide_ui_text(format_sleeve_diagnostic(self.last_sleeve_check))
@@ -1045,6 +1050,8 @@ class GuideExportPanel:
                 self.insertion_status.setText(message)
                 self._sync_undercut_heatmap()
         except Exception as exc:
+            if hasattr(self.insertion_status, "setToolTip") and callable(self.insertion_status.setToolTip):
+                self.insertion_status.setToolTip("")
             self._block_insertion(str(exc))
         finally:
             self._input_changed()

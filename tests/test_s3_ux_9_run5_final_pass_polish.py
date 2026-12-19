@@ -307,6 +307,10 @@ class _FakeScrollArea(_FakeWidget):
         self._viewport = _FakeWidget(height=viewport_h)
         self._vbar = _FakeScrollBar(0, max_scroll, 0)
         self.ensure_calls: List[Tuple[Any, ...]] = []
+        self.widget_resizable: Optional[bool] = None
+
+    def setWidgetResizable(self, flag: bool) -> None:
+        self.widget_resizable = bool(flag)
 
     def widget(self) -> _FakeWidget:
         return self._inner
@@ -870,7 +874,7 @@ def test_r2_p1_1_prosthetic_draft_box_uses_vbox_and_dynamic_label_heights(
     )
     panel._set_draft_label_text(lbl, long_collision)
     assert lbl.wordWrap is True
-    assert lbl.size_policy == (fake_qt.QSizePolicy.Preferred, fake_qt.QSizePolicy.Minimum)
+    assert lbl.size_policy == (fake_qt.QSizePolicy.Preferred, fake_qt.QSizePolicy.MinimumExpanding)
     assert "padding: 3px 2px" in lbl.styleSheet
     assert lbl.minimumHeight >= 67
     assert lbl.update_geom_count >= 1
@@ -893,7 +897,7 @@ def test_r2_p1_2_qc_dashboard_prevents_header_stretch_and_diacritics_clipping() 
 
     fake_qt = NS(
         Qt=NS(ScrollBarAsNeeded=1, ScrollBarAlwaysOff=2),
-        QSizePolicy=NS(Ignored=0, Fixed=1, Expanding=2, Preferred=3, Minimum=4, Maximum=5),
+        QSizePolicy=NS(Ignored=0, Fixed=1, Expanding=2, Preferred=3, Minimum=4, Maximum=5, MinimumExpanding=6),
         QWidget=_FakeWidget,
         QFrame=_FakeWidget,
         QScrollArea=_FakeScrollArea,
@@ -919,14 +923,14 @@ def test_r2_p1_2_qc_dashboard_prevents_header_stretch_and_diacritics_clipping() 
         dom_lbl = row["domain_label"]
         st_lbl = row["status_label"]
         frame = row["frame"]
-        assert dom_lbl.minimumHeight >= 24, dk
-        assert st_lbl.minimumHeight >= 24, dk
-        assert "padding: 3px 4px" in dom_lbl.styleSheet, dk
-        assert "padding: 3px 4px" in st_lbl.styleSheet, dk
+        assert dom_lbl.minimumHeight >= 28, dk
+        assert st_lbl.minimumHeight >= 28, dk
+        assert "padding: 4px 2px" in dom_lbl.styleSheet, dk
+        assert "padding: 4px 2px" in st_lbl.styleSheet, dk
         assert "line-height" not in dom_lbl.styleSheet, dk
-        assert dom_lbl.size_policy == (fake_qt.QSizePolicy.Preferred, fake_qt.QSizePolicy.Minimum), dk
-        assert st_lbl.size_policy == (fake_qt.QSizePolicy.Preferred, fake_qt.QSizePolicy.Minimum), dk
-        assert frame.layout().margins == (8, 6, 8, 6), dk
+        assert dom_lbl.size_policy == (fake_qt.QSizePolicy.Preferred, fake_qt.QSizePolicy.MinimumExpanding), dk
+        assert st_lbl.size_policy == (fake_qt.QSizePolicy.Preferred, fake_qt.QSizePolicy.MinimumExpanding), dk
+        assert frame.layout().margins == (10, 8, 10, 8), dk
         assert dom_lbl.update_geom_count >= 1
         assert st_lbl.update_geom_count >= 1
 
@@ -964,3 +968,387 @@ def test_r2_p2_3_doctor_qa_shot04_scrolls_to_gv_profile_readout() -> None:
     qa_src = (_ROOT / "scripts" / "doctor_qa_e2e.py").read_text(encoding="utf-8")
     assert 'self._scroll_widget_into_view(getattr(rmp, "profile", None) or getattr(rmp, "profile_button", None))' in qa_src
     assert 'self._scroll_widget_into_view(getattr(rmp, "profile_button", None) or getattr(rmp, "mpr_status", None))' not in qa_src
+
+
+# ---------------------------------------------------------------------------
+# R3 (Doctor-QA Run #7 -> Official PASS): 2 P1 + 4 P2 surgical polish tests
+# ---------------------------------------------------------------------------
+class _FakeFontMetrics:
+    calls: List[Tuple[int, int, int, str]] = []
+
+    def __init__(self, _font: Any) -> None:
+        pass
+
+    def boundingRect(self, _x: int, _y: int, w: int, h: int, flags: int, text: str) -> Any:  # noqa: N802
+        self.__class__.calls.append((w, h, flags, text))
+        chars_per_line = max(12, w // 9)
+        lines = 0
+        for para in str(text).splitlines() or [""]:
+            lines += max(1, (len(para) + chars_per_line - 1) // chars_per_line)
+        return NS(height=lambda _lh=lines * 18: _lh)
+
+
+def test_r3_p1_1_ci_ratio_label_width_aware_height_and_wall_form_spacing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ImplantVNLib.ui import prosthetic_panel as pp
+
+    _FakeFontMetrics.calls.clear()
+    fake_qt = NS(
+        Qt=NS(TextWordWrap=0x1000),
+        QFontMetrics=_FakeFontMetrics,
+        QSizePolicy=NS(Fixed=1, Preferred=3, Minimum=4, MinimumExpanding=5),
+    )
+    monkeypatch.setattr(pp, "qt", fake_qt)
+
+    panel = object.__new__(pp.ProstheticPanel)
+    ancestor = _FakeWidget()
+    box = _FakeWidget(ancestor)
+    box_lay = _FakeLayout(box)
+    box_adjust_calls: List[int] = []
+    box.adjustSize = lambda: box_adjust_calls.append(1)  # type: ignore[attr-defined]
+    lbl = _FakeWidget(box)
+    lbl.width = 0  # Unshown widget must assume <= 235 px inner width
+    lbl.font = lambda: "fake-font"  # type: ignore[attr-defined]
+    panel.draft_box = box
+    panel.widget = box
+
+    ci_text = (
+        "QC tỷ lệ mão–implant (C-I): PASS · ESTIMATED (C-I 0.80)\n"
+        "Giả định chưa đo: tiêu xương mào 0.0 mm (ngang platform), lực nhai dọc trục, "
+        "chưa tính chiều cao trụ phục hình (abutment) và mô mềm."
+    )
+    panel._set_draft_label_text(lbl, ci_text)
+    assert _FakeFontMetrics.calls
+    measured_w, _h, wrap_flag, _txt = _FakeFontMetrics.calls[-1]
+    assert 180 <= measured_w <= 235
+    assert wrap_flag == 0x1000
+    expected_lines = sum(
+        max(1, (len(p) + max(12, measured_w // 9) - 1) // max(12, measured_w // 9))
+        for p in ci_text.splitlines()
+    )
+    assert lbl.minimumHeight >= expected_lines * 18 + 14
+    assert lbl.max_height == 16777215
+    assert lbl.size_policy == (fake_qt.QSizePolicy.Preferred, fake_qt.QSizePolicy.MinimumExpanding)
+    assert box_adjust_calls == [1]
+    assert box_lay.activated >= 1
+    assert ancestor.update_geom_count >= 1
+
+    # Shown wide widget clamps avail_w <= 250 px
+    _FakeFontMetrics.calls.clear()
+    lbl.width = 420
+    panel._set_draft_label_text(lbl, ci_text)
+    assert _FakeFontMetrics.calls[-1][0] == 250
+
+    # Headless fallback (no QFontMetrics): conservative 24 chars/line * 22 px + 16 px
+    monkeypatch.setattr(pp, "qt", NS(QSizePolicy=fake_qt.QSizePolicy))
+    panel._set_draft_label_text(lbl, ci_text)
+    fb_lines = sum(max(1, (len(p) + 23) // 24) for p in ci_text.splitlines())
+    assert lbl.minimumHeight == fb_lines * 22 + 16
+
+    # Wall form container spacing & fixed height guard
+    src = (_EXT / "ImplantVNLib" / "ui" / "prosthetic_panel.py").read_text(encoding="utf-8")
+    assert "draft_vbox.addSpacing(10)" in src
+    assert "self.wall_row_widget.setMinimumHeight(34)" in src
+    assert "wall_form.addRow(\"Thành mẫu in (bắt buộc)\", self.wall_spin)" in src
+
+
+def test_r3_p1_2_qc_dashboard_compact_cards_dynamic_vietnamese_diacritics() -> None:
+    from ImplantVNLib.ui import case_qc_dashboard as qcd
+
+    _FakeFontMetrics.calls.clear()
+    fake_qt = NS(
+        Qt=NS(ScrollBarAsNeeded=1, ScrollBarAlwaysOff=2, TextWordWrap=0x1000),
+        QFontMetrics=_FakeFontMetrics,
+        QSizePolicy=NS(Ignored=0, Fixed=1, Expanding=2, Preferred=3, Minimum=4, Maximum=5, MinimumExpanding=6),
+        QWidget=_FakeWidget,
+        QFrame=_FakeWidget,
+        QScrollArea=_FakeScrollArea,
+        QLabel=_FakeWidget,
+        QPushButton=_FakeWidget,
+        QHBoxLayout=_FakeLayout,
+        QVBoxLayout=_FakeLayout,
+    )
+    dash = qcd.StudioCaseQcDashboard(
+        qt_module=fake_qt,
+        max_height=280,
+        compact=True,
+        use_inner_scroll=True,
+    )
+    for row in dash.card_rows.values():
+        row["domain_label"].font = lambda: "fake-font"
+        row["status_label"].font = lambda: "fake-font"
+        row["domain_label"].width = 0
+        row["status_label"].width = 0
+
+    state = qcd.build_case_qc_dashboard_state(None)
+    _FakeFontMetrics.calls.clear()
+    dash.apply_state(state)
+    assert dash.cards_scroll.widget_resizable is True
+    assert dash.cards_container.size_policy == (
+        fake_qt.QSizePolicy.Preferred,
+        fake_qt.QSizePolicy.MinimumExpanding,
+    )
+    seen_widths = {call[0] for call in _FakeFontMetrics.calls}
+    assert 240 in seen_widths and 220 in seen_widths
+    for card in state.cards:
+        row = dash.card_rows[card.domain_key]
+        dom_lbl = row["domain_label"]
+        st_lbl = row["status_label"]
+        assert dom_lbl.max_height == 16777215
+        assert st_lbl.max_height == 16777215
+        assert dom_lbl.minimumHeight >= 32
+        assert st_lbl.minimumHeight >= 32
+        assert dom_lbl.size_policy == (fake_qt.QSizePolicy.Preferred, fake_qt.QSizePolicy.MinimumExpanding)
+        assert st_lbl.size_policy == (fake_qt.QSizePolicy.Preferred, fake_qt.QSizePolicy.MinimumExpanding)
+        assert row["frame"].size_policy == (fake_qt.QSizePolicy.Preferred, fake_qt.QSizePolicy.MinimumExpanding)
+        assert row["frame"].layout().spacing == 6
+
+    # Headless fallback without QFontMetrics uses conservative 22 chars/line * 22 px + 16 px
+    fake_qt_no_fm = NS(
+        Qt=NS(ScrollBarAsNeeded=1, ScrollBarAlwaysOff=2),
+        QSizePolicy=fake_qt.QSizePolicy,
+        QWidget=_FakeWidget,
+        QFrame=_FakeWidget,
+        QScrollArea=_FakeScrollArea,
+        QLabel=_FakeWidget,
+        QPushButton=_FakeWidget,
+        QHBoxLayout=_FakeLayout,
+        QVBoxLayout=_FakeLayout,
+    )
+    dash_fb = qcd.StudioCaseQcDashboard(qt_module=fake_qt_no_fm, max_height=None, compact=True, use_inner_scroll=False)
+    for card in state.cards:
+        st_text = f"[{qcd._STATUS_BADGE_VI[card.status]}] {card.reason_summary_vi}"
+        fb_lines = sum(max(1, (len(p) + 21) // 22) for p in st_text.splitlines())
+        assert dash_fb.card_rows[card.domain_key]["status_label"].minimumHeight == max(28, fb_lines * 22 + 16)
+
+
+def test_r3_p2_1_studio_chrome_qss_and_lean_topbar_footer() -> None:
+    from ImplantVNLib.ui import studio_chrome as sc
+
+    qss = sc.build_studio_qss(sc.DEFAULT_BRAND)
+    assert "QWidget#ImplantVNPanelRoot QComboBox {" in qss
+    assert "min-height: 26px;" in qss
+    assert "padding: 4px 8px;" in qss
+    assert "QWidget#ImplantVNPanelRoot QCheckBox::indicator {" in qss
+    assert "width: 15px;" in qss
+    assert "border: 1.5px solid #64748b;" in qss
+    assert "background: #0f172a;" in qss
+    assert "QWidget#ImplantVNPanelRoot QCheckBox::indicator:checked {" in qss
+    assert "border: 1.5px solid #38bdf8;" in qss
+    assert "background: #0284c7;" in qss
+
+    fixed_heights: List[int] = []
+
+    class _TrackedFrame(_FakeWidget):
+        def setFixedHeight(self, h: int) -> None:
+            fixed_heights.append(int(h))
+
+    class _TrackedBtn(_FakeWidget):
+        def setCheckable(self, _flag: bool) -> None:
+            pass
+
+        def setChecked(self, _flag: bool) -> None:
+            pass
+
+    fake_qt = NS(
+        QFrame=_TrackedFrame,
+        QLabel=_FakeWidget,
+        QPushButton=_TrackedBtn,
+        QHBoxLayout=_FakeLayout,
+    )
+    sc.StudioTopBar(qt_module=fake_qt)
+    sc.StudioFooter(qt_module=fake_qt)
+    assert fixed_heights == [38, 22]
+
+
+def test_r3_p2_2_sinus_short_fiducial_labels_and_text_scale(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ImplantVNLib.ui import sinus_panel as sp
+
+    assert sp.SINUS_POINT_LABELS_VI["seed"] == "ImplantVN • Hạt giống xoang"
+    assert sp.SINUS_POINT_LABELS_VI["site"] == "ImplantVN • Điểm mào xương"
+    assert sp.SINUS_POINT_TEXT_SCALE == pytest.approx(2.4)
+
+    class _FakeDisp:
+        def __init__(self) -> None:
+            self.text_scales: List[float] = []
+            self.tp = NS(GetFontFamily=lambda: 4, SetFontFamily=lambda _v: None, SetFontFile=lambda _f: None)
+
+        def GetTextProperty(self) -> Any:  # noqa: N802
+            return self.tp
+
+        def SetTextScale(self, v: float) -> None:  # noqa: N802
+            self.text_scales.append(float(v))
+
+        def Modified(self) -> None:  # noqa: N802
+            pass
+
+    class _FakeMarkups:
+        PointAddedEvent = "PointAddedEvent"
+        PointModifiedEvent = "PointModifiedEvent"
+        PointRemovedEvent = "PointRemovedEvent"
+        TransformModifiedEvent = "TransformModifiedEvent"
+
+        def __init__(self, name: str, label0: str) -> None:
+            self._name = name
+            self._labels = [label0]
+            self.fmt: Optional[str] = None
+            self.disp = _FakeDisp()
+            self.observers: dict[str, List[Callable[..., Any]]] = {}
+
+        def GetName(self) -> str:  # noqa: N802
+            return self._name
+
+        def SetName(self, n: str) -> None:  # noqa: N802
+            self._name = n
+
+        def GetDisplayNode(self) -> _FakeDisp:  # noqa: N802
+            return self.disp
+
+        def SetControlPointLabelFormat(self, fmt: str) -> None:  # noqa: N802
+            self.fmt = fmt
+
+        def GetNumberOfControlPoints(self) -> int:  # noqa: N802
+            return len(self._labels)
+
+        def GetNthControlPointLabel(self, idx: int) -> str:  # noqa: N802
+            return self._labels[idx]
+
+        def SetNthControlPointLabel(self, idx: int, label: str) -> None:  # noqa: N802
+            self._labels[idx] = label
+            for cb in list(self.observers.get(self.PointModifiedEvent, [])):
+                cb()
+
+        def AddObserver(self, evt: str, cb: Callable[..., Any]) -> int:  # noqa: N802
+            self.observers.setdefault(evt, []).append(cb)
+            return len(self.observers[evt])
+
+    monkeypatch.setattr(sp, "apply_vtk_vietnamese_font", lambda _dn, font_path=None: True)
+    seed = _FakeMarkups("ImplantVN • Hạt giống xoang", "ImplantVN • Hạt giống xoang-1")
+    site = _FakeMarkups("ImplantVN • Điểm mào xương", "ImplantVN • Điểm mào xương-1")
+    assert sp.ensure_sinus_point_label_and_font(seed, "seed") is True
+    assert seed.disp.text_scales == [2.4]
+    assert seed.GetName() == "ImplantVN • Hạt giống xoang"
+
+    assert sp.shorten_sinus_control_point_labels(seed, "seed", font_ok=True) is True
+    assert sp.shorten_sinus_control_point_labels(site, "site", font_ok=True) is True
+    assert seed.GetNthControlPointLabel(0) == "Xoang-1"
+    assert site.GetNthControlPointLabel(0) == "Mào-1"
+    assert seed.fmt == "Xoang-%d"
+    assert site.fmt == "Mào-%d"
+    assert seed.GetName() == "ImplantVN • Hạt giống xoang"
+    assert site.GetName() == "ImplantVN • Điểm mào xương"
+
+    # Observer shortens newly added label without triggering recursive invalidation
+    site2 = _FakeMarkups("ImplantVN • Điểm mào xương", "ImplantVN • Điểm mào xương-1")
+    inv_calls: List[int] = []
+    panel = object.__new__(sp.SinusPanel)
+    panel._observers = []
+    panel._points = {"site": site2}
+    panel._invalidate = lambda *_a, **_kw: inv_calls.append(1)
+    panel._watch_point(site2, kind="site")
+    for cb in site2.observers[site2.PointAddedEvent]:
+        cb()
+    assert site2.GetNthControlPointLabel(0) == "Mào-1"
+    assert inv_calls == [1]
+
+
+def test_r3_p2_3_papilla_bullets_dedup_and_guide_insertion_tooltip() -> None:
+    from concurrent.futures import Future
+
+    from ImplantVNLib.ui import guide_export_panel as gep
+    from ImplantVNLib.ui import multi_implant_panel as mip
+
+    raw = (
+        "QC mào xương và gai nướu liên trụ: PASS · ESTIMATED · draft_ai · nguồn bsr_observed · cần bác sĩ xác nhận\n"
+        "Độ chìm bệ: [0.00..0.50] mm · Khoảng cách mào liên trụ nhỏ nhất: 3.20 mm · Vách xương mặt ngoài nhỏ nhất: 2.10 mm\n"
+        "Giả định và giới hạn: trụ ngang xương (bone_level) kết nối ngang mặt bệ (độ lùi chuyển bệ 0.0 mm); "
+        "chưa đo răng tự nhiên kế cận."
+    )
+    formatted = mip._format_papilla_label_vi(raw)
+    assert "trụ ngang xương (ngang xương)" not in formatted
+    assert "trụ ngang xương kết nối ngang mặt bệ" in formatted
+    assert formatted.startswith("QC mào xương và gai nướu liên trụ: PASS")
+    assert "\n• Độ chìm bệ: [0.00..0.50] mm" in formatted
+    assert "\nGiả định:\n• trụ ngang xương" in formatted
+    assert "\n• chưa đo răng tự nhiên kế cận" in formatted
+    assert mip._format_papilla_label_vi("QC gai nướu: PASS") == "QC gai nướu: PASS"
+
+    # GuideExportPanel moves 5-decimal LPS vector into tooltip while keeping clean Vietnamese text
+    panel = object.__new__(gep.GuideExportPanel)
+    panel._insertion_timer = NS(stop=lambda: None)
+    panel._clear_insertion_busy_status = lambda: None
+    panel._revision = 1
+    panel._export_key = lambda: ("k", 1)
+    panel._sync_undercut_heatmap = lambda: None
+    panel._input_changed = lambda: None
+    panel._clear_undercut_heatmap = lambda: None
+    panel._reset = lambda: None
+    panel.insertion_status = _FakeWidget()
+    fut: Future = Future()
+    check = NS(
+        passed=True,
+        fraction=0.012,
+        undercut_area_mm2=1.25,
+        region_area_mm2=100.0,
+        max_fraction=0.05,
+        direction=(-0.02436, 0.37393, -0.92714),
+    )
+    fut.set_result(NS(check=check, sleeve_diagnostic=None, undercut_scalars=None))
+    panel._insertion_job = (fut, 1, ("k", 1))
+    panel._finish_insertion()
+    assert "Hướng lắp trục máng: đã chọn (di chuột xem vector LPS)" in panel.insertion_status.text
+    assert "-0.02436" not in panel.insertion_status.text
+    assert "LPS (đơn vị): (-0.02436, 0.37393, -0.92714)" in panel.insertion_status.toolTip
+
+
+def test_r3_p2_4_shell_sync_busy_wait_cursor_refcount(monkeypatch: pytest.MonkeyPatch) -> None:
+    from ImplantVNLib.ui import main_shell as ms
+
+    events: List[Any] = []
+    fake_qt = NS(
+        Qt=NS(WaitCursor=9),
+        QApplication=NS(
+            setOverrideCursor=lambda c: events.append(("set_cursor", c)),
+            restoreOverrideCursor=lambda: events.append(("restore_cursor", None)),
+            processEvents=lambda *_a: events.append(("process_events", None)),
+        ),
+    )
+    monkeypatch.setattr(ms, "qt", fake_qt)
+
+    shell = object.__new__(ms.ImplantVNShellView)
+    shell._loading = False
+    shell._closing = False
+    shell._busy_depth = 0
+    shell._sync_busy_depth = 0
+    shell._busy_progress = NS(setVisible=lambda flag: events.append(("busy_bar", bool(flag))))
+    shell.session = NS(is_real_case=lambda: False, demo_bundle=object(), layers=NS(mode="clinician"), gate=NS(is_intake_blocked=False), current_step=7)
+    shell.decision_panel = NS(clear=lambda: None, context=None)
+    shell.guide_export_panel = NS(refresh=lambda: events.append(("refresh", None)))
+    shell.request_refresh = lambda: events.append(("req_refresh", None))
+    shell.chairside = NS(open_drill_protocol=lambda: (_ for _ in ()).throw(RuntimeError("boom")))
+
+    shell._on_pose_change()
+    assert ("busy_bar", True) in events
+    assert ("set_cursor", 9) in events
+    assert ("restore_cursor", None) in events
+    assert ("busy_bar", False) in events
+    assert ("process_events", None) not in events
+    assert shell._sync_busy_depth == 0
+
+    events.clear()
+    with pytest.raises(RuntimeError, match="boom"):
+        shell.open_drill_protocol()
+    assert ("set_cursor", 9) in events
+    assert ("restore_cursor", None) in events
+    assert ("busy_bar", False) in events
+    assert shell._sync_busy_depth == 0
+
+    # Active outer _busy_depth prevents hiding _busy_progress prematurely
+    events.clear()
+    shell._busy_depth = 1
+    shell._on_pose_change()
+    assert ("restore_cursor", None) in events
+    assert ("busy_bar", False) not in events

@@ -420,6 +420,10 @@ def _format_clinician_vi_text(text: str) -> str:
             out = out.replace(code, desc)
     for raw_tok, vi_tok in _TOKEN_VI_MAP:
         out = out.replace(raw_tok, vi_tok)
+    out = out.replace("trụ ngang xương (ngang xương)", "trụ ngang xương")
+    out = out.replace("trụ ngang nướu (ngang nướu)", "trụ ngang nướu")
+    out = out.replace("ngang xương (ngang xương)", "ngang xương")
+    out = out.replace("ngang nướu (ngang nướu)", "ngang nướu")
     for metric_tok, metric_vi in (
         ("A_min ", "Tiết diện nhỏ nhất "),
         ("Z_min ", "Mô-men kháng uốn nhỏ nhất "),
@@ -428,6 +432,29 @@ def _format_clinician_vi_text(text: str) -> str:
         if metric_tok in out:
             out = out.replace(metric_tok, metric_vi)
     return out
+
+
+def _format_papilla_label_vi(text: str) -> str:
+    """Format multi-line papilla/platform QC text into scannable bulleted Vietnamese sections."""
+    clean = _format_clinician_vi_text(text)
+    lines = [ln.strip() for ln in clean.splitlines() if ln.strip()]
+    if len(lines) <= 1:
+        return clean
+    out: List[str] = [lines[0]]
+    for ln in lines[1:]:
+        if ln.startswith("Giả định và giới hạn:"):
+            body = ln[len("Giả định và giới hạn:"):].strip().rstrip(".")
+            out.append("Giả định:")
+            items = [part.strip() for part in body.split(";") if part.strip()]
+            for item in items:
+                out.append(f"• {item}")
+        elif " · " in ln:
+            parts = [part.strip() for part in ln.split(" · ") if part.strip()]
+            for part in parts:
+                out.append(f"• {part}")
+        else:
+            out.append(f"• {ln}")
+    return "\n".join(out)
 
 
 def _to_plain_json_value(value: Any, *, depth: int = 0) -> Any:
@@ -1637,7 +1664,7 @@ class MultiImplantPanel:
         bundle = getattr(self, "papilla_qc_bundle", None)
         err = getattr(self, "papilla_qc_error", None)
         if bundle is not None:
-            pap_text = _format_clinician_vi_text(papilla_step.format_papilla_platform_qc_status(bundle))
+            pap_text = _format_papilla_label_vi(papilla_step.format_papilla_platform_qc_status(bundle))
             raw_status = bundle.get("status") if isinstance(bundle, dict) else None
             pap_status = raw_status if raw_status in ("PASS", "FAIL", "UNKNOWN") else "UNKNOWN"
         elif err is not None:
@@ -1817,7 +1844,7 @@ class MultiImplantPanel:
                 case_tag="step7_multi_implant",
                 review_graph=rg_clean,
             )
-            pap_text = _format_clinician_vi_text(papilla_step.format_papilla_platform_qc_status(bundle))
+            pap_text = _format_papilla_label_vi(papilla_step.format_papilla_platform_qc_status(bundle))
             self.papilla_qc_bundle = bundle
             self.papilla_qc_error = None
         except Exception:
