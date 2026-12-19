@@ -75,6 +75,25 @@ MAX_DIRECT_VOXELS = 20_000_000
 RESAMPLE_SPACING_MM = 0.4
 
 
+_EXACT_BLOCK_FACTORS = (1, 2, 4)
+_EXACT_INT_DOWNSAMPLE_DTYPES = (np.dtype(np.int8), np.dtype(np.uint8), np.dtype(np.int16), np.dtype(np.uint16))
+
+
+def _exact_repeat_factors(src_shape: Tuple[int, ...], dst_shape: Tuple[int, ...]) -> Optional[Tuple[int, ...]]:
+    """Return power-of-2 integer upsample factors in ``(1, 2, 4)`` when exact, else ``None``."""
+    if len(src_shape) != len(dst_shape):
+        return None
+    factors = []
+    for n, o in zip(src_shape, dst_shape):
+        if n <= 0 or o < n or o % n != 0:
+            return None
+        k = o // n
+        if k not in _EXACT_BLOCK_FACTORS:
+            return None
+        factors.append(k)
+    return tuple(factors)
+
+
 def _downsample_volume(vol: Any, target_mm: float):
     from scipy import ndimage
     from ivn.geom.dicom_io import Volume
@@ -82,8 +101,24 @@ def _downsample_volume(vol: Any, target_mm: float):
     shape = vol.data.shape
     sp_kji = (float(vol.spacing[2]), float(vol.spacing[1]), float(vol.spacing[0]))
     new_shape = tuple(max(2, int(round(n * s / target_mm))) for n, s in zip(shape, sp_kji))
-    data = ndimage.zoom(vol.data, [m / n for m, n in zip(new_shape, shape)],
-                        output=np.float32, order=1, grid_mode=True, mode="nearest")
+    raw_data = np.asarray(vol.data)
+    if (
+        raw_data.ndim == 3
+        and raw_data.dtype in _EXACT_INT_DOWNSAMPLE_DTYPES
+        and all(n % 2 == 0 and n // 2 == m for n, m in zip(shape, new_shape))
+    ):
+        # Exact IEEE-754 proof: sum of 8 int16/uint16 values <= 8*65535 < 2^19,
+        # and * 0.125 is exact (2^-3), so float32 equals SciPy float64 trilinear zoom bit-for-bit.
+        data = raw_data[0::2, 0::2, 0::2].astype(np.float32, copy=True)
+        for dz in (0, 1):
+            for dy in (0, 1):
+                for dx in (0, 1):
+                    if dz or dy or dx:
+                        data += raw_data[dz::2, dy::2, dx::2]
+        data *= np.float32(0.125)
+    else:
+        data = ndimage.zoom(raw_data, [m / n for m, n in zip(new_shape, shape)],
+                            output=np.float32, order=1, grid_mode=True, mode="nearest")
     aff = np.array(vol.affine, float)
     new_aff = aff.copy()
     # grid_mode=True: mép voxel căn nhau -> bước mới = bước cũ x f, gốc dịch (f-1)/2 voxel cũ
@@ -97,14 +132,82 @@ def _downsample_volume(vol: Any, target_mm: float):
     return nv, shape
 
 
+def _normalize_target_shape(shape_orig: Any) -> Tuple[int, ...]:
+    raw = tuple(shape_orig)
+    if any(isinstance(x, (bool, np.bool_)) or not isinstance(x, (int, np.integer)) for x in raw):
+        raise SegmentationUnavailable(f"Kích thước đích phóng lại mask không hợp lệ: {raw!r}")
+    return tuple(int(x) for x in raw)
+
+
+def _canonical_bool_array(mask: np.ndarray) -> np.ndarray:
+    mask_b = np.asarray(mask, dtype=bool)
+    if mask_b.size > 0 and int(mask_b.view(np.uint8).max()) > 1:
+        return mask_b.view(np.uint8) != 0
+    return mask_b
+
+
 def _upsample_mask(mask: np.ndarray, shape_orig) -> np.ndarray:
+    mask_b = _canonical_bool_array(mask)
+    target = _normalize_target_shape(shape_orig)
+    factors = _exact_repeat_factors(mask_b.shape, target)
+    if factors is not None:
+        out = mask_b.copy() if all(k == 1 for k in factors) else mask_b
+        for axis, k in enumerate(factors):
+            if k > 1:
+                out = np.repeat(out, k, axis=axis)
+        return out
     from scipy import ndimage
 
-    out = ndimage.zoom(mask.astype(np.uint8), [o / n for o, n in zip(shape_orig, mask.shape)],
+    if mask_b.ndim == 3 and len(target) == 3 and all(n > 0 and o > 0 for n, o in zip(mask_b.shape, target)):
+        # Separable nearest-neighbor zoom using SciPy's exact 1D index mapping per axis.
+        idxs = [
+            ndimage.zoom(np.arange(n, dtype=np.intp), o / n, order=0, grid_mode=True, mode="nearest")
+            for n, o in zip(mask_b.shape, target)
+        ]
+        got_shape = tuple(len(ax) for ax in idxs)
+        if got_shape != target:
+            raise SegmentationUnavailable(f"Phóng lại mask sai kích thước {got_shape} != {target}")
+        out_u8 = np.ascontiguousarray(mask_b, dtype=bool).view(np.uint8)
+        for axis in (2, 1, 0):
+            out_u8 = np.take(out_u8, idxs[axis], axis=axis)
+        return out_u8.view(np.bool_)
+
+    out = ndimage.zoom(mask_b.astype(np.uint8), [o / n for o, n in zip(target, mask_b.shape)],
                        order=0, grid_mode=True, mode="nearest")
-    if out.shape != tuple(shape_orig):
-        raise SegmentationUnavailable(f"Phóng lại mask sai kích thước {out.shape} != {tuple(shape_orig)}")
+    if out.shape != target:
+        raise SegmentationUnavailable(f"Phóng lại mask sai kích thước {out.shape} != {target}")
     return out.astype(bool)
+
+
+def _mask_matches_upsampled(mask: np.ndarray, low_res_mask: np.ndarray, shape_orig: Optional[Tuple[int, ...]]) -> bool:
+    """Return True iff *mask* matches nearest-neighbor upsampling of *low_res_mask* without allocating full-res copies."""
+    low_b = _canonical_bool_array(low_res_mask)
+    if shape_orig is None:
+        if mask.shape != low_b.shape:
+            return False
+        if mask.dtype == np.bool_:
+            return bool((mask.view(np.uint8) == low_b.view(np.uint8)).all())
+        return bool(np.array_equal(mask, low_b))
+    target = _normalize_target_shape(shape_orig)
+    if mask.shape != target:
+        return False
+    if mask.dtype != np.bool_:
+        expected = _upsample_mask(low_b, target)
+        return bool(np.array_equal(mask, expected))
+    factors = _exact_repeat_factors(low_b.shape, target)
+    if factors is not None and low_b.ndim == 3 and mask.flags.c_contiguous:
+        n0, n1, n2 = low_b.shape
+        k0, k1, k2 = factors
+        low_u8 = low_b.view(np.uint8)
+        mv_u8 = mask.view(np.uint8).reshape(n0, k0, n1, k1, n2, k2)
+        for d0 in range(k0):
+            for d1 in range(k1):
+                for d2 in range(k2):
+                    if not bool((mv_u8[:, d0, :, d1, :, d2] == low_u8).all()):
+                        return False
+        return True
+    expected = _upsample_mask(low_b, target)
+    return bool((mask.view(np.uint8) == expected.view(np.uint8)).all())
 
 
 class SegmentationUnavailable(RealSampleError):
@@ -414,18 +517,42 @@ def _loads_strict_json(raw: Any, label: str) -> Dict[str, Any]:
     return parsed
 
 
-def _identity(d: Path, man: Dict[str, Any]) -> Dict[str, str]:
+def _sha256_fileobj(fh: Any, *, chunk_bytes: int = 1 << 22) -> str:
+    h = hashlib.sha256()
+    while True:
+        chunk = fh.read(chunk_bytes)
+        if not chunk:
+            break
+        h.update(chunk)
+    return h.hexdigest()
+
+
+def _identity_and_meta(d: Path, man: Dict[str, Any]) -> Tuple[Dict[str, str], Dict[str, Any]]:
     hashes = man.get("sha256")
     if not isinstance(hashes, dict):
         raise RealSampleError("manifest.json thiếu hoặc sai kiểu trường sha256")
-    for name in ("meta.json", "arrays.npz"):
-        if hashes.get(name) != _sha256(d / name):
-            raise RealSampleError(f"Sai sha256 volume ở {name}")
-    info = _loads_strict_json((d / "meta.json").read_text(encoding="utf-8"), "meta.json")
+    meta_bytes = (d / "meta.json").read_bytes()
+    if hashes.get("meta.json") != hashlib.sha256(meta_bytes).hexdigest():
+        raise RealSampleError("Sai sha256 volume ở meta.json")
+    with open(d / "arrays.npz", "rb") as fh:
+        arrays_sha = _sha256_fileobj(fh)
+    if hashes.get("arrays.npz") != arrays_sha:
+        raise RealSampleError("Sai sha256 volume ở arrays.npz")
+    info = _loads_strict_json(meta_bytes, "meta.json")
     if not info.get("case_id") or not info.get("case_key"):
         raise RealSampleError("Thiếu ID ca")
-    return {"case_id": info["case_id"], "case_key": info["case_key"],
-            "volume_sha256": hashes["arrays.npz"], "meta_sha256": hashes["meta.json"]}
+    identity = {
+        "case_id": info["case_id"],
+        "case_key": info["case_key"],
+        "volume_sha256": hashes["arrays.npz"],
+        "meta_sha256": hashes["meta.json"],
+    }
+    return identity, info
+
+
+def _identity(d: Path, man: Dict[str, Any]) -> Dict[str, str]:
+    identity, _ = _identity_and_meta(d, man)
+    return identity
 
 
 def run_real_segmentation(
@@ -584,12 +711,59 @@ def _model_version(meta: Any) -> str:
     return value
 
 
-def _legacy_cache(d: Path, meta: Dict[str, Any]):
+def _load_legacy_volume_bundle(
+    d: Path,
+    man: Dict[str, Any],
+    meta_doc: Dict[str, Any],
+    arrays_fh: Any,
+) -> RealSampleBundle:
+    """Construct a minimal verified ``RealSampleBundle`` from an already-hashed open ``arrays.npz`` handle."""
+    from .real_sample import BUNDLE_FORMAT, CLINIC_DATA_KIND, REAL_DATA_KIND, _CLINIC_KEY
+
+    if man.get("format") != BUNDLE_FORMAT:
+        raise RealSampleError(f"Bundle ca thật: định dạng không hỗ trợ {man.get('format')!r}")
+    clinic = meta_doc.get("data_kind") == CLINIC_DATA_KIND
+    if not clinic and meta_doc.get("data_kind") != REAL_DATA_KIND:
+        raise RealSampleError(f"Bundle ca thật: data_kind không phải {REAL_DATA_KIND}")
+    case_key = meta_doc.get("case_key")
+    if not isinstance(case_key, str) or clinic != bool(_CLINIC_KEY.fullmatch(case_key)):
+        raise RealSampleError("Mã ca không khớp loại dữ liệu.")
+    if clinic:
+        raise RealSampleError("Không xác thực được ID volume cũ")
+    info_block = meta_doc.get("info")
+    if not isinstance(info_block, dict):
+        raise RealSampleError("meta.json thiếu hoặc sai kiểu trường info")
+    arrays_fh.seek(0)
+    with np.load(arrays_fh, allow_pickle=False) as npz:
+        volume_data = npz["volume_data"]
+        volume_affine_lps = npz["volume_affine_lps"]
+    return RealSampleBundle(
+        case_key=case_key,
+        case_id=meta_doc["case_id"],
+        pathway=meta_doc["pathway"],
+        data_kind=meta_doc["data_kind"],
+        disclaimer_vi=meta_doc["disclaimer_vi"],
+        volume_data=volume_data,
+        volume_affine_lps=volume_affine_lps,
+        meshes=[],
+        meta=info_block,
+        locks={},
+        out_dir=d,
+        source_hashes={n: man["sha256"][n] for n in ("arrays.npz", "meta.json")},
+    )
+
+
+def _legacy_cache(
+    d: Path,
+    meta: Dict[str, Any],
+    *,
+    _verified_bundle: Optional[RealSampleBundle] = None,
+):
     """Old exports lack source fields. Validate the case and recompute the cache key first."""
     from ivn.seg_runner import _load_from_cache
 
     model_version = _model_version(meta)
-    bundle = load_real_bundle(d)
+    bundle = _verified_bundle if _verified_bundle is not None else load_real_bundle(d)
     source = bundle.meta.get("dcm_sha256_16")
     if (not source or bundle.case_key != d.name or bundle.case_key not in _SUBDIR or
             bundle.case_id != f"BLUESKY-{_SUBDIR[bundle.case_key].upper()}-{source[:8]}"):
@@ -612,30 +786,69 @@ def load_segmentation(
 ) -> Optional[Dict[str, Any]]:
     check_cancelled(cancel_requested)
     d = Path(bundle_dir)
-    if not (d / "seg.npz").is_file():
+    seg_path = d / "seg.npz"
+    if not os.path.lexists(seg_path):
         return None
+    if _is_symlink_or_junction(seg_path):
+        raise RealSampleError("Từ chối liên kết tượng trưng (symlink/junction) ở seg.npz")
+    if not seg_path.is_file():
+        raise RealSampleError("Tệp bundle không phải tệp thường: seg.npz")
+    for name in ("manifest.json", "meta.json", "arrays.npz", "seg_meta.json"):
+        fpath = d / name
+        if not os.path.lexists(fpath):
+            raise RealSampleError(f"Thiếu tệp bundle: {name}")
+        if _is_symlink_or_junction(fpath):
+            raise RealSampleError(f"Từ chối liên kết tượng trưng (symlink/junction) ở {name}")
+        if not fpath.is_file():
+            raise RealSampleError(f"Tệp bundle không phải tệp thường: {name}")
     man = _loads_strict_json((d / "manifest.json").read_text(encoding="utf-8"), "manifest.json")
-    identity = _identity(d, man)
-    payload = {name: (d / name).read_bytes() for name in SEG_FILES}
-    for name, data in payload.items():
-        if man["sha256"].get(name) != hashlib.sha256(data).hexdigest():
-            raise RealSampleError(f"Phân đoạn ca thật: sai sha256 ở {name}")
-    meta = _loads_strict_json(payload["seg_meta.json"], "seg_meta.json")
-    _model_version(meta)
-    if meta.get("review_status") != "draft_ai":
-        raise RealSampleError("Phân đoạn phải ở trạng thái draft_ai")
-    source_fields = set(identity) | {"mask_sha256", "input_sha256"}
+    hashes = man.get("sha256")
+    if not isinstance(hashes, dict):
+        raise RealSampleError("manifest.json thiếu hoặc sai kiểu trường sha256")
+    meta_bytes = (d / "meta.json").read_bytes()
+    if hashes.get("meta.json") != hashlib.sha256(meta_bytes).hexdigest():
+        raise RealSampleError("Sai sha256 volume ở meta.json")
+    meta_doc = _loads_strict_json(meta_bytes, "meta.json")
+    case_id = meta_doc.get("case_id")
+    case_key = meta_doc.get("case_key")
+    if not isinstance(case_id, str) or not case_id.strip() or not isinstance(case_key, str) or not case_key.strip():
+        raise RealSampleError("Thiếu ID ca")
+    legacy_bundle: Optional[RealSampleBundle] = None
+    is_legacy = False
+    with open(d / "arrays.npz", "rb") as arrays_fh:
+        arrays_sha = _sha256_fileobj(arrays_fh)
+        if hashes.get("arrays.npz") != arrays_sha:
+            raise RealSampleError("Sai sha256 volume ở arrays.npz")
+        identity = {
+            "case_id": case_id,
+            "case_key": case_key,
+            "volume_sha256": hashes["arrays.npz"],
+            "meta_sha256": hashes["meta.json"],
+        }
+        payload = {name: (d / name).read_bytes() for name in SEG_FILES}
+        for name, data in payload.items():
+            if hashes.get(name) != hashlib.sha256(data).hexdigest():
+                raise RealSampleError(f"Phân đoạn ca thật: sai sha256 ở {name}")
+        meta = _loads_strict_json(payload["seg_meta.json"], "seg_meta.json")
+        _model_version(meta)
+        if meta.get("review_status") != "draft_ai":
+            raise RealSampleError("Phân đoạn phải ở trạng thái draft_ai")
+        source_fields = set(identity) | {"mask_sha256", "input_sha256"}
+        if "seg_input_sha256" not in man and source_fields.isdisjoint(meta):
+            # Reuse the already-verified open file descriptor (zero TOCTOU, zero re-hash, skip meshes).
+            legacy_bundle = _load_legacy_volume_bundle(d, man, meta_doc, arrays_fh)
+            is_legacy = True
+        elif (any(meta.get(k) != v for k, v in identity.items())
+              or not meta.get("input_sha256") or meta["input_sha256"] != man.get("seg_input_sha256")
+              or meta.get("mask_sha256") != hashes["seg.npz"]):
+            raise RealSampleError("Phân đoạn sai phiên volume hoặc mask")
     cached = None
-    if "seg_input_sha256" not in man and source_fields.isdisjoint(meta):
-        cached, shape = _legacy_cache(d, meta)
-        meta.update(identity, input_sha256=cached.input_sha256, mask_sha256=man["sha256"]["seg.npz"])
-    elif (any(meta.get(k) != v for k, v in identity.items())
-          or not meta.get("input_sha256") or meta["input_sha256"] != man.get("seg_input_sha256")
-          or meta.get("mask_sha256") != man["sha256"]["seg.npz"]):
-        raise RealSampleError("Phân đoạn sai phiên volume hoặc mask")
+    shape = None
+    if is_legacy:
+        cached, shape = _legacy_cache(d, meta, _verified_bundle=legacy_bundle)
+        meta.update(identity, input_sha256=cached.input_sha256, mask_sha256=hashes["seg.npz"])
     check_cancelled(cancel_requested)
     masks = {}
-    meta_doc = _loads_strict_json((d / "meta.json").read_text(encoding="utf-8"), "meta.json")
     info_block = meta_doc.get("info")
     if not isinstance(info_block, dict):
         raise RealSampleError("meta.json thiếu hoặc sai kiểu trường info")
@@ -659,8 +872,7 @@ def load_segmentation(
                 if name not in cached.labels:
                     raise RealSampleError("Nhãn không có trong cache")
                 data = cached.labels[name].data
-                expected = _upsample_mask(data, shape) if shape is not None else data
-                if not np.array_equal(mask, expected):
+                if not _mask_matches_upsampled(mask, data, shape):
                     raise RealSampleError("Mask cũ khác cache của volume")
             masks[key] = mask
         if not masks or len(masks) != len(npz.files) or (cached is not None and len(masks) != len(cached.labels)):
