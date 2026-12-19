@@ -10,9 +10,12 @@ DoD #9 clean-room wiring backed strictly by ``ivn.clinical_measurements`` in ``C
 """
 from __future__ import annotations
 
+import logging
 import math
 import re
 from typing import Any, Callable, Sequence
+
+_LOGGER = logging.getLogger(__name__)
 
 import numpy as np
 
@@ -74,6 +77,138 @@ def _humanize_mpr_warning(text: str) -> str:
         .replace("(bl_dir_lps)", "")
         .replace("bl_dir_lps", "hướng ngoài–trong")
     )
+
+
+def _qt_int_prop(obj: Any, name: str, default: int = 0) -> int:
+    attr = getattr(obj, name, default)
+    try:
+        return int(attr() if callable(attr) else attr)
+    except (TypeError, ValueError):
+        return int(default)
+
+
+def _qt_is_visible(widget: Any) -> bool:
+    vis = getattr(widget, "visible", None)
+    if vis is None:
+        vis_fn = getattr(widget, "isVisible", None)
+        return bool(vis_fn()) if callable(vis_fn) else True
+    return bool(vis() if callable(vis) else vis)
+
+
+def _reveal_gv_profile_in_scroll_areas(
+    qt_mod: Any,
+    profile_widget: Any,
+    *,
+    bottom_widget: Any = None,
+    extra_bottom_px: int = 12,
+    guard: Callable[[], bool] | None = None,
+) -> None:
+    if profile_widget is None or qt_mod is None:
+        return
+
+    def _reveal() -> None:
+        if guard is not None and not guard():
+            return
+        if not _qt_is_visible(profile_widget):
+            return
+        node = profile_widget
+        seen_lay: set[int] = set()
+        for _ in range(16):
+            if node is None or id(node) in seen_lay:
+                break
+            seen_lay.add(id(node))
+            if callable(getattr(node, "updateGeometry", None)):
+                try:
+                    node.updateGeometry()
+                except (RuntimeError, TypeError, ValueError) as exc:
+                    _LOGGER.debug("ResliceMeasurePanel: updateGeometry skipped (%s)", type(exc).__name__)
+            lay_fn = getattr(node, "layout", None)
+            lay = lay_fn() if callable(lay_fn) else None
+            if lay is not None and callable(getattr(lay, "activate", None)):
+                try:
+                    lay.activate()
+                except (RuntimeError, TypeError, ValueError) as exc:
+                    _LOGGER.debug("ResliceMeasurePanel: layout.activate skipped (%s)", type(exc).__name__)
+            parent_fn = getattr(node, "parentWidget", None)
+            node = parent_fn() if callable(parent_fn) else None
+
+        scroll_areas: list[Any] = []
+        parent_fn = getattr(profile_widget, "parentWidget", None)
+        node = parent_fn() if callable(parent_fn) else None
+        seen_s: set[int] = set()
+        for _ in range(64):
+            if node is None or id(node) in seen_s:
+                break
+            seen_s.add(id(node))
+            if callable(getattr(node, "ensureWidgetVisible", None)) and _qt_is_visible(node):
+                scroll_areas.append(node)
+            parent_fn = getattr(node, "parentWidget", None)
+            node = parent_fn() if callable(parent_fn) else None
+
+        qpoint_cls = getattr(qt_mod, "QPoint", None)
+        for scroller in scroll_areas:
+            widget_fn = getattr(scroller, "widget", None)
+            inner_w = widget_fn() if callable(widget_fn) else None
+            lay_fn = getattr(inner_w, "layout", None) if inner_w is not None else None
+            inner_lay = lay_fn() if callable(lay_fn) else None
+            if inner_lay is not None and callable(getattr(inner_lay, "activate", None)):
+                try:
+                    inner_lay.activate()
+                except (RuntimeError, TypeError, ValueError) as exc:
+                    _LOGGER.debug("ResliceMeasurePanel: inner layout.activate skipped (%s)", type(exc).__name__)
+            try:
+                scroller.ensureWidgetVisible(profile_widget, 0, extra_bottom_px)
+            except TypeError:
+                scroller.ensureWidgetVisible(profile_widget)
+            map_fn = getattr(profile_widget, "mapTo", None)
+            vbar_fn = getattr(scroller, "verticalScrollBar", None)
+            vbar = vbar_fn() if callable(vbar_fn) else None
+            if inner_w is not None and qpoint_cls is not None and callable(map_fn) and vbar is not None:
+                try:
+                    pos = map_fn(inner_w, qpoint_cls(0, 0))
+                    prof_h = max(
+                        _qt_int_prop(profile_widget, "height", -1),
+                        _qt_int_prop(profile_widget, "minimumHeight", 0),
+                    )
+                    vp_fn = getattr(scroller, "viewport", None)
+                    vp = vp_fn() if callable(vp_fn) else None
+                    vp_h = _qt_int_prop(vp, "height", 0) if vp is not None else 0
+                    if pos is not None and prof_h >= 0 and vp_h > 0 and callable(getattr(vbar, "setValue", None)):
+                        top_y = _qt_int_prop(pos, "y", 0)
+                        span_bottom = top_y + prof_h
+                        if bottom_widget is not None and _qt_is_visible(bottom_widget):
+                            b_map = getattr(bottom_widget, "mapTo", None)
+                            if callable(b_map):
+                                b_pos = b_map(inner_w, qpoint_cls(0, 0))
+                                b_h = max(
+                                    _qt_int_prop(bottom_widget, "height", 0),
+                                    _qt_int_prop(bottom_widget, "minimumHeight", 0),
+                                )
+                                if b_pos is not None and b_h > 0:
+                                    span_bottom = max(span_bottom, _qt_int_prop(b_pos, "y", 0) + b_h)
+                        span_h = span_bottom - top_y
+                        cur_v = _qt_int_prop(vbar, "value", 0)
+                        if span_h + 2 * extra_bottom_px > vp_h:
+                            want_v = max(0, top_y - extra_bottom_px)
+                        else:
+                            want_v = cur_v
+                            if span_bottom + extra_bottom_px - vp_h > want_v:
+                                want_v = span_bottom + extra_bottom_px - vp_h
+                            if top_y - extra_bottom_px < want_v:
+                                want_v = max(0, top_y - extra_bottom_px)
+                        lo_v = _qt_int_prop(vbar, "minimum", 0)
+                        hi_v = _qt_int_prop(vbar, "maximum", want_v)
+                        if hi_v >= lo_v:
+                            want_v = max(lo_v, min(want_v, hi_v))
+                        vbar.setValue(want_v)
+                except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+                    _LOGGER.debug("ResliceMeasurePanel: scroll reveal skipped (%s)", type(exc).__name__)
+
+    _reveal()
+    qtimer = getattr(qt_mod, "QTimer", None)
+    single_shot = getattr(qtimer, "singleShot", None) if qtimer is not None else None
+    if callable(single_shot):
+        single_shot(0, _reveal)
 
 
 def reset_slice_orientations_to_standard(nodes_by_name: dict[str, Any] | None = None) -> list[str]:
@@ -632,6 +767,7 @@ class ResliceMeasurePanel:
         self._preview_editor: Callable[[], Any] | None = None
         self._preview_transform = self._preview_tag = None
         self._mpr_key = self._profile_key = None
+        self._disposed = False
         self.widget = qt.QGroupBox("MPR implant và đo xương")
         layout = qt.QFormLayout(self.widget)
         _qt_configure_form_wrap(layout, qt)
@@ -674,8 +810,8 @@ class ResliceMeasurePanel:
         self.profile = qt.QPlainTextEdit()
         self.profile.setReadOnly(True)
         self.profile.setPlaceholderText(GRAY_VALUE_LABEL)
-        self.profile.setMinimumHeight(88)
-        self.profile.setMaximumHeight(130)
+        self.profile.setMinimumHeight(110)
+        self.profile.setMaximumHeight(180)
         layout.addRow(self.profile)
 
         self.gv_profile_summary = qt.QLabel(_EMPTY_CONCENTRIC_SUMMARY_VI)
@@ -1381,16 +1517,22 @@ class ResliceMeasurePanel:
                 lines.append(f"{depth:.2f} | {center:g} | {ring:g}")
             lines[-1] += "  (chóp)"
             self.profile.setPlainText("\n".join(lines))
+            if hasattr(self.profile, "setMinimumHeight") and callable(self.profile.setMinimumHeight):
+                self.profile.setMinimumHeight(110)
+            if hasattr(self.profile, "updateGeometry") and callable(self.profile.updateGeometry):
+                self.profile.updateGeometry()
         except ResliceMeasureError as exc:
             message = str(exc)
             if self._profile_key is None:
                 message += ". Đặt trục implant ở Bước 7 rồi quay lại lấy mẫu."
             self.profile.setPlainText(message)
             self._clear_concentric_profile(f"{UNCALIBRATED_GV_UNIT} · {message}")
+            self._reveal_profile_readout()
             return
         except (*_GEOMETRY_ERRORS, BoneQualityError) as exc:
             self.profile.setPlainText(str(exc))
             self._clear_concentric_profile(f"{UNCALIBRATED_GV_UNIT} · {exc}")
+            self._reveal_profile_readout()
             return
 
         try:
@@ -1399,8 +1541,33 @@ class ResliceMeasurePanel:
             )
         except (*_GEOMETRY_ERRORS, BoneQualityError) as exc:
             self._clear_concentric_profile(f"{UNCALIBRATED_GV_UNIT} · Chưa lấy mẫu đủ 3 lớp: {exc}")
+            self._reveal_profile_readout()
             return
         self._render_concentric_profile(concentric)
+        self._reveal_profile_readout()
+
+    def _reveal_profile_readout(self) -> None:
+        profile_widget = getattr(self, "profile", None)
+        if profile_widget is None:
+            return
+        try:
+            import qt  # type: ignore
+        except ImportError:
+            return
+        table = getattr(self, "gv_profile_table", None)
+        row_cnt_fn = getattr(table, "rowCount", 0) if table is not None else 0
+        has_rows = False
+        try:
+            has_rows = int(row_cnt_fn() if callable(row_cnt_fn) else row_cnt_fn) > 0
+        except (TypeError, ValueError):
+            has_rows = False
+        _reveal_gv_profile_in_scroll_areas(
+            qt,
+            profile_widget,
+            bottom_widget=table if has_rows else None,
+            extra_bottom_px=12,
+            guard=lambda: not bool(getattr(self, "_disposed", False)),
+        )
 
     def _save_assessment(self, *_args: Any) -> None:
         reason = self._edit_block_reason()
@@ -2162,6 +2329,7 @@ class ResliceMeasurePanel:
         return raw_json
 
     def dispose(self) -> None:
+        self._disposed = True
         self.step.unbind_editor()
         self._bind_preview(None)
         self._restore_views()

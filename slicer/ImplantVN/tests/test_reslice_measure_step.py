@@ -40,9 +40,11 @@ def test_oblique_mpr_rotates_and_only_axial_center_moves(angle, depth):
     theta = math.radians(angle)
     expected_bl = math.cos(theta) * bl + math.sin(theta) * md
     expected_md = -math.sin(theta) * bl + math.cos(theta) * md
+    # axis[2] > 0 (maxillary-pointing): longitudinal slices enforce Superior (+Z) Y-up
+    # with negated normal to preserve det(R) = +1 and horizontal X direction.
     expected = (
-        (planes.Slice_BL, [expected_bl, -axis, expected_md], p),
-        (planes.Slice_MD, [expected_md, -axis, -expected_bl], p),
+        (planes.Slice_BL, [expected_bl, axis, -expected_md], p),
+        (planes.Slice_MD, [expected_md, axis, expected_bl], p),
         (planes.Slice_AxialImplant, [expected_bl, expected_md, axis], p + depth * axis),
     )
     for matrix, basis_lps, center_lps in expected:

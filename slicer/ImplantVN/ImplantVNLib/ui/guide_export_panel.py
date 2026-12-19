@@ -602,10 +602,70 @@ class GuideExportPanel:
         if getattr(self, "on_change", None):
             self.on_change()
 
+    def _drill_box_layout(self) -> Any:
+        box = getattr(self, "drill_box", None)
+        lay_fn = getattr(box, "layout", None) if box is not None else None
+        return lay_fn() if callable(lay_fn) else None
+
+    @staticmethod
+    def _detach_drill_widget(w: Any, layout: Any = None) -> None:
+        if w is None:
+            return
+        if layout is not None and callable(getattr(layout, "removeWidget", None)):
+            layout.removeWidget(w)
+        if callable(getattr(w, "hide", None)):
+            w.hide()
+        if callable(getattr(w, "setVisible", None)):
+            w.setVisible(False)
+        if callable(getattr(w, "setParent", None)):
+            w.setParent(None)
+
+    @staticmethod
+    def _is_drill_panel_widget(w: Any) -> bool:
+        if w is None:
+            return False
+        raw = getattr(w, "objectName", "")
+        name = raw() if callable(raw) else raw
+        return str(name or "") == "DrillProtocolPanelWidget"
+
+    def _sweep_orphan_drill_widgets(self, keep: Any = None) -> None:
+        layout = self._drill_box_layout()
+        if layout is None:
+            return
+        count_fn = getattr(layout, "count", None)
+        item_at_fn = getattr(layout, "itemAt", None)
+        if not (callable(count_fn) and callable(item_at_fn)):
+            return
+        raw_count = count_fn()
+        if isinstance(raw_count, bool) or not isinstance(raw_count, int):
+            return
+        strays = []
+        for idx in range(raw_count - 1, -1, -1):
+            item = item_at_fn(idx)
+            w_fn = getattr(item, "widget", None) if item is not None else None
+            w = w_fn() if callable(w_fn) else None
+            if w is None or w is keep:
+                continue
+            if self._is_drill_panel_widget(w):
+                strays.append(w)
+        for w in strays:
+            self._detach_drill_widget(w, layout)
+            if callable(getattr(w, "deleteLater", None)):
+                w.deleteLater()
+        if strays and callable(getattr(layout, "activate", None)):
+            layout.activate()
+
     def _dispose_drill(self, *_args):
+        layout = self._drill_box_layout()
         panel, self.drill_panel = self.drill_panel, None
         if panel is not None:
+            w = getattr(panel, "widget", None)
+            if w is not None:
+                self._detach_drill_widget(w, layout)
             panel.dispose()
+        self._sweep_orphan_drill_widgets(keep=None)
+        if layout is not None and callable(getattr(layout, "activate", None)):
+            layout.activate()
 
     def _clinician_allowed(self) -> bool:
         gate = getattr(self.session, "gate", None)
@@ -696,9 +756,14 @@ class GuideExportPanel:
         if self._disposed or self.drill_box.collapsed or self.session.current_step != 7:
             self._dispose_drill()
             return
-        if self.drill_panel is None:
+        if self.drill_panel is None or getattr(self.drill_panel, "widget", None) is None:
+            if self.drill_panel is not None:
+                self._dispose_drill()
+            else:
+                self._sweep_orphan_drill_widgets(keep=None)
             self.drill_panel = DrillProtocolPanel(self.drill_box)
             self.drill_box.layout().addWidget(self.drill_panel.widget)
+        self._sweep_orphan_drill_widgets(keep=getattr(self.drill_panel, "widget", None))
         panel = self.drill_panel
         panel.clear()
         try:

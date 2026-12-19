@@ -7,8 +7,11 @@ Spin box vị trí platform / đỉnh (tip) / nghiêng trục, đường kính, 
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import logging
 from threading import Event
 from typing import Any, Callable, List, Optional, Tuple
+
+_LOGGER = logging.getLogger(__name__)
 
 try:
     import qt  # type: ignore
@@ -44,10 +47,132 @@ from ..logic.primary_stability_loading_step import (
 )
 
 _VERDICT_STYLE = {
-    PASS: "background-color: #166534; color: #ffffff; font-weight: bold; padding: 4px;",
-    FAIL: "background-color: #b91c1c; color: #ffffff; font-weight: bold; padding: 4px;",
+    PASS: "background-color: #166534; color: #ffffff; font-weight: bold; padding: 6px 8px; margin-top: 2px; margin-bottom: 2px;",
+    FAIL: "background-color: #b91c1c; color: #ffffff; font-weight: bold; padding: 6px 8px; margin-top: 2px; margin-bottom: 2px;",
 }
-_UNKNOWN_STYLE = "background-color: #92400e; color: #ffffff; font-weight: bold; padding: 4px;"
+_UNKNOWN_STYLE = "background-color: #92400e; color: #ffffff; font-weight: bold; padding: 6px 8px; margin-top: 2px; margin-bottom: 2px;"
+
+
+def _qt_int_prop(obj: Any, name: str, default: int = 0) -> int:
+    attr = getattr(obj, name, default)
+    try:
+        return int(attr() if callable(attr) else attr)
+    except (TypeError, ValueError):
+        return int(default)
+
+
+def _qt_is_visible(widget: Any) -> bool:
+    vis = getattr(widget, "visible", None)
+    if vis is None:
+        vis_fn = getattr(widget, "isVisible", None)
+        return bool(vis_fn()) if callable(vis_fn) else True
+    return bool(vis() if callable(vis) else vis)
+
+
+def _activate_ancestor_layouts(widget: Any) -> None:
+    node = widget
+    seen: set[int] = set()
+    for _ in range(16):
+        if node is None or id(node) in seen:
+            break
+        seen.add(id(node))
+        if callable(getattr(node, "updateGeometry", None)):
+            try:
+                node.updateGeometry()
+            except (RuntimeError, TypeError, ValueError) as exc:
+                _LOGGER.debug("ImplantEditPanel: updateGeometry skipped (%s)", type(exc).__name__)
+        lay_fn = getattr(node, "layout", None)
+        lay = lay_fn() if callable(lay_fn) else None
+        if lay is not None and callable(getattr(lay, "activate", None)):
+            try:
+                lay.activate()
+            except (RuntimeError, TypeError, ValueError) as exc:
+                _LOGGER.debug("ImplantEditPanel: layout.activate skipped (%s)", type(exc).__name__)
+        parent_fn = getattr(node, "parentWidget", None)
+        node = parent_fn() if callable(parent_fn) else None
+
+
+def _reveal_in_ancestor_scroll_areas(
+    qt_mod: Any,
+    target: Any,
+    *,
+    extra_bottom_px: int = 12,
+    guard: Optional[Callable[[], bool]] = None,
+) -> None:
+    if target is None or qt_mod is None:
+        return
+
+    def _reveal() -> None:
+        if guard is not None and not guard():
+            return
+        if not _qt_is_visible(target):
+            return
+        _activate_ancestor_layouts(target)
+        scroll_areas: List[Any] = []
+        parent_fn = getattr(target, "parentWidget", None)
+        node = parent_fn() if callable(parent_fn) else None
+        seen: set[int] = set()
+        for _ in range(64):
+            if node is None or id(node) in seen:
+                break
+            seen.add(id(node))
+            if callable(getattr(node, "ensureWidgetVisible", None)) and _qt_is_visible(node):
+                scroll_areas.append(node)
+            parent_fn = getattr(node, "parentWidget", None)
+            node = parent_fn() if callable(parent_fn) else None
+        qpoint_cls = getattr(qt_mod, "QPoint", None)
+        for scroller in scroll_areas:
+            widget_fn = getattr(scroller, "widget", None)
+            inner_w = widget_fn() if callable(widget_fn) else None
+            lay_fn = getattr(inner_w, "layout", None) if inner_w is not None else None
+            inner_lay = lay_fn() if callable(lay_fn) else None
+            if inner_lay is not None and callable(getattr(inner_lay, "activate", None)):
+                try:
+                    inner_lay.activate()
+                except (RuntimeError, TypeError, ValueError) as exc:
+                    _LOGGER.debug("ImplantEditPanel: inner layout.activate skipped (%s)", type(exc).__name__)
+            try:
+                scroller.ensureWidgetVisible(target, 0, extra_bottom_px)
+            except TypeError:
+                scroller.ensureWidgetVisible(target)
+            map_fn = getattr(target, "mapTo", None)
+            vbar_fn = getattr(scroller, "verticalScrollBar", None)
+            vbar = vbar_fn() if callable(vbar_fn) else None
+            if inner_w is not None and qpoint_cls is not None and callable(map_fn) and vbar is not None:
+                try:
+                    pos = map_fn(inner_w, qpoint_cls(0, 0))
+                    tgt_h = max(
+                        _qt_int_prop(target, "height", -1),
+                        _qt_int_prop(target, "minimumHeight", 0),
+                    )
+                    vp_fn = getattr(scroller, "viewport", None)
+                    vp = vp_fn() if callable(vp_fn) else None
+                    vp_h = _qt_int_prop(vp, "height", 0) if vp is not None else 0
+                    if pos is not None and tgt_h >= 0 and vp_h > 0 and callable(getattr(vbar, "setValue", None)):
+                        top_y = _qt_int_prop(pos, "y", 0)
+                        bottom_y = top_y + tgt_h + extra_bottom_px
+                        cur_v = _qt_int_prop(vbar, "value", 0)
+                        if tgt_h + 2 * extra_bottom_px > vp_h:
+                            want_v = max(0, top_y - extra_bottom_px)
+                        else:
+                            want_v = cur_v
+                            if bottom_y - vp_h > want_v:
+                                want_v = bottom_y - vp_h
+                            if top_y - extra_bottom_px < want_v:
+                                want_v = max(0, top_y - extra_bottom_px)
+                        lo_v = _qt_int_prop(vbar, "minimum", 0)
+                        hi_v = _qt_int_prop(vbar, "maximum", want_v)
+                        if hi_v >= lo_v:
+                            want_v = max(lo_v, min(want_v, hi_v))
+                        vbar.setValue(want_v)
+                except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+                    _LOGGER.debug("ImplantEditPanel: scroll reveal skipped (%s)", type(exc).__name__)
+
+    _reveal()
+    qtimer = getattr(qt_mod, "QTimer", None)
+    single_shot = getattr(qtimer, "singleShot", None) if qtimer is not None else None
+    if callable(single_shot):
+        single_shot(0, _reveal)
 _COORD_RANGE = 5000.0
 _DEMO_PREVIEW_BLOCK_VI = (
     "Chế độ Trải nghiệm chỉ cho phép xem thử vị trí nháp, không lưu vào hồ sơ duyệt."
@@ -376,6 +501,19 @@ class ImplantEditPanel:
             self.primary_stability_label = qt.QLabel("")
             self.primary_stability_label.setWordWrap(True)
             self.primary_stability_label.setTextFormat(qt.Qt.PlainText)
+            sp_cls = getattr(qt, "QSizePolicy", None)
+            if sp_cls is not None:
+                h_pol = getattr(sp_cls, "Preferred", None)
+                v_pol = getattr(sp_cls, "MinimumExpanding", getattr(sp_cls, "Minimum", None))
+                if h_pol is not None and v_pol is not None and callable(
+                    getattr(self.primary_stability_label, "setSizePolicy", None)
+                ):
+                    self.primary_stability_label.setSizePolicy(h_pol, v_pol)
+                box_v = getattr(sp_cls, "Minimum", v_pol)
+                if h_pol is not None and box_v is not None and callable(
+                    getattr(self.stability_box, "setSizePolicy", None)
+                ):
+                    self.stability_box.setSizePolicy(h_pol, box_v)
             stab_lay.addWidget(self.primary_stability_label)
             self.stability_box.setEnabled(False)
             lay.addWidget(self.stability_box)
@@ -759,6 +897,7 @@ class ImplantEditPanel:
             label.setText("")
 
     def dispose(self) -> None:
+        self._disposed = True
         self._drop_editor()
         timer = getattr(self, "_autoplan_timer", None)
         if timer is not None:
@@ -839,13 +978,46 @@ class ImplantEditPanel:
         label = getattr(self, "primary_stability_label", None)
         if label is None:
             return
-        label.setText(text)
+        clean = str(text or "")
+        label.setText(clean)
+        if hasattr(label, "setWordWrap") and callable(label.setWordWrap):
+            label.setWordWrap(True)
         if hasattr(label, "setStyleSheet"):
-            if not text:
+            if not clean:
                 label.setStyleSheet("")
             else:
                 style = _VERDICT_STYLE[FAIL] if status == FAIL else _UNKNOWN_STYLE
                 label.setStyleSheet(style)
+        if hasattr(label, "setMinimumHeight") and callable(label.setMinimumHeight):
+            if clean.strip():
+                est_lines = 0
+                for para in clean.splitlines() or [""]:
+                    est_lines += max(1, (len(para) + 35) // 36)
+                label.setMinimumHeight(max(48, est_lines * 22 + 16))
+            else:
+                label.setMinimumHeight(0)
+        if hasattr(label, "updateGeometry") and callable(label.updateGeometry):
+            label.updateGeometry()
+        box = getattr(self, "stability_box", None)
+        for owner in (box, getattr(self, "widget", None)):
+            lay_fn = getattr(owner, "layout", None) if owner is not None else None
+            lay = lay_fn() if callable(lay_fn) else None
+            if lay is not None and callable(getattr(lay, "activate", None)):
+                try:
+                    lay.activate()
+                except (RuntimeError, TypeError, ValueError) as exc:
+                    _LOGGER.debug("ImplantEditPanel: stability layout.activate skipped (%s)", type(exc).__name__)
+
+    def _reveal_primary_stability_label(self) -> None:
+        label = getattr(self, "primary_stability_label", None)
+        if label is None or qt is None:
+            return
+        _reveal_in_ancestor_scroll_areas(
+            qt,
+            label,
+            extra_bottom_px=16,
+            guard=lambda: not bool(getattr(self, "_disposed", False)),
+        )
 
     def _clear_primary_stability_qc(self) -> None:
         self.last_primary_stability_qc = None
@@ -934,6 +1106,7 @@ class ImplantEditPanel:
         status = outcome["diagnostics"].get("status", "UNKNOWN")
         text = _humanize_primary_stability_text(format_primary_stability_qc_status(outcome))
         self._set_primary_stability_label(text, status=status)
+        self._reveal_primary_stability_label()
         return outcome
 
     def _on_autoplan(self) -> None:

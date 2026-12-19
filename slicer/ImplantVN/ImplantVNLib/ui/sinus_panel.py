@@ -432,6 +432,126 @@ def _qt_wrap_safe_label(qt: Any, label: Any) -> None:
         label.setMinimumHeight(0)
 
 
+def _qt_int_prop(obj: Any, name: str, default: int = 0) -> int:
+    attr = getattr(obj, name, default)
+    try:
+        return int(attr() if callable(attr) else attr)
+    except (TypeError, ValueError):
+        return int(default)
+
+
+def _qt_is_visible(widget: Any) -> bool:
+    vis = getattr(widget, "visible", None)
+    if vis is None:
+        vis_fn = getattr(widget, "isVisible", None)
+        return bool(vis_fn()) if callable(vis_fn) else True
+    return bool(vis() if callable(vis) else vis)
+
+
+def _reveal_in_ancestor_scroll_areas(
+    qt_mod: Any,
+    target: Any,
+    *,
+    extra_bottom_px: int = 16,
+    guard: Callable[[], bool] | None = None,
+) -> None:
+    if target is None or qt_mod is None:
+        return
+
+    def _reveal() -> None:
+        if guard is not None and not guard():
+            return
+        if not _qt_is_visible(target):
+            return
+        node = target
+        seen_lay: set[int] = set()
+        for _ in range(16):
+            if node is None or id(node) in seen_lay:
+                break
+            seen_lay.add(id(node))
+            if callable(getattr(node, "updateGeometry", None)):
+                try:
+                    node.updateGeometry()
+                except (RuntimeError, TypeError, ValueError) as exc:
+                    _LOGGER.debug("SinusPanel: updateGeometry skipped (%s)", type(exc).__name__)
+            lay_fn = getattr(node, "layout", None)
+            lay = lay_fn() if callable(lay_fn) else None
+            if lay is not None and callable(getattr(lay, "activate", None)):
+                try:
+                    lay.activate()
+                except (RuntimeError, TypeError, ValueError) as exc:
+                    _LOGGER.debug("SinusPanel: layout.activate skipped (%s)", type(exc).__name__)
+            parent_fn = getattr(node, "parentWidget", None)
+            node = parent_fn() if callable(parent_fn) else None
+
+        scroll_areas: list[Any] = []
+        parent_fn = getattr(target, "parentWidget", None)
+        node = parent_fn() if callable(parent_fn) else None
+        seen_s: set[int] = set()
+        for _ in range(64):
+            if node is None or id(node) in seen_s:
+                break
+            seen_s.add(id(node))
+            if callable(getattr(node, "ensureWidgetVisible", None)) and _qt_is_visible(node):
+                scroll_areas.append(node)
+            parent_fn = getattr(node, "parentWidget", None)
+            node = parent_fn() if callable(parent_fn) else None
+
+        qpoint_cls = getattr(qt_mod, "QPoint", None)
+        for scroller in scroll_areas:
+            widget_fn = getattr(scroller, "widget", None)
+            inner_w = widget_fn() if callable(widget_fn) else None
+            lay_fn = getattr(inner_w, "layout", None) if inner_w is not None else None
+            inner_lay = lay_fn() if callable(lay_fn) else None
+            if inner_lay is not None and callable(getattr(inner_lay, "activate", None)):
+                try:
+                    inner_lay.activate()
+                except (RuntimeError, TypeError, ValueError) as exc:
+                    _LOGGER.debug("SinusPanel: inner layout.activate skipped (%s)", type(exc).__name__)
+            try:
+                scroller.ensureWidgetVisible(target, 0, extra_bottom_px)
+            except TypeError:
+                scroller.ensureWidgetVisible(target)
+            map_fn = getattr(target, "mapTo", None)
+            vbar_fn = getattr(scroller, "verticalScrollBar", None)
+            vbar = vbar_fn() if callable(vbar_fn) else None
+            if inner_w is not None and qpoint_cls is not None and callable(map_fn) and vbar is not None:
+                try:
+                    pos = map_fn(inner_w, qpoint_cls(0, 0))
+                    tgt_h = max(
+                        _qt_int_prop(target, "height", -1),
+                        _qt_int_prop(target, "minimumHeight", 0),
+                    )
+                    vp_fn = getattr(scroller, "viewport", None)
+                    vp = vp_fn() if callable(vp_fn) else None
+                    vp_h = _qt_int_prop(vp, "height", 0) if vp is not None else 0
+                    if pos is not None and tgt_h >= 0 and vp_h > 0 and callable(getattr(vbar, "setValue", None)):
+                        top_y = _qt_int_prop(pos, "y", 0)
+                        bottom_y = top_y + tgt_h + extra_bottom_px
+                        cur_v = _qt_int_prop(vbar, "value", 0)
+                        if tgt_h + 2 * extra_bottom_px > vp_h:
+                            want_v = max(0, top_y - extra_bottom_px)
+                        else:
+                            want_v = cur_v
+                            if bottom_y - vp_h > want_v:
+                                want_v = bottom_y - vp_h
+                            if top_y - extra_bottom_px < want_v:
+                                want_v = max(0, top_y - extra_bottom_px)
+                        lo_v = _qt_int_prop(vbar, "minimum", 0)
+                        hi_v = _qt_int_prop(vbar, "maximum", want_v)
+                        if hi_v >= lo_v:
+                            want_v = max(lo_v, min(want_v, hi_v))
+                        vbar.setValue(want_v)
+                except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+                    _LOGGER.debug("SinusPanel: scroll reveal skipped (%s)", type(exc).__name__)
+
+    _reveal()
+    qtimer = getattr(qt_mod, "QTimer", None)
+    single_shot = getattr(qtimer, "singleShot", None) if qtimer is not None else None
+    if callable(single_shot):
+        single_shot(0, _reveal)
+
+
 def _qt_set_wrapped_status_text(label: Any, text: str) -> None:
     """Update a wrapped status QLabel and reserve vertical height when non-empty."""
     if label is None or not hasattr(label, "setText"):
@@ -445,8 +565,8 @@ def _qt_set_wrapped_status_text(label: Any, text: str) -> None:
             # Conservative estimate for narrow ~340px inner sidebar width so text never slices.
             est_lines = 0
             for para in clean.splitlines() or [""]:
-                est_lines += max(1, (len(para) + 41) // 42)
-            label.setMinimumHeight(max(44, est_lines * 18 + 8))
+                est_lines += max(1, (len(para) + 39) // 40)
+            label.setMinimumHeight(max(48, est_lines * 20 + 12))
         else:
             label.setMinimumHeight(0)
     if hasattr(label, "updateGeometry") and callable(label.updateGeometry):
@@ -477,8 +597,8 @@ def _set_section_collapsed(box: Any, value: bool) -> None:
         try:
             box.collapsed = flag
             return
-        except (AttributeError, TypeError):
-            pass
+        except (AttributeError, TypeError) as exc:
+            _LOGGER.debug("SinusPanel: set section collapsed property skipped (%s)", type(exc).__name__)
     setter = getattr(box, "setCollapsed", None)
     if callable(setter):
         setter(flag)
@@ -940,8 +1060,8 @@ class SinusPanel:
     def _set_draft_collapsed(self, value: bool) -> None:
         try:
             self._draft.collapsed = value
-        except AttributeError:
-            pass
+        except AttributeError as exc:
+            _LOGGER.debug("SinusPanel: set draft collapsed skipped (%s)", type(exc).__name__)
 
     @staticmethod
     def _stop_placement(node: Any) -> None:
@@ -1556,6 +1676,22 @@ class SinusPanel:
         self.lateral_window_qc_error = error_code
         text = lateral_sinus_window_step.format_lateral_sinus_window_qc_status(None, error_code=error_code)
         _qt_set_wrapped_status_text(getattr(self, "_window_status", None), text)
+        self._reveal_window_status()
+
+    def _reveal_window_status(self) -> None:
+        status_label = getattr(self, "_window_status", None)
+        if status_label is None:
+            return
+        try:
+            import qt  # type: ignore
+        except ImportError:
+            return
+        _reveal_in_ancestor_scroll_areas(
+            qt,
+            status_label,
+            extra_bottom_px=16,
+            guard=lambda: not bool(getattr(self, "_disposed", False)),
+        )
 
     def run_lateral_window_qc(self) -> None:
         """Evaluate chairside lateral maxillary sinus-lift osteotomy window QC (draft_ai · ESTIMATED)."""
@@ -1647,6 +1783,7 @@ class SinusPanel:
         self.last_lateral_window_diagnostics = bundle["diagnostics"]
         self.lateral_window_qc_error = None
         _qt_set_wrapped_status_text(getattr(self, "_window_status", None), status_text)
+        self._reveal_window_status()
 
     def _current_pathway(self) -> str | None:
         getter = getattr(self, "_get_pathway", None)

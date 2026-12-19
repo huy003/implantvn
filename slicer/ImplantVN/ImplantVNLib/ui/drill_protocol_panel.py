@@ -52,12 +52,13 @@ from ..logic.drill_sequence_qc_step import (
 )
 from ..logic.mrml_bridge import model_node_from_mesh_lps
 
-COMPAT_SECTION_TITLE = "Kiểm tra tương thích Implant – Ống dẫn – Bộ khoan"
+COMPAT_SECTION_TITLE = "Tương thích Implant – Ống dẫn – Bộ khoan"
+COMPAT_SECTION_TOOLTIP = "Kiểm tra tương thích Implant – Ống dẫn – Bộ khoan"
 COMPAT_BUTTON_TEXT = "Kiểm tra tương thích Implant – Ống dẫn – Bộ khoan"
 LOAD_CATALOG_BUTTON_TEXT = "Nạp danh mục hãng (JSON)..."
-CARD_SECTION_TITLE = "Xem trước & Xuất Phiếu khoan phẫu thuật (FDI)"
+CARD_SECTION_TITLE = "Xem trước và Xuất Phiếu khoan phẫu thuật (FDI)"
 CARD_PREVIEW_BUTTON_TEXT = "Xem trước Phiếu khoan (FDI)"
-CARD_EXPORT_BUTTON_TEXT = "Xem trước & Xuất Phiếu khoan phẫu thuật (FDI)"
+CARD_EXPORT_BUTTON_TEXT = "Xem trước và Xuất Phiếu khoan phẫu thuật (FDI)"
 
 COMPAT_TABLE_HEADERS: Tuple[str, ...] = (
     "TT",
@@ -101,6 +102,14 @@ _DRILL_DISPLAY_TOKEN_VI: Tuple[Tuple[str, str], ...] = (
     ("bsr_observed", "tham khảo BSR"),
     ("draft_ai", "bản nháp chưa duyệt"),
     ("V2-03 synthetic", "dữ liệu tổng hợp mô phỏng"),
+    ("Kit sim-K", "Bộ khoan mô phỏng"),
+    ("Kit sim-kit", "Bộ khoan mô phỏng"),
+    ("Implant sim-I", "Implant mô phỏng"),
+    ("Ống sim-S", "Ống dẫn mô phỏng"),
+    ("Kit bộ khoan mô phỏng", "Bộ khoan mô phỏng"),
+    ("Implant implant mô phỏng", "Implant mô phỏng"),
+    ("Ống ống dẫn mô phỏng", "Ống dẫn mô phỏng"),
+    ("Ông ống dẫn mô phỏng", "Ống dẫn mô phỏng"),
     ("sim-K", "bộ khoan mô phỏng"),
     ("sim-I", "implant mô phỏng"),
     ("sim-S", "ống dẫn mô phỏng"),
@@ -588,6 +597,8 @@ class DrillProtocolPanel:
         import qt
 
         self.widget = qt.QWidget(parent) if parent is not None else qt.QWidget()
+        if hasattr(self.widget, "setObjectName") and callable(self.widget.setObjectName):
+            self.widget.setObjectName("DrillProtocolPanelWidget")
         layout = qt.QVBoxLayout(self.widget)
         self._connections: List[Tuple[Any, str, Any]] = []
         self._qt = qt
@@ -675,6 +686,8 @@ class DrillProtocolPanel:
 
     def _build_compat_section(self, qt: Any, parent_layout: Any) -> None:
         box = _make_collapsible_section(qt, COMPAT_SECTION_TITLE)
+        if hasattr(box, "setToolTip") and callable(box.setToolTip):
+            box.setToolTip(COMPAT_SECTION_TOOLTIP)
         lay = qt.QVBoxLayout(box)
 
         note = qt.QLabel(
@@ -824,17 +837,33 @@ class DrillProtocolPanel:
         parent_layout.addWidget(box)
 
     def dispose(self):
-        """Release PythonQt callbacks before Qt starts deleting the child table."""
-        if self.widget is None:
+        """Release PythonQt callbacks and detach immediately before deferred deletion."""
+        w = self.widget
+        if w is None:
             return
+        self.widget = None
         for obj, signal, slot in reversed(self._connections):
             obj.disconnect(signal, slot)
         self._connections.clear()
         self.table.disconnect(self._selection_signal, self._preview)
-        self.widget.disconnect("destroyed(QObject*)", self._remove_preview)
+        w.disconnect("destroyed(QObject*)", self._remove_preview)
         self.clear()
-        self.widget.deleteLater()
-        self.widget = None
+        parent_fn = getattr(w, "parentWidget", None)
+        parent = parent_fn() if callable(parent_fn) else None
+        lay_fn = getattr(parent, "layout", None) if parent is not None else None
+        parent_lay = lay_fn() if callable(lay_fn) else None
+        if parent_lay is not None and callable(getattr(parent_lay, "removeWidget", None)):
+            parent_lay.removeWidget(w)
+        if callable(getattr(w, "hide", None)):
+            w.hide()
+        if callable(getattr(w, "setVisible", None)):
+            w.setVisible(False)
+        if callable(getattr(w, "setParent", None)):
+            w.setParent(None)
+        if parent_lay is not None and callable(getattr(parent_lay, "activate", None)):
+            parent_lay.activate()
+        if callable(getattr(w, "deleteLater", None)):
+            w.deleteLater()
 
     def _remove_preview(self, *_):
         node, self.preview_node = self.preview_node, None

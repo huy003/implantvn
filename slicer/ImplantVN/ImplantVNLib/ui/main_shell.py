@@ -972,8 +972,9 @@ class ImplantVNShellView:
             on_navigate_step=self.go_step,
             on_refresh_requested=self._refresh_case_qc_dashboard,
             qt_module=qt,
-            max_height=460,
+            max_height=None,
             compact=True,
+            use_inner_scroll=False,
         )
         audit_layout.addWidget(self.case_qc_dashboard.widget)
         audit_layout.addWidget(qt.QLabel("Lịch sử phiên bản & kiểm định:"))
@@ -2094,8 +2095,8 @@ class ImplantVNShellView:
                 self._load_stage_timer = t
             try:
                 t.timeout.disconnect()
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # noqa: BLE001
+                _LOGGER.debug("ImplantVNShellView: timer disconnect skipped (%s)", type(exc).__name__)
             t.timeout.connect(fn)
             t.start()
 
@@ -2862,8 +2863,8 @@ class ImplantVNShellView:
                 if partial is not None and callable(getattr(partial, "remove_all", None)):
                     try:
                         partial.remove_all()
-                    except Exception:  # noqa: BLE001
-                        pass
+                    except Exception as cleanup_exc:  # noqa: BLE001
+                        _LOGGER.debug("ImplantVNShellView: partial scene cleanup skipped (%s)", type(cleanup_exc).__name__)
                 self._loading = False
                 self._set_load_busy(False)
                 self._set_status(f"BLOCKED: không nạp được ca demo: {exc}")
@@ -3115,7 +3116,12 @@ class ImplantVNShellView:
 
                 sections, case_id, target = future.result()
                 out = _render_draft_pdf(sections, case_id, target)
-                self._set_status(f"Đã xuất PDF Nháp (Trải nghiệm): {Path(out).name}")
+                self._set_status(
+                    self._format_draft_pdf_status_vi(
+                        out,
+                        bundle=getattr(self.session, "demo_bundle", None),
+                    )
+                )
             except Exception as exc:  # noqa: BLE001
                 self._set_status(self._export_blocked_text(exc))
             finally:
@@ -3200,7 +3206,12 @@ class ImplantVNShellView:
                 return None
             if is_draft_pdf:
                 out = self.session.export_draft_report(self.pdf_output_dir)
-                self._set_status(f"Đã xuất PDF Nháp (Trải nghiệm): {Path(out).name}")
+                self._set_status(
+                    self._format_draft_pdf_status_vi(
+                        out,
+                        bundle=getattr(self.session, "demo_bundle", None),
+                    )
+                )
                 return out
             actor = self._actor_id()
             seq_provider = getattr(self, "drilling_sequence_provider", None)
@@ -3223,6 +3234,18 @@ class ImplantVNShellView:
         finally:
             self._loading = False
             self._set_pdf_busy(False)
+
+    @staticmethod
+    def _format_draft_pdf_status_vi(out_path: Any, bundle: Any = None) -> str:
+        """Clinician-facing draft PDF status banner without leaking raw bundle slugs."""
+        name_low = Path(out_path).name.lower() if out_path is not None else ""
+        case_key = str(getattr(bundle, "case_key", "") or "").lower()
+        pathway = str(getattr(bundle, "pathway", "") or "").lower()
+        if case_key == "real_lower" or "real_lower" in name_low or pathway == "mandible":
+            return "Đã xuất PDF Nháp (Ca mẫu hàm dưới · chưa duyệt)"
+        if case_key == "real_upper" or "real_upper" in name_low or pathway == "maxilla":
+            return "Đã xuất PDF Nháp (Ca mẫu hàm trên · chưa duyệt)"
+        return "Đã xuất PDF Nháp (Trải nghiệm · chưa duyệt)"
 
     def _on_export_xnav(self) -> None:
         if (

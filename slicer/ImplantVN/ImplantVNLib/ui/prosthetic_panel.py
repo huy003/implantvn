@@ -544,7 +544,7 @@ class ProstheticPanel:
         from ..logic.demo_case import DEMO_CROWN_BUCCOLINGUAL_MM, DEMO_CROWN_MESIODISTAL_MM
 
         self.draft_box = ctk.ctkCollapsibleButton()
-        self.draft_box.text = "Hình thái mão, giải va chạm & Mẫu in 3D · NHÁP"
+        self.draft_box.text = "Hình thái mão, va chạm và Mẫu in 3D · NHÁP"
         self.draft_box.collapsed = True
         layout.addWidget(self.draft_box)
         form = qt.QFormLayout(self.draft_box)

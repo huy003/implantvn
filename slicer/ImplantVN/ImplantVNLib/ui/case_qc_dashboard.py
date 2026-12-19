@@ -725,8 +725,8 @@ def _detect_phi_or_f06_violation(text: str, *, allow_prose_slash: bool = False) 
             reject_quantitative_density({text: ""}, _path="qc_label")
         except BoneQualityError:
             return "f06_quantitative_density"
-    except ImportError:
-        pass
+    except ImportError as exc:
+        _LOGGER.debug("case_qc_dashboard: ivn.bone_quality import skipped (%s)", type(exc).__name__)
 
     # 4. Forbidden NaN / Inf / L7 clinical-clearance tokens
     if _FORBIDDEN_SPECIAL_TOKEN_RE.search(ascii_low):
@@ -2373,8 +2373,9 @@ class StudioCaseQcDashboard:
         on_navigate_step: Optional[Callable[[int], None]] = None,
         on_refresh_requested: Optional[Callable[[], None]] = None,
         qt_module: Any = None,
-        max_height: int = 180,
+        max_height: Optional[int] = 180,
         compact: bool = False,
+        use_inner_scroll: Optional[bool] = None,
     ) -> None:
         q = _require_qt(qt_module)
         self._qt = q
@@ -2383,20 +2384,34 @@ class StudioCaseQcDashboard:
         self._on_refresh_requested = on_refresh_requested
         self._disposed = False
         self._compact = bool(compact)
-        self._max_height = int(max_height)
+        self._max_height = None if max_height is None else int(max_height)
+        self._use_inner_scroll = (
+            (self._max_height is not None) if use_inner_scroll is None else bool(use_inner_scroll)
+        )
         self._last_state: Optional[CaseQcDashboardState] = None
 
         self.widget = q.QFrame()
         self.widget.setObjectName("DibixCaseQcDashboard")
-        if hasattr(self.widget, "setMaximumHeight") and callable(self.widget.setMaximumHeight):
+        if (
+            self._max_height is not None
+            and hasattr(self.widget, "setMaximumHeight")
+            and callable(self.widget.setMaximumHeight)
+        ):
             self.widget.setMaximumHeight(self._max_height)
         if (
-            not self._compact
+            self._max_height is not None
+            and not self._compact
             and self._max_height >= 260
             and hasattr(self.widget, "setMinimumHeight")
             and callable(self.widget.setMinimumHeight)
         ):
             self.widget.setMinimumHeight(min(self._max_height, 260))
+        elif self._max_height is None:
+            sp_cls = getattr(q, "QSizePolicy", None)
+            pref = getattr(sp_cls, "Preferred", None) if sp_cls is not None else None
+            min_p = getattr(sp_cls, "Minimum", pref) if sp_cls is not None else None
+            if pref is not None and min_p is not None and hasattr(self.widget, "setSizePolicy") and callable(self.widget.setSizePolicy):
+                self.widget.setSizePolicy(pref, min_p)
         root_layout = q.QVBoxLayout(self.widget)
         root_layout.setContentsMargins(10, 4 if not self._compact else 6, 10, 4 if not self._compact else 6)
         root_layout.setSpacing(2 if not self._compact else 3)
@@ -2431,7 +2446,7 @@ class StudioCaseQcDashboard:
 
         self.cards_scroll: Any = None
         cards_layout = root_layout
-        if hasattr(q, "QScrollArea") and hasattr(q, "QWidget"):
+        if self._use_inner_scroll and hasattr(q, "QScrollArea") and hasattr(q, "QWidget"):
             scroll = q.QScrollArea()
             if hasattr(scroll, "setObjectName") and callable(scroll.setObjectName):
                 scroll.setObjectName("dibixQcCardsScroll")
@@ -2452,7 +2467,10 @@ class StudioCaseQcDashboard:
                 if h_policy is not None and hasattr(scroll, "setHorizontalScrollBarPolicy"):
                     scroll.setHorizontalScrollBarPolicy(h_policy)
             if hasattr(scroll, "setMinimumHeight") and callable(scroll.setMinimumHeight):
-                if (self._compact and self._max_height >= 300) or (not self._compact and self._max_height >= 260):
+                if (
+                    self._max_height is not None
+                    and ((self._compact and self._max_height >= 300) or (not self._compact and self._max_height >= 260))
+                ):
                     scroll.setMinimumHeight(180)
                 else:
                     scroll.setMinimumHeight(0)
@@ -2475,6 +2493,16 @@ class StudioCaseQcDashboard:
                 scroll.setWidget(cards_container)
             root_layout.addWidget(scroll, 1)
             self.cards_scroll = scroll
+        elif hasattr(q, "QWidget"):
+            cards_container = q.QWidget()
+            if hasattr(cards_container, "setObjectName") and callable(cards_container.setObjectName):
+                cards_container.setObjectName("dibixQcCardsContainer")
+            if hasattr(cards_container, "setAutoFillBackground") and callable(cards_container.setAutoFillBackground):
+                cards_container.setAutoFillBackground(False)
+            cards_layout = q.QVBoxLayout(cards_container)
+            cards_layout.setContentsMargins(0, 0, 0, 0)
+            cards_layout.setSpacing(2 if not self._compact else 3)
+            root_layout.addWidget(cards_container)
 
         self.card_rows: Dict[str, Dict[str, Any]] = {}
         for domain_key in QC_DOMAIN_KEYS:
