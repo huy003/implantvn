@@ -1089,6 +1089,141 @@ def _collect_reason_codes(mapping: Mapping[str, Any]) -> List[str]:
     return codes
 
 
+def _is_imaging_f06_contradiction(mapping: Mapping[str, Any]) -> bool:
+    """Detect F06 contradiction on raw imaging metadata without echoing raw values."""
+    intensity_unit = mapping.get("intensity_unit")
+    is_cbct = _safe_bool(mapping, "is_cbct_device")
+    phantom_cal = _safe_bool(mapping, "phantom_calibrated")
+    allows_misch = _safe_bool(mapping, "allows_misch_hu_classification")
+    req_disc = _safe_bool(mapping, "requires_cbct_gv_disclaimer")
+    claimed_hu_bool = _safe_bool(mapping, "f06_calibrated_hu")
+    modality = mapping.get("modality")
+    rescale_type = mapping.get("rescale_type")
+    raw_rc_single = mapping.get("reason_code")
+    raw_rc_list = mapping.get("reason_codes") if isinstance(mapping.get("reason_codes"), (list, tuple)) else ()
+    wants_hu = (
+        intensity_unit == "HU_calibrated_CT"
+        or claimed_hu_bool is True
+        or allows_misch is True
+        or raw_rc_single == "DICOM_CALIBRATED_CT_HU"
+        or "DICOM_CALIBRATED_CT_HU" in raw_rc_list
+    )
+    cbct_or_uncal = (
+        is_cbct is True
+        or intensity_unit == "GV_uncalibrated"
+        or (type(modality) is str and modality != "CT")
+        or (phantom_cal is not True and type(rescale_type) is str and rescale_type != "HU")
+        or req_disc is True
+    )
+    return bool(
+        (wants_hu and cbct_or_uncal)
+        or (
+            wants_hu
+            and not (modality == "CT" and (rescale_type == "HU" or phantom_cal is True) and is_cbct is not True)
+        )
+        or (intensity_unit == "GV_uncalibrated" and (allows_misch is True or req_disc is False))
+    )
+
+
+def _has_raw_imaging_f06_contradiction(raw_context: Any, raw_diagnostics: Any) -> bool:
+    """Pre-scrub F06 contradiction check across merged ``imaging_f06`` cards and diagnostics.
+
+    Uses conservative union semantics: any source claiming HU requires verified CT proof,
+    and any source indicating CBCT/uncalibrated status can never be overridden by another source.
+    Zero raw values are echoed or retained.
+    """
+    candidates: List[Mapping[str, Any]] = []
+    for source in (raw_context, raw_diagnostics):
+        if isinstance(source, Mapping):
+            cards = source.get("cards")
+            if isinstance(cards, (list, tuple)):
+                for card in cards:
+                    if isinstance(card, Mapping):
+                        raw_dk = card.get("domain_key")
+                        if type(raw_dk) is str and DOMAIN_ALIAS_MAP.get(raw_dk.lower()) == "imaging_f06":
+                            candidates.append(card)
+            for k, v in source.items():
+                if type(k) is str and DOMAIN_ALIAS_MAP.get(k.lower()) == "imaging_f06" and isinstance(v, Mapping):
+                    candidates.append(v)
+    if not candidates:
+        return False
+
+    wants_hu = False
+    cbct_or_uncal = False
+    saw_ct_modality = False
+    saw_non_ct_modality = False
+    saw_is_cbct_true = False
+    saw_is_cbct_false = False
+    saw_phantom_cal_true = False
+    saw_rescale_hu = False
+    saw_rescale_non_hu = False
+    saw_gv_uncal = False
+    saw_allows_misch_true = False
+    saw_req_disc_false = False
+
+    for mapping in candidates:
+        intensity_unit = mapping.get("intensity_unit")
+        is_cbct = _safe_bool(mapping, "is_cbct_device")
+        phantom_cal = _safe_bool(mapping, "phantom_calibrated")
+        allows_misch = _safe_bool(mapping, "allows_misch_hu_classification")
+        req_disc = _safe_bool(mapping, "requires_cbct_gv_disclaimer")
+        claimed_hu_bool = _safe_bool(mapping, "f06_calibrated_hu")
+        modality = mapping.get("modality")
+        rescale_type = mapping.get("rescale_type")
+        raw_rc_single = mapping.get("reason_code")
+        raw_rc_list = mapping.get("reason_codes") if isinstance(mapping.get("reason_codes"), (list, tuple)) else ()
+        if (
+            intensity_unit == "HU_calibrated_CT"
+            or claimed_hu_bool is True
+            or allows_misch is True
+            or raw_rc_single == "DICOM_CALIBRATED_CT_HU"
+            or "DICOM_CALIBRATED_CT_HU" in raw_rc_list
+        ):
+            wants_hu = True
+        if is_cbct is True:
+            saw_is_cbct_true = True
+            cbct_or_uncal = True
+        elif is_cbct is False:
+            saw_is_cbct_false = True
+        if intensity_unit == "GV_uncalibrated":
+            saw_gv_uncal = True
+            cbct_or_uncal = True
+        if type(modality) is str:
+            if modality == "CT":
+                saw_ct_modality = True
+            else:
+                saw_non_ct_modality = True
+                cbct_or_uncal = True
+        if phantom_cal is True:
+            saw_phantom_cal_true = True
+        if type(rescale_type) is str:
+            if rescale_type == "HU":
+                saw_rescale_hu = True
+            else:
+                saw_rescale_non_hu = True
+        if allows_misch is True:
+            saw_allows_misch_true = True
+        if req_disc is False:
+            saw_req_disc_false = True
+        elif req_disc is True:
+            cbct_or_uncal = True
+
+    if saw_rescale_non_hu and not saw_phantom_cal_true:
+        cbct_or_uncal = True
+    verified_ct = (
+        saw_ct_modality
+        and not saw_non_ct_modality
+        and (saw_rescale_hu or saw_phantom_cal_true)
+        and not saw_is_cbct_true
+        and saw_is_cbct_false
+    )
+    return bool(
+        (wants_hu and cbct_or_uncal)
+        or (wants_hu and not verified_ct)
+        or (saw_gv_uncal and (saw_allows_misch_true or saw_req_disc_false))
+    )
+
+
 def _infer_numeric_status(
     mapping: Mapping[str, Any], diag_key: str
 ) -> Tuple[Optional[str], List[str], List[str], List[str], List[str], bool]:
@@ -1110,36 +1245,9 @@ def _infer_numeric_status(
     dk_norm = diag_key.lower()
 
     # Cross-contract F06 contradiction check on imaging_f06 mappings
-    if DOMAIN_ALIAS_MAP.get(dk_norm) == "imaging_f06":
-        intensity_unit = mapping.get("intensity_unit")
-        is_cbct = _safe_bool(mapping, "is_cbct_device")
-        phantom_cal = _safe_bool(mapping, "phantom_calibrated")
-        allows_misch = _safe_bool(mapping, "allows_misch_hu_classification")
-        req_disc = _safe_bool(mapping, "requires_cbct_gv_disclaimer")
-        claimed_hu_bool = _safe_bool(mapping, "f06_calibrated_hu")
-        modality = mapping.get("modality")
-        rescale_type = mapping.get("rescale_type")
-        raw_rc_single = mapping.get("reason_code")
-        raw_rc_list = mapping.get("reason_codes") if isinstance(mapping.get("reason_codes"), (list, tuple)) else ()
-        wants_hu = (
-            intensity_unit == "HU_calibrated_CT"
-            or claimed_hu_bool is True
-            or allows_misch is True
-            or raw_rc_single == "DICOM_CALIBRATED_CT_HU"
-            or "DICOM_CALIBRATED_CT_HU" in raw_rc_list
-        )
-        cbct_or_uncal = (
-            is_cbct is True
-            or intensity_unit == "GV_uncalibrated"
-            or (type(modality) is str and modality != "CT")
-            or (phantom_cal is not True and type(rescale_type) is str and rescale_type != "HU")
-            or req_disc is True
-        )
-        if (wants_hu and cbct_or_uncal) or (
-            wants_hu and not (modality == "CT" and (rescale_type == "HU" or phantom_cal is True) and is_cbct is not True)
-        ) or (intensity_unit == "GV_uncalibrated" and (allows_misch is True or req_disc is False)):
-            status = _escalate_status(status or "UNKNOWN", "BLOCKED")
-            extra_reasons.append("F06_UNCALIBRATED_HU_CLAIM_BLOCKED")
+    if DOMAIN_ALIAS_MAP.get(dk_norm) == "imaging_f06" and _is_imaging_f06_contradiction(mapping):
+        status = _escalate_status(status or "UNKNOWN", "BLOCKED")
+        extra_reasons.append("F06_UNCALIBRATED_HU_CLAIM_BLOCKED")
 
     # Canal / anterior loop margin
     canal_mm = _safe_float(mapping, "canal_clearance_mm", "clearance_mm", "min_distance_mm", "measured_mm")
@@ -1906,6 +2014,8 @@ def explain_case_qc_state(
     closed back to the deterministic Vietnamese explanation if ``llm_refiner``
     is absent, errors, times out, or violates PHI/F06/no-approval rules.
     """
+    # Pre-scrub check so sanitizer redaction of "HU_calibrated_CT" / "HU" never hides F06 contradictions.
+    raw_f06_contradiction = _has_raw_imaging_f06_contradiction(qc_state, diagnostics)
     clean_state, red_state = sanitize_copilot_context_with_stats(qc_state)
     clean_diag, red_diag = sanitize_copilot_context_with_stats(diagnostics) if diagnostics is not None else ({}, 0)
     total_redactions = red_state + red_diag
@@ -1969,6 +2079,12 @@ def explain_case_qc_state(
         dk = DOMAIN_ALIAS_MAP.get(k.lower()) if type(k) is str else None
         if dk is not None and isinstance(v, Mapping):
             _merge_diagnostic_into_domain(domain_data[dk], k, v)
+
+    if raw_f06_contradiction:
+        img_slot = domain_data["imaging_f06"]
+        img_slot["status"] = _escalate_status(img_slot["status"], "BLOCKED")
+        if "F06_UNCALIBRATED_HU_CLAIM_BLOCKED" not in img_slot["reason_codes"]:
+            img_slot["reason_codes"].append("F06_UNCALIBRATED_HU_CLAIM_BLOCKED")
 
     # 4. Build deterministic domain findings
     draft_findings: List[CopilotFinding] = []
