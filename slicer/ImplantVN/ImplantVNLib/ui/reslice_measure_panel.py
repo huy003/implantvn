@@ -390,9 +390,9 @@ class ResliceMeasurePanel:
 
     def _restore_views(self) -> None:
         for node, matrix, composite, background, volume_id in self._views:
-            node.GetSliceToRAS().DeepCopy(matrix)
-            node.UpdateMatrices()
             if composite.GetBackgroundVolumeID() == volume_id:
+                node.GetSliceToRAS().DeepCopy(matrix)
+                node.UpdateMatrices()
                 composite.SetBackgroundVolumeID(background)
         if self._views:
             self.step.session.last_reslice = None
