@@ -2,10 +2,17 @@
 # Strict ASCII-only, CRLF, PowerShell 5.1 compatible, offline-first, fail-closed.
 #
 # Usage:
-#   # Dry-run staging + allowlist/blocklist audit (no Slicer ZIP or ISCC required):
+#   # Dry-run staging + allowlist/blocklist audit (no Slicer installer/ZIP or ISCC required):
 #   powershell -ExecutionPolicy Bypass -File packaging\windows\build_installer.ps1 -Version 0.1.0-beta -DryRun
 #
-#   # Full unsigned beta installer build (with offline Slicer 5.8.1 ZIP + matplotlib<3.10 wheelhouse):
+#   # Full unsigned beta installer build (official Slicer 5.8.1 NSIS installer + offline matplotlib wheelhouse):
+#   powershell -ExecutionPolicy Bypass -File packaging\windows\build_installer.ps1 `
+#       -Version 0.1.0-beta `
+#       -SlicerInstaller C:\BuildInputs\Slicer-5.8.1-win-amd64.exe `
+#       -SlicerSha256 <64-char-sha256> `
+#       -MatplotlibWheelDir C:\BuildInputs\matplotlib_py39_wheels
+#
+#   # Alternative using portable Slicer ZIP (-SlicerZip is mutually exclusive with -SlicerInstaller):
 #   powershell -ExecutionPolicy Bypass -File packaging\windows\build_installer.ps1 `
 #       -Version 0.1.0-beta `
 #       -SlicerZip C:\BuildInputs\Slicer-5.8.1-win-amd64.zip `
@@ -14,17 +21,20 @@
 #
 #   # Signed clinic release build (signs DIBIXStudio.exe + Setup.exe and runs signtool verify /pa):
 #   powershell -ExecutionPolicy Bypass -File packaging\windows\build_installer.ps1 `
-#       -Version 0.1.0-beta -SlicerZip ... -SlicerSha256 ... -MatplotlibWheelDir ... -Signed
+#       -Version 0.1.0-beta -SlicerInstaller ... -SlicerSha256 ... -MatplotlibWheelDir ... -Signed
 
 param(
     [string]$Version = "0.1.0-beta",
+    [string]$SlicerInstaller = "",
     [string]$SlicerZip = "",
     [string]$SlicerSha256 = "",
     [string]$MatplotlibWheelDir = "",
+    [string]$MatplotlibVersion = "",
     [string]$OutDir = "",
     [switch]$DryRun,
     [switch]$Signed,
     [switch]$SkipIscc,
+    [switch]$IncludeSyntheticReviewer,
     [string]$CertThumbprint = "",
     [string]$TimestampUrl = "http://timestamp.digicert.com"
 )
@@ -40,6 +50,7 @@ try {
 # Deterministic UTF-8 and strict offline environment locks.
 $env:PYTHONUTF8 = "1"
 $env:PIP_NO_INDEX = "1"
+$env:PIP_DISABLE_PIP_VERSION_CHECK = "1"
 $env:HF_HUB_OFFLINE = "1"
 $env:TRANSFORMERS_OFFLINE = "1"
 $env:NO_ALBUMENTATIONS_UPDATE = "1"
@@ -51,9 +62,26 @@ Remove-Item Env:PYTHONNOUSERSITE -ErrorAction SilentlyContinue
 Remove-Item Env:VIRTUAL_ENV -ErrorAction SilentlyContinue
 Remove-Item Env:PYTHONOPTIMIZE -ErrorAction SilentlyContinue
 Remove-Item Env:PYTHONSTARTUP -ErrorAction SilentlyContinue
+Remove-Item Env:PYTHONUSERBASE -ErrorAction SilentlyContinue
+Remove-Item Env:PYTHONCASEOK -ErrorAction SilentlyContinue
 
 if ($Version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z._-]+)?$') {
     Write-Error "[DIBIX Build] Invalid -Version '$Version'. Expected semver such as 0.1.0-beta."
+    exit 1
+}
+
+if (-not [string]::IsNullOrWhiteSpace($SlicerInstaller) -and -not [string]::IsNullOrWhiteSpace($SlicerZip)) {
+    Write-Error "[DIBIX Build] Specify either -SlicerInstaller or -SlicerZip, not both."
+    exit 1
+}
+
+if ($TimestampUrl -notmatch '^https?://[^\s]+$') {
+    Write-Error "[DIBIX Build] Invalid -TimestampUrl. Expected http:// or https:// URL."
+    exit 1
+}
+
+if (-not [string]::IsNullOrWhiteSpace($CertThumbprint) -and $CertThumbprint -notmatch '^[0-9A-Fa-f]{40}$') {
+    Write-Error "[DIBIX Build] -CertThumbprint must be a 40-character hexadecimal SHA-1 thumbprint."
     exit 1
 }
 
@@ -75,9 +103,9 @@ $SetupExeName = "DIBIX-Studio-Setup-$Version-win64.exe"
 $SetupExePath = Join-Path $OutDir $SetupExeName
 $SetupShaPath = "$SetupExePath.sha256"
 
-# Explicit allowlist and blocklist definitions (fail-closed PHI/artifact hygiene).
+# Explicit allowlist and blocklist definitions (R-PKG2-6 fail-closed PHI/artifact hygiene).
 $AllowedTopDirs = @("ivn", "slicer\ImplantVN", "config", "scripts")
-$BlockedDirNames = @("cases", "outputs", ".venv", "venv", ".git", "__pycache__", ".pytest_cache", "pdfs")
+$BlockedDirNames = @("cases", "outputs", ".venv", "venv", ".git", "__pycache__", ".pytest_cache", "pdfs", "seg_tmp")
 $BlockedConfigSubdirs = @("config\catalogs\pdfs", "config\catalogs\local", "config\catalogs\staging")
 $BlockedFileGlobs = @("*.local.json", "*.dcm", "*.stl", "*.npz", "*.pyc", "*.pyo")
 
@@ -110,6 +138,20 @@ function Test-ReparseInChain {
             return $false
         }
         $cur = $parent
+    }
+    return $true
+}
+
+function Test-IsAsciiString {
+    param([string]$Value)
+    if ([string]::IsNullOrEmpty($Value)) {
+        return $false
+    }
+    for ($i = 0; $i -lt $Value.Length; $i++) {
+        $code = [int][char]$Value[$i]
+        if ($code -lt 32 -or $code -gt 126) {
+            return $false
+        }
     }
     return $true
 }
@@ -149,31 +191,87 @@ function Copy-AllowlistedTree {
         Write-Error "[DIBIX Build] Missing required allowlisted directory: $RelPrefix"
         exit 1
     }
+    if (Test-IsReparsePoint $SourceRoot) {
+        Write-Error "[DIBIX Build] Symlink/reparse point blocked at allowlisted root: $RelPrefix"
+        exit 1
+    }
     $count = 0
-    $files = Get-ChildItem -LiteralPath $SourceRoot -File -Recurse -Force
-    foreach ($f in $files) {
-        if (Test-IsReparsePoint $f.FullName) {
-            Write-Error "[DIBIX Build] Symlink/reparse point blocked in staging source: $($f.Name)"
-            exit 1
+    # Iterative walk avoids following directory symlinks/junctions under PowerShell 5.1.
+    $stack = New-Object System.Collections.Generic.Stack[string]
+    $stack.Push($SourceRoot)
+    while ($stack.Count -gt 0) {
+        $curDir = $stack.Pop()
+        $entries = Get-ChildItem -LiteralPath $curDir -Force
+        foreach ($entry in $entries) {
+            $subRel = $entry.FullName.Substring($SourceRoot.Length).TrimStart('\', '/')
+            $fullRel = Join-Path $RelPrefix $subRel
+            if (Test-IsBlockedRelativePath $fullRel) {
+                continue
+            }
+            if (Test-IsReparsePoint $entry.FullName) {
+                Write-Error "[DIBIX Build] Symlink/reparse point blocked in staging source: $fullRel"
+                exit 1
+            }
+            if ($entry.PSIsContainer) {
+                $stack.Push($entry.FullName)
+                continue
+            }
+            $destFile = Join-Path $DestRoot $subRel
+            $destParent = Split-Path -Parent $destFile
+            if (-not (Test-Path -LiteralPath $destParent)) {
+                New-Item -ItemType Directory -Force -Path $destParent | Out-Null
+            }
+            Copy-Item -LiteralPath $entry.FullName -Destination $destFile -Force
+            $count++
         }
-        $subRel = $f.FullName.Substring($SourceRoot.Length).TrimStart('\', '/')
-        $fullRel = Join-Path $RelPrefix $subRel
-        if (Test-IsBlockedRelativePath $fullRel) {
-            continue
-        }
-        $destFile = Join-Path $DestRoot $subRel
-        $destParent = Split-Path -Parent $destFile
-        if (-not (Test-Path -LiteralPath $destParent)) {
-            New-Item -ItemType Directory -Force -Path $destParent | Out-Null
-        }
-        Copy-Item -LiteralPath $f.FullName -Destination $destFile -Force
-        $count++
     }
     return $count
 }
 
+function Sanitize-StagedReviewersJson {
+    param(
+        [string]$ReviewersFile,
+        [bool]$AllowSynthetic
+    )
+    if (-not (Test-Path -LiteralPath $ReviewersFile -PathType Leaf)) {
+        return
+    }
+    if ($AllowSynthetic) {
+        Write-Host "[DIBIX Build] WARNING: -IncludeSyntheticReviewer set; keeping SYNTHETIC reviewer entries per explicit Owner override."
+        return
+    }
+    $raw = [System.IO.File]::ReadAllText($ReviewersFile, [System.Text.UTF8Encoding]::new($false))
+    $obj = $raw | ConvertFrom-Json
+    if ($null -eq $obj -or $null -eq $obj.reviewers) {
+        Write-Error "[DIBIX Build] FAIL-CLOSED: Invalid config/reviewers.json format."
+        exit 1
+    }
+    $filtered = @()
+    foreach ($rev in $obj.reviewers) {
+        $name = [string]$rev
+        if ($name -notmatch '(?i)^SYNTHETIC') {
+            $filtered += $name
+        }
+    }
+    if ($filtered.Count -eq 0) {
+        Write-Error "[DIBIX Build] FAIL-CLOSED: Stripping SYNTHETIC reviewers left config/reviewers.json empty."
+        exit 1
+    }
+    $outObj = [ordered]@{
+        schema_version = [string]$obj.schema_version
+        note = "Packaged clinic allowlist (SYNTHETIC test reviewer stripped by default; AI/agent blocked)."
+        reviewers = @($filtered)
+    }
+    $jsonOut = $outObj | ConvertTo-Json -Depth 4
+    [System.IO.File]::WriteAllText($ReviewersFile, $jsonOut + "`r`n", [System.Text.UTF8Encoding]::new($false))
+    Write-Host "[DIBIX Build] Stripped SYNTHETIC reviewer entries from staged config/reviewers.json ($($filtered.Count) remaining)."
+}
+
 function Assert-StagingClean {
-    param([string]$RootDir)
+    param(
+        [string]$RootDir,
+        [bool]$AllowSynthetic
+    )
     $allItems = Get-ChildItem -LiteralPath $RootDir -Recurse -Force
     foreach ($item in $allItems) {
         $rel = $item.FullName.Substring($RootDir.Length).TrimStart('\', '/')
@@ -185,6 +283,171 @@ function Assert-StagingClean {
             exit 1
         }
     }
+    if (-not $AllowSynthetic) {
+        $revPath = Join-Path $RootDir "config\reviewers.json"
+        if (Test-Path -LiteralPath $revPath -PathType Leaf) {
+            $revObj = ([System.IO.File]::ReadAllText($revPath, [System.Text.UTF8Encoding]::new($false))) | ConvertFrom-Json
+            if ($null -eq $revObj -or $null -eq $revObj.reviewers -or @($revObj.reviewers).Count -eq 0) {
+                Write-Error "[DIBIX Build] FAIL-CLOSED: Invalid or empty staged config/reviewers.json."
+                exit 1
+            }
+            foreach ($rev in $revObj.reviewers) {
+                if (([string]$rev) -match '(?i)^SYNTHETIC') {
+                    Write-Error "[DIBIX Build] FAIL-CLOSED: SYNTHETIC reviewer found in staged config/reviewers.json."
+                    exit 1
+                }
+            }
+        }
+    }
+}
+
+function Get-TreeManifestHash {
+    param([string]$RootDir)
+    $fullRoot = [System.IO.Path]::GetFullPath($RootDir).TrimEnd('\') + '\'
+    $files = Get-ChildItem -LiteralPath $RootDir -File -Recurse -Force |
+        Sort-Object { $_.FullName.Substring($fullRoot.Length).Replace('\', '/').ToLowerInvariant() }
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    $utf8 = [System.Text.UTF8Encoding]::new($false)
+    $fileCount = 0
+    try {
+        foreach ($f in $files) {
+            $relPosix = $f.FullName.Substring($fullRoot.Length).Replace('\', '/').ToLowerInvariant()
+            $fileHash = (Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            $line = "$relPosix`0$($f.Length)`0$fileHash`n"
+            $bytes = $utf8.GetBytes($line)
+            [void]$sha.TransformBlock($bytes, 0, $bytes.Length, $null, 0)
+            $fileCount++
+        }
+        [void]$sha.TransformFinalBlock([byte[]]::new(0), 0, 0)
+        $digest = ([System.BitConverter]::ToString($sha.Hash)).Replace('-', '').ToLowerInvariant()
+    } finally {
+        $sha.Dispose()
+    }
+    return [ordered]@{
+        sha256 = $digest
+        file_count = $fileCount
+    }
+}
+
+function Expand-ZipSafely {
+    param(
+        [string]$ZipPath,
+        [string]$DestDir
+    )
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $destFull = [System.IO.Path]::GetFullPath($DestDir).TrimEnd('\') + '\'
+    $archive = [System.IO.Compression.ZipFile]::OpenRead($ZipPath)
+    try {
+        foreach ($entry in $archive.Entries) {
+            $normalized = $entry.FullName.Replace('/', '\')
+            if ([string]::IsNullOrEmpty($normalized)) {
+                continue
+            }
+            if ([System.IO.Path]::IsPathRooted($normalized)) {
+                Write-Error "[DIBIX Build] FAIL-CLOSED: Rooted ZIP entry rejected: $($entry.FullName)"
+                exit 1
+            }
+            $targetPath = [System.IO.Path]::GetFullPath((Join-Path $destFull $normalized))
+            if (-not $targetPath.StartsWith($destFull, [System.StringComparison]::OrdinalIgnoreCase)) {
+                Write-Error "[DIBIX Build] FAIL-CLOSED: Zip Slip entry rejected: $($entry.FullName)"
+                exit 1
+            }
+            if ($entry.FullName.EndsWith("/") -or $entry.FullName.EndsWith("\")) {
+                New-Item -ItemType Directory -Force -Path $targetPath | Out-Null
+            } else {
+                $parentDir = Split-Path -Parent $targetPath
+                if (-not (Test-Path -LiteralPath $parentDir)) {
+                    New-Item -ItemType Directory -Force -Path $parentDir | Out-Null
+                }
+                [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $targetPath, $true)
+            }
+        }
+    } finally {
+        $archive.Dispose()
+    }
+}
+
+function Copy-BundledLicenses {
+    param(
+        [string]$SlicerRuntimeDir,
+        [string]$LicensesOutDir
+    )
+    if (-not (Test-Path -LiteralPath $SlicerRuntimeDir -PathType Container)) {
+        return 0
+    }
+    $scanRoots = @(
+        @{ dir = $SlicerRuntimeDir; max_depth = 1; tag = "slicer" },
+        @{ dir = (Join-Path $SlicerRuntimeDir "doc"); max_depth = 3; tag = "slicer-doc" },
+        @{ dir = (Join-Path $SlicerRuntimeDir "share"); max_depth = 3; tag = "slicer-share" },
+        @{ dir = (Join-Path $SlicerRuntimeDir "lib\Python\Lib\site-packages"); max_depth = 3; tag = "python-deps" }
+    )
+    $patterns = @("LICENSE*", "COPYING*", "NOTICE*", "COPYRIGHT*", "THIRD_PARTY*", "*DejaVu*LICENSE*")
+    $copied = 0
+    foreach ($spec in $scanRoots) {
+        $base = $spec.dir
+        if (-not (Test-Path -LiteralPath $base -PathType Container) -or (Test-IsReparsePoint $base)) {
+            continue
+        }
+        $stack = New-Object System.Collections.Generic.Stack[object]
+        $stack.Push(@{ dir = $base; depth = 0 })
+        while ($stack.Count -gt 0) {
+            $node = $stack.Pop()
+            $curDir = [string]$node.dir
+            $curDepth = [int]$node.depth
+            $entries = Get-ChildItem -LiteralPath $curDir -Force -ErrorAction SilentlyContinue
+            foreach ($entry in $entries) {
+                if (Test-IsReparsePoint $entry.FullName) {
+                    continue
+                }
+                if ($entry.PSIsContainer) {
+                    if ($curDepth -lt $spec.max_depth) {
+                        $stack.Push(@{ dir = $entry.FullName; depth = ($curDepth + 1) })
+                    }
+                    continue
+                }
+                if ($entry.Length -gt 2097152) {
+                    continue
+                }
+                $matched = $false
+                foreach ($pat in $patterns) {
+                    if ($entry.Name -like $pat) {
+                        $matched = $true
+                        break
+                    }
+                }
+                if (-not $matched) {
+                    continue
+                }
+                $rel = $entry.FullName.Substring($base.Length).TrimStart('\')
+                $dst = Join-Path (Join-Path $LicensesOutDir $spec.tag) $rel
+                $dstParent = Split-Path -Parent $dst
+                if (-not (Test-Path -LiteralPath $dstParent)) {
+                    New-Item -ItemType Directory -Force -Path $dstParent | Out-Null
+                }
+                Copy-Item -LiteralPath $entry.FullName -Destination $dst -Force
+                $copied++
+            }
+        }
+    }
+    return $copied
+}
+
+function Find-SevenZip {
+    $cmd = Get-Command "7z.exe" -ErrorAction SilentlyContinue
+    if ($cmd) {
+        return $cmd.Source
+    }
+    $pf = ${env:ProgramFiles}
+    $pf86 = ${env:ProgramFiles(x86)}
+    $candidates = @()
+    if ($pf) { $candidates += (Join-Path $pf "7-Zip\7z.exe") }
+    if ($pf86) { $candidates += (Join-Path $pf86 "7-Zip\7z.exe") }
+    foreach ($c in $candidates) {
+        if (Test-Path -LiteralPath $c -PathType Leaf) {
+            return $c
+        }
+    }
+    return $null
 }
 
 function Find-SignTool {
@@ -192,14 +455,17 @@ function Find-SignTool {
     if ($cmd) {
         return $cmd.Source
     }
-    $kitsRoot = Join-Path ${env:ProgramFiles(x86)} "Windows Kits\10\bin"
-    if (Test-Path -LiteralPath $kitsRoot -PathType Container) {
-        $found = Get-ChildItem -LiteralPath $kitsRoot -Filter "signtool.exe" -File -Recurse -ErrorAction SilentlyContinue |
-            Where-Object { $_.FullName -like "*\x64\signtool.exe" } |
-            Sort-Object FullName -Descending |
-            Select-Object -First 1
-        if ($found) {
-            return $found.FullName
+    $pf86 = ${env:ProgramFiles(x86)}
+    if ($pf86) {
+        $kitsRoot = Join-Path $pf86 "Windows Kits\10\bin"
+        if (Test-Path -LiteralPath $kitsRoot -PathType Container) {
+            $found = Get-ChildItem -LiteralPath $kitsRoot -Filter "signtool.exe" -File -Recurse -ErrorAction SilentlyContinue |
+                Where-Object { $_.FullName -like "*\x64\signtool.exe" } |
+                Sort-Object FullName -Descending |
+                Select-Object -First 1
+            if ($found) {
+                return $found.FullName
+            }
         }
     }
     return $null
@@ -236,11 +502,10 @@ function Find-Iscc {
     if ($cmd) {
         return $cmd.Source
     }
-    $candidates = @(
-        (Join-Path ${env:ProgramFiles(x86)} "Inno Setup 6\ISCC.exe"),
-        (Join-Path $env:ProgramFiles "Inno Setup 6\ISCC.exe"),
-        (Join-Path $env:LOCALAPPDATA "Programs\Inno Setup 6\ISCC.exe")
-    )
+    $candidates = @()
+    if (${env:ProgramFiles(x86)}) { $candidates += (Join-Path ${env:ProgramFiles(x86)} "Inno Setup 6\ISCC.exe") }
+    if (${env:ProgramFiles}) { $candidates += (Join-Path ${env:ProgramFiles} "Inno Setup 6\ISCC.exe") }
+    if (${env:LOCALAPPDATA}) { $candidates += (Join-Path ${env:LOCALAPPDATA} "Programs\Inno Setup 6\ISCC.exe") }
     foreach ($c in $candidates) {
         if ($c -and (Test-Path -LiteralPath $c -PathType Leaf)) {
             return $c
@@ -274,8 +539,41 @@ function Invoke-PythonJsonProbe {
     return ($Joined | ConvertFrom-Json)
 }
 
+function Get-PipFreezeMap {
+    param([string]$PythonExe)
+    $PrevEap = $ErrorActionPreference
+    $RawOut = @()
+    $ExitCode = -1
+    try {
+        $ErrorActionPreference = 'Continue'
+        $RawOut = @(& $PythonExe -X utf8 -m pip freeze --disable-pip-version-check 2>&1)
+        $ExitCode = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $PrevEap
+    }
+    if ($ExitCode -ne 0) {
+        Write-Error "[DIBIX Build] pip freeze failed (exit code $ExitCode)."
+        exit $ExitCode
+    }
+    $map = @{}
+    foreach ($item in $RawOut) {
+        if ($item -is [System.Management.Automation.ErrorRecord]) {
+            continue
+        }
+        $line = ([string]$item).Trim()
+        if ($line -match '^([A-Za-z0-9._-]+)(?:==|===|\s+@\s+)(.+)$') {
+            $pkg = $Matches[1].ToLowerInvariant().Replace('_', '-')
+            $map[$pkg] = $line
+        }
+    }
+    return $map
+}
+
 Write-Host "[DIBIX Build] DIBIX Studio Path A Windows Installer Builder"
 Write-Host "[DIBIX Build] Version=$Version | DryRun=$DryRun | Signed=$Signed | SkipIscc=$SkipIscc"
+if (-not $Signed) {
+    Write-Host "[DIBIX Build] NOTE: Unsigned build is for INTERNAL founder/doctor PCs only (R-PKG2-12)."
+}
 
 if (Test-ReparseInChain $OutDir) {
     Write-Error "[DIBIX Build] OutDir (or a parent directory) is a symlink/junction/reparse point. Refusing."
@@ -305,6 +603,10 @@ if ($GitCmd) {
 # Prepare clean staging directory.
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 if (Test-Path -LiteralPath $StagingDir) {
+    if (Test-ReparseInChain $StagingDir) {
+        Write-Error "[DIBIX Build] StagingDir is a symlink/reparse point. Refusing."
+        exit 1
+    }
     Remove-Item -LiteralPath $StagingDir -Recurse -Force
 }
 New-Item -ItemType Directory -Force -Path $StagingDir | Out-Null
@@ -320,9 +622,12 @@ foreach ($relDir in $AllowedTopDirs) {
     $StagedCount += Copy-AllowlistedTree -SourceRoot $srcDir -DestRoot $dstDir -RelPrefix $relDir
 }
 
+# R-PKG2-6: Strip SYNTHETIC test reviewer from staged config/reviewers.json by default.
+Sanitize-StagedReviewersJson -ReviewersFile (Join-Path $StagingDir "config\reviewers.json") -AllowSynthetic ([bool]$IncludeSyntheticReviewer)
+
 $ThirdPartySrc = Join-Path $RepoRoot "THIRD_PARTY.md"
-if (-not (Test-Path -LiteralPath $ThirdPartySrc -PathType Leaf)) {
-    Write-Error "[DIBIX Build] Missing required THIRD_PARTY.md."
+if (-not (Test-Path -LiteralPath $ThirdPartySrc -PathType Leaf) -or (Test-IsReparsePoint $ThirdPartySrc)) {
+    Write-Error "[DIBIX Build] Missing or symlinked THIRD_PARTY.md."
     exit 1
 }
 Copy-Item -LiteralPath $ThirdPartySrc -Destination (Join-Path $StagingDir "THIRD_PARTY.md") -Force
@@ -330,17 +635,49 @@ $StagedCount++
 
 $LicenseFiles = Get-ChildItem -LiteralPath $RepoRoot -Filter "LICENSE*" -File -ErrorAction SilentlyContinue
 foreach ($lf in $LicenseFiles) {
+    if (Test-IsReparsePoint $lf.FullName) {
+        Write-Error "[DIBIX Build] Symlink/reparse point blocked in LICENSE file: $($lf.Name)"
+        exit 1
+    }
     Copy-Item -LiteralPath $lf.FullName -Destination (Join-Path $StagingDir $lf.Name) -Force
     $StagedCount++
 }
 
-Assert-StagingClean -RootDir $StagingDir
+# R-PKG2-12: Write UTF-8 BOM INSTALL_NOTICE.txt shown in Inno Setup InfoBeforeFile.
+$DisclaimerVi = [regex]::Unescape("Nguy\u00ean m\u1eabu nghi\u00ean c\u1ee9u \u2014 ch\u01b0a \u0111\u0103ng k\u00fd thi\u1ebft b\u1ecb y t\u1ebf (ESTIMATED).")
+$InstallNoticeLines = @(
+    "DIBIX Studio (DITHABI) - Standalone Windows Research Prototype",
+    "Version: $Version",
+    "",
+    $DisclaimerVi,
+    "Research prototype for clinician-supervised single-tooth implant planning.",
+    "NOT cleared or registered for clinical treatment.",
+    "All AI-generated outputs remain draft_ai / ESTIMATED until explicit human clinician review.",
+    "",
+    "Offline-first: this installer makes no network requests at install or runtime.",
+    "Third-party licenses (3D Slicer, Qt LGPL, VTK, ITK, DCMTK, Python PSF, matplotlib/DejaVu,",
+    "and repo notices) are preserved verbatim under the installed licenses\ folder and THIRD_PARTY.md."
+)
+$InstallNoticePath = Join-Path $StagingDir "INSTALL_NOTICE.txt"
+[System.IO.File]::WriteAllText(
+    $InstallNoticePath,
+    ($InstallNoticeLines -join "`r`n") + "`r`n",
+    [System.Text.UTF8Encoding]::new($true)
+)
+
+Assert-StagingClean -RootDir $StagingDir -AllowSynthetic ([bool]$IncludeSyntheticReviewer)
 Write-Host "[DIBIX Build] Staged $StagedCount clean files (allowlist verified, 0 blocked artifacts)."
 
 # ---------------------------------------------------------------------------
-# Step 2: Verify portable 3D Slicer ZIP SHA-256 (fail-closed) and extract
+# Step 2: Verify Slicer 5.8.1 installer/ZIP SHA-256 (fail-closed) and stage
 # ---------------------------------------------------------------------------
 $VerifiedSlicerSha = ""
+$SlicerSourceKind = "none"
+$SlicerTreeManifest = [ordered]@{
+    sha256 = ""
+    file_count = 0
+}
+$MatplotlibWheelRecords = @()
 $RuntimeVersions = [ordered]@{
     python = $null
     numpy = $null
@@ -349,16 +686,20 @@ $RuntimeVersions = [ordered]@{
 }
 
 if (-not $DryRun) {
-    if ([string]::IsNullOrWhiteSpace($SlicerZip) -or [string]::IsNullOrWhiteSpace($SlicerSha256)) {
-        Write-Error "[DIBIX Build] Both -SlicerZip and -SlicerSha256 are required unless -DryRun is specified."
+    $UseInstaller = -not [string]::IsNullOrWhiteSpace($SlicerInstaller)
+    $SlicerInputPath = if ($UseInstaller) { $SlicerInstaller } else { $SlicerZip }
+    $SlicerSourceKind = if ($UseInstaller) { "installer_exe" } else { "portable_zip" }
+
+    if ([string]::IsNullOrWhiteSpace($SlicerInputPath) -or [string]::IsNullOrWhiteSpace($SlicerSha256)) {
+        Write-Error "[DIBIX Build] Provide (-SlicerInstaller or -SlicerZip) AND -SlicerSha256 unless -DryRun is specified."
         exit 1
     }
-    if (-not (Test-Path -LiteralPath $SlicerZip -PathType Leaf)) {
-        Write-Error "[DIBIX Build] Slicer ZIP not found."
+    if (-not (Test-Path -LiteralPath $SlicerInputPath -PathType Leaf)) {
+        Write-Error "[DIBIX Build] Slicer input package not found."
         exit 1
     }
-    if (Test-ReparseInChain $SlicerZip) {
-        Write-Error "[DIBIX Build] Slicer ZIP path contains a symlink/reparse point. Refusing."
+    if (Test-ReparseInChain $SlicerInputPath) {
+        Write-Error "[DIBIX Build] Slicer input package path contains a symlink/reparse point. Refusing."
         exit 1
     }
     $ExpectedSha = $SlicerSha256.Trim().ToLowerInvariant()
@@ -367,36 +708,69 @@ if (-not $DryRun) {
         exit 1
     }
 
-    Write-Host "[DIBIX Build] Step 2: Verifying portable Slicer ZIP SHA-256..."
-    $ActualSha = (Get-FileHash -LiteralPath $SlicerZip -Algorithm SHA256).Hash.ToLowerInvariant()
+    Write-Host "[DIBIX Build] Step 2: Verifying Slicer ($SlicerSourceKind) SHA-256..."
+    $ActualSha = (Get-FileHash -LiteralPath $SlicerInputPath -Algorithm SHA256).Hash.ToLowerInvariant()
     if ($ActualSha -ne $ExpectedSha) {
-        Write-Error "[DIBIX Build] FAIL-CLOSED: Slicer ZIP SHA-256 mismatch! Expected=$ExpectedSha Actual=$ActualSha"
+        Write-Error "[DIBIX Build] FAIL-CLOSED: Slicer SHA-256 mismatch! Expected=$ExpectedSha Actual=$ActualSha"
         exit 1
     }
     $VerifiedSlicerSha = $ActualSha
-    Write-Host "[DIBIX Build] Slicer ZIP SHA-256 verified OK."
+    Write-Host "[DIBIX Build] Slicer SHA-256 verified OK."
 
     $ExtractTmp = Join-Path $OutDir "_slicer_extract_tmp"
     if (Test-Path -LiteralPath $ExtractTmp) {
+        if (Test-ReparseInChain $ExtractTmp) {
+            Write-Error "[DIBIX Build] ExtractTmp is a symlink/reparse point. Refusing."
+            exit 1
+        }
         Remove-Item -LiteralPath $ExtractTmp -Recurse -Force
     }
     New-Item -ItemType Directory -Force -Path $ExtractTmp | Out-Null
-    Expand-Archive -LiteralPath $SlicerZip -DestinationPath $ExtractTmp -Force
 
-    $FoundSlicerExe = Get-ChildItem -LiteralPath $ExtractTmp -Filter "Slicer.exe" -File -Recurse |
-        Select-Object -First 1
-    if ($null -eq $FoundSlicerExe) {
-        Remove-Item -LiteralPath $ExtractTmp -Recurse -Force -ErrorAction SilentlyContinue
-        Write-Error "[DIBIX Build] Slicer.exe not found inside extracted Slicer ZIP."
-        exit 1
+    try {
+        if ($UseInstaller) {
+            if (-not (Test-IsAsciiString $ExtractTmp)) {
+                Write-Error "[DIBIX Build] Staging extract path must be ASCII-only for NSIS Slicer staging."
+                exit 1
+            }
+            $SevenZipExe = Find-SevenZip
+            if ($SevenZipExe) {
+                Write-Host "[DIBIX Build] Extracting Slicer NSIS installer via 7z.exe (zero registry side effects)..."
+                & $SevenZipExe x -y "-o$ExtractTmp" $SlicerInputPath
+                if ($LASTEXITCODE -ne 0) {
+                    Write-Error "[DIBIX Build] 7z.exe extraction of Slicer installer failed (exit code $LASTEXITCODE)."
+                    exit $LASTEXITCODE
+                }
+            } else {
+                Write-Host "[DIBIX Build] Running Slicer NSIS installer silently (/S /D=...) into staging dir..."
+                $proc = Start-Process -FilePath $SlicerInputPath -ArgumentList "/S /D=$ExtractTmp" -Wait -PassThru
+                if ($proc.ExitCode -ne 0) {
+                    Write-Error "[DIBIX Build] Slicer NSIS installer failed (exit code $($proc.ExitCode))."
+                    exit $proc.ExitCode
+                }
+            }
+        } else {
+            Write-Host "[DIBIX Build] Extracting portable Slicer ZIP with Zip Slip containment check..."
+            Expand-ZipSafely -ZipPath $SlicerInputPath -DestDir $ExtractTmp
+        }
+
+        $FoundSlicerExe = Get-ChildItem -LiteralPath $ExtractTmp -Filter "Slicer.exe" -File -Recurse |
+            Select-Object -First 1
+        if ($null -eq $FoundSlicerExe) {
+            Write-Error "[DIBIX Build] Slicer.exe not found inside staged Slicer runtime."
+            exit 1
+        }
+        $SlicerRuntimeDest = Join-Path $StagingDir "slicer-runtime"
+        Move-Item -LiteralPath $FoundSlicerExe.Directory.FullName -Destination $SlicerRuntimeDest
+    } finally {
+        if ((Test-Path -LiteralPath $ExtractTmp) -and -not (Test-ReparseInChain $ExtractTmp)) {
+            Remove-Item -LiteralPath $ExtractTmp -Recurse -Force -ErrorAction SilentlyContinue
+        }
     }
-    $SlicerRuntimeDest = Join-Path $StagingDir "slicer-runtime"
-    Move-Item -LiteralPath $FoundSlicerExe.Directory.FullName -Destination $SlicerRuntimeDest
-    Remove-Item -LiteralPath $ExtractTmp -Recurse -Force -ErrorAction SilentlyContinue
 
     $PythonSlicerExe = Join-Path $SlicerRuntimeDest "bin\PythonSlicer.exe"
     if (-not (Test-Path -LiteralPath $PythonSlicerExe -PathType Leaf)) {
-        Write-Error "[DIBIX Build] Missing slicer-runtime\bin\PythonSlicer.exe after extraction."
+        Write-Error "[DIBIX Build] Missing slicer-runtime\bin\PythonSlicer.exe after staging."
         exit 1
     }
 
@@ -413,16 +787,17 @@ print(json.dumps({
 }))
 '@
     $PreInfo = Invoke-PythonJsonProbe -PythonExe $PythonSlicerExe -SingleQuotedCode $PreProbeCode
+    $PreFreeze = Get-PipFreezeMap -PythonExe $PythonSlicerExe
     $RuntimeVersions.python = [string]$PreInfo.python
     $RuntimeVersions.numpy = [string]$PreInfo.numpy
     $RuntimeVersions.pydicom = [string]$PreInfo.pydicom
     Write-Host "[DIBIX Build] Slicer runtime pre-check: Python=$($PreInfo.python) numpy=$($PreInfo.numpy) pydicom=$($PreInfo.pydicom)"
 
     # -----------------------------------------------------------------------
-    # Step 3: Offline pinned matplotlib<3.10 install (preserving numpy/pydicom)
+    # Step 3: Offline pinned matplotlib<3.10 install (R-PKG2-7)
     # -----------------------------------------------------------------------
     if (-not [string]::IsNullOrWhiteSpace($MatplotlibWheelDir)) {
-        Write-Host "[DIBIX Build] Step 3: Installing offline matplotlib<3.10 wheels (--no-index --no-deps)..."
+        Write-Host "[DIBIX Build] Step 3: Installing offline matplotlib<3.10 wheels (--no-index --no-deps -c constraints.txt)..."
         if (-not (Test-Path -LiteralPath $MatplotlibWheelDir -PathType Container)) {
             Write-Error "[DIBIX Build] -MatplotlibWheelDir does not exist."
             exit 1
@@ -431,12 +806,16 @@ print(json.dumps({
             Write-Error "[DIBIX Build] -MatplotlibWheelDir contains a symlink/reparse point. Refusing."
             exit 1
         }
-        $AllWheels = @(Get-ChildItem -LiteralPath $MatplotlibWheelDir -Filter "*.whl" -File)
+        $AllWheels = @(Get-ChildItem -LiteralPath $MatplotlibWheelDir -Filter "*.whl" -File | Sort-Object Name)
         if ($AllWheels.Count -eq 0) {
             Write-Error "[DIBIX Build] No .whl files found in -MatplotlibWheelDir."
             exit 1
         }
         foreach ($whl in $AllWheels) {
+            if (Test-IsReparsePoint $whl.FullName) {
+                Write-Error "[DIBIX Build] Symlink/reparse point blocked in wheelhouse: $($whl.Name)"
+                exit 1
+            }
             $lname = $whl.Name.ToLowerInvariant()
             if ($lname.StartsWith("numpy-") -or $lname.StartsWith("pydicom-")) {
                 Write-Error "[DIBIX Build] FAIL-CLOSED: Refusing wheel '$($whl.Name)' to keep Slicer numpy and pydicom untouched."
@@ -448,16 +827,41 @@ print(json.dumps({
             }
         }
         $MatWhl = @($AllWheels | Where-Object { $_.Name.ToLowerInvariant().StartsWith("matplotlib-") })
-        if ($MatWhl.Count -eq 0) {
-            Write-Error "[DIBIX Build] FAIL-CLOSED: No pinned matplotlib<3.10 wheel found in -MatplotlibWheelDir."
+        if ($MatWhl.Count -ne 1) {
+            Write-Error "[DIBIX Build] FAIL-CLOSED: Expected exactly 1 matplotlib<3.10 wheel in -MatplotlibWheelDir (found $($MatWhl.Count))."
             exit 1
         }
+        if (-not [string]::IsNullOrWhiteSpace($MatplotlibVersion)) {
+            $MatPrefix = "matplotlib-$($MatplotlibVersion.Trim())-".ToLowerInvariant()
+            if (-not $MatWhl[0].Name.ToLowerInvariant().StartsWith($MatPrefix)) {
+                Write-Error "[DIBIX Build] FAIL-CLOSED: matplotlib wheel does not match requested -MatplotlibVersion '$MatplotlibVersion'."
+                exit 1
+            }
+        }
 
-        $WheelPaths = @($AllWheels | ForEach-Object { $_.FullName })
-        & $PythonSlicerExe -X utf8 -m pip install --no-index --no-deps --find-links $MatplotlibWheelDir @WheelPaths
-        if ($LASTEXITCODE -ne 0) {
-            Write-Error "[DIBIX Build] Offline matplotlib wheel install failed (exit code $LASTEXITCODE)."
-            exit $LASTEXITCODE
+        # R-PKG2-7: Pin numpy==1.26.4 and pydicom==2.4.4 (or verify exact match to pre-install Slicer pins).
+        $PinNumpy = if ($PreInfo.numpy -eq "1.26.4") { "1.26.4" } else { [string]$PreInfo.numpy }
+        $PinPydicom = if ($PreInfo.pydicom -eq "2.4.4") { "2.4.4" } else { [string]$PreInfo.pydicom }
+        $ConstraintsFile = Join-Path $OutDir "_slicer_pip_constraints.txt"
+        $ConstraintsLines = @(
+            "numpy==$PinNumpy",
+            "pydicom==$PinPydicom"
+        )
+        [System.IO.File]::WriteAllText(
+            $ConstraintsFile,
+            ($ConstraintsLines -join "`r`n") + "`r`n",
+            [System.Text.UTF8Encoding]::new($false)
+        )
+
+        try {
+            $WheelPaths = @($AllWheels | ForEach-Object { $_.FullName })
+            & $PythonSlicerExe -X utf8 -m pip install --disable-pip-version-check --no-index --no-deps --find-links $MatplotlibWheelDir -c $ConstraintsFile @WheelPaths
+            if ($LASTEXITCODE -ne 0) {
+                Write-Error "[DIBIX Build] Offline matplotlib wheel install failed (exit code $LASTEXITCODE)."
+                exit $LASTEXITCODE
+            }
+        } finally {
+            Remove-Item -LiteralPath $ConstraintsFile -Force -ErrorAction SilentlyContinue
         }
 
         # Literal here-string with ZERO double quotes (PowerShell 5.1 safe for python -c).
@@ -479,25 +883,46 @@ print(json.dumps({
 }))
 '@
         $PostInfo = Invoke-PythonJsonProbe -PythonExe $PythonSlicerExe -SingleQuotedCode $PostProbeCode
-        if ([string]$PostInfo.numpy -ne [string]$PreInfo.numpy) {
-            Write-Error "[DIBIX Build] FAIL-CLOSED: numpy version changed ($($PreInfo.numpy) -> $($PostInfo.numpy))."
+        $PostFreeze = Get-PipFreezeMap -PythonExe $PythonSlicerExe
+
+        if (-not $PreFreeze.ContainsKey("numpy") -or -not $PostFreeze.ContainsKey("numpy") -or
+            [string]$PostInfo.numpy -ne [string]$PreInfo.numpy -or $PostFreeze["numpy"] -ne $PreFreeze["numpy"]) {
+            Write-Error "[DIBIX Build] FAIL-CLOSED: numpy changed during pip install ($($PreInfo.numpy) -> $($PostInfo.numpy))."
             exit 1
         }
-        if ([string]$PostInfo.pydicom -ne [string]$PreInfo.pydicom) {
-            Write-Error "[DIBIX Build] FAIL-CLOSED: pydicom version changed ($($PreInfo.pydicom) -> $($PostInfo.pydicom))."
+        if (-not $PreFreeze.ContainsKey("pydicom") -or -not $PostFreeze.ContainsKey("pydicom") -or
+            [string]$PostInfo.pydicom -ne [string]$PreInfo.pydicom -or $PostFreeze["pydicom"] -ne $PreFreeze["pydicom"]) {
+            Write-Error "[DIBIX Build] FAIL-CLOSED: pydicom changed during pip install ($($PreInfo.pydicom) -> $($PostInfo.pydicom))."
             exit 1
         }
         if (-not [bool]$PostInfo.matplotlib_lt_310) {
             Write-Error "[DIBIX Build] FAIL-CLOSED: Installed matplotlib ($($PostInfo.matplotlib)) is not <3.10."
             exit 1
         }
+        foreach ($whl in $AllWheels) {
+            $wSha = (Get-FileHash -LiteralPath $whl.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            $MatplotlibWheelRecords += [ordered]@{
+                filename = $whl.Name
+                sha256 = $wSha
+                bytes = [int64]$whl.Length
+            }
+        }
         $RuntimeVersions.matplotlib = [string]$PostInfo.matplotlib
-        Write-Host "[DIBIX Build] Verified matplotlib=$($PostInfo.matplotlib) (<3.10) with numpy=$($PostInfo.numpy) and pydicom=$($PostInfo.pydicom) intact."
+        Write-Host "[DIBIX Build] Verified matplotlib=$($PostInfo.matplotlib) (<3.10) with numpy=$($PostInfo.numpy) and pydicom=$($PostInfo.pydicom) intact ($($MatplotlibWheelRecords.Count) wheels hashed)."
     } else {
         Write-Host "[DIBIX Build] Step 3: Skipping offline matplotlib install (-MatplotlibWheelDir not provided)."
     }
+
+    # R-PKG2-11: Preserve Slicer/Qt/VTK/ITK/DCMTK/PSF & matplotlib/DejaVu license notices verbatim.
+    $LicensesCopied = Copy-BundledLicenses -SlicerRuntimeDir $SlicerRuntimeDest -LicensesOutDir (Join-Path $StagingDir "licenses")
+    Write-Host "[DIBIX Build] Copied $LicensesCopied third-party license/notice files into staging\licenses\."
+
+    # R-PKG2-8: Compute deterministic staged-tree manifest hash after matplotlib install.
+    Write-Host "[DIBIX Build] Computing staged slicer-runtime file manifest SHA-256..."
+    $SlicerTreeManifest = Get-TreeManifestHash -RootDir $SlicerRuntimeDest
+    Write-Host "[DIBIX Build] Staged slicer-runtime manifest: $($SlicerTreeManifest.file_count) files, sha256=$($SlicerTreeManifest.sha256)"
 } else {
-    Write-Host "[DIBIX Build] Step 2-3: [DRY-RUN] Skipping Slicer ZIP extraction and matplotlib wheel install."
+    Write-Host "[DIBIX Build] Step 2-3: [DRY-RUN] Skipping Slicer staging and matplotlib wheel install."
 }
 
 # ---------------------------------------------------------------------------
@@ -512,7 +937,7 @@ $HasIcon = Test-Path -LiteralPath $IconFile -PathType Leaf
 
 if (-not $DryRun) {
     Write-Host "[DIBIX Build] Step 4: Compiling Win32 GUI launcher DIBIXStudio.exe..."
-    $BuildTmp = Join-Path $OutDir "_launcher_obj"
+    $BuildTmp = (Join-Path $OutDir "_launcher_obj").TrimEnd('\')
     New-Item -ItemType Directory -Force -Path $BuildTmp | Out-Null
     $ResFile = Join-Path $BuildTmp "dibix_launcher.res"
     $VerHeader = Join-Path $BuildTmp "dibix_ver_gen.h"
@@ -544,7 +969,7 @@ if (-not $DryRun) {
             exit $LASTEXITCODE
         }
         $ObjFile = Join-Path $BuildTmp "dibix_launcher.obj"
-        & $ClExe.Source /nologo /O2 /W4 /DUNICODE /D_UNICODE "/Fo$ObjFile" $LauncherC $ResFile user32.lib shell32.lib "/Fe:$LauncherOutExe" /link /SUBSYSTEM:WINDOWS
+        & $ClExe.Source /nologo /O2 /W4 /DUNICODE /D_UNICODE "/Fo$ObjFile" $LauncherC $ResFile user32.lib shell32.lib advapi32.lib "/Fe:$LauncherOutExe" /link /SUBSYSTEM:WINDOWS
         if ($LASTEXITCODE -ne 0) {
             Write-Error "[DIBIX Build] cl.exe failed (exit code $LASTEXITCODE)."
             exit $LASTEXITCODE
@@ -555,7 +980,7 @@ if (-not $DryRun) {
             Write-Error "[DIBIX Build] windres failed (exit code $LASTEXITCODE)."
             exit $LASTEXITCODE
         }
-        & $MingwGcc.Source -O2 -Wall -Wextra -mwindows -municode -DUNICODE -D_UNICODE $LauncherC $ResFile -o $LauncherOutExe -lshell32 -luser32
+        & $MingwGcc.Source -O2 -Wall -Wextra -mwindows -municode -DUNICODE -D_UNICODE $LauncherC $ResFile -o $LauncherOutExe -lshell32 -luser32 -ladvapi32
         if ($LASTEXITCODE -ne 0) {
             Write-Error "[DIBIX Build] MinGW gcc failed (exit code $LASTEXITCODE)."
             exit $LASTEXITCODE
@@ -585,14 +1010,19 @@ if ($Signed -and -not $DryRun) {
 # ---------------------------------------------------------------------------
 Write-Host "[DIBIX Build] Step 5: Writing BUILD_MANIFEST.json..."
 $Manifest = [ordered]@{
-    schema = "dibix.windows_build_manifest/1"
+    schema = "dibix.windows_build_manifest/2"
     product = "DIBIX Studio"
     publisher = "DITHABI"
     version = $Version
     git_commit = $GitCommit
     built_utc = [DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ")
+    slicer_source_kind = $SlicerSourceKind
     slicer_sha256 = $VerifiedSlicerSha
+    slicer_tree_manifest_sha256 = $SlicerTreeManifest.sha256
+    slicer_tree_file_count = $SlicerTreeManifest.file_count
     runtime_versions = $RuntimeVersions
+    matplotlib_wheels = $MatplotlibWheelRecords
+    synthetic_reviewer_included = [bool]$IncludeSyntheticReviewer
     signed = [bool]$Signed
     dry_run = [bool]$DryRun
     staged_file_count = $StagedCount
@@ -604,7 +1034,7 @@ $ManifestJson = $Manifest | ConvertTo-Json -Depth 6
 [System.IO.File]::WriteAllText($ManifestPath, $ManifestJson + "`r`n", [System.Text.UTF8Encoding]::new($false))
 
 # Final staging hygiene gate before packaging.
-Assert-StagingClean -RootDir $StagingDir
+Assert-StagingClean -RootDir $StagingDir -AllowSynthetic ([bool]$IncludeSyntheticReviewer)
 
 # ---------------------------------------------------------------------------
 # Step 6: Build Inno Setup installer + optional sign/verify + .sha256 checksum
@@ -621,8 +1051,10 @@ if (-not $IsccExe) {
     exit 1
 }
 
+$StagingArg = $StagingDir.TrimEnd('\')
+$OutArg = $OutDir.TrimEnd('\')
 Write-Host "[DIBIX Build] Step 6: Running ISCC.exe to build $SetupExeName..."
-& $IsccExe "/DAppVersion=$Version" "/DStagingDir=$StagingDir" "/DOutputDir=$OutDir" $IssPath
+& $IsccExe "/DAppVersion=$Version" "/DStagingDir=$StagingArg" "/DOutputDir=$OutArg" $IssPath
 if ($LASTEXITCODE -ne 0) {
     Write-Error "[DIBIX Build] ISCC.exe failed (exit code $LASTEXITCODE)."
     exit $LASTEXITCODE

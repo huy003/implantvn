@@ -2,25 +2,34 @@
  * DIBIX Studio - Standalone Windows GUI Launcher (Path A, DoD #10)
  *
  * Minimal Win32 Unicode GUI-subsystem wrapper (zero console window) that:
- *   1. Resolves <AppDir> via GetModuleFileNameW and enforces an ASCII-safe path.
- *   2. Isolates the Python runtime (strips PYTHONHOME/PYTHONPATH/PYTHONNOUSERSITE/
- *      VIRTUAL_ENV/PYTHONOPTIMIZE/PYTHONSTARTUP) and enforces UTF-8 + offline envs.
- *   3. Configures writable %LOCALAPPDATA%\DIBIX Studio\{logs,cases,config,reports,seg}
- *      environment variables so the app runs cleanly for standard non-admin users.
- *   4. Redirects child stdout/stderr to rotating launch_YYYYMMDD_HHMMSS.log files.
- *   5. Rejects dangerous shell metacharacters in forwarded CLI arguments.
- *   6. Spawns bundled portable Slicer.exe with CREATE_NO_WINDOW and shows a concise,
- *      PHI-free Vietnamese MessageBoxW pointing to the logs folder on non-zero exit.
+ *   1. Calls SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) first.
+ *   2. Resolves <AppDir> via GetModuleFileNameW, checks ASCII-safe path & no reparse points.
+ *   3. Parses strict fixed enum CLI args ONLY (--mode demo|clinic, --headless-smoke);
+ *      defaults to clinic mode (demo is reached via the "DIBIX Studio (Demo)" shortcut).
+ *   4. Resolves per-user data root:
+ *        - ASCII %LOCALAPPDATA%: <LOCALAPPDATA>\DIBIXStudio
+ *        - Non-ASCII %LOCALAPPDATA%: C:\DIBIXData\u_<12hex_sha256_user_SID>
+ *          created per user with explicit icacls /inheritance:r ACLs granting only
+ *          the current user SID, SYSTEM (S-1-5-18), and Administrators (S-1-5-32-544),
+ *          and verified via GetNamedSecurityInfoW (refuses start if ACL check fails).
+ *   5. Redirects TMP/TEMP/TMPDIR to <data_root>\tmp (cleaned on start and exit),
+ *      exports DIBIX_DATA_ROOT, strips inherited Python env vars, enforces UTF-8 & offline locks.
+ *   6. Redirects child stdout/stderr to rotating launch_YYYYMMDD_HHMMSS.log files using
+ *      STARTUPINFOEXW with an explicit PROC_THREAD_ATTRIBUTE_HANDLE_LIST.
+ *   7. Spawns bundled portable Slicer.exe using absolute lpApplicationName,
+ *      CommandLineToArgvW-compliant quoting, CREATE_NO_WINDOW, --ignore-slicerrc,
+ *      and --disable-settings.
+ *   8. Shows fixed, PHI-free, path-free Vietnamese MessageBoxW dialogs on failure.
  *
  * Build with MSVC (x64 Native Tools Command Prompt):
  *   rc.exe /nologo dibix_launcher.rc
  *   cl.exe /nologo /O2 /W4 /DUNICODE /D_UNICODE dibix_launcher.c dibix_launcher.res ^
- *          user32.lib shell32.lib /Fe:DIBIXStudio.exe /link /SUBSYSTEM:WINDOWS
+ *          user32.lib shell32.lib advapi32.lib /Fe:DIBIXStudio.exe /link /SUBSYSTEM:WINDOWS
  *
  * Build with MinGW-w64:
  *   x86_64-w64-mingw32-windres dibix_launcher.rc -O coff -o dibix_launcher.res
  *   x86_64-w64-mingw32-gcc -O2 -Wall -Wextra -mwindows -municode -DUNICODE -D_UNICODE ^
- *          dibix_launcher.c dibix_launcher.res -o DIBIXStudio.exe -lshell32 -luser32
+ *          dibix_launcher.c dibix_launcher.res -o DIBIXStudio.exe -lshell32 -luser32 -ladvapi32
  */
 
 #ifndef _CRT_SECURE_NO_WARNINGS
@@ -32,23 +41,46 @@
 #ifndef _UNICODE
 #define _UNICODE
 #endif
+#if !defined(_WIN32_WINNT) || (_WIN32_WINNT < 0x0602)
+#undef _WIN32_WINNT
+#define _WIN32_WINNT 0x0602
+#endif
 #define WIN32_LEAN_AND_MEAN
 
 #include <windows.h>
+#include <aclapi.h>
+#include <sddl.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
 
+#ifndef LOAD_LIBRARY_SEARCH_SYSTEM32
+#define LOAD_LIBRARY_SEARCH_SYSTEM32 0x00000800
+#endif
+
+#ifndef PROC_THREAD_ATTRIBUTE_HANDLE_LIST
+#define PROC_THREAD_ATTRIBUTE_HANDLE_LIST 0x00020002
+#endif
+
+#ifndef EXTENDED_STARTUPINFO_PRESENT
+#define EXTENDED_STARTUPINFO_PRESENT 0x00080000
+#endif
+
 #define DIBIX_APP_TITLE        L"DIBIX Studio"
 #define DIBIX_AUMID            L"DITHABI.DIBIXStudio.Implant"
+#define DIBIX_DATA_DIR_NAME    L"DIBIXStudio"
+#define DIBIX_SHARED_DATA_ROOT L"C:\\DIBIXData"
 #define DIBIX_MAX_PATH_BUF     4096
 #define DIBIX_MAX_CMD_BUF      32768
-#define DIBIX_MAX_ARG_LEN      512
+#define DIBIX_MAX_ARG_LEN      128
 #define DIBIX_MAX_LOG_FILES    20
-#define DIBIX_MAX_SCAN_LOGS    256
+#define DIBIX_MAX_SCAN_LOGS    4096
+#define DIBIX_MAX_TMP_DEPTH    16
+#define DIBIX_ICACLS_TIMEOUT   15000
 
 /* Shell metacharacters rejected in forwarded CLI arguments and install paths. */
 static const wchar_t kForbiddenMetaChars[] = L"&|<>^%!\"\r\n";
@@ -61,14 +93,169 @@ static const wchar_t *const kStripPythonVars[] = {
     L"VIRTUAL_ENV",
     L"PYTHONOPTIMIZE",
     L"PYTHONSTARTUP",
+    L"PYTHONUSERBASE",
+    L"PYTHONCASEOK",
 };
 
+/* Fixed, path-free Vietnamese error dialogs (R-PKG2-9). */
+static const wchar_t kErrSecurity[] =
+    L"Kh\u00F4ng th\u1EC3 kh\u1EDFi t\u1EA1o m\u00F4i tr\u01B0\u1EDDng b\u1EA3o m\u1EADt cho DIBIX Studio.";
+static const wchar_t kErrInvalidArgs[] =
+    L"Tham s\u1ED1 kh\u1EDFi \u0111\u1ED9ng DIBIX Studio kh\u00F4ng h\u1EE3p l\u1EC7.";
+static const wchar_t kErrBadInstallPath[] =
+    L"\u0110\u01B0\u1EDDng d\u1EABn c\u00E0i \u0111\u1EB7t DIBIX Studio kh\u00F4ng h\u1EE3p l\u1EC7 (y\u00EAu c\u1EA7u k\u00FD t\u1EF1 ASCII).";
+static const wchar_t kErrDataAcl[] =
+    L"Kh\u00F4ng th\u1EC3 thi\u1EBFt l\u1EADp ho\u1EB7c x\u00E1c minh quy\u1EC1n b\u1EA3o v\u1EC7 th\u01B0 m\u1EE5c d\u1EEF li\u1EC7u DIBIX Studio.";
+static const wchar_t kErrMissingRuntime[] =
+    L"Thi\u1EBFu th\u00E0nh ph\u1EA7n kh\u1EDFi \u0111\u1ED9ng c\u1EE7a DIBIX Studio. Vui l\u00F2ng c\u00E0i \u0111\u1EB7t l\u1EA1i \u1EE9ng d\u1EE5ng.";
+static const wchar_t kErrLaunchFailed[] =
+    L"DIBIX Studio kh\u00F4ng th\u1EC3 kh\u1EDFi ch\u1EA1y ho\u1EB7c \u0111\u00E3 d\u1EEBng b\u1EA5t th\u01B0\u1EDDng. Vui l\u00F2ng thu th\u1EADp nh\u1EADt k\u00FD \u1EE9ng d\u1EE5ng.";
+
 typedef HRESULT (WINAPI *PFN_SetCurrentProcessExplicitAppUserModelID)(PCWSTR AppID);
+
+/* ---------------------------------------------------------------------------
+ * Minimal RFC 6234 SHA-256 (self-contained, zero extra Win32 library needed)
+ * --------------------------------------------------------------------------- */
+typedef struct {
+    uint32_t state[8];
+    uint64_t bitlen;
+    uint8_t data[64];
+    size_t datalen;
+} dibix_sha256_ctx;
+
+static const uint32_t kSha256K[64] = {
+    0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+    0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+    0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+    0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+    0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+    0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+    0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+    0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u
+};
+
+static uint32_t sha256_rotr(uint32_t x, uint32_t n) {
+    return (x >> n) | (x << (32u - n));
+}
+
+static void sha256_transform(dibix_sha256_ctx *ctx, const uint8_t block[64]) {
+    uint32_t m[64];
+    uint32_t a, b, c, d, e, f, g, h;
+    size_t i;
+
+    for (i = 0; i < 16; ++i) {
+        m[i] = ((uint32_t)block[i * 4] << 24) |
+               ((uint32_t)block[i * 4 + 1] << 16) |
+               ((uint32_t)block[i * 4 + 2] << 8) |
+               ((uint32_t)block[i * 4 + 3]);
+    }
+    for (i = 16; i < 64; ++i) {
+        uint32_t s0 = sha256_rotr(m[i - 15], 7) ^ sha256_rotr(m[i - 15], 18) ^ (m[i - 15] >> 3);
+        uint32_t s1 = sha256_rotr(m[i - 2], 17) ^ sha256_rotr(m[i - 2], 19) ^ (m[i - 2] >> 10);
+        m[i] = m[i - 16] + s0 + m[i - 7] + s1;
+    }
+
+    a = ctx->state[0];
+    b = ctx->state[1];
+    c = ctx->state[2];
+    d = ctx->state[3];
+    e = ctx->state[4];
+    f = ctx->state[5];
+    g = ctx->state[6];
+    h = ctx->state[7];
+
+    for (i = 0; i < 64; ++i) {
+        uint32_t S1 = sha256_rotr(e, 6) ^ sha256_rotr(e, 11) ^ sha256_rotr(e, 25);
+        uint32_t ch = (e & f) ^ ((~e) & g);
+        uint32_t t1 = h + S1 + ch + kSha256K[i] + m[i];
+        uint32_t S0 = sha256_rotr(a, 2) ^ sha256_rotr(a, 13) ^ sha256_rotr(a, 22);
+        uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+        uint32_t t2 = S0 + maj;
+
+        h = g;
+        g = f;
+        f = e;
+        e = d + t1;
+        d = c;
+        c = b;
+        b = a;
+        a = t1 + t2;
+    }
+
+    ctx->state[0] += a;
+    ctx->state[1] += b;
+    ctx->state[2] += c;
+    ctx->state[3] += d;
+    ctx->state[4] += e;
+    ctx->state[5] += f;
+    ctx->state[6] += g;
+    ctx->state[7] += h;
+}
+
+static void dibix_sha256(const uint8_t *data, size_t len, uint8_t digest[32]) {
+    dibix_sha256_ctx ctx;
+    size_t i;
+
+    ctx.state[0] = 0x6a09e667u;
+    ctx.state[1] = 0xbb67ae85u;
+    ctx.state[2] = 0x3c6ef372u;
+    ctx.state[3] = 0xa54ff53au;
+    ctx.state[4] = 0x510e527fu;
+    ctx.state[5] = 0x9b05688cu;
+    ctx.state[6] = 0x1f83d9abu;
+    ctx.state[7] = 0x5be0cd19u;
+    ctx.bitlen = 0;
+    ctx.datalen = 0;
+
+    for (i = 0; i < len; ++i) {
+        ctx.data[ctx.datalen++] = data[i];
+        if (ctx.datalen == 64) {
+            sha256_transform(&ctx, ctx.data);
+            ctx.bitlen += 512;
+            ctx.datalen = 0;
+        }
+    }
+
+    ctx.bitlen += (uint64_t)ctx.datalen * 8u;
+    i = ctx.datalen;
+    ctx.data[i++] = 0x80u;
+    if (i > 56) {
+        while (i < 64) {
+            ctx.data[i++] = 0u;
+        }
+        sha256_transform(&ctx, ctx.data);
+        i = 0;
+    }
+    while (i < 56) {
+        ctx.data[i++] = 0u;
+    }
+
+    ctx.data[56] = (uint8_t)(ctx.bitlen >> 56);
+    ctx.data[57] = (uint8_t)(ctx.bitlen >> 48);
+    ctx.data[58] = (uint8_t)(ctx.bitlen >> 40);
+    ctx.data[59] = (uint8_t)(ctx.bitlen >> 32);
+    ctx.data[60] = (uint8_t)(ctx.bitlen >> 24);
+    ctx.data[61] = (uint8_t)(ctx.bitlen >> 16);
+    ctx.data[62] = (uint8_t)(ctx.bitlen >> 8);
+    ctx.data[63] = (uint8_t)(ctx.bitlen);
+    sha256_transform(&ctx, ctx.data);
+
+    for (i = 0; i < 4; ++i) {
+        digest[i]      = (uint8_t)((ctx.state[0] >> (24 - i * 8)) & 0xFFu);
+        digest[i + 4]  = (uint8_t)((ctx.state[1] >> (24 - i * 8)) & 0xFFu);
+        digest[i + 8]  = (uint8_t)((ctx.state[2] >> (24 - i * 8)) & 0xFFu);
+        digest[i + 12] = (uint8_t)((ctx.state[3] >> (24 - i * 8)) & 0xFFu);
+        digest[i + 16] = (uint8_t)((ctx.state[4] >> (24 - i * 8)) & 0xFFu);
+        digest[i + 20] = (uint8_t)((ctx.state[5] >> (24 - i * 8)) & 0xFFu);
+        digest[i + 24] = (uint8_t)((ctx.state[6] >> (24 - i * 8)) & 0xFFu);
+        digest[i + 28] = (uint8_t)((ctx.state[7] >> (24 - i * 8)) & 0xFFu);
+    }
+}
 
 static void set_app_user_model_id(void) {
     HMODULE hShell = GetModuleHandleW(L"shell32.dll");
     if (hShell == NULL) {
-        hShell = LoadLibraryW(L"shell32.dll");
+        hShell = LoadLibraryExW(L"shell32.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
     }
     if (hShell != NULL) {
         union {
@@ -109,7 +296,7 @@ static BOOL is_safe_cli_arg(const wchar_t *arg) {
         if (i >= DIBIX_MAX_ARG_LEN) {
             return FALSE;
         }
-        if (ch < 0x20) {
+        if (ch < 0x20 || ch > 0x7E) {
             return FALSE;
         }
         if (wcschr(kForbiddenMetaChars, ch) != NULL) {
@@ -120,6 +307,37 @@ static BOOL is_safe_cli_arg(const wchar_t *arg) {
         }
     }
     return TRUE;
+}
+
+static BOOL is_valid_sid_string(const wchar_t *sid_str) {
+    size_t i;
+    int dashes = 0;
+    if (sid_str == NULL || sid_str[0] != L'S' || sid_str[1] != L'-') {
+        return FALSE;
+    }
+    for (i = 2; sid_str[i] != L'\0'; ++i) {
+        wchar_t ch = sid_str[i];
+        if (ch == L'-') {
+            if (sid_str[i - 1] == L'-') {
+                return FALSE;
+            }
+            dashes++;
+        } else if (ch < L'0' || ch > L'9') {
+            return FALSE;
+        }
+        if (i >= 184) {
+            return FALSE;
+        }
+    }
+    return dashes >= 1 && sid_str[i - 1] != L'-';
+}
+
+static BOOL is_reparse_point(const wchar_t *path) {
+    DWORD attr = GetFileAttributesW(path);
+    if (attr == INVALID_FILE_ATTRIBUTES) {
+        return FALSE;
+    }
+    return (attr & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
 }
 
 static BOOL get_app_dir(wchar_t *out, size_t cap) {
@@ -149,36 +367,62 @@ static BOOL get_local_appdata_dir(wchar_t *out, size_t cap) {
     if (out == NULL || cap < MAX_PATH) {
         return FALSE;
     }
-    len = GetEnvironmentVariableW(L"LOCALAPPDATA", out, (DWORD)cap);
-    if (len > 0 && len < (DWORD)cap) {
-        return TRUE;
-    }
+    /* Prefer Shell API over env var so spoofed LOCALAPPDATA cannot redirect user data. */
     if (SUCCEEDED(SHGetFolderPathW(NULL, CSIDL_LOCAL_APPDATA, NULL, SHGFP_TYPE_CURRENT, out))) {
-        return out[0] != L'\0';
+        if (out[0] != L'\0') {
+            return TRUE;
+        }
     }
-    return FALSE;
+    len = GetEnvironmentVariableW(L"LOCALAPPDATA", out, (DWORD)cap);
+    return (len > 0 && len < (DWORD)cap);
 }
 
-static BOOL ensure_dir(const wchar_t *path) {
+static BOOL ensure_dir_no_reparse(const wchar_t *path, BOOL *created_out) {
+    DWORD attr;
+    if (created_out != NULL) {
+        *created_out = FALSE;
+    }
     if (CreateDirectoryW(path, NULL)) {
-        return TRUE;
+        if (created_out != NULL) {
+            *created_out = TRUE;
+        }
+    } else if (GetLastError() != ERROR_ALREADY_EXISTS) {
+        return FALSE;
     }
-    return GetLastError() == ERROR_ALREADY_EXISTS;
+    attr = GetFileAttributesW(path);
+    if (attr == INVALID_FILE_ATTRIBUTES) {
+        return FALSE;
+    }
+    if ((attr & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+        return FALSE;
+    }
+    if ((attr & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+        return FALSE;
+    }
+    return TRUE;
 }
 
-static BOOL file_exists(const wchar_t *path) {
+static BOOL file_exists_no_reparse(const wchar_t *path) {
     DWORD attr = GetFileAttributesW(path);
-    return (attr != INVALID_FILE_ATTRIBUTES) && ((attr & FILE_ATTRIBUTE_DIRECTORY) == 0);
+    return (attr != INVALID_FILE_ATTRIBUTES) &&
+           ((attr & FILE_ATTRIBUTE_DIRECTORY) == 0) &&
+           ((attr & FILE_ATTRIBUTE_REPARSE_POINT) == 0);
 }
 
-static BOOL dir_exists(const wchar_t *path) {
+static BOOL dir_exists_no_reparse(const wchar_t *path) {
     DWORD attr = GetFileAttributesW(path);
-    return (attr != INVALID_FILE_ATTRIBUTES) && ((attr & FILE_ATTRIBUTE_DIRECTORY) != 0);
+    return (attr != INVALID_FILE_ATTRIBUTES) &&
+           ((attr & FILE_ATTRIBUTE_DIRECTORY) != 0) &&
+           ((attr & FILE_ATTRIBUTE_REPARSE_POINT) == 0);
+}
+
+static BOOL set_env_required(const wchar_t *name, const wchar_t *value) {
+    return SetEnvironmentVariableW(name, value);
 }
 
 static void set_env_if_unset(const wchar_t *name, const wchar_t *value) {
     wchar_t probe[2];
-    if (GetEnvironmentVariableW(name, probe, 2) == 0) {
+    if (GetEnvironmentVariableW(name, probe, 2) == 0 && GetLastError() == ERROR_ENVVAR_NOT_FOUND) {
         (void)SetEnvironmentVariableW(name, value);
     }
 }
@@ -186,7 +430,7 @@ static void set_env_if_unset(const wchar_t *name, const wchar_t *value) {
 static BOOL path_join(wchar_t *out, size_t cap, const wchar_t *base, const wchar_t *rel) {
     int n;
     size_t blen;
-    if (out == NULL || base == NULL || rel == NULL || cap == 0) {
+    if (out == NULL || base == NULL || rel == NULL || cap == 0 || rel[0] == L'\0') {
         return FALSE;
     }
     blen = wcslen(base);
@@ -195,6 +439,7 @@ static BOOL path_join(wchar_t *out, size_t cap, const wchar_t *base, const wchar
     } else {
         n = _snwprintf(out, cap, L"%ls\\%ls", base, rel);
     }
+    out[cap - 1] = L'\0';
     if (n < 0 || (size_t)n >= cap) {
         out[0] = L'\0';
         return FALSE;
@@ -202,21 +447,352 @@ static BOOL path_join(wchar_t *out, size_t cap, const wchar_t *base, const wchar
     return TRUE;
 }
 
-static int compare_wstr_names(const void *a, const void *b) {
-    const wchar_t *sa = (const wchar_t *)a;
-    const wchar_t *sb = (const wchar_t *)b;
-    return wcscmp(sa, sb);
+static BOOL append_wchar(wchar_t *buf, size_t cap, size_t *pos, wchar_t ch) {
+    if (buf == NULL || pos == NULL || cap == 0 || *pos >= cap - 1) {
+        return FALSE;
+    }
+    buf[*pos] = ch;
+    (*pos)++;
+    buf[*pos] = L'\0';
+    return TRUE;
 }
 
-static void rotate_launch_logs(const wchar_t *logs_dir) {
+static BOOL append_raw(wchar_t *buf, size_t cap, size_t *pos, const wchar_t *src) {
+    size_t i;
+    if (src == NULL) {
+        return FALSE;
+    }
+    for (i = 0; src[i] != L'\0'; ++i) {
+        if (!append_wchar(buf, cap, pos, src[i])) {
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
+
+/*
+ * Append a Windows CommandLineToArgvW-compliant quoted argument:
+ *   - Doubles backslashes immediately preceding an embedded quote and escapes quote as \".
+ *   - Doubles trailing backslashes immediately preceding the closing quote.
+ */
+static BOOL append_quoted_arg(wchar_t *buf, size_t cap, size_t *pos, const wchar_t *arg) {
+    size_t i = 0;
+    size_t backslashes = 0;
+
+    if (arg == NULL || !append_wchar(buf, cap, pos, L'"')) {
+        return FALSE;
+    }
+    while (arg[i] != L'\0') {
+        if (arg[i] == L'\\') {
+            backslashes++;
+        } else if (arg[i] == L'"') {
+            size_t b;
+            for (b = 0; b < (backslashes * 2) + 1; ++b) {
+                if (!append_wchar(buf, cap, pos, L'\\')) {
+                    return FALSE;
+                }
+            }
+            backslashes = 0;
+            if (!append_wchar(buf, cap, pos, L'"')) {
+                return FALSE;
+            }
+        } else {
+            size_t b;
+            for (b = 0; b < backslashes; ++b) {
+                if (!append_wchar(buf, cap, pos, L'\\')) {
+                    return FALSE;
+                }
+            }
+            backslashes = 0;
+            if (!append_wchar(buf, cap, pos, arg[i])) {
+                return FALSE;
+            }
+        }
+        i++;
+    }
+    while (backslashes > 0) {
+        if (!append_wchar(buf, cap, pos, L'\\') || !append_wchar(buf, cap, pos, L'\\')) {
+            return FALSE;
+        }
+        backslashes--;
+    }
+    return append_wchar(buf, cap, pos, L'"');
+}
+
+/* Retrieve current process user SID bytes and validated string form. */
+static BOOL get_current_user_sid(
+    BYTE sid_buf[SECURITY_MAX_SID_SIZE],
+    wchar_t *sid_str_out,
+    size_t sid_str_cap
+) {
+    HANDLE hToken = NULL;
+    DWORD needed = 0;
+    TOKEN_USER *tu = NULL;
+    DWORD sid_len;
+    LPWSTR conv = NULL;
+    BOOL ok = FALSE;
+
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &hToken)) {
+        return FALSE;
+    }
+    (void)GetTokenInformation(hToken, TokenUser, NULL, 0, &needed);
+    if (needed == 0 || GetLastError() != ERROR_INSUFFICIENT_BUFFER) {
+        CloseHandle(hToken);
+        return FALSE;
+    }
+    tu = (TOKEN_USER *)malloc(needed);
+    if (tu == NULL) {
+        CloseHandle(hToken);
+        return FALSE;
+    }
+    if (!GetTokenInformation(hToken, TokenUser, tu, needed, &needed) || tu->User.Sid == NULL) {
+        free(tu);
+        CloseHandle(hToken);
+        return FALSE;
+    }
+    sid_len = GetLengthSid(tu->User.Sid);
+    if (sid_len == 0 || sid_len > SECURITY_MAX_SID_SIZE ||
+        !CopySid(SECURITY_MAX_SID_SIZE, (PSID)sid_buf, tu->User.Sid)) {
+        free(tu);
+        CloseHandle(hToken);
+        return FALSE;
+    }
+    if (ConvertSidToStringSidW((PSID)sid_buf, &conv) && conv != NULL) {
+        if (is_valid_sid_string(conv) && wcslen(conv) < sid_str_cap) {
+            wcscpy(sid_str_out, conv);
+            ok = TRUE;
+        }
+        LocalFree(conv);
+    }
+    free(tu);
+    CloseHandle(hToken);
+    return ok;
+}
+
+static BOOL verify_private_dacl(const wchar_t *path, PSID user_sid) {
+    PSID pOwner = NULL;
+    PACL pDacl = NULL;
+    PSECURITY_DESCRIPTOR pSD = NULL;
+    BYTE sys_sid[SECURITY_MAX_SID_SIZE];
+    BYTE adm_sid[SECURITY_MAX_SID_SIZE];
+    DWORD cb_sys = sizeof(sys_sid);
+    DWORD cb_adm = sizeof(adm_sid);
+    SECURITY_DESCRIPTOR_CONTROL ctrl = 0;
+    DWORD rev = 0;
+    ACL_SIZE_INFORMATION acl_info;
+    DWORD idx;
+    BOOL user_has_full = FALSE;
+    BOOL ok = FALSE;
+
+    if (is_reparse_point(path)) {
+        return FALSE;
+    }
+    if (!CreateWellKnownSid(WinLocalSystemSid, NULL, (PSID)sys_sid, &cb_sys) ||
+        !CreateWellKnownSid(WinBuiltinAdministratorsSid, NULL, (PSID)adm_sid, &cb_adm)) {
+        return FALSE;
+    }
+    if (GetNamedSecurityInfoW(
+            path,
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &pOwner,
+            NULL,
+            &pDacl,
+            NULL,
+            &pSD) != ERROR_SUCCESS) {
+        return FALSE;
+    }
+
+    if (pOwner == NULL || pDacl == NULL) {
+        goto cleanup;
+    }
+    /* Block peer-user pre-creation squatting attacks on C:\DIBIXData\u_<hash>. */
+    if (!EqualSid(pOwner, user_sid) &&
+        !EqualSid(pOwner, (PSID)sys_sid) &&
+        !EqualSid(pOwner, (PSID)adm_sid)) {
+        goto cleanup;
+    }
+    if (!GetSecurityDescriptorControl(pSD, &ctrl, &rev) ||
+        (ctrl & SE_DACL_PROTECTED) == 0) {
+        goto cleanup;
+    }
+    if (!GetAclInformation(pDacl, &acl_info, sizeof(acl_info), AclSizeInformation) ||
+        acl_info.AceCount == 0) {
+        goto cleanup;
+    }
+
+    for (idx = 0; idx < acl_info.AceCount; ++idx) {
+        LPVOID pAce = NULL;
+        PACE_HEADER hdr;
+        PACCESS_ALLOWED_ACE allow;
+        PSID trustee;
+
+        if (!GetAce(pDacl, idx, &pAce) || pAce == NULL) {
+            goto cleanup;
+        }
+        hdr = (PACE_HEADER)pAce;
+        if (hdr->AceType != ACCESS_ALLOWED_ACE_TYPE ||
+            hdr->AceSize < sizeof(ACCESS_ALLOWED_ACE)) {
+            goto cleanup;
+        }
+        allow = (PACCESS_ALLOWED_ACE)pAce;
+        trustee = (PSID)(&allow->SidStart);
+        if (!IsValidSid(trustee)) {
+            goto cleanup;
+        }
+        if (!EqualSid(trustee, user_sid) &&
+            !EqualSid(trustee, (PSID)sys_sid) &&
+            !EqualSid(trustee, (PSID)adm_sid)) {
+            goto cleanup;
+        }
+        if (EqualSid(trustee, user_sid) &&
+            (((allow->Mask & FILE_ALL_ACCESS) == FILE_ALL_ACCESS) ||
+             ((allow->Mask & GENERIC_ALL) == GENERIC_ALL)) &&
+            ((hdr->AceFlags & (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE)) ==
+             (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE)) &&
+            ((hdr->AceFlags & INHERIT_ONLY_ACE) == 0)) {
+            user_has_full = TRUE;
+        }
+    }
+
+    ok = user_has_full;
+
+cleanup:
+    if (pSD != NULL) {
+        LocalFree(pSD);
+    }
+    return ok;
+}
+
+static BOOL apply_private_dacl_with_icacls(const wchar_t *path, const wchar_t *sid_str) {
+    wchar_t sys_dir[DIBIX_MAX_PATH_BUF];
+    wchar_t icacls_exe[DIBIX_MAX_PATH_BUF];
+    wchar_t cmd_line[DIBIX_MAX_PATH_BUF + 512];
+    size_t pos = 0;
+    UINT sys_len;
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    DWORD wait_rc;
+    DWORD exit_code = 1;
+
+    if (!is_valid_sid_string(sid_str) || !is_ascii_safe_path(path)) {
+        return FALSE;
+    }
+    sys_len = GetSystemDirectoryW(sys_dir, DIBIX_MAX_PATH_BUF);
+    if (sys_len == 0 || sys_len >= DIBIX_MAX_PATH_BUF - 1) {
+        return FALSE;
+    }
+    sys_dir[sys_len] = L'\0';
+    if (!path_join(icacls_exe, DIBIX_MAX_PATH_BUF, sys_dir, L"icacls.exe") ||
+        !file_exists_no_reparse(icacls_exe)) {
+        return FALSE;
+    }
+
+    cmd_line[0] = L'\0';
+    if (!append_quoted_arg(cmd_line, sizeof(cmd_line) / sizeof(cmd_line[0]), &pos, icacls_exe) ||
+        !append_raw(cmd_line, sizeof(cmd_line) / sizeof(cmd_line[0]), &pos, L" ") ||
+        !append_quoted_arg(cmd_line, sizeof(cmd_line) / sizeof(cmd_line[0]), &pos, path) ||
+        !append_raw(cmd_line, sizeof(cmd_line) / sizeof(cmd_line[0]), &pos, L" /inheritance:r /grant:r \"*") ||
+        !append_raw(cmd_line, sizeof(cmd_line) / sizeof(cmd_line[0]), &pos, sid_str) ||
+        !append_raw(cmd_line, sizeof(cmd_line) / sizeof(cmd_line[0]), &pos,
+                    L"\":(OI)(CI)F \"*S-1-5-18\":(OI)(CI)F \"*S-1-5-32-544\":(OI)(CI)F")) {
+        return FALSE;
+    }
+
+    ZeroMemory(&si, sizeof(si));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    ZeroMemory(&pi, sizeof(pi));
+
+    if (!CreateProcessW(
+            icacls_exe,
+            cmd_line,
+            NULL,
+            NULL,
+            FALSE,
+            CREATE_NO_WINDOW,
+            NULL,
+            sys_dir,
+            &si,
+            &pi)) {
+        return FALSE;
+    }
+    wait_rc = WaitForSingleObject(pi.hProcess, DIBIX_ICACLS_TIMEOUT);
+    if (wait_rc != WAIT_OBJECT_0) {
+        (void)TerminateProcess(pi.hProcess, 1);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        return FALSE;
+    }
+    if (!GetExitCodeProcess(pi.hProcess, &exit_code)) {
+        exit_code = 1;
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return exit_code == 0;
+}
+
+static BOOL ensure_non_ascii_data_root(wchar_t *out, size_t cap) {
+    BYTE user_sid[SECURITY_MAX_SID_SIZE];
+    wchar_t sid_str[200];
+    char sid_ascii[200];
+    uint8_t digest[32];
+    wchar_t user_bucket[32];
+    size_t i;
+    size_t slen;
+    BOOL created = FALSE;
+
+    if (!get_current_user_sid(user_sid, sid_str, sizeof(sid_str) / sizeof(sid_str[0]))) {
+        return FALSE;
+    }
+    slen = wcslen(sid_str);
+    if (slen == 0 || slen >= sizeof(sid_ascii)) {
+        return FALSE;
+    }
+    for (i = 0; i < slen; ++i) {
+        sid_ascii[i] = (char)sid_str[i];
+    }
+    sid_ascii[slen] = '\0';
+
+    dibix_sha256((const uint8_t *)sid_ascii, slen, digest);
+    if (_snwprintf(user_bucket, sizeof(user_bucket) / sizeof(user_bucket[0]),
+                   L"u_%02x%02x%02x%02x%02x%02x",
+                   (unsigned)digest[0], (unsigned)digest[1], (unsigned)digest[2],
+                   (unsigned)digest[3], (unsigned)digest[4], (unsigned)digest[5]) < 0) {
+        return FALSE;
+    }
+    user_bucket[(sizeof(user_bucket) / sizeof(user_bucket[0])) - 1] = L'\0';
+
+    if (!ensure_dir_no_reparse(DIBIX_SHARED_DATA_ROOT, NULL)) {
+        return FALSE;
+    }
+    if (!path_join(out, cap, DIBIX_SHARED_DATA_ROOT, user_bucket)) {
+        return FALSE;
+    }
+    if (!is_ascii_safe_path(out) || !ensure_dir_no_reparse(out, &created)) {
+        return FALSE;
+    }
+    if (created || !verify_private_dacl(out, (PSID)user_sid)) {
+        if (!apply_private_dacl_with_icacls(out, sid_str)) {
+            return FALSE;
+        }
+        if (!verify_private_dacl(out, (PSID)user_sid)) {
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
+
+static void clear_dir_contents(const wchar_t *dir, int depth) {
     wchar_t pattern[DIBIX_MAX_PATH_BUF];
     WIN32_FIND_DATAW fd;
     HANDLE hFind;
-    wchar_t names[DIBIX_MAX_SCAN_LOGS][MAX_PATH];
-    size_t count = 0;
-    size_t i;
 
-    if (!path_join(pattern, DIBIX_MAX_PATH_BUF, logs_dir, L"launch_*.log")) {
+    if (depth > DIBIX_MAX_TMP_DEPTH || !dir_exists_no_reparse(dir)) {
+        return;
+    }
+    if (!path_join(pattern, DIBIX_MAX_PATH_BUF, dir, L"*")) {
         return;
     }
     hFind = FindFirstFileW(pattern, &fd);
@@ -224,24 +800,96 @@ static void rotate_launch_logs(const wchar_t *logs_dir) {
         return;
     }
     do {
-        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 && count < DIBIX_MAX_SCAN_LOGS) {
-            wcsncpy(names[count], fd.cFileName, MAX_PATH - 1);
-            names[count][MAX_PATH - 1] = L'\0';
-            ++count;
+        wchar_t child[DIBIX_MAX_PATH_BUF];
+        if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) {
+            continue;
+        }
+        /* Never follow or traverse symlinks/junctions inside tmp. */
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+            continue;
+        }
+        if (!path_join(child, DIBIX_MAX_PATH_BUF, dir, fd.cFileName)) {
+            continue;
+        }
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+            clear_dir_contents(child, depth + 1);
+            (void)RemoveDirectoryW(child);
+        } else {
+            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_READONLY) != 0) {
+                (void)SetFileAttributesW(child, fd.dwFileAttributes & ~FILE_ATTRIBUTE_READONLY);
+            }
+            (void)DeleteFileW(child);
+        }
+    } while (FindNextFileW(hFind, &fd));
+    FindClose(hFind);
+}
+
+static int compare_wstr_names(const void *a, const void *b) {
+    const wchar_t *const *sa = (const wchar_t *const *)a;
+    const wchar_t *const *sb = (const wchar_t *const *)b;
+    return wcscmp(*sa, *sb);
+}
+
+static void rotate_launch_logs(const wchar_t *logs_dir) {
+    wchar_t pattern[DIBIX_MAX_PATH_BUF];
+    WIN32_FIND_DATAW fd;
+    HANDLE hFind;
+    wchar_t **names = NULL;
+    size_t count = 0;
+    size_t cap = 0;
+    size_t i;
+
+    if (!dir_exists_no_reparse(logs_dir) ||
+        !path_join(pattern, DIBIX_MAX_PATH_BUF, logs_dir, L"launch_*.log")) {
+        return;
+    }
+    hFind = FindFirstFileW(pattern, &fd);
+    if (hFind == INVALID_HANDLE_VALUE) {
+        return;
+    }
+    do {
+        if ((fd.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) == 0 &&
+            count < DIBIX_MAX_SCAN_LOGS) {
+            size_t flen = wcslen(fd.cFileName);
+            wchar_t *copy;
+            if (count == cap) {
+                size_t new_cap = (cap == 0) ? 64 : (cap * 2);
+                wchar_t **tmp;
+                if (new_cap > DIBIX_MAX_SCAN_LOGS) {
+                    new_cap = DIBIX_MAX_SCAN_LOGS;
+                }
+                tmp = (wchar_t **)realloc(names, new_cap * sizeof(wchar_t *));
+                if (tmp == NULL) {
+                    break;
+                }
+                names = tmp;
+                cap = new_cap;
+            }
+            copy = (wchar_t *)malloc((flen + 1) * sizeof(wchar_t));
+            if (copy == NULL) {
+                break;
+            }
+            wcscpy(copy, fd.cFileName);
+            names[count++] = copy;
         }
     } while (FindNextFileW(hFind, &fd));
     FindClose(hFind);
 
-    if (count < DIBIX_MAX_LOG_FILES) {
-        return;
-    }
-    qsort(names, count, sizeof(names[0]), compare_wstr_names);
-    for (i = 0; i + (DIBIX_MAX_LOG_FILES - 1) < count; ++i) {
-        wchar_t victim[DIBIX_MAX_PATH_BUF];
-        if (path_join(victim, DIBIX_MAX_PATH_BUF, logs_dir, names[i])) {
-            (void)DeleteFileW(victim);
+    if (count >= DIBIX_MAX_LOG_FILES) {
+        qsort(names, count, sizeof(names[0]), compare_wstr_names);
+        for (i = 0; i + (DIBIX_MAX_LOG_FILES - 1) < count; ++i) {
+            wchar_t victim[DIBIX_MAX_PATH_BUF];
+            if (path_join(victim, DIBIX_MAX_PATH_BUF, logs_dir, names[i]) &&
+                !is_reparse_point(victim)) {
+                (void)DeleteFileW(victim);
+            }
         }
     }
+
+    for (i = 0; i < count; ++i) {
+        free(names[i]);
+    }
+    free(names);
 }
 
 static HANDLE open_launch_log(const wchar_t *logs_dir, wchar_t *log_path_out, size_t cap) {
@@ -249,6 +897,9 @@ static HANDLE open_launch_log(const wchar_t *logs_dir, wchar_t *log_path_out, si
     SECURITY_ATTRIBUTES sa;
     int attempt;
 
+    if (!dir_exists_no_reparse(logs_dir)) {
+        return INVALID_HANDLE_VALUE;
+    }
     GetLocalTime(&st);
     ZeroMemory(&sa, sizeof(sa));
     sa.nLength = sizeof(sa);
@@ -256,20 +907,24 @@ static HANDLE open_launch_log(const wchar_t *logs_dir, wchar_t *log_path_out, si
 
     for (attempt = 0; attempt < 20; ++attempt) {
         wchar_t fname[96];
+        int n;
         HANDLE h;
         if (attempt == 0) {
-            _snwprintf(fname, sizeof(fname) / sizeof(fname[0]),
-                       L"launch_%04u%02u%02u_%02u%02u%02u.log",
-                       (unsigned)st.wYear, (unsigned)st.wMonth, (unsigned)st.wDay,
-                       (unsigned)st.wHour, (unsigned)st.wMinute, (unsigned)st.wSecond);
+            n = _snwprintf(fname, sizeof(fname) / sizeof(fname[0]),
+                           L"launch_%04u%02u%02u_%02u%02u%02u.log",
+                           (unsigned)st.wYear, (unsigned)st.wMonth, (unsigned)st.wDay,
+                           (unsigned)st.wHour, (unsigned)st.wMinute, (unsigned)st.wSecond);
         } else {
-            _snwprintf(fname, sizeof(fname) / sizeof(fname[0]),
-                       L"launch_%04u%02u%02u_%02u%02u%02u_%02d.log",
-                       (unsigned)st.wYear, (unsigned)st.wMonth, (unsigned)st.wDay,
-                       (unsigned)st.wHour, (unsigned)st.wMinute, (unsigned)st.wSecond,
-                       attempt);
+            n = _snwprintf(fname, sizeof(fname) / sizeof(fname[0]),
+                           L"launch_%04u%02u%02u_%02u%02u%02u_%02d.log",
+                           (unsigned)st.wYear, (unsigned)st.wMonth, (unsigned)st.wDay,
+                           (unsigned)st.wHour, (unsigned)st.wMinute, (unsigned)st.wSecond,
+                           attempt);
         }
         fname[(sizeof(fname) / sizeof(fname[0])) - 1] = L'\0';
+        if (n < 0 || (size_t)n >= (sizeof(fname) / sizeof(fname[0]))) {
+            return INVALID_HANDLE_VALUE;
+        }
         if (!path_join(log_path_out, cap, logs_dir, fname)) {
             return INVALID_HANDLE_VALUE;
         }
@@ -294,71 +949,69 @@ static HANDLE open_launch_log(const wchar_t *logs_dir, wchar_t *log_path_out, si
 
 static void write_log_ascii(HANDLE hLog, const char *text) {
     DWORD written = 0;
-    if (hLog == INVALID_HANDLE_VALUE || text == NULL) {
+    if (hLog == NULL || hLog == INVALID_HANDLE_VALUE || text == NULL) {
         return;
     }
     (void)WriteFile(hLog, text, (DWORD)strlen(text), &written, NULL);
 }
 
-static BOOL append_wchar(wchar_t *buf, size_t cap, size_t *pos, wchar_t ch) {
-    if (*pos + 1 >= cap) {
-        return FALSE;
+static void show_error_box(BOOL suppress_ui, const wchar_t *fixed_message) {
+    if (!suppress_ui) {
+        (void)MessageBoxW(NULL, fixed_message, DIBIX_APP_TITLE, MB_OK | MB_ICONERROR);
     }
-    buf[*pos] = ch;
-    (*pos)++;
-    buf[*pos] = L'\0';
-    return TRUE;
 }
 
-static BOOL append_raw(wchar_t *buf, size_t cap, size_t *pos, const wchar_t *src) {
-    size_t i;
-    for (i = 0; src[i] != L'\0'; ++i) {
-        if (!append_wchar(buf, cap, pos, src[i])) {
-            return FALSE;
+/* Strictly accept only --mode demo|clinic and --headless-smoke (R-PKG2-9, R-PKG2-13). */
+static BOOL parse_strict_cli_args(
+    int argc,
+    LPWSTR *argv,
+    const wchar_t **mode_out,
+    BOOL *headless_out,
+    BOOL *suppress_ui_io
+) {
+    int i;
+    BOOL mode_seen = FALSE;
+    BOOL headless_seen = FALSE;
+    BOOL valid = TRUE;
+
+    *mode_out = L"clinic";
+    *headless_out = FALSE;
+
+    for (i = 1; i < argc; ++i) {
+        if (!is_safe_cli_arg(argv[i])) {
+            valid = FALSE;
+            continue;
         }
-    }
-    return TRUE;
-}
-
-/* Append a Windows CreateProcessW argument with proper trailing backslash escaping. */
-static BOOL append_quoted_arg(wchar_t *buf, size_t cap, size_t *pos, const wchar_t *arg) {
-    size_t i = 0;
-    size_t backslashes = 0;
-
-    if (!append_wchar(buf, cap, pos, L'"')) {
-        return FALSE;
-    }
-    while (arg[i] != L'\0') {
-        if (arg[i] == L'\\') {
-            backslashes++;
-        } else {
-            size_t b;
-            for (b = 0; b < backslashes; ++b) {
-                if (!append_wchar(buf, cap, pos, L'\\')) {
-                    return FALSE;
+        if (wcscmp(argv[i], L"--headless-smoke") == 0) {
+            *suppress_ui_io = TRUE;
+            if (headless_seen) {
+                valid = FALSE;
+            } else {
+                headless_seen = TRUE;
+                *headless_out = TRUE;
+            }
+        } else if (wcscmp(argv[i], L"--mode") == 0) {
+            if (mode_seen || (i + 1) >= argc) {
+                valid = FALSE;
+            } else {
+                ++i;
+                if (!is_safe_cli_arg(argv[i])) {
+                    valid = FALSE;
+                } else if (wcscmp(argv[i], L"clinic") == 0) {
+                    *mode_out = L"clinic";
+                    mode_seen = TRUE;
+                } else if (wcscmp(argv[i], L"demo") == 0) {
+                    *mode_out = L"demo";
+                    mode_seen = TRUE;
+                } else {
+                    valid = FALSE;
                 }
             }
-            backslashes = 0;
-            if (!append_wchar(buf, cap, pos, arg[i])) {
-                return FALSE;
-            }
+        } else {
+            valid = FALSE;
         }
-        i++;
     }
-    /* Double trailing backslashes so they cannot escape the closing quote. */
-    while (backslashes > 0) {
-        if (!append_wchar(buf, cap, pos, L'\\') || !append_wchar(buf, cap, pos, L'\\')) {
-            return FALSE;
-        }
-        backslashes--;
-    }
-    return append_wchar(buf, cap, pos, L'"');
-}
-
-static void show_error_box(BOOL suppress_ui, const wchar_t *message) {
-    if (!suppress_ui) {
-        (void)MessageBoxW(NULL, message, DIBIX_APP_TITLE, MB_OK | MB_ICONERROR);
-    }
+    return valid;
 }
 
 int WINAPI wWinMain(
@@ -370,22 +1023,29 @@ int WINAPI wWinMain(
     int argc = 0;
     LPWSTR *argv = NULL;
     BOOL suppress_ui = FALSE;
+    BOOL headless_smoke = FALSE;
+    const wchar_t *launch_mode = L"clinic";
     BOOL args_valid = TRUE;
     int i;
     wchar_t no_mb_env[8];
 
     wchar_t app_dir[DIBIX_MAX_PATH_BUF];
     wchar_t local_appdata[DIBIX_MAX_PATH_BUF];
-    wchar_t studio_data_dir[DIBIX_MAX_PATH_BUF];
+    wchar_t data_root[DIBIX_MAX_PATH_BUF];
     wchar_t logs_dir[DIBIX_MAX_PATH_BUF];
     wchar_t cases_dir[DIBIX_MAX_PATH_BUF];
     wchar_t config_dir[DIBIX_MAX_PATH_BUF];
     wchar_t reports_dir[DIBIX_MAX_PATH_BUF];
     wchar_t seg_dir[DIBIX_MAX_PATH_BUF];
+    wchar_t tmp_dir[DIBIX_MAX_PATH_BUF];
     wchar_t catalog_file[DIBIX_MAX_PATH_BUF];
     wchar_t unlock_file[DIBIX_MAX_PATH_BUF];
+    wchar_t price_file[DIBIX_MAX_PATH_BUF];
+    wchar_t slicer_runtime_dir[DIBIX_MAX_PATH_BUF];
     wchar_t slicer_exe[DIBIX_MAX_PATH_BUF];
+    wchar_t slicer_base_dir[DIBIX_MAX_PATH_BUF];
     wchar_t module_dir[DIBIX_MAX_PATH_BUF];
+    wchar_t scripts_dir[DIBIX_MAX_PATH_BUF];
     wchar_t launch_script[DIBIX_MAX_PATH_BUF];
     wchar_t log_file[DIBIX_MAX_PATH_BUF];
 
@@ -393,8 +1053,14 @@ int WINAPI wWinMain(
     size_t cmd_pos = 0;
     HANDLE hLog = INVALID_HANDLE_VALUE;
     HANDLE hNullIn = INVALID_HANDLE_VALUE;
+    HANDLE inherit_handles[2];
+    DWORD inherit_count = 0;
     SECURITY_ATTRIBUTES sa_in;
-    STARTUPINFOW si;
+    STARTUPINFOEXW siex;
+    SIZE_T attr_size = 0;
+    LPPROC_THREAD_ATTRIBUTE_LIST attr_list = NULL;
+    BOOL has_attr_list = FALSE;
+    DWORD creation_flags = CREATE_NO_WINDOW;
     PROCESS_INFORMATION pi;
     DWORD exit_code = 1;
     char log_buf[256];
@@ -403,6 +1069,11 @@ int WINAPI wWinMain(
     (void)hPrevInstance;
     (void)lpCmdLine;
     (void)nCmdShow;
+
+    /* R-PKG2-9: Restrict dynamic DLL search strictly to System32 before any other call. */
+    if (!SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)) {
+        return 1;
+    }
 
     set_app_user_model_id();
 
@@ -413,58 +1084,65 @@ int WINAPI wWinMain(
 
     argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (argv == NULL) {
-        show_error_box(
-            suppress_ui,
-            L"DIBIX Studio kh\u00F4ng th\u1EC3 \u0111\u1ECDc tham s\u1ED1 kh\u1EDFi \u0111\u1ED9ng.\n"
-            L"Vui l\u00F2ng ki\u1EC3m tra th\u01B0 m\u1EE5c nh\u1EADt k\u00FD t\u1EA1i:\n"
-            L"%LOCALAPPDATA%\\DIBIX Studio\\logs\\"
-        );
+        show_error_box(suppress_ui, kErrInvalidArgs);
         return 2;
     }
 
-    for (i = 1; i < argc; ++i) {
-        if (wcscmp(argv[i], L"--headless-smoke") == 0) {
-            suppress_ui = TRUE;
-        }
-        if (!is_safe_cli_arg(argv[i])) {
-            args_valid = FALSE;
-        }
-    }
+    args_valid = parse_strict_cli_args(argc, argv, &launch_mode, &headless_smoke, &suppress_ui);
 
-    if (!get_app_dir(app_dir, DIBIX_MAX_PATH_BUF) || !is_ascii_safe_path(app_dir)) {
+    if (!get_app_dir(app_dir, DIBIX_MAX_PATH_BUF) ||
+        !is_ascii_safe_path(app_dir) ||
+        !dir_exists_no_reparse(app_dir)) {
         LocalFree(argv);
-        show_error_box(
-            suppress_ui,
-            L"\u0110\u01B0\u1EDDng d\u1EABn c\u00E0i \u0111\u1EB7t DIBIX Studio ch\u1EE9a k\u00FD t\u1EF1 kh\u00F4ng h\u1EE3p l\u1EC7 (kh\u00F4ng ph\u1EA3i ASCII).\n\n"
-            L"Vui l\u00F2ng c\u00E0i \u0111\u1EB7t l\u1EA1i v\u00E0o th\u01B0 m\u1EE5c kh\u00F4ng d\u1EA5u (v\u00ED d\u1EE5: C:\\DIBIXStudio)."
-        );
+        show_error_box(suppress_ui, kErrBadInstallPath);
         return 1;
     }
 
-    if (!get_local_appdata_dir(local_appdata, DIBIX_MAX_PATH_BUF) ||
-        !path_join(studio_data_dir, DIBIX_MAX_PATH_BUF, local_appdata, L"DIBIX Studio") ||
-        !path_join(logs_dir, DIBIX_MAX_PATH_BUF, studio_data_dir, L"logs") ||
-        !path_join(cases_dir, DIBIX_MAX_PATH_BUF, studio_data_dir, L"cases") ||
-        !path_join(config_dir, DIBIX_MAX_PATH_BUF, studio_data_dir, L"config") ||
-        !path_join(reports_dir, DIBIX_MAX_PATH_BUF, studio_data_dir, L"reports") ||
-        !path_join(seg_dir, DIBIX_MAX_PATH_BUF, studio_data_dir, L"seg") ||
+    if (!get_local_appdata_dir(local_appdata, DIBIX_MAX_PATH_BUF)) {
+        LocalFree(argv);
+        show_error_box(suppress_ui, kErrDataAcl);
+        return 5;
+    }
+
+    /* R-PKG2-1/2/3: ASCII %LOCALAPPDATA%\DIBIXStudio OR ACL-locked C:\DIBIXData\u_<12hex>. */
+    if (is_ascii_safe_path(local_appdata)) {
+        if (!path_join(data_root, DIBIX_MAX_PATH_BUF, local_appdata, DIBIX_DATA_DIR_NAME) ||
+            !is_ascii_safe_path(data_root) ||
+            !ensure_dir_no_reparse(data_root, NULL)) {
+            LocalFree(argv);
+            show_error_box(suppress_ui, kErrDataAcl);
+            return 5;
+        }
+    } else {
+        if (!ensure_non_ascii_data_root(data_root, DIBIX_MAX_PATH_BUF)) {
+            LocalFree(argv);
+            show_error_box(suppress_ui, kErrDataAcl);
+            return 5;
+        }
+    }
+
+    if (!path_join(logs_dir, DIBIX_MAX_PATH_BUF, data_root, L"logs") ||
+        !path_join(cases_dir, DIBIX_MAX_PATH_BUF, data_root, L"cases") ||
+        !path_join(config_dir, DIBIX_MAX_PATH_BUF, data_root, L"config") ||
+        !path_join(reports_dir, DIBIX_MAX_PATH_BUF, data_root, L"reports") ||
+        !path_join(seg_dir, DIBIX_MAX_PATH_BUF, data_root, L"seg") ||
+        !path_join(tmp_dir, DIBIX_MAX_PATH_BUF, data_root, L"tmp") ||
         !path_join(catalog_file, DIBIX_MAX_PATH_BUF, config_dir, L"real_catalog.local.json") ||
-        !path_join(unlock_file, DIBIX_MAX_PATH_BUF, config_dir, L"real_case_unlock.local.json")) {
+        !path_join(unlock_file, DIBIX_MAX_PATH_BUF, config_dir, L"real_case_unlock.local.json") ||
+        !path_join(price_file, DIBIX_MAX_PATH_BUF, config_dir, L"real_price_list.local.json") ||
+        !ensure_dir_no_reparse(logs_dir, NULL) ||
+        !ensure_dir_no_reparse(cases_dir, NULL) ||
+        !ensure_dir_no_reparse(config_dir, NULL) ||
+        !ensure_dir_no_reparse(reports_dir, NULL) ||
+        !ensure_dir_no_reparse(seg_dir, NULL) ||
+        !ensure_dir_no_reparse(tmp_dir, NULL)) {
         LocalFree(argv);
-        show_error_box(
-            suppress_ui,
-            L"DIBIX Studio kh\u00F4ng th\u1EC3 t\u1EA1o th\u01B0 m\u1EE5c d\u1EEF li\u1EC7u ng\u01B0\u1EDDi d\u00F9ng.\n"
-            L"Vui l\u00F2ng ki\u1EC3m tra quy\u1EC1n ghi t\u1EA1i %LOCALAPPDATA%\\DIBIX Studio\\."
-        );
-        return 1;
+        show_error_box(suppress_ui, kErrDataAcl);
+        return 5;
     }
 
-    (void)ensure_dir(studio_data_dir);
-    (void)ensure_dir(logs_dir);
-    (void)ensure_dir(cases_dir);
-    (void)ensure_dir(config_dir);
-    (void)ensure_dir(reports_dir);
-    (void)ensure_dir(seg_dir);
+    /* R-PKG2-4: Clean <data_root>\tmp on startup (never follows reparse points). */
+    clear_dir_contents(tmp_dir, 0);
 
     rotate_launch_logs(logs_dir);
     log_file[0] = L'\0';
@@ -472,49 +1150,43 @@ int WINAPI wWinMain(
     write_log_ascii(hLog, "[DIBIX Studio] Launcher start (UTF-8=1, offline-locked=1, PHI-safe log)\r\n");
 
     if (!args_valid) {
-        write_log_ascii(hLog, "[DIBIX Studio] ERROR: Rejected CLI argument containing forbidden shell metacharacters (exit=2).\r\n");
+        write_log_ascii(hLog, "[DIBIX Studio] ERROR: Rejected invalid CLI arguments (exit=2).\r\n");
         if (hLog != INVALID_HANDLE_VALUE) {
             CloseHandle(hLog);
         }
         LocalFree(argv);
-        show_error_box(
-            suppress_ui,
-            L"Tham s\u1ED1 kh\u1EDFi \u0111\u1ED9ng DIBIX Studio kh\u00F4ng h\u1EE3p l\u1EC7 (m\u00E3 l\u1ED7i 2).\n\n"
-            L"Vui l\u00F2ng ki\u1EC3m tra th\u01B0 m\u1EE5c nh\u1EADt k\u00FD t\u1EA1i:\n"
-            L"%LOCALAPPDATA%\\DIBIX Studio\\logs\\"
-        );
+        show_error_box(suppress_ui, kErrInvalidArgs);
         return 2;
     }
 
-    if (!path_join(slicer_exe, DIBIX_MAX_PATH_BUF, app_dir, L"slicer-runtime\\Slicer.exe") ||
-        !path_join(module_dir, DIBIX_MAX_PATH_BUF, app_dir, L"slicer\\ImplantVN") ||
-        !path_join(launch_script, DIBIX_MAX_PATH_BUF, app_dir, L"scripts\\launch_implantvn_chairside.py")) {
+    if (!path_join(slicer_runtime_dir, DIBIX_MAX_PATH_BUF, app_dir, L"slicer-runtime") ||
+        !path_join(slicer_exe, DIBIX_MAX_PATH_BUF, slicer_runtime_dir, L"Slicer.exe") ||
+        !path_join(slicer_base_dir, DIBIX_MAX_PATH_BUF, app_dir, L"slicer") ||
+        !path_join(module_dir, DIBIX_MAX_PATH_BUF, slicer_base_dir, L"ImplantVN") ||
+        !path_join(scripts_dir, DIBIX_MAX_PATH_BUF, app_dir, L"scripts") ||
+        !path_join(launch_script, DIBIX_MAX_PATH_BUF, scripts_dir, L"launch_implantvn_chairside.py") ||
+        !is_ascii_safe_path(slicer_exe)) {
         write_log_ascii(hLog, "[DIBIX Studio] ERROR: Install path exceeded buffer limits (exit=3).\r\n");
         if (hLog != INVALID_HANDLE_VALUE) {
             CloseHandle(hLog);
         }
         LocalFree(argv);
-        show_error_box(
-            suppress_ui,
-            L"DIBIX Studio kh\u00F4ng th\u1EC3 kh\u1EDFi \u0111\u1ED9ng (m\u00E3 l\u1ED7i 3).\n\n"
-            L"Vui l\u00F2ng ki\u1EC3m tra th\u01B0 m\u1EE5c nh\u1EADt k\u00FD t\u1EA1i:\n"
-            L"%LOCALAPPDATA%\\DIBIX Studio\\logs\\"
-        );
+        show_error_box(suppress_ui, kErrBadInstallPath);
         return 3;
     }
 
-    if (!file_exists(slicer_exe) || !dir_exists(module_dir) || !file_exists(launch_script)) {
-        write_log_ascii(hLog, "[DIBIX Studio] ERROR: Missing bundled runtime component (slicer-runtime/ImplantVN/launch script) (exit=3).\r\n");
+    if (!dir_exists_no_reparse(slicer_runtime_dir) ||
+        !file_exists_no_reparse(slicer_exe) ||
+        !dir_exists_no_reparse(slicer_base_dir) ||
+        !dir_exists_no_reparse(module_dir) ||
+        !dir_exists_no_reparse(scripts_dir) ||
+        !file_exists_no_reparse(launch_script)) {
+        write_log_ascii(hLog, "[DIBIX Studio] ERROR: Missing or reparse bundled runtime component (exit=3).\r\n");
         if (hLog != INVALID_HANDLE_VALUE) {
             CloseHandle(hLog);
         }
         LocalFree(argv);
-        show_error_box(
-            suppress_ui,
-            L"Thi\u1EBFu th\u00E0nh ph\u1EA7n kh\u1EDFi \u0111\u1ED9ng c\u1EE7a DIBIX Studio (m\u00E3 l\u1ED7i 3).\n\n"
-            L"Vui l\u00F2ng c\u00E0i \u0111\u1EB7t l\u1EA1i \u1EE9ng d\u1EE5ng ho\u1EB7c ki\u1EC3m tra th\u01B0 m\u1EE5c nh\u1EADt k\u00FD t\u1EA1i:\n"
-            L"%LOCALAPPDATA%\\DIBIX Studio\\logs\\"
-        );
+        show_error_box(suppress_ui, kErrMissingRuntime);
         return 3;
     }
 
@@ -523,21 +1195,34 @@ int WINAPI wWinMain(
         (void)SetEnvironmentVariableW(kStripPythonVars[i], NULL);
     }
 
-    /* Set mandatory runtime and offline-clinic environment locks. */
-    (void)SetEnvironmentVariableW(L"PYTHONUTF8", L"1");
-    (void)SetEnvironmentVariableW(L"IMPLANTVN_NO_AUTOLOAD", L"1");
-    (void)SetEnvironmentVariableW(L"IMPLANTVN_ROOT", app_dir);
-    (void)SetEnvironmentVariableW(L"IMPLANTVN_SLICER_EXE", slicer_exe);
-    (void)SetEnvironmentVariableW(L"HF_HUB_OFFLINE", L"1");
-    (void)SetEnvironmentVariableW(L"TRANSFORMERS_OFFLINE", L"1");
-    (void)SetEnvironmentVariableW(L"NO_ALBUMENTATIONS_UPDATE", L"1");
+    /* Set mandatory runtime, temp redirection, and offline-clinic environment locks. */
+    if (!set_env_required(L"PYTHONUTF8", L"1") ||
+        !set_env_required(L"IMPLANTVN_NO_AUTOLOAD", L"1") ||
+        !set_env_required(L"IMPLANTVN_ROOT", app_dir) ||
+        !set_env_required(L"IMPLANTVN_SLICER_EXE", slicer_exe) ||
+        !set_env_required(L"DIBIX_DATA_ROOT", data_root) ||
+        !set_env_required(L"TMP", tmp_dir) ||
+        !set_env_required(L"TEMP", tmp_dir) ||
+        !set_env_required(L"TMPDIR", tmp_dir) ||
+        !set_env_required(L"HF_HUB_OFFLINE", L"1") ||
+        !set_env_required(L"TRANSFORMERS_OFFLINE", L"1") ||
+        !set_env_required(L"NO_ALBUMENTATIONS_UPDATE", L"1")) {
+        write_log_ascii(hLog, "[DIBIX Studio] ERROR: Failed to configure isolated environment (exit=4).\r\n");
+        if (hLog != INVALID_HANDLE_VALUE) {
+            CloseHandle(hLog);
+        }
+        LocalFree(argv);
+        show_error_box(suppress_ui, kErrSecurity);
+        return 4;
+    }
 
-    /* Point user-writable clinic directories to %LOCALAPPDATA%\DIBIX Studio unless overridden. */
+    /* Compatibility env vars (honored by both pre-app_paths modules and app_paths.py). */
     set_env_if_unset(L"DIBIX_LOG_DIR", logs_dir);
     set_env_if_unset(L"DIBIX_REPORTS_DIR", reports_dir);
     set_env_if_unset(L"IVN_CLINIC_CASE_DIR", cases_dir);
     set_env_if_unset(L"IVN_REAL_CATALOG_FILE", catalog_file);
     set_env_if_unset(L"IVN_REAL_UNLOCK_FILE", unlock_file);
+    set_env_if_unset(L"IVN_REAL_PRICE_FILE", price_file);
     set_env_if_unset(L"IVN_SEG_HOME", seg_dir);
 
     cmd_line = (wchar_t *)calloc(DIBIX_MAX_CMD_BUF, sizeof(wchar_t));
@@ -547,47 +1232,31 @@ int WINAPI wWinMain(
             CloseHandle(hLog);
         }
         LocalFree(argv);
+        show_error_box(suppress_ui, kErrLaunchFailed);
         return 4;
     }
 
     if (!append_quoted_arg(cmd_line, DIBIX_MAX_CMD_BUF, &cmd_pos, slicer_exe) ||
         !append_raw(cmd_line, DIBIX_MAX_CMD_BUF, &cmd_pos,
-                    L" --no-splash --no-main-window --disable-settings --additional-module-paths ") ||
+                    L" --no-splash --no-main-window --ignore-slicerrc --disable-settings --additional-module-paths ") ||
         !append_quoted_arg(cmd_line, DIBIX_MAX_CMD_BUF, &cmd_pos, module_dir) ||
         !append_raw(cmd_line, DIBIX_MAX_CMD_BUF, &cmd_pos, L" --python-script ") ||
-        !append_quoted_arg(cmd_line, DIBIX_MAX_CMD_BUF, &cmd_pos, launch_script)) {
+        !append_quoted_arg(cmd_line, DIBIX_MAX_CMD_BUF, &cmd_pos, launch_script) ||
+        !append_raw(cmd_line, DIBIX_MAX_CMD_BUF, &cmd_pos, L" -- --mode ") ||
+        !append_raw(cmd_line, DIBIX_MAX_CMD_BUF, &cmd_pos, launch_mode) ||
+        (headless_smoke && !append_raw(cmd_line, DIBIX_MAX_CMD_BUF, &cmd_pos, L" --headless-smoke"))) {
         write_log_ascii(hLog, "[DIBIX Studio] ERROR: Command line length overflow (exit=4).\r\n");
         free(cmd_line);
         if (hLog != INVALID_HANDLE_VALUE) {
             CloseHandle(hLog);
         }
         LocalFree(argv);
+        show_error_box(suppress_ui, kErrLaunchFailed);
         return 4;
     }
 
-    if (argc > 1) {
-        if (!append_raw(cmd_line, DIBIX_MAX_CMD_BUF, &cmd_pos, L" --")) {
-            write_log_ascii(hLog, "[DIBIX Studio] ERROR: Command line length overflow (exit=4).\r\n");
-            free(cmd_line);
-            if (hLog != INVALID_HANDLE_VALUE) {
-                CloseHandle(hLog);
-            }
-            LocalFree(argv);
-            return 4;
-        }
-        for (i = 1; i < argc; ++i) {
-            if (!append_raw(cmd_line, DIBIX_MAX_CMD_BUF, &cmd_pos, L" ") ||
-                !append_quoted_arg(cmd_line, DIBIX_MAX_CMD_BUF, &cmd_pos, argv[i])) {
-                write_log_ascii(hLog, "[DIBIX Studio] ERROR: Forwarded CLI arguments exceeded buffer (exit=4).\r\n");
-                free(cmd_line);
-                if (hLog != INVALID_HANDLE_VALUE) {
-                    CloseHandle(hLog);
-                }
-                LocalFree(argv);
-                return 4;
-            }
-        }
-    }
+    LocalFree(argv);
+    argv = NULL;
 
     ZeroMemory(&sa_in, sizeof(sa_in));
     sa_in.nLength = sizeof(sa_in);
@@ -595,15 +1264,55 @@ int WINAPI wWinMain(
     hNullIn = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
                           &sa_in, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
 
-    ZeroMemory(&si, sizeof(si));
-    si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESHOWWINDOW;
-    si.wShowWindow = SW_HIDE;
+    ZeroMemory(&siex, sizeof(siex));
+    siex.StartupInfo.cb = sizeof(STARTUPINFOEXW);
+    siex.StartupInfo.dwFlags = STARTF_USESHOWWINDOW;
+    siex.StartupInfo.wShowWindow = SW_HIDE;
+
+    /* R-PKG2-9: Inherit ONLY explicitly allowlisted handles via PROC_THREAD_ATTRIBUTE_HANDLE_LIST. */
     if (hLog != INVALID_HANDLE_VALUE) {
-        si.dwFlags |= STARTF_USESTDHANDLES;
-        si.hStdInput = (hNullIn != INVALID_HANDLE_VALUE) ? hNullIn : GetStdHandle(STD_INPUT_HANDLE);
-        si.hStdOutput = hLog;
-        si.hStdError = hLog;
+        (void)SetHandleInformation(hLog, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+        inherit_handles[inherit_count++] = hLog;
+        siex.StartupInfo.dwFlags |= STARTF_USESTDHANDLES;
+        siex.StartupInfo.hStdOutput = hLog;
+        siex.StartupInfo.hStdError = hLog;
+        if (hNullIn != INVALID_HANDLE_VALUE) {
+            (void)SetHandleInformation(hNullIn, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+            inherit_handles[inherit_count++] = hNullIn;
+            siex.StartupInfo.hStdInput = hNullIn;
+        } else {
+            siex.StartupInfo.hStdInput = NULL;
+        }
+
+        (void)InitializeProcThreadAttributeList(NULL, 1, 0, &attr_size);
+        if (attr_size > 0) {
+            attr_list = (LPPROC_THREAD_ATTRIBUTE_LIST)malloc(attr_size);
+        }
+        if (attr_list == NULL ||
+            !InitializeProcThreadAttributeList(attr_list, 1, 0, &attr_size) ||
+            !UpdateProcThreadAttribute(
+                attr_list,
+                0,
+                PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                inherit_handles,
+                inherit_count * sizeof(HANDLE),
+                NULL,
+                NULL)) {
+            write_log_ascii(hLog, "[DIBIX Studio] ERROR: Failed to restrict inherited handles (exit=4).\r\n");
+            if (attr_list != NULL) {
+                free(attr_list);
+            }
+            free(cmd_line);
+            if (hNullIn != INVALID_HANDLE_VALUE) {
+                CloseHandle(hNullIn);
+            }
+            CloseHandle(hLog);
+            show_error_box(suppress_ui, kErrSecurity);
+            return 4;
+        }
+        siex.lpAttributeList = attr_list;
+        has_attr_list = TRUE;
+        creation_flags |= EXTENDED_STARTUPINFO_PRESENT;
     }
 
     ZeroMemory(&pi, sizeof(pi));
@@ -612,11 +1321,11 @@ int WINAPI wWinMain(
             cmd_line,
             NULL,
             NULL,
-            (hLog != INVALID_HANDLE_VALUE) ? TRUE : FALSE,
-            CREATE_NO_WINDOW,
+            (inherit_count > 0) ? TRUE : FALSE,
+            creation_flags,
             NULL,
             app_dir,
-            &si,
+            &siex.StartupInfo,
             &pi)) {
         DWORD win_err = GetLastError();
         _snprintf(log_buf, sizeof(log_buf),
@@ -624,6 +1333,10 @@ int WINAPI wWinMain(
                   (unsigned long)win_err);
         log_buf[sizeof(log_buf) - 1] = '\0';
         write_log_ascii(hLog, log_buf);
+        if (has_attr_list) {
+            DeleteProcThreadAttributeList(attr_list);
+            free(attr_list);
+        }
         free(cmd_line);
         if (hNullIn != INVALID_HANDLE_VALUE) {
             CloseHandle(hNullIn);
@@ -631,18 +1344,15 @@ int WINAPI wWinMain(
         if (hLog != INVALID_HANDLE_VALUE) {
             CloseHandle(hLog);
         }
-        LocalFree(argv);
-        show_error_box(
-            suppress_ui,
-            L"DIBIX Studio kh\u00F4ng th\u1EC3 kh\u1EDFi ch\u1EA1y ti\u1EBFn tr\u00ECnh \u1EE9ng d\u1EE5ng (m\u00E3 l\u1ED7i 4).\n\n"
-            L"Vui l\u00F2ng ki\u1EC3m tra th\u01B0 m\u1EE5c nh\u1EADt k\u00FD t\u1EA1i:\n"
-            L"%LOCALAPPDATA%\\DIBIX Studio\\logs\\"
-        );
+        show_error_box(suppress_ui, kErrLaunchFailed);
         return 4;
     }
 
+    if (has_attr_list) {
+        DeleteProcThreadAttributeList(attr_list);
+        free(attr_list);
+    }
     free(cmd_line);
-    LocalFree(argv);
 
     (void)WaitForSingleObject(pi.hProcess, INFINITE);
     if (!GetExitCodeProcess(pi.hProcess, &exit_code)) {
@@ -655,6 +1365,9 @@ int WINAPI wWinMain(
         CloseHandle(hNullIn);
     }
 
+    /* R-PKG2-4: Clean <data_root>\tmp on exit (never follows reparse points). */
+    clear_dir_contents(tmp_dir, 0);
+
     _snprintf(log_buf, sizeof(log_buf),
               "[DIBIX Studio] Process exited with code %lu.\r\n",
               (unsigned long)exit_code);
@@ -665,17 +1378,7 @@ int WINAPI wWinMain(
     }
 
     if (exit_code != 0) {
-        wchar_t err_msg[512];
-        _snwprintf(
-            err_msg,
-            sizeof(err_msg) / sizeof(err_msg[0]),
-            L"DIBIX Studio kh\u00F4ng th\u1EC3 kh\u1EDFi \u0111\u1ED9ng ho\u1EB7c \u0111\u00E3 d\u1EEBng v\u1EDBi m\u00E3 l\u1ED7i %lu.\n\n"
-            L"Vui l\u00F2ng ki\u1EC3m tra th\u01B0 m\u1EE5c nh\u1EADt k\u00FD t\u1EA1i:\n"
-            L"%%LOCALAPPDATA%%\\DIBIX Studio\\logs\\",
-            (unsigned long)exit_code
-        );
-        err_msg[(sizeof(err_msg) / sizeof(err_msg[0])) - 1] = L'\0';
-        show_error_box(suppress_ui, err_msg);
+        show_error_box(suppress_ui, kErrLaunchFailed);
     }
 
     return (int)exit_code;

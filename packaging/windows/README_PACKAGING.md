@@ -1,7 +1,8 @@
 # DIBIX Studio — Windows Standalone Installer Packaging Guide (Path A, DoD #10)
 
-> **Scope:** Path A standalone Windows x64 installer (`DIBIX-Studio-Setup-<version>-win64.exe`) wrapping a pinned portable 3D Slicer **5.8.1** runtime, the `DIBIX Studio` Win32 GUI launcher (`DIBIXStudio.exe`), `ivn/`, `slicer/ImplantVN/`, templates/presets, and third-party notices.
-> **Disclaimer:** Research prototype for clinician-supervised single-tooth implant planning. Not cleared for clinical treatment.
+> **Scope:** Path A standalone Windows x64 installer (`DIBIX-Studio-Setup-<version>-win64.exe`) wrapping a pinned 3D Slicer **5.8.1** runtime, the `DIBIX Studio` Win32 GUI launcher (`DIBIXStudio.exe`), `ivn/`, `slicer/ImplantVN/`, templates/presets, and third-party notices.
+> **Disclaimer:** Research prototype for clinician-supervised single-tooth implant planning. Not cleared or registered for clinical treatment (`ESTIMATED`).
+> **Ordering Dependency:** `S3-PKG-2` expects `S3-PKG-1` (`ImplantVNLib/logic/app_paths.py`, `--mode clinic` in `launcher.py`, and `collect_logs.py` excluding `Slicer_*.log`) to be merged before real Windows clinic builds.
 
 ---
 
@@ -9,10 +10,10 @@
 
 | File | Role |
 |---|---|
-| `launcher/dibix_launcher.c` | Minimal Win32 Unicode GUI-subsystem launcher (`wWinMain`, `CREATE_NO_WINDOW`, zero console window). Isolates Python env vars, sets `%LOCALAPPDATA%\DIBIX Studio\{logs,cases,config,reports,seg}`, enforces offline flags, rejects shell metacharacters, rotates `launch_YYYYMMDD_HHMMSS.log`, and displays a concise PHI-free Vietnamese error dialog on failure. |
+| `launcher/dibix_launcher.c` | Hardened Win32 Unicode GUI-subsystem launcher (`wWinMain`, `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)`, `CREATE_NO_WINDOW`, `STARTUPINFOEXW` explicit handle list). Accepts ONLY `--mode demo|clinic` (default `clinic`) and `--headless-smoke`. Uses `DIBIXStudio` (ASCII `%LOCALAPPDATA%`) or ACL-locked `C:\DIBIXData\u_<12hex_sha256_user_SID>` (non-ASCII `%LOCALAPPDATA%`), redirects `TMP`/`TEMP`/`TMPDIR` to `<data_root>\tmp` (cleaned on start/exit), passes `--ignore-slicerrc --disable-settings`, rotates `launch_YYYYMMDD_HHMMSS.log`, and displays fixed path-free Vietnamese `MessageBoxW` dialogs on failure. |
 | `launcher/dibix_launcher.rc` | Win32 resource script embedding `VERSIONINFO` (`CompanyName=DITHABI`, `ProductName=DIBIX Studio`, `FileDescription=DIBIX Studio - Implant`) and optional `assets\dibix_studio.ico`. |
-| `dibix_studio.iss` | Inno Setup 6 installer script (`PrivilegesRequired=lowest`, LZMA2 solid compression, Pascal `IsAsciiPath` validator with automatic `C:\DIBIXStudio` fallback for Vietnamese usernames, Start Menu + optional Desktop shortcut, optional `workstation_check.py` preflight, and `{app}`-only uninstall that preserves clinic `cases` and `config`). |
-| `build_installer.ps1` | Reproducible offline staging & build script (ASCII-only, CRLF, PowerShell 5.1 compatible). Verifies portable Slicer ZIP SHA-256 (fail-closed), installs pinned `matplotlib<3.10` offline (`--no-index --no-deps`), compiles `DIBIXStudio.exe`, writes `BUILD_MANIFEST.json`, invokes `ISCC.exe`, emits `.sha256`, and optionally runs `signtool verify /pa`. |
+| `dibix_studio.iss` | Inno Setup 6 installer script (fixed `AppId`, `DIBIXStudio` folder with no space, `PrivilegesRequired=lowest` with `PrivilegesRequiredOverridesAllowed=dialog commandline`, Pascal `IsAsciiPath` checking both `{localappdata}` and `{tmp}` with per-machine `{autopf}\DIBIXStudio` fallback for non-ASCII usernames, `[InstallDelete]` clearing stale modules on upgrade, `[UninstallDelete]` on `{app}` only, `"DIBIX Studio"` clinic default + `"DIBIX Studio (Demo)"` shortcuts, `runasoriginaluser` postinstall actions, and `INSTALL_NOTICE.txt`). |
+| `build_installer.ps1` | Reproducible offline staging & build script (ASCII-only, CRLF, PowerShell 5.1 compatible). Verifies Slicer 5.8.1 NSIS installer (`-SlicerInstaller`) or ZIP (`-SlicerZip`) SHA-256 (fail-closed), computes `slicer_tree_manifest_sha256`, strips `SYNTHETIC-REVIEWER-1` from staged `config/reviewers.json` by default, installs pinned `matplotlib<3.10` offline (`--no-index --no-deps -c constraints.txt`) with pre/post `pip freeze` verification and wheel SHA-256 recording, copies Slicer/Qt/VTK/ITK/DCMTK/PSF and matplotlib/DejaVu licenses verbatim into `licenses\`, compiles `DIBIXStudio.exe`, writes `BUILD_MANIFEST.json`, invokes `ISCC.exe`, emits `.sha256`, and optionally runs `signtool verify /pa`. |
 
 ---
 
@@ -20,73 +21,88 @@
 
 1. **Inno Setup 6** (`ISCC.exe` on `PATH` or installed under `Program Files (x86)\Inno Setup 6`).
 2. **C/Resource compiler** (either one):
-   - **MSVC Build Tools** (`cl.exe` + `rc.exe` from *x64 Native Tools Command Prompt*), **or**
-   - **MinGW-w64** (`x86_64-w64-mingw32-gcc` + `x86_64-w64-mingw32-windres`).
-3. **Pinned Portable 3D Slicer 5.8.1 x64 ZIP** + verified 64-character SHA-256 digest (`Get-FileHash <zip> -Algorithm SHA256`).
+   - **MSVC Build Tools** (`cl.exe` + `rc.exe` from *x64 Native Tools Command Prompt*), links `user32.lib shell32.lib advapi32.lib`, **or**
+   - **MinGW-w64** (`x86_64-w64-mingw32-gcc` + `x86_64-w64-mingw32-windres`), links `-lshell32 -luser32 -ladvapi32`.
+3. **Pinned 3D Slicer 5.8.1 x64 Official NSIS Installer** (`-SlicerInstaller`, recommended — extracted cleanly with `7z.exe` if installed, or silently via `/S /D=...` on a clean build VM) or portable ZIP (`-SlicerZip`) + verified 64-character SHA-256 digest (`Get-FileHash <file> -Algorithm SHA256`).
 4. **Offline `matplotlib<3.10` Wheelhouse (Python 3.9, Windows amd64)** matching Slicer 5.8.1's `numpy 1.26.4` and `pydicom 2.4.4`:
-   - Collect pure/binary wheels for `matplotlib<3.10` and its dependencies (`contourpy`, `cycler`, `fonttools`, `kiwisolver`, `packaging`, `pillow`, `pyparsing`, `python-dateutil`, `six`, `importlib-resources`, `zipp`) into a local folder.
-   - **Do NOT place `numpy*.whl` or `pydicom*.whl` in this folder** — `build_installer.ps1` fails closed if either wheel is present and installs with `--no-index --no-deps`.
+   - Collect the exact chosen `matplotlib<3.10` wheel (selected via `pip download` for `cp39-win_amd64` — never guessed) and its dependencies into a local folder.
+   - **Do NOT place `numpy*.whl` or `pydicom*.whl` in this folder** — `build_installer.ps1` fails closed if either wheel is present, pins `numpy==1.26.4` and `pydicom==2.4.4` in `constraints.txt`, installs with `--no-index --no-deps -c constraints.txt`, and fails if `pip freeze` changes either package.
 5. *(Optional)* Brand icon placed at `packaging\windows\assets\dibix_studio.ico` (multi-size 16/32/48/64/128/256 px).
 
 ---
 
 ## 3. Build Commands
 
-### A. Dry-Run Staging & Hygiene Audit (no Slicer ZIP or ISCC required)
+### A. Dry-Run Staging & Hygiene Audit (no Slicer package or ISCC required)
 ```powershell
 powershell -ExecutionPolicy Bypass -File packaging\windows\build_installer.ps1 `
     -Version 0.1.0-beta `
     -DryRun
 ```
 
-### B. Full Offline Unsigned Beta Build
+### B. Full Offline Unsigned Beta Build (Official Slicer 5.8.1 NSIS Installer)
 ```powershell
 powershell -ExecutionPolicy Bypass -File packaging\windows\build_installer.ps1 `
     -Version 0.1.0-beta `
-    -SlicerZip C:\BuildInputs\Slicer-5.8.1-win-amd64.zip `
+    -SlicerInstaller C:\BuildInputs\Slicer-5.8.1-win-amd64.exe `
     -SlicerSha256 <64-char-lowercase-sha256> `
     -MatplotlibWheelDir C:\BuildInputs\matplotlib_py39_wheels
 ```
+*(Alternatively pass `-SlicerZip <zip>` instead of `-SlicerInstaller <exe>`.)*
+
 Outputs under `outputs\installer\`:
 - `DIBIX-Studio-Setup-0.1.0-beta-win64.exe`
 - `DIBIX-Studio-Setup-0.1.0-beta-win64.exe.sha256`
-- `staging\BUILD_MANIFEST.json`
+- `staging\BUILD_MANIFEST.json` (schema `dibix.windows_build_manifest/2`: includes `slicer_source_kind`, `slicer_sha256`, `slicer_tree_manifest_sha256`, `slicer_tree_file_count`, `matplotlib_wheels` SHA-256 list, and `synthetic_reviewer_included`)
 
 ### C. Signed Clinic Release Build (`signtool` + `verify /pa`)
 ```powershell
 powershell -ExecutionPolicy Bypass -File packaging\windows\build_installer.ps1 `
     -Version 0.1.0-beta `
-    -SlicerZip C:\BuildInputs\Slicer-5.8.1-win-amd64.zip `
+    -SlicerInstaller C:\BuildInputs\Slicer-5.8.1-win-amd64.exe `
     -SlicerSha256 <64-char-lowercase-sha256> `
     -MatplotlibWheelDir C:\BuildInputs\matplotlib_py39_wheels `
     -Signed `
-    -CertThumbprint <cert-sha1-thumbprint>
+    -CertThumbprint <40-char-cert-sha1-thumbprint>
 ```
 
 ---
 
-## 4. Key Runtime & Offline Guarantees
+## 4. Security, ACL, Offline & Upgrade Guarantees (`R-PKG2-1..13`)
 
-- **Zero Console Window & Rotating Logs:** `DIBIXStudio.exe` is compiled for the Windows GUI subsystem and spawns `Slicer.exe` with `CREATE_NO_WINDOW`, redirecting stdout/stderr to rotating `%LOCALAPPDATA%\DIBIX Studio\logs\launch_YYYYMMDD_HHMMSS.log` (never `>nul`).
-- **Writable Non-Admin User Data:** Clinic data is stored outside `{app}` under `%LOCALAPPDATA%\DIBIX Studio\{logs,cases,config,reports,seg}` via `DIBIX_LOG_DIR`, `DIBIX_REPORTS_DIR`, `IVN_CLINIC_CASE_DIR`, `IVN_REAL_CATALOG_FILE`, `IVN_REAL_UNLOCK_FILE`, and `IVN_SEG_HOME`.
-- **Non-ASCII Windows Username Safety:** 3D Slicer on Windows rejects non-ASCII install paths (e.g., Vietnamese user profile names). Inno Setup's `IsAsciiPath` automatically warns and switches the default install directory to `C:\DIBIXStudio`.
-- **Strict Offline Clinic Policy:** `HF_HUB_OFFLINE=1`, `TRANSFORMERS_OFFLINE=1`, and `NO_ALBUMENTATIONS_UPDATE=1` are enforced at launch. The base installer does **not** download anything from the internet.
-- **Separate AI GPU Pack (`DIBIX-AI-CUDA-Pack`):** Keep PyTorch CUDA wheels (~2.5 GB) and DentalSegmentator weights (Zenodo 10829675, ~230 MB) in a separate offline USB/archive provisioned into `%LOCALAPPDATA%\DIBIX Studio\seg` via `scripts\setup_windows_nnunet_gpu.ps1`.
-- **PHI-Safe Staging & Uninstall:** Staging strictly blocks `*.local.json`, `cases/`, `outputs/`, `.venv/`, `.git/`, `__pycache__/`, `*.dcm`, `*.stl`, `*.npz`, and `config/catalogs/pdfs/`. Uninstalling removes `{app}` only and never touches `%LOCALAPPDATA%\DIBIX Studio\cases` or `config`.
-- **SmartScreen / Code Signing:** Unsigned beta installers trigger Microsoft Defender SmartScreen (*More info -> Run anyway*) and should be delivered with `.sha256` verification for internal testing only. Use Azure Trusted Signing or an OV/EV hardware-backed certificate with `-Signed` before external clinic pilots.
+- **No Spaces in Install Directory (`R-PKG2-1`):** Directory leaf name is `DIBIXStudio` (display name remains `DIBIX Studio`).
+- **Per-User ACL-Safe Install & Data Path Policy (`R-PKG2-2/3`):**
+  - Shared `C:\DIBIXStudio` fallback is **rejected** (inherited `C:\` ACL allows peer users to tamper with binaries or read PHI).
+  - If both `{localappdata}` and `{tmp}` are ASCII-only: installs per-user to `{localappdata}\Programs\DIBIXStudio` (`PrivilegesRequired=lowest`), data root `%LOCALAPPDATA%\DIBIXStudio`.
+  - If `{localappdata}` or `{tmp}` contains non-ASCII characters (e.g., Vietnamese usernames): Setup requires per-machine admin install into `{autopf}\DIBIXStudio` (`PrivilegesRequiredOverridesAllowed=dialog commandline`). On first launch, `DIBIXStudio.exe` creates `C:\DIBIXData\u_<first 12 hex of SHA-256(user SID)>` with explicit `icacls /inheritance:r /grant:r "*<SID>":(OI)(CI)F "*S-1-5-18":(OI)(CI)F "*S-1-5-32-544":(OI)(CI)F`, verifies owner + `SE_DACL_PROTECTED` + zero peer ACEs via `GetNamedSecurityInfoW`, and refuses to start if verification fails.
+- **PHI-Safe Temp Isolation (`R-PKG2-4`):** Launcher exports `DIBIX_DATA_ROOT` and redirects `TMP`/`TEMP`/`TMPDIR` to `<data_root>\tmp` (cleaned on startup and exit without following reparse points). Slicer's `Slicer_*.log` lands inside the ACL-protected data root; `collect_logs.py` must exclude or sanitize it (`R-PKG2-10`).
+- **Safe Upgrades & Uninstall (`R-PKG2-5`):** Fixed `AppId` GUID plus `[InstallDelete]` on `{app}\ivn`, `{app}\slicer\ImplantVN`, and `{app}\scripts` before copy prevents stale modules / `__pycache__`. `[UninstallDelete]` deletes `{app}` only and never touches clinic data under `%LOCALAPPDATA%\DIBIXStudio` or `C:\DIBIXData`.
+- **Staging Hygiene & `SYNTHETIC-REVIEWER-1` (`R-PKG2-6`):** Blocks `*.local.json`, `config/catalogs/{local,pdfs,staging}`, `outputs/`, `cases/`, `.venv`, `.git`, `*.dcm`, `*.stl`, `*.npz`, and `seg_tmp`. By default, `build_installer.ps1` strips `SYNTHETIC-REVIEWER-1` from staged `config/reviewers.json` (use `-IncludeSyntheticReviewer` ONLY with written Owner approval).
+- **Hardened Win32 Launcher (`R-PKG2-9`):** Calls `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)` first, passes absolute `lpApplicationName` to `CreateProcessW`, uses `CommandLineToArgvW`-compliant quoting, accepts only `--mode demo|clinic` and `--headless-smoke`, restricts inherited handles via `STARTUPINFOEXW` + `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`, passes `--ignore-slicerrc --disable-settings`, uses `CREATE_NO_WINDOW` with rotating `launch_YYYYMMDD_HHMMSS.log`, and displays fixed Vietnamese error dialogs with zero paths.
+- **Default Launch Mode (`R-PKG2-13`):** `"DIBIX Studio"` opens in `clinic` mode (empty state + research banner). `demo` mode is only accessible via the `"DIBIX Studio (Demo)"` Start Menu shortcut (`--mode demo`).
+- **Strict Offline Clinic Policy:** `HF_HUB_OFFLINE=1`, `TRANSFORMERS_OFFLINE=1`, `NO_ALBUMENTATIONS_UPDATE=1`, `PIP_NO_INDEX=1`, and `PIP_DISABLE_PIP_VERSION_CHECK=1`. Keep PyTorch CUDA wheels (~2.5 GB) and DentalSegmentator weights (Zenodo 10829675, ~230 MB) in a separate offline USB/archive (`DIBIX-AI-CUDA-Pack`).
+- **Licensing (`R-PKG2-11`):** Verbatim notices for Slicer (BSD-style), Qt (LGPL dynamic-link), VTK, ITK, DCMTK, Python (PSF), matplotlib dependencies, and DejaVu fonts are copied into `{app}\licenses\`. The separate AI pack also requires DentalSegmentator CC BY 4.0 and PyTorch BSD notices.
 
 ---
 
-## 5. Clean Windows 10/11 VM Smoke Test Checklist
+## 5. Open Owner Decisions (Flagged, Not Silently Decided)
+
+1. **`SYNTHETIC-REVIEWER-1` in `config/reviewers.json` (`R-PKG2-6`):** Default build strips it. Provide written approval only if internal test builds need `-IncludeSyntheticReviewer`.
+2. **NVIDIA CUDA/cuDNN Redistribution Terms (`R-PKG2-11`):** Verify redistribution terms before distributing `DIBIX-AI-CUDA-Pack` externally.
+3. **Code Signing & Regulatory Notice (`R-PKG2-12`):** Unsigned beta installers with `.sha256` verification are for **internal founder/doctor PCs only**. External clinic pilots require Authenticode signing (`-Signed`, `signtool verify /pa`) and an Owner decision on regulatory status (research prototype notice stays in `INSTALL_NOTICE.txt` and persistent `ESTIMATED` badge).
+
+---
+
+## 6. Clean Windows 10/11 VM Smoke Test Checklist
 
 Run offline (network disconnected, non-admin account, no pre-installed Python/Git/Slicer):
 
 1. Verify `Get-FileHash DIBIX-Studio-Setup-<ver>-win64.exe -Algorithm SHA256` matches `.sha256` (and `signtool verify /pa` if signed).
-2. Run silent install: `.\DIBIX-Studio-Setup-<ver>-win64.exe /VERYSILENT /NORESTART /LOG=install.log` (also test with a Vietnamese/non-ASCII username to confirm automatic fallback to `C:\DIBIXStudio`).
-3. Confirm Start Menu + Desktop shortcut `DIBIX Studio` exists and `{app}` contains zero `*.local.json`, `.venv`, `.git`, `cases/`, or patient files.
-4. Run `DIBIXStudio.exe --headless-smoke --mode demo` -> exit code `0`, zero console popup, rotating log written under `%LOCALAPPDATA%\DIBIX Studio\logs\`.
+2. Run silent install: `.\DIBIX-Studio-Setup-<ver>-win64.exe /VERYSILENT /NORESTART /LOG=install.log`. On a Vietnamese/non-ASCII username, verify non-admin install fails closed and `/ALLUSERS` elevated install targets `C:\Program Files\DIBIXStudio` while first launch creates ACL-locked `C:\DIBIXData\u_<12hex>` (confirm peer account gets Access Denied).
+3. Confirm Start Menu shortcuts `"DIBIX Studio"` (clinic default), `"DIBIX Studio (Demo)"` (`--mode demo`), and optional Desktop shortcut exist; confirm `{app}` contains zero `*.local.json`, `seg_tmp`, `.venv`, `.git`, `cases/`, or `SYNTHETIC-REVIEWER-1`.
+4. Run `DIBIXStudio.exe --headless-smoke --mode clinic` and `DIBIXStudio.exe --headless-smoke --mode demo` -> exit code `0`, zero console popup, rotating log written under `<data_root>\logs\`, `<data_root>\tmp` cleaned on exit.
 5. Run bundled `workstation_check.py` and `dibix_windows_package_check.py --json` -> `PASS`, zero leaked host paths.
 6. Verify Step 9 PDF export (`matplotlib<3.10` pre-installed in `slicer-runtime`) renders Vietnamese diacritics cleanly.
-7. Run invalid flag `DIBIXStudio.exe --bad-flag` (or shell metachar `DIBIXStudio.exe "a&b"`) -> non-zero exit, sanitized error log, no traceback leaked in dialog.
-8. Place a synthetic sentinel file in `%LOCALAPPDATA%\DIBIX Studio\cases\`, uninstall via `/VERYSILENT`, and verify `{app}` is removed while the sentinel file in `cases\` is preserved.
+7. Run invalid flag `DIBIXStudio.exe --bad-flag`, `DIBIXStudio.exe --case real_lower`, and `DIBIXStudio.exe "a&b"` -> exit code `2`, fixed Vietnamese dialog with zero paths (when interactive), sanitized log.
+8. Place a synthetic sentinel file in `<data_root>\cases\`, install an upgrade over the same `AppId` (confirm stale file dropped in `{app}\scripts\` is removed), then uninstall via `/VERYSILENT` and verify `{app}` is removed while the sentinel file in `cases\` is preserved.
 9. *(RTX workstation with AI pack)* Run GPU segmentation verification against `real_lower` and `real_upper` offline.
