@@ -5,6 +5,7 @@ import ast
 import dataclasses
 import json
 import math
+import warnings
 from pathlib import Path
 from typing import Any, Dict, List
 
@@ -26,6 +27,8 @@ from ivn.clinical_measurements import (
     MeasurementAnnotationSet,
     RidgeCrossSectionCaliper,
     _MAX_ITEMS,
+    _MAX_POLYLINE_POINTS,
+    _MAX_SEQ,
     _MAX_TOTAL_POLYLINE_POINTS,
     measure_3d_distance,
     measure_3point_angle,
@@ -51,6 +54,10 @@ class _EvilList(list):
 
 
 class _EvilFloat(float):
+    pass
+
+
+class _EvilInt(int):
     pass
 
 
@@ -271,6 +278,17 @@ def test_angle_protractor_atan2_stability_near_zero_and_180() -> None:
     assert m_obtuse.angle_deg == pytest.approx(expected_obtuse, abs=1e-11)
     assert m_obtuse.angle_deg < 180.0
 
+    # Near 90 deg and unequal legs (1e-5 mm vs 1e6 mm) at 0, 90, 180 deg
+    pc_90 = [-10.0 * math.sin(eps), 10.0 * math.cos(eps), 0.0]
+    m_90 = measure_3point_angle(pa, vx, pc_90)
+    assert m_90.angle_deg == pytest.approx(90.0 + math.degrees(eps), abs=1e-11)
+    for deg in (0.0, 90.0, 180.0):
+        rad = math.radians(deg)
+        mu = measure_3point_angle(
+            [1.0e-5, 0.0, 0.0], [0.0, 0.0, 0.0], [1.0e6 * math.cos(rad), 1.0e6 * math.sin(rad), 0.0]
+        )
+        assert mu.angle_deg == pytest.approx(deg, abs=1e-12)
+
 
 def test_angle_protractor_degenerate_and_tampered_rejected() -> None:
     # Identical p_a == p_c != vertex is valid 0 deg
@@ -440,6 +458,102 @@ def test_hazard_distance_custom_margins_and_fail_closed() -> None:
             safety_band="SAFE",
             penetrates_hazard=False,
         )
+    # Tampered segment parameter on zero-length segment
+    with pytest.raises(ClinicalMeasurementError):
+        HazardDistanceProbe(
+            point_lps=(-1.0, 0.0, 0.0),
+            polyline_lps=((0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (10.0, 0.0, 0.0)),
+            closest_lps=(0.0, 0.0, 0.0),
+            closest_segment_index=0,
+            closest_segment_t=0.9,
+            center_distance_mm=1.0,
+            hazard_radius_mm=0.0,
+            surface_clearance_mm=1.0,
+            safety_margin_mm=2.0,
+            caution_margin_mm=1.0,
+            safety_band="CAUTION",
+            penetrates_hazard=False,
+        )
+    # Tampered clearance flipping SAFE/CAUTION boundary by 5e-10 mm
+    with pytest.raises(ClinicalMeasurementError):
+        HazardDistanceProbe(
+            point_lps=(5.0, 3.4999999995, 0.0),
+            polyline_lps=((0.0, 0.0, 0.0), (10.0, 0.0, 0.0)),
+            closest_lps=(5.0, 0.0, 0.0),
+            closest_segment_index=0,
+            closest_segment_t=0.5,
+            center_distance_mm=3.4999999995,
+            hazard_radius_mm=1.5,
+            surface_clearance_mm=2.0,
+            safety_margin_mm=2.0,
+            caution_margin_mm=1.0,
+            safety_band="SAFE",
+            penetrates_hazard=False,
+        )
+    # Tampered clearance flipping penetrates_hazard across 0.0 by 5e-10 mm
+    with pytest.raises(ClinicalMeasurementError):
+        HazardDistanceProbe(
+            point_lps=(5.0, 1.4999999995, 0.0),
+            polyline_lps=((0.0, 0.0, 0.0), (10.0, 0.0, 0.0)),
+            closest_lps=(5.0, 0.0, 0.0),
+            closest_segment_index=0,
+            closest_segment_t=0.5,
+            center_distance_mm=1.4999999995,
+            hazard_radius_mm=1.5,
+            surface_clearance_mm=0.0,
+            safety_margin_mm=2.0,
+            caution_margin_mm=1.0,
+            safety_band="DANGER_BREACH",
+            penetrates_hazard=False,
+        )
+    # Tampered closest_lps shifted along a long segment (1e9 mm)
+    with pytest.raises(ClinicalMeasurementError):
+        HazardDistanceProbe(
+            point_lps=(5.0e8, 100.0, 0.0),
+            polyline_lps=((0.0, 0.0, 0.0), (1.0e9, 0.0, 0.0)),
+            closest_lps=(5.0e8 + 0.01, 0.0, 0.0),
+            closest_segment_index=0,
+            closest_segment_t=0.5,
+            center_distance_mm=math.hypot(0.01, 100.0),
+            hazard_radius_mm=0.0,
+            surface_clearance_mm=math.hypot(0.01, 100.0),
+            safety_margin_mm=2.0,
+            caution_margin_mm=1.0,
+            safety_band="SAFE",
+            penetrates_hazard=False,
+        )
+
+
+def test_hazard_distance_subnormal_no_warning_and_bruteforce_parity() -> None:
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        sub = measure_point_to_hazard_curve(
+            [1.0e12, 0.0, 0.0], [[0.0, 0.0, 0.0], [1.0e-320, 0.0, 0.0], [10.0, 0.0, 0.0]]
+        )
+    assert caught == []
+    assert sub.closest_segment_index == 1
+    assert sub.closest_segment_t == 1.0
+    assert sub.center_distance_mm == pytest.approx(1.0e12 - 10.0, rel=1e-12)
+
+    rng = np.random.default_rng(12345)
+    for _ in range(100):
+        n = int(rng.integers(2, 15))
+        poly = rng.uniform(-500.0, 500.0, size=(n, 3))
+        pt = rng.uniform(-700.0, 700.0, size=3)
+        probe = measure_point_to_hazard_curve(pt, poly)
+        best_d = math.inf
+        best_cp = poly[0]
+        for i in range(n - 1):
+            a, b = poly[i], poly[i + 1]
+            ab = b - a
+            denom = float(np.dot(ab, ab))
+            ti = 0.0 if denom == 0.0 else max(0.0, min(1.0, float(np.dot(pt - a, ab) / denom)))
+            cp = a + ti * ab
+            di = float(np.linalg.norm(pt - cp))
+            if di < best_d:
+                best_d, best_cp = di, cp
+        assert probe.center_distance_mm == pytest.approx(best_d, abs=1e-11)
+        assert np.allclose(probe.closest_lps, best_cp, atol=1e-10)
 
 
 # ---------------------------------------------------------------------------
@@ -948,3 +1062,126 @@ def test_dos_caps_enforced() -> None:
         s.add(p3)
     assert len(s) == 2
     assert s.undo_depth == 2
+
+    # Fast-fail single item polyline > _MAX_POLYLINE_POINTS in from_dict
+    oversized_single = {
+        "schema": SCHEMA_VERSION,
+        "frame_id": FRAME_ID,
+        "unit": UNIT,
+        "max_history": 64,
+        "next_seq": 1,
+        "items": [
+            {
+                "measurement_type": "hazard_distance",
+                "measurement_id": "p-1",
+                "label": "Big",
+                "polyline_lps": [[0.0, 0.0, 0.0]] * (_MAX_POLYLINE_POINTS + 1),
+            }
+        ],
+    }
+    with pytest.raises(ClinicalMeasurementError, match="max polyline length"):
+        MeasurementAnnotationSet.from_dict(oversized_single)
+
+
+def test_max_seq_boundary_roundtrip_and_preset_parity() -> None:
+    # BSR & template preset parity verification
+    canal_preset = json.loads(
+        (REPO_ROOT / "config" / "presets" / "canal_bsr_observed.json").read_text(encoding="utf-8")
+    )
+    assert canal_preset["preset_source"] == "bsr_observed"
+    assert canal_preset["requires_doctor_confirmation"] is True
+    assert float(canal_preset["radius_mm"]) == pytest.approx(1.25, abs=1e-12)
+
+    sock_preset = json.loads(
+        (REPO_ROOT / "config" / "presets" / "socket_engagement_qc_ivn.json").read_text(encoding="utf-8")
+    )
+    assert sock_preset["preset_source"] == "ivn_estimated_no_bsr_formula"
+    assert float(sock_preset["parameters"]["min_buccal_plate_mm"]) == DEFAULT_MIN_BONE_PLATE_MM == 1.5
+
+    tpl = json.loads(
+        (REPO_ROOT / "config" / "presets" / "real_case_unlock_TEMPLATE.json").read_text(encoding="utf-8")
+    )
+    tpl_map = {entry["key"]: entry for entry in tpl["thresholds"]}
+    assert float(tpl_map["safety.min_implant_nerve_distance_mm"]["proposed"]["value"]) == DEFAULT_SAFETY_MARGIN_MM == 2.0
+    assert float(tpl_map["layers.safety_margin_mm"]["proposed"]["value"]) == DEFAULT_APICAL_SAFETY_MARGIN_MM == 2.0
+
+    # _MAX_SEQ boundary never mints an un-roundtrippable next_seq
+    s_edge = MeasurementAnnotationSet(_next_seq=_MAX_SEQ - 1)
+    last_ok = s_edge.add(measure_3d_distance([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], label="Last Seq"))
+    assert last_ok.measurement_id == f"meas-{_MAX_SEQ - 1:04d}"
+    raw = s_edge.to_json()
+    s_rt = MeasurementAnnotationSet.from_json(raw)
+    assert s_rt.to_json() == raw
+
+    with pytest.raises(ClinicalMeasurementError, match="exhausted"):
+        s_edge.add(measure_3d_distance([0.0, 0.0, 0.0], [2.0, 0.0, 0.0]))
+    assert len(s_edge) == 1
+    assert s_edge.undo_depth == 1
+    assert s_edge.to_dict()["next_seq"] == _MAX_SEQ
+
+    # Per-type strict JSON rejection + EvilInt/EvilFloat/np.float64 + nested duplicate key + zero-echo key
+    store = MeasurementAnnotationSet()
+    store.add(measure_3point_angle([5.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 5.0, 0.0], label="Angle"))
+    store.add(
+        measure_point_to_hazard_curve([5.0, 3.5, 0.0], [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0]], hazard_radius_mm=1.5)
+    )
+    store.add(
+        measure_ridge_caliper([0.0, 0.0, 10.0], [4.0, 0.0, 10.0], [-4.0, 0.0, 10.0], [0.0, 0.0, 0.0], [0.0, 0.0, 1.0])
+    )
+    base = store.to_dict()
+    for idx, drop_key in ((0, "angle_deg"), (1, "safety_band"), (2, "estimated_only")):
+        extra = json.loads(json.dumps(base))
+        extra["items"][idx]["unknown_key"] = 1
+        with pytest.raises(ClinicalMeasurementError):
+            MeasurementAnnotationSet.from_dict(extra)
+        missing = json.loads(json.dumps(base))
+        del missing["items"][idx][drop_key]
+        with pytest.raises(ClinicalMeasurementError):
+            MeasurementAnnotationSet.from_dict(missing)
+
+    for field, bad in (
+        ("max_history", _EvilInt(64)),
+        ("max_history", True),
+        ("next_seq", _EvilInt(4)),
+        ("next_seq", False),
+    ):
+        with pytest.raises(ClinicalMeasurementError):
+            MeasurementAnnotationSet.from_dict(dict(base, **{field: bad}))
+
+    for bad_scalar in (_EvilFloat(1.5), np.float64(1.5), True):
+        tampered = json.loads(json.dumps(base))
+        tampered["items"][1]["hazard_radius_mm"] = bad_scalar
+        with pytest.raises(ClinicalMeasurementError):
+            MeasurementAnnotationSet.from_dict(tampered)
+
+    # Zero-echo on unknown top-level PHI/F06 key
+    for secret_key in ("PatientName", "HU 450"):
+        bad_key_dict = dict(base)
+        bad_key_dict[secret_key] = 1
+        with pytest.raises(ClinicalMeasurementError) as exc_info:
+            MeasurementAnnotationSet.from_dict(bad_key_dict)
+        assert secret_key not in str(exc_info.value)
+
+    # -Infinity, giant int, and nested duplicate key in JSON
+    for bad_json in (
+        '{"schema":"dibix.measurements.v1","frame_id":"CBCT_LPS","unit":"mm","max_history":64,"next_seq":1,"items":[],"x":-Infinity}',
+        '{"schema":"dibix.measurements.v1","frame_id":"CBCT_LPS","unit":"mm","max_history":64,"next_seq":1,"items":[{"distance_mm":'
+        + "9" * 400
+        + ',"frame_id":"CBCT_LPS","horizontal_mm":null,"label":"A","measurement_id":"m-1","measurement_type":"linear_ruler","p1_lps":[0,0,0],"p2_lps":[1,0,0],"reference_up_lps":null,"signed_vertical_mm":null,"unit":"mm","vertical_mm":null}]}',
+        '{"schema":"dibix.measurements.v1","frame_id":"CBCT_LPS","unit":"mm","max_history":64,"next_seq":1,"items":[{"distance_mm":1,"distance_mm":1,"frame_id":"CBCT_LPS","horizontal_mm":null,"label":"A","measurement_id":"m-1","measurement_type":"linear_ruler","p1_lps":[0,0,0],"p2_lps":[1,0,0],"reference_up_lps":null,"signed_vertical_mm":null,"unit":"mm","vertical_mm":null}]}',
+    ):
+        with pytest.raises(ClinicalMeasurementError):
+            MeasurementAnnotationSet.from_json(bad_json)
+
+    # max_history=1 bounded undo/redo
+    s1 = MeasurementAnnotationSet(max_history=1)
+    s1.add(measure_3d_distance([0, 0, 0], [1, 0, 0], label="One"))
+    s1.add(measure_3d_distance([0, 0, 0], [2, 0, 0], label="Two"))
+    assert s1.undo_depth == 1
+    assert s1.undo() is True
+    assert len(s1) == 1
+    assert s1.undo() is False
+    assert s1.redo_depth == 1
+    assert s1.redo() is True
+    assert len(s1) == 2
+    assert s1.redo() is False

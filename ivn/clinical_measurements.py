@@ -20,10 +20,16 @@ Design invariants:
   scalars, unknown/missing schema fields, and PHI/F06 strings.
 - Research prototype: ridge caliper sizing recommendations are strictly marked
   ``estimated_only=True`` and ``clinician_approval_required=True``.
-- Clean-room BSR parity alignment (``docs/research/R-14_blueskyplan_deep_l3.md``,
-  ``R-18``, ``R-26``; ``config/presets/canal_bsr_observed.json`` example nerve
-  radius ``1.25 mm``; ``socket_engagement_qc_ivn.json`` ``1.5 mm`` buccal plate;
-  ``real_case_unlock_TEMPLATE.json`` ``2.0 mm`` nerve safety margin).
+- Clean-room BSR parity alignment (``docs/research/R-08_bsr_exhaustion_part1.md``,
+  ``R-14_blueskyplan_deep_l3.md``, ``R-16_blueskyplan_l3_part3.md``, ``R-18``,
+  ``R-26``, ``R-32``; ``config/presets/canal_bsr_observed.json`` observed manual
+  example nerve radius ``1.25 mm``, ``requires_doctor_confirmation=true``;
+  ``config/presets/socket_engagement_qc_ivn.json`` ``1.5 mm`` buccal plate,
+  ``ivn_estimated_no_bsr_formula`` — R-08 confirms BSR has no bone/ridge caliper
+  threshold; ``real_case_unlock_TEMPLATE.json`` T20 / BSR ``CImplantValidator``
+  ``0x140b2ade0`` ``2.0 mm`` nerve safety margin).
+  Euclidean distance and view-independent ``atan2`` ``[0, 180]`` deg angle follow
+  R-08/R-14/R-32 (failing closed on degenerate vectors rather than returning 0).
   Default ``hazard_radius_mm`` stays ``0.0`` (centerline) unless the caller
   explicitly supplies a curve radius such as ``1.25 mm``; uncalibrated HU/GV
   density claims remain strictly rejected by :mod:`ivn.phi_f06_guard` (F06).
@@ -529,7 +535,11 @@ def _closest_point_on_polyline(
     w = point[None, :] - qa
     proj_len = np.sum(w * u, axis=1)
     safe_seg_len = np.where(seg_len > 0.0, seg_len, 1.0)
-    t_arr = np.where(nonzero, np.clip(proj_len / safe_seg_len, 0.0, 1.0), 0.0)
+    interior = nonzero & (proj_len > 0.0) & (proj_len < seg_len)
+    t_arr = np.where(nonzero & (proj_len >= seg_len), 1.0, 0.0)
+    np.divide(proj_len, safe_seg_len, out=t_arr, where=interior)
+    if not np.all(np.isfinite(t_arr)):
+        raise ClinicalMeasurementError("hazard_distance: non-finite segment parameter")
 
     proj = qa + t_arr[:, None] * ab
     proj = np.where((t_arr == 0.0)[:, None], qa, np.where((t_arr == 1.0)[:, None], qb, proj))
@@ -895,8 +905,16 @@ class HazardDistanceProbe:
         seg_a = poly_arr[seg_idx]
         seg_b = poly_arr[seg_idx + 1]
         seg_len = _safe_norm3(seg_b - seg_a, "closest_segment")
+        if seg_len == 0.0 and seg_t != 0.0:
+            raise ClinicalMeasurementError("closest_segment_t: must be 0.0 on zero-length segment")
         interp = seg_a + seg_t * (seg_b - seg_a)
-        if _safe_norm3(closest_arr - interp, "closest_error") > _consistency_tol(seg_len):
+        closest_tol = 1.0e-12 * max(
+            1.0,
+            seg_len,
+            float(np.max(np.abs(seg_a))),
+            float(np.max(np.abs(seg_b))),
+        )
+        if _safe_norm3(closest_arr - interp, "closest_error") > closest_tol:
             raise ClinicalMeasurementError("closest_lps: inconsistent with segment index and parameter")
 
         stored_pt_dist = _safe_norm3(pt_arr - closest_arr, "point_to_closest")
@@ -907,14 +925,18 @@ class HazardDistanceProbe:
         if abs(center_dist - rec_dist) > _consistency_tol(rec_dist):
             raise ClinicalMeasurementError("center_distance_mm: not the minimum distance to polyline_lps")
 
-        expected_clearance = center_dist - haz_r
-        if abs(clearance - expected_clearance) > 1.0e-9 * max(1.0, abs(center_dist), haz_r):
+        expected_clearance = _clean_zero(center_dist - haz_r)
+        if abs(clearance - expected_clearance) > 1.0e-12 * max(1.0, abs(center_dist), haz_r):
             raise ClinicalMeasurementError("surface_clearance_mm: inconsistent with center distance and radius")
 
-        expected_band = _classify_safety_band(clearance, safety_m, caution_m)
-        if self.safety_band != expected_band:
+        expected_band = _classify_safety_band(expected_clearance, safety_m, caution_m)
+        if (
+            self.safety_band != expected_band
+            or _classify_safety_band(clearance, safety_m, caution_m) != expected_band
+        ):
             raise ClinicalMeasurementError("safety_band: inconsistent with surface_clearance_mm and margins")
-        if penetrates is not (clearance < 0.0):
+        expected_pen = expected_clearance < 0.0
+        if penetrates is not expected_pen or (clearance < 0.0) is not expected_pen:
             raise ClinicalMeasurementError("penetrates_hazard: inconsistent with surface_clearance_mm")
 
         object.__setattr__(self, "point_lps", pt)
@@ -1584,7 +1606,7 @@ class MeasurementAnnotationSet:
 
     def _allocate_id(self, existing_ids: set[str]) -> str:
         while True:
-            if self._next_seq > _MAX_SEQ:
+            if self._next_seq >= _MAX_SEQ:
                 raise ClinicalMeasurementError("measurement_id: auto sequence exhausted")
             candidate = f"meas-{self._next_seq:04d}"
             self._next_seq += 1
@@ -1807,6 +1829,10 @@ class MeasurementAnnotationSet:
         for entry in raw_items:
             if type(entry) is dict and type(entry.get("polyline_lps")) is list:
                 poly_len = len(entry["polyline_lps"])
+                if poly_len > _MAX_POLYLINE_POINTS:
+                    raise ClinicalMeasurementError(
+                        f"polyline_lps: exceeds max polyline length {_MAX_POLYLINE_POINTS}"
+                    )
                 total_poly_pts += poly_len
                 if total_poly_pts > _MAX_TOTAL_POLYLINE_POINTS:
                     raise ClinicalMeasurementError(
