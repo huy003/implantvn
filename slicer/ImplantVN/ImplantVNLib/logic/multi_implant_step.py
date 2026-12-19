@@ -544,8 +544,8 @@ def local_catalog(kit_ref: Optional[str] = None, *, registry_file: Optional[Path
     return real_setup.validate_catalog(real_setup._parse_strict_json_bytes(raw_bytes))
 
 
-def simulation_catalog():
-    """Explicit demo choice only. Same bench objects as scripts/bench_v2_21_multi_implant.py."""
+def _canonical_simulation_catalog() -> dict:
+    """Canonical V2-21 demo-only catalog used for construction and explicit simulation checks."""
     return dict(
         units="mm", catalog_version="V2-21 simulation",
         items=[dict(ref="sim-I", diameter_mm=4., apex_diameter_mm=3.5, length_mm=10.)],
@@ -556,6 +556,11 @@ def simulation_catalog():
                        handpiece=dict(ref="sim-handpiece", kit_ref="sim-kit", short_mm=18,
                                       long_mm=31, source="V2-21 simulation")),
     )
+
+
+def simulation_catalog():
+    """Explicit demo choice only. Same bench objects as scripts/bench_v2_21_multi_implant.py."""
+    return _canonical_simulation_catalog()
 
 
 @dataclass(frozen=True)
@@ -592,6 +597,38 @@ def _build_drill_kit_spec(kit_data: dict) -> DrillKitSpec:
 
 def _is_single_catalog_dict(obj: Any) -> bool:
     return isinstance(obj, dict) and isinstance(obj.get("drill_kit"), dict) and isinstance(obj.get("items"), list)
+
+
+def _strict_json_equal(left: Any, right: Any) -> bool:
+    if isinstance(left, bool) or isinstance(right, bool):
+        return type(left) is type(right) and left == right
+    if isinstance(left, dict) and isinstance(right, dict):
+        if type(left) is not dict or type(right) is not dict or left.keys() != right.keys():
+            return False
+        return all(_strict_json_equal(left[k], right[k]) for k in left)
+    if isinstance(left, list) and isinstance(right, list):
+        if type(left) is not list or type(right) is not list or len(left) != len(right):
+            return False
+        return all(_strict_json_equal(a, b) for a, b in zip(left, right))
+    if isinstance(left, (int, float)) and isinstance(right, (int, float)):
+        if type(left) not in (int, float) or type(right) not in (int, float):
+            return False
+        return math.isfinite(left) and math.isfinite(right) and left == right
+    return type(left) is type(right) and left == right
+
+
+def _is_simulation_catalog_dict(catalog: Any) -> bool:
+    """Return True only for the exact canonical ``simulation_catalog()`` demo kit."""
+    return type(catalog) is dict and _strict_json_equal(catalog, _canonical_simulation_catalog())
+
+
+def _resolve_unlock_for_catalog(catalog: Any, unlock: Optional[dict]) -> Optional[dict]:
+    """Fail-closed unlock lookup: only the canonical simulation kit may omit unlock."""
+    if unlock is not None:
+        return unlock
+    if _is_simulation_catalog_dict(catalog):
+        return None
+    return _load_unlock_doc(None)
 
 
 def _load_unlock_doc(unlock: Optional[dict], unlock_file: Optional[Path] = None) -> dict:
@@ -710,7 +747,7 @@ def checked_sites(
         rows,
         registered_catalog_count=registered_catalog_count,
     )
-    unlock_doc = _load_unlock_doc(None) if (unlock is None and isinstance(catalog, real_setup.CatalogRegistry)) else unlock
+    unlock_doc = _resolve_unlock_for_catalog(catalog, unlock)
     if unlock_doc is not None:
         if not isinstance(catalog, real_setup.CatalogRegistry):
             active_catalog = real_setup.validate_catalog(active_catalog)
@@ -1004,11 +1041,7 @@ class AssessmentRequest:
             self.rows,
             registered_catalog_count=self.registered_catalog_count,
         )
-        unlock_doc = (
-            _load_unlock_doc(None)
-            if (self.unlock is None and isinstance(self.catalog, real_setup.CatalogRegistry))
-            else self.unlock
-        )
+        unlock_doc = _resolve_unlock_for_catalog(self.catalog, self.unlock)
         eff_reg_count = (
             _effective_multi_reg_count(self.catalog, reg_count, self.registered_catalog_count)
             if unlock_doc is not None

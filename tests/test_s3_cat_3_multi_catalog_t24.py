@@ -843,6 +843,144 @@ def test_r_cat3_3_switching_kit_changes_t24_and_canal_margin_and_unbound_fails_c
         multi.checked_sites((row_a,), registry, 8.0)
 
 
+def test_p1_1_dict_catalog_with_unlock_none_enforces_per_kit_t24(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cluster D P1-1: local_catalog() dict + unlock=None MUST enforce per-kit T24."""
+    from threading import Event
+
+    from ivn.geom.dicom_io import Volume
+    from ivn.geom.grid import LabelMap
+    from ivn.planner import AnatomyMasks
+
+    reg_dir = tmp_path / "p1_1_local_catalogs"
+    unl_file = tmp_path / "real_case_unlock.local.json"
+    monkeypatch.setenv("IVN_REAL_CATALOG_DIR", str(reg_dir))
+    monkeypatch.delenv("IVN_REAL_CATALOG_FILE", raising=False)
+    monkeypatch.setenv("IVN_REAL_UNLOCK_FILE", str(unl_file))
+
+    cat_a = _make_vendor_catalog(
+        manufacturer="AlphaMed", system="SystemA", kit_ref="KIT-ALPHA",
+        tip_mm=0.5, implant_ref="IMP-4010", sleeve_ref="SLV-50",
+    )
+    cat_b = _make_vendor_catalog(
+        manufacturer="BetaDental", system="SystemB", kit_ref="KIT-BETA",
+        tip_mm=0.8, implant_ref="IMP-4010", sleeve_ref="SLV-50",
+    )
+    setup.register_catalog(cat_a, set_active=True)
+    setup.register_catalog(cat_b)
+
+    # Exact production call shape from multi_implant_panel.py: plain dict from local_catalog()
+    active_dict = multi.local_catalog()
+    assert type(active_dict) is dict
+    assert active_dict["drill_kit"]["kit_ref"] == "KIT-ALPHA"
+    mapping_dict = multi.local_catalogs_by_kit()
+
+    pose_46 = EditPose((-5.0, 0.0, 4.0), (0.0, 0.0, 1.0), 4.0, 10.0, "IMP-4010", "standard")
+    pose_44 = EditPose((5.0, 0.0, 4.0), (0.0, 0.0, 1.0), 4.0, 10.0, "IMP-4010", "standard")
+    row_a_46 = multi.Draft(fdi=46, pose=pose_46, kit_ref="KIT-ALPHA", sleeve_ref="SLV-50")
+    row_a_44 = multi.Draft(fdi=44, pose=pose_44, kit_ref="KIT-ALPHA", sleeve_ref="SLV-50")
+
+    affine = np.eye(4)
+    affine[:3, 3] = (-25.0, -25.0, -20.0)
+    volume = Volume(np.zeros((51, 51, 51), np.float32), affine, (1.0, 1.0, 1.0), "phantom")
+    _, y, _ = np.indices(volume.data.shape)
+    masks = AnatomyMasks(LabelMap(np.abs(y - 25) < 12, affine), mandibular_canal=LabelMap(y == 10, affine))
+    values = {
+        "surface": 2.0,
+        "angle": 15.0,
+        "sleeve": 0.2,
+        "canal": 1.0,
+        "sinus": 1.0,
+        "bone": 1.0,
+        "budget": 0.2,
+        "correction": 8.0,
+    }
+    req_dict = multi.AssessmentRequest(
+        "mandible", (row_a_46, row_a_44), active_dict, np.eye(4), volume, masks, values
+    )
+    req_map = multi.AssessmentRequest(
+        "mandible", (row_a_46, row_a_44), mapping_dict, np.eye(4), volume, masks, values
+    )
+
+    # (a) Missing unlock file on disk -> MUST raise SetupError
+    assert not unl_file.exists()
+    with pytest.raises(setup.SetupError):
+        multi.checked_sites((row_a_46,), active_dict, 8.0)
+    with pytest.raises(setup.SetupError):
+        multi.checked_sites((row_a_46,), mapping_dict, 8.0)
+    with pytest.raises(setup.SetupError):
+        req_dict.evaluate(Event())
+    with pytest.raises(setup.SetupError):
+        req_map.evaluate(Event())
+
+    # Canonical simulation kit stays explicit and usable even with >= 2 real kits & missing unlock
+    sim_cat = multi.simulation_catalog()
+    sim_pose_46 = EditPose((-5.0, 0.0, 4.0), (0.0, 0.0, 1.0), 4.0, 10.0, "sim-I", "standard")
+    sim_pose_44 = EditPose((5.0, 0.0, 4.0), (0.0, 0.0, 1.0), 4.0, 10.0, "sim-I", "standard")
+    sim_rows = (
+        multi.Draft(fdi=46, pose=sim_pose_46, kit_ref="sim-kit", sleeve_ref="sim-S"),
+        multi.Draft(fdi=44, pose=sim_pose_44, kit_ref="sim-kit", sleeve_ref="sim-S"),
+    )
+    _sim_sites, _sim_rev, sim_kit = multi.checked_sites(sim_rows, sim_cat, 8.0)
+    assert sim_kit.kit_ref == "sim-kit"
+    sim_res = multi.AssessmentRequest(
+        "mandible", sim_rows, sim_cat, np.eye(4), volume, masks, values
+    ).evaluate(Event())
+    assert sim_res.path.compatible is True
+
+    # Mutated simulation copy or spoofed "simulated": True on a real dict MUST fail closed
+    sim_mutated = deepcopy(sim_cat)
+    sim_mutated["drill_kit"]["drill_tip_length_mm"] = 0.9
+    with pytest.raises(setup.SetupError):
+        multi.checked_sites(sim_rows, sim_mutated, 8.0)
+    spoofed_real = deepcopy(active_dict)
+    spoofed_real["simulated"] = True
+    with pytest.raises(setup.SetupError):
+        multi.checked_sites((row_a_46,), spoofed_real, 8.0)
+
+    # (b) Wrong per-kit T24 on disk (0.9 vs catalog 0.5) -> MUST raise SetupError
+    wrong_unlock = _make_scoped_unlock({"KIT-ALPHA": 0.9, "KIT-BETA": 0.8})
+    unl_file.write_text(json.dumps(wrong_unlock), encoding="utf-8")
+    with pytest.raises(setup.SetupError, match="T24"):
+        multi.checked_sites((row_a_46,), active_dict, 8.0)
+    with pytest.raises(setup.SetupError, match="T24"):
+        multi.checked_sites((row_a_46,), mapping_dict, 8.0)
+    with pytest.raises(setup.SetupError, match="T24"):
+        req_dict.evaluate(Event())
+    with pytest.raises(setup.SetupError, match="T24"):
+        req_map.evaluate(Event())
+
+    # (c) Unscoped legacy T24 on disk with >= 2 registered kits -> MUST raise SetupError
+    unscoped_unlock = _make_legacy_unscoped_unlock(0.5)
+    unl_file.write_text(json.dumps(unscoped_unlock), encoding="utf-8")
+    with pytest.raises(setup.SetupError, match="scope.kit_ref"):
+        multi.checked_sites((row_a_46,), active_dict, 8.0)
+    with pytest.raises(setup.SetupError, match="scope.kit_ref"):
+        multi.checked_sites((row_a_46,), mapping_dict, 8.0)
+    with pytest.raises(setup.SetupError, match="scope.kit_ref"):
+        req_dict.evaluate(Event())
+    with pytest.raises(setup.SetupError, match="scope.kit_ref"):
+        req_map.evaluate(Event())
+
+    # Positive control: matching scoped per-kit T24 on disk succeeds
+    valid_unlock = _make_scoped_unlock({"KIT-ALPHA": 0.5, "KIT-BETA": 0.8})
+    unl_file.write_text(json.dumps(valid_unlock), encoding="utf-8")
+    _sites, _rev, kit_ok = multi.checked_sites((row_a_46,), active_dict, 8.0)
+    assert kit_ok.kit_ref == "KIT-ALPHA"
+    assert kit_ok.drill_tip_length_mm == pytest.approx(0.5, abs=1e-9)
+    _sites_m, _rev_m, kit_map_ok = multi.checked_sites((row_a_46,), mapping_dict, 8.0)
+    assert kit_map_ok.kit_ref == "KIT-ALPHA"
+    assert kit_map_ok.drill_tip_length_mm == pytest.approx(0.5, abs=1e-9)
+    eval_ok = req_dict.evaluate(Event())
+    assert eval_ok.path.compatible is True
+    assert eval_ok.path.drill_depths[0].tip_point_lps == pytest.approx((-5.0, 0.0, 14.5), abs=1e-9)
+    eval_map_ok = req_map.evaluate(Event())
+    assert eval_map_ok.path.compatible is True
+    assert eval_map_ok.path.drill_depths[0].tip_point_lps == pytest.approx((-5.0, 0.0, 14.5), abs=1e-9)
+
+
 def test_local_catalog_does_not_fall_back_past_empty_registry_or_follow_symlink(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
