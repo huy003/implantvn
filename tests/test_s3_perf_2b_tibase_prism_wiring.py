@@ -18,9 +18,12 @@ from __future__ import annotations
 
 import ast
 from concurrent.futures import ThreadPoolExecutor
+import copy
 import gc
 from pathlib import Path
+import pickle
 import sys
+import threading
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -453,6 +456,274 @@ def test_weakref_registry_eviction_and_thread_safety():
     with ThreadPoolExecutor(max_workers=4) as pool:
         results = list(pool.map(_mint_and_verify, range(24)))
     assert all(results)
+    gc.collect()
+    assert len(ps._DRAFT_TIBASE_REGISTRY) == base_size
+
+
+def test_adversarial_views_inplace_mutations_frame_subclass_and_toctou(monkeypatch):
+    """Cover extra views/pickles, cross-pair, base/slice/face mutations, frame subclass, falsy forged token, and TOCTOU."""
+    pose, ios, origin, ax = _draft_pose_and_ios(platform=(0.0, 0.0, 0.0), axis=(0.0, 0.0, -1.0), height=6.0)
+    (cv, cf), (tv, tf) = ps.draft_tibase_inputs(ios, pose, site_fdi=46)
+    _, (tv2, tf2) = ps.draft_tibase_inputs(ios, pose, site_fdi=46)
+    tok = ps._lookup_draft_tibase_prism(tv, tf)
+    assert type(tok) is DraftTiBasePrism
+
+    # Subtype-preserving views/copies/pickles & cross-pair arrays must all return None
+    for cand_v, cand_f in (
+        (tv.view(), tf),
+        (tv.view(np.float32), tf),
+        (np.copy(tv, subok=True), tf),
+        (np.array(tv, copy=True, subok=True), tf),
+        (tv.reshape(tv.shape), tf),
+        (tv.T.T, tf),
+        (copy.copy(tv), tf),
+        (copy.deepcopy(tv), tf),
+        (pickle.loads(pickle.dumps(tv)), tf),
+        (tv, tf.view()),
+        (tv, np.copy(tf, subok=True)),
+        (tv, tf2),
+        (tv2, tf),
+    ):
+        assert ps._lookup_draft_tibase_prism(cand_v, cand_f) is None
+
+    # In-place mutations keep identity/subtype, so lookup returns token, yet crown_tibase rejects and uses mesh SDF
+    kw = dict(axis_lps=-ax, axis_origin_lps=origin, cement_spacer_mm=0.05, screw_channel_enabled=False)
+
+    tv_slice, tf_slice = ps.draft_tibase_inputs(ios, pose, site_fdi=46)[1]
+    assert ps._lookup_draft_tibase_prism(tv_slice, tf_slice) is not None
+    tv_slice[:] = tv_slice + 1e-12
+    assert ps._lookup_draft_tibase_prism(tv_slice, tf_slice) is not None
+    r_slice = ps.compute_crown_tibase(cv, cf, tv_slice, tf_slice, **kw)[0]
+    assert "analytic_prism" not in r_slice.verification["sdf_backend"]
+
+    tv_base, tf_base = ps.draft_tibase_inputs(ios, pose, site_fdi=46)[1]
+    assert tv_base.base is not None
+    tv_base.base[0, 0] = np.nextafter(tv_base.base[0, 0], np.inf)
+    assert ps._lookup_draft_tibase_prism(tv_base, tf_base) is not None
+    r_base = ps.compute_crown_tibase(cv, cf, tv_base, tf_base, **kw)[0]
+    assert "analytic_prism" not in r_base.verification["sdf_backend"]
+
+    tv_rev, tf_rev = ps.draft_tibase_inputs(ios, pose, site_fdi=46)[1]
+    tf_rev[:] = tf_rev[::-1]
+    assert ps._lookup_draft_tibase_prism(tv_rev, tf_rev) is not None
+    r_rev = ps.compute_crown_tibase(cv, cf, tv_rev, tf_rev, **kw)[0]
+    assert "analytic_prism" not in r_rev.verification["sdf_backend"]
+
+    # Real build_crown_on_tibase with SLICER_RAS + genuine draft arrays + explicit valid token -> NEVER analytic_prism
+    # (SLICER_RAS negates X/Y; platform at origin keeps socket centered inside crown)
+    r_ras = ps.compute_crown_tibase(
+        cv, cf, tv, tf, frame="SLICER_RAS", _analytic_tibase=tok, **kw
+    )[0]
+    assert "analytic_prism" not in r_ras.verification["sdf_backend"]
+
+    # Spy rules: str subclass frame, falsy non-None forged tokens, and presenter forged token
+    class _EvilFrame(str):
+        pass
+
+    forwarded = []
+    orig_build = ps.build_crown_on_tibase
+
+    def _spy_build(*args, **kwargs):
+        forwarded.append(kwargs.get("_analytic_tibase"))
+        return SimpleNamespace(
+            vertices_lps=np.zeros((4, 3)), faces=np.array([[0, 1, 2]]), volume_mm3=1.0,
+            backend="sdf", iso_method="spy", warnings=(), timings_s={"total": 0.0}, verification={},
+        )
+
+    monkeypatch.setattr(ps, "build_crown_on_tibase", _spy_build)
+    ps.compute_crown_tibase(cv, cf, tv, tf, frame=_EvilFrame("CBCT_LPS"), **kw)
+    ps.compute_crown_tibase(cv, cf, tv, tf, frame="SLICER_RAS", _analytic_tibase=tok, **kw)
+    ps.compute_crown_tibase(cv, cf, tv, tf, _analytic_tibase=False, **kw)
+    ps.compute_crown_tibase(cv, cf, tv, tf, _analytic_tibase=0, **kw)
+    ps.compute_crown_tibase(cv, cf, tv, tf, _analytic_tibase="", **kw)
+    pres = ps.ProstheticStepPresenter()
+    pres.set_axis(-ax, origin)
+    pres.build_crown_tibase(
+        cv, cf, tv, tf, cement_spacer_mm=0.05, screw_channel_enabled=False, _analytic_tibase=False
+    )
+    assert forwarded == [None, None, False, 0, "", False]
+
+    # TOCTOU guard: concurrent NaN injection between initial mesh_arrays_to_lps and snapshot copy fails closed
+    # BEFORE default_screw_channel runs.
+    monkeypatch.setattr(ps, "build_crown_on_tibase", orig_build)
+    tv_race, tf_race = ps.draft_tibase_inputs(ios, pose, site_fdi=46)[1]
+    orig_to_lps = ps.mesh_arrays_to_lps
+    calls = {"n": 0}
+    channel_called = []
+
+    def _inject_nan_after_first_tibase_check(verts, faces, *, frame, name):
+        if name == "Ti-base":
+            calls["n"] += 1
+        out = orig_to_lps(verts, faces, frame=frame, name=name)
+        if name == "Ti-base" and calls["n"] == 1:
+            tv_race[0, 0] = np.nan
+        return out
+
+    monkeypatch.setattr(ps, "mesh_arrays_to_lps", _inject_nan_after_first_tibase_check)
+    monkeypatch.setattr(ps, "default_screw_channel", lambda *_a, **_k: channel_called.append(True))
+    with pytest.raises(ps.ProstheticStepError, match="Ti-base"):
+        ps.compute_crown_tibase(
+            cv, cf, tv_race, tf_race,
+            axis_lps=-ax, axis_origin_lps=origin,
+            cement_spacer_mm=0.05, screw_channel_enabled=True, screw_channel_diameter_mm=2.0,
+        )
+    assert channel_called == []
+    assert calls["n"] == 2
+
+
+def test_registry_evicts_on_faces_gc_aba_safe_and_shutdown_safe(monkeypatch):
+    """Dropping faces while keeping vertices evicts immediately; late ABA callbacks and shutdown globals stay safe."""
+    gc.collect()
+    base_size = len(ps._DRAFT_TIBASE_REGISTRY)
+    pose, ios, _, _ = _draft_pose_and_ios(platform=(3.0, 4.0, 5.0), height=6.0)
+    _, (tv, tf) = ps.draft_tibase_inputs(ios, pose, site_fdi=46)
+    key = id(tv)
+    assert len(ps._DRAFT_TIBASE_REGISTRY) == base_size + 1
+    assert key in ps._DRAFT_TIBASE_REGISTRY
+
+    # Dropping tf while tv stays live (as when _compute_tibase_job returns payload["tv"]) MUST evict immediately.
+    del tf
+    gc.collect()
+    assert key not in ps._DRAFT_TIBASE_REGISTRY
+    assert len(ps._DRAFT_TIBASE_REGISTRY) == base_size
+    assert ps._lookup_draft_tibase_prism(tv, np.zeros((400, 3), dtype=np.int64)) is None
+    del tv
+    gc.collect()
+
+    # ABA safety: overwriting key before a stale weakref callback fires MUST NOT delete the new occupant.
+    _, (tv_a, tf_a) = ps.draft_tibase_inputs(ios, pose, site_fdi=46)
+    orig_ref = ps.weakref.ref
+    captured_cbs = []
+
+    def _capture_ref(obj, cb=None):
+        r = orig_ref(obj, cb)
+        if cb is not None:
+            captured_cbs.append((r, cb))
+        return r
+
+    monkeypatch.setattr(ps.weakref, "ref", _capture_ref)
+    _, (tv_b, tf_b) = ps.draft_tibase_inputs(ios, pose, site_fdi=46)
+    monkeypatch.setattr(ps.weakref, "ref", orig_ref)
+    assert len(captured_cbs) == 2
+    ref_vb, cb_b = captured_cbs[0]
+    ref_fb, _ = captured_cbs[1]
+    # Simulate tv_b's address being reused by tv_a's live entry before stale callback cb_b runs.
+    with ps._DRAFT_TIBASE_LOCK:
+        ps._DRAFT_TIBASE_REGISTRY[id(tv_b)] = ps._DRAFT_TIBASE_REGISTRY[id(tv_a)]
+    cb_b(ref_vb)
+    cb_b(ref_fb)
+    assert id(tv_b) in ps._DRAFT_TIBASE_REGISTRY
+    with ps._DRAFT_TIBASE_LOCK:
+        ps._DRAFT_TIBASE_REGISTRY.pop(id(tv_b), None)
+    del tv_a, tf_a, tv_b, tf_b, ref_vb, ref_fb
+    gc.collect()
+
+    # Interpreter shutdown safety: clearing module globals MUST NOT break _evict callback.
+    real_lock = ps._DRAFT_TIBASE_LOCK
+    real_reg = ps._DRAFT_TIBASE_REGISTRY
+    _, (tv_s, tf_s) = ps.draft_tibase_inputs(ios, pose, site_fdi=46)
+    key_s = id(tv_s)
+    assert key_s in real_reg
+    monkeypatch.setattr(ps, "_DRAFT_TIBASE_LOCK", None)
+    monkeypatch.setattr(ps, "_DRAFT_TIBASE_REGISTRY", None)
+    del tv_s, tf_s
+    gc.collect()
+    assert key_s not in real_reg
+    monkeypatch.setattr(ps, "_DRAFT_TIBASE_LOCK", real_lock)
+    monkeypatch.setattr(ps, "_DRAFT_TIBASE_REGISTRY", real_reg)
+    assert len(ps._DRAFT_TIBASE_REGISTRY) == base_size
+
+
+def test_concurrent_fast_worker_tibase_jobs_no_cross_contamination(monkeypatch):
+    """Concurrent _compute_tibase_job calls on auto and mixed clinician STLs never cross-contaminate tokens."""
+    gc.collect()
+    base_size = len(ps._DRAFT_TIBASE_REGISTRY)
+    records = []
+    rec_lock = threading.Lock()
+
+    def _spy_build(cv, cf, tv, tf, *, axis_lps, axis_origin_lps, params, screw_channel=None, _analytic_tibase=None):
+        with rec_lock:
+            records.append((tuple(float(x) for x in axis_origin_lps), _analytic_tibase, np.array(tv, copy=True)))
+        return SimpleNamespace(
+            vertices_lps=np.zeros((4, 3), dtype=np.float64),
+            faces=np.array([[0, 1, 2]], dtype=np.int64),
+            volume_mm3=10.0,
+            backend="sdf",
+            iso_method="spy",
+            warnings=(),
+            timings_s={"total": 0.01},
+            unresolved_l2=(),
+            verification={"sdf_backend": "analytic_prism,numpy" if _analytic_tibase else "numpy"},
+        )
+
+    monkeypatch.setattr(ps, "build_crown_on_tibase", _spy_build)
+    monkeypatch.setattr(panel_mod, "_eval_tibase_qc_payload", lambda *_a, **_k: (None, "MISSING_REGISTERED_IOS"))
+
+    jobs = []
+    for idx in range(16):
+        is_auto_tb = (idx % 2 == 0)
+        pose, ios, origin, ax = _draft_pose_and_ios(
+            platform=(float(idx) * 2.0, -float(idx), 10.0),
+            diameter=3.5 + 0.1 * (idx % 5),
+            height=5.0 + 0.2 * (idx % 4),
+        )
+        if is_auto_tb:
+            tv_in = tf_in = None
+        else:
+            tv_in, tf_in = cylinder_mesh(
+                float(pose.diameter_mm / 2.0),
+                float((5.0 + 0.2 * (idx % 4)) / 2.0),
+                tuple((origin - ax * ((5.0 + 0.2 * (idx % 4)) / 4.0)).tolist()),
+                tuple((-ax).tolist()),
+                sides=100,
+            )
+        jobs.append((
+            is_auto_tb,
+            float(pose.diameter_mm / 2.0),
+            tuple(origin.tolist()),
+            {
+                "tibase_preset_path": ps.DEFAULT_TIBASE_PRESET,
+                "auto": True,
+                "pose_snap": pose,
+                "ios_v": ios,
+                "site": 46,
+                "cv": None,
+                "cf": None,
+                "tv": tv_in,
+                "tf": tf_in,
+                "axis_lps": -ax,
+                "axis_origin_lps": origin,
+                "cement_spacer_mm": 0.05,
+                "screw_enabled": True,
+                "screw_channel_diameter_mm": 2.0,
+                "min_thickness_mm": 0.5,
+                "chimney_reach": "tibase_top",
+                "backend": "sdf",
+                "use_emergence": False,
+                "tibase_diam": None,
+            },
+        ))
+
+    def _run_one(item):
+        is_auto_tb, exp_r, exp_origin, job = item
+        out = panel_mod._compute_tibase_job(job)
+        return is_auto_tb, exp_r, exp_origin, out
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        results = list(pool.map(_run_one, jobs))
+
+    assert len(records) == len(jobs)
+    by_origin = {orig: tok for orig, tok, _ in records}
+    for is_auto_tb, exp_r, exp_origin, out in results:
+        tok = by_origin[exp_origin]
+        if is_auto_tb:
+            assert type(tok) is DraftTiBasePrism
+            assert tok.radius == pytest.approx(exp_r)
+            assert "analytic_prism" in out["res"].verification["sdf_backend"]
+        else:
+            assert tok is None
+            assert "analytic_prism" not in out["res"].verification["sdf_backend"]
+    del results, jobs, records
     gc.collect()
     assert len(ps._DRAFT_TIBASE_REGISTRY) == base_size
 

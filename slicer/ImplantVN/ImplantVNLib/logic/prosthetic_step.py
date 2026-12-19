@@ -150,14 +150,19 @@ def _register_draft_tibase_prism(
     tf = faces.view(_DraftTiBaseFaces)
     key = id(tv)
 
-    def _evict(dead_ref: Any) -> None:
-        with _DRAFT_TIBASE_LOCK:
-            entry = _DRAFT_TIBASE_REGISTRY.get(key)
-            if entry is not None and entry[0] is dead_ref:
-                _DRAFT_TIBASE_REGISTRY.pop(key, None)
+    def _evict(
+        dead_ref: Any,
+        _key: int = key,
+        _lock: Any = _DRAFT_TIBASE_LOCK,
+        _registry: Dict[int, Tuple[Any, Any, DraftTiBasePrism]] = _DRAFT_TIBASE_REGISTRY,
+    ) -> None:
+        with _lock:
+            entry = _registry.get(_key)
+            if entry is not None and (entry[0] is dead_ref or entry[1] is dead_ref):
+                _registry.pop(_key, None)
 
     ref_v = weakref.ref(tv, _evict)
-    ref_f = weakref.ref(tf)
+    ref_f = weakref.ref(tf, _evict)
     with _DRAFT_TIBASE_LOCK:
         _DRAFT_TIBASE_REGISTRY[key] = (ref_v, ref_f, token)
     return tv, tf
@@ -391,6 +396,8 @@ def compute_crown_tibase(
         tf = np.array(tf, dtype=np.int64, copy=True)
         tv.setflags(write=False)
         tf.setflags(write=False)
+        # Re-validate the immutable snapshot so a concurrent writer cannot inject NaN/OOB indices before channel sizing.
+        tv, tf = mesh_arrays_to_lps(tv, tf, frame="CBCT_LPS", name="Ti-base")
     try:
         params = load_crown_tibase_params(
             Path(tibase_preset_path),
