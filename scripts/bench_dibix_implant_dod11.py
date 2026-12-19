@@ -43,6 +43,7 @@ from ivn import bone_quality  # noqa: E402
 from ivn import frames  # noqa: E402
 from ivn import guide_pipeline as gp  # noqa: E402
 from ivn import ios_close  # noqa: E402
+from ivn import mesh_decimate  # noqa: E402
 from ivn import mesh_io  # noqa: E402
 from ivn import mesh_ops  # noqa: E402
 from ivn import mesh_selfint  # noqa: E402
@@ -54,7 +55,16 @@ from ivn.guide_body import SleeveSeatSpec  # noqa: E402
 SCHEMA_VERSION = "dibix-dod11-baseline-v1"
 JSON_FILENAME = "dibix_dod11_baseline.json"
 MD_FILENAME = "dibix_dod11_baseline.md"
-BSR_PENDING = "PENDING_LIVE_BSR_RUN"
+BSR_UNMEASURED = "UNMEASURED"
+BSR_EXTERNAL_REQUIRED = "EXTERNAL_BSR_REQUIRED"
+BSR_TIMING_REQUIRED = "EXTERNAL_BSR_TIMING_REQUIRED"
+BSR_STATUS_GEOMETRY_ONLY = "GEOMETRY_ONLY_MEASURED"
+BSR_STATUS_MEASURED = "MEASURED"
+BSR_MEASURED_EXTERNAL_REF = "MEASURED_FROM_EXTERNAL_REF"
+BSR_REF_SOURCE = "external_ref_file"
+DIBIX_CASE_BLOCKED = "DIBIX_CASE_BLOCKED"
+HAUSDORFF_METHOD = "mesh_decimate.evaluate_decimation_geometric_fidelity"
+_MAX_POSE_JSON_BYTES = 65536
 STATUS_NOTE = "ESTIMATED RESEARCH ONLY - NOT FOR CLINICAL USE"
 ALLOWED_REAL_CASES: Tuple[str, ...] = ("real_lower", "real_upper")
 SYNTHETIC_CASE_KEY = "synthetic_box_arch"
@@ -76,7 +86,7 @@ _EXPLICIT_PATH_SCAN_RE = re.compile(
     re.IGNORECASE,
 )
 
-BSR_COMPARISON_FIELDS: Tuple[str, ...] = (
+BSR_SCALAR_FIELDS: Tuple[str, ...] = (
     "bundle_load_s",
     "ios_closure_s",
     "guide_body_build_s",
@@ -92,6 +102,14 @@ BSR_COMPARISON_FIELDS: Tuple[str, ...] = (
     "sleeve_count",
 )
 
+GEOMETRY_COMPARISON_FIELDS: Tuple[str, ...] = (
+    "hausdorff_mm",
+    "pose_translation_diff_mm",
+    "pose_rotation_diff_deg",
+)
+
+BSR_COMPARISON_FIELDS: Tuple[str, ...] = BSR_SCALAR_FIELDS + GEOMETRY_COMPARISON_FIELDS
+
 _METRIC_ROWS: Tuple[Tuple[str, str, str, str], ...] = (
     ("bundle_load_s", "Bundle / fixture load", "s", "timing"),
     ("ios_closure_s", "IOS crop and closure", "s", "timing"),
@@ -106,7 +124,25 @@ _METRIC_ROWS: Tuple[Tuple[str, str, str, str], ...] = (
     ("watertight_manifold_ok", "Watertight manifold", "bool", "metrology"),
     ("volume_mm3", "Signed volume", "mm3", "metrology"),
     ("sleeve_count", "Sleeve count", "count", "metrology"),
+    ("hausdorff_mm", "Surface Hausdorff distance (sym.)", "mm", "comparison"),
+    ("pose_translation_diff_mm", "Pose translation difference", "mm", "comparison"),
+    ("pose_rotation_diff_deg", "Pose rotation difference", "deg", "comparison"),
 )
+
+
+class PairRollbackError(RuntimeError):
+    """Raised when rolling back a partially updated output pair fails."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        failed_targets: Sequence[str],
+        backups_preserved: bool,
+    ) -> None:
+        super().__init__(message)
+        self.failed_targets: Tuple[str, ...] = tuple(failed_targets)
+        self.backups_preserved: bool = bool(backups_preserved)
 
 _ALLOWED_ERROR_CODES = frozenset(
     {
@@ -269,6 +305,23 @@ def validate_and_prepare_out_dir(raw_out_dir: Any) -> Path:
     return lex_path
 
 
+def _validate_input_file_path(raw_path: Any, label: str) -> Path:
+    """Validate an optional reference input file refuses ``..``, symlinks, reparse points, and non-regular files."""
+    lex_path = _uncollapsed_lex_path(raw_path, expand_user=True)
+    _reject_symlink_dir_chain(lex_path.parent, allow_missing=False)
+    try:
+        st = os.lstat(lex_path)
+    except FileNotFoundError:
+        raise ValueError(f"{label} file does not exist") from None
+    except NotADirectoryError:
+        raise ValueError(f"{label} parent path is not a directory") from None
+    if _is_symlink_or_reparse(st):
+        raise ValueError(f"Refusing symlink or reparse-point {label} file")
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"{label} target is not a regular file")
+    return lex_path
+
+
 def _write_temp_utf8(parent: Path, dst_stem: str, content: str) -> Path:
     tmp_path: Optional[Path] = None
     try:
@@ -358,6 +411,7 @@ def _write_outputs_atomically(target_dir: Path, pairs: Sequence[Tuple[Path, str]
     _reject_symlink_dir_chain(lex_dir, allow_missing=False)
     staged: List[Tuple[Path, Path]] = []
     backups: Dict[Path, Optional[Path]] = {}
+    failed_backup_paths = set()
     try:
         for dst, content in pairs:
             lex_dst = _uncollapsed_lex_path(dst, expand_user=False)
@@ -377,8 +431,9 @@ def _write_outputs_atomically(target_dir: Path, pairs: Sequence[Tuple[Path, str]
             try:
                 atomic_io.atomic_replace_with_retry(tmp_path, lex_dst)
                 written.append(lex_dst)
-            except BaseException:
+            except BaseException as primary_exc:
                 staged = [(tmp_path, lex_dst), *remaining]
+                rollback_failures: List[Tuple[str, BaseException]] = []
                 for prev_dst in reversed(written):
                     bak_path = backups.get(prev_dst)
                     try:
@@ -389,8 +444,29 @@ def _write_outputs_atomically(target_dir: Path, pairs: Sequence[Tuple[Path, str]
                             backups[prev_dst] = None
                         else:
                             prev_dst.unlink(missing_ok=True)
-                    except (OSError, ValueError):
-                        continue
+                    except (OSError, ValueError, RuntimeError) as rb_exc:
+                        rollback_failures.append((prev_dst.name, rb_exc))
+                        if bak_path is not None:
+                            failed_backup_paths.add(prev_dst)
+                if rollback_failures:
+                    details = ", ".join(
+                        f"{name} ({type(err).__name__}"
+                        + (
+                            f", errno={err.errno})"
+                            if isinstance(err, OSError) and err.errno is not None
+                            else ")"
+                        )
+                        for name, err in rollback_failures
+                    )
+                    backups_preserved = bool(failed_backup_paths)
+                    raise PairRollbackError(
+                        "OUTPUT_PAIR_ROLLBACK_FAILED: "
+                        f"primary={type(primary_exc).__name__}; "
+                        f"failed={details}; "
+                        f"backups_preserved={str(backups_preserved).lower()}",
+                        failed_targets=[name for name, _ in rollback_failures],
+                        backups_preserved=backups_preserved,
+                    ) from primary_exc
                 raise
         staged = []
         return written
@@ -400,8 +476,8 @@ def _write_outputs_atomically(target_dir: Path, pairs: Sequence[Tuple[Path, str]
                 tmp_path.unlink(missing_ok=True)
             except OSError:
                 pass
-        for bak_path in backups.values():
-            if bak_path is not None:
+        for dst_key, bak_path in backups.items():
+            if bak_path is not None and dst_key not in failed_backup_paths:
                 try:
                     bak_path.unlink(missing_ok=True)
                 except OSError:
@@ -581,11 +657,175 @@ def _parse_real_cases(raw_cases: str) -> List[str]:
     return seen
 
 
-def _empty_bsr_comparison() -> Dict[str, str]:
-    out: Dict[str, str] = {"status": BSR_PENDING}
+def _empty_bsr_comparison() -> Dict[str, Any]:
+    out: Dict[str, Any] = {
+        "status": BSR_UNMEASURED,
+        "status_reason": BSR_EXTERNAL_REQUIRED,
+        "external_bsr_required": True,
+    }
     for key in BSR_COMPARISON_FIELDS:
-        out[key] = BSR_PENDING
+        out[key] = BSR_UNMEASURED
     return out
+
+
+def _empty_geometry_comparison(
+    *,
+    hausdorff_reason: str = BSR_EXTERNAL_REQUIRED,
+    pose_reason: str = BSR_EXTERNAL_REQUIRED,
+) -> Dict[str, Any]:
+    return {
+        "status": BSR_UNMEASURED,
+        "reason": hausdorff_reason if hausdorff_reason == pose_reason else BSR_EXTERNAL_REQUIRED,
+        "hausdorff": {
+            "status": BSR_UNMEASURED,
+            "reason": hausdorff_reason,
+            "source": None,
+            "method": None,
+            "forward_mm": None,
+            "backward_mm": None,
+            "symmetric_mm": None,
+            "rms_mm": None,
+            "upper_bound_mm": None,
+            "verified_continuous": None,
+        },
+        "pose_diff": {
+            "status": BSR_UNMEASURED,
+            "reason": pose_reason,
+            "source": None,
+            "frame": "CBCT_LPS",
+            "translation_mm": None,
+            "rotation_deg": None,
+            "translation_vec_lps_mm": None,
+        },
+    }
+
+
+def compute_surface_hausdorff(
+    vertices_a: Any,
+    faces_a: Any,
+    vertices_b: Any,
+    faces_b: Any,
+) -> Dict[str, Any]:
+    """Compute exact bidirectional surface Hausdorff & RMS distance via ``mesh_decimate``."""
+    try:
+        qc = mesh_decimate.evaluate_decimation_geometric_fidelity(
+            vertices_a,
+            faces_a,
+            vertices_b,
+            faces_b,
+            max_hausdorff_mm=1e-6,
+            max_rms_mm=1e-6,
+            max_volume_drift_pct=1e-6,
+            require_topology_preservation=False,
+        )
+    except Exception as exc:
+        raise ValueError(f"BSR_REF_HAUSDORFF_FAILED: {type(exc).__name__}") from exc
+
+    fwd = float(qc.forward_hausdorff_mm)
+    bwd = float(qc.backward_hausdorff_mm)
+    sym = float(qc.hausdorff_mm)
+    rms = float(qc.rms_mm)
+    ub = float(qc.hausdorff_upper_bound_mm)
+    for val in (fwd, bwd, sym, rms, ub):
+        if not math.isfinite(val) or val < 0.0:
+            raise ValueError("BSR_REF_HAUSDORFF_FAILED: non-finite or negative metric")
+    return {
+        "status": BSR_STATUS_MEASURED,
+        "reason": None,
+        "source": BSR_REF_SOURCE,
+        "method": HAUSDORFF_METHOD,
+        "forward_mm": 0.0 if fwd == 0.0 else fwd,
+        "backward_mm": 0.0 if bwd == 0.0 else bwd,
+        "symmetric_mm": 0.0 if sym == 0.0 else sym,
+        "rms_mm": 0.0 if rms == 0.0 else rms,
+        "upper_bound_mm": 0.0 if ub == 0.0 else ub,
+        "verified_continuous": bool(qc.hausdorff_verified),
+    }
+
+
+def compute_pose_diff(pose_dibix: Any, pose_bsr_ref: Any) -> Dict[str, Any]:
+    """Compute exact SE(3) translation norm (mm) and SO(3) geodesic rotation angle (deg) in ``CBCT_LPS``."""
+    try:
+        frames.assert_rigid(pose_dibix, name="pose_dibix")
+        frames.assert_rigid(pose_bsr_ref, name="pose_bsr_ref")
+    except frames.FrameError as exc:
+        raise ValueError(f"BSR_REF_POSE_INVALID: {type(exc).__name__}") from exc
+
+    t_a = np.asarray(pose_dibix, dtype=np.float64)
+    t_b = np.asarray(pose_bsr_ref, dtype=np.float64)
+    t_diff = t_a[:3, 3] - t_b[:3, 3]
+    trans_mm = float(np.linalg.norm(t_diff))
+    r_rel = t_a[:3, :3] @ t_b[:3, :3].T
+    skew = 0.5 * (r_rel - r_rel.T)
+    sin_theta = float(np.linalg.norm([skew[2, 1], skew[0, 2], skew[1, 0]]))
+    cos_theta = float(0.5 * (np.trace(r_rel) - 1.0))
+    rot_deg = float(math.degrees(math.atan2(sin_theta, cos_theta)))
+
+    if (
+        not np.all(np.isfinite(t_diff))
+        or not math.isfinite(trans_mm)
+        or not math.isfinite(rot_deg)
+        or trans_mm < 0.0
+        or rot_deg < 0.0
+        or rot_deg > 180.0 + 1e-12
+    ):
+        raise ValueError("BSR_REF_POSE_INVALID: non-finite or out-of-range pose difference")
+    rot_deg = min(180.0, rot_deg)
+    t_vec = [0.0 if float(x) == 0.0 else float(x) for x in t_diff.tolist()]
+    return {
+        "status": BSR_STATUS_MEASURED,
+        "reason": None,
+        "source": BSR_REF_SOURCE,
+        "frame": "CBCT_LPS",
+        "translation_mm": 0.0 if trans_mm == 0.0 else trans_mm,
+        "rotation_deg": 0.0 if rot_deg == 0.0 else rot_deg,
+        "translation_vec_lps_mm": t_vec,
+    }
+
+
+def _load_bsr_ref_mesh(raw_path: Any) -> Tuple[np.ndarray, np.ndarray]:
+    path = _validate_input_file_path(raw_path, "bsr_ref_mesh")
+    try:
+        v_raw, f_raw = mesh_io.load_mesh(path)
+        verts = np.asarray(v_raw, dtype=np.float64)
+        faces = np.asarray(f_raw, dtype=np.int64)
+    except Exception as exc:
+        raise ValueError(f"BSR_REF_MESH_INVALID: {type(exc).__name__}") from exc
+    if verts.ndim != 2 or verts.shape[1] != 3 or len(verts) < 3 or not np.all(np.isfinite(verts)):
+        raise ValueError("BSR_REF_MESH_INVALID: vertices must be finite (N, 3) with N >= 3")
+    if faces.ndim != 2 or faces.shape[1] != 3 or len(faces) < 1:
+        raise ValueError("BSR_REF_MESH_INVALID: faces must be non-empty (M, 3)")
+    return verts, faces
+
+
+def _load_bsr_ref_pose(raw_path: Any) -> np.ndarray:
+    path = _validate_input_file_path(raw_path, "bsr_ref_pose")
+    try:
+        st = os.lstat(path)
+        if st.st_size > _MAX_POSE_JSON_BYTES:
+            raise ValueError("BSR_REF_POSE_INVALID: file exceeds size limit")
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        with os.fdopen(os.open(str(path), flags), "r", encoding="utf-8") as handle:
+            raw_obj = json.load(handle)
+    except ValueError:
+        raise
+    except Exception as exc:
+        raise ValueError(f"BSR_REF_POSE_INVALID: {type(exc).__name__}") from exc
+
+    if isinstance(raw_obj, dict):
+        if set(raw_obj.keys()) != {"transform_4x4"}:
+            raise ValueError("BSR_REF_POSE_INVALID: expected JSON object with only 'transform_4x4'")
+        mat_raw = raw_obj["transform_4x4"]
+    elif isinstance(raw_obj, list):
+        mat_raw = raw_obj
+    else:
+        raise ValueError("BSR_REF_POSE_INVALID: expected 4x4 JSON matrix or {'transform_4x4': ...}")
+
+    try:
+        frames.assert_rigid(mat_raw, name="bsr_ref_pose")
+    except frames.FrameError as exc:
+        raise ValueError(f"BSR_REF_POSE_INVALID: {type(exc).__name__}") from exc
+    return np.asarray(mat_raw, dtype=np.float64)
 
 
 def _empty_timings(bundle_load_s: float, total_pipeline_s: float) -> Dict[str, Optional[float]]:
@@ -627,8 +867,12 @@ def _make_blocked_case_record(
     error_code: str,
     bundle_load_s: float,
     total_pipeline_s: float,
+    has_bsr_ref_mesh: bool = False,
+    has_bsr_ref_pose: bool = False,
 ) -> Dict[str, Any]:
     code = error_code if error_code in _ALLOWED_ERROR_CODES else "UNEXPECTED_RUNTIME_ERROR"
+    hd_reason = DIBIX_CASE_BLOCKED if has_bsr_ref_mesh else BSR_EXTERNAL_REQUIRED
+    pose_reason = DIBIX_CASE_BLOCKED if has_bsr_ref_pose else BSR_EXTERNAL_REQUIRED
     return {
         "case_key": case_key,
         "jaw": jaw,
@@ -645,6 +889,10 @@ def _make_blocked_case_record(
         },
         "timings_s": _empty_timings(bundle_load_s, total_pipeline_s),
         "metrology": _empty_metrology(),
+        "geometry_comparison": _empty_geometry_comparison(
+            hausdorff_reason=hd_reason,
+            pose_reason=pose_reason,
+        ),
         "bsr_comparison": _empty_bsr_comparison(),
     }
 
@@ -688,8 +936,13 @@ def _collect_guide_metrology(
     bundle_load_s: float,
     pipeline_call_s: float,
     total_started: float,
+    bsr_ref_mesh: Optional[Tuple[np.ndarray, np.ndarray]] = None,
+    dibix_pose: Optional[np.ndarray] = None,
+    bsr_ref_pose: Optional[np.ndarray] = None,
 ) -> Dict[str, Any]:
     """Load the exported STL and measure topology, self-intersections, and timings."""
+    has_ref_mesh = bsr_ref_mesh is not None
+    has_ref_pose = bsr_ref_pose is not None
     try:
         v_raw, f_raw = mesh_io.load_mesh(result.stl_path)
         verts = np.asarray(v_raw, dtype=np.float64)
@@ -706,6 +959,8 @@ def _collect_guide_metrology(
             error_code="TOPOLOGY_QC_ERROR",
             bundle_load_s=bundle_load_s,
             total_pipeline_s=time.perf_counter() - total_started,
+            has_bsr_ref_mesh=has_ref_mesh,
+            has_bsr_ref_pose=has_ref_pose,
         )
 
     try:
@@ -723,6 +978,8 @@ def _collect_guide_metrology(
             error_code="SELFINT_QC_ERROR",
             bundle_load_s=bundle_load_s,
             total_pipeline_s=time.perf_counter() - total_started,
+            has_bsr_ref_mesh=has_ref_mesh,
+            has_bsr_ref_pose=has_ref_pose,
         )
 
     total_pipeline_s = time.perf_counter() - total_started
@@ -737,6 +994,25 @@ def _collect_guide_metrology(
             bvh_probe_s = round(float(_run_bvh_distance_probe(verts, faces, bvh_backend)), 6)
         except Exception:  # noqa: BLE001 - optional Python KDTree probe unavailable
             bvh_probe_s = None
+
+    geom_cmp = _empty_geometry_comparison()
+    bsr_cmp = _empty_bsr_comparison()
+    if bsr_ref_mesh is not None:
+        geom_cmp["hausdorff"] = compute_surface_hausdorff(verts, faces, bsr_ref_mesh[0], bsr_ref_mesh[1])
+        bsr_cmp["hausdorff_mm"] = BSR_MEASURED_EXTERNAL_REF
+    if bsr_ref_pose is not None:
+        if dibix_pose is None:
+            raise ValueError("BSR_REF_POSE_INVALID: DIBIX rigid pose unavailable for comparison")
+        geom_cmp["pose_diff"] = compute_pose_diff(dibix_pose, bsr_ref_pose)
+        bsr_cmp["pose_translation_diff_mm"] = BSR_MEASURED_EXTERNAL_REF
+        bsr_cmp["pose_rotation_diff_deg"] = BSR_MEASURED_EXTERNAL_REF
+    hd_measured = geom_cmp["hausdorff"]["status"] == BSR_STATUS_MEASURED
+    pd_measured = geom_cmp["pose_diff"]["status"] == BSR_STATUS_MEASURED
+    if hd_measured or pd_measured:
+        geom_cmp["status"] = BSR_STATUS_MEASURED if (hd_measured and pd_measured) else "PARTIAL"
+        geom_cmp["reason"] = None if (hd_measured and pd_measured) else BSR_EXTERNAL_REQUIRED
+        bsr_cmp["status"] = BSR_STATUS_GEOMETRY_ONLY
+        bsr_cmp["status_reason"] = BSR_TIMING_REQUIRED
 
     md = result.metadata
     raw_timings = md.get("timings_s") if isinstance(md.get("timings_s"), dict) else {}
@@ -795,7 +1071,8 @@ def _collect_guide_metrology(
             "volume_mm3": volume_val,
             "sleeve_count": sleeve_count,
         },
-        "bsr_comparison": _empty_bsr_comparison(),
+        "geometry_comparison": geom_cmp,
+        "bsr_comparison": bsr_cmp,
     }
 
 
@@ -844,9 +1121,11 @@ def _run_synthetic_case(
     bvh_backend: str,
     selfint_backend_expected: str,
     evidence_tier: str,
+    bsr_ref_mesh: Optional[Tuple[np.ndarray, np.ndarray]] = None,
 ) -> Dict[str, Any]:
     """Run a genuine end-to-end guide pipeline pass on a small synthetic open-top box."""
     total_started = time.perf_counter()
+    has_ref_mesh = bsr_ref_mesh is not None
     with tempfile.TemporaryDirectory(prefix="dibix_dod11_syn_") as td:
         tmp = Path(td)
         t_load0 = time.perf_counter()
@@ -888,6 +1167,7 @@ def _run_synthetic_case(
                 error_code="SYNTHETIC_FIXTURE_ERROR",
                 bundle_load_s=time.perf_counter() - t_load0,
                 total_pipeline_s=time.perf_counter() - total_started,
+                has_bsr_ref_mesh=has_ref_mesh,
             )
         bundle_load_s = time.perf_counter() - t_load0
 
@@ -917,6 +1197,7 @@ def _run_synthetic_case(
                 error_code="GUIDE_PIPELINE_BLOCKED",
                 bundle_load_s=bundle_load_s,
                 total_pipeline_s=time.perf_counter() - total_started,
+                has_bsr_ref_mesh=has_ref_mesh,
             )
         except Exception:  # noqa: BLE001 - closed zero-PHI error record
             return _make_blocked_case_record(
@@ -929,6 +1210,7 @@ def _run_synthetic_case(
                 error_code="UNEXPECTED_RUNTIME_ERROR",
                 bundle_load_s=bundle_load_s,
                 total_pipeline_s=time.perf_counter() - total_started,
+                has_bsr_ref_mesh=has_ref_mesh,
             )
         pipeline_call_s = time.perf_counter() - t_pipe0
 
@@ -943,6 +1225,7 @@ def _run_synthetic_case(
             bundle_load_s=bundle_load_s,
             pipeline_call_s=pipeline_call_s,
             total_started=total_started,
+            bsr_ref_mesh=bsr_ref_mesh,
         )
 
 
@@ -953,9 +1236,13 @@ def _run_real_case(
     bvh_backend: str,
     selfint_backend_expected: str,
     evidence_tier: str,
+    bsr_ref_mesh: Optional[Tuple[np.ndarray, np.ndarray]] = None,
+    bsr_ref_pose: Optional[np.ndarray] = None,
 ) -> Dict[str, Any]:
     """Load one read-only BlueSky demo bundle and measure ``run_guide_from_pose``."""
     jaw_guess = "lower" if case_key == "real_lower" else "upper"
+    has_ref_mesh = bsr_ref_mesh is not None
+    has_ref_pose = bsr_ref_pose is not None
     total_started = time.perf_counter()
     slicer_dir = REPO_ROOT / "slicer" / "ImplantVN"
     if str(slicer_dir) not in sys.path:
@@ -979,6 +1266,8 @@ def _run_real_case(
                 error_code="REAL_BUNDLE_UNAVAILABLE",
                 bundle_load_s=time.perf_counter() - t_load0,
                 total_pipeline_s=time.perf_counter() - total_started,
+                has_bsr_ref_mesh=has_ref_mesh,
+                has_bsr_ref_pose=has_ref_pose,
             )
 
         bundle = real_sample.get_real_bundle(case_key)
@@ -1006,6 +1295,8 @@ def _run_real_case(
                 error_code="REGISTRATION_UNVERIFIED",
                 bundle_load_s=time.perf_counter() - t_load0,
                 total_pipeline_s=time.perf_counter() - total_started,
+                has_bsr_ref_mesh=has_ref_mesh,
+                has_bsr_ref_pose=has_ref_pose,
             )
         frames.assert_rigid(pose)
         pose_arr = np.asarray(pose, dtype=np.float64)
@@ -1044,6 +1335,8 @@ def _run_real_case(
             error_code="REAL_BUNDLE_UNAVAILABLE",
             bundle_load_s=time.perf_counter() - t_load0,
             total_pipeline_s=time.perf_counter() - total_started,
+            has_bsr_ref_mesh=has_ref_mesh,
+            has_bsr_ref_pose=has_ref_pose,
         )
     except Exception:  # noqa: BLE001 - closed zero-PHI error record
         return _make_blocked_case_record(
@@ -1056,6 +1349,8 @@ def _run_real_case(
             error_code="REAL_BUNDLE_LOAD_ERROR",
             bundle_load_s=time.perf_counter() - t_load0,
             total_pipeline_s=time.perf_counter() - total_started,
+            has_bsr_ref_mesh=has_ref_mesh,
+            has_bsr_ref_pose=has_ref_pose,
         )
     bundle_load_s = time.perf_counter() - t_load0
 
@@ -1087,6 +1382,8 @@ def _run_real_case(
                 error_code="GUIDE_PIPELINE_BLOCKED",
                 bundle_load_s=bundle_load_s,
                 total_pipeline_s=time.perf_counter() - total_started,
+                has_bsr_ref_mesh=has_ref_mesh,
+                has_bsr_ref_pose=has_ref_pose,
             )
         except Exception:  # noqa: BLE001 - closed zero-PHI error record
             return _make_blocked_case_record(
@@ -1099,6 +1396,8 @@ def _run_real_case(
                 error_code="UNEXPECTED_RUNTIME_ERROR",
                 bundle_load_s=bundle_load_s,
                 total_pipeline_s=time.perf_counter() - total_started,
+                has_bsr_ref_mesh=has_ref_mesh,
+                has_bsr_ref_pose=has_ref_pose,
             )
         pipeline_call_s = time.perf_counter() - t_pipe0
 
@@ -1113,6 +1412,9 @@ def _run_real_case(
             bundle_load_s=bundle_load_s,
             pipeline_call_s=pipeline_call_s,
             total_started=total_started,
+            bsr_ref_mesh=bsr_ref_mesh,
+            dibix_pose=pose_arr,
+            bsr_ref_pose=bsr_ref_pose,
         )
 
 
@@ -1182,8 +1484,11 @@ def render_markdown(payload: Dict[str, Any]) -> str:
         "",
         "## Side-by-Side Comparison (DIBIX Measured vs Blue Sky Plan Live)",
         "",
-        "Blue Sky Plan cells remain `PENDING_LIVE_BSR_RUN` until measured live with a",
-        "stopwatch and exported STL metrology on the exact same CBCT+IOS cases.",
+        f"Blue Sky Plan timing and single-run metrology cells remain `{BSR_UNMEASURED}`",
+        f"(`{BSR_EXTERNAL_REQUIRED}`) until measured live with a stopwatch and exported",
+        "STL/pose metrology on the exact same CBCT+IOS cases. When external reference",
+        "mesh or rigid-pose files are supplied, exact Hausdorff distance and rigid",
+        "pose difference populate the `Delta` column.",
         "",
     ]
 
@@ -1202,14 +1507,57 @@ def render_markdown(payload: Dict[str, Any]) -> str:
             f"sdf=`{ab['sdf_backend'] or 'UNKNOWN'}`, "
             f"iso=`{ab['iso_method'] or 'UNKNOWN'}`"
         )
+        bsr_cmp = case["bsr_comparison"]
+        geom_cmp = case["geometry_comparison"]
+        lines.append(
+            f"- Blue Sky Plan comparison: status=`{bsr_cmp['status']}`, "
+            f"reason=`{bsr_cmp['status_reason']}`"
+        )
+        hd = geom_cmp["hausdorff"]
+        if hd["status"] == BSR_STATUS_MEASURED:
+            lines.append(
+                "- Hausdorff detail (mm): "
+                f"forward=`{hd['forward_mm']:.4f}`, "
+                f"backward=`{hd['backward_mm']:.4f}`, "
+                f"rms=`{hd['rms_mm']:.4f}`, "
+                f"upper_bound=`{hd['upper_bound_mm']:.4f}`, "
+                f"verified_continuous=`{str(hd['verified_continuous']).lower()}`"
+            )
         lines.append("")
         lines.append("| Metric | Unit | DIBIX Measured | Blue Sky Plan Measured | Delta |")
         lines.append("|---|---|---|---|---|")
         for key, label, unit, section in _METRIC_ROWS:
-            source = case["timings_s"] if section == "timing" else case["metrology"]
-            dibix_val = _format_cell(source.get(key), unit)
-            bsr_val = case["bsr_comparison"].get(key, BSR_PENDING)
-            lines.append(f"| {label} | `{unit}` | `{dibix_val}` | `{bsr_val}` | `{BSR_PENDING}` |")
+            if section == "comparison":
+                dibix_val = "N/A"
+                if key == "hausdorff_mm":
+                    if hd["status"] == BSR_STATUS_MEASURED:
+                        bsr_val = "EXTERNAL_REF"
+                        delta_val = _format_cell(hd["symmetric_mm"], unit)
+                    else:
+                        bsr_val = hd["reason"] or BSR_EXTERNAL_REQUIRED
+                        delta_val = BSR_UNMEASURED
+                elif key == "pose_translation_diff_mm":
+                    pd = geom_cmp["pose_diff"]
+                    if pd["status"] == BSR_STATUS_MEASURED:
+                        bsr_val = "EXTERNAL_REF"
+                        delta_val = _format_cell(pd["translation_mm"], unit)
+                    else:
+                        bsr_val = pd["reason"] or BSR_EXTERNAL_REQUIRED
+                        delta_val = BSR_UNMEASURED
+                else:
+                    pd = geom_cmp["pose_diff"]
+                    if pd["status"] == BSR_STATUS_MEASURED:
+                        bsr_val = "EXTERNAL_REF"
+                        delta_val = _format_cell(pd["rotation_deg"], unit)
+                    else:
+                        bsr_val = pd["reason"] or BSR_EXTERNAL_REQUIRED
+                        delta_val = BSR_UNMEASURED
+            else:
+                source = case["timings_s"] if section == "timing" else case["metrology"]
+                dibix_val = _format_cell(source.get(key), unit)
+                bsr_val = bsr_cmp.get(key, BSR_UNMEASURED)
+                delta_val = BSR_UNMEASURED
+            lines.append(f"| {label} | `{unit}` | `{dibix_val}` | `{bsr_val}` | `{delta_val}` |")
         lines.append("")
 
     return "\n".join(lines)
@@ -1250,6 +1598,15 @@ def _safe_home_path_str() -> str:
         return ""
 
 
+def _is_nonneg_real(val: Any) -> bool:
+    return (
+        not isinstance(val, (bool, np.bool_))
+        and isinstance(val, (int, float, np.integer, np.floating))
+        and math.isfinite(float(val))
+        and float(val) >= 0.0
+    )
+
+
 def _assert_honest_scorecard(payload: Dict[str, Any]) -> None:
     """Fail closed if governance flags, BVH wiring claim, or BSR placeholders are altered."""
     if (
@@ -1267,20 +1624,131 @@ def _assert_honest_scorecard(payload: Dict[str, Any]) -> None:
     cases = payload.get("cases")
     if not isinstance(cases, list):
         raise ValueError("Scorecard cases must be a list")
-    expected_bsr_keys = frozenset(("status", *BSR_COMPARISON_FIELDS))
+    expected_bsr_keys = frozenset(
+        ("status", "status_reason", "external_bsr_required", *BSR_COMPARISON_FIELDS)
+    )
+    allowed_unmeasured_reasons = (BSR_EXTERNAL_REQUIRED, DIBIX_CASE_BLOCKED)
     for rec in cases:
-        bsr = rec.get("bsr_comparison") if isinstance(rec, dict) else None
+        if not isinstance(rec, dict):
+            raise ValueError("Scorecard case record must be a dict")
+        bsr = rec.get("bsr_comparison")
         if (
             not isinstance(bsr, dict)
             or frozenset(bsr.keys()) != expected_bsr_keys
-            or type(bsr.get("status")) is not str
-            or bsr.get("status") != BSR_PENDING
+            or bsr.get("external_bsr_required") is not True
         ):
-            raise ValueError("Blue Sky Plan comparison status must remain PENDING_LIVE_BSR_RUN")
-        for field in BSR_COMPARISON_FIELDS:
+            raise ValueError("Blue Sky Plan comparison schema must remain UNMEASURED / EXTERNAL_BSR_REQUIRED")
+        for field in BSR_SCALAR_FIELDS:
             val = bsr.get(field)
-            if type(val) is not str or val != BSR_PENDING:
-                raise ValueError("Blue Sky Plan comparison cells must remain PENDING_LIVE_BSR_RUN")
+            if type(val) is not str or val != BSR_UNMEASURED:
+                raise ValueError("Blue Sky Plan timing/metrology cells must remain UNMEASURED")
+
+        geom = rec.get("geometry_comparison")
+        if not isinstance(geom, dict):
+            raise ValueError("Case record must include geometry_comparison")
+        hd = geom.get("hausdorff")
+        pd = geom.get("pose_diff")
+        if not isinstance(hd, dict) or not isinstance(pd, dict):
+            raise ValueError("geometry_comparison must include hausdorff and pose_diff dicts")
+
+        hd_status = hd.get("status")
+        if hd_status == BSR_UNMEASURED:
+            if (
+                hd.get("reason") not in allowed_unmeasured_reasons
+                or hd.get("source") is not None
+                or hd.get("method") is not None
+                or hd.get("forward_mm") is not None
+                or hd.get("backward_mm") is not None
+                or hd.get("symmetric_mm") is not None
+                or hd.get("rms_mm") is not None
+                or hd.get("upper_bound_mm") is not None
+                or hd.get("verified_continuous") is not None
+                or bsr.get("hausdorff_mm") != BSR_UNMEASURED
+            ):
+                raise ValueError("Unmeasured Hausdorff state must remain UNMEASURED / EXTERNAL_BSR_REQUIRED")
+        elif hd_status == BSR_STATUS_MEASURED:
+            if (
+                rec.get("status") != "MEASURED"
+                or hd.get("reason") is not None
+                or hd.get("source") != BSR_REF_SOURCE
+                or hd.get("method") != HAUSDORFF_METHOD
+                or not _is_nonneg_real(hd.get("forward_mm"))
+                or not _is_nonneg_real(hd.get("backward_mm"))
+                or not _is_nonneg_real(hd.get("symmetric_mm"))
+                or not _is_nonneg_real(hd.get("rms_mm"))
+                or not _is_nonneg_real(hd.get("upper_bound_mm"))
+                or not math.isclose(
+                    float(hd["symmetric_mm"]),
+                    max(float(hd["forward_mm"]), float(hd["backward_mm"])),
+                    rel_tol=0.0,
+                    abs_tol=1e-12,
+                )
+                or float(hd["upper_bound_mm"]) + 1e-12 < float(hd["symmetric_mm"])
+                or type(hd.get("verified_continuous")) is not bool
+                or bsr.get("hausdorff_mm") != BSR_MEASURED_EXTERNAL_REF
+            ):
+                raise ValueError("Measured Hausdorff comparison must originate from external_ref_file and be consistent")
+        else:
+            raise ValueError("Invalid Hausdorff comparison status")
+
+        pd_status = pd.get("status")
+        if pd_status == BSR_UNMEASURED:
+            if (
+                pd.get("reason") not in allowed_unmeasured_reasons
+                or pd.get("source") is not None
+                or pd.get("frame") != "CBCT_LPS"
+                or pd.get("translation_mm") is not None
+                or pd.get("rotation_deg") is not None
+                or pd.get("translation_vec_lps_mm") is not None
+                or bsr.get("pose_translation_diff_mm") != BSR_UNMEASURED
+                or bsr.get("pose_rotation_diff_deg") != BSR_UNMEASURED
+            ):
+                raise ValueError("Unmeasured pose diff state must remain UNMEASURED / EXTERNAL_BSR_REQUIRED")
+        elif pd_status == BSR_STATUS_MEASURED:
+            t_vec = pd.get("translation_vec_lps_mm")
+            if (
+                rec.get("status") != "MEASURED"
+                or pd.get("reason") is not None
+                or pd.get("source") != BSR_REF_SOURCE
+                or pd.get("frame") != "CBCT_LPS"
+                or not _is_nonneg_real(pd.get("translation_mm"))
+                or not _is_nonneg_real(pd.get("rotation_deg"))
+                or float(pd["rotation_deg"]) > 180.0
+                or not isinstance(t_vec, list)
+                or len(t_vec) != 3
+                or not all(
+                    not isinstance(x, (bool, np.bool_))
+                    and isinstance(x, (int, float, np.integer, np.floating))
+                    and math.isfinite(float(x))
+                    for x in t_vec
+                )
+                or not math.isclose(
+                    float(pd["translation_mm"]),
+                    float(np.linalg.norm(np.asarray(t_vec, dtype=np.float64))),
+                    rel_tol=1e-9,
+                    abs_tol=1e-9,
+                )
+                or bsr.get("pose_translation_diff_mm") != BSR_MEASURED_EXTERNAL_REF
+                or bsr.get("pose_rotation_diff_deg") != BSR_MEASURED_EXTERNAL_REF
+            ):
+                raise ValueError("Measured pose diff comparison must originate from external_ref_file and be consistent")
+        else:
+            raise ValueError("Invalid pose diff comparison status")
+
+        if hd_status == BSR_STATUS_MEASURED or pd_status == BSR_STATUS_MEASURED:
+            if (
+                type(bsr.get("status")) is not str
+                or bsr.get("status") != BSR_STATUS_GEOMETRY_ONLY
+                or bsr.get("status_reason") != BSR_TIMING_REQUIRED
+            ):
+                raise ValueError("Partial geometry-only comparison must report GEOMETRY_ONLY_MEASURED")
+        else:
+            if (
+                type(bsr.get("status")) is not str
+                or bsr.get("status") != BSR_UNMEASURED
+                or bsr.get("status_reason") != BSR_EXTERNAL_REQUIRED
+            ):
+                raise ValueError("Blue Sky Plan comparison status must remain UNMEASURED / EXTERNAL_BSR_REQUIRED")
 
 
 def _assert_zero_phi_outputs(payload: Dict[str, Any], markdown: str) -> None:
@@ -1353,11 +1821,21 @@ def run_benchmark(
     spacing_mm: float,
     native_cpp: str,
     out_dir: Any,
+    bsr_ref_mesh: Optional[Any] = None,
+    bsr_ref_pose: Optional[Any] = None,
 ) -> Tuple[int, Dict[str, Any], Path, Path]:
     """Execute the DoD #11 baseline benchmark and write JSON + MD atomically."""
     spacing = _validate_spacing_mm(spacing_mm)
     env = collect_environment()
     bvh_backend = resolve_bvh_backend(native_cpp, bool(env["native_cpp_bvh_available"]))
+    cases_requested = [SYNTHETIC_CASE_KEY] if synthetic else list(cases)
+    if (bsr_ref_mesh is not None or bsr_ref_pose is not None) and len(cases_requested) != 1:
+        raise ValueError("External BSR reference hooks require exactly one case")
+    if bsr_ref_pose is not None and synthetic:
+        raise ValueError("bsr_ref_pose requires a real case with a rigid registration pose")
+    loaded_ref_mesh = _load_bsr_ref_mesh(bsr_ref_mesh) if bsr_ref_mesh is not None else None
+    loaded_ref_pose = _load_bsr_ref_pose(bsr_ref_pose) if bsr_ref_pose is not None else None
+
     target_dir = validate_and_prepare_out_dir(out_dir)
     mode = "synthetic" if synthetic else "real_bundles"
     evidence_tier = resolve_evidence_tier(mode, str(env["os_name"]))
@@ -1373,11 +1851,10 @@ def run_benchmark(
                 bvh_backend=bvh_backend,
                 selfint_backend_expected=selfint_backend_expected,
                 evidence_tier=evidence_tier,
+                bsr_ref_mesh=loaded_ref_mesh,
             )
         )
-        cases_requested = [SYNTHETIC_CASE_KEY]
     else:
-        cases_requested = list(cases)
         for key in cases_requested:
             case_records.append(
                 _run_real_case(
@@ -1386,6 +1863,8 @@ def run_benchmark(
                     bvh_backend=bvh_backend,
                     selfint_backend_expected=selfint_backend_expected,
                     evidence_tier=evidence_tier,
+                    bsr_ref_mesh=loaded_ref_mesh,
+                    bsr_ref_pose=loaded_ref_pose,
                 )
             )
     total_wall_s = time.perf_counter() - t_all0
@@ -1497,6 +1976,16 @@ def build_parser() -> argparse.ArgumentParser:
         default="auto",
         help="Optional native C++17 BVH distance probe mode: auto, on, or off (default: auto).",
     )
+    parser.add_argument(
+        "--bsr-ref-mesh",
+        default=None,
+        help="Optional external Blue Sky Plan reference mesh (STL/PLY/OBJ, CBCT_LPS mm) for single-case Hausdorff diff.",
+    )
+    parser.add_argument(
+        "--bsr-ref-pose",
+        default=None,
+        help="Optional external Blue Sky Plan rigid 4x4 pose JSON (CBCT_LPS) for single real-case pose diff.",
+    )
     return parser
 
 
@@ -1518,6 +2007,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             spacing_mm=args.spacing_mm,
             native_cpp=args.native_cpp,
             out_dir=args.out_dir,
+            bsr_ref_mesh=args.bsr_ref_mesh,
+            bsr_ref_pose=args.bsr_ref_pose,
         )
     except (ValueError, RuntimeError, phi_f06_guard.PhiF06GuardError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

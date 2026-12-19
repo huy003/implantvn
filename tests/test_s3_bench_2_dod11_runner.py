@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import importlib.util
 import json
+import math
 import os
 from pathlib import Path
 import subprocess
@@ -141,6 +142,7 @@ def _sample_measured_payload(
                     "volume_mm3": 120.5,
                     "sleeve_count": 1,
                 },
+                "geometry_comparison": runner._empty_geometry_comparison(),
                 "bsr_comparison": runner._empty_bsr_comparison(),
             }
         ],
@@ -352,6 +354,128 @@ def test_atomic_write_text_uses_retry_and_cleans_tmp_on_error(
     assert not fresh_md.exists()
     assert [p for p in fresh_dir.iterdir() if p.suffix == ".tmp"] == []
 
+    # Rollback failure on an existing pair must raise PairRollbackError (never silently swallow),
+    # keep backups intact, avoid leaking absolute paths, and cause main() to return 2.
+    rb_dir = tmp_path / "rollback_fail_existing"
+    rb_dir.mkdir()
+    rb_json = rb_dir / runner.JSON_FILENAME
+    rb_md = rb_dir / runner.MD_FILENAME
+    rb_json.write_text('{"prev": true}\n', encoding="utf-8")
+    rb_md.write_text("# prev\n", encoding="utf-8")
+    rb_calls = []
+
+    def fail_second_and_rollback(src: Path, dst: Path, **kwargs: Any) -> Path:
+        rb_calls.append(dst.name)
+        if len(rb_calls) == 2:
+            raise OSError(28, "simulated disk full on second replace")
+        if len(rb_calls) == 3:
+            raise PermissionError(13, "simulated rollback denied")
+        return orig_replace(src, dst, **kwargs)
+
+    monkeypatch.setattr(runner.atomic_io, "atomic_replace_with_retry", fail_second_and_rollback)
+    with pytest.raises(runner.PairRollbackError, match="OUTPUT_PAIR_ROLLBACK_FAILED") as exc_info:
+        runner._write_outputs_atomically(rb_dir, [(rb_json, '{"v2": true}\n'), (rb_md, "# v2\n")])
+    rb_err = exc_info.value
+    assert rb_err.failed_targets == (runner.JSON_FILENAME,)
+    assert rb_err.backups_preserved is True
+    assert "backups_preserved=true" in str(rb_err)
+    assert str(tmp_path) not in str(rb_err)
+    preserved_baks = [p for p in rb_dir.iterdir() if "-bak-" in p.name and p.suffix == ".tmp"]
+    assert len(preserved_baks) == 1
+    assert preserved_baks[0].read_bytes() == b'{"prev": true}\n'
+
+    # Rollback failure when the target is swapped for a symlink mid-commit also raises PairRollbackError.
+    sym_rb_dir = tmp_path / "rollback_fail_symlink"
+    sym_rb_dir.mkdir()
+    sym_rb_json = sym_rb_dir / runner.JSON_FILENAME
+    sym_rb_md = sym_rb_dir / runner.MD_FILENAME
+    sym_rb_json.write_text('{"prev": true}\n', encoding="utf-8")
+    sym_rb_md.write_text("# prev\n", encoding="utf-8")
+    victim = tmp_path / "victim.json"
+    victim.write_text('{"victim": true}\n', encoding="utf-8")
+    sym_calls = []
+
+    def swap_symlink_on_second(src: Path, dst: Path, **kwargs: Any) -> Path:
+        sym_calls.append(dst.name)
+        if len(sym_calls) == 2:
+            dst_prev = sym_rb_json
+            dst_prev.unlink()
+            dst_prev.symlink_to(victim)
+            raise OSError("simulated replace error after symlink swap")
+        return orig_replace(src, dst, **kwargs)
+
+    can_symlink = True
+    try:
+        probe_link = sym_rb_dir / "probe_link"
+        probe_link.symlink_to(victim)
+        probe_link.unlink()
+    except OSError:
+        can_symlink = False
+    if can_symlink:
+        monkeypatch.setattr(runner.atomic_io, "atomic_replace_with_retry", swap_symlink_on_second)
+        with pytest.raises(runner.PairRollbackError, match="OUTPUT_PAIR_ROLLBACK_FAILED") as sym_exc:
+            runner._write_outputs_atomically(sym_rb_dir, [(sym_rb_json, '{"v2": true}\n'), (sym_rb_md, "# v2\n")])
+        assert sym_exc.value.failed_targets == (runner.JSON_FILENAME,)
+        assert sym_exc.value.backups_preserved is True
+        assert victim.read_text(encoding="utf-8") == '{"victim": true}\n'
+
+    # Rollback failure when unlinking a newly created first file fails raises PairRollbackError.
+    fresh_rb_dir = tmp_path / "rollback_fail_unlink"
+    fresh_rb_dir.mkdir()
+    fresh_rb_json = fresh_rb_dir / runner.JSON_FILENAME
+    fresh_rb_md = fresh_rb_dir / runner.MD_FILENAME
+    unlink_orig = Path.unlink
+    fresh_calls = []
+
+    def fail_second_only(src: Path, dst: Path, **kwargs: Any) -> Path:
+        fresh_calls.append(dst.name)
+        if len(fresh_calls) == 2:
+            raise OSError("simulated replace error fresh")
+        return orig_replace(src, dst, **kwargs)
+
+    def fail_unlink_json(self: Path, *args: Any, **kwargs: Any) -> None:
+        if self == fresh_rb_json:
+            raise PermissionError(13, "unlink denied")
+        return unlink_orig(self, *args, **kwargs)
+
+    monkeypatch.setattr(runner.atomic_io, "atomic_replace_with_retry", fail_second_only)
+    monkeypatch.setattr(Path, "unlink", fail_unlink_json)
+    with pytest.raises(runner.PairRollbackError, match="OUTPUT_PAIR_ROLLBACK_FAILED") as u_exc:
+        runner._write_outputs_atomically(fresh_rb_dir, [(fresh_rb_json, '{"v2": true}\n'), (fresh_rb_md, "# v2\n")])
+    assert u_exc.value.failed_targets == (runner.JSON_FILENAME,)
+    assert u_exc.value.backups_preserved is False
+    monkeypatch.setattr(Path, "unlink", unlink_orig)
+
+    # Multi-file rollback continues restoring earlier files even when a later rollback fails.
+    multi_dir = tmp_path / "rollback_multi"
+    multi_dir.mkdir()
+    m1 = multi_dir / "one.json"
+    m2 = multi_dir / "two.json"
+    m3 = multi_dir / "three.md"
+    m1.write_text('{"m1": "old"}\n', encoding="utf-8")
+    m2.write_text('{"m2": "old"}\n', encoding="utf-8")
+    m3.write_text("# m3 old\n", encoding="utf-8")
+    multi_calls = []
+
+    def fail_third_and_m2_rollback(src: Path, dst: Path, **kwargs: Any) -> Path:
+        multi_calls.append(dst.name)
+        if dst == m3:
+            raise OSError("third replace failed")
+        if dst == m2 and len(multi_calls) >= 4:
+            raise OSError(13, "m2 rollback failed")
+        return orig_replace(src, dst, **kwargs)
+
+    monkeypatch.setattr(runner.atomic_io, "atomic_replace_with_retry", fail_third_and_m2_rollback)
+    with pytest.raises(runner.PairRollbackError, match="OUTPUT_PAIR_ROLLBACK_FAILED") as m_exc:
+        runner._write_outputs_atomically(
+            multi_dir,
+            [(m1, '{"m1": "new"}\n'), (m2, '{"m2": "new"}\n'), (m3, "# m3 new\n")],
+        )
+    assert m_exc.value.failed_targets == ("two.json",)
+    assert m_exc.value.backups_preserved is True
+    assert m1.read_text(encoding="utf-8") == '{"m1": "old"}\n'
+    assert m3.read_text(encoding="utf-8") == "# m3 old\n"
+
 
 def test_cli_validation_and_native_cpp_resolution(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
@@ -408,6 +532,27 @@ def test_cli_validation_and_native_cpp_resolution(
     err_text = capsys.readouterr().err
     assert "secret_person" not in err_text
     assert secret_path not in err_text
+
+    # PairRollbackError from run_benchmark makes main() fail closed (rc=2) without path leaks.
+    secret_rb = (
+        "OUTPUT_PAIR_ROLLBACK_FAILED: primary=OSError; "
+        "failed=dibix_dod11_baseline.json (PermissionError, errno=13); backups_preserved=true"
+    )
+
+    def boom_rollback(**kwargs: Any) -> Any:
+        raise runner.PairRollbackError(
+            secret_rb,
+            failed_targets=(runner.JSON_FILENAME,),
+            backups_preserved=True,
+        )
+
+    capsys.readouterr()
+    monkeypatch.setattr(runner, "run_benchmark", boom_rollback)
+    rc = runner.main(["--synthetic", "--out-dir", str(tmp_path / "f_rb")])
+    assert rc == 2
+    rb_err_text = capsys.readouterr().err
+    assert "OUTPUT_PAIR_ROLLBACK_FAILED" in rb_err_text
+    assert str(tmp_path) not in rb_err_text
 
 
 def test_cpp_bvh_probe_calls_native_kernel_when_active(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -497,7 +642,12 @@ def test_zero_phi_guard_and_pending_bsr_markdown(monkeypatch: pytest.MonkeyPatch
     runner._assert_honest_scorecard(payload)
     md = runner.render_markdown(payload)
     runner._assert_zero_phi_outputs(payload, md)
-    assert runner.BSR_PENDING in md
+    assert runner.BSR_UNMEASURED in md
+    assert runner.BSR_EXTERNAL_REQUIRED in md
+    assert "PENDING_LIVE_BSR_RUN" not in md
+    assert "Surface Hausdorff distance (sym.)" in md
+    assert "Pose translation difference" in md
+    assert "Pose rotation difference" in md
     assert "Clinical clearance: `false`" in md
     assert "Blue Sky Plan parity verified: `false`" in md
     assert "`guide_pipeline` uses C++ BVH | `false`" in md
@@ -528,13 +678,18 @@ def test_zero_phi_guard_and_pending_bsr_markdown(monkeypatch: pytest.MonkeyPatch
                 bundle_load_s=0.01,
                 total_pipeline_s=0.02,
             )
+            runner._assert_honest_scorecard(bp)
             runner._assert_zero_phi_outputs(bp, runner.render_markdown(bp))
 
-    # Every BSR comparison slot must be strictly PENDING_LIVE_BSR_RUN (no guessed numbers).
+    # Every BSR comparison slot must default strictly to UNMEASURED with EXTERNAL_BSR_REQUIRED.
+    bsr0 = payload["cases"][0]["bsr_comparison"]
+    assert bsr0["status"] == runner.BSR_UNMEASURED
+    assert bsr0["status_reason"] == runner.BSR_EXTERNAL_REQUIRED
+    assert bsr0["external_bsr_required"] is True
     for key in runner.BSR_COMPARISON_FIELDS:
-        assert payload["cases"][0]["bsr_comparison"][key] == runner.BSR_PENDING
+        assert bsr0[key] == runner.BSR_UNMEASURED
 
-    # Governance / BSR honesty guard rejects tampered flags or guessed numbers.
+    # Governance / BSR honesty guard rejects tampered flags, guessed numbers, and forged geometry diffs.
     tampered_clin = _sample_measured_payload()
     tampered_clin["clinical_clearance"] = True
     with pytest.raises(ValueError, match="draft/non-clinical"):
@@ -545,12 +700,50 @@ def test_zero_phi_guard_and_pending_bsr_markdown(monkeypatch: pytest.MonkeyPatch
         runner._assert_honest_scorecard(tampered_bvh)
     tampered_bsr = _sample_measured_payload()
     tampered_bsr["cases"][0]["bsr_comparison"]["total_pipeline_s"] = 12.3
-    with pytest.raises(ValueError, match="PENDING_LIVE_BSR_RUN"):
+    with pytest.raises(ValueError, match="UNMEASURED"):
         runner._assert_honest_scorecard(tampered_bsr)
     tampered_bsr_extra = _sample_measured_payload()
-    tampered_bsr_extra["cases"][0]["bsr_comparison"]["hausdorff_mm"] = 0.12
-    with pytest.raises(ValueError, match="PENDING_LIVE_BSR_RUN"):
+    tampered_bsr_extra["cases"][0]["bsr_comparison"]["extra_metric"] = 0.12
+    with pytest.raises(ValueError, match="UNMEASURED"):
         runner._assert_honest_scorecard(tampered_bsr_extra)
+    tampered_bsr_ext_flag = _sample_measured_payload()
+    tampered_bsr_ext_flag["cases"][0]["bsr_comparison"]["external_bsr_required"] = False
+    with pytest.raises(ValueError, match="UNMEASURED"):
+        runner._assert_honest_scorecard(tampered_bsr_ext_flag)
+    tampered_hd_unmeas = _sample_measured_payload()
+    tampered_hd_unmeas["cases"][0]["geometry_comparison"]["hausdorff"]["symmetric_mm"] = 0.12
+    with pytest.raises(ValueError, match="UNMEASURED"):
+        runner._assert_honest_scorecard(tampered_hd_unmeas)
+    tampered_hd_bad_sym = _sample_measured_payload()
+    tampered_hd_bad_sym["cases"][0]["geometry_comparison"]["hausdorff"] = {
+        "status": "MEASURED",
+        "reason": None,
+        "source": runner.BSR_REF_SOURCE,
+        "method": runner.HAUSDORFF_METHOD,
+        "forward_mm": 1.0,
+        "backward_mm": 2.0,
+        "symmetric_mm": 1.5,
+        "rms_mm": 1.0,
+        "upper_bound_mm": 2.0,
+        "verified_continuous": True,
+    }
+    tampered_hd_bad_sym["cases"][0]["bsr_comparison"]["hausdorff_mm"] = runner.BSR_MEASURED_EXTERNAL_REF
+    with pytest.raises(ValueError, match="external_ref_file"):
+        runner._assert_honest_scorecard(tampered_hd_bad_sym)
+    tampered_pd_bad_norm = _sample_measured_payload()
+    tampered_pd_bad_norm["cases"][0]["geometry_comparison"]["pose_diff"] = {
+        "status": "MEASURED",
+        "reason": None,
+        "source": runner.BSR_REF_SOURCE,
+        "frame": "CBCT_LPS",
+        "translation_mm": 99.0,
+        "rotation_deg": 0.0,
+        "translation_vec_lps_mm": [3.0, 4.0, 0.0],
+    }
+    tampered_pd_bad_norm["cases"][0]["bsr_comparison"]["pose_translation_diff_mm"] = runner.BSR_MEASURED_EXTERNAL_REF
+    tampered_pd_bad_norm["cases"][0]["bsr_comparison"]["pose_rotation_diff_deg"] = runner.BSR_MEASURED_EXTERNAL_REF
+    with pytest.raises(ValueError, match="external_ref_file"):
+        runner._assert_honest_scorecard(tampered_pd_bad_norm)
     tampered_note = _sample_measured_payload()
     tampered_note["status_note"] = "CLINICAL READY"
     with pytest.raises(ValueError, match="draft/non-clinical"):
@@ -630,7 +823,10 @@ def test_real_case_missing_bundle_fails_closed_honestly(tmp_path: Path, monkeypa
     for rec in payload["cases"]:
         assert rec["status"] == "BLOCKED_FAIL_CLOSED"
         assert rec["error_reason"] == "REAL_BUNDLE_UNAVAILABLE"
-        assert rec["bsr_comparison"]["status"] == runner.BSR_PENDING
+        assert rec["bsr_comparison"]["status"] == runner.BSR_UNMEASURED
+        assert rec["bsr_comparison"]["status_reason"] == runner.BSR_EXTERNAL_REQUIRED
+        assert rec["geometry_comparison"]["hausdorff"]["reason"] == runner.BSR_EXTERNAL_REQUIRED
+        assert rec["geometry_comparison"]["pose_diff"]["reason"] == runner.BSR_EXTERNAL_REQUIRED
 
     # Non-existent external_samples_dir must also yield REAL_BUNDLE_UNAVAILABLE.
     monkeypatch.setattr(real_sample, "external_samples_dir", lambda: tmp_path / "nope")
@@ -814,6 +1010,204 @@ def test_real_case_mocked_pipeline_merges_research_prepare_timing(
     assert payload_aff["cases"][0]["status"] == "BLOCKED_FAIL_CLOSED"
     assert payload_aff["cases"][0]["error_reason"] == "REAL_BUNDLE_LOAD_ERROR"
 
+    # Real-case mocked pipeline with optional external BSR reference mesh and pose computes exact deltas
+    # while keeping all 13 BSR timing/metrology fields strictly UNMEASURED and zero paths leaked.
+    ref_shift = np.array([1.5, 0.0, 0.0], dtype=np.float64)
+    ref_mesh_path = tmp_path / "external_bsr_guide_ref.stl"
+    runner.mesh_io.write_stl_binary(ref_mesh_path, v + ref_shift, f, note="ESTIMATED")
+
+    angle_rad = math.radians(30.0)
+    ref_pose = np.eye(4, dtype=np.float64)
+    ref_pose[:3, :3] = np.array(
+        [
+            [math.cos(angle_rad), -math.sin(angle_rad), 0.0],
+            [math.sin(angle_rad), math.cos(angle_rad), 0.0],
+            [0.0, 0.0, 1.0],
+        ],
+        dtype=np.float64,
+    )
+    ref_pose[:3, 3] = np.array([3.0, -4.0, 0.0], dtype=np.float64)
+    ref_pose_path = tmp_path / "external_bsr_pose_ref.json"
+    ref_pose_path.write_text(json.dumps({"transform_4x4": ref_pose.tolist()}), encoding="utf-8")
+
+    monkeypatch.setattr(real_sample, "get_real_bundle", lambda key: fake_bundle)
+    rc_ref, payload_ref, json_ref, md_ref = runner.run_benchmark(
+        synthetic=False,
+        cases=["real_lower"],
+        spacing_mm=0.23,
+        native_cpp="off",
+        out_dir=tmp_path / "out_with_refs",
+        bsr_ref_mesh=ref_mesh_path,
+        bsr_ref_pose=ref_pose_path,
+    )
+    assert rc_ref == 0
+    md_ref_text = md_ref.read_text(encoding="utf-8")
+    runner._assert_honest_scorecard(payload_ref)
+    runner._assert_zero_phi_outputs(payload_ref, md_ref_text)
+    assert "external_bsr_guide_ref" not in json_ref.read_text(encoding="utf-8")
+    assert "external_bsr_pose_ref" not in md_ref_text
+    assert payload_ref["bsr_parity_verified"] is False
+    rec_ref = payload_ref["cases"][0]
+    assert rec_ref["bsr_comparison"]["status"] == runner.BSR_STATUS_GEOMETRY_ONLY
+    assert rec_ref["bsr_comparison"]["status_reason"] == runner.BSR_TIMING_REQUIRED
+    for scalar_key in runner.BSR_SCALAR_FIELDS:
+        assert rec_ref["bsr_comparison"][scalar_key] == runner.BSR_UNMEASURED
+    assert rec_ref["geometry_comparison"]["status"] == runner.BSR_STATUS_MEASURED
+    assert rec_ref["geometry_comparison"]["hausdorff"]["symmetric_mm"] == pytest.approx(1.5, abs=1e-4)
+    assert rec_ref["geometry_comparison"]["pose_diff"]["translation_mm"] == pytest.approx(5.0, abs=1e-9)
+    assert rec_ref["geometry_comparison"]["pose_diff"]["rotation_deg"] == pytest.approx(30.0, abs=1e-9)
+    assert "`1.5000`" in md_ref_text
+    assert "`5.0000`" in md_ref_text
+    assert "`30.0000`" in md_ref_text
+
+    # When the real case is blocked despite supplied refs, reason must be DIBIX_CASE_BLOCKED.
+    monkeypatch.setattr(real_sample, "get_real_bundle", lambda key: bad_affine_bundle)
+    rc_blk_ref, payload_blk_ref, _, _ = runner.run_benchmark(
+        synthetic=False,
+        cases=["real_lower"],
+        spacing_mm=0.23,
+        native_cpp="off",
+        out_dir=tmp_path / "out_blocked_with_refs",
+        bsr_ref_mesh=ref_mesh_path,
+        bsr_ref_pose=ref_pose_path,
+    )
+    assert rc_blk_ref == 1
+    blk_geom = payload_blk_ref["cases"][0]["geometry_comparison"]
+    assert blk_geom["hausdorff"]["status"] == runner.BSR_UNMEASURED
+    assert blk_geom["hausdorff"]["reason"] == runner.DIBIX_CASE_BLOCKED
+    assert blk_geom["pose_diff"]["status"] == runner.BSR_UNMEASURED
+    assert blk_geom["pose_diff"]["reason"] == runner.DIBIX_CASE_BLOCKED
+
+
+def test_hausdorff_and_pose_diff_analytic_and_fail_closed(tmp_path: Path) -> None:
+    def _rot_axis_angle(axis: np.ndarray, deg: float) -> np.ndarray:
+        u = axis / np.linalg.norm(axis)
+        th = math.radians(deg)
+        kx, ky, kz = float(u[0]), float(u[1]), float(u[2])
+        k = np.array([[0.0, -kz, ky], [kz, 0.0, -kx], [-ky, kx, 0.0]], dtype=np.float64)
+        return np.eye(3) + math.sin(th) * k + (1.0 - math.cos(th)) * (k @ k)
+
+    # Identical box -> exact 0 Hausdorff & certified continuous upper bound.
+    v, f = runner._build_synthetic_box_mesh((1.0, 1.0, 1.0))
+    hd0 = runner.compute_surface_hausdorff(v, f, v, f)
+    assert hd0["status"] == runner.BSR_STATUS_MEASURED
+    assert hd0["forward_mm"] == pytest.approx(0.0, abs=1e-12)
+    assert hd0["backward_mm"] == pytest.approx(0.0, abs=1e-12)
+    assert hd0["symmetric_mm"] == pytest.approx(0.0, abs=1e-12)
+    assert hd0["rms_mm"] == pytest.approx(0.0, abs=1e-12)
+    assert hd0["verified_continuous"] is True
+
+    # Shifted box by (3, 0, 0) -> exact analytic Hausdorff = 3.0 mm (SE(3)-invariant at 1000 mm).
+    shift = np.array([3.0, 0.0, 0.0], dtype=np.float64)
+    hd_shift = runner.compute_surface_hausdorff(v, f, v + shift, f)
+    assert hd_shift["forward_mm"] == pytest.approx(3.0, abs=1e-4)
+    assert hd_shift["backward_mm"] == pytest.approx(3.0, abs=1e-4)
+    assert hd_shift["symmetric_mm"] == pytest.approx(3.0, abs=1e-4)
+    assert hd_shift["upper_bound_mm"] >= hd_shift["symmetric_mm"] - 1e-12
+
+    r_big = _rot_axis_angle(np.array([1.0, 2.0, -1.0]), 63.0)
+    t_big = np.array([1000.0, -750.0, 500.0], dtype=np.float64)
+    v_a_big = v @ r_big.T + t_big
+    v_b_big = (v + shift) @ r_big.T + t_big
+    hd_se3 = runner.compute_surface_hausdorff(v_a_big, f, v_b_big, f)
+    assert hd_se3["symmetric_mm"] == pytest.approx(hd_shift["symmetric_mm"], abs=1e-9)
+
+    # Nested asymmetric boxes: inner [-1, 1]^3 vs outer [-2, 2]^3 -> forward=1.0, backward=sqrt(3).
+    v_out, f_out = runner._build_synthetic_box_mesh((2.0, 2.0, 2.0))
+    hd_nested = runner.compute_surface_hausdorff(v, f, v_out, f_out)
+    assert hd_nested["forward_mm"] == pytest.approx(1.0, abs=1e-3)
+    assert hd_nested["backward_mm"] == pytest.approx(math.sqrt(3.0), abs=1e-3)
+    assert hd_nested["symmetric_mm"] == pytest.approx(math.sqrt(3.0), abs=1e-3)
+
+    # Bad mesh inputs fail closed.
+    v_nan = v.copy()
+    v_nan[0, 0] = float("nan")
+    with pytest.raises(ValueError, match="BSR_REF_HAUSDORFF_FAILED"):
+        runner.compute_surface_hausdorff(v_nan, f, v, f)
+
+    # Exact SE(3) pose diff: identity, pure translation, 90 deg, 180 deg, tiny 1e-7 deg, left-invariance.
+    eye = np.eye(4, dtype=np.float64)
+    pd0 = runner.compute_pose_diff(eye, eye)
+    assert pd0["translation_mm"] == 0.0
+    assert pd0["rotation_deg"] == 0.0
+
+    t_pure = np.eye(4, dtype=np.float64)
+    t_pure[:3, 3] = [3.0, 4.0, 0.0]
+    pd_t = runner.compute_pose_diff(t_pure, eye)
+    assert pd_t["translation_mm"] == pytest.approx(5.0, abs=1e-12)
+    assert pd_t["rotation_deg"] == pytest.approx(0.0, abs=1e-12)
+    assert pd_t["translation_vec_lps_mm"] == pytest.approx([3.0, 4.0, 0.0], abs=1e-12)
+
+    for angle_deg in (1e-7, 45.0, 90.0, 179.999, 180.0):
+        t_rot = np.eye(4, dtype=np.float64)
+        t_rot[:3, :3] = _rot_axis_angle(np.array([1.0, -2.0, 3.0]), angle_deg)
+        pd_r = runner.compute_pose_diff(t_rot, eye)
+        assert pd_r["rotation_deg"] == pytest.approx(angle_deg, abs=1e-9)
+
+    s_big = np.eye(4, dtype=np.float64)
+    s_big[:3, :3] = r_big
+    s_big[:3, 3] = t_big
+    t_a = np.eye(4, dtype=np.float64)
+    t_a[:3, :3] = _rot_axis_angle(np.array([0.2, 0.5, -0.7]), 23.5)
+    t_a[:3, 3] = [1.0, -2.0, 3.0]
+    pd_base = runner.compute_pose_diff(t_a, eye)
+    pd_se3 = runner.compute_pose_diff(s_big @ t_a, s_big @ eye)
+    assert pd_se3["translation_mm"] == pytest.approx(pd_base["translation_mm"], abs=1e-10)
+    assert pd_se3["rotation_deg"] == pytest.approx(pd_base["rotation_deg"], abs=1e-10)
+
+    # Reject non-rigid, reflection, and bool pose matrices.
+    bad_scale = 2.0 * np.eye(4, dtype=np.float64)
+    bad_scale[3, 3] = 1.0
+    bad_reflect = np.diag([-1.0, 1.0, 1.0, 1.0])
+    for bad in (bad_scale, bad_reflect, np.eye(4, dtype=bool)):
+        with pytest.raises(ValueError, match="BSR_REF_POSE_INVALID"):
+            runner.compute_pose_diff(bad, eye)
+
+    # CLI hook guardrails: multi-case rejected, synthetic+pose rejected, bad/missing/symlink/bool pose rejected.
+    ref_stl = tmp_path / "ref.stl"
+    runner.mesh_io.write_stl_binary(ref_stl, v, f, note="ESTIMATED")
+    ref_pose_ok = tmp_path / "pose_ok.json"
+    ref_pose_ok.write_text(json.dumps(eye.tolist()), encoding="utf-8")
+    ref_pose_bool = tmp_path / "pose_bool.json"
+    ref_pose_bool.write_text(json.dumps(np.eye(4, dtype=bool).tolist()), encoding="utf-8")
+    ref_pose_extra = tmp_path / "pose_extra.json"
+    ref_pose_extra.write_text(json.dumps({"transform_4x4": eye.tolist(), "extra": 1}), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="exactly one case"):
+        runner.run_benchmark(
+            synthetic=False,
+            cases=["real_lower", "real_upper"],
+            spacing_mm=0.38,
+            native_cpp="off",
+            out_dir=tmp_path / "out_multi_ref",
+            bsr_ref_mesh=ref_stl,
+        )
+    with pytest.raises(ValueError, match="bsr_ref_pose requires a real case"):
+        runner.run_benchmark(
+            synthetic=True,
+            cases=[],
+            spacing_mm=0.38,
+            native_cpp="off",
+            out_dir=tmp_path / "out_syn_pose",
+            bsr_ref_pose=ref_pose_ok,
+        )
+    with pytest.raises(ValueError, match="BSR_REF_POSE_INVALID"):
+        runner._load_bsr_ref_pose(ref_pose_bool)
+    with pytest.raises(ValueError, match="BSR_REF_POSE_INVALID"):
+        runner._load_bsr_ref_pose(ref_pose_extra)
+    with pytest.raises(ValueError, match="does not exist"):
+        runner._load_bsr_ref_mesh(tmp_path / "missing_ref.stl")
+    with pytest.raises(ValueError, match=r"parent-traversal|\.\."):
+        runner._load_bsr_ref_mesh(str(tmp_path) + "/../ref.stl")
+    try:
+        sym_ref = tmp_path / "sym_ref.stl"
+        sym_ref.symlink_to(ref_stl)
+    except OSError:
+        sym_ref = None
+    if sym_ref is not None:
+        with pytest.raises(ValueError, match="symlink|reparse"):
+            runner._load_bsr_ref_mesh(sym_ref)
+
 
 def test_cli_synthetic_end_to_end_zero_phi(tmp_path: Path) -> None:
     out_dir = tmp_path / "synthetic_cli_out"
@@ -879,7 +1273,13 @@ def test_cli_synthetic_end_to_end_zero_phi(tmp_path: Path) -> None:
     assert met["volume_mm3"] > 0.0
     assert met["sleeve_count"] == 1
 
-    assert runner.BSR_PENDING in markdown
+    assert runner.BSR_UNMEASURED in markdown
+    assert runner.BSR_EXTERNAL_REQUIRED in markdown
+    assert "PENDING_LIVE_BSR_RUN" not in markdown
+    assert case["bsr_comparison"]["status"] == runner.BSR_UNMEASURED
+    assert case["bsr_comparison"]["status_reason"] == runner.BSR_EXTERNAL_REQUIRED
+    assert case["geometry_comparison"]["hausdorff"]["status"] == runner.BSR_UNMEASURED
+    assert case["geometry_comparison"]["pose_diff"]["status"] == runner.BSR_UNMEASURED
 
 
 def test_optional_real_bundles_smoke(tmp_path: Path) -> None:
