@@ -1187,3 +1187,391 @@ def test_diff_edge_cases_duplicates_length_only_zero_axis_submicron_and_empty_wi
     d_empty = sa.compute_session_recovery_diff(None, _make_v1_session(guide_windows=[]))
     assert d_empty.guide_options_changed is False
     assert d_empty.sleeve_or_kit_changed is False
+
+
+# ---------------------------------------------------------------------------
+# 4-Archive BSR + OSS Parity Verification Regression Tests
+# ---------------------------------------------------------------------------
+
+
+def test_provenance_hashes_with_digit_runs_roundtrip_and_zero_phi_remains_strict(tmp_path: Path) -> None:
+    h_digits = "ab" + "0123456789" + "0" * 52
+    h_phone = "0901234567" + "abcdef" * 9
+    h16_digits = "1234567890abcdef"
+    h_alt = "f" * 64
+
+    payload = _make_v1_session()
+    payload["bundle_manifest_sha256"] = h_digits
+    payload["dcm_sha256_16"] = h16_digits
+    payload["source_hashes"] = {
+        "arrays.npz": h_digits,
+        "meta.json": h_phone,
+        "seg.npz": h_digits,
+        "seg_meta.json": h_phone,
+        "ios.stl": h_digits,
+    }
+    payload["provenance"] = {
+        "cbct_sha256": h_digits,
+        "dcm_sha256": h_phone,
+        "ios_sha256": h_digits,
+        "volume_sha256": h_digits,
+        "meta_sha256": h_phone,
+        "mask_sha256": h_digits,
+        "input_sha256": h_phone,
+        "seg_input_sha256": h_digits,
+    }
+    payload.pop("content_sha256", None)
+    payload["content_sha256"] = _canonical_sha(payload)
+
+    mgr = sa.SessionAutosaveManager(tmp_path / "as_prov")
+    snap = mgr.save_snapshot("CASE-PROV", payload, saved_utc="2026-12-19T06:00:00Z")
+    rec = mgr.find_latest_recoverable_snapshot("CASE-PROV")
+    assert rec is not None and rec.payload_sha256 == snap.payload_sha256
+    assert rec.payload["source_hashes"]["arrays.npz"] == h_digits
+    assert rec.payload["provenance"]["ios_sha256"] == h_digits
+
+    migrated = sa.migrate_session_payload(rec.payload)
+    assert migrated["source_hashes"] == payload["source_hashes"]
+    assert migrated["provenance"] == payload["provenance"]
+    assert migrated["dcm_sha256_16"] == h16_digits
+    assert sa.compute_session_recovery_diff(payload, migrated).provenance_changed is False
+
+    # Changing CBCT/IOS provenance hash must be flagged in recovery diff.
+    changed = copy.deepcopy(payload)
+    changed["source_hashes"]["ios.stl"] = h_alt
+    diff = sa.compute_session_recovery_diff(payload, changed)
+    assert diff.provenance_changed is True
+    assert "CBCT hoặc IOS" in diff.summary_vi
+    phi_f06_guard.validate_clean_identifier(diff.summary_vi, field_name="summary_vi", max_len=512)
+
+    # Zero-PHI stays strict on bad keys, malformed hashes, and free-text notes.
+    for bad_key in ("PatientName.json", "NguyenVanA.stl", "HU850.npz"):
+        bad = _make_v1_session()
+        bad["source_hashes"] = {bad_key: h_digits}
+        with pytest.raises(sa.SessionSecurityError) as exc_info:
+            mgr.save_snapshot("CASE-PROV", bad)
+        assert bad_key not in str(exc_info.value)
+
+    for bad_hash in (h_digits[:-1], h_digits + "a", h_digits.upper(), "g" + h_digits[1:]):
+        bad = _make_v1_session()
+        bad["provenance"] = {"cbct_sha256": bad_hash}
+        with pytest.raises(sa.SessionSecurityError):
+            mgr.save_snapshot("CASE-PROV", bad)
+
+    bad_16 = _make_v1_session()
+    bad_16["dcm_sha256_16"] = h16_digits[:-1]
+    with pytest.raises(sa.SessionSecurityError):
+        mgr.save_snapshot("CASE-PROV", bad_16)
+
+    bad_note = _make_v1_session()
+    bad_note["note"] = h_phone
+    with pytest.raises(sa.SessionSecurityError) as exc_info:
+        mgr.save_snapshot("CASE-PROV", bad_note)
+    assert h_phone not in str(exc_info.value)
+
+
+def test_registration_rigid_transform_and_rms_qc_enforced_and_diffed(tmp_path: Path) -> None:
+    rigid_mat = [
+        [0.0, -1.0, 0.0, 12.5],
+        [1.0, 0.0, 0.0, -4.0],
+        [0.0, 0.0, 1.0, 3.25],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+    qc = {
+        "surface_rms_mm": 0.3547,
+        "heldout_tre_mm": 0.42,
+        "fit_rms_mm": 0.28,
+        "icp_fitness": 0.71,
+        "observability_ratio": 0.4822,
+        "failed_checks": [],
+        "mode": "triplet",
+        "preset_source": "bsr_observed",
+        "requires_doctor_confirmation": True,
+        "estimated": False,
+    }
+    payload = _make_v1_session()
+    payload["cad"]["registration_matrix_lps"] = rigid_mat
+    payload["registration_qc"] = qc
+    payload.pop("content_sha256", None)
+    payload["content_sha256"] = _canonical_sha(payload)
+
+    mgr = sa.SessionAutosaveManager(tmp_path / "as_reg")
+    mgr.save_snapshot("CASE-REG", payload, saved_utc="2026-12-19T06:05:00Z")
+    rec = mgr.find_latest_recoverable_snapshot("CASE-REG")
+    assert rec is not None
+    assert rec.payload["cad"]["registration_matrix_lps"] == rigid_mat
+    assert rec.payload["registration_qc"] == qc
+
+    migrated = sa.migrate_session_payload(rec.payload)
+    assert migrated["cad"]["registration_matrix_lps"] == rigid_mat
+    assert migrated["registration_qc"] == qc
+
+    # Fail-closed null RMS/TRE values remain accepted without coercing to 0.0.
+    p_null_rms = copy.deepcopy(payload)
+    p_null_rms["registration_qc"]["surface_rms_mm"] = None
+    p_null_rms["registration_qc"]["heldout_tre_mm"] = None
+    assert mgr.save_snapshot("CASE-REG", p_null_rms).payload["registration_qc"]["surface_rms_mm"] is None
+
+    # Diff flags RMS-only and matrix-only changes.
+    p_rms = copy.deepcopy(payload)
+    p_rms["registration_qc"]["surface_rms_mm"] = 0.62
+    d_rms = sa.compute_session_recovery_diff(payload, p_rms)
+    assert d_rms.registration_changed is True
+    assert "RMS" in d_rms.summary_vi
+    phi_f06_guard.validate_clean_identifier(d_rms.summary_vi, field_name="summary_vi", max_len=512)
+
+    p_mat = copy.deepcopy(payload)
+    p_mat["cad"]["registration_matrix_lps"][0][3] = 15.0
+    assert sa.compute_session_recovery_diff(payload, p_mat).registration_changed is True
+
+    # Non-rigid / reflected / scaled / bool / wrong-shape matrices must fail closed everywhere.
+    bad_matrices = [
+        [[-1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]],
+        [[2.0, 0.0, 0.0, 0.0], [0.0, 2.0, 0.0, 0.0], [0.0, 0.0, 2.0, 0.0], [0.0, 0.0, 0.0, 1.0]],
+        [[1.0, 0.2, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]],
+        [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 2.0]],
+        [[True, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]],
+        [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+    ]
+    for bad_m in bad_matrices:
+        bad = copy.deepcopy(payload)
+        bad["cad"]["registration_matrix_lps"] = bad_m
+        with pytest.raises(sa.SessionMigrationError, match="NON_RIGID_REGISTRATION_TRANSFORM"):
+            mgr.save_snapshot("CASE-REG", bad)
+        with pytest.raises(sa.SessionMigrationError, match="NON_RIGID_REGISTRATION_TRANSFORM"):
+            sa.migrate_session_payload(bad)
+        with pytest.raises(sa.SessionMigrationError, match="NON_RIGID_REGISTRATION_TRANSFORM"):
+            sa.compute_session_recovery_diff(payload, bad)
+
+    # Rehashed non-rigid matrix on disk must fail closed on recovery.
+    s0 = mgr.slot_path(0)
+    env = _read_raw_envelope(s0)
+    env["payload"]["cad"]["registration_matrix_lps"] = bad_matrices[0]
+    env["payload_sha256"] = _canonical_sha(env["payload"])
+    s0.write_text(json.dumps(env), encoding="utf-8")
+    with pytest.raises(sa.SessionMigrationError, match="NON_RIGID_REGISTRATION_TRANSFORM"):
+        mgr.find_latest_recoverable_snapshot("CASE-REG")
+
+    # Invalid RMS / fitness / registration_qc types fail closed.
+    for bad_qc in (
+        {"surface_rms_mm": -0.1},
+        {"icp_fitness": 1.2},
+        {"heldout_tre_mm": True},
+        {"failed_checks": [123]},
+        "not_a_dict",
+    ):
+        bad = copy.deepcopy(payload)
+        bad["registration_qc"] = bad_qc
+        with pytest.raises(sa.SessionIntegrityError):
+            mgr.save_snapshot("CASE-REG", bad)
+
+
+def test_bsr_observed_sleeve_kit_guide_canal_and_review_lock_diff() -> None:
+    base = _make_v1_session()
+
+    for key, new_val in (
+        ("kit_ref", "straumann_blx_kit_v2"),
+        ("catalog_version", "2026.12"),
+        ("sleeve_inner_diameter_mm", 4.95),
+        ("driver_length_mm", 21.107),
+    ):
+        changed = copy.deepcopy(base)
+        changed["cad"][key] = new_val
+        assert sa.compute_session_recovery_diff(base, changed).sleeve_or_kit_changed is True
+
+    p_diam = copy.deepcopy(base)
+    p_diam["cad"]["implant_pose"]["diameter_mm"] = 4.5
+    assert sa.compute_session_recovery_diff(base, p_diam).sleeve_or_kit_changed is True
+
+    for key, new_val in (
+        ("endo_thickness_mm", 0.5),
+        ("tube_gap_g_mm", 0.2),
+        ("lip_width_mm", 0.5),
+        ("sw_tube_wall_mm", 2.7),
+        ("handpiece_head_diameter_mm", 9.0),
+        ("insertion_axis_lps", [0.0, 0.0, 1.0]),
+        ("undercut", "blockout"),
+        ("drill_stop", {"min_thickness_mm": 2.25, "opening_angle_deg": 150.0}),
+        ("gingival_curve", [[0.0, 0.0, 0.0], [5.0, 0.0, 0.0]]),
+        ("edited_rim", [[0.0, 0.0, 1.0], [5.0, 0.0, 1.0]]),
+    ):
+        changed = copy.deepcopy(base)
+        changed["cad"][key] = new_val
+        assert sa.compute_session_recovery_diff(base, changed).guide_options_changed is True
+
+    p_canal = copy.deepcopy(base)
+    p_canal["cad"]["canal_radius_mm"] = 1.75
+    d_canal = sa.compute_session_recovery_diff(base, p_canal)
+    assert d_canal.canal_changed is True
+    assert "ống thần kinh" in d_canal.summary_vi
+
+    p_lock = copy.deepcopy(base)
+    p_lock["gate"]["intake_block_reasons"] = ["Hồ sơ đang tạm khóa QC."]
+    d_lock = sa.compute_session_recovery_diff(base, p_lock)
+    assert d_lock.review_lock_changed is True
+    assert "ReviewGraph" in d_lock.summary_vi
+
+    # All-flags-changed summary stays <= 512 chars and clean through phi_f06_guard.
+    all_changed = copy.deepcopy(base)
+    all_changed["site_fdi"] = 46
+    all_changed["bundle_manifest_sha256"] = "f" * 64
+    all_changed["cad"]["registration_matrix_lps"][0][3] = 2.0
+    all_changed["cad"]["canal_radius_mm"] = 2.0
+    all_changed["cad"]["kit_ref"] = "nobel_kit"
+    all_changed["cad"]["sw_tube_wall_mm"] = 3.0
+    all_changed["gate"]["intake_block_reasons"] = ["Khóa mới."]
+    d_all = sa.compute_session_recovery_diff(base, all_changed)
+    assert d_all.added_implants == ("FDI-46",)
+    assert d_all.removed_implants == ("FDI-36",)
+    assert d_all.sleeve_or_kit_changed is True
+    assert d_all.guide_options_changed is True
+    assert d_all.provenance_changed is True
+    assert d_all.registration_changed is True
+    assert d_all.canal_changed is True
+    assert d_all.review_lock_changed is True
+    assert len(d_all.summary_vi) <= 512
+    phi_f06_guard.validate_clean_identifier(d_all.summary_vi, field_name="summary_vi", max_len=512)
+
+
+def test_review_graph_stale_v1_approval_upstream_cycle_and_save_snapshot_cs2_locks(
+    tmp_path: Path,
+) -> None:
+    reviewer = "reviewer-" + "0123456789abcdef" * 4
+
+    # Stale v1 human approval followed by new version 2 without v2 human approval fails closed.
+    p_stale = _make_v1_session()
+    p_stale["gate"]["artifacts"]["anatomy_canal"]["version"] = 2
+    p_stale["gate"]["artifacts"]["anatomy_canal"]["state"] = "approved"
+    p_stale["gate"]["log"].extend(
+        [
+            {
+                "t": "2026-12-19T03:01:00Z",
+                "artifact": "anatomy_canal",
+                "from": "draft_ai",
+                "to": "under_review",
+                "by": reviewer,
+                "note": "review v1",
+            },
+            {
+                "t": "2026-12-19T03:02:00Z",
+                "artifact": "anatomy_canal",
+                "from": "under_review",
+                "to": "approved",
+                "by": reviewer,
+                "note": "approve v1",
+            },
+            {
+                "t": "2026-12-19T03:03:00Z",
+                "artifact": "anatomy_canal",
+                "from": "approved",
+                "to": "draft_ai",
+                "by": "system",
+                "note": "new version 2",
+            },
+        ]
+    )
+    with pytest.raises(sa.SessionMigrationError, match="UNLOGGED_APPROVAL_STATE"):
+        sa.migrate_session_payload(p_stale)
+
+    # Proper v2 re-approval passes cleanly.
+    p_valid_v2 = copy.deepcopy(p_stale)
+    p_valid_v2["gate"]["log"].extend(
+        [
+            {
+                "t": "2026-12-19T03:04:00Z",
+                "artifact": "anatomy_canal",
+                "from": "draft_ai",
+                "to": "under_review",
+                "by": reviewer,
+                "note": "review v2",
+            },
+            {
+                "t": "2026-12-19T03:05:00Z",
+                "artifact": "anatomy_canal",
+                "from": "under_review",
+                "to": "approved",
+                "by": reviewer,
+                "note": "approve v2",
+            },
+        ]
+    )
+    assert sa.migrate_session_payload(p_valid_v2)["version"] == 2
+
+    # Approved artifact with unapproved upstream fails closed.
+    p_bad_up = _make_v1_session()
+    p_bad_up["gate"]["artifacts"]["implant_candidates"]["state"] = "approved"
+    p_bad_up["gate"]["log"].append(
+        {
+            "t": "2026-12-19T03:06:00Z",
+            "artifact": "implant_candidates",
+            "from": "edited_by_clinician",
+            "to": "approved",
+            "by": reviewer,
+            "note": "skip upstream",
+        }
+    )
+    with pytest.raises(sa.SessionMigrationError, match="UPSTREAM_NOT_APPROVED"):
+        sa.migrate_session_payload(p_bad_up)
+
+    # Initial from=None -> approved fails closed.
+    p_init_app = _make_v1_session()
+    p_init_app["gate"]["log"][0]["to"] = "approved"
+    p_init_app["gate"]["log"][0]["by"] = reviewer
+    with pytest.raises(sa.SessionMigrationError, match="INVALID_INITIAL_APPROVAL_STATE"):
+        sa.migrate_session_payload(p_init_app)
+
+    # Missing dep, self dep, cycle, bool version fail closed.
+    p_missing_dep = _make_v1_session()
+    p_missing_dep["gate"]["artifacts"]["anatomy_canal"]["depends_on"] = ["nonexistent"]
+    with pytest.raises(sa.SessionMigrationError, match="INVALID_GATE_DEPENDENCY"):
+        sa.migrate_session_payload(p_missing_dep)
+
+    p_self_dep = _make_v1_session()
+    p_self_dep["gate"]["artifacts"]["anatomy_canal"]["depends_on"] = ["anatomy_canal"]
+    with pytest.raises(sa.SessionMigrationError, match="INVALID_GATE_DEPENDENCY"):
+        sa.migrate_session_payload(p_self_dep)
+
+    p_cycle = _make_v1_session()
+    p_cycle["gate"]["artifacts"]["anatomy_canal"]["depends_on"] = ["implant_candidates"]
+    with pytest.raises(sa.SessionMigrationError, match="INVALID_GATE_CYCLE"):
+        sa.migrate_session_payload(p_cycle)
+
+    p_bool_ver = _make_v1_session()
+    p_bool_ver["gate"]["artifacts"]["anatomy_canal"]["version"] = True
+    with pytest.raises(sa.SessionMigrationError, match="INVALID_GATE_ARTIFACT_VERSION"):
+        sa.migrate_session_payload(p_bool_ver)
+
+    # save_snapshot AND rehashed recovery enforce frame, AI approval, and CS-2 lock invariants.
+    mgr = sa.SessionAutosaveManager(tmp_path / "as_cs2")
+    p_ras = _make_v1_session()
+    p_ras["frame"] = "CBCT_RAS"
+    with pytest.raises(sa.SessionMigrationError, match="UNSUPPORTED_COORDINATE_FRAME"):
+        mgr.save_snapshot("CASE-CS2", p_ras)
+
+    p_unlock = _make_v1_session(user_edited=True, requires_doctor_confirmation=False)
+    with pytest.raises(sa.SessionMigrationError, match="CLINICAL_LOCK_INCONSISTENT"):
+        mgr.save_snapshot("CASE-CS2", p_unlock)
+
+    p_ai = _make_v1_session()
+    p_ai["gate"]["log"].append(
+        {
+            "t": "2026-12-19T03:09:00Z",
+            "artifact": "approved_plan",
+            "from": "under_review",
+            "to": "approved",
+            "by": "claude",
+            "note": "auto",
+        }
+    )
+    with pytest.raises(sa.SessionMigrationError, match="AI_AUTO_APPROVE_FORBIDDEN"):
+        mgr.save_snapshot("CASE-CS2", p_ai)
+
+    # Valid save, then rehashed CS-2 lock violation on disk -> fail closed on recovery.
+    mgr.save_snapshot("CASE-CS2", _make_v1_session())
+    s0 = mgr.slot_path(0)
+    env = _read_raw_envelope(s0)
+    env["payload"]["cad"]["requires_doctor_confirmation"] = False
+    env["payload_sha256"] = _canonical_sha(env["payload"])
+    s0.write_text(json.dumps(env), encoding="utf-8")
+    with pytest.raises(sa.SessionMigrationError, match="CLINICAL_LOCK_INCONSISTENT"):
+        mgr.find_latest_recoverable_snapshot("CASE-CS2")

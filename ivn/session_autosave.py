@@ -168,6 +168,58 @@ _EMPTY_OMITTED_LIST_KEYS: FrozenSet[str] = frozenset(
 _SHA256_TOP_FIELDS: FrozenSet[str] = frozenset(
     {"bundle_manifest_sha256", "content_sha256", "source_content_sha256"}
 )
+_SHA256_PROVENANCE_FIELDS: FrozenSet[str] = frozenset(
+    {
+        "bundle_manifest_sha256",
+        "manifest_sha256",
+        "cbct_sha256",
+        "dcm_sha256",
+        "ios_sha256",
+        "ios_upper_sha256",
+        "ios_lower_sha256",
+        "bite_sha256",
+        "volume_sha256",
+        "meta_sha256",
+        "mask_sha256",
+        "input_sha256",
+        "seg_input_sha256",
+        "series_sha256",
+        "arrays_sha256",
+        "model_sha256",
+        "scan_sha256",
+        "crown_sha256",
+        "guide_sha256",
+        "stl_sha256",
+        "registration_sha256",
+    }
+)
+_SHA256_16_HEX_RE = re.compile(r"\A[0-9a-f]{16}\Z")
+_SOURCE_HASH_FILE_KEY_RE = re.compile(
+    r"\A[A-Za-z0-9][A-Za-z0-9_-]{0,63}\.(?:npz|json|pdf|stl|ply|obj|dcm|nii|nrrd|mha)\Z"
+)
+_PROVENANCE_DIFF_KEYS: FrozenSet[str] = _SHA256_PROVENANCE_FIELDS | frozenset(
+    {"dcm_sha256_16", "source_hashes", "provenance", "seg_meta", "bundle_ref", "case_id", "data_kind"}
+)
+_REGISTRATION_SCALAR_BOUNDS: Dict[str, Tuple[float, Optional[float]]] = {
+    "registration_rms_mm": (0.0, None),
+    "surface_rms_mm": (0.0, None),
+    "heldout_tre_mm": (0.0, None),
+    "fit_rms_mm": (0.0, None),
+    "rms_mm": (0.0, None),
+    "icp_fitness": (0.0, 1.0),
+    "observability_ratio": (0.0, 1.0),
+}
+_REGISTRATION_DIFF_KEYS: FrozenSet[str] = frozenset(
+    {
+        "registration_matrix_lps",
+        "registration_mesh_index",
+        "registration_landmarks_lps",
+        "registration_qc",
+        *_REGISTRATION_SCALAR_BOUNDS.keys(),
+    }
+)
+_CANAL_DIFF_KEYS: FrozenSet[str] = frozenset({"canal_points_lps", "canal_radius_mm"})
+_LOCK_DIFF_KEYS: FrozenSet[str] = frozenset({"gate", "user_edited", "requires_doctor_confirmation"})
 _MACHINE_ID_FIELDS: FrozenSet[str] = frozenset(
     {"case_key", "case_id", "bundle_ref", "real_fdi_confirmed_by", "by"}
 )
@@ -188,56 +240,87 @@ _KNOWN_GUARD_REASONS: FrozenSet[str] = frozenset(
         "F06_DENSITY_CLAIM_DETECTED",
     }
 )
-_SLEEVE_OR_KIT_KEYS: FrozenSet[str] = frozenset(
-    {
-        "sleeve",
-        "sleeve_id",
-        "sleeve_spec",
-        "sleeve_preset",
-        "sleeves",
-        "kit",
-        "kit_id",
-        "kit_name",
-        "surgical_kit",
-        "drill_kit",
-        "drill_protocol",
-        "protocol_kit",
-        "catalog_ref",
-        "implant_kind",
-    }
-)
 _IMPLANT_SLEEVE_OR_KIT_KEYS: FrozenSet[str] = frozenset(
     {
         "sleeve",
         "sleeve_id",
         "sleeve_spec",
         "sleeve_preset",
+        "sleeve_inner_diameter_mm",
+        "sleeve_outer_diameter_mm",
+        "sleeve_height_mm",
+        "sleeve_offset_mm",
+        "sleeve_wall_mm",
+        "sw_guide_tube",
         "kit",
         "kit_id",
         "kit_name",
+        "kit_ref",
+        "catalog_version",
+        "stop_kit",
+        "driver_length_mm",
+        "drill_depth_mm",
         "surgical_kit",
         "drill_kit",
         "drill_protocol",
         "protocol_kit",
         "catalog_ref",
         "implant_kind",
+        "abutment_length_mm",
+        "abutment_rotation_deg",
+        "tibase",
+        "crown_tibase",
+        "guided",
+        "diameter_mm",
+        "graft_type",
     }
 )
+_SLEEVE_OR_KIT_KEYS: FrozenSet[str] = _IMPLANT_SLEEVE_OR_KIT_KEYS | frozenset({"sleeves"})
 _GUIDE_OPTION_KEYS: FrozenSet[str] = frozenset(
     {
+        "guide",
         "guide_windows",
         "guide_options",
         "guide_config",
         "guide_preset",
         "guide_params",
         "guide_settings",
+        "guide_body",
+        "guide_seat",
+        "seats",
+        "seat_clearance_mm",
+        "channel_tol_mm",
         "guide_thickness_mm",
+        "endo_thickness_mm",
+        "thickness_mm",
         "guide_offset_mm",
+        "offset_mm",
+        "tube_gap_g_mm",
+        "lip_width_mm",
+        "guide_lip_mm",
+        "sw_tube_wall_mm",
+        "guide_wall_mm",
+        "handpiece_head_diameter_mm",
+        "second_tube_diameter_mm",
         "sleeve_offset_mm",
         "cement_spacer_mm",
-        "guide_lip_mm",
         "guide_undercut",
+        "undercut",
+        "spacing_mm",
         "guide_bore_gap_mm",
+        "bore_gap_mm",
+        "insertion_axis_lps",
+        "insertion_direction",
+        "drill_stop",
+        "drill_stops",
+        "drill_stop_pocket",
+        "drill_stop_min_thickness_mm",
+        "drill_stop_opening_angle_deg",
+        "gingival_curve",
+        "edited_rim",
+        "footprint",
+        "decimate",
+        "hugging",
         "inspection_windows",
     }
 )
@@ -283,6 +366,10 @@ class SessionRecoveryDiff:
     sleeve_or_kit_changed: bool
     guide_options_changed: bool
     summary_vi: str
+    provenance_changed: bool = False
+    registration_changed: bool = False
+    canal_changed: bool = False
+    review_lock_changed: bool = False
 
 
 def _is_exact_int(value: object) -> bool:
@@ -845,11 +932,13 @@ def _validate_payload_zero_phi(payload: Dict[str, Any]) -> None:
     if type(payload) is not dict:
         raise SessionIntegrityError("PAYLOAD_MUST_BE_DICT")
 
-    stack: List[Tuple[object, int, str, Optional[str]]] = [(payload, 0, "payload", None)]
+    stack: List[Tuple[object, int, str, Optional[str], Optional[str]]] = [
+        (payload, 0, "payload", None, None)
+    ]
     nodes = 0
 
     while stack:
-        cur, depth, path, field_key = stack.pop()
+        cur, depth, path, field_key, parent_key = stack.pop()
         nodes += 1
         if nodes > _MAX_JSON_NODES:
             raise SessionSecurityError("PAYLOAD_MAX_NODES_EXCEEDED")
@@ -867,6 +956,17 @@ def _validate_payload_zero_phi(payload: Dict[str, Any]) -> None:
                 # Real clinic .ivnsess.json audit entries clear free-text note to "".
                 continue
             if depth == 1 and field_key in _SHA256_TOP_FIELDS and _SHA256_HEX_RE.fullmatch(cur) is not None:
+                continue
+            if field_key in _SHA256_PROVENANCE_FIELDS and _SHA256_HEX_RE.fullmatch(cur) is not None:
+                continue
+            if (
+                parent_key == "source_hashes"
+                and type(field_key) is str
+                and _SOURCE_HASH_FILE_KEY_RE.fullmatch(field_key) is not None
+                and _SHA256_HEX_RE.fullmatch(cur) is not None
+            ):
+                continue
+            if field_key == "dcm_sha256_16" and _SHA256_16_HEX_RE.fullmatch(cur) is not None:
                 continue
             if field_key in _MACHINE_ID_FIELDS and _MACHINE_HASH_ID_RE.fullmatch(cur) is not None:
                 continue
@@ -904,7 +1004,7 @@ def _validate_payload_zero_phi(payload: Dict[str, Any]) -> None:
                     raise SessionSecurityError(f"PHI_OR_GUARD_VIOLATION:{_extract_guard_reason(exc)}") from None
                 if child_depth > _MAX_JSON_DEPTH:
                     raise SessionSecurityError("PAYLOAD_MAX_DEPTH_EXCEEDED")
-                stack.append((v, child_depth, f"{path}[val#{idx}]", k))
+                stack.append((v, child_depth, f"{path}[val#{idx}]", k, field_key))
             continue
         if type(cur) is list or type(cur) is tuple:
             if len(cur) > _MAX_JSON_NODES - nodes:
@@ -913,7 +1013,7 @@ def _validate_payload_zero_phi(payload: Dict[str, Any]) -> None:
             for idx, item in enumerate(cur):
                 if child_depth > _MAX_JSON_DEPTH:
                     raise SessionSecurityError("PAYLOAD_MAX_DEPTH_EXCEEDED")
-                stack.append((item, child_depth, f"{path}[{idx}]", None))
+                stack.append((item, child_depth, f"{path}[{idx}]", None, field_key))
             continue
         raise SessionIntegrityError("INVALID_JSON_VALUE_TYPE")
 
@@ -931,38 +1031,113 @@ def _validate_schema_version(version: object) -> int:
 def _validate_gate_structure(gate: object) -> None:
     if type(gate) is not dict:
         raise SessionMigrationError("INVALID_GATE_STRUCTURE")
+    artifacts: Optional[Dict[str, Any]] = None
     if "artifacts" in gate:
-        artifacts = gate["artifacts"]
-        if type(artifacts) is not dict:
+        raw_artifacts = gate["artifacts"]
+        if type(raw_artifacts) is not dict:
             raise SessionMigrationError("INVALID_GATE_ARTIFACTS")
-        for art in artifacts.values():
+        artifacts = raw_artifacts
+        for aid, art in artifacts.items():
             if type(art) is not dict:
                 raise SessionMigrationError("INVALID_GATE_ARTIFACT_ENTRY")
+            if "version" in art and (not _is_exact_int(art["version"]) or art["version"] < 1):
+                raise SessionMigrationError("INVALID_GATE_ARTIFACT_VERSION")
             if "state" in art and art["state"] not in _ALLOWED_REVIEW_STATES:
                 raise SessionMigrationError("INVALID_GATE_ARTIFACT_STATE")
+            if "depends_on" in art:
+                deps = art["depends_on"]
+                if type(deps) not in (list, tuple) or any(type(d) is not str or not d for d in deps):
+                    raise SessionMigrationError("INVALID_GATE_DEPENDENCY")
+                for dep in deps:
+                    if dep == aid or dep not in artifacts:
+                        raise SessionMigrationError("INVALID_GATE_DEPENDENCY")
+        # Iterative 3-color cycle check on artifact dependency graph.
+        color: Dict[str, int] = {}
+        for start in artifacts:
+            if color.get(start, 0) != 0:
+                continue
+            dfs: List[Tuple[str, int]] = [(start, 0)]
+            while dfs:
+                node, phase = dfs.pop()
+                if phase == 1:
+                    color[node] = 2
+                    continue
+                if color.get(node, 0) == 2:
+                    continue
+                color[node] = 1
+                dfs.append((node, 1))
+                node_deps = artifacts[node].get("depends_on", ())
+                for dep in node_deps:
+                    st = color.get(dep, 0)
+                    if st == 1:
+                        raise SessionMigrationError("INVALID_GATE_CYCLE")
+                    if st == 0:
+                        dfs.append((dep, 0))
     if "log" in gate:
         log = gate["log"]
         if type(log) is not list or any(type(item) is not dict for item in log):
             raise SessionMigrationError("INVALID_GATE_LOG")
         from ivn.review import is_ai_actor
 
-        human_approved_artifacts = set()
+        approved_by_human: Dict[str, bool] = {}
+        tracked_version: Dict[str, int] = {}
         for item in log:
+            aid = item.get("artifact")
+            frm = item.get("from")
             to_state = item.get("to")
-            if to_state in _HUMAN_ONLY_LOG_STATES:
-                if is_ai_actor(item.get("by")):
-                    raise SessionMigrationError(
-                        "AI_AUTO_APPROVE_FORBIDDEN" if to_state == "approved" else "AI_CLINICAL_ACTION_FORBIDDEN"
-                    )
-                if to_state == "approved" and type(item.get("artifact")) is str:
-                    human_approved_artifacts.add(item["artifact"])
-        if type(gate.get("artifacts")) is dict:
-            for aid, art in gate["artifacts"].items():
-                if art.get("state") == "approved" and aid not in human_approved_artifacts:
-                    raise SessionMigrationError("UNLOGGED_APPROVAL_STATE")
-    elif type(gate.get("artifacts")) is dict:
-        if any(art.get("state") == "approved" for art in gate["artifacts"].values()):
+            note = item.get("note", "")
+            if to_state in _HUMAN_ONLY_LOG_STATES and is_ai_actor(item.get("by")):
+                raise SessionMigrationError(
+                    "AI_AUTO_APPROVE_FORBIDDEN" if to_state == "approved" else "AI_CLINICAL_ACTION_FORBIDDEN"
+                )
+            if type(aid) is not str:
+                continue
+            if frm is None:
+                if to_state == "approved":
+                    raise SessionMigrationError("INVALID_INITIAL_APPROVAL_STATE")
+                tracked_version[aid] = 1
+                approved_by_human[aid] = False
+                continue
+            cur_ver = tracked_version.get(aid)
+            if (
+                to_state in ("draft_ai", "edited_by_clinician")
+                and type(note) is str
+                and cur_ver is not None
+                and note == f"new version {cur_ver + 1}"
+            ):
+                tracked_version[aid] = cur_ver + 1
+                approved_by_human[aid] = False
+                continue
+            if to_state == "approved":
+                approved_by_human[aid] = True
+            elif to_state is not None:
+                approved_by_human[aid] = False
+        if artifacts is not None:
+            for aid, art in artifacts.items():
+                if art.get("state") == "approved":
+                    if approved_by_human.get(aid) is not True:
+                        raise SessionMigrationError("UNLOGGED_APPROVAL_STATE")
+                    if aid in tracked_version and "version" in art and art["version"] != tracked_version[aid]:
+                        raise SessionMigrationError("UNLOGGED_APPROVAL_STATE")
+    elif artifacts is not None:
+        if any(art.get("state") == "approved" for art in artifacts.values()):
             raise SessionMigrationError("UNLOGGED_APPROVAL_STATE")
+    # After verifying actor/log integrity, verify transitive upstream approval invariant.
+    if artifacts is not None:
+        for aid, art in artifacts.items():
+            if art.get("state") != "approved":
+                continue
+            seen = set()
+            stack = list(art.get("depends_on", ()))
+            while stack:
+                dep = stack.pop()
+                if dep in seen:
+                    continue
+                seen.add(dep)
+                dep_art = artifacts[dep]
+                if dep_art.get("state") != "approved":
+                    raise SessionMigrationError("UPSTREAM_NOT_APPROVED")
+                stack.extend(dep_art.get("depends_on", ()))
     if "intake_block_reasons" in gate:
         reasons = gate["intake_block_reasons"]
         if type(reasons) is not list or any(type(item) is not str for item in reasons):
@@ -1049,10 +1224,94 @@ def _check_clinical_lock_consistency(payload: Dict[str, Any]) -> None:
                 raise SessionMigrationError("CLINICAL_LOCK_INCONSISTENT")
 
 
+def _validate_scalar_bound(value: object, *, low: float, high: Optional[float], code: str) -> None:
+    if value is None:
+        return
+    if not _is_exact_number(value):
+        raise SessionIntegrityError(code)
+    num = float(value)
+    if not math.isfinite(num):
+        raise SessionIntegrityError("NON_FINITE_NUMBER")
+    if num < low or (high is not None and num > high):
+        raise SessionIntegrityError(code)
+
+
+def _validate_rigid_matrix_4x4(matrix: object) -> None:
+    if matrix is None:
+        return
+    if type(matrix) not in (list, tuple) or len(matrix) != 4:
+        raise SessionMigrationError("NON_RIGID_REGISTRATION_TRANSFORM")
+    clean_rows: List[List[float]] = []
+    for row in matrix:
+        if type(row) not in (list, tuple) or len(row) != 4:
+            raise SessionMigrationError("NON_RIGID_REGISTRATION_TRANSFORM")
+        clean_row: List[float] = []
+        for elem in row:
+            if not _is_exact_number(elem):
+                raise SessionMigrationError("NON_RIGID_REGISTRATION_TRANSFORM")
+            num = float(elem)
+            if not math.isfinite(num):
+                raise SessionIntegrityError("NON_FINITE_NUMBER")
+            clean_row.append(num)
+        clean_rows.append(clean_row)
+    from ivn.frames import FrameError, assert_rigid
+
+    try:
+        assert_rigid(clean_rows, tol=1e-9, name="transform_ios_to_cbct")
+    except FrameError:
+        raise SessionMigrationError("NON_RIGID_REGISTRATION_TRANSFORM") from None
+
+
+def _validate_registration_state(payload: Dict[str, Any]) -> None:
+    cad = payload.get("cad")
+    cad_dict = cad if type(cad) is dict else {}
+    if "registration_matrix_lps" in cad_dict:
+        _validate_rigid_matrix_4x4(cad_dict["registration_matrix_lps"])
+    if "registration_matrix_lps" in payload:
+        _validate_rigid_matrix_4x4(payload["registration_matrix_lps"])
+    for container in (payload, cad_dict):
+        for key, (low, high) in _REGISTRATION_SCALAR_BOUNDS.items():
+            if key in container:
+                _validate_scalar_bound(container[key], low=low, high=high, code="INVALID_REGISTRATION_METRIC")
+        if "registration_qc" in container and container["registration_qc"] is not None:
+            qc = container["registration_qc"]
+            if type(qc) is not dict:
+                raise SessionIntegrityError("INVALID_REGISTRATION_QC")
+            for key, (low, high) in _REGISTRATION_SCALAR_BOUNDS.items():
+                if key in qc:
+                    _validate_scalar_bound(qc[key], low=low, high=high, code="INVALID_REGISTRATION_METRIC")
+            if "failed_checks" in qc:
+                fc = qc["failed_checks"]
+                if type(fc) not in (list, tuple) or any(type(item) is not str for item in fc):
+                    raise SessionIntegrityError("INVALID_REGISTRATION_QC")
+
+
+def _validate_session_invariants(payload: Dict[str, Any], *, require_version: bool) -> None:
+    if require_version and "version" not in payload:
+        raise SessionMigrationError("MISSING_SCHEMA_VERSION")
+    if "version" in payload:
+        _validate_schema_version(payload["version"])
+    if "format" in payload and payload["format"] != SESSION_FORMAT:
+        raise SessionMigrationError("UNSUPPORTED_SESSION_FORMAT")
+    if "frame" in payload and payload["frame"] != "CBCT_LPS":
+        raise SessionMigrationError("UNSUPPORTED_COORDINATE_FRAME")
+    if "cad" in payload and "frame" not in payload:
+        raise SessionMigrationError("MISSING_FRAME_DECLARATION")
+    if "gate" in payload:
+        _validate_gate_structure(payload["gate"])
+    if "schema_migrations" in payload:
+        _validate_schema_migrations(payload["schema_migrations"])
+    _check_clinical_lock_consistency(payload)
+    _validate_registration_state(payload)
+
+
 def _assert_clinical_locks_preserved(before: Dict[str, Any], after: Dict[str, Any]) -> None:
     if "gate" in before:
         if "gate" not in after or after["gate"] != before["gate"]:
             raise SessionMigrationError("REVIEW_GRAPH_MUTATED_BY_MIGRATION")
+    for prov_key in ("bundle_manifest_sha256", "source_hashes", "provenance", "dcm_sha256_16", "registration_qc"):
+        if prov_key in before and after.get(prov_key) != before[prov_key]:
+            raise SessionMigrationError("PROVENANCE_MUTATED_BY_MIGRATION")
     before_cad = before.get("cad")
     after_cad = after.get("cad")
     if type(before_cad) is dict:
@@ -1061,6 +1320,9 @@ def _assert_clinical_locks_preserved(before: Dict[str, Any], after: Dict[str, An
         for flag_name in ("user_edited", "requires_doctor_confirmation"):
             if flag_name in before_cad and after_cad.get(flag_name) != before_cad[flag_name]:
                 raise SessionMigrationError("CLINICAL_LOCK_WEAKENED_BY_MIGRATION")
+        for cad_key in ("registration_matrix_lps", "registration_qc"):
+            if cad_key in before_cad and after_cad.get(cad_key) != before_cad[cad_key]:
+                raise SessionMigrationError("PROVENANCE_MUTATED_BY_MIGRATION")
 
 
 def migrate_session_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -1079,21 +1341,8 @@ def migrate_session_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
         raise SessionMigrationError("SESSION_PAYLOAD_MUST_BE_DICT")
 
     clean_before = _clone_strict_json(payload)
-    if "version" not in clean_before:
-        raise SessionMigrationError("MISSING_SCHEMA_VERSION")
-    src_version = _validate_schema_version(clean_before["version"])
-
-    if "format" in clean_before and clean_before["format"] != SESSION_FORMAT:
-        raise SessionMigrationError("UNSUPPORTED_SESSION_FORMAT")
-    if "frame" in clean_before and clean_before["frame"] != "CBCT_LPS":
-        raise SessionMigrationError("UNSUPPORTED_COORDINATE_FRAME")
-    if "cad" in clean_before and "frame" not in clean_before:
-        raise SessionMigrationError("MISSING_FRAME_DECLARATION")
-    if "gate" in clean_before:
-        _validate_gate_structure(clean_before["gate"])
-    if "schema_migrations" in clean_before:
-        _validate_schema_migrations(clean_before["schema_migrations"])
-    _check_clinical_lock_consistency(clean_before)
+    _validate_session_invariants(clean_before, require_version=True)
+    src_version = clean_before["version"]
     _validate_payload_zero_phi(clean_before)
 
     migrated = _clone_strict_json(clean_before)
@@ -1322,6 +1571,8 @@ def compute_session_recovery_diff(
 
     _validate_payload_zero_phi(base_raw)
     _validate_payload_zero_phi(auto_raw)
+    _validate_registration_state(base_raw)
+    _validate_registration_state(auto_raw)
 
     old_implants = _extract_implants(base_raw)
     new_implants = _extract_implants(auto_raw)
@@ -1357,6 +1608,18 @@ def compute_session_recovery_diff(
     guide_options_changed = _canonical_section_bytes(base_raw, _GUIDE_OPTION_KEYS) != _canonical_section_bytes(
         auto_raw, _GUIDE_OPTION_KEYS
     )
+    provenance_changed = _canonical_section_bytes(base_raw, _PROVENANCE_DIFF_KEYS) != _canonical_section_bytes(
+        auto_raw, _PROVENANCE_DIFF_KEYS
+    )
+    registration_changed = _canonical_section_bytes(
+        base_raw, _REGISTRATION_DIFF_KEYS
+    ) != _canonical_section_bytes(auto_raw, _REGISTRATION_DIFF_KEYS)
+    canal_changed = _canonical_section_bytes(base_raw, _CANAL_DIFF_KEYS) != _canonical_section_bytes(
+        auto_raw, _CANAL_DIFF_KEYS
+    )
+    review_lock_changed = _canonical_section_bytes(base_raw, _LOCK_DIFF_KEYS) != _canonical_section_bytes(
+        auto_raw, _LOCK_DIFF_KEYS
+    )
 
     parts: List[str] = []
     if added:
@@ -1379,11 +1642,19 @@ def compute_session_recovery_diff(
         parts.append("thay đổi sleeve hoặc bộ kit")
     if guide_options_changed:
         parts.append("thay đổi tùy chọn máng hướng dẫn")
+    if provenance_changed:
+        parts.append("thay đổi dữ liệu nguồn CBCT hoặc IOS")
+    if registration_changed:
+        parts.append("thay đổi ma trận đăng ký hoặc chỉ số RMS")
+    if canal_changed:
+        parts.append("thay đổi ống thần kinh")
+    if review_lock_changed:
+        parts.append("thay đổi trạng thái ReviewGraph hoặc khóa lâm sàng")
 
     if not parts:
         summary_vi = (
-            "Không phát hiện thay đổi hình học implant, bộ kit và sleeve hoặc "
-            "tùy chọn máng hướng dẫn so với bản đã lưu gần nhất."
+            "Không phát hiện thay đổi hình học implant, bộ kit và sleeve, tùy chọn máng hướng dẫn, "
+            "dữ liệu nguồn, đăng ký, ống thần kinh hoặc trạng thái duyệt so với bản đã lưu gần nhất."
         )
     else:
         summary_vi = f"Thay đổi chưa lưu: {'; '.join(parts)}."
@@ -1395,6 +1666,10 @@ def compute_session_recovery_diff(
         sleeve_or_kit_changed=sleeve_or_kit_changed,
         guide_options_changed=guide_options_changed,
         summary_vi=summary_vi,
+        provenance_changed=provenance_changed,
+        registration_changed=registration_changed,
+        canal_changed=canal_changed,
+        review_lock_changed=review_lock_changed,
     )
 
 
@@ -1481,6 +1756,7 @@ class SessionAutosaveManager:
             if not _is_exact_int(detached_payload["version"]) or detached_payload["version"] != payload_version:
                 raise SessionIntegrityError("PAYLOAD_VERSION_MISMATCH")
         _validate_payload_zero_phi(detached_payload)
+        _validate_session_invariants(detached_payload, require_version=False)
         return AutosaveSnapshot(
             slot_index=slot_index,
             path=path,
@@ -1618,6 +1894,7 @@ class SessionAutosaveManager:
         if len(payload_bytes) > self._max_payload_bytes:
             raise SessionSecurityError("PAYLOAD_TOO_LARGE")
         _validate_payload_zero_phi(cloned_payload)
+        _validate_session_invariants(cloned_payload, require_version=False)
 
         ts_str = _utc_now_iso() if saved_utc is None else _normalize_utc_str(saved_utc, label="saved_utc")
         payload_sha = _sha256_hex(payload_bytes)
