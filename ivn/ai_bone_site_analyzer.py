@@ -163,9 +163,27 @@ def _strict_fdi(code: Any, arch: str, name: str) -> int:
     return fdi
 
 
+def _reject_nested_bool(value: Any, name: str, *, _depth: int = 0) -> None:
+    if _depth > 16:
+        raise ValueError(f"{name}: nesting depth exceeded")
+    if isinstance(value, (bool, np.bool_)):
+        raise ValueError(f"{name}: bool values are not allowed")
+    if isinstance(value, np.ndarray):
+        if value.dtype == np.dtype(bool) or value.dtype.kind == "b":
+            raise ValueError(f"{name}: bool arrays are not allowed")
+        if value.dtype == object:
+            for item in value.ravel():
+                _reject_nested_bool(item, name, _depth=_depth + 1)
+        return
+    if isinstance(value, (list, tuple)):
+        for item in value:
+            _reject_nested_bool(item, name, _depth=_depth + 1)
+
+
 def _strict_vec3(value: Any, name: str) -> np.ndarray:
     if value is None or isinstance(value, (bool, np.bool_, str, bytes, bytearray, Mapping, set, frozenset)):
         raise ValueError(f"{name}: expected 3D finite real vector")
+    _reject_nested_bool(value, name)
     try:
         raw = np.asarray(value)
     except (TypeError, ValueError, OverflowError) as exc:
@@ -185,6 +203,7 @@ def _strict_vec3(value: Any, name: str) -> np.ndarray:
 def _strict_points_nx3(value: Any, name: str, *, min_points: int = 0) -> np.ndarray:
     if value is None or isinstance(value, (bool, np.bool_, str, bytes, bytearray, Mapping, set, frozenset)):
         raise ValueError(f"{name}: expected (N, 3) finite real point array")
+    _reject_nested_bool(value, name)
     try:
         raw = np.asarray(value)
     except (TypeError, ValueError, OverflowError) as exc:
@@ -234,8 +253,9 @@ def _validate_spacing(spacing: Any, name: str = "voxel_spacing_mm") -> Tuple[flo
 
 def _validate_voxel_affine(affine: Any, name: str = "affine_lps") -> Tuple[np.ndarray, np.ndarray]:
     """Validate 4x4 right-handed voxel-to-LPS affine and return ``(affine_copy, spacing_ijk)``."""
-    if affine is None or isinstance(affine, (bool, np.bool_, str, bytes, bytearray, Mapping)):
+    if affine is None or isinstance(affine, (bool, np.bool_, str, bytes, bytearray, Mapping, set, frozenset)):
         raise ValueError(f"{name}: expected 4x4 finite numeric matrix")
+    _reject_nested_bool(affine, name)
     try:
         raw = np.asarray(affine)
     except (TypeError, ValueError, OverflowError) as exc:
@@ -813,13 +833,19 @@ def _tooth_half_width_mm(
         return 0.5 * _strict_float(md_val, "mesial_distal_mm", allow_negative=False, allow_zero=False), True
     bounds_val = info.get("bounds_lps_mm")
     if bounds_val is not None:
+        if isinstance(bounds_val, (bool, np.bool_, str, bytes, bytearray, Mapping, set, frozenset)):
+            raise ValueError("bounds_lps_mm: expected shape (2, 3) finite real min/max corners")
+        _reject_nested_bool(bounds_val, "bounds_lps_mm")
         try:
             raw_b = np.asarray(bounds_val)
         except (TypeError, ValueError, OverflowError) as exc:
             raise ValueError("bounds_lps_mm: invalid bounds array") from exc
         if raw_b.dtype == np.dtype(bool) or raw_b.dtype.kind not in "iuf" or raw_b.shape != (2, 3):
             raise ValueError("bounds_lps_mm: expected shape (2, 3) finite real min/max corners")
-        b = np.array(raw_b, dtype=np.float64, copy=True)
+        try:
+            b = np.array(raw_b, dtype=np.float64, copy=True)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("bounds_lps_mm: float64 conversion failed") from exc
         if not np.all(np.isfinite(b)) or np.any(b[1] < b[0]):
             raise ValueError("bounds_lps_mm: min corner must be <= max corner and finite")
         ext = b[1] - b[0]
@@ -883,12 +909,23 @@ def detect_edentulous_sites(
         if info.get("buccal_lingual_mm") is not None:
             _strict_float(info["buccal_lingual_mm"], f"present_teeth[{fdi}].buccal_lingual_mm", allow_negative=False, allow_zero=False)
         if info.get("bounds_lps_mm") is not None:
-            raw_b = np.asarray(info["bounds_lps_mm"])
+            b_val = info["bounds_lps_mm"]
+            b_name = f"present_teeth[{fdi}].bounds_lps_mm"
+            if isinstance(b_val, (bool, np.bool_, str, bytes, bytearray, Mapping, set, frozenset)):
+                raise ValueError(f"{b_name}: expected shape (2, 3) finite numeric array")
+            _reject_nested_bool(b_val, b_name)
+            try:
+                raw_b = np.asarray(b_val)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError(f"{b_name}: invalid bounds array") from exc
             if raw_b.dtype == np.dtype(bool) or raw_b.dtype.kind not in "iuf" or raw_b.shape != (2, 3):
-                raise ValueError(f"present_teeth[{fdi}].bounds_lps_mm: expected shape (2, 3) finite numeric array")
-            b_arr = np.array(raw_b, dtype=np.float64, copy=True)
+                raise ValueError(f"{b_name}: expected shape (2, 3) finite numeric array")
+            try:
+                b_arr = np.array(raw_b, dtype=np.float64, copy=True)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError(f"{b_name}: float64 conversion failed") from exc
             if not np.all(np.isfinite(b_arr)) or np.any(b_arr[1] < b_arr[0]):
-                raise ValueError(f"present_teeth[{fdi}].bounds_lps_mm: invalid min/max bounds")
+                raise ValueError(f"{b_name}: invalid min/max bounds")
         parsed_teeth[fdi] = {"centroid": centroid, "raw": info}
 
     # Check pairwise duplicate tooth centroids.
@@ -1174,9 +1211,15 @@ def _compute_socket_profile(
     voxel_vol_mm3 = float(abs(np.linalg.det(linear)))
     volume_mm3 = float(coords_kji.shape[0]) * voxel_vol_mm3
 
+    grid_axes = [
+        _normalize3(linear[:, idx], f"affine_lps.axis_{idx}")
+        for idx in range(3)
+    ]
+    grid_sup = grid_axes[2]
+
     centroid = np.mean(pts_lps, axis=0)
     if pts_lps.shape[0] == 1:
-        axis = np.array([0.0, 0.0, 1.0 if arch == "upper" else -1.0], dtype=np.float64)
+        axis = grid_sup.copy() if arch == "upper" else -grid_sup.copy()
         sp_extent = float(np.sum(np.abs(linear.T @ axis)))
         return SocketProfile(
             label_id=int(label_id),
@@ -1212,21 +1255,41 @@ def _compute_socket_profile(
             oriented = True
 
     if not oriented:
+        # Resolve sign covariantly against affine image-lattice axes (zero world-axis fallback).
+        sup_dot = float(np.dot(axis, grid_sup))
         if arch == "upper":
-            if axis[2] < 0.0:
-                axis = -axis
-        elif arch == "lower":
-            if axis[2] > 0.0:
-                axis = -axis
-        else:
-            # Deterministic tie-break for fully symmetric phantoms without arch hint.
-            if abs(float(axis[2])) > 1e-6:
-                if axis[2] > 0.0:
+            if abs(sup_dot) > 1e-6:
+                if sup_dot < 0.0:
                     axis = -axis
             else:
-                lead = int(np.argmax(np.abs(axis)))
-                if axis[lead] < 0.0:
+                for g_ax in grid_axes:
+                    g_dot = float(np.dot(axis, g_ax))
+                    if abs(g_dot) > 1e-6:
+                        if g_dot < 0.0:
+                            axis = -axis
+                        break
+        elif arch == "lower":
+            if abs(sup_dot) > 1e-6:
+                if sup_dot > 0.0:
                     axis = -axis
+            else:
+                for g_ax in grid_axes:
+                    g_dot = float(np.dot(axis, g_ax))
+                    if abs(g_dot) > 1e-6:
+                        if g_dot > 0.0:
+                            axis = -axis
+                        break
+        else:
+            if abs(sup_dot) > 1e-6:
+                if sup_dot > 0.0:
+                    axis = -axis
+            else:
+                for g_ax in grid_axes:
+                    g_dot = float(np.dot(axis, g_ax))
+                    if abs(g_dot) > 1e-6:
+                        if g_dot < 0.0:
+                            axis = -axis
+                        break
 
     proj = centered @ axis
     t_min = float(np.min(proj))
@@ -1267,21 +1330,29 @@ def _excise_ios_mesh(
     ios_vertices_mm: np.ndarray,
     ios_faces: np.ndarray,
     ios_vertex_labels: np.ndarray,
-    ids_arr: np.ndarray,
+    unique_ids: Sequence[int],
 ) -> Tuple[np.ndarray, np.ndarray, int, int]:
     verts = _strict_points_nx3(ios_vertices_mm, "ios_vertices_mm", min_points=0)
+    if ios_faces is None or isinstance(ios_faces, (bool, np.bool_, str, bytes, bytearray, Mapping, set, frozenset)):
+        raise ValueError("ios_faces: expected shape (F, 3) integer triangle array (not bool)")
+    _reject_nested_bool(ios_faces, "ios_faces")
     if not isinstance(ios_faces, np.ndarray):
         try:
             ios_faces = np.asarray(ios_faces)
-        except (TypeError, ValueError) as exc:
+        except (TypeError, ValueError, OverflowError) as exc:
             raise ValueError("ios_faces: invalid array") from exc
     if ios_faces.ndim != 2 or ios_faces.shape[1] != 3 or ios_faces.dtype == np.dtype(bool) or ios_faces.dtype.kind not in "iu":
         raise ValueError("ios_faces: expected shape (F, 3) integer triangle array (not bool)")
 
+    if ios_vertex_labels is None or isinstance(
+        ios_vertex_labels, (bool, np.bool_, str, bytes, bytearray, Mapping, set, frozenset)
+    ):
+        raise ValueError("ios_vertex_labels: expected 1D integer label array (not bool)")
+    _reject_nested_bool(ios_vertex_labels, "ios_vertex_labels")
     if not isinstance(ios_vertex_labels, np.ndarray):
         try:
             ios_vertex_labels = np.asarray(ios_vertex_labels)
-        except (TypeError, ValueError) as exc:
+        except (TypeError, ValueError, OverflowError) as exc:
             raise ValueError("ios_vertex_labels: invalid array") from exc
     if ios_vertex_labels.ndim != 1 or ios_vertex_labels.shape[0] != verts.shape[0]:
         raise ValueError("ios_vertex_labels: must be 1D array matching len(ios_vertices_mm)")
@@ -1301,7 +1372,13 @@ def _excise_ios_mesh(
         empty_f.setflags(write=False)
         return empty_v, empty_f, 0, n_verts
 
-    remove_vert = np.isin(ios_vertex_labels, ids_arr)
+    lbl_max = int(np.iinfo(ios_vertex_labels.dtype).max)
+    valid_ids = [lid for lid in unique_ids if lid <= lbl_max]
+    if valid_ids:
+        ids_arr = np.asarray(valid_ids, dtype=ios_vertex_labels.dtype)
+        remove_vert = np.isin(ios_vertex_labels, ids_arr)
+    else:
+        remove_vert = np.zeros(n_verts, dtype=bool)
     touches_removed = np.any(remove_vert[ios_faces], axis=1)
 
     f_i64 = ios_faces.astype(np.int64, copy=False)
@@ -1310,7 +1387,7 @@ def _excise_ios_mesh(
     tri_v1 = verts[f_i64[:, 1]]
     tri_v2 = verts[f_i64[:, 2]]
     areas2 = np.linalg.norm(np.cross(tri_v1 - tri_v0, tri_v2 - tri_v0), axis=1)
-    non_degen = distinct_idx & (areas2 > 2e-12)
+    non_degen = distinct_idx & np.isfinite(areas2) & (areas2 > 2e-12)
 
     keep_face = (~touches_removed) & non_degen
     kept_faces = f_i64[keep_face]
@@ -1361,8 +1438,11 @@ def apply_virtual_extraction(
 
     unique_ids: List[int] = []
     seen_ids = set()
+    max_label_val = int(np.iinfo(vol.dtype).max)
     for idx, raw_id in enumerate(extract_label_ids):
         lid = _strict_int(raw_id, f"extract_label_ids[{idx}]", min_value=1)
+        if lid > max_label_val:
+            raise ValueError(f"extract_label_ids[{idx}]: label_id {lid} exceeds label_volume dtype range")
         if lid not in seen_ids:
             seen_ids.add(lid)
             unique_ids.append(lid)
@@ -1380,7 +1460,7 @@ def apply_virtual_extraction(
     if any_ios and not all_ios:
         raise ValueError("Provide all three of ios_vertices_mm, ios_faces, and ios_vertex_labels (or none)")
 
-    ids_arr = np.asarray(unique_ids, dtype=vol.dtype if np.all([i <= np.iinfo(vol.dtype).max for i in unique_ids]) else np.int64)
+    ids_arr = np.asarray(unique_ids, dtype=vol.dtype)
     # Build socket profiles first (fails closed if any requested label is absent).
     profiles = tuple(
         _compute_socket_profile(lid, vol == lid, aff, arch)
@@ -1402,7 +1482,7 @@ def apply_virtual_extraction(
             ios_vertices_mm,  # type: ignore[arg-type]
             ios_faces,  # type: ignore[arg-type]
             ios_vertex_labels,  # type: ignore[arg-type]
-            np.asarray(unique_ids, dtype=np.int64),
+            unique_ids,
         )
 
     return VirtualExtractionResult(
@@ -1463,10 +1543,14 @@ def _measure_wall_along_ray(
         )
         return max(0.0, s_out - s_in), False
 
-    # Void socket cavity inside bone mask: locate inner wall entry then outer wall exit.
-    entry_rel = np.flatnonzero(inside[:valid_end])
+    # Void socket cavity inside bone mask: locate inner wall entry within socket margin
+    # so a complete buccal dehiscence never jumps across air to distant bone (e.g., adjacent arch/zygoma).
+    max_entry_mm = fallback_inner_r_mm + max(2.0, 2.0 * float(np.max(spacing)))
+    valid_s = s_vals[:valid_end]
+    entry_rel = np.flatnonzero(inside[:valid_end] & (valid_s <= max_entry_mm + 1e-9))
     if entry_rel.size == 0:
-        return 0.0, oob_indices.size > 0
+        trunc_in_window = bool(oob_indices.size > 0 and float(valid_s[-1]) <= max_entry_mm + 1e-9)
+        return 0.0, trunc_in_window
     en_idx = int(entry_rel[0])
     s_in = _linear_crossing_pos(
         float(s_vals[en_idx - 1]), float(occ[en_idx - 1]),
@@ -1515,6 +1599,7 @@ def estimate_immediate_socket_engagement(
     max_probe = _strict_float(max_probe_mm, "max_probe_mm", allow_negative=False, allow_zero=False)
     step_req = _strict_float(probe_step_mm, "probe_step_mm", allow_negative=False, allow_zero=False)
 
+    label_id = _strict_int(socket_profile.label_id, "socket_profile.label_id", min_value=1)
     apical_tip = _strict_vec3(socket_profile.apical_tip_lps_mm, "socket_profile.apical_tip_lps_mm")
     axis = _normalize3(_strict_vec3(socket_profile.socket_axis_lps, "socket_profile.socket_axis_lps"), "socket_axis_lps")
     socket_depth = _strict_float(socket_profile.socket_depth_mm, "socket_profile.socket_depth_mm", allow_negative=False, allow_zero=False)
@@ -1610,9 +1695,10 @@ def estimate_immediate_socket_engagement(
     buccal_estimated = buccal_normal_lps is None
     if buccal_normal_lps is not None:
         b_raw = _strict_vec3(buccal_normal_lps, "buccal_normal_lps")
-        b_perp = b_raw - float(np.dot(b_raw, axis)) * axis
+        b_unit = _normalize3(b_raw, "buccal_normal_lps")
+        b_perp = b_unit - float(np.dot(b_unit, axis)) * axis
         b_norm = float(np.linalg.norm(b_perp))
-        if not math.isfinite(b_norm) or b_norm < 0.25 * float(np.linalg.norm(b_raw)):
+        if not math.isfinite(b_norm) or b_norm < 0.25:
             raise ValueError("buccal_normal_lps is nearly collinear with socket_axis_lps")
         b_hat = b_perp / b_norm
         buccal_plate, wall_oob = _measure_wall_along_ray(
@@ -1620,11 +1706,17 @@ def estimate_immediate_socket_engagement(
         )
         fov_truncated = fov_truncated or wall_oob
     else:
-        # Build orthonormal transverse basis around socket axis and take thinnest wall over 36 rays.
-        ref = np.array([1.0, 0.0, 0.0], dtype=np.float64) if abs(float(axis[0])) < 0.9 else np.array([0.0, 1.0, 0.0], dtype=np.float64)
+        # Build SE(3)-covariant orthonormal transverse basis from affine lattice axes (zero world-axis fallback)
+        # and take thinnest wall over 72 rays (5-deg spacing).
+        col_axes = [
+            _normalize3(aff[:3, idx], f"affine_lps.axis_{idx}")
+            for idx in range(3)
+        ]
+        ortho_scores = [abs(float(np.dot(axis, c_ax))) for c_ax in col_axes]
+        ref = col_axes[int(np.argmin(ortho_scores))]
         u_ax = _normalize3(np.cross(axis, ref), "socket_u")
         v_ax = _normalize3(np.cross(axis, u_ax), "socket_v")
-        angles = np.linspace(0.0, 2.0 * math.pi, 36, endpoint=False, dtype=np.float64)
+        angles = np.linspace(0.0, 2.0 * math.pi, 72, endpoint=False, dtype=np.float64)
         min_wall = float("inf")
         any_wall_oob = False
         for ang in angles:
@@ -1657,7 +1749,7 @@ def estimate_immediate_socket_engagement(
         warnings_vi.append("Mặt nạ xương chạm biên FOV trước khi kết thúc tia đo; cần bác sĩ kiểm tra trực tiếp.")
 
     return ImmediateSocketEngagement(
-        label_id=int(socket_profile.label_id),
+        label_id=label_id,
         apical_engagement_bone_mm=float(apical_engagement),
         buccal_plate_thickness_mm=float(buccal_plate),
         min_hazard_distance_mm=min_hazard_dist,
@@ -1776,7 +1868,7 @@ def analyze_site_bone_profile(
     occlusal_normal_lps: Sequence[float],
     bone_mask: Optional[np.ndarray] = None,
     hazard_points_lps: Optional[np.ndarray] = None,
-    hu_calibrated: bool = True,
+    hu_calibrated: bool = False,
     *,
     bone_threshold_hu: float = _DEFAULT_BONE_THRESHOLD_HU,
     cortical_threshold_hu: float = _DEFAULT_CORTICAL_THRESHOLD_HU,
@@ -1829,8 +1921,14 @@ def analyze_site_bone_profile(
     if not calibrated:
         warnings_vi.append(
             "CBCT chưa hiệu chuẩn thang Hounsfield (HU): KHÔNG được phân loại mật độ xương Misch D1–D4 "
-            "định lượng từ giá trị xám thô; cần bác sĩ đánh giá trực tiếp trên phim."
+            "định lượng từ giá trị xám thô và đã ẩn các chỉ số HU/bề dày vỏ theo ngưỡng HU; "
+            "cần bác sĩ đánh giá trực tiếp trên phim."
         )
+        if mask is None:
+            warnings_vi.append(
+                "Không có mặt nạ xương (bone_mask) khi CBCT chưa hiệu chuẩn: chiều cao và bề rộng "
+                "sống hàm chỉ ước lượng theo ngưỡng xám thô; cần bác sĩ xác nhận trực tiếp."
+            )
 
     # 1. Vertical ridge axis: locate crest and available bone height.
     v_span = cor_search + max_depth
@@ -1866,8 +1964,7 @@ def analyze_site_bone_profile(
         )
     else:
         h_crest = float(h_vals[c_idx])
-        if c_idx == 0:
-            fov_truncated = True
+        fov_truncated = True
 
     # Follow contiguous bone segment from crest apically.
     end_idx = c_idx
@@ -1980,17 +2077,26 @@ def analyze_site_bone_profile(
         u_mid = 0.5 * (u_lin + u_buc)
         valid_lo = max(0, l_idx - 1)
         valid_hi = min(len(u_vals), r_idx + 2)
-        b_cort = _measure_cortical_from_boundary(
-            u_vals, hu_bl, valid_lo, valid_hi, u_buc, u_mid, cort_thr, from_buccal=True
-        )
-        l_cort = _measure_cortical_from_boundary(
-            u_vals, hu_bl, valid_lo, valid_hi, u_lin, u_mid, cort_thr, from_buccal=False
-        )
+        if calibrated:
+            b_cort: Optional[float] = float(
+                _measure_cortical_from_boundary(
+                    u_vals, hu_bl, valid_lo, valid_hi, u_buc, u_mid, cort_thr, from_buccal=True
+                )
+            )
+            l_cort: Optional[float] = float(
+                _measure_cortical_from_boundary(
+                    u_vals, hu_bl, valid_lo, valid_hi, u_lin, u_mid, cort_thr, from_buccal=False
+                )
+            )
+            slice_bounds[depth_mm] = (u_lin, u_buc, l_cort, b_cort)
+        else:
+            b_cort = None
+            l_cort = None
+            slice_bounds[depth_mm] = (u_lin, u_buc, 0.0, 0.0)
 
         ridge_widths[key] = float(width_mm)
-        buccal_cort_by_d[key] = float(b_cort)
-        lingual_cort_by_d[key] = float(l_cort)
-        slice_bounds[depth_mm] = (u_lin, u_buc, l_cort, b_cort)
+        buccal_cort_by_d[key] = b_cort
+        lingual_cort_by_d[key] = l_cort
 
     # Primary cortical plate summary: prefer 3 mm subcrestal, else shallowest valid depth.
     primary_depth: Optional[float] = None
@@ -2010,81 +2116,85 @@ def analyze_site_bone_profile(
             "Sống hàm quá thấp (< 1 mm) hoặc không liên tục; không đo được bề rộng tại các mức 1/3/5/8 mm."
         )
 
-    # 3. Trabecular core HU statistics (strictly interior to cortical walls when present).
-    trab_samples: List[np.ndarray] = []
-    margin_in = 1.0 * float(np.min(spacing))
-    valid_depths = [d for d in sorted(slice_bounds) if d <= available_height + 1e-6 or not hazard_limited]
-    if not valid_depths and total_height > 0.0:
-        valid_depths = [0.5 * total_height]
+    # 3. Trabecular core HU statistics (strictly withheld when hu_calibrated=False).
+    hu_mean: Optional[float] = None
+    hu_median: Optional[float] = None
+    hu_p10: Optional[float] = None
+    hu_p90: Optional[float] = None
+    n_samples = 0
 
-    t_offsets = np.array([-1.0, 0.0, 1.0], dtype=np.float64)
-    for d_val in valid_depths:
-        if d_val in slice_bounds:
-            u_lin, u_buc, l_cort, b_cort = slice_bounds[d_val]
-        else:
-            # Thin ridge fallback (< 1 mm height): probe around midpoint directly.
-            anchor_fb = crest_lps + d_val * apical_dir
-            v_fb, in_fb = _trilinear_sample_with_oob(vol, aff, anchor_fb[None, :])
-            if bool(in_fb[0]):
-                if mask is not None:
-                    m_fb, m_in_fb = _trilinear_sample_with_oob(mask, aff, anchor_fb[None, :], is_bool_mask=True)
-                    if bool(m_in_fb[0]) and float(m_fb[0]) >= 0.5:
+    if calibrated:
+        trab_samples: List[np.ndarray] = []
+        margin_in = 1.0 * float(np.min(spacing))
+        valid_depths = [d for d in sorted(slice_bounds) if d <= available_height + 1e-6 or not hazard_limited]
+        if not valid_depths:
+            safe_height = available_height if hazard_limited else total_height
+            if safe_height > 0.0:
+                valid_depths = [0.5 * safe_height]
+
+        t_offsets = np.array([-1.0, 0.0, 1.0], dtype=np.float64)
+        for d_val in valid_depths:
+            if d_val in slice_bounds:
+                u_lin, u_buc, l_cort, b_cort = slice_bounds[d_val]
+            else:
+                # Thin ridge fallback (< 1 mm safe height): probe around midpoint strictly inside safe bone.
+                anchor_fb = crest_lps + d_val * apical_dir
+                v_fb, in_fb = _trilinear_sample_with_oob(vol, aff, anchor_fb[None, :])
+                if bool(in_fb[0]):
+                    if mask is not None:
+                        m_fb, m_in_fb = _trilinear_sample_with_oob(mask, aff, anchor_fb[None, :], is_bool_mask=True)
+                        if bool(m_in_fb[0]) and float(m_fb[0]) >= 0.5:
+                            trab_samples.append(v_fb)
+                    elif float(v_fb[0]) >= bone_thr:
                         trab_samples.append(v_fb)
-                elif float(v_fb[0]) >= bone_thr:
-                    trab_samples.append(v_fb)
-            continue
+                continue
 
-        width = u_buc - u_lin
-        if width <= 1e-6:
-            continue
-        inner_lo = u_lin + l_cort
-        inner_hi = u_buc - b_cort
-        inner_w = inner_hi - inner_lo
-        has_detected_cortex = (l_cort > 1e-6) or (b_cort > 1e-6)
-        if has_detected_cortex and inner_w > 0.25:
-            pad = min(margin_in, 0.25 * inner_w)
-            sample_lo = inner_lo + pad
-            sample_hi = inner_hi - pad
+            width = u_buc - u_lin
+            if width <= 1e-6:
+                continue
+            inner_lo = u_lin + l_cort
+            inner_hi = u_buc - b_cort
+            inner_w = inner_hi - inner_lo
+            has_detected_cortex = (l_cort > 1e-6) or (b_cort > 1e-6)
+            if has_detected_cortex and inner_w > 0.25:
+                pad = min(margin_in, 0.25 * inner_w)
+                sample_lo = inner_lo + pad
+                sample_hi = inner_hi - pad
+            else:
+                # Uniform dense cortical bone (D1/D2) or sub-threshold outer shell (D4):
+                # sample strictly central 35% core to avoid peripheral cortical bleed.
+                sample_lo = u_lin + 0.325 * width
+                sample_hi = u_buc - 0.325 * width
+
+            n_u = max(3, int(math.ceil((sample_hi - sample_lo) / max(0.25, w_step))) + 1)
+            n_u = min(65, n_u)
+            u_core = np.linspace(sample_lo, sample_hi, n_u, dtype=np.float64)
+            anchor = crest_lps + d_val * apical_dir
+            grid_pts = (
+                anchor[None, None, :]
+                + t_offsets[:, None, None] * t_hat[None, None, :]
+                + u_core[None, :, None] * b_hat[None, None, :]
+            )
+            g_hu, g_in = _trilinear_sample_with_oob(vol, aff, grid_pts)
+            if mask is not None:
+                g_occ, g_m_in = _trilinear_sample_with_oob(mask, aff, grid_pts, is_bool_mask=True)
+                keep = g_in & g_m_in & (g_occ >= 0.5)
+            else:
+                keep = g_in & (g_hu >= bone_thr)
+            if np.any(keep):
+                trab_samples.append(g_hu[keep])
+
+        if trab_samples:
+            all_hu = np.concatenate(trab_samples)
+            hu_mean = float(np.mean(all_hu))
+            hu_median = float(np.median(all_hu))
+            hu_p10 = float(np.percentile(all_hu, 10.0))
+            hu_p90 = float(np.percentile(all_hu, 90.0))
+            n_samples = int(all_hu.size)
+            if (hu_p90 - hu_p10) > 400.0:
+                warnings_vi.append("Vùng xương xốp không đồng nhất (P90 - P10 > 400 HU); cần bác sĩ đánh giá thêm.")
         else:
-            # Uniform dense cortical bone (D1/D2) or sub-threshold outer shell (D4):
-            # sample strictly central 35% core to avoid peripheral cortical bleed.
-            sample_lo = u_lin + 0.325 * width
-            sample_hi = u_buc - 0.325 * width
-
-        n_u = max(3, int(math.ceil((sample_hi - sample_lo) / max(0.25, w_step))) + 1)
-        n_u = min(65, n_u)
-        u_core = np.linspace(sample_lo, sample_hi, n_u, dtype=np.float64)
-        anchor = crest_lps + d_val * apical_dir
-        grid_pts = (
-            anchor[None, None, :]
-            + t_offsets[:, None, None] * t_hat[None, None, :]
-            + u_core[None, :, None] * b_hat[None, None, :]
-        )
-        g_hu, g_in = _trilinear_sample_with_oob(vol, aff, grid_pts)
-        if mask is not None:
-            g_occ, g_m_in = _trilinear_sample_with_oob(mask, aff, grid_pts, is_bool_mask=True)
-            keep = g_in & g_m_in & (g_occ >= 0.5)
-        else:
-            keep = g_in & (g_hu >= bone_thr)
-        if np.any(keep):
-            trab_samples.append(g_hu[keep])
-
-    if trab_samples:
-        all_hu = np.concatenate(trab_samples)
-        hu_mean = float(np.mean(all_hu))
-        hu_median = float(np.median(all_hu))
-        hu_p10 = float(np.percentile(all_hu, 10.0))
-        hu_p90 = float(np.percentile(all_hu, 90.0))
-        n_samples = int(all_hu.size)
-        if calibrated and (hu_p90 - hu_p10) > 400.0:
-            warnings_vi.append("Vùng xương xốp không đồng nhất (P90 - P10 > 400 HU); cần bác sĩ đánh giá thêm.")
-    else:
-        hu_mean = None
-        hu_median = None
-        hu_p10 = None
-        hu_p90 = None
-        n_samples = 0
-        warnings_vi.append("Không lấy đủ mẫu vùng xương xốp bên trong sống hàm.")
+            warnings_vi.append("Không lấy đủ mẫu vùng xương xốp bên trong sống hàm.")
 
     misch_class = _classify_misch(hu_mean, calibrated)
 

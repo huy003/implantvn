@@ -14,6 +14,7 @@ import math
 from pathlib import Path
 import re
 from typing import Dict, List, Optional, Tuple
+import warnings
 
 import numpy as np
 import pytest
@@ -33,6 +34,18 @@ from ivn.ai_bone_site_analyzer import (
     detect_edentulous_sites,
     estimate_immediate_socket_engagement,
 )
+
+
+def _rot_axis_angle(axis: Tuple[float, float, float], deg: float) -> np.ndarray:
+    u = np.asarray(axis, dtype=np.float64)
+    u = u / float(np.linalg.norm(u))
+    th = math.radians(deg)
+    k = np.array([
+        [0.0, -u[2], u[1]],
+        [u[2], 0.0, -u[0]],
+        [-u[1], u[0], 0.0],
+    ], dtype=np.float64)
+    return np.eye(3, dtype=np.float64) + math.sin(th) * k + (1.0 - math.cos(th)) * (k @ k)
 
 
 def _random_rotation_so3(seed: int) -> np.ndarray:
@@ -737,9 +750,40 @@ def test_analyze_site_bone_profile_uncalibrated_cbct_never_classifies_misch(trab
     )
     assert prof.hu_calibrated is False
     assert prof.misch_class == NON_CALIBRATED_MISCH_CLASS
+    assert prof.trabecular_hu_mean is None
+    assert prof.trabecular_hu_median is None
+    assert prof.trabecular_hu_p10 is None
+    assert prof.trabecular_hu_p90 is None
+    assert prof.trabecular_sample_count == 0
+    assert prof.buccal_cortical_thickness_mm is None
+    assert prof.lingual_cortical_thickness_mm is None
+    assert all(v is None for v in prof.buccal_cortical_by_depth_mm.values())
+    assert all(v is None for v in prof.lingual_cortical_by_depth_mm.values())
     assert any("chưa hiệu chuẩn" in w for w in prof.warnings_vi)
     assert any("Misch D1–D4" in w for w in prof.warnings_vi)
     _assert_json_clean(prof.to_dict())
+
+    # Omitting hu_calibrated must default fail-closed to False (never claim Misch D1-D4).
+    prof_default = analyze_site_bone_profile(
+        vol, aff, (0.0, 0.0, 22.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0),
+        bone_mask=mask,
+    )
+    assert prof_default.hu_calibrated is False
+    assert prof_default.misch_class == NON_CALIBRATED_MISCH_CLASS
+    assert prof_default.trabecular_hu_mean is None
+    assert prof_default.buccal_cortical_thickness_mm is None
+    assert prof_default.lingual_cortical_thickness_mm is None
+    _assert_json_clean(prof_default.to_dict())
+
+    # Uncalibrated CBCT without bone_mask must also warn that morphology uses raw grayscale threshold.
+    if trab_hu > 150.0:
+        prof_nomask = analyze_site_bone_profile(
+            vol, aff, (0.0, 0.0, 22.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0),
+            bone_mask=None, hu_calibrated=False,
+        )
+        assert prof_nomask.misch_class == NON_CALIBRATED_MISCH_CLASS
+        assert prof_nomask.trabecular_hu_mean is None
+        assert any("bone_mask" in w for w in prof_nomask.warnings_vi)
 
 
 def test_analyze_site_bone_profile_hazard_margin_taper_and_se3() -> None:
@@ -862,29 +906,336 @@ def test_analyze_site_bone_profile_low_hu_d4_with_mask_and_fail_closed() -> None
 
 
 # =============================================================================
-# 4. Static Safety & Python 3.9 AST Compliance Checks
+# 4. Adversarial SE(3) 180-deg Flips, Safety Edge Cases & Static Hygiene Checks
 # =============================================================================
 
 
-def test_module_py39_ast_and_hygiene() -> None:
-    mod_path = Path(__file__).resolve().parents[1] / "ivn" / "ai_bone_site_analyzer.py"
-    source = mod_path.read_text(encoding="utf-8")
-    tree = ast.parse(source, filename=str(mod_path), feature_version=(3, 9))
+@pytest.mark.parametrize("arch", ["upper", "lower"])
+@pytest.mark.parametrize("flip_axis", [(1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)])
+def test_detect_edentulous_sites_180_flip_and_large_translation(
+    arch: str,
+    flip_axis: Tuple[float, float, float],
+) -> None:
+    pos, curve = _build_horseshoe_arch_positions(arch)
+    drop = (16, 21, 22, 18, 28) if arch == "upper" else (46, 31, 32, 48, 38)
+    present = {fdi: {"centroid_lps_mm": pt, "mesial_distal_mm": 5.0} for fdi, pt in pos.items() if fdi not in drop}
+    rot = _rot_axis_angle(flip_axis, 180.0)
+    trans = np.array([1.0e5, -2.0e5, 3.0e5], dtype=np.float64)
+    present_rt = _transform_teeth(present, rot, trans)
+    curve_rt = (curve @ rot.T) + trans[None, :]
 
-    forbidden_imports = {"urllib", "http", "socket", "requests", "httpx", "subprocess", "ftplib", "smtplib"}
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                assert alias.name.split(".")[0] not in forbidden_imports
-        elif isinstance(node, ast.ImportFrom) and node.module:
-            assert node.module.split(".")[0] not in forbidden_imports
-        elif isinstance(node, ast.ExceptHandler):
-            # Zero bare except and zero broad `except Exception: pass`.
-            assert node.type is not None
-            if (
-                isinstance(node.type, ast.Name)
-                and node.type.id in ("Exception", "BaseException")
-                and len(node.body) == 1
-                and isinstance(node.body[0], ast.Pass)
-            ):
-                pytest.fail("Broad except ...: pass detected")
+    ref = detect_edentulous_sites(present, arch=arch, arch_curve_lps_mm=curve)
+    moved = detect_edentulous_sites(present_rt, arch=arch, arch_curve_lps_mm=curve_rt)
+    assert len(ref) == len(moved) >= 3
+    for sr, sm in zip(ref, moved):
+        assert sr.site_id == sm.site_id
+        assert sr.missing_fdi == sm.missing_fdi
+        assert sr.site_kind == sm.site_kind
+        assert np.allclose(rot @ np.asarray(sr.center_lps_mm) + trans, np.asarray(sm.center_lps_mm), atol=1e-7)
+        assert np.allclose(rot @ np.asarray(sr.arch_tangent_lps), np.asarray(sm.arch_tangent_lps), atol=1e-8)
+        assert np.allclose(rot @ np.asarray(sr.buccal_normal_lps), np.asarray(sm.buccal_normal_lps), atol=1e-8)
+        assert np.allclose(rot @ np.asarray(sr.occlusal_normal_lps), np.asarray(sm.occlusal_normal_lps), atol=1e-8)
+
+    # Full-arch edentulous site under 180-deg flip.
+    full_ref = detect_edentulous_sites({}, arch=arch, arch_curve_lps_mm=curve)[0]
+    full_mov = detect_edentulous_sites({}, arch=arch, arch_curve_lps_mm=curve_rt)[0]
+    assert np.allclose(rot @ np.asarray(full_ref.center_lps_mm) + trans, np.asarray(full_mov.center_lps_mm), atol=1e-7)
+    assert np.allclose(rot @ np.asarray(full_ref.occlusal_normal_lps), np.asarray(full_mov.occlusal_normal_lps), atol=1e-8)
+
+
+@pytest.mark.parametrize("arch", ["upper", "lower", None])
+@pytest.mark.parametrize("rot_case", ["so3_17", "flip_180x", "flip_180y", "rot_90z"])
+def test_virtual_extraction_symmetric_and_single_voxel_se3_equivariance(
+    arch: Optional[str],
+    rot_case: str,
+) -> None:
+    if rot_case == "so3_17":
+        rot = _random_rotation_so3(17)
+    elif rot_case == "flip_180x":
+        rot = _rot_axis_angle((1.0, 0.0, 0.0), 180.0)
+    elif rot_case == "flip_180y":
+        rot = _rot_axis_angle((0.0, 1.0, 0.0), 180.0)
+    else:
+        rot = _rot_axis_angle((0.0, 0.0, 1.0), 90.0)
+    trans = np.array([250.0, -410.0, 180.0], dtype=np.float64)
+    aff_ref = np.diag([0.4, 0.5, 0.8, 1.0]).astype(np.float64)
+    aff_rt = _make_rigid(rot, trans) @ aff_ref
+
+    # Symmetric untapered Z prism (zero radial taper -> tests covariant tie-break, zero world-axis fallback).
+    vol_z = np.zeros((40, 30, 30), dtype=np.int32)
+    vol_z[10:30, 12:18, 12:18] = 11
+    sp_ref = apply_virtual_extraction(vol_z, [11], affine_lps=aff_ref, arch=arch).socket_profiles[0]
+    sp_rt = apply_virtual_extraction(vol_z, [11], affine_lps=aff_rt, arch=arch).socket_profiles[0]
+    assert np.allclose(rot @ np.asarray(sp_ref.socket_axis_lps), np.asarray(sp_rt.socket_axis_lps), atol=1e-9)
+    assert np.allclose(rot @ np.asarray(sp_ref.apical_tip_lps_mm) + trans, np.asarray(sp_rt.apical_tip_lps_mm), atol=1e-9)
+    assert math.isclose(sp_ref.socket_depth_mm, sp_rt.socket_depth_mm, abs_tol=1e-9)
+
+    # Symmetric untapered Y prism (orthogonal to superior lattice axis).
+    vol_y = np.zeros((30, 40, 30), dtype=np.int32)
+    vol_y[12:18, 10:30, 12:18] = 11
+    spy_ref = apply_virtual_extraction(vol_y, [11], affine_lps=aff_ref, arch=arch).socket_profiles[0]
+    spy_rt = apply_virtual_extraction(vol_y, [11], affine_lps=aff_rt, arch=arch).socket_profiles[0]
+    assert np.allclose(rot @ np.asarray(spy_ref.socket_axis_lps), np.asarray(spy_rt.socket_axis_lps), atol=1e-9)
+    assert np.allclose(rot @ np.asarray(spy_ref.apical_tip_lps_mm) + trans, np.asarray(spy_rt.apical_tip_lps_mm), atol=1e-9)
+
+    # Single-voxel tooth.
+    vol_1 = np.zeros((8, 8, 8), dtype=np.int32)
+    vol_1[4, 4, 4] = 11
+    sp1_ref = apply_virtual_extraction(vol_1, [11], affine_lps=aff_ref, arch=arch).socket_profiles[0]
+    sp1_rt = apply_virtual_extraction(vol_1, [11], affine_lps=aff_rt, arch=arch).socket_profiles[0]
+    assert np.allclose(rot @ np.asarray(sp1_ref.socket_axis_lps), np.asarray(sp1_rt.socket_axis_lps), atol=1e-9)
+
+
+def test_immediate_socket_se3_narrow_notch_dehiscence_and_thresholds() -> None:
+    nk, nj, ni = 48, 80, 48
+    aff = np.diag([0.5, 0.5, 0.5, 1.0]).astype(np.float64)
+    aff[:3, 3] = np.array([-12.0, -12.0, 0.0], dtype=np.float64)
+    zs = np.arange(nk, dtype=np.float64) * 0.5
+    ys = -12.0 + np.arange(nj, dtype=np.float64) * 0.5
+    xs = -12.0 + np.arange(ni, dtype=np.float64) * 0.5
+    Z, Y, X = np.meshgrid(zs, ys, xs, indexing="ij")
+
+    sp = SocketProfile(11, (0.0, 0.0, 12.0), (0.0, 0.0, -1.0), 8.0, 4.0, (0.0, 0.0, 8.0), 100.0)
+    cavity = (Z > 8.0) & (Z <= 16.0) & ((X ** 2 + Y ** 2) < 2.0 ** 2)
+    ang = np.arctan2(Y, X)
+    thin_sector = np.abs(ang) < math.radians(6.0)
+    r = np.sqrt(X ** 2 + Y ** 2)
+    outer_r = np.where(thin_sector, 2.75, 5.0)
+    bone_notch = (Z >= 2.0) & (Z <= 16.0) & (r <= outer_r) & (~cavity)
+
+    eng_ref = estimate_immediate_socket_engagement(bone_notch, sp, aff)
+    assert eng_ref.buccal_direction_estimated is True
+    assert eng_ref.thin_buccal_plate is True
+    assert eng_ref.immediate_implant_risk is True
+
+    # Strict SE(3) invariance for buccal_normal_lps=None across arbitrary SO(3) & 180-deg flips.
+    rotations = [
+        _random_rotation_so3(101),
+        _random_rotation_so3(202),
+        _rot_axis_angle((1.0, 0.0, 0.0), 180.0),
+        _rot_axis_angle((0.0, 1.0, 0.0), 180.0),
+        _rot_axis_angle((0.0, 0.0, 1.0), 180.0),
+    ]
+    for rot in rotations:
+        trans = np.array([-333.2, 512.7, -91.4], dtype=np.float64)
+        aff_rt = _make_rigid(rot, trans) @ aff
+        sp_rt = SocketProfile(
+            label_id=11,
+            socket_centroid_lps_mm=tuple((rot @ np.asarray(sp.socket_centroid_lps_mm) + trans).tolist()),
+            socket_axis_lps=tuple((rot @ np.asarray(sp.socket_axis_lps)).tolist()),
+            socket_depth_mm=sp.socket_depth_mm,
+            crestal_width_mm=sp.crestal_width_mm,
+            apical_tip_lps_mm=tuple((rot @ np.asarray(sp.apical_tip_lps_mm) + trans).tolist()),
+            volume_mm3=sp.volume_mm3,
+        )
+        eng_rt = estimate_immediate_socket_engagement(bone_notch, sp_rt, aff_rt)
+        assert math.isclose(eng_rt.buccal_plate_thickness_mm, eng_ref.buccal_plate_thickness_mm, abs_tol=1e-9)
+        assert math.isclose(eng_rt.apical_engagement_bone_mm, eng_ref.apical_engagement_bone_mm, abs_tol=1e-9)
+
+    # Buccal dehiscence with distant bone (adjacent arch/zygoma 10 mm away) must NOT report intact wall.
+    bone_deh_far = (Z >= 2.0) & (Z <= 16.0) & (np.abs(X) <= 6.0) & (Y >= -5.0) & (Y <= 1.5) & (~cavity)
+    bone_deh_far |= (Z >= 2.0) & (Z <= 16.0) & (np.abs(X) <= 6.0) & (Y >= 12.0) & (Y <= 20.0)
+    eng_deh_far = estimate_immediate_socket_engagement(bone_deh_far, sp, aff, buccal_normal_lps=(0.0, 1.0, 0.0))
+    assert eng_deh_far.buccal_plate_thickness_mm == 0.0
+    assert eng_deh_far.thin_buccal_plate is True
+    assert eng_deh_far.immediate_implant_risk is True
+    assert eng_deh_far.fov_truncated is False
+
+    # Exact < 3.0 mm and < 1.5 mm threshold checks (strict inequality).
+    bone_solid = (Z >= 5.0) & (Z <= 16.0) & (np.abs(X) <= 6.0) & (Y >= -5.0) & (Y <= 3.5)
+    # Apical z=5.0..8.0 (boundary at z=4.75 -> 3.25 mm safe); buccal y=2.0..3.5 (boundary at y=3.75 -> 1.75 mm safe).
+    eng_ok = estimate_immediate_socket_engagement(bone_solid, sp, aff, buccal_normal_lps=(0.0, 1.0, 0.0))
+    assert not eng_ok.insufficient_apical_engagement
+    assert not eng_ok.thin_buccal_plate
+    assert not eng_ok.immediate_implant_risk
+    eng_strict_ap = estimate_immediate_socket_engagement(
+        bone_solid, sp, aff, buccal_normal_lps=(0.0, 1.0, 0.0),
+        min_apical_engagement_mm=eng_ok.apical_engagement_bone_mm,
+        min_buccal_plate_mm=eng_ok.buccal_plate_thickness_mm,
+    )
+    assert not eng_strict_ap.insufficient_apical_engagement
+    assert not eng_strict_ap.thin_buccal_plate
+    eng_strict_risk = estimate_immediate_socket_engagement(
+        bone_solid, sp, aff, buccal_normal_lps=(0.0, 1.0, 0.0),
+        min_apical_engagement_mm=eng_ok.apical_engagement_bone_mm + 0.01,
+        min_buccal_plate_mm=eng_ok.buccal_plate_thickness_mm + 0.01,
+    )
+    assert eng_strict_risk.insufficient_apical_engagement
+    assert eng_strict_risk.thin_buccal_plate
+    assert eng_strict_risk.immediate_implant_risk
+
+    # Zero buccal normal must raise ValueError cleanly with zero RuntimeWarning.
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with pytest.raises(ValueError):
+            estimate_immediate_socket_engagement(bone_notch, sp, aff, buccal_normal_lps=(0.0, 0.0, 0.0))
+    assert not caught
+
+    # Invalid SocketProfile.label_id fails closed.
+    bad_sp = SocketProfile(0, sp.socket_centroid_lps_mm, sp.socket_axis_lps, sp.socket_depth_mm, sp.crestal_width_mm, sp.apical_tip_lps_mm, sp.volume_mm3)
+    with pytest.raises(ValueError):
+        estimate_immediate_socket_engagement(bone_notch, bad_sp, aff, buccal_normal_lps=(0.0, 1.0, 0.0))
+
+
+def test_virtual_extraction_collinear_ios_uint64_and_nested_bool_guards() -> None:
+    # uint64 volume with label > int64.max and int32 IOS labels must succeed without OverflowError.
+    big_lid = (1 << 63) + 7
+    vol_u64 = np.zeros((10, 10, 10), dtype=np.uint64)
+    vol_u64[2:6, 4:6, 4:6] = np.uint64(big_lid)
+    vol_u64.setflags(write=False)  # read-only input volume
+
+    verts = np.array([
+        [0.0, 0.0, 0.0],
+        [2.0, 0.0, 0.0],
+        [1.0, 2.0, 0.0],
+        [1.0, 0.0, 0.0],  # collinear with (0,1)
+        [3.0, 3.0, 0.0],  # orphan
+    ], dtype=np.float64)
+    faces = np.array([
+        [0, 1, 2],  # valid
+        [0, 3, 1],  # zero-area collinear with 3 distinct indices -> remove
+    ], dtype=np.int32)
+    vlabels = np.array([12, 12, 12, 12, 12], dtype=np.int32)
+
+    res = apply_virtual_extraction(
+        vol_u64, [big_lid],
+        ios_vertices_mm=verts, ios_faces=faces, ios_vertex_labels=vlabels,
+        voxel_spacing_mm=(0.5, 0.5, 0.5),
+    )
+    assert res.cleaned_labels.dtype == np.uint64
+    assert np.count_nonzero(res.cleaned_labels == np.uint64(big_lid)) == 0
+    assert res.cleaned_ios_faces is not None and res.cleaned_ios_faces.shape == (1, 3)
+    assert res.cleaned_ios_vertices_mm is not None and res.cleaned_ios_vertices_mm.shape == (3, 3)
+    assert res.removed_ios_face_count == 1
+    assert res.removed_ios_vertex_count == 2
+    assert len(np.unique(res.cleaned_ios_faces)) == len(res.cleaned_ios_vertices_mm)
+
+    # Huge label ID on uint8 volume raises ValueError (never OverflowError).
+    vol_u8 = np.zeros((5, 5, 5), dtype=np.uint8)
+    vol_u8[2, 2, 2] = 1
+    with pytest.raises(ValueError):
+        apply_virtual_extraction(vol_u8, [10 ** 25])
+
+    # Nested Python bool bypasses must all fail closed with ValueError.
+    with pytest.raises(ValueError):
+        apply_virtual_extraction(
+            vol_u8, [1],
+            affine_lps=[[True, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]],  # type: ignore[arg-type]
+        )
+    with pytest.raises(ValueError):
+        apply_virtual_extraction(
+            vol_u8, [1],
+            ios_vertices_mm=[[0, 0, 0], [1, 0, 0], [0, 1, 0]],  # type: ignore[arg-type]
+            ios_faces=[[False, True, 2]],  # type: ignore[arg-type]
+            ios_vertex_labels=[2, 2, 2],  # type: ignore[arg-type]
+        )
+    with pytest.raises(ValueError):
+        apply_virtual_extraction(
+            vol_u8, [1],
+            ios_vertices_mm=[[0, 0, 0], [1, 0, 0], [0, 1, 0]],  # type: ignore[arg-type]
+            ios_faces=[[0, 1, 2]],  # type: ignore[arg-type]
+            ios_vertex_labels=[True, 2, 2],  # type: ignore[arg-type]
+        )
+    pos_low, _ = _build_horseshoe_arch_positions("lower")
+    bad_bounds = {fdi: {"centroid_lps_mm": pt} for fdi, pt in list(pos_low.items())[:5]}
+    bad_bounds[48]["bounds_lps_mm"] = [[False, 0, 0], [True, 1, 1]]
+    with pytest.raises(ValueError):
+        detect_edentulous_sites(bad_bounds, arch="lower")
+    with pytest.raises(ValueError):
+        analyze_site_bone_profile(
+            np.full((6, 6, 6), 500.0), np.eye(4),
+            [True, 1, 1], [1, 0, 0], [0, 1, 0], [0, 0, 1],  # type: ignore[arg-type]
+        )
+
+
+def test_analyze_site_bone_profile_crest_fov_truncation_and_supra_hazard_sampling() -> None:
+    # Crest touches top FOV edge (k=29, z=14.5) while coronal_search starts OOB -> c_idx > 0 must flag fov_truncated.
+    aff_t = np.diag([0.5, 0.5, 0.5, 1.0]).astype(np.float64)
+    aff_t[:3, 3] = np.array([-7.5, -7.5, 0.0], dtype=np.float64)
+    vol_t = np.full((30, 30, 30), -1000.0, dtype=np.float64)
+    vol_t[15:30, 10:20, 10:20] = 600.0
+    prof_t = analyze_site_bone_profile(
+        vol_t, aff_t, (0.0, 0.0, 10.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0),
+        hu_calibrated=True, coronal_search_mm=10.0, max_depth_probe_mm=15.0,
+    )
+    assert prof_t.fov_truncated is True
+
+    # Hazard limits available height to ~0.5 mm: trabecular sampling must NOT reach dense bone below the hazard.
+    vol_h, aff_h, mask_h = _make_ridge_volume(trab_hu=500.0, cort_hu=500.0, crest_z_mm=22.0, floor_z_mm=6.0)
+    zs = np.arange(vol_h.shape[0], dtype=np.float64) * 0.5
+    vol_h[(zs >= 10.0) & (zs <= 18.0), :, :] = np.where(
+        mask_h[(zs >= 10.0) & (zs <= 18.0), :, :], 1400.0, -1000.0
+    )
+    haz_near = np.array([[0.0, 0.0, 19.75]], dtype=np.float64)  # ~0.5 mm available bone above hazard margin
+    prof_h = analyze_site_bone_profile(
+        vol_h, aff_h, (0.0, 0.0, 22.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0),
+        bone_mask=mask_h, hazard_points_lps=haz_near, hu_calibrated=True,
+    )
+    assert prof_h.hazard_limited is True
+    assert prof_h.available_bone_height_mm < 1.0
+    assert prof_h.misch_class == "D3"
+    assert prof_h.trabecular_hu_mean is not None and math.isclose(prof_h.trabecular_hu_mean, 500.0, abs_tol=10.0)
+
+    # Zero safe supra-hazard bone height yields UNVERIFIED_INSUFFICIENT_SAMPLES.
+    haz_crest = np.array([[0.0, 0.0, 22.0]], dtype=np.float64)
+    prof_zero = analyze_site_bone_profile(
+        vol_h, aff_h, (0.0, 0.0, 22.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0),
+        bone_mask=mask_h, hazard_points_lps=haz_crest, hu_calibrated=True,
+    )
+    assert prof_zero.available_bone_height_mm == 0.0
+    assert prof_zero.trabecular_sample_count == 0
+    assert prof_zero.misch_class == "UNVERIFIED_INSUFFICIENT_SAMPLES"
+
+    # Anisotropic rotated volume under 180-deg flip remains strictly invariant.
+    vol_a, _, mask_a = _make_ridge_volume(
+        shape_kji=(60, 60, 40), spacing_xyz=(0.3, 0.45, 0.8), origin_lps=(-6.0, -13.5, 0.0),
+        crest_z_mm=36.0, floor_z_mm=12.0, trab_hu=520.0, cort_hu=1350.0, slope_per_mm=0.15,
+    )
+    aff_a = np.diag([0.3, 0.45, 0.8, 1.0]).astype(np.float64)
+    aff_a[:3, 3] = np.array([-6.0, -13.5, 0.0], dtype=np.float64)
+    rot_180 = _rot_axis_angle((1.0, 0.0, 0.0), 180.0)
+    trans_a = np.array([120.0, -240.0, 360.0], dtype=np.float64)
+    p_ref = analyze_site_bone_profile(
+        vol_a, aff_a, (0.0, 0.0, 36.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0),
+        bone_mask=mask_a, hu_calibrated=True,
+    )
+    p_mov = analyze_site_bone_profile(
+        vol_a, _make_rigid(rot_180, trans_a) @ aff_a,
+        rot_180 @ np.array([0.0, 0.0, 36.0]) + trans_a,
+        rot_180 @ np.array([1.0, 0.0, 0.0]),
+        rot_180 @ np.array([0.0, 1.0, 0.0]),
+        rot_180 @ np.array([0.0, 0.0, 1.0]),
+        bone_mask=mask_a, hu_calibrated=True,
+    )
+    assert p_mov.misch_class == p_ref.misch_class
+    assert math.isclose(p_mov.total_bone_height_mm, p_ref.total_bone_height_mm, abs_tol=1e-7)
+    assert math.isclose(p_mov.buccal_cortical_thickness_mm or 0.0, p_ref.buccal_cortical_thickness_mm or 0.0, abs_tol=1e-7)
+    assert math.isclose(p_mov.trabecular_hu_mean or 0.0, p_ref.trabecular_hu_mean or 0.0, abs_tol=1e-7)
+    assert np.allclose(rot_180 @ np.asarray(p_ref.crest_lps_mm) + trans_a, np.asarray(p_mov.crest_lps_mm), atol=1e-7)
+
+
+def test_module_py39_ast_and_hygiene() -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    targets = (
+        repo_root / "ivn" / "ai_bone_site_analyzer.py",
+        repo_root / "tests" / "test_s3_ai_7_bone_site_analyzer.py",
+    )
+    forbidden_imports = {
+        "urllib", "http", "socket", "requests", "httpx", "subprocess", "ftplib", "smtplib",
+        "PyQt5", "PyQt6", "PySide2", "PySide6", "qt", "ctk",
+        "vtk", "vtkmodules", "slicer", "SimpleITK",
+    }
+    for mod_path in targets:
+        source = mod_path.read_text(encoding="utf-8")
+        tree = ast.parse(source, filename=str(mod_path), feature_version=(3, 9))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert alias.name.split(".")[0] not in forbidden_imports
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                assert node.module.split(".")[0] not in forbidden_imports
+            elif isinstance(node, ast.ExceptHandler):
+                # Zero bare except and zero `except ...: pass` anywhere.
+                assert node.type is not None
+                if len(node.body) == 1 and isinstance(node.body[0], ast.Pass):
+                    pytest.fail(f"except ...: pass detected in {mod_path.name}:{node.lineno}")
