@@ -337,7 +337,7 @@ def _apply_high_contrast_fiducial_text(display_node: Any, *, modify: bool = True
             set_frame_col(0.38, 0.82, 0.98)
         set_frame_w = getattr(tp, "SetFrameWidth", None)
         if callable(set_frame_w):
-            set_frame_w(1.5)
+            set_frame_w(2)
     if modify:
         modified = getattr(display_node, "Modified", None)
         if callable(modified):

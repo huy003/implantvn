@@ -2199,18 +2199,18 @@ class GuideExportPanel:
         shrinkage_preset_path: Any = None,
     ) -> _GuideWorkerPayload:
         selected: list = []
-        self._set_preview_stage("Đang chuẩn bị lưới IOS & dựng máng xem trước…")
+        self._set_preview_stage("Đang dựng máng xem trước — chuẩn bị lưới IOS…")
         result = self._run_preview(
             bundle, plan, mesh, output_dir, undercut, eps,
             selected_site_params_out=selected,
         )
-        self._set_preview_stage("Đang kiểm tra khít ống dẫn (sleeve QC)…")
+        self._set_preview_stage("Đang dựng máng xem trước — kiểm tra khít ống dẫn (sleeve QC)…")
         qc_outcome = self._compute_sleeve_qc_worker(
             result,
             preset_path=qc_preset_path,
             case_tag="guide_step7_preview",
         )
-        self._set_preview_stage("Đang kiểm tra gói xuất & dung sai khoan…")
+        self._set_preview_stage("Đang dựng máng xem trước — kiểm tra gói xuất & dung sai khoan…")
         all_plans = (plan, *tuple(getattr(bundle, "extra_plans", ()) or ()))
         extra_qc = self._compute_extended_guide_qc_worker(
             result,
@@ -2222,7 +2222,7 @@ class GuideExportPanel:
             sterilization_preset_path=sterilization_preset_path,
             shrinkage_preset_path=shrinkage_preset_path,
         )
-        self._set_preview_stage("Đang xuất mô hình máng xem trước lên 3D…")
+        self._set_preview_stage("Đang dựng máng xem trước — xuất mô hình 3D…")
         chosen_sp = selected[-1] if selected else _site_params_from_metadata(getattr(result, "metadata", None))
         return _GuideWorkerPayload(
             result=result,
@@ -3128,7 +3128,7 @@ class GuideExportPanel:
                 sterilization_preset_path=getattr(self, "_sterilization_qc_preset_path", None),
                 shrinkage_preset_path=getattr(self, "_shrinkage_qc_preset_path", None),
             )
-            initial_stage = "Đang chuẩn bị lưới IOS & dựng máng xem trước…"
+            initial_stage = "Đang dựng máng xem trước — chuẩn bị lưới IOS…"
             self._set_preview_stage(initial_stage)
             self._preview_stage_shown = initial_stage
             self.status.setText(f"{PREVIEW_LABEL}\n{initial_stage}")

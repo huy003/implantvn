@@ -517,7 +517,7 @@ def test_p2_2_sinus_fiducial_readability_keeps_scale_and_adds_3d_frame() -> None
         SetBackgroundOpacity=lambda v: calls.__setitem__("bg_op", float(v)),
         SetFrame=lambda v: calls.__setitem__("frame", int(v)),
         SetFrameColor=lambda *a: calls.__setitem__("frame_col", tuple(a)),
-        SetFrameWidth=lambda w: calls.__setitem__("frame_w", float(w)),
+        SetFrameWidth=lambda w: calls.__setitem__("frame_w", w),
     )
     dn = NS(
         SetGlyphScale=lambda v: calls.__setitem__("glyph", float(v)),
@@ -535,7 +535,8 @@ def test_p2_2_sinus_fiducial_readability_keeps_scale_and_adds_3d_frame() -> None
     assert calls["occ_vis"] is True
     assert calls["occ_op"] == pytest.approx(0.90)
     assert calls["frame"] == 1
-    assert calls["frame_w"] == pytest.approx(1.5)
+    assert type(calls["frame_w"]) is int
+    assert calls["frame_w"] == 2
 
 
 # ---------------------------------------------------------------------------
@@ -684,9 +685,10 @@ def test_p2_3_sleeve_check_busy_indicator_and_preview_stage_text(
 
     fut: Future = Future()
     panel._preview_future = fut
-    panel._set_preview_stage("Đang kiểm tra khít ống dẫn (sleeve QC)…")
+    panel._set_preview_stage("Đang dựng máng xem trước — kiểm tra khít ống dẫn (sleeve QC)…")
     panel._finish_preview()
-    assert "Đang kiểm tra khít ống dẫn (sleeve QC)…" in panel.status.text
+    assert "Đang dựng máng xem trước — kiểm tra khít ống dẫn (sleeve QC)…" in panel.status.text
+    assert "Đang dựng máng" in panel.status.text
 
     payload = panel._run_preview_with_extended_qc(
         NS(extra_plans=()),
@@ -699,3 +701,5 @@ def test_p2_3_sleeve_check_busy_indicator_and_preview_stage_text(
     assert isinstance(payload, gep._GuideWorkerPayload)
     assert len(stages_seen) == 3
     assert stages_seen[0] != stages_seen[1] != stages_seen[2]
+    assert all("Đang dựng máng" in st for st in stages_seen)
+    assert "Đang dựng máng" in panel._get_preview_stage()
