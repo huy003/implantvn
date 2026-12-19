@@ -1411,3 +1411,195 @@ def test_codex_p1_3_uncertified_separation_raises_fail_closed(monkeypatch: pytes
     monkeypatch.setattr(fpq, "_frustum_dual_lb", lambda *args, **kwargs: 1e-6)
     with pytest.raises(FixationPinError, match="UNCERTIFIED_SEPARATION"):
         fpq._frustum_pair_distance(p1, u1, 5.0, 1.0, 1.0, p2, u2, 5.0, 1.0, 1.0)
+
+
+# =============================================================================
+# 9. Separate-Session R2 Pre-Audit Regressions (Dead Zone, Cone-Rim Stall, Cutoff)
+# =============================================================================
+
+
+def _indep_decimal_dual_lb(
+    direction: np.ndarray,
+    rel: np.ndarray,
+    u1: np.ndarray,
+    L1: float,
+    r10: float,
+    r11: float,
+    u2: np.ndarray,
+    L2: float,
+    r20: float,
+    r21: float,
+) -> Decimal:
+    with localcontext() as ctx:
+        ctx.prec = 80
+
+        def dv(arr: np.ndarray) -> Tuple[Decimal, Decimal, Decimal]:
+            return (
+                Decimal.from_float(float(arr[0])),
+                Decimal.from_float(float(arr[1])),
+                Decimal.from_float(float(arr[2])),
+            )
+
+        def ddot(a, b) -> Decimal:
+            return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+
+        def dcross(a, b):
+            return (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
+
+        def dnorm(a) -> Decimal:
+            return ddot(a, a).sqrt()
+
+        def dunit(a):
+            n = dnorm(a)
+            return (a[0] / n, a[1] / n, a[2] / n)
+
+        n = dunit(dv(direction))
+        neg_n = (-n[0], -n[1], -n[2])
+        u1d = dunit(dv(u1))
+        u2d = dunit(dv(u2))
+        np1 = dnorm(dcross(neg_n, u1d))
+        np2 = dnorm(dcross(n, u2d))
+        h1 = max(
+            Decimal.from_float(r10) * np1,
+            Decimal.from_float(L1) * ddot(neg_n, u1d) + Decimal.from_float(r11) * np1,
+        )
+        h2 = ddot(n, dv(rel)) + max(
+            Decimal.from_float(r20) * np2,
+            Decimal.from_float(L2) * ddot(n, u2d) + Decimal.from_float(r21) * np2,
+        )
+        return -(h1 + h2)
+
+
+def test_preaudit_deadzone_separation_exact_rational_no_crash():
+    # Previously raised UNCERTIFIED_SEPARATION when true d fell in (1e-12, 1e-12 + 64*ulp(scale)].
+    cases = [
+        (
+            [2284.3629748095323, -878.188910185441, -35.437361301169354],
+            [0.9903512066018075, -0.11676338587788648, 0.0746377873511479],
+            12.132966032095343, 45.102237338963, 45.102237338963,
+            [2127.210652874998, -813.2255343299701, -49.24617253454095],
+            [0.9903512066018075, -0.11676338587788637, 0.0746377873511479],
+            1000.5744158739019, 1.03947986482158, 1.03947986482158,
+            1.914525135327e-12,
+        ),
+        (
+            [0.0, 0.0, 0.0],
+            [-0.9005766931614109, 0.06484746427537187, -0.4298330211971997],
+            0.02925859673224766, 1.8608767517084417, 558.7864329621807,
+            [-84.49021439704417, -245.33418960729477, -24.15722482069699],
+            [0.9005766931656872, -0.06484746427800078, 0.4298330211878434],
+            70.53493212169023, 31.95877016005317, 8.710581661619239,
+            7.511382810797e-12,
+        ),
+        (
+            [0.0, 0.0, 0.0],
+            [0.3213094992925229, 0.649057950515844, -0.6895534660463685],
+            0.11652757521806464, 812.181470136765, 59.79508513694464,
+            [-10.863492874731552, 49.69714789264649, 41.54755118639413],
+            [0.3213094992926137, 0.6490579505166991, -0.6895534660455215],
+            6.582813545228141, 96.79107286056727, 1.3023457647363055,
+            5.525092528099e-12,
+        ),
+        (
+            [-298.46360425625903, 1373.3003669260308, -1308.161445853584],
+            [0.971253574451767, 0.07310375576209821, 0.22654433342756608],
+            2.114204937133903, 1.8489624380379546, 1.8489624380379546,
+            [-298.48417586608923, 1396.476057234813, -1316.956755790113],
+            [0.9712535744517673, 0.07310375576210609, 0.2265443334275632],
+            23.865664271465022, 22.93751009346888, 22.93751009346888,
+            None,
+        ),
+    ]
+    for p1, u1, L1, r10, r11, p2, u2, L2, r20, r21, expected in cases:
+        a1, v1, a2, v2 = map(lambda x: np.array(x, dtype=np.float64), (p1, u1, p2, u2))
+        d_ab, c_ab = fpq._frustum_pair_distance(a1, v1, L1, r10, r11, a2, v2, L2, r20, r21)
+        d_ba, c_ba = fpq._frustum_pair_distance(a2, v2, L2, r20, r21, a1, v1, L1, r10, r11)
+        assert c_ab is c_ba
+        scale = max(1.0, L1, L2, r10, r11, r20, r21, float(np.linalg.norm(a2 - a1)))
+        assert abs(d_ab - d_ba) <= 128.0 * math.ulp(scale)
+        if expected is not None:
+            assert c_ab is False
+            assert abs(d_ab - expected) <= 128.0 * math.ulp(scale)
+
+    for L in (10.0, 100.0, 1000.0, 10000.0):
+        u1 = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+        theta = 2e-13 / L
+        u2 = np.array([-math.sin(theta), 0.0, math.cos(theta)], dtype=np.float64)
+        p1 = np.zeros(3, dtype=np.float64)
+        for gap_mult in (0.5, 0.9, 1.0, 1.1, 1.5, 2.0, 5.0, 10.0):
+            gap_top = gap_mult * 1e-12
+            p2 = np.array([2.0 + gap_top + L * math.sin(theta), 0.0, 0.0], dtype=np.float64)
+            d_ab, c_ab = fpq._frustum_pair_distance(p1, u1, L, 1.0, 1.0, p2, u2, L, 1.0, 1.0)
+            d_ba, c_ba = fpq._frustum_pair_distance(p2, u2, L, 1.0, 1.0, p1, u1, L, 1.0, 1.0)
+            assert c_ab is c_ba
+            if not c_ab:
+                assert d_ab > 1e-12
+                assert abs(d_ab - gap_top) <= max(1e-12, 128.0 * math.ulp(L))
+            else:
+                assert gap_top <= 1e-12 + 256.0 * math.ulp(L)
+
+
+def test_preaudit_extreme_taper_cone_to_rim_stall_recovery():
+    p1 = np.array([4.43104895647906, 12.230417997082505, -3.6405819966782538], dtype=np.float64)
+    u1 = np.array([0.6120248253237515, 0.3684927002070048, -0.6997419117657466], dtype=np.float64)
+    L1, r10, r11 = 0.4804940121019624, 0.5084860964422163, 518.6957894589223
+    p2 = np.array([-9.85962320113578, -75.62013343880652, -29.045281258240266], dtype=np.float64)
+    u2 = np.array([0.6120247214757898, 0.3684927376542766, -0.6997419828755013], dtype=np.float64)
+    L2, r20, r21 = 23.38370145021951, 0.07068116948366017, 43.87167260700956
+
+    d_ab, c_ab = fpq._frustum_pair_distance(p1, u1, L1, r10, r11, p2, u2, L2, r20, r21)
+    d_ba, c_ba = fpq._frustum_pair_distance(p2, u2, L2, r20, r21, p1, u1, L1, r10, r11)
+    assert c_ab is False and c_ba is False
+    assert abs(d_ab - 1.0000068e-9) <= 2e-11
+    assert abs(d_ba - 1.0000068e-9) <= 2e-11
+
+    rng = np.random.default_rng(147001)
+    for _ in range(12):
+        rot = _rand_so3(rng)
+        tr = _unit(rng.normal(size=3)) * 2000.0
+        d_s, c_s = fpq._frustum_pair_distance(
+            rot @ p1 + tr, rot @ u1, L1, r10, r11,
+            rot @ p2 + tr, rot @ u2, L2, r20, r21,
+        )
+        assert c_s is False
+        assert abs(d_s - d_ab) <= 256.0 * math.ulp(2000.0)
+
+
+def test_preaudit_parallel_cutoff_1e14_catches_sub_tol_tilt_contact():
+    p1 = np.zeros(3, dtype=np.float64)
+    u1 = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    theta = 1e-13
+    u2 = np.array([-math.sin(theta), 0.0, math.cos(theta)], dtype=np.float64)
+    p2 = np.array([0.2 + 1.05e-12, 0.0, 0.0], dtype=np.float64)
+    # True minimum gap at z=1.0 is 1.05e-12 - 1.0*sin(1e-13) = 9.5e-13 <= 1e-12 (contact).
+    assert fpq._frustum_pair_distance(p1, u1, 1.0, 0.1, 0.1, p2, u2, 1.0, 0.1, 0.1) == (0.0, True)
+    assert fpq._frustum_pair_distance(p2, u2, 1.0, 0.1, 0.1, p1, u1, 1.0, 0.1, 0.1) == (0.0, True)
+
+
+def test_preaudit_frustum_dual_lb_exact_lo_rigorous_and_bounded():
+    rng = np.random.default_rng(8889)
+    for _ in range(50):
+        d = rng.normal(size=3)
+        rel = rng.uniform(-50.0, 50.0, 3)
+        u1 = _unit(rng.normal(size=3))
+        u2 = _unit(rng.normal(size=3))
+        L1 = float(10.0 ** rng.uniform(-3.0, 3.0))
+        L2 = float(10.0 ** rng.uniform(-3.0, 3.0))
+        r10 = float(10.0 ** rng.uniform(-3.0, 2.0))
+        r11 = float(10.0 ** rng.uniform(-3.0, 2.0))
+        r20 = float(10.0 ** rng.uniform(-3.0, 2.0))
+        r21 = float(10.0 ** rng.uniform(-3.0, 2.0))
+        lb_ex = fpq._frustum_dual_lb_exact_lo(d, rel, u1, L1, r10, r11, u2, L2, r20, r21)
+        assert lb_ex is not None
+        lb_dec = _indep_decimal_dual_lb(d, rel, u1, L1, r10, r11, u2, L2, r20, r21)
+        assert float(lb_ex) <= float(lb_dec) + 1e-50
+
+    t0 = time.perf_counter()
+    res = fpq._frustum_dual_lb_exact_lo(
+        np.array([5e-324, 1e-308, 1.0]),
+        np.array([1e6 + 1e-10, 5e-324, -1.999999e6]),
+        np.array([5e-324, 1.0 - 1.11e-16, 1e-308]), 1e4, 5e-324, 1e4,
+        np.array([1e-308, 1.0, 5e-324]), 1e4, 1e4, 5e-324,
+    )
+    assert res is not None and float(res) > 1.9e6
+    assert time.perf_counter() - t0 < 0.1

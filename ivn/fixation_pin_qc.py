@@ -2155,6 +2155,67 @@ def _parallel_frustum_distance_exact(
     return _clean_zero(float((d_lo + d_hi) / 2)), False
 
 
+def _frustum_dual_lb_exact_lo(
+    direction: np.ndarray,
+    rel: np.ndarray,
+    u1: np.ndarray,
+    L1: float,
+    r10: float,
+    r11: float,
+    u2: np.ndarray,
+    L2: float,
+    r20: float,
+    r21: float,
+) -> Optional[Fraction]:
+    """Rigorous rational lower bound on min_{a in F1}(n.a) - max_{b in F2}(n.b) along n = d/|d|."""
+    zero = Fraction(0)
+    dx, dy, dz = Fraction(float(direction[0])), Fraction(float(direction[1])), Fraction(float(direction[2]))
+    d_sq = dx * dx + dy * dy + dz * dz
+    if d_sq <= zero:
+        return None
+    u1x, u1y, u1z = Fraction(float(u1[0])), Fraction(float(u1[1])), Fraction(float(u1[2]))
+    u2x, u2y, u2z = Fraction(float(u2[0])), Fraction(float(u2[1])), Fraction(float(u2[2]))
+    u1_sq = u1x * u1x + u1y * u1y + u1z * u1z
+    u2_sq = u2x * u2x + u2y * u2y + u2z * u2z
+    if u1_sq <= zero or u2_sq <= zero:
+        return None
+    rx, ry, rz = Fraction(float(rel[0])), Fraction(float(rel[1])), Fraction(float(rel[2]))
+    fL1, fr10, fr11 = Fraction(L1), Fraction(r10), Fraction(r11)
+    fL2, fr20, fr21 = Fraction(L2), Fraction(r20), Fraction(r21)
+
+    d_lo, d_hi = _frac_sqrt_bounds(d_sq, 192)
+    u1_lo, u1_hi = _frac_sqrt_bounds(u1_sq, 192)
+    u2_lo, u2_hi = _frac_sqrt_bounds(u2_sq, 192)
+    if d_lo <= zero or u1_lo <= zero or u2_lo <= zero:
+        return None
+
+    c1x = dy * u1z - dz * u1y
+    c1y = dz * u1x - dx * u1z
+    c1z = dx * u1y - dy * u1x
+    c2x = dy * u2z - dz * u2y
+    c2y = dz * u2x - dx * u2z
+    c2z = dx * u2y - dy * u2x
+    _, c1_hi = _frac_sqrt_bounds(c1x * c1x + c1y * c1y + c1z * c1z, 192)
+    _, c2_hi = _frac_sqrt_bounds(c2x * c2x + c2y * c2y + c2z * c2z, 192)
+
+    du1 = -(dx * u1x + dy * u1y + dz * u1z)
+    du1_hi = (du1 / u1_lo) if du1 >= zero else (du1 / u1_hi)
+    np1_hi = c1_hi / u1_lo
+    h1_a = fr10 * np1_hi
+    h1_b = fL1 * du1_hi + fr11 * np1_hi
+    h1_hi = h1_a if h1_a >= h1_b else h1_b
+
+    du2 = dx * u2x + dy * u2y + dz * u2z
+    du2_hi = (du2 / u2_lo) if du2 >= zero else (du2 / u2_hi)
+    np2_hi = c2_hi / u2_lo
+    h2_a = fr20 * np2_hi
+    h2_b = fL2 * du2_hi + fr21 * np2_hi
+    h2_hi = (dx * rx + dy * ry + dz * rz) + (h2_a if h2_a >= h2_b else h2_b)
+
+    num_lo = -(h1_hi + h2_hi)
+    return (num_lo / d_hi) if num_lo >= zero else (num_lo / d_lo)
+
+
 def _frustum_pair_distance(
     p1: np.ndarray,
     u1: np.ndarray,
@@ -2171,11 +2232,11 @@ def _frustum_pair_distance(
     rel = p2 - p1
     max_dim = max(1.0, L1, L2, r10, r11, r20, r21)
 
-    # Exact closed-form parallel / antiparallel branch (endpoint skew <= 1e-13 mm).
+    # Exact closed-form parallel / antiparallel branch (endpoint skew <= 1e-14 mm).
     u1x, u1y, u1z = float(u1[0]), float(u1[1]), float(u1[2])
     u2x, u2y, u2z = float(u2[0]), float(u2[1]), float(u2[2])
     cux, cuy, cuz = _cross3(u1x, u1y, u1z, u2x, u2y, u2z)
-    if math.hypot(cux, cuy, cuz) * max_dim <= 1e-13:
+    if math.hypot(cux, cuy, cuz) * max_dim <= 1e-14:
         sgn = 1.0 if (u1x * u2x + u1y * u2y + u1z * u2z) >= 0.0 else -1.0
         rx, ry, rz = float(rel[0]), float(rel[1]), float(rel[2])
         return _parallel_frustum_distance_exact(
@@ -2185,6 +2246,7 @@ def _frustum_pair_distance(
     scale = max(max_dim, float(np.linalg.norm(rel)))
     err_lb = 64.0 * math.ulp(scale)
     gap_tol = max(_GJK_EXACT_ERR_MM, 128.0 * math.ulp(scale))
+    tol_f = Fraction(_CONTACT_TOL_MM)
     best_ub = float("inf")
     best_lb = -float("inf")
     best_n: Optional[np.ndarray] = None
@@ -2234,11 +2296,30 @@ def _frustum_pair_distance(
         if n2 is not None:
             _update_lb(n2)
 
+    def _exact_deadzone_cert(*, allow_contact: bool) -> Optional[Tuple[float, bool]]:
+        # Resolve the (CONTACT_TOL, CONTACT_TOL + err_lb] band with exact rational arithmetic
+        # once the primal-dual bracket is already tight (<= gap_tol).
+        if best_n is None or (best_ub - best_lb) > gap_tol:
+            return None
+        lb_ex = _frustum_dual_lb_exact_lo(best_n, rel, u1, L1, r10, r11, u2, L2, r20, r21)
+        if lb_ex is None:
+            return None
+        lb_ex_f = float(lb_ex)
+        if (best_ub - lb_ex_f) > gap_tol:
+            return None
+        if lb_ex > tol_f:
+            return _clean_zero(best_ub), False
+        if allow_contact and best_ub <= _CONTACT_TOL_MM + err_lb + gap_tol:
+            return 0.0, True
+        return None
+
     def _certified() -> Optional[Tuple[float, bool]]:
         if best_ub <= _CONTACT_TOL_MM and best_lb <= _CONTACT_TOL_MM + err_lb:
             return 0.0, True
         if best_lb > _CONTACT_TOL_MM + err_lb and (best_ub - best_lb) <= gap_tol:
             return _clean_zero(best_ub), False
+        if best_lb > _CONTACT_TOL_MM - err_lb and (best_ub - best_lb) <= gap_tol:
+            return _exact_deadzone_cert(allow_contact=False)
         return None
 
     def _probe_facing_caps_dual() -> Optional[Tuple[float, bool]]:
@@ -2710,6 +2791,66 @@ def _frustum_pair_distance(
                 return cert
         if not progressed:
             break
+
+    # Azimuthal 1D Brent refinement along all 4 cap rims recovers slow-contracting
+    # extreme-taper cone-to-rim grazing cases without affecting fast paths.
+    zero3 = np.zeros(3, dtype=np.float64)
+    rim_specs = (
+        (True, zero3, u1, r10, rel, u2, L2, r20, r21),
+        (True, L1 * u1, u1, r11, rel, u2, L2, r20, r21),
+        (False, rel, u2, r20, zero3, u1, L1, r10, r11),
+        (False, rel + L2 * u2, u2, r21, zero3, u1, L1, r10, r11),
+    )
+    sample_phis = (
+        -math.pi, -1.5, -0.5, -0.1, -1e-2, -1e-4, 0.0, 1e-4, 1e-2, 0.1, 0.5, 1.5, math.pi
+    )
+    for is_first, c_cap, u_ax, r_cap, opp_o, opp_u, opp_L, opp_r0, opp_r1 in rim_specs:
+        if r_cap <= 0.0:
+            continue
+        cur_pt = best_pair[0] if is_first else best_pair[1]
+        dv_c = cur_pt - c_cap
+        rv_c = dv_c - float(np.dot(dv_c, u_ax)) * u_ax
+        e1_r = _unit_dir_safe(rv_c)
+        if e1_r is None:
+            ref_r = np.array([1.0, 0.0, 0.0], dtype=np.float64) if abs(float(u_ax[0])) < 0.8 else np.array([0.0, 1.0, 0.0], dtype=np.float64)
+            e1_r = _unit_dir_safe(np.cross(u_ax, ref_r))
+        if e1_r is None:
+            continue
+        e2_r = _unit_dir_safe(np.cross(u_ax, e1_r))
+        if e2_r is None:
+            continue
+
+        def _rim_sd(
+            phi: float,
+            _first: bool = is_first,
+            _c: np.ndarray = c_cap,
+            _r: float = r_cap,
+            _e1: np.ndarray = e1_r,
+            _e2: np.ndarray = e2_r,
+            _oo: np.ndarray = opp_o,
+            _ou: np.ndarray = opp_u,
+            _oL: float = opp_L,
+            _or0: float = opp_r0,
+            _or1: float = opp_r1,
+        ) -> float:
+            pt_r = _c + _r * (math.cos(phi) * _e1 + math.sin(phi) * _e2)
+            q_opp = _oo + _project_point_onto_frustum(pt_r - _oo, _ou, _oL, _or0, _or1)
+            if _first:
+                _update_ub(pt_r, q_opp)
+            else:
+                _update_ub(q_opp, pt_r)
+            return _frustum_sd_single(pt_r - _oo, _ou, _oL, _or0, _or1)
+
+        s_vals = [_rim_sd(phi) for phi in sample_phis]
+        i_min = min(range(len(sample_phis)), key=lambda idx: s_vals[idx])
+        lo_p = sample_phis[i_min - 1] if i_min > 0 else (-math.pi - (math.pi - 1.5))
+        hi_p = sample_phis[i_min + 1] if i_min + 1 < len(sample_phis) else (math.pi + (math.pi - 1.5))
+        _brent_minimize_1d(_rim_sd, lo_p, hi_p, tol=1e-14, max_iter=64)
+        _update_lb_pair(best_pair[0], best_pair[1])
+        cert = _certified()
+        if cert is not None:
+            return cert
+
     _update_lb_pair(best_pair[0], best_pair[1])
     for restart_dir in (best_pair[0] - best_pair[1], best_n if best_n is not None else d_mid):
         _run_gjk(restart_dir)
@@ -2721,6 +2862,10 @@ def _frustum_pair_distance(
         return 0.0, True
     if best_lb > _CONTACT_TOL_MM + err_lb and (best_ub - best_lb) <= gap_tol:
         return _clean_zero(best_ub), False
+    if best_lb > _CONTACT_TOL_MM - err_lb and (best_ub - best_lb) <= gap_tol:
+        cert = _exact_deadzone_cert(allow_contact=True)
+        if cert is not None:
+            return cert
     # Fail closed explicitly if neither contact nor a tight positive bracket can be certified.
     raise FixationPinError("frustum_pair_distance: UNCERTIFIED_SEPARATION")
 
