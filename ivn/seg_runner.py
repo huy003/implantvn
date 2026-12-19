@@ -24,7 +24,7 @@ Key invariants (AGENTS.md & ENVIRONMENT.md):
 from __future__ import annotations
 
 from concurrent.futures import CancelledError
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import errno
 import gzip
@@ -61,7 +61,10 @@ __all__ = [
     "DEFAULT_MODEL_VERSION",
     "DENTAL_SEGMENTATOR_LABELS",
     "ENV_SEG_DEVICE",
+    "HOST_OOM_MESSAGE_VI",
     "ISLAND_FILTER_EXCLUDED_LABELS",
+    "NNUNET_INTERNAL_CPU_RESULTS_PHRASE",
+    "PROGRESS_STAGES",
     "RESOLVED_DEVICES",
     "REVIEW_STATUS_DRAFT_AI",
     "SINUS_NOT_SEGMENTED_WARNING",
@@ -73,18 +76,24 @@ __all__ = [
     "SegmentationError",
     "SegmentationCancelled",
     "SegmentationOutOfMemory",
+    "SegmentationCudaOutOfMemory",
+    "SegmentationHostOutOfMemory",
     "SegmentationTensorError",
     "check_cancelled",
     "SegmentationResult",
     "apply_island_filter",
     "build_command",
     "build_subprocess_env",
+    "compute_inference_profile",
+    "compute_inference_profile_digest",
     "compute_volume_hash",
     "get_configured_device",
+    "parse_progress_line",
     "probe_venv_cuda_available",
     "resolve_device",
     "run_segmentation",
     "sanitize_diagnostic_text",
+    "sanitize_progress_event",
     "terminate_process_tree",
     "validate_windows_batch_command",
     "verify_weights_manifest",
@@ -103,8 +112,182 @@ class SegmentationOutOfMemory(SegmentationError):
     """Runner exhausted host or device memory."""
 
 
+class SegmentationCudaOutOfMemory(SegmentationOutOfMemory):
+    """Runner exhausted CUDA/GPU device memory (VRAM)."""
+
+
+class SegmentationHostOutOfMemory(SegmentationOutOfMemory):
+    """Runner exhausted host system RAM; NEVER triggers a CPU retry."""
+
+
 class SegmentationTensorError(SegmentationError):
     """Invalid tensor or incompatible tensor dimensions."""
+
+
+HOST_OOM_MESSAGE_VI: str = (
+    "Không đủ bộ nhớ RAM hệ thống để phân đoạn CBCT. "
+    "Đã dừng an toàn (không thử lại trên CPU vì sẽ tốn thêm RAM)."
+)
+
+# Exact fixed phrase emitted by nnunetv2 2.8.1 (predict_from_raw_data.py:703)
+# when its internal logits buffer falls back to CPU RAM during CUDA inference.
+NNUNET_INTERNAL_CPU_RESULTS_PHRASE: str = (
+    "Prediction on device was unsuccessful, probably due to a lack of memory. "
+    "Moving results arrays to CPU"
+)
+_NNUNET_INTERNAL_CPU_RESULTS_BYTES: bytes = NNUNET_INTERNAL_CPU_RESULTS_PHRASE.lower().encode("ascii")
+
+PROGRESS_STAGES: frozenset[str] = frozenset(
+    {
+        "preprocess",
+        "predict",
+        "export",
+        "upsample",
+        "retry_not_on_device",
+        "retry_cpu",
+        "cancelling",
+    }
+)
+_PROGRESS_MIN_INTERVAL_SECONDS: float = 0.25
+_PROGRESS_PCT_RE = re.compile(r"(?<!\d)(\d{1,3})\s*%")
+_PROGRESS_LINE_MAX_BYTES: int = 4096
+_PROGRESS_LINE_KEEP_TAIL_BYTES: int = 128
+
+
+def sanitize_progress_event(event: Any) -> dict[str, Any] | None:
+    """Validate and rebuild a strictly sanitized progress event dict.
+
+    Allowed schema: ``{"stage": <enum>, "pct": int 0..100 | None, "elapsed_s": float}``.
+    Returns ``None`` on any invalid type, unknown stage, out-of-range percentage,
+    non-finite elapsed time, or unexpected non-primitive field.
+    """
+    if not isinstance(event, Mapping):
+        return None
+    stage = event.get("stage")
+    if type(stage) is not str or stage not in PROGRESS_STAGES:
+        return None
+    raw_pct = event.get("pct")
+    if raw_pct is None:
+        pct: int | None = None
+    elif isinstance(raw_pct, bool) or not isinstance(raw_pct, (int, np.integer)):
+        return None
+    else:
+        pct_i = int(raw_pct)
+        if pct_i < 0 or pct_i > 100:
+            return None
+        pct = pct_i
+    raw_elapsed = event.get("elapsed_s")
+    if isinstance(raw_elapsed, bool) or not isinstance(
+        raw_elapsed, (int, float, np.integer, np.floating)
+    ):
+        return None
+    elapsed_f = float(raw_elapsed)
+    if not math.isfinite(elapsed_f) or elapsed_f < 0.0:
+        return None
+    return {"stage": stage, "pct": pct, "elapsed_s": round(elapsed_f, 3)}
+
+
+def parse_progress_line(line: bytes | str) -> tuple[str, int | None] | None:
+    """Extract only fixed stage enum and integer percentage (0..100) from one log line.
+
+    Never echoes or retains raw text, paths, filenames, or usernames.
+    """
+    if isinstance(line, bytes):
+        text = line.decode("utf-8", errors="replace")
+    elif isinstance(line, str):
+        text = line
+    else:
+        return None
+    if not text:
+        return None
+    low = text.lower()
+    # Ignore benign allocator warning lines so warning text cannot imply progress or errors.
+    if (
+        ("pytorch_cuda_alloc_conf" in low or "expandable_segments" in low)
+        and not _REAL_OOM_EXCEPTION_RE.search(low)
+    ):
+        return None
+    pct: int | None = None
+    for match in _PROGRESS_PCT_RE.finditer(text):
+        val = int(match.group(1))
+        if 0 <= val <= 100:
+            pct = val
+            break
+    if "preprocessing" in low:
+        return ("preprocess", pct)
+    if (
+        "collecting results" in low
+        or "segmentation export" in low
+        or "sending off prediction" in low
+        or "resampling to original shape" in low
+        or "gpu prediction completed" in low
+        or "exporting segmentation" in low
+        or "export complete" in low
+    ):
+        return ("export", pct)
+    if "predicting" in low or "running prediction:" in low or pct is not None:
+        return ("predict", pct)
+    return None
+
+
+class _ProgressEmitter:
+    """Thread-safe sanitized progress emitter rate-limited to <= 4 Hz for stream lines."""
+
+    def __init__(
+        self,
+        callback: Callable[[dict[str, Any]], None] | None,
+        *,
+        start_monotonic: float | None = None,
+        min_interval_seconds: float = _PROGRESS_MIN_INTERVAL_SECONDS,
+    ) -> None:
+        self._callback = callback
+        self._start = time.monotonic() if start_monotonic is None else float(start_monotonic)
+        self._min_interval = max(0.0, float(min_interval_seconds))
+        self._lock = threading.Lock()
+        self._last_emit: float | None = None
+        self._last_stream_stage: str | None = None
+
+    def emit(
+        self,
+        stage: str,
+        pct: int | None = None,
+        *,
+        force: bool = False,
+        from_stream: bool = False,
+    ) -> bool:
+        cb = self._callback
+        if cb is None or type(stage) is not str or stage not in PROGRESS_STAGES:
+            return False
+        now = time.monotonic()
+        elapsed = max(0.0, now - self._start)
+        event = sanitize_progress_event({"stage": stage, "pct": pct, "elapsed_s": elapsed})
+        if event is None:
+            return False
+        with self._lock:
+            if not force:
+                allow_first_stream_stage = from_stream and self._last_stream_stage is None
+                if (
+                    not allow_first_stream_stage
+                    and self._last_emit is not None
+                    and (now - self._last_emit) < self._min_interval
+                ):
+                    return False
+            self._last_emit = now
+            if from_stream:
+                self._last_stream_stage = stage
+        try:
+            cb(event)
+        except Exception as exc:  # noqa: BLE001 - UI callback must never abort inference
+            _ = type(exc).__name__
+            return False
+        return True
+
+    def emit_from_stream_line(self, line: bytes | str) -> bool:
+        parsed = parse_progress_line(line)
+        if parsed is None:
+            return False
+        stage, pct = parsed
+        return self.emit(stage, pct, force=False, from_stream=True)
 
 
 def check_cancelled(cancel_requested: Callable[[], bool] | None) -> None:
@@ -113,9 +296,24 @@ def check_cancelled(cancel_requested: Callable[[], bool] | None) -> None:
 
 
 _REAL_OOM_EXCEPTION_RE = re.compile(
-    r"outofmemoryerror|memoryerror|bad_alloc|tried to allocate",
+    r"outofmemoryerror|memoryerror|bad_alloc|tried to allocate|insufficient available cpu ram",
     re.IGNORECASE,
 )
+_CUDA_OOM_RE = re.compile(
+    r"torch\.cuda\.outofmemoryerror"
+    r"|cuda out of memory"
+    r"|cuda\s+oom"
+    r"|outofmemoryerror"
+    r"|cublas_status_alloc_failed"
+    r"|cudnn_status_alloc_failed"
+    r"|cuda error:\s*out of memory",
+    re.IGNORECASE,
+)
+_HOST_OOM_RE = re.compile(
+    r"memoryerror|cannot allocate memory|\bbad_alloc\b|insufficient available cpu ram",
+    re.IGNORECASE,
+)
+_GENERIC_OOM_RE = re.compile(r"\boom\b|out of memory", re.IGNORECASE)
 
 
 def _strip_alloc_conf_warnings(detail: str) -> str:
@@ -142,8 +340,13 @@ def _strip_alloc_conf_warnings(detail: str) -> str:
 def _failure_type(detail: str) -> type[SegmentationError]:
     # Runner exit codes are backend-specific. Only classify explicit diagnostics.
     text = _strip_alloc_conf_warnings(detail).lower()
-    if re.search(r"\boom\b|out of memory|outofmemoryerror|cannot allocate memory|memoryerror", text):
-        return SegmentationOutOfMemory
+    if _CUDA_OOM_RE.search(text):
+        return SegmentationCudaOutOfMemory
+    if _HOST_OOM_RE.search(text):
+        return SegmentationHostOutOfMemory
+    # Ambiguous non-CUDA OOM fails closed as host RAM OOM (never retries CPU).
+    if _GENERIC_OOM_RE.search(text):
+        return SegmentationHostOutOfMemory
     if re.search(r"\btensors?\b|tensorerror", text):
         return SegmentationTensorError
     return SegmentationError
@@ -527,6 +730,7 @@ class SegRunnerConfig:
     step_size: float = 0.5
     slicer_script_path: Path | None = None
     allow_mps_in_auto: bool = False
+    weights_sha256: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.device, str) or self.device not in VALID_DEVICES:
@@ -594,6 +798,15 @@ class SegRunnerConfig:
                 self.slicer_script_path, "slicer_script_path", allow_pure=True
             )
             object.__setattr__(self, "slicer_script_path", norm_script)
+
+        if self.weights_sha256 is not None:
+            if type(self.weights_sha256) is not str or not (
+                self.weights_sha256 == "UNPINNED"
+                or bool(_SHA256_HEX_RE.fullmatch(self.weights_sha256))
+            ):
+                raise SegmentationError(
+                    "weights_sha256 must be None, 'UNPINNED', or 64 lowercase hex characters"
+                )
 
 
 @dataclass(frozen=True)
@@ -855,30 +1068,69 @@ def _resolve_venv_python(
     return None
 
 
+def _inspect_stream_line(
+    raw_line: bytes,
+    *,
+    progress_emitter: _ProgressEmitter | None,
+    internal_cpu_results_flag: list[bool] | None,
+) -> None:
+    if internal_cpu_results_flag is not None and not internal_cpu_results_flag[0]:
+        if _NNUNET_INTERNAL_CPU_RESULTS_BYTES in raw_line.lower():
+            internal_cpu_results_flag[0] = True
+    if progress_emitter is not None:
+        progress_emitter.emit_from_stream_line(raw_line)
+
+
 def _drain_stream(
     stream: Any,
     bucket: list[bytes],
     *,
     head_bytes: int = _MAX_STREAM_HEAD_BYTES,
     tail_bytes: int = _MAX_STREAM_TAIL_BYTES,
+    progress_emitter: _ProgressEmitter | None = None,
+    internal_cpu_results_flag: list[bool] | None = None,
 ) -> None:
     """Drain *stream* to EOF while preserving both HEAD and rolling TAIL bytes.
 
     Preserving the final ``tail_bytes`` guarantees trailing Python tracebacks
     (e.g. ``torch.cuda.OutOfMemoryError`` after >45 KiB of ``tqdm`` bars) are
-    never lost while keeping memory strictly bounded.
+    never lost while keeping memory strictly bounded. Optionally inspects lines
+    in bounded O(1) memory for fixed stage/% progress and nnU-Net's internal
+    CPU-results fallback phrase without retaining raw lines.
     """
     if stream is None:
         return
     head = bytearray()
     tail = bytearray()
     dropped = False
+    line_pending = b""
+    inspect_lines = progress_emitter is not None or internal_cpu_results_flag is not None
     try:
         while True:
             chunk = stream.read(4096)
             if not chunk:
                 break
             raw = chunk.encode("utf-8", errors="replace") if isinstance(chunk, str) else bytes(chunk)
+            if inspect_lines:
+                buf = line_pending + raw
+                parts = re.split(rb"[\r\n]+", buf)
+                for completed in parts[:-1]:
+                    if completed:
+                        _inspect_stream_line(
+                            completed,
+                            progress_emitter=progress_emitter,
+                            internal_cpu_results_flag=internal_cpu_results_flag,
+                        )
+                rem = parts[-1]
+                if len(rem) > _PROGRESS_LINE_MAX_BYTES:
+                    _inspect_stream_line(
+                        rem,
+                        progress_emitter=progress_emitter,
+                        internal_cpu_results_flag=internal_cpu_results_flag,
+                    )
+                    line_pending = rem[-_PROGRESS_LINE_KEEP_TAIL_BYTES:]
+                else:
+                    line_pending = rem
             if len(head) < head_bytes:
                 need = head_bytes - len(head)
                 head.extend(raw[:need])
@@ -900,6 +1152,12 @@ def _drain_stream(
     except (OSError, ValueError):
         pass
     finally:
+        if inspect_lines and line_pending:
+            _inspect_stream_line(
+                line_pending,
+                progress_emitter=progress_emitter,
+                internal_cpu_results_flag=internal_cpu_results_flag,
+            )
         if head:
             bucket.append(bytes(head))
         if dropped and tail:
@@ -1058,6 +1316,8 @@ def _run_managed_subprocess(
     exe_label: str,
     cancel_requested: Callable[[], bool] | None = None,
     poll_interval: float = _SUBPROCESS_POLL_INTERVAL_SECONDS,
+    progress_emitter: _ProgressEmitter | None = None,
+    internal_cpu_results_flag: list[bool] | None = None,
 ) -> tuple[int, str, str]:
     """Run *cmd* via ``Popen`` with process-group isolation, cancellation, and tree-kill."""
     check_cancelled(cancel_requested)
@@ -1086,15 +1346,21 @@ def _run_managed_subprocess(
 
     stdout_chunks: list[bytes] = []
     stderr_chunks: list[bytes] = []
+    drain_kwargs = {
+        "progress_emitter": progress_emitter,
+        "internal_cpu_results_flag": internal_cpu_results_flag,
+    }
     out_thread = threading.Thread(
         target=_drain_stream,
         args=(getattr(proc, "stdout", None), stdout_chunks),
+        kwargs=drain_kwargs,
         name="ivn-seg-stdout",
         daemon=True,
     )
     err_thread = threading.Thread(
         target=_drain_stream,
         args=(getattr(proc, "stderr", None), stderr_chunks),
+        kwargs=drain_kwargs,
         name="ivn-seg-stderr",
         daemon=True,
     )
@@ -1105,6 +1371,8 @@ def _run_managed_subprocess(
     try:
         while proc.poll() is None:
             if cancel_requested is not None and cancel_requested():
+                if progress_emitter is not None:
+                    progress_emitter.emit("cancelling", None, force=True)
                 terminate_process_tree(proc)
                 raise SegmentationCancelled("Segmentation cancelled")
             remaining = deadline - time.monotonic()
@@ -1364,6 +1632,59 @@ def _volume_content_hash(
     return hasher.hexdigest()
 
 
+def compute_inference_profile(
+    config: SegRunnerConfig,
+    *,
+    weights_sha256: str | None = None,
+) -> dict[str, Any]:
+    """Build canonical inference profile dict for cache validation (excludes ``not_on_device``)."""
+    if not isinstance(config, SegRunnerConfig):
+        raise SegmentationError(f"Expected SegRunnerConfig, got {type(config).__name__}")
+    raw_sha = config.weights_sha256 if weights_sha256 is None else weights_sha256
+    if raw_sha is None or raw_sha == "UNPINNED":
+        w_sha = "UNPINNED"
+    elif type(raw_sha) is str and _SHA256_HEX_RE.fullmatch(raw_sha):
+        w_sha = raw_sha
+    else:
+        raise SegmentationError("weights_sha256 must be None, 'UNPINNED', or 64 lowercase hex chars")
+    return {
+        "step_size": float(config.step_size),
+        "disable_tta": bool(config.disable_tta),
+        "dataset_name": str(config.dataset_name),
+        "configuration": str(config.configuration),
+        "folds": [str(f) for f in config.folds],
+        "checkpoint_name": str(config.checkpoint_name),
+        "weights_sha256": w_sha,
+    }
+
+
+def _nominal_inference_profile(config: SegRunnerConfig) -> dict[str, Any]:
+    """Nominal baseline profile assumed for legacy cache entries lacking profile metadata."""
+    return {
+        "step_size": 0.5,
+        "disable_tta": True,
+        "dataset_name": str(config.dataset_name),
+        "configuration": "3d_fullres",
+        "folds": ["0"],
+        "checkpoint_name": "checkpoint_final.pth",
+        "weights_sha256": "UNPINNED",
+    }
+
+
+def compute_inference_profile_digest(profile: Mapping[str, Any]) -> str:
+    """Deterministic SHA-256 hex digest of a canonical ``inference_profile`` mapping."""
+    if not isinstance(profile, Mapping):
+        raise SegmentationError("inference_profile must be a mapping")
+    canonical = json.dumps(
+        dict(profile),
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+        allow_nan=False,
+    )
+    return hashlib.sha256(canonical.encode("ascii")).hexdigest()
+
+
 def build_command(
     config: SegRunnerConfig,
     input_path: os.PathLike[str] | str,
@@ -1372,6 +1693,7 @@ def build_command(
     *,
     platform_name: str | None = None,
     script_path: os.PathLike[str] | str | None = None,
+    not_on_device: bool = False,
 ) -> list[str]:
     """Build a pure argv ``list[str]`` for subprocess execution (NEVER ``shell=True``).
 
@@ -1435,6 +1757,8 @@ def build_command(
             cmd.append("--disable_tta")
         if config.extra_args:
             cmd.extend(config.extra_args)
+        if not_on_device and "--not_on_device" not in cmd:
+            cmd.append("--not_on_device")
         validate_windows_batch_command(cmd, platform_name=plat)
         return cmd
 
@@ -2465,7 +2789,10 @@ def _run_subprocess_backend(
     resolved_device: str,
     config: SegRunnerConfig,
     cancel_requested: Callable[[], bool] | None = None,
-) -> tuple[np.ndarray, list[str]]:
+    *,
+    not_on_device: bool = False,
+    progress_emitter: _ProgressEmitter | None = None,
+) -> tuple[np.ndarray, list[str], bool]:
     """Run ``nnunet_cli`` or ``slicer_headless`` via managed ``Popen(..., shell=False)``."""
     tmp_path = Path(tempfile.mkdtemp(prefix="ivn_seg_"))
     try:
@@ -2492,11 +2819,18 @@ def _run_subprocess_backend(
                 script_path=script_path,
             )
         else:
-            cmd = build_command(config, in_dir, out_dir, resolved_device)
+            cmd = build_command(
+                config,
+                in_dir,
+                out_dir,
+                resolved_device,
+                not_on_device=not_on_device,
+            )
 
         env = build_subprocess_env(config, resolved_device)
         validate_windows_batch_command(cmd)
         sanitized_cmd = _sanitize_command_for_metadata(cmd)
+        internal_cpu_flag = [False]
 
         returncode, stdout_text, stderr_text = _run_managed_subprocess(
             cmd,
@@ -2504,15 +2838,24 @@ def _run_subprocess_backend(
             timeout_seconds=config.timeout_seconds,
             exe_label=sanitized_cmd[0],
             cancel_requested=cancel_requested,
+            progress_emitter=progress_emitter,
+            internal_cpu_results_flag=internal_cpu_flag,
         )
 
         check_cancelled(cancel_requested)
+        if not internal_cpu_flag[0]:
+            phrase_low = NNUNET_INTERNAL_CPU_RESULTS_PHRASE.lower()
+            if phrase_low in stdout_text.lower() or phrase_low in stderr_text.lower():
+                internal_cpu_flag[0] = True
         if returncode != 0:
             diag_parts = [part for part in (stderr_text, stdout_text) if part and part.strip()]
             combined_diag = "\n".join(diag_parts)
             detail_source = stderr_text.strip() or stdout_text.strip()
             detail = sanitize_diagnostic_text(detail_source, keep_tail=True)
-            raise _failure_type(combined_diag)(
+            err_cls = _failure_type(combined_diag)
+            if err_cls is SegmentationHostOutOfMemory:
+                raise err_cls(f"{HOST_OOM_MESSAGE_VI} (exit code {returncode})")
+            raise err_cls(
                 f"Segmentation subprocess ({sanitized_cmd[0]}) failed with exit code "
                 f"{returncode}: {detail}"
             )
@@ -2533,7 +2876,7 @@ def _run_subprocess_backend(
                 f"Subprocess segmentation affine does not match input Volume: {exc}"
             ) from exc
 
-        return raw, sanitized_cmd
+        return raw, sanitized_cmd, bool(internal_cpu_flag[0])
     finally:
         _cleanup_temp_dir(tmp_path)
 
@@ -2683,6 +3026,33 @@ def _load_from_cache(
             f"Cache metadata shape_kji {meta.get('shape_kji')!r} does not match "
             f"volume shape {list(vol.data.shape)}"
         )
+
+    # R-AI2-4: Verify inference_profile digest without altering _volume_content_hash.
+    # Profile mismatch counts as a cache miss; legacy entries with no profile are treated as nominal.
+    expected_profile = compute_inference_profile(config)
+    expected_profile_digest = compute_inference_profile_digest(expected_profile)
+    has_profile = "inference_profile" in meta
+    has_profile_digest = "inference_profile_digest" in meta
+    if has_profile or has_profile_digest:
+        cached_digest = meta.get("inference_profile_digest")
+        cached_profile = meta.get("inference_profile")
+        if has_profile:
+            if not isinstance(cached_profile, dict):
+                return None
+            try:
+                recomputed_digest = compute_inference_profile_digest(cached_profile)
+            except SegmentationError:
+                return None
+            if has_profile_digest and cached_digest != recomputed_digest:
+                return None
+            if recomputed_digest != expected_profile_digest:
+                return None
+        elif cached_digest != expected_profile_digest:
+            return None
+    else:
+        nominal_digest = compute_inference_profile_digest(_nominal_inference_profile(config))
+        if expected_profile_digest != nominal_digest:
+            return None
 
     expected_npz_sha = meta.get("npz_sha256")
     expected_raw_sha = meta.get("raw_labels_sha256")
@@ -2915,6 +3285,7 @@ def _run_segmentation_core(
     cancel_requested: Callable[[], bool] | None = None,
     cuda_available: bool | Callable[[], bool] | None = None,
     mps_available: bool | Callable[[], bool] | None = None,
+    progress_cb: Callable[[dict[str, Any]], None] | None = None,
 ) -> SegmentationResult:
     """Run DentalSegmentator segmentation on ``vol`` with deterministic disk cache.
 
@@ -2925,6 +3296,8 @@ def _run_segmentation_core(
             (or ``(raw_array, output_affine)``) for unit testing without Slicer/GPU.
         cuda_available: Optional override for CUDA availability detection.
         mps_available: Optional override for MPS availability detection.
+        progress_cb: Optional callback receiving sanitized
+            ``{"stage": <enum>, "pct": int 0..100 | None, "elapsed_s": float}`` events at <= 4 Hz.
 
     Returns:
         ``SegmentationResult`` with every present anatomical label wrapped in
@@ -2936,6 +3309,7 @@ def _run_segmentation_core(
             output geometry/labels.
     """
     start_time = time.perf_counter()
+    emitter = _ProgressEmitter(progress_cb, start_monotonic=time.monotonic())
 
     if not isinstance(config, SegRunnerConfig):
         raise SegmentationError(f"Expected SegRunnerConfig, got {type(config).__name__}")
@@ -2952,7 +3326,10 @@ def _run_segmentation_core(
     )
 
     # Semantic cache key excludes device/OS/hostname so CPU & CUDA caches are deterministic.
+    # Inference profile digest is stored and checked separately inside cache metadata (R-AI2-4).
     input_sha256 = compute_volume_hash(vol, model_version=config.model_version)
+    inference_profile = compute_inference_profile(config)
+    inference_profile_digest = compute_inference_profile_digest(inference_profile)
 
     def check_session() -> None:
         check_cancelled(cancel_requested)
@@ -2966,13 +3343,16 @@ def _run_segmentation_core(
         check_session()
         return cached
 
-    def _run_once(target_device: str) -> tuple[Any, list[str]]:
+    def _run_once(target_device: str, *, not_on_device: bool) -> tuple[Any, list[str], bool]:
         check_cancelled(cancel_requested)
+        attempt_cfg = config
+        if not_on_device and config.backend == "nnunet_cli" and "--not_on_device" not in config.extra_args:
+            attempt_cfg = replace(config, extra_args=config.extra_args + ("--not_on_device",))
         if runner_fn is not None:
             if not callable(runner_fn):
                 raise SegmentationError(f"runner_fn must be callable, got {type(runner_fn).__name__}")
             try:
-                runner_out = runner_fn(vol, target_device, config)
+                runner_out = runner_fn(vol, target_device, attempt_cfg)
                 check_cancelled(cancel_requested)
             except SegmentationError:
                 raise
@@ -2980,8 +3360,18 @@ def _run_segmentation_core(
                 raise SegmentationCancelled("Segmentation cancelled") from exc
             except Exception as exc:
                 check_cancelled(cancel_requested)
-                error = SegmentationOutOfMemory if isinstance(exc, MemoryError) else _failure_type(str(exc))
-                raise error(f"Injected segmentation runner failed: {sanitize_diagnostic_text(str(exc))}") from exc
+                error = (
+                    SegmentationHostOutOfMemory
+                    if isinstance(exc, MemoryError)
+                    else _failure_type(str(exc))
+                )
+                if error is SegmentationHostOutOfMemory:
+                    raise error(
+                        f"{HOST_OOM_MESSAGE_VI} ({sanitize_diagnostic_text(str(exc))})"
+                    ) from exc
+                raise error(
+                    f"Injected segmentation runner failed: {sanitize_diagnostic_text(str(exc))}"
+                ) from exc
 
             if isinstance(runner_out, tuple) and len(runner_out) == 2:
                 raw_inner, out_affine = runner_out
@@ -2993,20 +3383,53 @@ def _run_segmentation_core(
                     ) from exc
             else:
                 raw_inner = runner_out
-            return raw_inner, ["<injected_runner_fn>"]
-        return _run_subprocess_backend(vol, target_device, config, cancel_requested)
+            return raw_inner, ["<injected_runner_fn>"], False
+        return _run_subprocess_backend(
+            vol,
+            target_device,
+            attempt_cfg,
+            cancel_requested,
+            not_on_device=not_on_device,
+            progress_emitter=emitter,
+        )
 
+    # R-AI2-2 / R-AI2-3: Deterministic max-3-attempt CUDA OOM ladder.
+    # Host RAM OOM (SegmentationHostOutOfMemory) NEVER retries.
+    # step_size is NEVER mutated across rungs.
     device_used = resolved_device
     cuda_oom_fallback = False
-    try:
-        raw_obj, sanitized_cmd = _run_once(device_used)
-    except SegmentationOutOfMemory:
-        if config.device == "auto" and device_used == "cuda":
-            check_cancelled(cancel_requested)
-            cuda_oom_fallback = True
-            device_used = "cpu"
-            raw_obj, sanitized_cmd = _run_once(device_used)
-        else:
+    ladder_stage_reached = 0
+    nnunet_internal_results_on_cpu = False
+    current_not_on_device = False
+    emitter.emit("preprocess", None, force=False)
+
+    while True:
+        check_cancelled(cancel_requested)
+        try:
+            raw_obj, sanitized_cmd, internal_cpu = _run_once(
+                device_used, not_on_device=current_not_on_device
+            )
+            nnunet_internal_results_on_cpu = bool(internal_cpu)
+            break
+        except SegmentationCudaOutOfMemory:
+            if (
+                device_used == "cuda"
+                and ladder_stage_reached == 0
+                and config.backend == "nnunet_cli"
+            ):
+                check_cancelled(cancel_requested)
+                ladder_stage_reached = 1
+                current_not_on_device = True
+                emitter.emit("retry_not_on_device", None, force=True)
+                continue
+            if config.device == "auto" and device_used == "cuda" and ladder_stage_reached <= 1:
+                check_cancelled(cancel_requested)
+                ladder_stage_reached = 2
+                current_not_on_device = False
+                cuda_oom_fallback = True
+                device_used = "cpu"
+                emitter.emit("retry_cpu", None, force=True)
+                continue
             raise
 
     check_session()
@@ -3015,8 +3438,12 @@ def _run_segmentation_core(
     labels, label_ids = _build_label_maps(validated_raw, present_ids, vol)
 
     warnings_list = [SINUS_NOT_SEGMENTED_WARNING]
+    if ladder_stage_reached == 1 and not cuda_oom_fallback:
+        warnings_list.append("CUDA out of memory; retried with --not_on_device (results arrays on CPU).")
     if cuda_oom_fallback:
         warnings_list.append("CUDA out of memory; automatically retried on CPU.")
+    if nnunet_internal_results_on_cpu:
+        warnings_list.append("nnU-Net moved prediction results arrays to CPU internally due to low VRAM.")
 
     metadata: dict[str, Any] = {
         "schema_version": CACHE_SCHEMA_VERSION,
@@ -3026,6 +3453,10 @@ def _run_segmentation_core(
         "device_requested": config.device,
         "device_used": device_used,
         "cuda_oom_fallback": cuda_oom_fallback,
+        "ladder_stage_reached": ladder_stage_reached,
+        "nnunet_internal_results_on_cpu": nnunet_internal_results_on_cpu,
+        "inference_profile": inference_profile,
+        "inference_profile_digest": inference_profile_digest,
         "input_sha256": input_sha256,
         "series_sha256": series_hash,
         "shape_kji": [int(d) for d in vol.data.shape],
@@ -3146,12 +3577,18 @@ def run_segmentation(
     mps_available: bool | Callable[[], bool] | None = None,
     island_filter_min_volume_mm3: float | None = None,
     island_filter_connectivity: int = 26,
+    progress_cb: Callable[[dict[str, Any]], None] | None = None,
 ) -> SegmentationResult:
     """Cooperative cancellation at cache, inference and publication boundaries."""
     try:
         res = _run_segmentation_core(
-            vol, config, runner_fn=runner_fn, cancel_requested=cancel_requested,
-            cuda_available=cuda_available, mps_available=mps_available,
+            vol,
+            config,
+            runner_fn=runner_fn,
+            cancel_requested=cancel_requested,
+            cuda_available=cuda_available,
+            mps_available=mps_available,
+            progress_cb=progress_cb,
         )
         check_cancelled(cancel_requested)
         if island_filter_min_volume_mm3 is not None:
@@ -3161,4 +3598,4 @@ def run_segmentation(
             check_cancelled(cancel_requested)
         return res
     except MemoryError as exc:
-        raise SegmentationOutOfMemory("Segmentation out of memory") from exc
+        raise SegmentationHostOutOfMemory(HOST_OOM_MESSAGE_VI) from exc

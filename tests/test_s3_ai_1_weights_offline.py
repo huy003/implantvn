@@ -275,7 +275,9 @@ def test_windows_pytorch_cuda_alloc_conf_warnings_never_trip_oom_classifiers() -
         "If reserved memory is >> allocated memory try setting "
         "PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True to avoid fragmentation."
     )
-    assert seg_runner._failure_type(real_pytorch_oom) is seg_runner.SegmentationOutOfMemory
+    oom_cls = seg_runner._failure_type(real_pytorch_oom)
+    assert oom_cls is seg_runner.SegmentationCudaOutOfMemory
+    assert issubclass(oom_cls, seg_runner.SegmentationOutOfMemory)
     assert (
         clinic._segmentator_diagnostic(io.BytesIO(real_pytorch_oom.encode("utf-8")))
         == "Không đủ bộ nhớ (OOM)."

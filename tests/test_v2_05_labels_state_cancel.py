@@ -144,9 +144,9 @@ def _bundle(tmp_path, volume):
 
 
 @pytest.mark.parametrize("failure,kind", [
-    (MemoryError(), seg.SegmentationOutOfMemory),
-    (RuntimeError("CUDA OOM"), seg.SegmentationOutOfMemory),
-    (RuntimeError("CUDA out of memory allocating tensor"), seg.SegmentationOutOfMemory),
+    (MemoryError(), seg.SegmentationHostOutOfMemory),
+    (RuntimeError("CUDA OOM"), seg.SegmentationCudaOutOfMemory),
+    (RuntimeError("CUDA out of memory allocating tensor"), seg.SegmentationCudaOutOfMemory),
     (RuntimeError("tensor shape mismatch"), seg.SegmentationTensorError),
     (RuntimeError("exit code 2"), seg.SegmentationError),
 ])
@@ -157,7 +157,7 @@ def test_failure_types_do_not_use_other_runner_codes(tmp_path, volume, failure, 
 
 
 @pytest.mark.parametrize("detail,kind", [
-    ("CUDA out of memory", seg.SegmentationOutOfMemory),
+    ("CUDA out of memory", seg.SegmentationCudaOutOfMemory),
     ("tensor size mismatch", seg.SegmentationTensorError),
     ("missing TensorBoard", seg.SegmentationError),
     ("cancel during process", seg.SegmentationCancelled),
