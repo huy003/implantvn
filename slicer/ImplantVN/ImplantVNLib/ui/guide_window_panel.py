@@ -9,7 +9,7 @@ from copy import deepcopy
 import logging
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any, Callable, List, Optional
+from typing import Any, Callable, List, Optional, Tuple
 from uuid import uuid4
 
 from ivn.guide import GuideError
@@ -184,11 +184,41 @@ class GuideWindowPanel:
         idx = int(self.window_combo.currentIndex)
         return st.windows[idx].window_id if 0 <= idx < len(st.windows) else None
 
+    def active_window_drafts(self) -> Tuple[Any, ...]:
+        """Return detached copies of active draft inspection windows for GuideExportPanel."""
+        st = getattr(self, "step", None)
+        if st is None:
+            return ()
+        wins = getattr(st, "windows", None)
+        return tuple(deepcopy(wins)) if wins else ()
+
+    def _sync_guide_peer(self) -> None:
+        provider = getattr(self, "guide_provider", None)
+        if not callable(provider):
+            return
+        try:
+            guide = provider()
+        except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+            _LOGGER.debug("GuideWindowPanel._sync_guide_peer: guide_provider failed (%s)", type(exc).__name__)
+            return
+        if guide is not None and getattr(guide, "window_panel", None) is not self:
+            try:
+                guide.window_panel = self
+            except (AttributeError, RuntimeError, TypeError) as exc:
+                _LOGGER.debug("GuideWindowPanel._sync_guide_peer: attach window_panel skipped (%s)", type(exc).__name__)
+
     def _changed(self) -> None:
         # Successful window edits already invalidate the step and remove its node.
         self._discard_preview()
+        self._sync_guide_peer()
         if self.on_change is not None:
             self.on_change()
+        else:
+            provider = getattr(self, "guide_provider", None)
+            guide = provider() if callable(provider) else None
+            refresh_fn = getattr(guide, "refresh", None)
+            if callable(refresh_fn):
+                refresh_fn()
 
     def _report(self, msg: str) -> str:
         if self.info_text is not None:
@@ -345,6 +375,14 @@ class GuideWindowPanel:
         session = getattr(guide, "session", None)
         if session is None:
             raise WorkflowGateError("Thiếu phiên làm việc để kiểm tra cổng duyệt xuất STL")
+        if chairside_export.approval_required(session):
+            req_multi = getattr(guide, "_require_multi_sleeve_allowed", None)
+            if callable(req_multi):
+                req_multi(primary_plan=plan)
+            else:
+                drafts = getattr(session, "multi_implant_drafts", ()) or ()
+                if isinstance(drafts, (tuple, list)) and len(drafts) > 1:
+                    raise WorkflowGateError("BLOCKED: trụ phụ chưa được duyệt Bước 8")
         actor = self._actor(guide)
         chairside_export.require_export(session, actor, plan=plan)
         if chairside_export.approval_required(session):
@@ -458,7 +496,12 @@ class GuideWindowPanel:
                 mesh = tuple(a.copy() for a in guide._registered_mesh())
                 stop = None
                 if self.drill_stop_check is not None and self.drill_stop_check.checked:
-                    if self.stop_kit is None or self.stop_kit.currentIndex != 1 or not guide._drill_available():
+                    if (
+                        self.stop_kit is None
+                        or self.stop_kit.currentIndex != 1
+                        or chairside_export.approval_required(guide.session)
+                        or not guide._drill_available()
+                    ):
                         raise GuideWindowStepError("Cần chọn kit cữ hợp lệ cho ca mẫu")
                     stop = simulated_window_stop(plan, mesh[0], teeth, settings.spacing_mm)
                 self._preview_key = self._key(guide)
@@ -641,6 +684,14 @@ class GuideWindowPanel:
         self._build_plan = None
         self._target = None
         self._temp = None
+        provider = getattr(self, "guide_provider", None)
+        if callable(provider):
+            try:
+                guide = provider()
+                if guide is not None and getattr(guide, "window_panel", None) is self:
+                    guide.window_panel = None
+            except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+                _LOGGER.debug("GuideWindowPanel.dispose: detach window_panel skipped (%s)", type(exc).__name__)
 
     def _clear(self):
         self._discard_preview()
@@ -773,6 +824,7 @@ class GuideWindowPanel:
                     sp.blockSignals(False)
 
     def refresh(self, extra: str = "") -> None:
+        self._sync_guide_peer()
         self._check_preview()
         reason = self._sync()
         if self.widget is None:
