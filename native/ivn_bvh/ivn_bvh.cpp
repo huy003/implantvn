@@ -2182,96 +2182,22 @@ extern "C" IVN_BVH_API int32_t ivn_bvh_winding_numbers(
     }
 }
 
-extern "C" IVN_BVH_API int32_t ivn_bvh_batch_ray_first_hit(
-    const double* vertices,
-    int64_t n_vertices,
-    const int64_t* faces,
-    int64_t n_faces,
-    const double* origins,
-    const double* directions,
-    const int64_t* own_vertex,
-    const int64_t* own_face,
-    int64_t n_rays,
-    double t_min,
-    double reach,
-    double* out_t1,
-    int64_t* out_face,
-    int32_t n_threads
-) {
-    if (n_vertices <= 0 || n_faces <= 0 || n_rays < 0 || n_threads < 0) {
-        return 2;
-    }
-    if (n_faces > kMaxFaces) {
-        return 7;
-    }
-    if (vertices == nullptr || faces == nullptr) {
-        return 1;
-    }
-    if (n_rays > 0 && (origins == nullptr || directions == nullptr ||
-                       out_t1 == nullptr || out_face == nullptr)) {
-        return 1;
-    }
-    if (!std::isfinite(t_min) || t_min <= 0.0 || !std::isfinite(reach) || reach <= t_min) {
-        return 3;
-    }
+namespace {
 
-    const size_t max_size_t = std::numeric_limits<size_t>::max();
-    if (static_cast<uint64_t>(n_vertices) > max_size_t / 3ULL ||
-        static_cast<uint64_t>(n_faces) > max_size_t / 3ULL ||
-        static_cast<uint64_t>(n_rays) > max_size_t / 3ULL) {
-        return 7;
-    }
+// Own the reordered triangles and nodes. Queries only read this snapshot and
+// use per-call workers/output buffers, including concurrent depth probes.
+struct RayBvh {
+    int64_t vertex_count;
+    std::vector<BvhNode> nodes;
+    std::vector<RayTri> ray_tris;
 
-    const size_t n_v_vals = static_cast<size_t>(n_vertices) * 3;
-    for (size_t i = 0; i < n_v_vals; ++i) {
-        if (!std::isfinite(vertices[i])) {
-            return 4;
-        }
-    }
-
-    const size_t n_f_vals = static_cast<size_t>(n_faces) * 3;
-    for (size_t i = 0; i < n_f_vals; ++i) {
-        const int64_t idx = faces[i];
-        if (idx < 0 || idx >= n_vertices) {
-            return 5;
-        }
-    }
-
-    const size_t n_r_vals = static_cast<size_t>(n_rays) * 3;
-    for (size_t i = 0; i < n_r_vals; ++i) {
-        if (!std::isfinite(origins[i]) || !std::isfinite(directions[i])) {
-            return 6;
-        }
-    }
-
-    if (own_vertex != nullptr) {
-        for (int64_t r = 0; r < n_rays; ++r) {
-            const int64_t ov = own_vertex[r];
-            if (ov < -1 || ov >= n_vertices) {
-                return 5;
-            }
-        }
-    }
-    if (own_face != nullptr) {
-        for (int64_t r = 0; r < n_rays; ++r) {
-            const int64_t of_idx = own_face[r];
-            if (of_idx < -1 || of_idx >= n_faces) {
-                return 5;
-            }
-        }
-    }
-
-    if (n_rays == 0) {
-        return 0;
-    }
-
-    try {
+    RayBvh(const double* vertices, int64_t n_vertices, const int64_t* faces, int64_t n_faces)
+        : vertex_count(n_vertices) {
         const uint32_t nf32 = static_cast<uint32_t>(n_faces);
-        std::vector<BvhNode> nodes;
         std::vector<uint32_t> order;
         build_bvh_nodes_and_order(vertices, faces, nf32, true, nodes, order);
 
-        std::vector<RayTri> ray_tris(nf32);
+        ray_tris.resize(nf32);
         for (uint32_t k = 0; k < nf32; ++k) {
             const size_t fi = static_cast<size_t>(order[k]);
             const int64_t f0 = faces[fi * 3 + 0];
@@ -2306,7 +2232,111 @@ extern "C" IVN_BVH_API int32_t ivn_bvh_batch_ray_first_hit(
                 order[k], 0
             };
         }
+    }
+};
 
+int32_t validate_ray_mesh(
+    const double* vertices,
+    int64_t n_vertices,
+    const int64_t* faces,
+    int64_t n_faces
+) noexcept {
+    if (n_vertices <= 0 || n_faces <= 0) {
+        return 2;
+    }
+    const size_t max_size_t = std::numeric_limits<size_t>::max();
+    if (n_faces > kMaxFaces || static_cast<uint64_t>(n_vertices) > max_size_t / 3ULL ||
+        static_cast<uint64_t>(n_faces) > max_size_t / 3ULL) {
+        return 7;
+    }
+    if (vertices == nullptr || faces == nullptr) {
+        return 1;
+    }
+    const size_t n_v_vals = static_cast<size_t>(n_vertices) * 3;
+    for (size_t i = 0; i < n_v_vals; ++i) {
+        if (!std::isfinite(vertices[i])) {
+            return 4;
+        }
+    }
+
+    const size_t n_f_vals = static_cast<size_t>(n_faces) * 3;
+    for (size_t i = 0; i < n_f_vals; ++i) {
+        const int64_t idx = faces[i];
+        if (idx < 0 || idx >= n_vertices) {
+            return 5;
+        }
+    }
+
+    return 0;
+}
+
+int32_t validate_rays(
+    int64_t n_vertices, int64_t n_faces,
+    const double* origins,
+    const double* directions,
+    const int64_t* own_vertex,
+    const int64_t* own_face,
+    int64_t n_rays,
+    double t_min,
+    double reach,
+    double* out_t1,
+    int64_t* out_face,
+    int32_t n_threads
+) noexcept {
+    if (n_rays < 0 || n_threads < 0) {
+        return 2;
+    }
+    if (n_rays > 0 && (origins == nullptr || directions == nullptr ||
+                       out_t1 == nullptr || out_face == nullptr)) {
+        return 1;
+    }
+    if (!std::isfinite(t_min) || t_min <= 0.0 || !std::isfinite(reach) || reach <= t_min) {
+        return 3;
+    }
+    if (static_cast<uint64_t>(n_rays) > std::numeric_limits<size_t>::max() / 3ULL) {
+        return 7;
+    }
+    const size_t n_r_vals = static_cast<size_t>(n_rays) * 3;
+    for (size_t i = 0; i < n_r_vals; ++i) {
+        if (!std::isfinite(origins[i]) || !std::isfinite(directions[i])) {
+            return 6;
+        }
+    }
+
+    if (own_vertex != nullptr) {
+        for (int64_t r = 0; r < n_rays; ++r) {
+            const int64_t ov = own_vertex[r];
+            if (ov < -1 || ov >= n_vertices) {
+                return 5;
+            }
+        }
+    }
+    if (own_face != nullptr) {
+        for (int64_t r = 0; r < n_rays; ++r) {
+            const int64_t of_idx = own_face[r];
+            if (of_idx < -1 || of_idx >= n_faces) {
+                return 5;
+            }
+        }
+    }
+
+    return 0;
+}
+
+int32_t trace_rays(
+    const RayBvh& tree,
+    const double* origins,
+    const double* directions,
+    const int64_t* own_vertex,
+    const int64_t* own_face,
+    int64_t n_rays,
+    double t_min,
+    double reach,
+    double* out_t1,
+    int64_t* out_face,
+    int32_t n_threads
+) noexcept {
+    try {
         const unsigned hw = std::thread::hardware_concurrency();
         const int64_t hw_threads = (hw > 0) ? static_cast<int64_t>(hw) : 1;
         const int64_t max_threads = std::max<int64_t>(hw_threads, 256);
@@ -2322,8 +2352,8 @@ extern "C" IVN_BVH_API int32_t ivn_bvh_batch_ray_first_hit(
             eff_threads = n_rays;
         }
 
-        const BvhNode* nodes_ptr = nodes.data();
-        const RayTri* tris_ptr = ray_tris.data();
+        const BvhNode* nodes_ptr = tree.nodes.data();
+        const RayTri* tris_ptr = tree.ray_tris.data();
         if (eff_threads <= 1) {
             ray_range(
                 nodes_ptr, tris_ptr, origins, directions, own_vertex, own_face,
@@ -2352,4 +2382,95 @@ extern "C" IVN_BVH_API int32_t ivn_bvh_batch_ray_first_hit(
     } catch (...) {
         return 8;
     }
+}
+
+}  // namespace
+
+extern "C" IVN_BVH_API int32_t ivn_bvh_batch_ray_first_hit(
+    const double* vertices,
+    int64_t n_vertices,
+    const int64_t* faces,
+    int64_t n_faces,
+    const double* origins,
+    const double* directions,
+    const int64_t* own_vertex,
+    const int64_t* own_face,
+    int64_t n_rays,
+    double t_min,
+    double reach,
+    double* out_t1,
+    int64_t* out_face,
+    int32_t n_threads
+) {
+    const int32_t mesh_rc = validate_ray_mesh(vertices, n_vertices, faces, n_faces);
+    if (mesh_rc != 0) {
+        return mesh_rc;
+    }
+    const int32_t rc = validate_rays(n_vertices, n_faces, origins, directions, own_vertex, own_face,
+                                     n_rays, t_min, reach, out_t1, out_face, n_threads);
+    if (rc != 0 || n_rays == 0) {
+        return rc;
+    }
+    try {
+        const RayBvh tree(vertices, n_vertices, faces, n_faces);
+        return trace_rays(tree, origins, directions, own_vertex, own_face,
+                          n_rays, t_min, reach, out_t1, out_face, n_threads);
+    } catch (...) {
+        return 8;
+    }
+}
+
+// Optional reusable ABI. The owner must keep the handle alive through all queries.
+extern "C" IVN_BVH_API int32_t ivn_bvh_ray_create(
+    const double* vertices,
+    int64_t n_vertices,
+    const int64_t* faces,
+    int64_t n_faces,
+    void** out_handle
+) {
+    if (out_handle == nullptr) {
+        return 1;
+    }
+    *out_handle = nullptr;
+    const int32_t rc = validate_ray_mesh(vertices, n_vertices, faces, n_faces);
+    if (rc != 0) {
+        return rc;
+    }
+    try {
+        *out_handle = new RayBvh(vertices, n_vertices, faces, n_faces);
+        return 0;
+    } catch (...) {
+        return 8;
+    }
+}
+
+extern "C" IVN_BVH_API void ivn_bvh_ray_destroy(void* handle) {
+    delete static_cast<RayBvh*>(handle);
+}
+
+extern "C" IVN_BVH_API int32_t ivn_bvh_ray_query(
+    const void* handle,
+    const double* origins,
+    const double* directions,
+    const int64_t* own_vertex,
+    const int64_t* own_face,
+    int64_t n_rays,
+    double t_min,
+    double reach,
+    double* out_t1,
+    int64_t* out_face,
+    int32_t n_threads
+) {
+    if (handle == nullptr) {
+        return 1;
+    }
+    const auto& tree = *static_cast<const RayBvh*>(handle);
+    const int32_t rc = validate_rays(tree.vertex_count, static_cast<int64_t>(tree.ray_tris.size()),
+                                     origins, directions, own_vertex, own_face, n_rays,
+                                     t_min, reach, out_t1, out_face, n_threads);
+    if (rc != 0 || n_rays == 0) {
+        return rc;
+    }
+    return trace_rays(tree, origins, directions, own_vertex, own_face,
+                      n_rays, t_min, reach, out_t1, out_face, n_threads);
 }
