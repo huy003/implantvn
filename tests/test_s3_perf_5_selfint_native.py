@@ -437,6 +437,71 @@ int main() {
     check_case(vm, fm, 0.0, 1, 5, 8, 40, 0);
     check_case(vm, fm, 0.0, 1, 0, 4, 40, 0);
 
+    // 8. Disjoint-AABB 1..4 ulp near-coplanar double sheets with eps > 0 (P0-1 regression)
+    {
+        const double eps64 = std::numeric_limits<double>::epsilon();
+        std::vector<double> v_sheet_sep = {
+            0.0, 0.0, 1.0,  2.0, 0.0, 1.0,  0.0, 2.0, 1.0,
+            0.2, 0.2, 1.0 + eps64,  1.8, 0.2, 1.0 + eps64,  0.2, 1.8, 1.0 + eps64
+        };
+        check_case(v_sheet_sep, fp, 1e-9, 1, 8, 1, 1, 0);
+        check_case(v_sheet_sep, fp, 0.0, 1, 8, 1, 0, 0);
+        check_case(v_sheet_sep, fp, 1e-9, 0, 8, 1, 0, 0);
+    }
+
+    // 9. Canonical face_id ordering on near-coplanar drop-axis mismatch (P0-2 regression)
+    {
+        std::vector<double> v_ord = {
+            -4.440892098500626e-22, -9.999999999999997e-07, -1.999999999999999e-06,
+            -2.0000000000000003e-06, 2.0000000000000008e-06, 1.999999999999999e-06,
+            -1.9999999999999995e-06, 1.000000000000001e-06, 2.0000000000000008e-06,
+            1.1102230246251564e-21, 1.0e-06, -2.0e-06,
+            -1.9999999999999995e-06, 2.0000000000000003e-06, 1.999999999999999e-06
+        };
+        std::vector<int64_t> f_fwd = {4, 3, 1,  2, 3, 0};
+        std::vector<int64_t> f_rev = {2, 3, 0,  4, 3, 1};
+        check_case(v_ord, f_fwd, 0.0, 1, 8, 1, 1, 0);
+        check_case(v_ord, f_rev, 0.0, 1, 8, 1, 0, 0);
+    }
+
+    // 10. Repeated vertex IDs inside faces, -0.0, DBL_MAX eps, and subnormal interval bound (P1)
+    {
+        std::vector<double> v_rep = {0,0,0, 1,0,0, 0,1,0, 0.5,0.5,-0.0};
+        std::vector<int64_t> f_rep = {0,0,1, 0,1,1, 0,0,0, 0,1,2};
+        check_case(v_rep, f_rep, dmax, 1, 8, 2, 0, 0);
+        check_case(v_rep, f_rep, -0.0, 0, 8, 1, 0, 0);
+
+        std::vector<double> v_sub_int = {
+            -1.0, 0.0, 1.0,  0.0, 0.0, -1.0,  5.0 * dmin, 0.0, 1.0,
+            0.0, -1.0, 0.0,  3.0 * dmin, 1.0, 0.0,  1.0, 1.0, 0.0
+        };
+        check_case(v_sub_int, fp, 0.0, 0, 8, 1, 1, 0);
+        check_case(v_sub_int, fp, 0.0, 1, 8, 1, 1, 0);
+    }
+
+    // 11. Stage D dyadic BigInt: mixed 2^405 + 2^360 near-coplanar & huge coplanar overlap
+    {
+        const double s_near = std::ldexp(1.0, 405);
+        const double e_big = std::ldexp(1.0, 360);
+        std::vector<double> v_nb = {
+            s_near, s_near, s_near,
+            s_near + 2.0 * e_big, s_near, s_near,
+            s_near, s_near + 2.0 * e_big, s_near,
+            s_near + 0.5 * e_big, s_near + 0.5 * e_big, s_near
+        };
+        check_case(v_nb, ff, 0.0, 1, 8, 1, 1, 1);
+
+        std::vector<double> v_nb_sep = {
+            s_near, s_near, s_near,
+            s_near + 2.0 * e_big, s_near, s_near,
+            s_near, s_near + 2.0 * e_big, s_near,
+            s_near + 0.5 * e_big, s_near + 0.5 * e_big, s_near + std::ldexp(1.0, 353),
+            s_near + 1.5 * e_big, s_near + 0.5 * e_big, s_near + std::ldexp(1.0, 353),
+            s_near + 0.5 * e_big, s_near + 1.5 * e_big, s_near + std::ldexp(1.0, 353)
+        };
+        check_case(v_nb_sep, fp, std::ldexp(1.0, 365), 1, 8, 1, 1, 0);
+    }
+
     // 7. Fail-closed ABI error checks
     int64_t nh = 0, nc = 0, nw = 0;
     assert(ivn_selfint_detect(nullptr, 3, fp.data(), 2, 0.0, 1, 0, &nh, &nc, nullptr, nullptr, &nw, 1) == 1);
@@ -459,7 +524,8 @@ int main() {
     cmd = [
         cxx, "-std=c++17", "-O1", "-g", "-fno-omit-frame-pointer", "-ffp-contract=off",
         "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
-        "-Wall", "-Wextra", "-Wpedantic", "-Werror",
+        "-Wall", "-Wextra", "-Wpedantic", "-Wconversion", "-Wsign-conversion",
+        "-Wshadow", "-Wdouble-promotion", "-Wundef", "-Wcast-align", "-Werror",
         str(SELFINT_SOURCE), str(driver), "-o", str(san_bin),
     ]
     if sys.platform != "darwin":
@@ -774,6 +840,84 @@ def test_parity_near_coplanar_grazing_se3_scales_and_degenerate(selfint_lib_path
     rnb = _assert_parity(v_near_big, f_fold, selfint_lib_path, eps=0.0, check_patch=True, label="stage_d_near_big")
     assert (rnb.n_hits, rnb.n_coplanar) == (1, 1)
 
+    # P0-1 regression: disjoint unpadded AABBs with 1..4 ulp separation along x, y, z and eps > 0
+    eps64 = float(np.finfo(np.float64).eps)
+    for axis in range(3):
+        for k_ulp in (1, 2, 3, 4, 5):
+            base = np.array(
+                [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 2.0, 0.0],
+                 [0.2, 0.2, 0.0], [1.8, 0.2, 0.0], [0.2, 1.8, 0.0]],
+                dtype=np.float64,
+            )
+            p = np.roll(base, axis + 1, axis=1)
+            p[:, axis] = 1.0
+            p[3:, axis] = 1.0 + k_ulp * eps64
+            r_def = _assert_parity(
+                p, f_pair, selfint_lib_path, eps=None, check_patch=True,
+                label=f"disjoint_aabb_ax{axis}_u{k_ulp}_def",
+            )
+            r_zero = _assert_parity(
+                p, f_pair, selfint_lib_path, eps=0.0, check_patch=True,
+                label=f"disjoint_aabb_ax{axis}_u{k_ulp}_0",
+            )
+            _assert_parity(
+                p, f_pair, selfint_lib_path, eps=None, check_patch=False,
+                label=f"disjoint_aabb_ax{axis}_u{k_ulp}_ncp",
+            )
+            assert (r_def.n_hits, r_def.n_coplanar) == (1, 0)
+            assert int(r_def.witness_kinds[0]) == _selfint_native.KIND_NEAR_COPLANAR_OVERLAP
+            assert (r_zero.n_hits, r_zero.n_coplanar) == (0, 0)
+
+    # Disjoint in both 3D AABB and 2D projection (must stay 0 hits even within 1 ulp)
+    v_disj_xy = np.array(
+        [[0.0, 0.0, 1.0], [1.0, 0.0, 1.0], [0.0, 1.0, 1.0],
+         [2.0, 0.0, 1.0 + eps64], [3.0, 0.0, 1.0 + eps64], [2.0, 1.0, 1.0 + eps64]],
+        dtype=np.float64,
+    )
+    r_dxy = _assert_parity(v_disj_xy, f_pair, selfint_lib_path, eps=10.0, check_patch=True, label="disjoint_xy_u1")
+    assert (r_dxy.n_hits, r_dxy.n_coplanar) == (0, 0)
+
+    # P0-2 regression: canonical ascending face_id order for near-coplanar drop-axis mismatch
+    v_ord = np.array(
+        [[-4.440892098500626e-22, -9.999999999999997e-07, -1.999999999999999e-06],
+         [-2.0000000000000003e-06, 2.0000000000000008e-06, 1.999999999999999e-06],
+         [-1.9999999999999995e-06, 1.000000000000001e-06, 2.0000000000000008e-06],
+         [1.1102230246251564e-21, 1.0e-06, -2.0e-06],
+         [-1.9999999999999995e-06, 2.0000000000000003e-06, 1.999999999999999e-06]],
+        dtype=np.float64,
+    )
+    f_ord_fwd = np.array([[4, 3, 1], [2, 3, 0]], dtype=np.int64)
+    f_ord_rev = np.array([[2, 3, 0], [4, 3, 1]], dtype=np.int64)
+    assert _assert_parity(v_ord, f_ord_fwd, selfint_lib_path, eps=0.0, check_patch=True, label="ord_fwd").n_hits == 1
+    assert _assert_parity(v_ord, f_ord_rev, selfint_lib_path, eps=0.0, check_patch=True, label="ord_rev").n_hits == 0
+
+    # Repeated vertex IDs inside faces, -0.0, and quantized-grid differential fuzz
+    v_rep = np.array(
+        [[0.0, 0.0, -0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.5, 0.5, 0.0], [0.5, 0.5, 1.0]],
+        dtype=np.float64,
+    )
+    f_rep = np.array([[0, 0, 1], [0, 1, 1], [0, 0, 0], [0, 1, 2], [3, 4, 4]], dtype=np.int64)
+    _assert_parity(v_rep, f_rep, selfint_lib_path, eps=-0.0, check_patch=True, label="rep_ids_cp1")
+    _assert_parity(v_rep, f_rep, selfint_lib_path, eps=0.0, check_patch=False, label="rep_ids_cp0")
+
+    rng_grid = np.random.default_rng(123456)
+    for trial in range(40):
+        grid_n = int(rng_grid.choice([2, 3, 4]))
+        nv = int(rng_grid.integers(5, 20))
+        nf = int(rng_grid.integers(6, 35))
+        vg = rng_grid.integers(-grid_n, grid_n + 1, size=(nv, 3)).astype(np.float64)
+        if trial % 3 == 0:
+            vg = vg + rng_grid.integers(-5, 6, size=(nv, 3)).astype(np.float64) * eps64
+        if trial % 5 == 0:
+            vg = vg * (10.0 ** float(rng_grid.choice([-12, -6, 0, 6, 12, 120, -120])))
+        fg = rng_grid.integers(0, nv, size=(nf, 3), dtype=np.int64)
+        ev = 0.0 if trial % 2 == 0 else None
+        r1 = _assert_parity(vg, fg, selfint_lib_path, eps=ev, check_patch=True, n_threads=1, label=f"grid_{trial}")
+        r4 = _assert_parity(vg, fg, selfint_lib_path, eps=ev, check_patch=True, n_threads=4, label=f"grid_{trial}_4t")
+        assert np.array_equal(r1.witness_pairs, r4.witness_pairs)
+        assert np.array_equal(r1.witness_kinds, r4.witness_kinds)
+        _assert_parity(vg, fg, selfint_lib_path, eps=ev, check_patch=False, label=f"grid_{trial}_ncp")
+
 
 def test_parity_random_soup_and_bitwise_thread_determinism(selfint_lib_path: Path) -> None:
     rng = np.random.default_rng(777)
@@ -854,11 +998,44 @@ def test_adversarial_fail_closed_and_symlinks(
     build_mod = _load_build_module()
     with pytest.raises(build_mod.SelfIntBuildError, match="symlink"):
         build_mod.build_selfint(out_path=link)
+    sym_src = tmp_path / "sym_selfint.cpp"
+    sym_src.symlink_to(SELFINT_SOURCE)
+    with pytest.raises(build_mod.SelfIntBuildError, match="symlink"):
+        build_mod.build_selfint(out_dir=tmp_path / "out_ok", source=sym_src)
+    real_out_dir = tmp_path / "real_out_dir"
+    real_out_dir.mkdir()
+    sym_out_dir = tmp_path / "sym_out_dir"
+    sym_out_dir.symlink_to(real_out_dir)
+    with pytest.raises(build_mod.SelfIntBuildError, match="symlink"):
+        build_mod.build_selfint(out_dir=sym_out_dir)
+    with pytest.raises(build_mod.SelfIntBuildError):
+        build_mod.build_selfint(out_path=real_out_dir)
+    for bad_build_path in ("", "   ", f"{tmp_path}\x00evil"):
+        with pytest.raises(build_mod.SelfIntBuildError):
+            build_mod.build_selfint(out_path=bad_build_path)
+        with pytest.raises(build_mod.SelfIntBuildError):
+            build_mod.build_selfint(out_dir=bad_build_path)
+        with pytest.raises(build_mod.SelfIntBuildError):
+            build_mod.build_selfint(source=bad_build_path)
 
-    # Empty/whitespace/NUL paths
-    for bad_path in ("", "   ", f"{selfint_lib_path}\x00evil"):
+    # Non-regular library path (directory) and Windows reparse attribute check
+    assert not _selfint_native.selfint_available(lib_path=real_out_dir)
+    with pytest.raises(_selfint_native.SelfIntUnavailableError):
+        _selfint_native.load_selfint_library(lib_path=real_out_dir)
+    fake_stat = mock.MagicMock(st_mode=0o100644, st_file_attributes=0x0400)
+    with mock.patch.object(_selfint_native.sys, "platform", "win32"):
+        assert _selfint_native._is_symlink_or_reparse(fake_stat) is True
+
+    # Empty/whitespace/NUL/non-pathlib inputs (explicit & env)
+    for bad_path in ("", "   ", f"{selfint_lib_path}\x00evil", 123):
         with pytest.raises(_selfint_native.SelfIntUnavailableError):
             _selfint_native.load_selfint_library(lib_path=bad_path)
+    monkeypatch.setenv("IVN_SELFINT_LIB", "   ")
+    with pytest.raises(_selfint_native.SelfIntUnavailableError):
+        _selfint_native.load_selfint_library()
+    monkeypatch.setenv("IVN_SELFINT_LIB", str(dangling))
+    with pytest.raises(_selfint_native.SelfIntUnavailableError, match="symlink"):
+        _selfint_native.load_selfint_library()
 
     # Invalid Python arguments
     for bad in (np.nan, np.inf, -np.inf):
@@ -925,6 +1102,29 @@ def test_adversarial_fail_closed_and_symlinks(
         lib_path=selfint_lib_path,
     )
     assert r_fort.n_hits == 0 and r_fort.n_coplanar == 6
+
+    # Byte-swapped & read-only arrays
+    v_be = v.astype(">f8").copy()
+    f_be = f.astype(">i8").copy()
+    v_be.setflags(write=False)
+    f_be.setflags(write=False)
+    r_be = _selfint_native.detect_self_intersections(
+        v_be, f_be, eps=-0.0, check_patch=True, lib_path=selfint_lib_path
+    )
+    assert r_be.n_hits == 0 and r_be.n_coplanar == 6
+
+    # Fail-closed guard if native library returns impossible counts
+    def _bad_native(_v, _nv, _f, _nf, _e, _cp, _mw, p_nh, p_nc, _wp, _wk, p_nw, _nt):
+        p_nh._obj.value = 1
+        p_nc._obj.value = 0
+        p_nw._obj.value = 99
+        return 0
+
+    fake_lib = mock.MagicMock()
+    fake_lib.ivn_selfint_detect.side_effect = _bad_native
+    with mock.patch.object(_selfint_native, "load_selfint_library", return_value=fake_lib):
+        with pytest.raises(RuntimeError, match="invalid counts"):
+            _selfint_native.detect_self_intersections(v, f, max_witnesses=4, lib_path=selfint_lib_path)
 
     # Direct C ABI fail-closed checks (bypassing Python validation)
     lib = _selfint_native.load_selfint_library(lib_path=selfint_lib_path)

@@ -47,7 +47,7 @@ def _is_symlink_or_reparse_path(path: Path) -> bool:
     except (FileNotFoundError, NotADirectoryError):
         return False
     except OSError as exc:
-        raise SelfIntBuildError(f"Cannot inspect output path {path}: {exc}") from exc
+        raise SelfIntBuildError(f"Cannot inspect path {path}: {exc}") from exc
     if stat.S_ISLNK(st.st_mode):
         return True
     if sys.platform == "win32":
@@ -55,6 +55,32 @@ def _is_symlink_or_reparse_path(path: Path) -> bool:
         if attrs & _FILE_ATTRIBUTE_REPARSE_POINT:
             return True
     return False
+
+
+def _is_existing_non_regular_file(path: Path) -> bool:
+    try:
+        st = os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError as exc:
+        raise SelfIntBuildError(f"Cannot inspect output path {path}: {exc}") from exc
+    return not stat.S_ISREG(st.st_mode)
+
+
+def _normalize_path_arg(raw: Union[str, os.PathLike], label: str) -> Path:
+    try:
+        raw_str = os.fspath(raw)
+    except TypeError as exc:
+        raise SelfIntBuildError(f"Invalid {label} path: {raw!r}") from exc
+    if isinstance(raw_str, bytes):
+        raw_str = os.fsdecode(raw_str)
+    if not raw_str or not raw_str.strip() or "\x00" in raw_str:
+        raise SelfIntBuildError(f"Invalid {label} path: {raw!r}")
+    return Path(raw_str).expanduser()
+
+
+def _is_darwin_system_root_symlink(path: Path) -> bool:
+    return sys.platform == "darwin" and os.path.normpath(os.fspath(path)) in ("/tmp", "/var")
 
 
 def _run_cmd(cmd: Sequence[str], *, cwd: Optional[Path] = None) -> None:
@@ -272,29 +298,44 @@ def build_selfint(
     if out_path is not None and out_dir is not None:
         raise SelfIntBuildError("Specify either out_path or out_dir, not both.")
 
-    src = (
-        Path(source)
+    raw_src = (
+        _normalize_path_arg(source, "source")
         if source is not None
         else (Path(__file__).resolve().parent / "ivn_selfint.cpp")
     )
-    src = src.resolve()
+    if _is_symlink_or_reparse_path(raw_src):
+        raise SelfIntBuildError(f"Refusing to compile symlink/reparse point source: {raw_src}")
+    src = raw_src.resolve()
     if not src.is_file():
         raise SelfIntBuildError(f"Source file not found: {src}")
 
     if out_path is not None:
-        raw_out = Path(out_path).expanduser()
+        raw_out = _normalize_path_arg(out_path, "out_path")
         if _is_symlink_or_reparse_path(raw_out):
-            raise SelfIntBuildError(f"Refusing to write build output through symlink: {raw_out}")
+            raise SelfIntBuildError(
+                f"Refusing to write build output through symlink/reparse point: {raw_out}"
+            )
+        if _is_existing_non_regular_file(raw_out):
+            raise SelfIntBuildError(f"Output path exists and is not a regular file: {raw_out}")
         output = raw_out.resolve()
     else:
-        target_dir = (
-            Path(out_dir).expanduser()
-            if out_dir is not None
-            else (Path(tempfile.gettempdir()) / "ivn_selfint")
-        )
+        if out_dir is not None:
+            target_dir = _normalize_path_arg(out_dir, "out_dir")
+            if not _is_darwin_system_root_symlink(target_dir) and _is_symlink_or_reparse_path(
+                target_dir
+            ):
+                raise SelfIntBuildError(
+                    f"Refusing to write build output into symlink/reparse point dir: {target_dir}"
+                )
+        else:
+            target_dir = Path(tempfile.gettempdir()) / "ivn_selfint"
         raw_out = target_dir / default_library_filename()
         if _is_symlink_or_reparse_path(raw_out):
-            raise SelfIntBuildError(f"Refusing to write build output through symlink: {raw_out}")
+            raise SelfIntBuildError(
+                f"Refusing to write build output through symlink/reparse point: {raw_out}"
+            )
+        if _is_existing_non_regular_file(raw_out):
+            raise SelfIntBuildError(f"Output path exists and is not a regular file: {raw_out}")
         output = raw_out.resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
 
