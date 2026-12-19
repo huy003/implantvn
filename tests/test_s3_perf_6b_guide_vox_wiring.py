@@ -173,6 +173,45 @@ def _disable_native(monkeypatch: pytest.MonkeyPatch, value: str = "1") -> None:
     monkeypatch.setenv("IVN_DISABLE_NATIVE_GUIDE_VOX", value)
 
 
+def _canonical_oriented_triangle_diff(
+    vn: np.ndarray,
+    fn: np.ndarray,
+    vp: np.ndarray,
+    fp: np.ndarray,
+    *,
+    v_tol: float,
+) -> Tuple[int, float]:
+    """Return ``(symmetric_diff_count, max_vertex_dist)`` of oriented triangle sets."""
+    from scipy.spatial import cKDTree
+
+    assert vn.shape == vp.shape, f"vertex shape mismatch: native={vn.shape} vs py={vp.shape}"
+    assert fn.shape == fp.shape, f"face shape mismatch: native={fn.shape} vs py={fp.shape}"
+    if vn.shape[0] == 0 and fn.shape[0] == 0:
+        return 0, 0.0
+    dists, idx = cKDTree(vp).query(vn)
+    assert int(np.unique(idx).shape[0]) == int(vp.shape[0]), "vertex match is not a 1-to-1 bijection"
+    max_v_diff = float(np.max(dists))
+    assert max_v_diff <= v_tol, f"max vertex mismatch {max_v_diff:.3e} > {v_tol:.3e}"
+
+    def _canon_set(faces: np.ndarray) -> set:
+        out = set()
+        for a, b, c in faces:
+            ia, ib, ic = int(a), int(b), int(c)
+            if ib <= ia and ib <= ic:
+                out.add((ib, ic, ia))
+            elif ic <= ia and ic <= ib:
+                out.add((ic, ia, ib))
+            else:
+                out.add((ia, ib, ic))
+        return out
+
+    sn = _canon_set(idx[fn])
+    sp = _canon_set(fp)
+    assert len(sn) == int(fn.shape[0]), "duplicate oriented triangles in native mesh"
+    assert len(sp) == int(fp.shape[0]), "duplicate oriented triangles in Python mesh"
+    return len(sn.symmetric_difference(sp)), max_v_diff
+
+
 def _assert_watertight_result(res, expected_genus: int) -> None:
     rep = mesh_topology_report(res.vertices, res.faces)
     assert rep.is_closed_manifold is True
@@ -342,17 +381,30 @@ def test_native_vs_python_multi_sleeve_lip_seat_window_parity(
     assert nat_res.faces.shape == py_res.faces.shape
     assert abs(vol_nat - vol_py) / vol_py < 1e-5
     assert abs(nat_res.checks["min_gap_mm"] - py_res.checks["min_gap_mm"]) < 0.05
-    assert abs(nat_res.checks["min_thickness_mm"] - py_res.checks["min_thickness_mm"]) < 0.05
+    tmin_py = float(py_res.checks["min_thickness_mm"])
+    tmin_nat = float(nat_res.checks["min_thickness_mm"])
+    assert abs(tmin_nat - tmin_py) < 1e-9, (
+        f"use_opening={use_opening}: tmin_nat={tmin_nat:.12f} vs tmin_py={tmin_py:.12f} "
+        f"(delta={abs(tmin_nat - tmin_py):.3e})"
+    )
     for r_n, r_p in zip(nat_res.checks["bore_rho_exact_min_mm"], py_res.checks["bore_rho_exact_min_mm"]):
         assert abs(r_n - r_p) < 0.05
     for s_n, s_p in zip(nat_res.checks["seats"], py_res.checks["seats"]):
         assert abs(s_n["seat_radius_min_mm"] - s_p["seat_radius_min_mm"]) < 0.05
     assert nat_res.checks["windows"][0]["min_signed_distance_mm"] >= -nat_res.checks["tolerance_mm"]
 
-    # Strict symmetric nearest-vertex and surface-to-surface parity regression gate
+    # Strict canonical oriented triangle-set parity (S3-PERF-14a / Opus P2-1),
+    # plus symmetric nearest-vertex and surface-to-surface parity regression gate
     # (guards against missing local housing cap before _smooth_opening, which caused 0.1533 mm drift).
     from scipy.spatial import cKDTree
     from ivn.mesh_offset import unsigned_distance_to_mesh
+
+    tri_diff, max_v_diff = _canonical_oriented_triangle_diff(
+        nat_res.vertices, nat_res.faces, py_res.vertices, py_res.faces, v_tol=1e-4
+    )
+    assert tri_diff == 0, (
+        f"use_opening={use_opening}: {tri_diff} differing oriented triangles (max_v_diff={max_v_diff:.3e} mm)"
+    )
 
     sym_nn_max = float(
         max(
@@ -406,7 +458,14 @@ def test_native_iso_with_inflated_unflanged_seat_matches_python(
     assert nat_res.checks["iso_backend"] == "native_cpp"
     assert nat_res.checks["iso_method"] == "marching_tets"
     vol_py = float(py_res.checks["signed_volume_mm3"])
-    assert abs(float(nat_res.checks["signed_volume_mm3"]) - vol_py) / vol_py < 5e-3
+    assert abs(float(nat_res.checks["signed_volume_mm3"]) - vol_py) / vol_py < 1e-12
+    tri_diff, max_v_diff = _canonical_oriented_triangle_diff(
+        nat_res.vertices, nat_res.faces, py_res.vertices, py_res.faces, v_tol=1e-12
+    )
+    assert tri_diff == 0, f"inflated seat MT: {tri_diff} differing oriented triangles (max_v_diff={max_v_diff:.3e} mm)"
+    tmin_py = float(py_res.checks["min_thickness_mm"])
+    tmin_nat = float(nat_res.checks["min_thickness_mm"])
+    assert abs(tmin_nat - tmin_py) < 1e-9, f"inflated seat MT: tmin delta={abs(tmin_nat - tmin_py):.3e}"
 
 
 # ---------------------------------------------------------------------------- Fallback & Error Handling
