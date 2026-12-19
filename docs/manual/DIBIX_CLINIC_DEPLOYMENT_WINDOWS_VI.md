@@ -256,7 +256,7 @@ Sau khi hoàn tất cài đặt ứng dụng và gói AI, quản trị viên CNT
 
 ---
 
-## 7. Thu Thập Nhật Ký Gỡ Lỗi Không Chứa PHI (`collect_logs.py`) & Xử Lý Sự Cố
+## 7. Thu Thập Nhật Ký Gỡ Lỗi Đã Sàng Lọc PHI Theo Mẫu (`collect_logs.py`) & Xử Lý Sự Cố
 
 Khi cần gửi thông tin kỹ thuật từ máy trạm phòng khám về nhóm phát triển để hỗ trợ chẩn đoán lỗi, **tuyệt đối không sao chép thủ công thư mục dữ liệu hay tệp log thô của Slicer**. Luôn sử dụng công cụ chuẩn `scripts\collect_logs.py`:
 
