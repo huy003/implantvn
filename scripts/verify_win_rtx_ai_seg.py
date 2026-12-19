@@ -46,6 +46,7 @@ from pathlib import Path
 import platform as std_platform
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -119,18 +120,31 @@ DOT_2024_REFERENCE_ANNOTATION: str = (
 _WIN_CREATE_NO_WINDOW: int = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _SAFE_ARCH_TOKEN_RE = re.compile(r"^(?:sm|compute)_\d{2,3}[a-z]?$")
-_SAFE_VERSION_TOKEN_RE = re.compile(r"^[A-Za-z0-9._+-]{1,64}$")
+_SAFE_VERSION_TOKEN_RE = re.compile(r"^(?=[A-Za-z0-9._+-]{1,64}$)[0-9][A-Za-z0-9._+-]*$")
+_SAFE_STAGE_TOKEN_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 _GPU_CHIP_ALLOWLIST_RE = re.compile(
-    r"\b((?:RTX|GTX|Quadro|Tesla|A|L|H)\s*[A-Za-z0-9]{2,12}(?:\s+(?:Ti|SUPER|Ada|Laptop|PRO|Max-Q)){0,2})\b"
+    r"\b("
+    r"(?:RTX|GTX|Quadro|Tesla)\s+(?:(?:RTX|GTX)\s+)?[A-Z]?\d{1,4}[A-Za-z]?(?:\s+(?:Ti|SUPER|Ada|Laptop|PRO|Max-Q)){0,2}"
+    r"|(?:A|L|H)(?:4|10|16|20|30|40|100|200|800|2000|4000|4500|5000|5500|6000)[A-Z]?(?:\s+(?:Ada|PRO|PCIe|SXM\d*))?"
+    r")\b"
 )
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 _DICOM_PHI_KEY_RE = re.compile(
-    r'"(?:PatientName|PatientID|PatientBirthDate|PatientSex|OtherPatientIDs|AccessionNumber)"\s*:',
+    r'"(?:'
+    r"PatientName|PatientID|PatientBirthDate|PatientSex|OtherPatientIDs|AccessionNumber"
+    r"|PatientAddress|PatientAge|PatientTelephoneNumbers|PatientComments|IssuerOfPatientID"
+    r"|EthnicGroup|MedicalRecordLocator|ReferringPhysicianName|PerformingPhysicianName"
+    r"|InstitutionName|InstitutionAddress|StudyDate|SeriesDate|AcquisitionDate|StudyID"
+    r'|SeriesInstanceUID|StudyInstanceUID|SOPInstanceUID)"\s*:',
     re.IGNORECASE,
 )
 # Constructed with character classes so scripts/check_portability.py stays at 0 violations.
 _ABS_PATH_LEAK_RE = re.compile(
-    r"(?:[/](?:U" + r"sers|home|Volumes|private|tmp|var)[/]|[A-Za-z]:[\\/]|\\\\[A-Za-z0-9._-]+\\)",
+    r"(?:[/](?:U" + r"sers|home|Volumes|private|tmp|var|mnt|media|opt|root|etc)[/]"
+    r"|[~][/\\]"
+    r"|file://"
+    r"|[A-Za-z]:[\\/]"
+    r"|\\\\[A-Za-z0-9._-]+[\\/])",
     re.IGNORECASE,
 )
 _SAFE_PLATFORMS: FrozenSet[str] = frozenset({"Windows", "macOS", "Linux", "Other"})
@@ -443,15 +457,11 @@ def check_host_hygiene(
 
     eff_utf8 = bool(getattr(sys.flags, "utf8_mode", 0)) if utf8_mode is None else bool(utf8_mode)
     ram_total_gib, ram_free_gib = _detect_ram_gib()
-    free_disk_gib = _detect_free_disk_gib(seg_home)
 
     abs_seg_home = Path(os.path.abspath(os.fspath(seg_home)))
-    if abs_seg_home.exists() or abs_seg_home.is_symlink():
-        seg_home_link_free = _is_seg_path_link_free(abs_seg_home)
-        seg_home_exists = seg_home_link_free and abs_seg_home.is_dir()
-    else:
-        seg_home_exists = False
-        seg_home_link_free = not seg_runner._path_chain_has_symlink(abs_seg_home)
+    seg_home_link_free = not seg_runner._path_chain_has_symlink(abs_seg_home)
+    seg_home_exists = seg_home_link_free and abs_seg_home.is_dir()
+    free_disk_gib = _detect_free_disk_gib(abs_seg_home) if seg_home_link_free else None
 
     flags: List[str] = []
     if not windows_host:
@@ -494,6 +504,17 @@ def _resolve_venv_python_path(seg_home: Path, *, windows: bool) -> Path:
     return venv / "bin" / "python3"
 
 
+def _is_regular_file_no_link(path: Path) -> bool:
+    if "\x00" in str(path):
+        return False
+    if seg_runner._path_chain_has_symlink(path):
+        return False
+    try:
+        return stat.S_ISREG(path.lstat().st_mode)
+    except OSError:
+        return False
+
+
 def _resolve_native_predictor_path(
     seg_home: Path,
     *,
@@ -503,33 +524,43 @@ def _resolve_native_predictor_path(
     venv = Path(os.path.abspath(os.fspath(seg_home))) / "venv"
     if windows:
         scripts_dir = venv / "Scripts"
+        if seg_runner._path_chain_has_symlink(scripts_dir):
+            return None, False, "PREDICTOR_SYMLINK_REJECTED"
         native_exe = scripts_dir / "nnUNetv2_predict.exe"
         raw_exe = str(native_exe)
-        if (
-            raw_exe == raw_exe.rstrip(" .")
-            and _is_seg_path_link_free(native_exe)
-            and native_exe.is_file()
-        ):
-            return native_exe, True, None
-        batch_cmd = scripts_dir / "nnUNetv2_predict.cmd"
-        batch_bat = scripts_dir / "nnUNetv2_predict.bat"
-        if batch_cmd.exists() or batch_cmd.is_symlink() or batch_bat.exists() or batch_bat.is_symlink():
-            return None, False, "REJECTED_WINDOWS_BATCH_PREDICTOR"
-        if native_exe.is_symlink() or not _is_seg_path_link_free(scripts_dir):
+        if "\x00" in raw_exe:
+            return None, False, "NATIVE_PREDICTOR_EXE_MISSING"
+        if seg_runner._path_chain_has_symlink(native_exe):
             return None, False, "PREDICTOR_SYMLINK_REJECTED"
+        if raw_exe == raw_exe.rstrip(" .") and _is_regular_file_no_link(native_exe):
+            return native_exe, True, None
+        # Reject any case or CVE-2024-24576 trailing-dot/space .cmd/.bat/.exe variant.
+        if scripts_dir.is_dir():
+            try:
+                for entry in scripts_dir.iterdir():
+                    cleaned = entry.name.rstrip(" .").lower()
+                    if cleaned in ("nnunetv2_predict.cmd", "nnunetv2_predict.bat"):
+                        return None, False, "REJECTED_WINDOWS_BATCH_PREDICTOR"
+                    if cleaned == "nnunetv2_predict.exe" and entry.name != entry.name.rstrip(" ."):
+                        return None, False, "REJECTED_WINDOWS_BATCH_PREDICTOR"
+            except OSError:
+                return None, False, "NATIVE_PREDICTOR_EXE_MISSING"
         return None, False, "NATIVE_PREDICTOR_EXE_MISSING"
 
     posix_exe = venv / "bin" / "nnUNetv2_predict"
-    if _is_seg_path_link_free(posix_exe) and posix_exe.is_file() and os.access(posix_exe, os.X_OK):
-        return posix_exe, True, None
-    if posix_exe.is_symlink():
+    if seg_runner._path_chain_has_symlink(posix_exe):
         return None, False, "PREDICTOR_SYMLINK_REJECTED"
+    if _is_regular_file_no_link(posix_exe) and os.access(posix_exe, os.X_OK):
+        return posix_exe, True, None
     return None, False, "PREDICTOR_MISSING"
 
 
 def _build_isolated_probe_env(base_env: Optional[Mapping[str, str]] = None) -> Dict[str, str]:
     env = dict(os.environ if base_env is None else base_env)
     seg_runner._strip_isolated_python_env(env)
+    for extra_key in list(env):
+        if extra_key.upper() in ("PYTHONOPTIMIZE", "PYTHONSTARTUP"):
+            env.pop(extra_key, None)
     env["PYTHONUTF8"] = "1"
     env["HF_HUB_OFFLINE"] = "1"
     env["TRANSFORMERS_OFFLINE"] = "1"
@@ -577,8 +608,8 @@ def probe_external_venv_cuda(
         seg_home, windows=windows
     )
 
-    venv_link_free = _is_seg_path_link_free(venv_python)
-    venv_python_ok = venv_link_free and venv_python.is_file()
+    venv_has_link = seg_runner._path_chain_has_symlink(venv_python)
+    venv_python_ok = (not venv_has_link) and _is_regular_file_no_link(venv_python)
 
     result: Dict[str, Any] = {
         "venv_python_ok": venv_python_ok,
@@ -599,14 +630,22 @@ def probe_external_venv_cuda(
         "fp16_matmul_ok": False,
         "nnunetv2_version": None,
         "gpu_chip_model": None,
-        "isolated_env_stripped_keys": ["PYTHONHOME", "PYTHONPATH", "PYTHONNOUSERSITE"],
+        "isolated_env_stripped_keys": [
+            "PYTHONHOME",
+            "PYTHONPATH",
+            "PYTHONNOUSERSITE",
+            "PYTHONOPTIMIZE",
+            "PYTHONSTARTUP",
+        ],
     }
 
     if not venv_python_ok:
-        if not venv_python.exists() and not venv_python.is_symlink() and not seg_runner._path_chain_has_symlink(venv_python):
+        if venv_has_link:
+            result["probe_error_code"] = "PROBE_VENV_SYMLINK_REJECTED"
+        elif not venv_python.exists():
             result["probe_error_code"] = "PROBE_VENV_PYTHON_MISSING"
         else:
-            result["probe_error_code"] = "PROBE_VENV_SYMLINK_REJECTED"
+            result["probe_error_code"] = "PROBE_VENV_PYTHON_NOT_FILE"
         return result, predictor_path
 
     probe_env = _build_isolated_probe_env()
@@ -675,7 +714,7 @@ def probe_external_venv_cuda(
     total_mib = _safe_finite_nonneg_float(parsed.get("total_vram_mib"), digits=2)
     free_mib = _safe_finite_nonneg_float(parsed.get("free_vram_mib_before"), digits=2)
     arch_supported = bool(
-        cuda_avail and (fp16_ok or (cap_ge_75 and cap_str is not None and cap_str in arch_list))
+        cuda_avail and cap_ge_75 and cap_str is not None and cap_str in arch_list
     )
 
     result.update(
@@ -706,9 +745,10 @@ def probe_external_venv_cuda(
 
 def _extract_manifest_expectations(
     manifest_doc: Dict[str, Any],
-) -> Dict[str, Dict[str, Any]]:
-    """Extract expected ``{filename: {sha256, byte_size}}`` from a pinned weights manifest."""
+) -> Tuple[Dict[str, Dict[str, Any]], List[str]]:
+    """Extract ``(expected_map, conflict_files)`` from a pinned weights manifest."""
     expected: Dict[str, Dict[str, Any]] = {}
+    conflicts: List[str] = []
 
     def _register(name_raw: Any, entry: Any) -> None:
         if not isinstance(name_raw, str):
@@ -717,15 +757,33 @@ def _extract_manifest_expectations(
         if fname not in REQUIRED_WEIGHT_FILES:
             return
         if isinstance(entry, str):
-            expected[fname] = {"sha256": entry.strip().lower(), "byte_size": None}
+            candidate: Dict[str, Any] = {"sha256": entry.strip().lower(), "byte_size": None, "invalid_size": False}
         elif isinstance(entry, dict):
             raw_sha = entry.get("sha256")
             sha_val = raw_sha.strip().lower() if isinstance(raw_sha, str) else ""
-            raw_size = entry.get("byte_size")
-            if raw_size is None:
-                raw_size = entry.get("size_bytes")
-            size_val = raw_size if (type(raw_size) is int and raw_size >= 0) else None
-            expected[fname] = {"sha256": sha_val, "byte_size": size_val}
+            size_val: Optional[int] = None
+            invalid_size = False
+            if "byte_size" in entry and entry["byte_size"] is not None:
+                raw_size = entry["byte_size"]
+                if type(raw_size) is int and raw_size >= 0:
+                    size_val = raw_size
+                else:
+                    invalid_size = True
+            elif "size_bytes" in entry and entry["size_bytes"] is not None:
+                raw_size = entry["size_bytes"]
+                if type(raw_size) is int and raw_size >= 0:
+                    size_val = raw_size
+                else:
+                    invalid_size = True
+            candidate = {"sha256": sha_val, "byte_size": size_val, "invalid_size": invalid_size}
+        else:
+            return
+        prev = expected.get(fname)
+        if prev is not None and prev != candidate:
+            if fname not in conflicts:
+                conflicts.append(fname)
+            return
+        expected[fname] = candidate
 
     files_node = manifest_doc.get("files")
     if isinstance(files_node, dict):
@@ -739,10 +797,9 @@ def _extract_manifest_expectations(
     sha_node = manifest_doc.get("sha256")
     if isinstance(sha_node, dict):
         for k, v in sha_node.items():
-            if k not in expected:
-                _register(k, v)
+            _register(k, v)
 
-    return expected
+    return expected, conflicts
 
 
 def check_weights_integrity(
@@ -772,29 +829,29 @@ def check_weights_integrity(
         / fold
     )
 
-    fold_link_free = _is_seg_path_link_free(fold_dir)
-    if not fold_dir.exists() and not fold_dir.is_symlink():
-        # Check whether an existing ancestor was a symlink/junction.
-        ancestor_has_link = seg_runner._path_chain_has_symlink(fold_dir)
-        return {
-            "dataset_name": dataset_name,
-            "weights_sha256_status": "SYMLINK_REJECTED" if ancestor_has_link else "MISSING",
-            "files_present": False,
-            "link_free": not ancestor_has_link,
-            "manifest_present": eff_manifest.is_file() and _is_seg_path_link_free(eff_manifest),
-            "missing_files": list(REQUIRED_WEIGHT_FILES),
-            "mismatched_files": [],
-            "files": {},
-        }
-
-    if not fold_link_free or not fold_dir.is_dir():
+    manifest_has_link = seg_runner._path_chain_has_symlink(eff_manifest)
+    manifest_ok_file = (not manifest_has_link) and _is_regular_file_no_link(eff_manifest)
+    fold_has_link = seg_runner._path_chain_has_symlink(fold_dir)
+    if fold_has_link:
         return {
             "dataset_name": dataset_name,
             "weights_sha256_status": "SYMLINK_REJECTED",
             "files_present": False,
             "link_free": False,
-            "manifest_present": eff_manifest.is_file() and _is_seg_path_link_free(eff_manifest),
+            "manifest_present": manifest_ok_file,
             "missing_files": [],
+            "mismatched_files": [],
+            "files": {},
+        }
+
+    if not fold_dir.exists() or not fold_dir.is_dir():
+        return {
+            "dataset_name": dataset_name,
+            "weights_sha256_status": "MISSING",
+            "files_present": False,
+            "link_free": True,
+            "manifest_present": manifest_ok_file,
+            "missing_files": list(REQUIRED_WEIGHT_FILES),
             "mismatched_files": [],
             "files": {},
         }
@@ -804,15 +861,15 @@ def check_weights_integrity(
     link_rejected = False
     for fname in REQUIRED_WEIGHT_FILES:
         fpath = fold_dir / fname
-        if fpath.is_symlink():
+        if seg_runner._path_chain_has_symlink(fpath):
             link_rejected = True
             break
         if not fpath.exists():
             missing.append(fname)
             continue
-        if not _is_seg_path_link_free(fpath) or not fpath.is_file():
-            link_rejected = True
-            break
+        if not _is_regular_file_no_link(fpath):
+            missing.append(fname)
+            continue
         sha_hex, byte_size = _sha256_file(fpath)
         computed[fname] = {"sha256": sha_hex, "byte_size": byte_size}
 
@@ -822,7 +879,7 @@ def check_weights_integrity(
             "weights_sha256_status": "SYMLINK_REJECTED",
             "files_present": False,
             "link_free": False,
-            "manifest_present": eff_manifest.is_file() and _is_seg_path_link_free(eff_manifest),
+            "manifest_present": manifest_ok_file,
             "missing_files": missing,
             "mismatched_files": [],
             "files": computed,
@@ -834,8 +891,20 @@ def check_weights_integrity(
             "weights_sha256_status": "MISSING",
             "files_present": False,
             "link_free": True,
-            "manifest_present": eff_manifest.is_file() and _is_seg_path_link_free(eff_manifest),
+            "manifest_present": manifest_ok_file,
             "missing_files": missing,
+            "mismatched_files": [],
+            "files": computed,
+        }
+
+    if manifest_has_link:
+        return {
+            "dataset_name": dataset_name,
+            "weights_sha256_status": "SYMLINK_REJECTED",
+            "files_present": True,
+            "link_free": False,
+            "manifest_present": False,
+            "missing_files": [],
             "mismatched_files": [],
             "files": computed,
         }
@@ -852,15 +921,15 @@ def check_weights_integrity(
             "files": computed,
         }
 
-    if not _is_seg_path_link_free(eff_manifest) or not eff_manifest.is_file():
+    if not _is_regular_file_no_link(eff_manifest):
         return {
             "dataset_name": dataset_name,
-            "weights_sha256_status": "SYMLINK_REJECTED",
+            "weights_sha256_status": "MISMATCH",
             "files_present": True,
-            "link_free": False,
+            "link_free": True,
             "manifest_present": False,
             "missing_files": [],
-            "mismatched_files": [],
+            "mismatched_files": ["manifest_not_file"],
             "files": computed,
         }
 
@@ -890,13 +959,18 @@ def check_weights_integrity(
             "files": computed,
         }
 
-    expected_map = _extract_manifest_expectations(manifest_doc)
+    expected_map, manifest_conflicts = _extract_manifest_expectations(manifest_doc)
     unpinned_files: List[str] = []
-    mismatched: List[str] = []
+    mismatched: List[str] = list(manifest_conflicts)
     for fname in REQUIRED_WEIGHT_FILES:
+        if fname in mismatched:
+            continue
         exp = expected_map.get(fname)
         if exp is None or not _SHA256_HEX_RE.fullmatch(str(exp.get("sha256") or "")):
             unpinned_files.append(fname)
+            continue
+        if exp.get("invalid_size"):
+            mismatched.append(fname)
             continue
         actual = computed[fname]
         if actual["sha256"] != exp["sha256"]:
@@ -1056,12 +1130,22 @@ def prepare_input_case(
 # ---------------------------------------------------------------------------
 
 
+def _resolve_nvidia_smi_exe(*, sys_platform: Optional[str] = None) -> Optional[str]:
+    exe = shutil.which("nvidia-smi")
+    if not exe:
+        return None
+    plat = sys.platform if sys_platform is None else sys_platform
+    if seg_runner._is_windows_batch_executable(exe, platform_name=plat):
+        return None
+    return exe
+
+
 def _query_nvidia_smi_vram_mib(
     *,
     sys_platform: Optional[str] = None,
 ) -> Optional[Tuple[float, float, float]]:
     """Query ``(used_mib, free_mib, total_mib)`` from ``nvidia-smi``, or None."""
-    exe = shutil.which("nvidia-smi")
+    exe = _resolve_nvidia_smi_exe(sys_platform=sys_platform)
     if not exe:
         return None
     kwargs: Dict[str, Any] = {
@@ -1110,6 +1194,7 @@ class _VramPeakSampler:
             lambda: _query_nvidia_smi_vram_mib(sys_platform=sys_platform)
         )
         self._stop = threading.Event()
+        self._lock = threading.Lock()
         self._thread: Optional[threading.Thread] = None
         self.available: bool = False
         self.samples_count: int = 0
@@ -1120,19 +1205,24 @@ class _VramPeakSampler:
 
     def _record_sample(self, *, is_before: bool = False, is_after: bool = False) -> None:
         sample = self._query_fn()
-        if sample is None:
+        if sample is None or len(sample) != 3:
             return
-        used_mib, free_mib, total_mib = sample
-        self.available = True
-        self.samples_count += 1
-        if self.peak_used_mib is None or used_mib > self.peak_used_mib:
-            self.peak_used_mib = used_mib
-        if self.total_mib is None or total_mib > self.total_mib:
-            self.total_mib = total_mib
-        if is_before:
-            self.free_mib_before = free_mib
-        if is_after:
-            self.free_mib_after = free_mib
+        used_mib = _safe_finite_nonneg_float(sample[0], digits=2)
+        free_mib = _safe_finite_nonneg_float(sample[1], digits=2)
+        total_mib = _safe_finite_nonneg_float(sample[2], digits=2)
+        if used_mib is None or free_mib is None or total_mib is None or total_mib <= 0.0:
+            return
+        with self._lock:
+            self.available = True
+            self.samples_count += 1
+            if self.peak_used_mib is None or used_mib > self.peak_used_mib:
+                self.peak_used_mib = used_mib
+            if self.total_mib is None or total_mib > self.total_mib:
+                self.total_mib = total_mib
+            if is_before:
+                self.free_mib_before = free_mib
+            if is_after:
+                self.free_mib_after = free_mib
 
     def _loop(self) -> None:
         while not self._stop.wait(self._interval):
@@ -1211,33 +1301,49 @@ def run_timed_inference(
         return out, None, None
 
     model_results_dir = Path(os.path.abspath(os.fspath(seg_home))) / "nnUNet_results"
+    safe_model_dir = (
+        model_results_dir
+        if (not seg_runner._path_chain_has_symlink(model_results_dir) and model_results_dir.is_dir())
+        else None
+    )
     progress_counter = [0]
 
     def _progress_cb(_evt: Any) -> None:
         progress_counter[0] += 1
 
     with tempfile.TemporaryDirectory(prefix="ivn_rtx_verify_cache_") as tmp_cache_str:
-        if no_cache or not _is_seg_path_link_free(seg_home):
+        if no_cache:
             cache_dir = Path(tmp_cache_str) / "cache"
         else:
             cache_dir = Path(os.path.abspath(os.fspath(seg_home))) / "verify_cache"
-            cache_dir.mkdir(parents=True, exist_ok=True)
+            if seg_runner._path_chain_has_symlink(cache_dir):
+                out["error_code"] = "CACHE_SYMLINK_REJECTED"
+                return out, None, None
+            try:
+                cache_dir.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                out["error_code"] = "CACHE_DIR_CREATE_FAILED"
+                return out, None, None
 
-        cfg = SegRunnerConfig(
-            device=device,
-            backend="nnunet_cli",
-            cache_dir=cache_dir,
-            model_version=DEFAULT_MODEL_VERSION,
-            executable_path=predictor_path,
-            timeout_seconds=timeout_seconds,
-            model_dir=model_results_dir if model_results_dir.is_dir() else None,
-            dataset_name=DEFAULT_DATASET_NAME,
-            trainer=DEFAULT_TRAINER,
-            plans=DEFAULT_PLANS,
-            configuration=DEFAULT_CONFIG,
-            folds=("0",),
-            checkpoint_name="checkpoint_final.pth",
-        )
+        try:
+            cfg = SegRunnerConfig(
+                device=device,
+                backend="nnunet_cli",
+                cache_dir=cache_dir,
+                model_version=DEFAULT_MODEL_VERSION,
+                executable_path=predictor_path,
+                timeout_seconds=timeout_seconds,
+                model_dir=safe_model_dir,
+                dataset_name=DEFAULT_DATASET_NAME,
+                trainer=DEFAULT_TRAINER,
+                plans=DEFAULT_PLANS,
+                configuration=DEFAULT_CONFIG,
+                folds=("0",),
+                checkpoint_name="checkpoint_final.pth",
+            )
+        except SegmentationError as exc:
+            out["error_code"] = f"CONFIG_ERROR_{type(exc).__name__}"
+            return out, None, None
 
         sampler = _VramPeakSampler(
             interval_seconds=0.5,
@@ -1247,6 +1353,7 @@ def run_timed_inference(
         sampler.start()
         t0 = time.perf_counter()
         res: Optional[SegmentationResult] = None
+        seg_exc_name: Optional[str] = None
         try:
             call_kwargs: Dict[str, Any] = {
                 "runner_fn": runner_fn,
@@ -1257,31 +1364,43 @@ def run_timed_inference(
                 call_kwargs["progress_cb"] = _progress_cb
             res = seg_runner.run_segmentation(run_vol, cfg, **call_kwargs)
         except SegmentationError as exc:
-            out["error_code"] = f"SEGMENTATION_ERROR_{type(exc).__name__}"
-            return out, None, None
+            seg_exc_name = type(exc).__name__
         finally:
             wall_inf = max(0.0, time.perf_counter() - t0)
             sampler.stop()
 
-        out["wall_seconds_inference"] = _safe_finite_nonneg_float(wall_inf, digits=4)
-        out["progress_events_seen"] = int(progress_counter[0])
-        out["vram_sampler_available"] = bool(sampler.available)
-        out["vram_samples_count"] = int(sampler.samples_count)
-        if sampler.peak_used_mib is not None:
-            out["peak_vram_mib"] = sampler.peak_used_mib
-        if sampler.total_mib is not None and out["total_vram_mib"] is None:
-            out["total_vram_mib"] = sampler.total_mib
-        if sampler.free_mib_before is not None and out["free_vram_mib_before"] is None:
-            out["free_vram_mib_before"] = sampler.free_mib_before
-        if sampler.free_mib_after is not None:
-            out["free_vram_mib_after"] = sampler.free_mib_after
+        with sampler._lock:
+            out["wall_seconds_inference"] = _safe_finite_nonneg_float(wall_inf, digits=4)
+            out["progress_events_seen"] = int(progress_counter[0])
+            out["vram_sampler_available"] = bool(sampler.available)
+            out["vram_samples_count"] = int(sampler.samples_count)
+            if sampler.peak_used_mib is not None:
+                out["peak_vram_mib"] = sampler.peak_used_mib
+            if sampler.total_mib is not None and out["total_vram_mib"] is None:
+                out["total_vram_mib"] = sampler.total_mib
+            if sampler.free_mib_before is not None and out["free_vram_mib_before"] is None:
+                out["free_vram_mib_before"] = sampler.free_mib_before
+            if sampler.free_mib_after is not None:
+                out["free_vram_mib_after"] = sampler.free_mib_after
+
+        if seg_exc_name is not None:
+            out["error_code"] = f"SEGMENTATION_ERROR_{seg_exc_name}"
+            return out, None, None
 
         if res is None:
             out["error_code"] = "SEGMENTATION_RESULT_NONE"
             return out, None, None
 
-        cuda_oom_fallback = bool(res.metadata.get("cuda_oom_fallback", False))
-        fallback_stage = str(res.metadata.get("fallback_stage") or ("cpu_oom_fallback" if cuda_oom_fallback else "none"))
+        raw_oom = res.metadata.get("cuda_oom_fallback", False)
+        cuda_oom_fallback = raw_oom is not False
+        raw_stage = res.metadata.get("fallback_stage")
+        if raw_stage is None or raw_stage == "":
+            fallback_stage = "cpu_oom_fallback" if cuda_oom_fallback else "none"
+        elif isinstance(raw_stage, str) and _SAFE_STAGE_TOKEN_RE.fullmatch(raw_stage.strip()):
+            fallback_stage = raw_stage.strip()
+        else:
+            fallback_stage = "unknown_fallback"
+        fallback_triggered = cuda_oom_fallback or (fallback_stage != "none")
         out["device_used"] = res.device_used
         out["cuda_oom_fallback"] = cuda_oom_fallback
         out["fallback_stage"] = fallback_stage
@@ -1289,18 +1408,28 @@ def run_timed_inference(
         out["runner_runtime_seconds"] = _safe_finite_nonneg_float(res.runtime_seconds, digits=4)
 
         no_cache_fresh_ok = (not res.from_cache) if no_cache else True
-        gpu_execution_ok = (res.device_used == "cuda") and (not cuda_oom_fallback if require_gpu else True)
-        if require_gpu and (res.device_used != "cuda" or cuda_oom_fallback):
+        gpu_execution_ok = (res.device_used == "cuda") and (not fallback_triggered if require_gpu else True)
+        if require_gpu and (res.device_used != "cuda" or fallback_triggered):
             gpu_execution_ok = False
             out["error_code"] = "REQUIRE_GPU_CPU_FALLBACK_OR_NON_CUDA"
 
         review_draft_ok = res.metadata.get("review_status") == "draft_ai"
         sinus_not_seg_ok = res.metadata.get("sinus_segmented") is False
-        excluded_ids = res.metadata.get("island_filter_excluded_labels") or []
-        filtered_names = res.metadata.get("island_filtered_labels") or []
-        label5_ok = (5 in excluded_ids) and ("mandibular_canal" not in filtered_names)
+        excluded_ids = res.metadata.get("island_filter_excluded_labels")
+        filtered_names = res.metadata.get("island_filtered_labels")
+        excluded_ok = isinstance(excluded_ids, (list, tuple, set, frozenset)) and any(
+            type(x) is int and x == 5 for x in excluded_ids
+        )
+        filtered_ok = (
+            filtered_names is None
+            or (
+                isinstance(filtered_names, (list, tuple, set, frozenset))
+                and "mandibular_canal" not in filtered_names
+            )
+        )
+        label5_ok = bool(excluded_ok and filtered_ok)
 
-        affine_ok = True
+        affine_ok = bool(res.labels)
         for lm in res.labels.values():
             try:
                 assert_affine_matches(lm.affine, run_vol.affine, atol=1e-4, name="seg_output")
@@ -1334,10 +1463,12 @@ def run_timed_inference(
 
         peak_mib = out["peak_vram_mib"]
         total_mib = out["total_vram_mib"]
-        if peak_mib is not None and total_mib is not None:
-            vram_within_budget = bool(peak_mib < total_mib)
-        else:
-            vram_within_budget = True
+        vram_within_budget = bool(
+            peak_mib is not None
+            and total_mib is not None
+            and total_mib > 0.0
+            and peak_mib < total_mib
+        )
 
         # Verify cache round-trip without re-invoking inference.
         cache_rt_ok = False
@@ -1508,9 +1639,35 @@ def verify_s2_4_contract_roundtrip(
                 published_meta_path.read_bytes(), "seg_meta.json"
             )
 
-            meta_keys_exact = set(published_meta.keys()) == EXPECTED_S2_4_META_KEYS
+            meta_keys_exact = (
+                set(published_meta.keys()) == EXPECTED_S2_4_META_KEYS
+                and set(attached.seg_meta.keys()) == EXPECTED_S2_4_META_KEYS
+            )
             actual_sha = hashlib.sha256(published_npz_bytes).hexdigest()
             mask_sha_ok = published_meta.get("mask_sha256") == actual_sha
+            rt_pub = published_meta.get("runtime_seconds")
+            rt_ok = (
+                isinstance(rt_pub, (int, float))
+                and not isinstance(rt_pub, bool)
+                and math.isfinite(float(rt_pub))
+                and math.isclose(float(rt_pub), float(seg_result.runtime_seconds), rel_tol=1e-9, abs_tol=1e-12)
+            )
+            values_exact_ok = (
+                published_meta.get("case_id") == staged_meta["case_id"]
+                and published_meta.get("case_key") == staged_meta["case_key"]
+                and published_meta.get("volume_sha256") == staged_meta["volume_sha256"]
+                and published_meta.get("meta_sha256") == staged_meta["meta_sha256"]
+                and published_meta.get("input_sha256") == staged_meta["input_sha256"]
+                and published_meta.get("source") == staged_meta["source"]
+                and published_meta.get("model_version") == staged_meta["model_version"]
+                and published_meta.get("device_used") == staged_meta["device_used"]
+                and type(published_meta.get("cuda_oom_fallback")) is bool
+                and published_meta.get("cuda_oom_fallback") is staged_meta["cuda_oom_fallback"]
+                and rt_ok
+                and published_meta.get("voxels") == staged_meta["voxels"]
+                and published_meta.get("input_resampled_mm") == staged_meta["input_resampled_mm"]
+                and published_meta.get("sinus") == staged_meta["sinus"]
+            )
             review_draft_ok = (
                 published_meta.get("review_status") == "draft_ai"
                 and attached.seg_meta.get("review_status") == "draft_ai"
@@ -1522,30 +1679,41 @@ def verify_s2_4_contract_roundtrip(
                 and "UNKNOWN" in published_meta["sinus"]
             )
 
+            expected_npz_fields = {f"mask__{k}" for k in masks.keys()}
             allow_pickle_false_ok = False
             bool_dtype_ok = True
             shape_exact_ok = True
+            masks_bit_exact_ok = False
             with np.load(io.BytesIO(published_npz_bytes), allow_pickle=False) as npz:
                 allow_pickle_false_ok = len(npz.files) > 0
+                masks_bit_exact_ok = set(npz.files) == expected_npz_fields
                 for key in npz.files:
                     arr = npz[key]
                     if arr.dtype != np.bool_:
                         bool_dtype_ok = False
                     if arr.shape != full_vol.shape:
                         shape_exact_ok = False
+                    mask_name = key[6:] if key.startswith("mask__") else ""
+                    if mask_name not in masks or not np.array_equal(arr, np.asarray(masks[mask_name], dtype=bool)):
+                        masks_bit_exact_ok = False
 
             loaded_seg = real_segmentation.load_segmentation(out_dir)
             load_seg_ok = (
                 loaded_seg is not None
                 and loaded_seg["meta"].get("review_status") == "draft_ai"
                 and loaded_seg["meta"].get("mask_sha256") == actual_sha
+                and set(loaded_seg["meta"].keys()) == EXPECTED_S2_4_META_KEYS
+                and loaded_seg["meta"] == published_meta
+                and set(loaded_seg["masks"].keys()) == set(masks.keys())
             )
 
             all_ok = bool(
                 meta_keys_exact
+                and values_exact_ok
                 and allow_pickle_false_ok
                 and bool_dtype_ok
                 and shape_exact_ok
+                and masks_bit_exact_ok
                 and mask_sha_ok
                 and review_draft_ok
                 and sinus_unsegmented_ok
@@ -1583,7 +1751,7 @@ def verify_s2_4_contract_roundtrip(
 
 def _query_gpu_compute_pids(*, sys_platform: Optional[str] = None) -> Optional[FrozenSet[int]]:
     """Return active GPU compute PIDs via ``nvidia-smi``, or None if unavailable."""
-    exe = shutil.which("nvidia-smi")
+    exe = _resolve_nvidia_smi_exe(sys_platform=sys_platform)
     if not exe:
         return None
     kwargs: Dict[str, Any] = {
@@ -1651,22 +1819,11 @@ def run_cancel_safety_check(
     with tempfile.TemporaryDirectory(prefix="ivn_cancel_verify_") as tmp_dir:
         cache_dir = Path(tmp_dir) / "cache"
         model_results_dir = Path(os.path.abspath(os.fspath(seg_home))) / "nnUNet_results"
-        cfg = SegRunnerConfig(
-            device=device,
-            backend="nnunet_cli",
-            cache_dir=cache_dir,
-            model_version=DEFAULT_MODEL_VERSION,
-            executable_path=predictor_path,
-            timeout_seconds=60.0,
-            model_dir=model_results_dir if model_results_dir.is_dir() else None,
-            dataset_name=DEFAULT_DATASET_NAME,
-            trainer=DEFAULT_TRAINER,
-            plans=DEFAULT_PLANS,
-            configuration=DEFAULT_CONFIG,
-            folds=("0",),
-            checkpoint_name="checkpoint_final.pth",
+        safe_model_dir = (
+            model_results_dir
+            if (not seg_runner._path_chain_has_symlink(model_results_dir) and model_results_dir.is_dir())
+            else None
         )
-
         if cancel_runner_fn is None and predictor_path is None:
             return {
                 "executed": True,
@@ -1676,6 +1833,33 @@ def run_cancel_safety_check(
                 "elapsed_seconds": None,
                 "orphan_pids_count": None,
                 "error_code": "CANCEL_CHECK_NO_PREDICTOR",
+            }
+
+        try:
+            cfg = SegRunnerConfig(
+                device=device,
+                backend="nnunet_cli",
+                cache_dir=cache_dir,
+                model_version=DEFAULT_MODEL_VERSION,
+                executable_path=predictor_path,
+                timeout_seconds=60.0,
+                model_dir=safe_model_dir,
+                dataset_name=DEFAULT_DATASET_NAME,
+                trainer=DEFAULT_TRAINER,
+                plans=DEFAULT_PLANS,
+                configuration=DEFAULT_CONFIG,
+                folds=("0",),
+                checkpoint_name="checkpoint_final.pth",
+            )
+        except SegmentationError as exc:
+            return {
+                "executed": True,
+                "status": "FAIL",
+                "ok": False,
+                "cancelled_raised": False,
+                "elapsed_seconds": None,
+                "orphan_pids_count": None,
+                "error_code": f"CANCEL_CONFIG_{type(exc).__name__}",
             }
 
         timer.start()
@@ -1699,12 +1883,16 @@ def run_cancel_safety_check(
             error_code = f"CANCEL_UNEXPECTED_{type(exc).__name__}"
         finally:
             timer.cancel()
+            timer.join(timeout=1.0)
 
     pids_after = query_pids()
+    orphan_count: Optional[int]
     if pids_before is not None and pids_after is not None:
         orphan_count = len(pids_after - pids_before)
     else:
-        orphan_count = 0
+        orphan_count = None
+        if error_code is None:
+            error_code = "CANCEL_ORPHAN_QUERY_UNAVAILABLE"
 
     within_limit = elapsed_after_trigger is not None and elapsed_after_trigger < float(max_cancel_seconds)
     ok = bool(cancelled_raised and within_limit and orphan_count == 0)
@@ -1714,7 +1902,7 @@ def run_cancel_safety_check(
         "ok": ok,
         "cancelled_raised": cancelled_raised,
         "elapsed_seconds": elapsed_after_trigger,
-        "orphan_pids_count": int(orphan_count),
+        "orphan_pids_count": orphan_count,
         "error_code": error_code,
     }
 
@@ -1778,17 +1966,54 @@ def assert_zero_phi_and_path_leaks(
         if len(val) >= 3 and val.lower() not in _KNOWN_SAFE_SCHEMA_WORDS:
             forbidden.append(val)
 
+    for env_key in ("COMPUTERNAME", "HOSTNAME"):
+        val = (os.environ.get(env_key) or "").strip()
+        if len(val) >= 5 and val.lower() not in _KNOWN_SAFE_SCHEMA_WORDS:
+            forbidden.append(val)
+
+    for env_key in (
+        "USERPROFILE",
+        "HOME",
+        "LOCALAPPDATA",
+        "APPDATA",
+        "TEMP",
+        "TMP",
+        "TMPDIR",
+        "IMPLANTVN_DEMO_BUNDLE_DIR",
+        "IVN_EXTERNAL_SAMPLES_DIR",
+        "IVN_CLINIC_CASE_DIR",
+        "IVN_SEG_HOME",
+    ):
+        val = (os.environ.get(env_key) or "").strip()
+        if len(val) >= 4 and val.lower() not in _KNOWN_SAFE_SCHEMA_WORDS:
+            forbidden.append(val)
+
     for lit in extra_forbidden:
         if isinstance(lit, str) and len(lit) >= 4 and lit.lower() not in _KNOWN_SAFE_SCHEMA_WORDS:
             forbidden.append(lit)
 
     low_json = serialized_json.lower()
     for secret in forbidden:
-        if secret.lower() in low_json:
-            raise VerifyReportScrubError("Detected leaked host path or username in verification JSON report.")
+        variants = {
+            secret,
+            secret.replace("\\", "/"),
+            secret.replace("/", "\\"),
+        }
+        for variant in variants:
+            low_var = variant.lower()
+            escaped_var = json.dumps(variant)[1:-1].lower()
+            if low_var in low_json or escaped_var in low_json:
+                raise VerifyReportScrubError("Detected leaked host path or username in verification JSON report.")
 
 
-def write_report_atomic(report: Dict[str, Any], out_path: Path, *, repo_root: Path, seg_home: Path) -> str:
+def write_report_atomic(
+    report: Dict[str, Any],
+    out_path: Path,
+    *,
+    repo_root: Path,
+    seg_home: Path,
+    extra_forbidden: Sequence[str] = (),
+) -> str:
     """Serialize strict JSON, run scrub assertion, and write atomically."""
     abs_out = Path(os.path.abspath(os.fspath(out_path)))
     serialized = json.dumps(report, ensure_ascii=False, allow_nan=False, indent=2) + "\n"
@@ -1796,11 +2021,15 @@ def write_report_atomic(report: Dict[str, Any], out_path: Path, *, repo_root: Pa
         serialized,
         repo_root=repo_root,
         seg_home=seg_home,
-        extra_forbidden=(str(abs_out),),
+        extra_forbidden=(str(abs_out), *extra_forbidden),
     )
     if seg_runner._path_chain_has_symlink(abs_out):
         raise VerifyReportScrubError("Refusing to write report through symlink/junction path.")
+    if abs_out.exists() and abs_out.is_dir():
+        raise VerifyReportScrubError("Refusing to overwrite directory report path.")
     abs_out.parent.mkdir(parents=True, exist_ok=True)
+    if seg_runner._path_chain_has_symlink(abs_out.parent) or seg_runner._path_chain_has_symlink(abs_out):
+        raise VerifyReportScrubError("Refusing to write report through symlink/junction path.")
     fd, tmp_name = tempfile.mkstemp(prefix=".rtx_verify_", suffix=".tmp", dir=str(abs_out.parent))
     tmp_path = Path(tmp_name)
     try:
@@ -1808,13 +2037,15 @@ def write_report_atomic(report: Dict[str, Any], out_path: Path, *, repo_root: Pa
             fh.write(serialized)
             fh.flush()
             os.fsync(fh.fileno())
+        if seg_runner._path_chain_has_symlink(abs_out):
+            raise VerifyReportScrubError("Refusing to write report through symlink/junction path.")
         atomic_replace_with_retry(tmp_path, abs_out)
     finally:
         if tmp_path.exists():
             try:
-                tmp_path.unlink()
+                tmp_path.unlink(missing_ok=True)
             except OSError:
-                tmp_path = tmp_path
+                print("[DIBIX Studio] Warning: failed to remove temporary report file.", file=sys.stderr)
     return serialized
 
 
@@ -1850,6 +2081,8 @@ def run_verification(
         raise ValueError(f"Unsupported case {case_name!r}; expected one of {VALID_CASES}")
     if device not in VALID_CLI_DEVICES:
         raise ValueError(f"Unsupported device {device!r}; expected one of {VALID_CLI_DEVICES}")
+    if not isinstance(timeout_seconds, (int, float)) or isinstance(timeout_seconds, bool) or not math.isfinite(float(timeout_seconds)) or float(timeout_seconds) <= 0.0:
+        raise ValueError("timeout_seconds must be a positive finite number")
 
     root = _REPO_ROOT if repo_root is None else Path(repo_root)
     wall_start = time.perf_counter()
@@ -2014,6 +2247,8 @@ def run_verification(
 
     overall_ok = all(checks.values())
     flags: List[str] = list(host["flags"])
+    if cuda_probe.get("predictor_error_code") == "REJECTED_WINDOWS_BATCH_PREDICTOR":
+        flags.append("REJECTED_WINDOWS_BATCH_PREDICTOR")
     if weights["weights_sha256_status"] == "UNPINNED":
         flags.append("WEIGHTS_UNPINNED")
     elif weights["weights_sha256_status"] != "PASS":
@@ -2068,8 +2303,17 @@ def run_verification(
     }
 
     # Phase 8: Scrub assertion before returning.
+    extra_secrets: List[str] = []
+    if weights_manifest is not None:
+        extra_secrets.append(str(weights_manifest))
+        extra_secrets.append(os.path.abspath(os.fspath(weights_manifest)))
     serialized = json.dumps(report, ensure_ascii=False, allow_nan=False)
-    assert_zero_phi_and_path_leaks(serialized, repo_root=root, seg_home=seg_home)
+    assert_zero_phi_and_path_leaks(
+        serialized,
+        repo_root=root,
+        seg_home=seg_home,
+        extra_forbidden=tuple(extra_secrets),
+    )
     return report
 
 
@@ -2200,14 +2444,40 @@ def _configure_utf8_streams() -> None:
             try:
                 reconf(encoding="utf-8", errors="replace")
             except (OSError, ValueError):
-                reconf = None
+                continue
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     _configure_utf8_streams()
     parser = build_arg_parser()
     args = parser.parse_args(argv)
-    seg_home = _default_seg_home() if args.seg_home is None else Path(args.seg_home)
+    if args.seg_home is not None:
+        raw_seg_home = os.fspath(args.seg_home)
+        if not raw_seg_home.strip() or "\x00" in raw_seg_home:
+            err_code = "INVALID_SEG_HOME_ARG"
+            if args.json:
+                print(json.dumps({
+                    "schema": REPORT_SCHEMA,
+                    "overall_status": "FAIL",
+                    "overall_ok": False,
+                    "error_code": err_code,
+                    "phi_free": True,
+                    "pii_free": True,
+                }, ensure_ascii=False, allow_nan=False, indent=2))
+            else:
+                print(f"[DIBIX Studio] FAIL: {err_code}", file=sys.stderr)
+            return 2
+        seg_home = Path(raw_seg_home)
+    else:
+        seg_home = _default_seg_home()
+
+    extra_secrets: List[str] = []
+    if args.out is not None:
+        extra_secrets.append(str(args.out))
+        extra_secrets.append(os.path.abspath(os.fspath(args.out)))
+    if args.weights_manifest is not None:
+        extra_secrets.append(str(args.weights_manifest))
+        extra_secrets.append(os.path.abspath(os.fspath(args.weights_manifest)))
 
     try:
         report = run_verification(
@@ -2222,16 +2492,26 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             repo_root=_REPO_ROOT,
         )
         if args.out is not None:
-            write_report_atomic(report, Path(args.out), repo_root=_REPO_ROOT, seg_home=seg_home)
+            write_report_atomic(
+                report,
+                Path(args.out),
+                repo_root=_REPO_ROOT,
+                seg_home=seg_home,
+                extra_forbidden=tuple(extra_secrets),
+            )
         if args.json:
             text = json.dumps(report, ensure_ascii=False, allow_nan=False, indent=2)
-            assert_zero_phi_and_path_leaks(text, repo_root=_REPO_ROOT, seg_home=seg_home)
+            assert_zero_phi_and_path_leaks(
+                text, repo_root=_REPO_ROOT, seg_home=seg_home, extra_forbidden=tuple(extra_secrets)
+            )
             print(text)
         else:
             summary = format_human_summary(report)
-            assert_zero_phi_and_path_leaks(summary, repo_root=_REPO_ROOT, seg_home=seg_home)
+            assert_zero_phi_and_path_leaks(
+                summary, repo_root=_REPO_ROOT, seg_home=seg_home, extra_forbidden=tuple(extra_secrets)
+            )
             print(summary)
-    except VerifyReportScrubError as exc:
+    except VerifyReportScrubError:
         if args.json:
             err_doc = {
                 "schema": REPORT_SCHEMA,
@@ -2243,7 +2523,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             }
             print(json.dumps(err_doc, ensure_ascii=False, allow_nan=False, indent=2))
         else:
-            print(f"[DIBIX Studio] FAIL (scrub gate): {exc}", file=sys.stderr)
+            print("[DIBIX Studio] FAIL (scrub gate): SCRUB_OR_OUTPUT_PATH_REJECTED", file=sys.stderr)
         return 2
     except Exception as exc:
         if args.json:

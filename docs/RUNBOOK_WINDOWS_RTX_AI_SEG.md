@@ -83,9 +83,9 @@ Dùng khi muốn thử toàn bộ đường ống CUDA + VRAM + hợp đồng `S
 | **2. Venv CUDA Probe** | Chạy `<seg_home>\venv\Scripts\python.exe` với môi trường cô lập (xóa `PYTHONHOME`/`PYTHONPATH`/`PYTHONNOUSERSITE`), đo PyTorch/CUDA/cuDNN/VRAM/FP16 matmul, phiên bản `nnunetv2`, kiểm tra `nnUNetv2_predict.exe` | `cuda_ok = true`, `fp16_matmul_ok = true`, `native_predictor_exe_ok = true` |
 | **3. Weights SHA-256** | Kiểm 3 file weights không symlink và đối chiếu SHA-256 với `config/models/dentalsegmentator_v100.json` | `weights_sha256_status = "PASS"` (nếu chưa có manifest sẽ báo trung thực `"UNPINNED"`, không đoán hash) |
 | **4. Chuẩn bị đầu vào** | Nạp `real_lower`/`real_upper` qua `real_sample.load_real_bundle` (hoặc phantom `synthetic_cbct` hệ `CBCT_LPS`) | `input_prepared_ok = true` |
-| **5. Chạy AI + đo VRAM** | Chạy `ivn.seg_runner.run_segmentation` (cache tạm sạch khi `--no-cache`) + lấy mẫu đỉnh VRAM qua `nvidia-smi` mỗi `0.5 s` | `device_used = "cuda"`, `cuda_oom_fallback = false`, `peak_vram_mib < total_vram_mib`, `review_status = "draft_ai"`, `sinus_segmented = false`, nhãn 5 không bị lọc đảo, affine khớp (`1e-4`), có đủ nhãn xương + răng |
-| **6. Hợp đồng `S2-4`** | Ghi tạm `seg.npz` + `seg_meta.json` đúng 15 khóa rồi nạp ngược qua `clinic_case_import.attach_precomputed_segmentation` | `s2_4_contract_ok = true`, `meta_key_count = 15`, `allow_pickle=False`, `dtype=bool`, khớp `mask_sha256` |
-| **7. Kiểm hủy (`--check-cancel`)** | Kích hoạt hủy giữa chừng sau `1 s`, đo thời gian dừng và số PID còn bám GPU | Bắt đúng `SegmentationCancelled` trong `< 5 s`, `orphan_pids_count = 0` |
+| **5. Chạy AI + đo VRAM** | Chạy `ivn.seg_runner.run_segmentation` (cache tạm sạch khi `--no-cache`) + lấy mẫu đỉnh VRAM qua `nvidia-smi` mỗi `0.5 s` | `device_used = "cuda"`, `cuda_oom_fallback = false`, `peak_vram_mib` & `total_vram_mib` đo được với `peak_vram_mib < total_vram_mib`, `review_status = "draft_ai"`, `sinus_segmented = false`, nhãn 5 không bị lọc đảo, affine khớp (`1e-4`), có đủ nhãn xương + răng |
+| **6. Hợp đồng `S2-4`** | Ghi tạm `seg.npz` + `seg_meta.json` đúng 15 khóa rồi nạp ngược qua `clinic_case_import.attach_precomputed_segmentation` | `s2_4_contract_ok = true`, `meta_key_count = 15`, `allow_pickle=False`, `dtype=bool`, khớp từng voxel & `mask_sha256` & giá trị 15 khóa |
+| **7. Kiểm hủy (`--check-cancel`)** | Kích hoạt hủy giữa chừng sau `1 s`, đo thời gian dừng và số PID còn bám GPU (`nvidia-smi`) | Bắt đúng `SegmentationCancelled` trong `< 5 s`, đo được `orphan_pids_count = 0` (fail-closed nếu `nvidia-smi` không khả dụng) |
 | **8. Kiểm sạch PHI/Path** | Chạy bộ lọc chống rò đường dẫn/tên máy/PHI trước khi ghi nguyên tử (atomic replace) ra `--out` | `zero_phi_and_path_leaks = true`, mã thoát `0` |
 
 ---
@@ -93,7 +93,7 @@ Dùng khi muốn thử toàn bộ đường ống CUDA + VRAM + hợp đồng `S
 ## 4. Đọc kết quả & xử lý lỗi thường gặp
 
 - **Mã thoát `0` và `OVERALL: PASS`:** Đạt đầy đủ tiêu chí kỹ thuật DoD #2 cho ca vừa chạy. Hai file `logs\rtx_ai_seg_report_lower.json` và `logs\rtx_ai_seg_report_upper.json` hoàn toàn không chứa PHI hay đường dẫn cá nhân — có thể gửi lại để chốt nghiệm thu DoD #2.
-- **Mã thoát `1` (`FAIL`):** Xem dòng `Failed gates` trên màn hình hoặc khóa `checks` trong JSON:
+- **Mã thoát `1` (`FAIL`) hoặc `2` (lỗi cổng scrub/đầu ra/tham số hoặc ngoại lệ ngoài dự kiến):** Xem dòng `Failed gates` trên màn hình hoặc khóa `checks` trong JSON:
 
 | Cờ / Mã lỗi | Nguyên nhân | Cách khắc phục |
 |---|---|---|

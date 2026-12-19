@@ -405,12 +405,48 @@ def test_isolated_probe_env_strips_slicer_python_vars(monkeypatch: pytest.Monkey
     monkeypatch.setenv("PYTHONHOME", "should_be_stripped")
     monkeypatch.setenv("PYTHONPATH", "should_be_stripped")
     monkeypatch.setenv("PYTHONNOUSERSITE", "1")
+    monkeypatch.setenv("PYTHONOPTIMIZE", "2")
+    monkeypatch.setenv("PYTHONSTARTUP", "should_be_stripped")
     env = verifier._build_isolated_probe_env()
     assert "PYTHONHOME" not in env
     assert "PYTHONPATH" not in env
     assert "PYTHONNOUSERSITE" not in env
+    assert "PYTHONOPTIMIZE" not in env
+    assert "PYTHONSTARTUP" not in env
     assert env["PYTHONUTF8"] == "1"
     assert env["HF_HUB_OFFLINE"] == "1"
+
+
+@pytest.mark.parametrize("bad_name", ["nnUNetv2_predict.bat", "nnUNetv2_predict.CMD", "nnUNetv2_predict.cMd.", "nnUNetv2_predict.exe."])
+def test_windows_batch_and_trailing_dot_predictor_variants_rejected(tmp_path: Path, bad_name: str) -> None:
+    seg_home, manifest = _setup_mock_win_seg_home(tmp_path, create_native_exe=False)
+    scripts_dir = seg_home / "venv" / "Scripts"
+    (scripts_dir / bad_name).write_text("@echo off\n", encoding="utf-8")
+    probe, pred_path = verifier.probe_external_venv_cuda(
+        seg_home,
+        sys_platform="win32",
+        probe_runner=_ok_rtx_probe_runner,
+    )
+    assert pred_path is None
+    assert probe["native_predictor_exe_ok"] is False
+    assert probe["predictor_error_code"] == "REJECTED_WINDOWS_BATCH_PREDICTOR"
+
+    report = verifier.run_verification(
+        seg_home=seg_home,
+        case_name="synthetic_cbct",
+        device="cuda",
+        require_gpu=True,
+        no_cache=True,
+        weights_manifest=manifest,
+        sys_platform="win32",
+        utf8_mode=True,
+        synthetic_shape=(20, 24, 24),
+        probe_runner=_ok_rtx_probe_runner,
+        runner_fn=_fake_lower_runner_fn,
+        vram_query_fn=_fake_vram_query,
+    )
+    assert "REJECTED_WINDOWS_BATCH_PREDICTOR" in report["flags"]
+    assert report["overall_status"] == "FAIL"
 
 
 # ---------------------------------------------------------------------------
@@ -459,6 +495,150 @@ def test_missing_seg_home_reports_missing_not_symlink(tmp_path: Path) -> None:
     probe, pred = verifier.probe_external_venv_cuda(missing, sys_platform="win32")
     assert pred is None
     assert probe["probe_error_code"] == "PROBE_VENV_PYTHON_MISSING"
+    assert probe["predictor_error_code"] == "NATIVE_PREDICTOR_EXE_MISSING"
+
+
+def test_venv_python_directory_not_mislabeled_as_symlink(tmp_path: Path) -> None:
+    seg_home, _manifest = _setup_mock_win_seg_home(tmp_path)
+    py_exe = seg_home / "venv" / "Scripts" / "python.exe"
+    py_exe.unlink()
+    py_exe.mkdir()
+    probe, _pred = verifier.probe_external_venv_cuda(seg_home, sys_platform="win32")
+    assert probe["venv_python_ok"] is False
+    assert probe["probe_error_code"] == "PROBE_VENV_PYTHON_NOT_FILE"
+
+
+def test_gpu_chip_and_version_sanitizers_reject_arbitrary_words() -> None:
+    assert verifier._sanitize_gpu_chip("NVIDIA GeForce RTX 4070 Ti SUPER") == "RTX 4070 Ti SUPER"
+    assert verifier._sanitize_gpu_chip("NVIDIA GeForce RTX 3060 Laptop GPU") == "RTX 3060 Laptop"
+    assert verifier._sanitize_gpu_chip("NVIDIA RTX A4000") == "RTX A4000"
+    assert verifier._sanitize_gpu_chip("NVIDIA A100-SXM4-80GB") == "A100"
+    assert verifier._sanitize_gpu_chip("NVIDIA L40S") == "L40S"
+    assert verifier._sanitize_gpu_chip("NVIDIA H100 PCIe") == "H100 PCIe"
+    assert verifier._sanitize_gpu_chip("Alice HomeStudio HostileUser123") is None
+    assert verifier._sanitize_version("2.5.1+cu124") == "2.5.1+cu124"
+    assert verifier._sanitize_version("alice") is None
+
+
+def test_probe_arch_supported_requires_cap_ge_75_and_in_arch_list(tmp_path: Path) -> None:
+    seg_home, _manifest = _setup_mock_win_seg_home(tmp_path)
+
+    def _old_arch_probe(cmd: Sequence[str], env: Mapping[str, str], timeout_s: float) -> Tuple[int, str, str]:
+        return 0, json.dumps({
+            "torch_version": "2.5.1+cu124",
+            "cuda_version": "12.4",
+            "cudnn_version": "90100",
+            "cuda_available": True,
+            "gpu_arch_list": ["sm_86", "sm_89"],
+            "device_capability": "sm_61",
+            "device_capability_tuple": [6, 1],
+            "total_vram_mib": 8192.0,
+            "free_vram_mib_before": 7800.0,
+            "fp16_matmul_ok": True,
+            "nnunetv2_version": "2.5.1",
+            "gpu_chip_raw": "NVIDIA GeForce GTX 1070",
+        }), ""
+
+    probe, _pred = verifier.probe_external_venv_cuda(
+        seg_home, sys_platform="win32", probe_runner=_old_arch_probe
+    )
+    assert probe["gpu_arch_supported"] is False
+
+
+def test_vram_missing_and_cancel_pid_query_missing_fail_closed(tmp_path: Path) -> None:
+    seg_home, manifest = _setup_mock_win_seg_home(tmp_path)
+
+    def _slow_runner(vol: Any, device: str, cfg: Any) -> np.ndarray:
+        time.sleep(0.12)
+        return _fake_lower_runner_fn(vol, device, cfg)
+
+    report = verifier.run_verification(
+        seg_home=seg_home,
+        case_name="synthetic_cbct",
+        device="cuda",
+        require_gpu=True,
+        no_cache=True,
+        check_cancel=True,
+        weights_manifest=manifest,
+        sys_platform="win32",
+        utf8_mode=True,
+        synthetic_shape=(20, 24, 24),
+        probe_runner=lambda cmd, env, t: (
+            0,
+            json.dumps({
+                "torch_version": "2.5.1+cu124",
+                "cuda_version": "12.4",
+                "cudnn_version": "90100",
+                "cuda_available": True,
+                "gpu_arch_list": ["sm_89"],
+                "device_capability": "sm_89",
+                "device_capability_tuple": [8, 9],
+                "total_vram_mib": 0.0,
+                "free_vram_mib_before": 0.0,
+                "fp16_matmul_ok": True,
+                "nnunetv2_version": "2.5.1",
+                "gpu_chip_raw": "NVIDIA GeForce RTX 4070",
+            }),
+            "",
+        ),
+        runner_fn=_fake_lower_runner_fn,
+        cancel_runner_fn=_slow_runner,
+        cancel_delay_seconds=0.03,
+        vram_query_fn=lambda: None,
+        pid_query_fn=lambda: None,
+    )
+    assert report["checks"]["vram_within_budget"] is False
+    assert report["cancel_check"]["orphan_pids_count"] is None
+    assert report["cancel_check"]["ok"] is False
+    assert report["cancel_check"]["error_code"] == "CANCEL_ORPHAN_QUERY_UNAVAILABLE"
+    assert report["overall_status"] == "FAIL"
+
+
+def test_manifest_conflict_and_invalid_byte_size_rejected(tmp_path: Path) -> None:
+    seg_home, manifest = _setup_mock_win_seg_home(tmp_path)
+    doc = json.loads(manifest.read_text(encoding="utf-8"))
+    doc["sha256"] = {"checkpoint_final.pth": "a" * 64}
+    manifest.write_text(json.dumps(doc), encoding="utf-8")
+    res = verifier.check_weights_integrity(seg_home, manifest_path=manifest)
+    assert res["weights_sha256_status"] == "MISMATCH"
+    assert "checkpoint_final.pth" in res["mismatched_files"]
+
+    doc2 = json.loads(manifest.read_text(encoding="utf-8"))
+    doc2.pop("sha256", None)
+    doc2["files"]["plans.json"]["byte_size"] = -1
+    manifest.write_text(json.dumps(doc2), encoding="utf-8")
+    res2 = verifier.check_weights_integrity(seg_home, manifest_path=manifest)
+    assert res2["weights_sha256_status"] == "MISMATCH"
+    assert "plans.json" in res2["mismatched_files"]
+
+
+def test_run_timed_inference_preserves_telemetry_on_segmentation_error(tmp_path: Path) -> None:
+    seg_home, _manifest = _setup_mock_win_seg_home(tmp_path)
+    prepared = verifier.prepare_input_case("synthetic_cbct", synthetic_shape=(16, 16, 16))
+
+    def _boom_runner(_vol: Any, _dev: str, _cfg: Any) -> np.ndarray:
+        time.sleep(0.02)
+        raise SegmentationOutOfMemory("CUDA out of memory")
+
+    inf, res, masks = verifier.run_timed_inference(
+        prepared,
+        seg_home=seg_home,
+        predictor_path=seg_home / "venv" / "Scripts" / "nnUNetv2_predict.exe",
+        device="cuda",
+        require_gpu=True,
+        no_cache=True,
+        timeout_seconds=10.0,
+        sys_platform="win32",
+        runner_fn=_boom_runner,
+        cuda_available=True,
+        vram_query_fn=_fake_vram_query,
+        probe_total_vram_mib=12288.0,
+        probe_free_vram_mib=11500.0,
+    )
+    assert res is None and masks is None
+    assert inf["error_code"] == "SEGMENTATION_ERROR_SegmentationOutOfMemory"
+    assert inf["wall_seconds_inference"] is not None and inf["wall_seconds_inference"] > 0.0
+    assert inf["peak_vram_mib"] == 3456.0
 
 
 def test_weights_hash_mismatch_fails_closed(tmp_path: Path) -> None:
@@ -494,6 +674,48 @@ def test_weights_and_seg_home_symlink_rejected(tmp_path: Path) -> None:
     host = verifier.check_host_hygiene(link_home, sys_platform="win32", utf8_mode=True)
     assert host["seg_home_link_free"] is False
     assert "SEG_HOME_SYMLINK_OR_REPARSE_REJECTED" in host["flags"]
+
+    # Dangling symlink on weight file must report SYMLINK_REJECTED, never MISSING.
+    ckpt_path.unlink()
+    ckpt_path.symlink_to(tmp_path / "does_not_exist_target.pth")
+    res_dangling = verifier.check_weights_integrity(seg_home, manifest_path=manifest)
+    assert res_dangling["weights_sha256_status"] == "SYMLINK_REJECTED"
+    assert res_dangling["link_free"] is False
+
+    # Restore weight file and test dangling symlink manifest -> SYMLINK_REJECTED, never UNPINNED.
+    ckpt_path.unlink()
+    ckpt_path.write_bytes(b"stub-dentalsegmentator-checkpoint-bytes-v100")
+    dangling_manifest = tmp_path / "dangling_manifest.json"
+    dangling_manifest.symlink_to(tmp_path / "nonexistent_manifest.json")
+    res_dangling_man = verifier.check_weights_integrity(seg_home, manifest_path=dangling_manifest)
+    assert res_dangling_man["weights_sha256_status"] == "SYMLINK_REJECTED"
+    assert res_dangling_man["link_free"] is False
+
+    # Symlinked output report path refused by write_report_atomic.
+    out_link = tmp_path / "out_report_link.json"
+    out_link.symlink_to(tmp_path / "target_report.json")
+    with pytest.raises(verifier.VerifyReportScrubError):
+        verifier.write_report_atomic({"ok": False}, out_link, repo_root=ROOT, seg_home=seg_home)
+
+    # Symlinked verify_cache rejected cleanly inside run_timed_inference (no uncaught crash).
+    verify_cache = seg_home / "verify_cache"
+    verify_cache.symlink_to(tmp_path / "outside_cache")
+    prepared = verifier.prepare_input_case("synthetic_cbct", synthetic_shape=(16, 16, 16))
+    inf, _res, _masks = verifier.run_timed_inference(
+        prepared,
+        seg_home=seg_home,
+        predictor_path=seg_home / "venv" / "Scripts" / "nnUNetv2_predict.exe",
+        device="cuda",
+        require_gpu=True,
+        no_cache=False,
+        timeout_seconds=10.0,
+        sys_platform="win32",
+        runner_fn=_fake_lower_runner_fn,
+        cuda_available=True,
+        vram_query_fn=_fake_vram_query,
+    )
+    assert inf["error_code"] == "CACHE_SYMLINK_REJECTED"
+    assert inf["ok"] is False
 
 
 # ---------------------------------------------------------------------------
@@ -539,7 +761,12 @@ def test_cancel_check_fails_when_orphan_pid_remains(tmp_path: Path) -> None:
     [
         {"note": "/U" + "sers/alice/ImplantVN_seg"},
         {"note": "C:" + "\\Users\\doctor\\seg"},
+        {"note": "~" + "/ImplantVN_seg"},
+        {"note": "file" + ":///data/cbct"},
+        {"note": "/" + "mnt/share/patient"},
         {"PatientName": "Nguyen Van A"},
+        {"PatientAddress": "123 Clinic St"},
+        {"SeriesInstanceUID": "1.2.3.4"},
         {"contact": "doctor@clinic-example.com"},
     ],
 )
@@ -555,6 +782,42 @@ def test_zero_phi_scrub_rejects_leaked_seg_home_path(tmp_path: Path) -> None:
     raw = json.dumps({"note": str(seg_home)})
     with pytest.raises(verifier.VerifyReportScrubError):
         verifier.assert_zero_phi_and_path_leaks(raw, repo_root=ROOT, seg_home=seg_home)
+
+    # Also catch JSON-escaped Windows backslash variant even without drive letter regex match.
+    win_secret = "custom_folder\\clinic_secret_token"
+    escaped = json.dumps({"note": win_secret})
+    with pytest.raises(verifier.VerifyReportScrubError):
+        verifier.assert_zero_phi_and_path_leaks(
+            escaped, repo_root=ROOT, seg_home=tmp_path, extra_forbidden=(win_secret,)
+        )
+
+
+def test_main_rejects_empty_seg_home_and_scrub_error_hides_raw_message(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    rc_empty = verifier.main(["--seg-home", "   "])
+    assert rc_empty == 2
+    assert capsys.readouterr().err.strip() == "[DIBIX Studio] FAIL: INVALID_SEG_HOME_ARG"
+
+    def _leak_report(**_kw: Any) -> Dict[str, Any]:
+        raise verifier.VerifyReportScrubError("secret_internal_token_do_not_echo")
+
+    monkeypatch.setattr(verifier, "run_verification", _leak_report)
+    rc_scrub = verifier.main(["--case", "synthetic_cbct"])
+    assert rc_scrub == 2
+    err = capsys.readouterr().err
+    assert "SCRUB_OR_OUTPUT_PATH_REJECTED" in err
+    assert "secret_internal_token_do_not_echo" not in err
+
+
+def test_zero_disguised_except_noop_assignments() -> None:
+    tree = ast.parse(SCRIPT_PATH.read_text(encoding="utf-8"), filename=str(SCRIPT_PATH), feature_version=(3, 9))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ExceptHandler) and len(node.body) == 1:
+            stmt = node.body[0]
+            if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+                if isinstance(stmt.targets[0], ast.Name) and isinstance(stmt.value, ast.Name):
+                    assert stmt.targets[0].id != stmt.value.id, f"Self-assignment no-op in except at L{node.lineno}"
 
 
 # ---------------------------------------------------------------------------
