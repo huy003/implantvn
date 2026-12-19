@@ -815,7 +815,7 @@ def _classify_segmentator_diag_line(line: bytes, current_reason: str) -> str:
     if current_reason == _HOST_RAM_OOM_REASON:
         return current_reason
     if re.search(
-        rb"\bmemoryerror\b|arraymemoryerror|cannot allocate memory|\bbad_alloc\b|insufficient available cpu ram|segmentationhostoutofmemory",
+        rb"\bmemoryerror\b|arraymemoryerror|cannot allocate memory|bad_alloc|defaultcpuallocator[^\r\n]{0,256}not enough memory|insufficient available cpu ram|segmentationhostoutofmemory",
         low,
     ):
         return _HOST_RAM_OOM_REASON

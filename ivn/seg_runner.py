@@ -312,7 +312,8 @@ _HOST_OOM_RE = re.compile(
     r"\bmemoryerror\b"
     r"|arraymemoryerror"
     r"|cannot allocate memory"
-    r"|\bbad_alloc\b"
+    r"|bad_alloc"
+    r"|defaultcpuallocator[^\r\n]{0,256}not enough memory"
     r"|insufficient available cpu ram"
     r"|segmentationhostoutofmemory",
     re.IGNORECASE,

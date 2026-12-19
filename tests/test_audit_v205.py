@@ -537,7 +537,7 @@ def test_legacy_bundle_cache_rejects_uid_or_voxel_tampering(tmp_path, monkeypatc
     rs.save_real_bundle(bundle, bdir)
 
     # Simulate legacy cache at bdir/seg_cache (without series_sha256) and legacy seg.npz/seg_meta.json
-    cfg = _seg_cfg(bdir / "seg_cache")
+    cfg = seg.SegRunnerConfig(device="cpu", backend="nnunet_cli", cache_dir=bdir / "seg_cache", model_version="v1", dataset_name="Dataset112_DentalSegmentator_v100")
     res = seg.run_segmentation(vol, cfg, runner_fn=lambda v, d, c: np.ones(v.data.shape, np.uint8))
     cache_meta_path = bdir / "seg_cache" / f"{res.input_sha256}.meta.json"
     cmeta = json.loads(cache_meta_path.read_text(encoding="utf-8"))
