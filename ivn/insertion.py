@@ -155,11 +155,36 @@ def _check_closed_outward(V: np.ndarray, F: np.ndarray) -> None:
         raise InsertionError("mesh: thể tích có dấu <= 0 (pháp tuyến phải hướng ra ngoài)")
 
 
-def check_prepared_surface(mesh: Any, *, previous_vertices: Any = None) -> dict:
+@dataclass(frozen=True)
+class _VerifiedStlSelfInt:
+    """Private immutable certificate for an immediately preceding float32 STL self-intersection check."""
+
+    rounded_v: np.ndarray
+    faces: np.ndarray
+    count: int
+
+    def __post_init__(self) -> None:
+        rv = np.array(self.rounded_v, dtype=np.float64, copy=True, order="C")
+        ff = np.array(self.faces, dtype=np.int64, copy=True, order="C")
+        rv.setflags(write=False)
+        ff.setflags(write=False)
+        object.__setattr__(self, "rounded_v", rv)
+        object.__setattr__(self, "faces", ff)
+
+
+def check_prepared_surface(
+    mesh: Any,
+    *,
+    previous_vertices: Any = None,
+    _verified_stl: Any = None,
+) -> dict:
     """Validate the actual closed guide independently of the IOS undercut map.
 
     previous_vertices is for moves with unchanged connectivity only. Also
     check STL precision, where nearby sheets can meet or faces can collapse.
+    ``_verified_stl`` is a private keyword accepting only ``_VerifiedStlSelfInt``; it reuses
+    ``count`` only when ``rounded_v`` and ``faces`` match exactly via ``np.array_equal``,
+    otherwise it recomputes the STL check. The float64 check ALWAYS executes.
     """
     from ivn.mesh_ops import _brush_intersection_count, mesh_topology_report
 
@@ -186,7 +211,20 @@ def check_prepared_surface(mesh: Any, *, previous_vertices: Any = None) -> dict:
     if not np.isfinite(dots).all() or np.any(dots <= 0):
         raise InsertionError("Tam giác suy biến hoặc đảo hướng ở độ chính xác STL")
     hits = _brush_intersection_count(v, f)
-    stl_hits = hits if np.array_equal(v, rounded) else _brush_intersection_count(rounded, f)
+    if (
+        previous_vertices is None
+        and type(_verified_stl) is _VerifiedStlSelfInt
+        and type(_verified_stl.count) is int
+        and _verified_stl.count >= 0
+        and _verified_stl.rounded_v.dtype == np.float64
+        and _verified_stl.rounded_v.shape == rounded.shape
+        and _verified_stl.faces.shape == f.shape
+        and np.array_equal(_verified_stl.rounded_v, rounded)
+        and np.array_equal(_verified_stl.faces, f)
+    ):
+        stl_hits = _verified_stl.count
+    else:
+        stl_hits = hits if np.array_equal(v, rounded) else _brush_intersection_count(rounded, f)
     if hits or stl_hits:
         raise InsertionError(f"Mặt tự cắt {hits} cặp tam giác, STL {stl_hits} cặp")
     return dict(faces=len(f), components=report.n_components, volume_mm3=float(report.signed_volume),
