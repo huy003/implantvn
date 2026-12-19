@@ -1,0 +1,862 @@
+"""Unit, crash/corruption, security, migration, diff & zero-PHI tests for ivn.session_autosave (DoD #7)."""
+from __future__ import annotations
+
+import ast
+import copy
+import hashlib
+import json
+import logging
+import math
+import os
+from pathlib import Path
+import stat
+from types import SimpleNamespace
+from typing import Any, Dict
+
+import pytest
+
+from ivn import phi_f06_guard
+from ivn import session_autosave as sa
+
+
+def _canonical_sha(payload: Dict[str, Any]) -> str:
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _make_v1_session(
+    *,
+    case_id: str = "IVN-" + "0123456789ABCDEF" * 2,
+    bundle_ref: str = "bundles/r46",
+    platform_lps: list[float] | None = None,
+    axis_lps: list[float] | None = None,
+    length_mm: float = 10.0,
+    diameter_mm: float = 4.0,
+    catalog_ref: str | None = "straumann_blx_40_10",
+    site_fdi: int | None = 36,
+    user_edited: bool = True,
+    requires_doctor_confirmation: bool = True,
+    include_implant_kind: bool = True,
+    guide_windows: list[Dict[str, Any]] | None = None,
+) -> Dict[str, Any]:
+    pose: Dict[str, Any] = {
+        "platform_lps": [1.0, 2.0, 3.0] if platform_lps is None else list(platform_lps),
+        "axis_lps": [0.0, 0.0, -1.0] if axis_lps is None else list(axis_lps),
+        "diameter_mm": diameter_mm,
+        "length_mm": length_mm,
+        "catalog_ref": catalog_ref,
+        "graft_type": "none",
+    }
+    if include_implant_kind:
+        pose["implant_kind"] = "bone_level"
+
+    payload: Dict[str, Any] = {
+        "format": "implantvn-session",
+        "version": 1,
+        "frame": "CBCT_LPS",
+        "case_id": case_id,
+        "data_kind": "REAL_ANONYMIZED_CBCT",
+        "bundle_ref": bundle_ref,
+        "gate": {
+            "pathway": "mandible",
+            "artifacts": {
+                "anatomy_canal": {
+                    "id": "anatomy_canal",
+                    "kind": "anatomy",
+                    "version": 1,
+                    "state": "draft_ai",
+                    "depends_on": [],
+                },
+                "implant_candidates": {
+                    "id": "implant_candidates",
+                    "kind": "planning",
+                    "version": 2,
+                    "state": "edited_by_clinician",
+                    "depends_on": ["anatomy_canal"],
+                },
+                "approved_plan": {
+                    "id": "approved_plan",
+                    "kind": "decision",
+                    "version": 1,
+                    "state": "superseded",
+                    "depends_on": ["implant_candidates"],
+                },
+            },
+            "log": [
+                {
+                    "t": "2026-12-19T03:00:00Z",
+                    "artifact": "anatomy_canal",
+                    "from": None,
+                    "to": "draft_ai",
+                    "by": "system",
+                    "note": "create",
+                },
+                {
+                    "t": "2026-12-19T03:05:00+00:00",
+                    "artifact": "implant_candidates",
+                    "from": "draft_ai",
+                    "to": "edited_by_clinician",
+                    "by": "reviewer-" + "0123456789abcdef" * 4,
+                    "note": "new version 2",
+                },
+            ],
+            "intake_block_reasons": ["Hồ sơ đang khóa QC tại máy."],
+        },
+        "cad": {
+            "implant_pose": pose,
+            "canal_points_lps": [[0.0, 0.0, -10.0], [1.0, 0.0, -11.0]],
+            "canal_radius_mm": 1.5,
+            "registration_matrix_lps": [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+            "registration_mesh_index": 0,
+            "registration_landmarks_lps": [[], [], [], []],
+            "guide_windows": [] if guide_windows is None else guide_windows,
+            "user_edited": user_edited,
+            "requires_doctor_confirmation": requires_doctor_confirmation,
+        },
+        "current_step": 7,
+        "site_fdi": site_fdi,
+        "real_fdi_confirmed_by": "reviewer-" + "0123456789abcdef" * 4,
+        "bundle_manifest_sha256": "0123456789abcdef" * 4,
+    }
+    payload["content_sha256"] = _canonical_sha(payload)
+    return payload
+
+
+def _read_raw_envelope(path: Path) -> Dict[str, Any]:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+class _EvilStr(str):
+    pass
+
+
+class _EvilDict(dict):
+    pass
+
+
+class _EvilList(list):
+    pass
+
+
+class _EvilFloat(float):
+    pass
+
+
+# ---------------------------------------------------------------------------
+# AST & Dependency Hygiene
+# ---------------------------------------------------------------------------
+
+
+def test_module_is_py39_ast_clean_stdlib_only_no_bare_except() -> None:
+    module_path = Path(sa.__file__)
+    source = module_path.read_text(encoding="utf-8")
+    tree = ast.parse(source, filename=str(module_path), feature_version=(3, 9))
+
+    forbidden_tops = {
+        "qt",
+        "Qt",
+        "PyQt5",
+        "PyQt6",
+        "PySide2",
+        "PySide6",
+        "vtk",
+        "slicer",
+        "ctk",
+        "numpy",
+        "scipy",
+        "socket",
+        "http",
+        "urllib",
+        "requests",
+        "ssl",
+        "ftplib",
+    }
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                top = alias.name.split(".", 1)[0]
+                assert top not in forbidden_tops, f"Forbidden import: {alias.name}"
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            top = node.module.split(".", 1)[0]
+            assert top not in forbidden_tops, f"Forbidden from-import: {node.module}"
+            assert not (node.module == "datetime" and any(a.name == "UTC" for a in node.names))
+        elif isinstance(node, ast.ExceptHandler):
+            assert node.type is not None, "Bare except is forbidden"
+            is_only_pass = len(node.body) == 1 and isinstance(node.body[0], ast.Pass)
+            assert not is_only_pass, "except: pass is forbidden"
+
+
+# ---------------------------------------------------------------------------
+# Rolling Atomic Journal & Envelope Verification
+# ---------------------------------------------------------------------------
+
+
+def test_rolling_snapshots_rotate_and_match_envelope_schema(tmp_path: Path) -> None:
+    mgr = sa.SessionAutosaveManager(tmp_path / "autosave")
+    assert mgr.max_slots == 3
+    case_key = "clinic_lower_" + "0123456789abcdef" * 2
+
+    snaps = []
+    for step in range(1, 5):
+        p = _make_v1_session(platform_lps=[float(step), 0.0, 0.0])
+        p["current_step"] = step
+        p.pop("content_sha256", None)
+        p["content_sha256"] = _canonical_sha(p)
+        snap = mgr.save_snapshot(case_key, p, saved_utc=f"2026-12-19T04:0{step}:00Z")
+        snaps.append(snap)
+        # Mutating caller input must not leak into returned snapshot.
+        p["current_step"] = 999
+
+    assert snaps[-1].payload["current_step"] == 4
+    s0 = tmp_path / "autosave" / "autosave_0.ivnsess.json"
+    s1 = tmp_path / "autosave" / "autosave_1.ivnsess.json"
+    s2 = tmp_path / "autosave" / "autosave_2.ivnsess.json"
+    assert s0.is_file() and s1.is_file() and s2.is_file()
+    assert not (tmp_path / "autosave" / "autosave_3.ivnsess.json").exists()
+
+    env0 = _read_raw_envelope(s0)
+    assert set(env0.keys()) == {
+        "schema",
+        "payload_schema_version",
+        "saved_utc",
+        "case_key",
+        "payload_sha256",
+        "payload",
+    }
+    assert env0["schema"] == "dibix.session_autosave.v1"
+    assert env0["payload_schema_version"] == 1
+    assert env0["case_key"] == case_key
+    assert env0["payload_sha256"] == _canonical_sha(env0["payload"])
+
+    assert mgr.read_slot(0).payload["current_step"] == 4
+    assert mgr.read_slot(1).payload["current_step"] == 3
+    assert mgr.read_slot(2).payload["current_step"] == 2
+
+
+def test_atomic_replace_with_retry_used_and_tmp_cleaned_on_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[tuple[Path, Path]] = []
+    real_replace = sa.atomic_replace_with_retry
+
+    def spy_replace(src: Any, dst: Any, **kwargs: Any) -> Path:
+        calls.append((Path(src), Path(dst)))
+        return real_replace(src, dst, **kwargs)
+
+    monkeypatch.setattr(sa, "atomic_replace_with_retry", spy_replace)
+    mgr = sa.SessionAutosaveManager(tmp_path / "as_dir")
+    mgr.save_snapshot("CASE-01", _make_v1_session())
+    assert any(dst.name == "autosave_0.ivnsess.json" for _, dst in calls)
+    assert any(dst.name == sa.SENTINEL_FILENAME for _, dst in calls)
+
+    def failing_replace(src: Any, dst: Any, **kwargs: Any) -> Path:
+        raise OSError("disk locked")
+
+    monkeypatch.setattr(sa, "atomic_replace_with_retry", failing_replace)
+    with pytest.raises(sa.SessionAutosaveError, match="ATOMIC_WRITE_FAILED"):
+        mgr.save_snapshot("CASE-01", _make_v1_session(platform_lps=[9.0, 0.0, 0.0]))
+    leftovers = list((tmp_path / "as_dir").glob("*.tmp"))
+    assert leftovers == []
+
+
+@pytest.mark.parametrize("bad_slots", [0, -1, True, False, 1.5, "3", 17])
+def test_invalid_max_slots_rejected(tmp_path: Path, bad_slots: Any) -> None:
+    with pytest.raises(sa.SessionAutosaveError):
+        sa.SessionAutosaveManager(tmp_path / "as", max_slots=bad_slots)
+
+
+@pytest.mark.parametrize("bad_bytes", [0, -10, True, 16 * 1024 * 1024 + 1])
+def test_invalid_max_payload_bytes_rejected(tmp_path: Path, bad_bytes: Any) -> None:
+    with pytest.raises(sa.SessionAutosaveError):
+        sa.SessionAutosaveManager(tmp_path / "as", max_payload_bytes=bad_bytes)
+
+
+def test_canonical_sha_tolerates_pretty_print_reformat_but_rejects_tamper(tmp_path: Path) -> None:
+    mgr = sa.SessionAutosaveManager(tmp_path / "as")
+    mgr.save_snapshot("CASE-01", _make_v1_session())
+    s0 = mgr.slot_path(0)
+    env = _read_raw_envelope(s0)
+    # Reformat with indent and shuffled keys -> canonical SHA-256 still matches.
+    s0.write_text(json.dumps(env, indent=4, sort_keys=False), encoding="utf-8")
+    assert mgr.read_slot(0).case_key == "CASE-01"
+
+    # Flip 1 field value without recomputing SHA-256 -> integrity error.
+    env["payload"]["current_step"] = 2
+    s0.write_text(json.dumps(env), encoding="utf-8")
+    with pytest.raises(sa.SessionIntegrityError, match="PAYLOAD_SHA256_MISMATCH"):
+        mgr.read_slot(0)
+
+
+# ---------------------------------------------------------------------------
+# Corrupt-Slot Fallback Recovery
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "corrupt_mode",
+    [
+        "truncated",
+        "bad_sha256",
+        "duplicate_key",
+        "nan_constant",
+        "infinity_constant",
+        "float_overflow",
+        "bad_utf8",
+        "wrong_schema",
+        "extra_key",
+        "future_version",
+        "version_mismatch",
+    ],
+)
+def test_corrupt_slot_0_warns_and_falls_back_to_intact_slot_1(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, corrupt_mode: str
+) -> None:
+    mgr = sa.SessionAutosaveManager(tmp_path / "as")
+    p1 = _make_v1_session(platform_lps=[1.0, 0.0, 0.0])
+    p2 = _make_v1_session(platform_lps=[2.0, 0.0, 0.0])
+    mgr.save_snapshot("CASE-FB", p1, saved_utc="2026-12-19T04:01:00Z")
+    mgr.save_snapshot("CASE-FB", p2, saved_utc="2026-12-19T04:02:00Z")
+
+    s0 = mgr.slot_path(0)
+    raw_env = _read_raw_envelope(s0)
+    if corrupt_mode == "truncated":
+        s0.write_text(s0.read_text(encoding="utf-8")[:40], encoding="utf-8")
+    elif corrupt_mode == "bad_sha256":
+        raw_env["payload"]["current_step"] = 3
+        s0.write_text(json.dumps(raw_env), encoding="utf-8")
+    elif corrupt_mode == "duplicate_key":
+        s0.write_text('{"schema":"dibix.session_autosave.v1","schema":"x"}', encoding="utf-8")
+    elif corrupt_mode == "nan_constant":
+        raw_env["payload"]["current_step"] = 1
+        s0.write_text(json.dumps(raw_env).replace('"current_step": 1', '"current_step": NaN'), encoding="utf-8")
+    elif corrupt_mode == "infinity_constant":
+        s0.write_text(json.dumps(raw_env).replace('"current_step": 7', '"current_step": Infinity'), encoding="utf-8")
+    elif corrupt_mode == "float_overflow":
+        s0.write_text(json.dumps(raw_env).replace('"current_step": 7', '"current_step": 1e309'), encoding="utf-8")
+    elif corrupt_mode == "bad_utf8":
+        s0.write_bytes(b"\xff\xfe\x00bad")
+    elif corrupt_mode == "wrong_schema":
+        raw_env["schema"] = "unknown.schema.v9"
+        s0.write_text(json.dumps(raw_env), encoding="utf-8")
+    elif corrupt_mode == "extra_key":
+        raw_env["unexpected"] = True
+        s0.write_text(json.dumps(raw_env), encoding="utf-8")
+    elif corrupt_mode == "future_version":
+        raw_env["payload_schema_version"] = 3
+        s0.write_text(json.dumps(raw_env), encoding="utf-8")
+    elif corrupt_mode == "version_mismatch":
+        raw_env["payload_schema_version"] = 2
+        s0.write_text(json.dumps(raw_env), encoding="utf-8")
+
+    with caplog.at_level(logging.WARNING, logger="ivn.session_autosave"):
+        recovered = mgr.find_latest_recoverable_snapshot("CASE-FB")
+
+    assert recovered is not None
+    assert recovered.slot_index == 1
+    assert recovered.payload["cad"]["implant_pose"]["platform_lps"] == [1.0, 0.0, 0.0]
+    assert any("Autosave slot 0 rejected" in rec.message for rec in caplog.records)
+    assert all(str(tmp_path) not in rec.message for rec in caplog.records)
+
+
+def test_fallback_reaches_slot_2_and_corrupt_slot_0_is_not_rotated_over_intact_slot_1(tmp_path: Path) -> None:
+    mgr = sa.SessionAutosaveManager(tmp_path / "as", max_slots=3)
+    for x in (1.0, 2.0, 3.0):
+        mgr.save_snapshot("CASE-R", _make_v1_session(platform_lps=[x, 0.0, 0.0]))
+
+    mgr.slot_path(0).write_text("{corrupt", encoding="utf-8")
+    mgr.slot_path(1).write_text("{also corrupt", encoding="utf-8")
+    recovered = mgr.find_latest_recoverable_snapshot("CASE-R")
+    assert recovered is not None
+    assert recovered.slot_index == 2
+    assert recovered.payload["cad"]["implant_pose"]["platform_lps"] == [1.0, 0.0, 0.0]
+
+    # Saving a new snapshot when slot 0 is corrupt must not rotate corrupt bytes into slot 1.
+    mgr.slot_path(1).unlink(missing_ok=True)
+    mgr.save_snapshot("CASE-R", _make_v1_session(platform_lps=[4.0, 0.0, 0.0]))
+    assert mgr.read_slot(0).payload["cad"]["implant_pose"]["platform_lps"] == [4.0, 0.0, 0.0]
+    assert mgr.read_slot(2).payload["cad"]["implant_pose"]["platform_lps"] == [1.0, 0.0, 0.0]
+
+
+def test_multi_case_filtering_and_all_corrupt_returns_none(tmp_path: Path) -> None:
+    mgr = sa.SessionAutosaveManager(tmp_path / "as")
+    mgr.save_snapshot("CASE-A", _make_v1_session(platform_lps=[1.0, 0.0, 0.0]))
+    mgr.save_snapshot("CASE-B", _make_v1_session(platform_lps=[2.0, 0.0, 0.0]))
+
+    snap_a = mgr.find_latest_recoverable_snapshot("CASE-A")
+    assert snap_a is not None and snap_a.slot_index == 1
+    assert mgr.find_latest_recoverable_snapshot("CASE-C") is None
+
+    for i in range(3):
+        p = mgr.slot_path(i)
+        if p.exists():
+            p.write_text("garbage", encoding="utf-8")
+    assert mgr.find_latest_recoverable_snapshot("CASE-A") is None
+    assert mgr.has_unrecovered_crash("CASE-A") is False
+
+
+# ---------------------------------------------------------------------------
+# Crash Detection & Clean Shutdown Sentinel
+# ---------------------------------------------------------------------------
+
+
+def test_has_unrecovered_crash_and_clean_shutdown_lifecycle(tmp_path: Path) -> None:
+    mgr = sa.SessionAutosaveManager(tmp_path / "as")
+    assert mgr.has_unrecovered_crash("CASE-1") is False
+
+    mgr.save_snapshot("CASE-1", _make_v1_session(), saved_utc="2026-12-19T05:00:00Z")
+    assert mgr.has_unrecovered_crash("CASE-1") is True
+    assert mgr.has_unrecovered_crash("CASE-2") is False
+    assert mgr.has_unrecovered_crash("CASE-1", last_saved_utc="2026-12-19T04:59:59Z") is True
+    assert mgr.has_unrecovered_crash("CASE-1", last_saved_utc="2026-12-19T05:00:00Z") is False
+    assert mgr.has_unrecovered_crash("CASE-1", last_saved_utc="2026-12-19T05:00:01Z") is False
+
+    mgr.mark_clean_shutdown("CASE-1", shutdown_utc="2026-12-19T05:00:00Z")
+    assert mgr.has_unrecovered_crash("CASE-1", last_saved_utc="2026-12-19T00:00:00Z") is False
+
+    # Same-timestamp new snapshot clears clean_shutdown -> crash must be reported.
+    mgr.save_snapshot(
+        "CASE-1",
+        _make_v1_session(platform_lps=[5.0, 0.0, 0.0]),
+        saved_utc="2026-12-19T05:00:00Z",
+    )
+    assert mgr.has_unrecovered_crash("CASE-1") is True
+
+    # mark_session_saved clears dirty flag.
+    mgr.mark_session_saved("CASE-1", saved_utc="2026-12-19T05:00:00Z")
+    assert mgr.has_unrecovered_crash("CASE-1") is False
+
+    # Simulate crash mid-save: autosave_0 replaced with newer timestamp while sentinel stays stale clean.
+    mgr.mark_clean_shutdown("CASE-1", shutdown_utc="2026-12-19T05:00:00Z")
+    stale_sentinel = json.loads(mgr.sentinel_path().read_text(encoding="utf-8"))
+    mgr.save_snapshot(
+        "CASE-1",
+        _make_v1_session(platform_lps=[8.0, 0.0, 0.0]),
+        saved_utc="2026-12-19T05:01:00Z",
+    )
+    mgr.sentinel_path().write_text(json.dumps(stale_sentinel), encoding="utf-8")
+    assert mgr.has_unrecovered_crash("CASE-1") is True
+
+    # Corrupt sentinel fails safe toward alerting clinician.
+    mgr.sentinel_path().write_text("{broken", encoding="utf-8")
+    assert mgr.has_unrecovered_crash("CASE-1") is True
+
+
+# ---------------------------------------------------------------------------
+# Zero-PHI, F06, Size Limits & Symlink/Reparse Hardening
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "bad_key",
+    [
+        "",
+        " ",
+        "../escape",
+        "dir/case",
+        "dir\\case",
+        "CON",
+        "case.1",
+        "NguyenVanA",
+        "PatientName",
+        "0901234567",
+        "HU_850",
+        "case\x00id",
+        "cáse",
+    ],
+)
+def test_bad_or_phi_case_key_rejected_zero_echo(tmp_path: Path, bad_key: str) -> None:
+    mgr = sa.SessionAutosaveManager(tmp_path / "as")
+    with pytest.raises(sa.SessionSecurityError) as exc_info:
+        mgr.save_snapshot(bad_key, _make_v1_session())
+    msg = str(exc_info.value)
+    if len(bad_key.strip()) >= 3:
+        assert bad_key not in msg
+
+
+@pytest.mark.parametrize(
+    "field,secret_value",
+    [
+        ("note", "Nguyen Van A"),
+        ("note", "John Smith"),
+        ("note", "doctor@clinic.example"),
+        ("note", "0901234567"),
+        ("note", "123-45-6789"),
+        ("note", "(0010,0010)"),
+        ("note", "0010|0020"),
+        ("note", "PatientName"),
+        ("note", "/" + "Users/alice/patient_cbct"),
+        ("note", "C:" + "\\Users\\bob\\scan.dcm"),
+        ("note", "~" + "/secret_clinic"),
+        ("note", "file:///tmp/patient"),
+        ("note", "HU 850"),
+        ("note", "D2 bone"),
+        ("bundle_ref", "../escape"),
+        ("bundle_ref", "bundles/../secret"),
+        ("bundle_ref", "Users/alice/scan"),
+        ("bundle_ref", "bundles\\r46"),
+        ("bundle_ref", "d/o/b/1990"),
+    ],
+)
+def test_payload_phi_dicom_path_f06_rejected_zero_echo(
+    tmp_path: Path, field: str, secret_value: str
+) -> None:
+    mgr = sa.SessionAutosaveManager(tmp_path / "as")
+    payload = _make_v1_session()
+    payload[field] = secret_value
+    with pytest.raises(sa.SessionSecurityError) as exc_info:
+        mgr.save_snapshot("CASE-PHI", payload)
+    msg = str(exc_info.value)
+    assert secret_value not in msg
+    assert "PHI_OR_GUARD_VIOLATION:" in msg
+
+
+def test_rehashed_phi_slot_fails_closed_on_recovery(tmp_path: Path) -> None:
+    mgr = sa.SessionAutosaveManager(tmp_path / "as")
+    mgr.save_snapshot("CASE-PHI", _make_v1_session())
+    s0 = mgr.slot_path(0)
+    env = _read_raw_envelope(s0)
+    secret = "Nguyen Van An"
+    env["payload"]["note"] = secret
+    env["payload_sha256"] = _canonical_sha(env["payload"])
+    s0.write_text(json.dumps(env), encoding="utf-8")
+
+    with pytest.raises(sa.SessionSecurityError) as exc_info:
+        mgr.find_latest_recoverable_snapshot("CASE-PHI")
+    assert secret not in str(exc_info.value)
+
+
+def test_phi_key_and_non_finite_and_subclass_types_rejected(tmp_path: Path) -> None:
+    mgr = sa.SessionAutosaveManager(tmp_path / "as")
+
+    bad_key_payload = _make_v1_session()
+    bad_key_payload["PatientName"] = "X"
+    with pytest.raises(sa.SessionSecurityError) as exc_info:
+        mgr.save_snapshot("CASE-1", bad_key_payload)
+    assert "PatientName" not in str(exc_info.value)
+
+    for bad_float in (math.nan, math.inf, -math.inf):
+        p = _make_v1_session()
+        p["cad"]["canal_radius_mm"] = bad_float
+        with pytest.raises(sa.SessionIntegrityError, match="NON_FINITE_NUMBER"):
+            mgr.save_snapshot("CASE-1", p)
+
+    assert not _try_save(mgr, _EvilDict(_make_v1_session()))
+    p_evil_str = _make_v1_session()
+    p_evil_str["note"] = _EvilStr("clean")
+    assert not _try_save(mgr, p_evil_str)
+    p_evil_list = _make_v1_session()
+    p_evil_list["cad"]["guide_windows"] = _EvilList([])
+    assert not _try_save(mgr, p_evil_list)
+    p_evil_float = _make_v1_session()
+    p_evil_float["cad"]["canal_radius_mm"] = _EvilFloat(1.5)
+    assert not _try_save(mgr, p_evil_float)
+
+    nested: Dict[str, Any] = {}
+    cur = nested
+    for i in range(40):
+        nxt: Dict[str, Any] = {}
+        cur[f"k{i}"] = nxt
+        cur = nxt
+    p_deep = _make_v1_session()
+    p_deep["extra"] = nested
+    with pytest.raises(sa.SessionSecurityError, match="PAYLOAD_MAX_DEPTH_EXCEEDED"):
+        mgr.save_snapshot("CASE-1", p_deep)
+
+
+def _try_save(mgr: sa.SessionAutosaveManager, payload: Any) -> bool:
+    try:
+        mgr.save_snapshot("CASE-1", payload)
+        return True
+    except sa.SessionAutosaveError:
+        return False
+
+
+def test_oversized_payload_rejected_on_write_and_read(tmp_path: Path) -> None:
+    mgr = sa.SessionAutosaveManager(tmp_path / "as", max_payload_bytes=2048)
+    big_payload = _make_v1_session()
+    big_payload["extra_pts"] = [[1.0, 2.0, 3.0]] * 200
+    with pytest.raises(sa.SessionSecurityError, match="PAYLOAD_TOO_LARGE"):
+        mgr.save_snapshot("CASE-1", big_payload)
+
+    # Also test full 16 MiB cap directly on disk read.
+    full_mgr = sa.SessionAutosaveManager(tmp_path / "as_full")
+    full_mgr.save_snapshot("CASE-1", _make_v1_session())
+    with full_mgr.slot_path(0).open("wb") as fh:
+        fh.seek(sa.MAX_PAYLOAD_BYTES)
+        fh.write(b"x")
+    with pytest.raises(sa.SessionSecurityError, match="PAYLOAD_TOO_LARGE"):
+        full_mgr.read_slot(0)
+
+
+def test_symlink_and_uncollapsed_traversal_and_reparse_point_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_dir = tmp_path / "real_dir"
+    real_dir.mkdir()
+    target_dir = tmp_path / "target_dir"
+    target_dir.mkdir()
+
+    sym_dir = tmp_path / "sym_dir"
+    sym_dir.symlink_to(real_dir)
+
+    # Direct symlink directory.
+    with pytest.raises(sa.SessionSecurityError, match="SYMLINK_OR_REPARSE_DETECTED"):
+        sa.SessionAutosaveManager(sym_dir)
+
+    # Uncollapsed symlink/../target bypass!
+    with pytest.raises(sa.SessionSecurityError, match="SYMLINK_OR_REPARSE_DETECTED"):
+        sa.SessionAutosaveManager(os.path.join(str(sym_dir), "..", "target_dir"))
+
+    # Missing segment followed by '..' cannot be verified.
+    with pytest.raises(sa.SessionSecurityError, match="PATH_TRAVERSAL_DETECTED"):
+        sa.SessionAutosaveManager(os.path.join(str(tmp_path), "missing_seg", "..", "target_dir"))
+
+    # Existing regular file where autosave_dir expected.
+    reg_file = tmp_path / "not_a_dir"
+    reg_file.write_text("x", encoding="utf-8")
+    with pytest.raises(sa.SessionSecurityError, match="AUTOSAVE_PATH_NOT_DIRECTORY"):
+        sa.SessionAutosaveManager(reg_file)
+
+    # Symlink slot file and symlink sentinel file inside clean dir.
+    mgr = sa.SessionAutosaveManager(real_dir)
+    dummy = tmp_path / "dummy.json"
+    dummy.write_text("{}", encoding="utf-8")
+    (real_dir / "autosave_0.ivnsess.json").symlink_to(dummy)
+    with pytest.raises(sa.SessionSecurityError, match="SYMLINK_OR_REPARSE_DETECTED"):
+        mgr.find_latest_recoverable_snapshot("CASE-1")
+    (real_dir / "autosave_0.ivnsess.json").unlink()
+
+    (real_dir / sa.SENTINEL_FILENAME).symlink_to(dummy)
+    with pytest.raises(sa.SessionSecurityError, match="SYMLINK_OR_REPARSE_DETECTED"):
+        mgr.mark_clean_shutdown("CASE-1")
+    (real_dir / sa.SENTINEL_FILENAME).unlink()
+
+    # Simulated Windows NTFS reparse point (FILE_ATTRIBUTE_REPARSE_POINT = 0x0400).
+    real_lstat = os.lstat
+
+    def fake_lstat_reparse(path: Any, *args: Any, **kwargs: Any) -> Any:
+        st = real_lstat(path, *args, **kwargs)
+        if Path(path) == target_dir:
+            return SimpleNamespace(
+                st_mode=stat.S_IFDIR | 0o755,
+                st_file_attributes=0x0400,
+                st_reparse_tag=0xA0000003,
+            )
+        return st
+
+    monkeypatch.setattr(os, "lstat", fake_lstat_reparse)
+    with pytest.raises(sa.SessionSecurityError, match="SYMLINK_OR_REPARSE_DETECTED"):
+        sa.SessionAutosaveManager(target_dir)
+
+
+# ---------------------------------------------------------------------------
+# Deterministic Schema Migration (v1 -> v2)
+# ---------------------------------------------------------------------------
+
+
+def test_migrate_v1_to_v2_is_pure_idempotent_and_preserves_review_graph_locks() -> None:
+    v1 = _make_v1_session(include_implant_kind=False)
+    snapshot_orig = copy.deepcopy(v1)
+    orig_sha = v1["content_sha256"]
+
+    m1 = sa.migrate_session_payload(v1)
+    m2 = sa.migrate_session_payload(m1)
+    m1_repeat = sa.migrate_session_payload(v1)
+
+    # Non-mutating, deterministic, idempotent.
+    assert v1 == snapshot_orig
+    assert m1 == m1_repeat
+    assert m1 == m2
+
+    assert m1["version"] == sa.CURRENT_SCHEMA_VERSION == 2
+    assert m1["source_content_sha256"] == orig_sha
+    assert m1["content_sha256"] != orig_sha
+    assert m1["schema_migrations"] == [
+        {"from_version": 1, "to_version": 2, "policy": sa.MIGRATION_POLICY_TAG}
+    ]
+    assert m1["autosave_meta"] == {"recovery_capable": True, "migrated_from_version": 1}
+
+    # ReviewGraph audit trail and clinical locks preserved 100% untouched.
+    assert m1["gate"] == v1["gate"]
+    assert m1["gate"]["artifacts"]["anatomy_canal"]["state"] == "draft_ai"
+    assert m1["gate"]["artifacts"]["implant_candidates"]["state"] == "edited_by_clinician"
+    assert m1["gate"]["artifacts"]["approved_plan"]["state"] == "superseded"
+    assert m1["cad"]["user_edited"] is True
+    assert m1["cad"]["requires_doctor_confirmation"] is True
+    # Legacy 6-field pose without implant_kind must NOT have implant_kind fabricated.
+    assert "implant_kind" not in m1["cad"]["implant_pose"]
+
+
+@pytest.mark.parametrize("bad_version", [0, -1, 3, 99, True, "1", 1.0, None])
+def test_migrate_rejects_unknown_future_and_invalid_versions(bad_version: Any) -> None:
+    p = _make_v1_session()
+    p["version"] = bad_version
+    with pytest.raises(sa.SessionMigrationError):
+        sa.migrate_session_payload(p)
+
+
+def test_migrate_fails_closed_on_bad_frame_format_and_inconsistent_lock() -> None:
+    p_frame = _make_v1_session()
+    p_frame["frame"] = "CBCT_RAS"
+    with pytest.raises(sa.SessionMigrationError, match="UNSUPPORTED_COORDINATE_FRAME"):
+        sa.migrate_session_payload(p_frame)
+
+    p_no_frame = _make_v1_session()
+    del p_no_frame["frame"]
+    with pytest.raises(sa.SessionMigrationError, match="MISSING_FRAME_DECLARATION"):
+        sa.migrate_session_payload(p_no_frame)
+
+    p_fmt = _make_v1_session()
+    p_fmt["format"] = "other-format"
+    with pytest.raises(sa.SessionMigrationError, match="UNSUPPORTED_SESSION_FORMAT"):
+        sa.migrate_session_payload(p_fmt)
+
+    p_lock = _make_v1_session(user_edited=True, requires_doctor_confirmation=False)
+    with pytest.raises(sa.SessionMigrationError, match="CLINICAL_LOCK_INCONSISTENT"):
+        sa.migrate_session_payload(p_lock)
+
+    p_nan = _make_v1_session()
+    p_nan["cad"]["canal_radius_mm"] = math.nan
+    with pytest.raises(sa.SessionIntegrityError, match="NON_FINITE_NUMBER"):
+        sa.migrate_session_payload(p_nan)
+
+    p_phi = _make_v1_session()
+    p_phi["note"] = "Nguyen Van A"
+    with pytest.raises(sa.SessionSecurityError) as exc_info:
+        sa.migrate_session_payload(p_phi)
+    assert "Nguyen Van A" not in str(exc_info.value)
+
+
+# ---------------------------------------------------------------------------
+# Clinician Recovery Diff Summary
+# ---------------------------------------------------------------------------
+
+
+def test_diff_identical_and_int_float_equivalence_zero_phi() -> None:
+    base = _make_v1_session(platform_lps=[1, 2, 3])
+    same = _make_v1_session(platform_lps=[1.0, 2.0, 3.0])
+    diff = sa.compute_session_recovery_diff(base, same)
+    assert diff.added_implants == ()
+    assert diff.removed_implants == ()
+    assert diff.moved_implants_mm == {}
+    assert diff.sleeve_or_kit_changed is False
+    assert diff.guide_options_changed is False
+    assert "Không phát hiện thay đổi" in diff.summary_vi
+    phi_f06_guard.validate_clean_identifier(diff.summary_vi, field_name="summary_vi", max_len=512)
+
+
+def test_diff_detects_translate_tilt_length_add_remove_sleeve_and_guide() -> None:
+    base = _make_v1_session(platform_lps=[0.0, 0.0, 0.0], axis_lps=[0.0, 0.0, -1.0], length_mm=10.0)
+    moved = _make_v1_session(platform_lps=[3.0, 4.0, 0.0], axis_lps=[0.0, 0.0, -1.0], length_mm=10.0)
+    d_move = sa.compute_session_recovery_diff(base, moved)
+    assert d_move.moved_implants_mm == {"FDI-36": pytest.approx(5.0)}
+    assert "FDI-36: 5.00 mm" in d_move.summary_vi
+    assert d_move.sleeve_or_kit_changed is False
+    assert d_move.guide_options_changed is False
+
+    # Pure tilt (platform fixed, axis rotated 90 deg, length 10 mm -> apex delta = 10*sqrt(2)).
+    tilted = _make_v1_session(platform_lps=[0.0, 0.0, 0.0], axis_lps=[1.0, 0.0, 0.0], length_mm=10.0)
+    d_tilt = sa.compute_session_recovery_diff(base, tilted)
+    assert d_tilt.moved_implants_mm["FDI-36"] == pytest.approx(round(10.0 * math.sqrt(2.0), 3))
+
+    # Pure length change (platform fixed, axis fixed, length 10 -> 12 mm).
+    longer = _make_v1_session(platform_lps=[0.0, 0.0, 0.0], axis_lps=[0.0, 0.0, -1.0], length_mm=12.0)
+    d_len = sa.compute_session_recovery_diff(base, longer)
+    assert d_len.moved_implants_mm["FDI-36"] == pytest.approx(2.0)
+
+    # Sleeve/kit + guide window changes.
+    changed_sk_guide = _make_v1_session(
+        platform_lps=[0.0, 0.0, 0.0],
+        catalog_ref="nobel_active_43_10",
+        guide_windows=[
+            {
+                "window_id": 1,
+                "center_lps": [1.0, 1.0, 1.0],
+                "x_axis_lps": [1.0, 0.0, 0.0],
+                "up_axis_lps": [0.0, 1.0, 0.0],
+                "size_mm": [4.0, 4.0, 4.0],
+                "source": "manual",
+                "size_source": "user",
+                "fdi": 36,
+            }
+        ],
+    )
+    d_sk = sa.compute_session_recovery_diff(base, changed_sk_guide)
+    assert d_sk.sleeve_or_kit_changed is True
+    assert d_sk.guide_options_changed is True
+    assert "sleeve hoặc bộ kit" in d_sk.summary_vi
+    assert "tùy chọn máng hướng dẫn" in d_sk.summary_vi
+    phi_f06_guard.validate_clean_identifier(d_sk.summary_vi, field_name="summary_vi", max_len=512)
+
+    # Added from None (crash before first manual save).
+    d_add_first = sa.compute_session_recovery_diff(None, base)
+    assert d_add_first.added_implants == ("FDI-36",)
+    assert d_add_first.removed_implants == ()
+    assert d_add_first.sleeve_or_kit_changed is False
+
+
+def test_diff_multi_implant_dict_and_list_and_error_cases() -> None:
+    saved = {
+        "cad": {
+            "implants": {
+                "impl_36": {"platform_lps": [0.0, 0.0, 0.0], "sleeve_id": "slv_5mm"},
+                "impl_37": {"platform_lps": [10.0, 0.0, 0.0]},
+            },
+            "guide_thickness_mm": 2.5,
+        }
+    }
+    auto = {
+        "cad": {
+            "implants": {
+                "impl_36": {"platform_lps": [0.0, 1.25, 0.0], "sleeve_id": "slv_6mm"},
+                "impl_46": {"platform_lps": [20.0, 0.0, 0.0]},
+            },
+            "guide_thickness_mm": 3.0,
+        }
+    }
+    diff = sa.compute_session_recovery_diff(saved, auto)
+    assert diff.added_implants == ("impl_46",)
+    assert diff.removed_implants == ("impl_37",)
+    assert diff.moved_implants_mm == {"impl_36": pytest.approx(1.25)}
+    assert diff.sleeve_or_kit_changed is True
+    assert diff.guide_options_changed is True
+    phi_f06_guard.validate_clean_identifier(diff.summary_vi, field_name="summary_vi", max_len=512)
+
+    # Multi-implant list format with FDI key.
+    list_diff = sa.compute_session_recovery_diff(
+        {"cad": {"implants": [{"fdi": 36, "platform_lps": [0.0, 0.0, 0.0]}]}},
+        {
+            "cad": {
+                "implants": [
+                    {"fdi": 36, "platform_lps": [0.0, 0.0, 2.0]},
+                    {"fdi": 46, "platform_lps": [5.0, 0.0, 0.0]},
+                ]
+            }
+        },
+    )
+    assert list_diff.added_implants == ("FDI-46",)
+    assert list_diff.removed_implants == ()
+    assert list_diff.moved_implants_mm == {"FDI-36": pytest.approx(2.0)}
+
+    # Invalid vector / negative length / PHI in implant id must fail closed.
+    with pytest.raises(sa.SessionAutosaveError):
+        sa.compute_session_recovery_diff(
+            {"cad": {"implants": {"impl_1": {"platform_lps": [0.0, 0.0]}}}},
+            {"cad": {"implants": {"impl_1": {"platform_lps": [1.0, 0.0, 0.0]}}}},
+        )
+    with pytest.raises(sa.SessionAutosaveError, match="INVALID_IMPLANT_LENGTH"):
+        sa.compute_session_recovery_diff(
+            _make_v1_session(length_mm=10.0),
+            _make_v1_session(length_mm=-2.0),
+        )
+    with pytest.raises(sa.SessionSecurityError) as exc_info:
+        sa.compute_session_recovery_diff(
+            {},
+            {"cad": {"implants": {"Nguyen Van A": {"platform_lps": [0.0, 0.0, 0.0]}}}},
+        )
+    assert "Nguyen Van A" not in str(exc_info.value)
