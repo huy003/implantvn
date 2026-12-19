@@ -536,9 +536,12 @@ def local_catalog(kit_ref: Optional[str] = None, *, registry_file: Optional[Path
         if registry.count == 1:
             return registry.entries[0].catalog
         raise ValueError("Nhiều catalog đã đăng ký — cần chọn rõ kit_ref hoạt động")
-    if registry_file is not None:
+    if registry_file is not None or registry.source_kind == "registry":
         raise real_setup.SetupError("Sổ đăng ký catalog rỗng hoặc chưa tồn tại")
-    return real_setup.validate_catalog(real_setup.read_json(real_setup.catalog_path()))
+    raw_bytes = real_setup._read_regular_file_bytes_no_symlink(
+        real_setup.catalog_path(), label="tệp catalog cục bộ"
+    )
+    return real_setup.validate_catalog(real_setup._parse_strict_json_bytes(raw_bytes))
 
 
 def simulation_catalog():
@@ -591,12 +594,35 @@ def _is_single_catalog_dict(obj: Any) -> bool:
     return isinstance(obj, dict) and isinstance(obj.get("drill_kit"), dict) and isinstance(obj.get("items"), list)
 
 
+def _load_unlock_doc(unlock: Optional[dict], unlock_file: Optional[Path] = None) -> dict:
+    if unlock is not None:
+        return unlock
+    u_path = Path(unlock_file) if unlock_file is not None else real_setup.unlock_path()
+    raw_bytes = real_setup._read_regular_file_bytes_no_symlink(u_path, label="cấu hình mở khóa")
+    return real_setup._parse_strict_json_bytes(raw_bytes)
+
+
+def _effective_multi_reg_count(
+    source: Any,
+    reg_count: Optional[int],
+    explicit_count: Optional[int],
+) -> int:
+    if explicit_count is not None:
+        return real_setup._validate_registered_catalog_count(explicit_count)
+    env_count = real_setup._effective_registered_catalog_count(None)
+    if isinstance(source, real_setup.CatalogRegistry):
+        return max(source.count, env_count)
+    if reg_count is None:
+        return env_count
+    return max(reg_count, env_count)
+
+
 def _resolve_catalog_source(
     catalog: Any,
     rows: Sequence[Draft],
     *,
     registered_catalog_count: Optional[int] = None,
-) -> Tuple[dict, int]:
+) -> Tuple[dict, Optional[int]]:
     """Resolve the active catalog from the bound ``kit_ref`` on *rows* (fail closed if unbound)."""
     row_list = tuple(rows)
     if not row_list:
@@ -613,16 +639,15 @@ def _resolve_catalog_source(
     active_kit_ref = kit_refs[0]
 
     if isinstance(catalog, real_setup.CatalogRegistry):
-        reg_count = catalog.count if registered_catalog_count is None else registered_catalog_count
+        reg_count: Optional[int] = catalog.count if registered_catalog_count is None else registered_catalog_count
         entry = catalog.get(active_kit_ref)
         return entry.catalog, reg_count
 
     if _is_single_catalog_dict(catalog):
-        reg_count = 1 if registered_catalog_count is None else registered_catalog_count
         cat_kit_ref = catalog["drill_kit"].get("kit_ref")
         if cat_kit_ref != active_kit_ref:
             raise ValueError(f"R{row_list[0].fdi} không khớp kit, implant hoặc sleeve đã chọn")
-        return catalog, reg_count
+        return catalog, registered_catalog_count
 
     if isinstance(catalog, dict):
         reg_count = len(catalog) if registered_catalog_count is None else registered_catalog_count
@@ -656,18 +681,16 @@ def resolve_row_kit_and_t24(
         (row,),
         registered_catalog_count=registered_catalog_count,
     )
-    if unlock is None:
-        u_path = Path(unlock_file) if unlock_file is not None else real_setup.unlock_path()
-        raw_bytes = real_setup._read_regular_file_bytes_no_symlink(u_path, label="cấu hình mở khóa")
-        unlock_doc = real_setup._parse_strict_json_bytes(raw_bytes)
-    else:
-        unlock_doc = unlock
-    real_setup.check_pair(active_catalog, unlock_doc, registered_catalog_count=reg_count)
+    if not isinstance(source, real_setup.CatalogRegistry):
+        active_catalog = real_setup.validate_catalog(active_catalog)
+    unlock_doc = _load_unlock_doc(unlock, unlock_file)
+    eff_reg_count = _effective_multi_reg_count(source, reg_count, registered_catalog_count)
+    real_setup.check_pair(active_catalog, unlock_doc, registered_catalog_count=eff_reg_count)
     t24_val = float(
         real_setup.resolve_t24_for_kit(
             unlock_doc,
             row.kit_ref,
-            registered_catalog_count=reg_count,
+            registered_catalog_count=eff_reg_count,
         )
     )
     kit = _build_drill_kit_spec(active_catalog["drill_kit"])
@@ -687,8 +710,12 @@ def checked_sites(
         rows,
         registered_catalog_count=registered_catalog_count,
     )
-    if unlock is not None:
-        real_setup.check_pair(active_catalog, unlock, registered_catalog_count=reg_count)
+    unlock_doc = _load_unlock_doc(None) if (unlock is None and isinstance(catalog, real_setup.CatalogRegistry)) else unlock
+    if unlock_doc is not None:
+        if not isinstance(catalog, real_setup.CatalogRegistry):
+            active_catalog = real_setup.validate_catalog(active_catalog)
+        eff_reg_count = _effective_multi_reg_count(catalog, reg_count, registered_catalog_count)
+        real_setup.check_pair(active_catalog, unlock_doc, registered_catalog_count=eff_reg_count)
     kit_data = active_catalog["drill_kit"]
     kit = _build_drill_kit_spec(kit_data)
     items = {i["ref"]: i for i in active_catalog["items"]}
@@ -726,11 +753,7 @@ def resolve_site_drill_canal_margin(
 ) -> SiteKitT24Resolution:
     """Resolve active kit T24 for *row* and compute drill-tip depth + canal safety margin (R-CAT3-3)."""
     source = local_catalog_registry(registry_file=registry_file) if catalog is None else catalog
-    if unlock is None and unlock_file is not None:
-        raw_bytes = real_setup._read_regular_file_bytes_no_symlink(Path(unlock_file), label="cấu hình mở khóa")
-        unlock_doc: Optional[dict] = real_setup._parse_strict_json_bytes(raw_bytes)
-    else:
-        unlock_doc = unlock
+    unlock_doc = _load_unlock_doc(unlock, unlock_file)
     sites, review, kit = checked_sites(
         (row,),
         source,
@@ -981,15 +1004,25 @@ class AssessmentRequest:
             self.rows,
             registered_catalog_count=self.registered_catalog_count,
         )
+        unlock_doc = (
+            _load_unlock_doc(None)
+            if (self.unlock is None and isinstance(self.catalog, real_setup.CatalogRegistry))
+            else self.unlock
+        )
+        eff_reg_count = (
+            _effective_multi_reg_count(self.catalog, reg_count, self.registered_catalog_count)
+            if unlock_doc is not None
+            else reg_count
+        )
         limits = planner.MultiImplantLimits("S7 · " + active_catalog["catalog_version"], v["surface"],
                                             v["angle"], v["sleeve"], v["canal"], v["sinus"],
                                             v["bone"], v["budget"])
         sites, review, kit = checked_sites(
             self.rows,
-            active_catalog,
+            self.catalog,
             v["correction"],
-            unlock=self.unlock,
-            registered_catalog_count=reg_count,
+            unlock=unlock_doc,
+            registered_catalog_count=eff_reg_count,
         )
         sites = _Cancellable(sites, cancel)
         args = dict(catalog_review=review, kit=kit, insertion_pose_lps=self.frame)
@@ -1003,13 +1036,13 @@ class AssessmentRequest:
             else:
                 path = _check_common_path_extended(
                     self.rows,
-                    active_catalog,
+                    self.catalog,
                     v["correction"],
                     self.frame,
                     limits,
                     cancel,
-                    unlock=self.unlock,
-                    registered_catalog_count=reg_count,
+                    unlock=unlock_doc,
+                    registered_catalog_count=eff_reg_count,
                 )
             if cancel.is_set():
                 raise CancelledError()

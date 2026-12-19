@@ -342,6 +342,210 @@ def test_registry_rejects_symlinks_dangling_links_and_path_traversal(
     with pytest.raises(setup.SetupError, match=r"\.\."):
         setup.load_catalog_registry()
 
+    # 6. Uncollapsed symdir/../real_cat traversal MUST be caught before abspath collapses it
+    sneaky_dir = tmp_path / "sneaky_dir"
+    sneaky_dir.mkdir()
+    local_ok = sneaky_dir / "ok.local.json"
+    local_ok.write_bytes(real_cat_bytes)
+    _symlink_or_skip(sneaky_dir / "symdir", real_dir, target_is_directory=True)
+    with pytest.raises(setup.SetupError, match="symlink"):
+        setup._reject_symlink_or_junction(sneaky_dir / "symdir" / ".." / "ok.local.json")
+
+    # 7. Absolute traversal, backslash traversal, drive-relative, UNC, file://, and out-of-dir absolute path
+    bad_paths = [
+        str(trav_dir / ".." / "outside_cat.local.json"),
+        "..\\outside_cat.local.json",
+        "sub\\..\\outside_cat.local.json",
+        "C:outside_cat.local.json",
+        "\\\\server\\share\\outside_cat.local.json",
+        "file:///tmp/outside_cat.local.json",
+        str(real_cat_file),  # clean absolute path, still escapes trav_dir!
+    ]
+    for bad_path in bad_paths:
+        trav_payload["catalogs"][0]["path"] = bad_path
+        (trav_dir / setup.CATALOG_REGISTRY_FILENAME).write_text(
+            json.dumps(trav_payload), encoding="utf-8"
+        )
+        with pytest.raises(setup.SetupError):
+            setup.load_catalog_registry()
+
+    # 8. Unknown top-level and entry keys in catalog_registry.local.json rejected
+    for bad_doc in (
+        {
+            "schema_version": 1,
+            "fallback_kit_ref": "KIT-ALPHA",
+            "catalogs": [],
+        },
+        {
+            "schema_version": 1,
+            "catalogs": [
+                {
+                    "kit_ref": "KIT-ALPHA",
+                    "path": "ok.local.json",
+                    "sha256": hashlib.sha256(real_cat_bytes).hexdigest(),
+                    "default_t24": 0.5,
+                }
+            ],
+        },
+    ):
+        (sneaky_dir / setup.CATALOG_REGISTRY_FILENAME).write_text(
+            json.dumps(bad_doc), encoding="utf-8"
+        )
+        monkeypatch.setenv("IVN_REAL_CATALOG_DIR", str(sneaky_dir))
+        with pytest.raises(setup.SetupError):
+            setup.load_catalog_registry()
+
+
+def test_register_catalog_slug_collision_cross_kit_overwrite_and_atomic_rollback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reg_dir = tmp_path / "reg_collision"
+    monkeypatch.setenv("IVN_REAL_CATALOG_DIR", str(reg_dir))
+    monkeypatch.delenv("IVN_REAL_CATALOG_FILE", raising=False)
+
+    cat_slash = _make_vendor_catalog(
+        manufacturer="AlphaMed", system="SystemA", kit_ref="KIT/1", tip_mm=0.5,
+    )
+    cat_under = _make_vendor_catalog(
+        manufacturer="BetaDental", system="SystemB", kit_ref="KIT_1", tip_mm=0.8,
+    )
+    cat_lower = _make_vendor_catalog(
+        manufacturer="GammaImplants", system="SystemC", kit_ref="kit_1", tip_mm=1.1,
+    )
+    e1 = setup.register_catalog(cat_slash, set_active=True)
+    e2 = setup.register_catalog(cat_under)
+    e3 = setup.register_catalog(cat_lower)
+    assert len({e1.path.name, e2.path.name, e3.path.name}) == 3
+    reg = setup.load_catalog_registry()
+    assert reg.count == 3
+    assert reg.get("KIT/1").catalog["drill_kit"]["drill_tip_length_mm"] == 0.5
+    assert reg.get("KIT_1").catalog["drill_kit"]["drill_tip_length_mm"] == 0.8
+    assert reg.get("kit_1").catalog["drill_kit"]["drill_tip_length_mm"] == 1.1
+
+    # Explicit catalog_file targeting another registered kit's path MUST fail closed
+    cat_other = _make_vendor_catalog(
+        manufacturer="DeltaDent", system="SystemD", kit_ref="KIT-DELTA", tip_mm=1.4,
+    )
+    with pytest.raises(setup.SetupError, match="trùng đường dẫn"):
+        setup.register_catalog(cat_other, catalog_file=e2.path)
+
+    # Atomic rollback: failing registry replace preserves prior catalog & registry files with zero leftovers
+    reg_path = setup.catalog_registry_path()
+    before_reg = reg_path.read_bytes()
+    before_e1 = e1.path.read_bytes()
+    before_names = sorted(p.name for p in reg_dir.iterdir())
+    real_replace = setup.os.replace
+
+    def fail_on_registry(src: Any, dst: Any) -> None:
+        if Path(dst) == reg_path:
+            raise OSError("simulated registry replace failure")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(setup.os, "replace", fail_on_registry)
+    with pytest.raises(OSError, match="simulated registry replace failure"):
+        setup.register_catalog(cat_other)
+    monkeypatch.setattr(setup.os, "replace", real_replace)
+    assert reg_path.read_bytes() == before_reg
+    assert e1.path.read_bytes() == before_e1
+    assert sorted(p.name for p in reg_dir.iterdir()) == before_names
+
+    # Explicit catalog_file outside registry directory MUST fail closed
+    outside_target = tmp_path / "outside_dir" / "delta.local.json"
+    with pytest.raises(setup.SetupError, match="nằm trong thư mục"):
+        setup.register_catalog(cat_other, catalog_file=outside_target)
+    assert not outside_target.exists()
+
+    # save_catalog_registry rejects SHA-256 mismatch, uppercase hex, unknown keys, and traversal
+    with pytest.raises(setup.SetupError, match="SHA-256"):
+        setup.save_catalog_registry(
+            [{"kit_ref": "KIT/1", "path": e1.path.name, "sha256": "0" * 64}]
+        )
+    with pytest.raises(setup.SetupError, match="hex"):
+        setup.save_catalog_registry(
+            [{"kit_ref": "KIT/1", "path": e1.path.name, "sha256": e1.sha256.upper()}]
+        )
+    with pytest.raises(setup.SetupError):
+        setup.save_catalog_registry(
+            [{"kit_ref": "KIT/1", "path": e1.path.name, "sha256": e1.sha256, "extra": 1}]
+        )
+    # Normalizes "./<name>" cleanly on save
+    setup.save_catalog_registry(
+        [{"kit_ref": "KIT/1", "path": f"./{e1.path.name}", "sha256": e1.sha256}],
+        active_kit_ref="KIT/1",
+    )
+    saved_doc = json.loads(reg_path.read_text(encoding="utf-8"))
+    assert saved_doc["catalogs"][0]["path"] == e1.path.name
+
+
+def test_validate_catalog_rejects_forbidden_sentinel_kit_refs() -> None:
+    for sentinel in ("per_catalog", "PER_CATALOG", "all", "*", "default", "global", "auto", "any"):
+        bad_cat = _make_vendor_catalog(
+            manufacturer="AlphaMed", system="SystemA", kit_ref=sentinel, tip_mm=0.5,
+        )
+        with pytest.raises(setup.SetupError):
+            setup.validate_catalog(bad_cat)
+
+
+def test_auto_detect_multi_catalog_registry_in_install_unlock_and_t24_sibling_poisoning(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Simulate default config/catalogs/local/ registry with NO IVN_REAL_CATALOG_DIR set
+    fake_cfg = tmp_path / "cfg"
+    default_reg_dir = fake_cfg / "catalogs" / "local"
+    default_reg_dir.mkdir(parents=True)
+    monkeypatch.setattr(setup, "CONFIG", fake_cfg)
+    monkeypatch.delenv("IVN_REAL_CATALOG_DIR", raising=False)
+    monkeypatch.delenv("IVN_REAL_CATALOG_FILE", raising=False)
+    unl_file = tmp_path / "real_case_unlock.local.json"
+    monkeypatch.setenv("IVN_REAL_UNLOCK_FILE", str(unl_file))
+
+    cat_a = _make_vendor_catalog(
+        manufacturer="AlphaMed", system="SystemA", kit_ref="KIT-ALPHA", tip_mm=0.5,
+    )
+    cat_b = _make_vendor_catalog(
+        manufacturer="BetaDental", system="SystemB", kit_ref="KIT-BETA", tip_mm=0.8,
+    )
+    reg_file = default_reg_dir / setup.CATALOG_REGISTRY_FILENAME
+    setup.register_catalog(cat_a, registry_file=reg_file, set_active=True)
+    setup.register_catalog(cat_b, registry_file=reg_file)
+
+    unscoped = _make_legacy_unscoped_unlock(0.5)
+    # Omitting registered_catalog_count MUST auto-detect the 2-catalog default registry!
+    with pytest.raises(setup.SetupError, match="scope.kit_ref"):
+        setup.validate_unlock(unscoped)
+    with pytest.raises(setup.SetupError, match="scope.kit_ref"):
+        setup.check_pair(setup.validate_catalog(cat_a), unscoped)
+    with pytest.raises(setup.SetupError, match="scope.kit_ref"):
+        setup.resolve_t24_for_kit(unscoped, "KIT-ALPHA")
+    with pytest.raises(setup.SetupError, match="scope.kit_ref"):
+        setup.save_unlock(unscoped)
+    # Passing catalog alongside unscoped unlock without explicit catalog_file MUST also fail closed
+    with pytest.raises(setup.SetupError, match="scope.kit_ref"):
+        setup.install(catalog=cat_a, unlock=unscoped)
+    # Missing KIT-BETA T24 row MUST fail closed even if catalog=cat_a is passed
+    only_alpha = _make_scoped_unlock({"KIT-ALPHA": 0.5})
+    with pytest.raises(setup.SetupError, match="T24"):
+        setup.install(catalog=cat_a, unlock=only_alpha)
+    assert not unl_file.exists()
+
+    # Poisoned sibling T24 row ("per_catalog" or SYNTHETIC reviewer) blocks resolve_t24_for_kit
+    poisoned_sentinel = _make_scoped_unlock({"KIT-ALPHA": 0.5, "KIT-BETA": "per_catalog"})
+    with pytest.raises(setup.SetupError):
+        setup.resolve_t24_for_kit(poisoned_sentinel, "KIT-ALPHA")
+    poisoned_syn = _make_scoped_unlock({"KIT-ALPHA": 0.5, "KIT-BETA": 0.8})
+    for row in poisoned_syn["thresholds"]:
+        if row["key"] == setup.T24_KEY and row["scope"]["kit_ref"] == "KIT-BETA":
+            row["approved_by"] = "SYNTHETIC-REVIEWER-1"
+    with pytest.raises(setup.SetupError, match="SYNTHETIC"):
+        setup.resolve_t24_for_kit(poisoned_syn, "KIT-ALPHA")
+
+    # Full valid scoped unlock succeeds cleanly
+    unlock_ab = _make_scoped_unlock({"KIT-ALPHA": 0.5, "KIT-BETA": 0.8})
+    setup.save_unlock(unlock_ab)
+    assert unl_file.is_file()
+
 
 # ---------------------------------------------------------------------------
 # 2. R-CAT3-1 & R-CAT3-2: Per-kit T24 double-entry enforcement
@@ -605,6 +809,67 @@ def test_r_cat3_3_switching_kit_changes_t24_and_canal_margin_and_unbound_fails_c
     with pytest.raises(setup.SetupError, match="scope.kit_ref"):
         multi.checked_sites((row_a,), registry, 8.0, unlock=unscoped_unlock)
 
+    # Single catalog dict + unscoped unlock MUST still fail closed when 2 catalogs exist in env registry
+    with pytest.raises(setup.SetupError, match="scope.kit_ref"):
+        multi.checked_sites((row_a,), setup.validate_catalog(cat_a), 8.0, unlock=unscoped_unlock)
+
+    # Raw unvalidated dict containing SYNTHETIC + unlock MUST fail closed
+    cat_syn = deepcopy(cat_a)
+    cat_syn["source_note"] = "SYNTHETIC test"
+    with pytest.raises(setup.SetupError, match="SYNTHETIC"):
+        multi.checked_sites((row_a,), cat_syn, 8.0, unlock=unlock_ab)
+
+    # resolve_site_drill_canal_margin with unlock=None MUST load unlock_path() and fail closed if missing/mismatched
+    res_auto = multi.resolve_site_drill_canal_margin(
+        row_a, registry, canal_path=canal, error_budget_mm=0.2
+    )
+    assert res_auto.drill_tip_length_mm == pytest.approx(0.5, abs=1e-9)
+    unl_file.unlink()
+    with pytest.raises(setup.SetupError):
+        multi.resolve_site_drill_canal_margin(
+            row_a, registry, canal_path=canal, error_budget_mm=0.2
+        )
+    with pytest.raises(setup.SetupError):
+        multi.checked_sites((row_a,), registry, 8.0)
+
+    # Mismatched T24 on disk blocks resolve_site_drill_canal_margin and checked_sites
+    wrong_unlock = _make_scoped_unlock({"KIT-ALPHA": 0.9, "KIT-BETA": 0.8})
+    unl_file.write_text(json.dumps(wrong_unlock), encoding="utf-8")
+    with pytest.raises(setup.SetupError, match="T24"):
+        multi.resolve_site_drill_canal_margin(
+            row_a, registry, canal_path=canal, error_budget_mm=0.2
+        )
+    with pytest.raises(setup.SetupError, match="T24"):
+        multi.checked_sites((row_a,), registry, 8.0)
+
+
+def test_local_catalog_does_not_fall_back_past_empty_registry_or_follow_symlink(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reg_dir = tmp_path / "empty_reg"
+    reg_dir.mkdir()
+    (reg_dir / setup.CATALOG_REGISTRY_FILENAME).write_text(
+        json.dumps({"schema_version": 1, "catalogs": []}), encoding="utf-8"
+    )
+    single = tmp_path / "stale_single.local.json"
+    cat_a = _make_vendor_catalog(
+        manufacturer="AlphaMed", system="SystemA", kit_ref="KIT-STALE", tip_mm=0.5,
+    )
+    single.write_text(json.dumps(cat_a), encoding="utf-8")
+    monkeypatch.setenv("IVN_REAL_CATALOG_DIR", str(reg_dir))
+    monkeypatch.setenv("IVN_REAL_CATALOG_FILE", str(single))
+    with pytest.raises(setup.SetupError, match="rỗng"):
+        multi.local_catalog()
+
+    # Symlinked legacy single file rejected when no registry is present
+    monkeypatch.delenv("IVN_REAL_CATALOG_DIR", raising=False)
+    sym_single = tmp_path / "sym_single.local.json"
+    _symlink_or_skip(sym_single, single)
+    monkeypatch.setenv("IVN_REAL_CATALOG_FILE", str(sym_single))
+    with pytest.raises(setup.SetupError, match="symlink"):
+        multi.local_catalog()
+
 
 # ---------------------------------------------------------------------------
 # 4. RealSetupDialog multi-catalog selector & summary view (non-breaking)
@@ -809,6 +1074,58 @@ def test_real_setup_dialog_multi_catalog_selector_and_zero_path_leak(
 
     # Unknown kit_ref selection returns False
     assert dlg.select_registered_kit("KIT-NONEXISTENT") is False
+
+    # Loading an unscoped unlock while 2 catalogs are registered MUST disable save and keep locked!
+    src_cat = tmp_path / "src_cat_a.json"
+    src_unl = tmp_path / "src_unl_unscoped.json"
+    src_cat.write_text(json.dumps(cat_a), encoding="utf-8")
+    src_unl.write_text(json.dumps(_make_legacy_unscoped_unlock(0.5)), encoding="utf-8")
+    dlg.editor.load("catalog", src_cat)
+    dlg.editor.load("unlock", src_unl)
+    dlg.refresh()
+    assert dlg.save_button.enabled is False
+    assert dlg.last_catalog_summary is not None
+    assert dlg.last_catalog_summary.clinic_unlocked is False
+
+    # Tampered catalog in registry -> dialog MUST disable save and stay locked!
+    src_unl_scoped = tmp_path / "src_unl_scoped.json"
+    src_unl_scoped.write_text(json.dumps(_make_scoped_unlock({"KIT-ALPHA": 0.5, "KIT-BETA": 0.8})), encoding="utf-8")
+    dlg.editor.load("unlock", src_unl_scoped)
+    dlg.refresh()
+    assert dlg.save_button.enabled is True
+    alpha_entry = setup.load_catalog_registry().get("KIT-ALPHA")
+    tampered = deepcopy(cat_a)
+    tampered["source_note"] = "Tampered after load"
+    alpha_entry.path.write_text(json.dumps(tampered), encoding="utf-8")
+    dlg.refresh()
+    assert dlg.last_registry_summary is not None
+    assert dlg.last_registry_summary.source_kind == "error"
+    assert dlg.save_button.enabled is False
+    assert dlg.last_catalog_summary is not None
+    assert dlg.last_catalog_summary.clinic_unlocked is False
+
+
+def test_summarize_catalog_registry_redacts_non_hex_pdf_sha256() -> None:
+    fake_entry = setup.RegisteredCatalog(
+        kit_ref="KIT-ALPHA",
+        path=Path("alpha.local.json"),
+        sha256="a" * 64,
+        catalog={"drill_kit": {"drill_tip_length_mm": 0.5}},
+        manufacturer="AlphaMed",
+        system="SystemA",
+        catalog_version="1.0",
+        provenance_revision="Rev 1",
+        provenance_pdf_sha256="NGUYEN_VAN_A_0912345678",
+    )
+    fake_reg = setup.CatalogRegistry(
+        entries=(fake_entry,), active_kit_ref="KIT-ALPHA", source_kind="registry"
+    )
+    summary = real_setup_dialog.summarize_catalog_registry(fake_reg)
+    text = summary.format_summary_vi()
+    assert "NGUYEN" not in text
+    assert "0912345678" not in text
+    assert "PDF " not in text
+    assert "SHA aaaaaaaaaaaa" in text
 
 
 # ---------------------------------------------------------------------------

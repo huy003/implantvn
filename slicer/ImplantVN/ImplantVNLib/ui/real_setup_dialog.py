@@ -566,8 +566,10 @@ def summarize_catalog_registry(
     for entry in loaded.entries:
         kit_obj = entry.catalog.get("drill_kit") if isinstance(entry.catalog, Mapping) else None
         tip = _strict_finite_float(kit_obj.get("drill_tip_length_mm")) if isinstance(kit_obj, Mapping) else None
-        pdf_prefix = entry.provenance_pdf_sha256[:12] if entry.provenance_pdf_sha256 else ""
-        file_prefix = entry.sha256[:12] if entry.sha256 else ""
+        raw_pdf_sha = entry.provenance_pdf_sha256.lower() if isinstance(entry.provenance_pdf_sha256, str) else ""
+        pdf_prefix = raw_pdf_sha[:12] if setup._SHA256_HEX_RE.fullmatch(raw_pdf_sha) else ""
+        raw_file_sha = entry.sha256.lower() if isinstance(entry.sha256, str) else ""
+        file_prefix = raw_file_sha[:12] if setup._SHA256_HEX_RE.fullmatch(raw_file_sha) else ""
         rows.append(
             RegisteredCatalogRow(
                 kit_ref=_clean_registry_token(entry.kit_ref, "UNKNOWN"),
@@ -610,6 +612,7 @@ class RealSetupDialog:
         layout.addWidget(help_text)
         self.selected_registry_kit_ref: Optional[str] = None
         self.last_registry_summary: Optional[CatalogRegistrySummary] = None
+        self._last_registry: Optional[setup.CatalogRegistry] = None
         self._registry_catalogs: Dict[str, dict] = {}
         self.registry_selector: Any = None
         combo_cls = getattr(qt, "QComboBox", None)
@@ -689,11 +692,13 @@ class RealSetupDialog:
         layout.addLayout(footer)
         self.refresh()
 
-    def _refresh_registry_view(self) -> None:
+    def _refresh_registry_view(self) -> Optional[setup.CatalogRegistry]:
         selected = getattr(self, "selected_registry_kit_ref", None)
         reg_catalogs: Dict[str, dict] = {}
+        loaded_obj: Optional[setup.CatalogRegistry] = None
         try:
             loaded = setup.load_catalog_registry()
+            loaded_obj = loaded
             for entry in loaded.entries:
                 reg_catalogs[entry.kit_ref] = entry.catalog
             if selected not in reg_catalogs:
@@ -701,12 +706,14 @@ class RealSetupDialog:
             reg_summary = summarize_catalog_registry(loaded, selected_kit_ref=selected)
         except (setup.SetupError, OSError) as exc:
             selected = None
+            loaded_obj = None
             reg_summary = CatalogRegistrySummary(
                 entries=(),
                 active_kit_ref=None,
                 source_kind="error",
                 error_vi=_sanitize_ui_status_text(str(exc)),
             )
+        self._last_registry = loaded_obj
         self._registry_catalogs = reg_catalogs
         self.selected_registry_kit_ref = selected
         self.last_registry_summary = reg_summary
@@ -729,13 +736,14 @@ class RealSetupDialog:
                         selector.addItem(row.format_line_vi(), row.kit_ref)
                     if row.kit_ref == selected:
                         active_idx = idx
-                if active_idx >= 0 and hasattr(selector, "setCurrentIndex"):
-                    selector.setCurrentIndex(active_idx)
+                if hasattr(selector, "setCurrentIndex"):
+                    selector.setCurrentIndex(active_idx if active_idx >= 0 else -1)
                 if hasattr(selector, "setEnabled"):
                     selector.setEnabled(bool(reg_summary.entries))
             finally:
                 if callable(block):
                     block(False)
+        return loaded_obj
 
     def select_registered_kit(self, kit_ref: str) -> bool:
         """Select a locally registered vendor catalog by *kit_ref* for read-only inspection."""
@@ -762,7 +770,29 @@ class RealSetupDialog:
             source, target = self.editor.sources[key], self.editor.targets[key]
             label.setText(source.name + ("  ·  Chưa lưu" if key in self.editor.pending else ""))
             label.setToolTip(f"Nguồn: {source.name}\nĐích cấu hình cục bộ: {target.name}")
-        rows = self.editor.checks()
+        rows = list(self.editor.checks())
+        loaded_registry = self._refresh_registry_view()
+        reg_summary = getattr(self, "last_registry_summary", None)
+        registry_ok = True
+        if reg_summary is not None and reg_summary.source_kind == "error":
+            registry_ok = False
+            rows.append(setup.Check("Sổ đăng ký catalog", "Lỗi", reg_summary.error_vi))
+        elif (
+            loaded_registry is not None
+            and loaded_registry.count >= 2
+            and "unlock" in self.editor._documents
+        ):
+            try:
+                setup.check_registry_unlock(loaded_registry, self.editor._documents["unlock"])
+            except setup.SetupError as exc:
+                registry_ok = False
+                rows.append(
+                    setup.Check(
+                        "Đối chiếu sổ đăng ký T24",
+                        "Lỗi",
+                        _sanitize_ui_status_text(str(exc)),
+                    )
+                )
         self.table.setRowCount(len(rows))
         for index, row in enumerate(rows):
             title = real_unlock.label_of(row.key) if row.key in real_unlock.TID_BY_KEY else row.key
@@ -772,12 +802,12 @@ class RealSetupDialog:
                 item.setToolTip(text)
                 self.table.setItem(index, col, item)
         self.table.resizeRowsToContents()
-        self.save_button.setEnabled(self.editor.can_save())
+        self.save_button.setEnabled(bool(self.editor.can_save() and registry_ok))
         errors = sum(row.status != "Hợp lệ" for row in rows)
-        self._refresh_registry_view()
         catalog_doc = self.editor._documents.get("catalog")
         unlocked_now = (
-            len(self.editor._documents) == 2
+            registry_ok
+            and len(self.editor._documents) == 2
             and errors == 0
             and not self.editor.pending
         )
@@ -829,6 +859,10 @@ class RealSetupDialog:
     def _save(self) -> None:
         import qt
 
+        reg_summary = getattr(self, "last_registry_summary", None)
+        if reg_summary is not None and reg_summary.source_kind == "error":
+            self.status.setText(_sanitize_ui_status_text(f"Không thể lưu do lỗi sổ đăng ký catalog: {reg_summary.error_vi}"))
+            return
         destinations = "\n".join(f"- {self.editor.targets[k].name}" for k in sorted(self.editor.pending))
         answer = qt.QMessageBox.question(
             self.widget, "Xác nhận lưu", "Ghi cấu hình đã kiểm tra vào thư mục cấu hình cục bộ và thay thế tệp nếu có?\n" + destinations,
