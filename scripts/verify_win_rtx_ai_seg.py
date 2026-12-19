@@ -590,7 +590,6 @@ def _default_probe_runner(
     sys_platform: Optional[str] = None,
 ) -> Tuple[int, str, str]:
     kwargs: Dict[str, Any] = {
-        "env": dict(env),
         "capture_output": True,
         "text": True,
         "encoding": "utf-8",
@@ -602,7 +601,7 @@ def _default_probe_runner(
     flags = _subprocess_creationflags(sys_platform)
     if flags:
         kwargs["creationflags"] = flags
-    proc = subprocess.run(list(cmd), **kwargs)
+    proc = subprocess.run(list(cmd), env={**env, "PYTHONUTF8": "1"}, **kwargs)
     return int(proc.returncode), str(proc.stdout or ""), str(proc.stderr or "")
 
 
@@ -1186,6 +1185,7 @@ def _query_nvidia_smi_vram_mib(
     try:
         proc = subprocess.run(
             [exe, "--query-gpu=memory.used,memory.free,memory.total", "--format=csv,noheader,nounits"],
+            env={**os.environ, "PYTHONUTF8": "1"},
             **kwargs,
         )
     except (OSError, subprocess.SubprocessError):
@@ -1857,6 +1857,7 @@ def _query_gpu_compute_pids(*, sys_platform: Optional[str] = None) -> Optional[F
     try:
         proc = subprocess.run(
             [exe, "--query-compute-apps=pid", "--format=csv,noheader,nounits"],
+            env={**os.environ, "PYTHONUTF8": "1"},
             **kwargs,
         )
     except (OSError, subprocess.SubprocessError):
