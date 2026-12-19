@@ -43,6 +43,7 @@ def torus(R, r, n_major, n_minor):
 
 # ------------------------------------------------------------------ không cần VTK
 def test_backend_resolution_and_labels(monkeypatch):
+    monkeypatch.setenv("IVN_DISABLE_NATIVE_BVH", "1")
     assert resolve_sdf_backend("numpy") == "numpy"
     with pytest.raises(MeshOffsetError, match="không hợp lệ"):
         resolve_sdf_backend("magic")
@@ -162,7 +163,8 @@ def test_open_mesh_rejected_like_numpy(backend):
 
 
 @needs_vtk
-def test_unsigned_grid_open_mesh_and_auto_label():
+def test_unsigned_grid_open_mesh_and_auto_label(monkeypatch):
+    monkeypatch.setenv("IVN_DISABLE_NATIVE_BVH", "1")
     V, F = box((2.0, 2.0, 2.0))
     Fo = F[:-2]  # mesh hở: unsigned vẫn tính được
     lo, shape, P = _grid((-4, -4, -4), (4, 4, 4), 0.4)
@@ -174,7 +176,8 @@ def test_unsigned_grid_open_mesh_and_auto_label():
 
 
 @needs_vtk
-def test_offset_mesh_backends_same_result_and_label():
+def test_offset_mesh_backends_same_result_and_label(monkeypatch):
+    monkeypatch.setenv("IVN_DISABLE_NATIVE_BVH", "1")
     V, F = icosphere(5.0, 3)
     a = offset_mesh(V, F, offset_mm=1.0, spacing_mm=0.4, sdf_backend="numpy", iso_method="marching_tets")
     b = offset_mesh(V, F, offset_mm=1.0, spacing_mm=0.4, iso_method="marching_tets")  # auto

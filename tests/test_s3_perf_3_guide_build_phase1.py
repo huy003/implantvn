@@ -226,6 +226,7 @@ def test_r3a_min_distance_pair_empty_invalid_and_degenerate():
 # ---------------------------------------------------------------------------
 
 def test_r3d_vtk_full_max_nodes_threshold(monkeypatch):
+    monkeypatch.setenv("IVN_DISABLE_NATIVE_BVH", "1")
     assert mo.VTK_FULL_MAX_NODES <= 200_000
     monkeypatch.setattr(sdf_vtk, "available", lambda: True)
     assert mo.resolve_sdf_backend("auto", 395_808) == "vtk_band"
