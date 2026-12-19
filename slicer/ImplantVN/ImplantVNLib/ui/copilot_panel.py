@@ -27,6 +27,7 @@ except ImportError:
 
 from ivn.clinical_copilot import (
     COPILOT_DISCLAIMER_VI,
+    REDACTED_TOKEN,
     ClinicalCopilotBrief,
     CopilotFinding,
     explain_case_qc_state,
@@ -257,8 +258,10 @@ class StudioClinicalCopilotPanel:
         *,
         diagnostics: Optional[Mapping[str, Any]] = None,
         llm_refiner: Optional[Callable[[Dict[str, Any]], str]] = None,
-    ) -> ClinicalCopilotBrief:
+    ) -> Optional[ClinicalCopilotBrief]:
         """Analyze a live ``CaseQcDashboardState`` or dict and render the advisory brief."""
+        if self._disposed:
+            return None
         brief = explain_case_qc_state(
             qc_state,
             diagnostics=diagnostics,
@@ -397,7 +400,9 @@ class StudioClinicalCopilotPanel:
                 except (AttributeError, RuntimeError, TypeError) as exc:
                     _LOGGER.warning("Copilot Qt clipboard write failed: %s", type(exc).__name__)
 
-        if copied_ok:
+        if text.startswith(f"{COPILOT_DISCLAIMER_VI}\n{REDACTED_TOKEN}"):
+            self.copy_status_label.setText("Không thể xuất tóm tắt do phát hiện nội dung cần ẩn (đã chặn an toàn).")
+        elif copied_ok:
             self.copy_status_label.setText("Đã sao chép tóm tắt (không PHI).")
         else:
             self.copy_status_label.setText("Đã tạo tóm tắt (không PHI) sẵn sàng sử dụng.")
@@ -409,6 +414,8 @@ class StudioClinicalCopilotPanel:
         self._on_jump_step = None
         self._on_refresh_requested = None
         self._on_copy_text = None
+        self._last_brief = None
+        self._last_copied_text = ""
 
 
 __all__ = [

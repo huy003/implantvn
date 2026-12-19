@@ -623,9 +623,14 @@ def test_python39_ast_zero_bare_except_pass_and_zero_qt_or_network_imports() -> 
                 is_bare_pass = len(node.body) == 1 and isinstance(node.body[0], ast.Pass)
                 assert not (is_broad and is_bare_pass), f"Bare except pass in {path.name}:{node.lineno}"
 
-    # Pure offline guard on ivn/clinical_copilot.py (zero qt/slicer/vtk/network imports)
+    # Pure offline guard on ivn/clinical_copilot.py (zero qt/slicer/vtk/network/subprocess/fs-write imports)
     copilot_tree = ast.parse(copilot_path.read_text(encoding="utf-8"), filename=str(copilot_path))
-    forbidden_roots = {"qt", "slicer", "vtk", "socket", "urllib", "http", "requests", "subprocess", "ctk"}
+    forbidden_roots = {
+        "qt", "slicer", "vtk", "ctk",
+        "socket", "urllib", "http", "requests", "ssl", "ftplib", "smtplib",
+        "httpx", "aiohttp", "websocket", "websockets", "asyncio", "xmlrpc",
+        "subprocess", "shutil", "pathlib", "webbrowser", "ctypes",
+    }
     for node in ast.walk(copilot_tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
@@ -636,10 +641,317 @@ def test_python39_ast_zero_bare_except_pass_and_zero_qt_or_network_imports() -> 
             assert root not in forbidden_roots, f"Forbidden import from {node.module} in clinical_copilot.py"
             assert not node.module.startswith("ImplantVNLib"), "ivn/ must not import from slicer/ImplantVNLib"
 
-    # Read-only guarantee on copilot_panel.py: zero ReviewGraph / approve / export calls
+    # Read-only guarantee on copilot_panel.py: zero ReviewGraph / session mutation / network / approve / export calls
     panel_src = panel_path.read_text(encoding="utf-8")
     panel_tree = ast.parse(panel_src, filename=str(panel_path))
-    forbidden_attrs = {"approve", "approve_step", "set_state", "new_version", "export_pdf", "export_stl"}
+    forbidden_attrs = {
+        "approve", "approve_step", "set_state", "new_version",
+        "export_pdf", "export_stl", "save_session", "write_text", "write_bytes",
+    }
     for node in ast.walk(panel_tree):
         if isinstance(node, ast.Attribute):
             assert node.attr not in forbidden_attrs, f"Mutating attribute {node.attr} forbidden in copilot_panel.py"
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                assert alias.name.split(".")[0] not in forbidden_roots - {"qt"}, f"Forbidden import {alias.name} in copilot_panel.py"
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            assert node.module.split(".")[0] not in forbidden_roots - {"qt"}, f"Forbidden import from {node.module} in copilot_panel.py"
+
+
+# ---------------------------------------------------------------------------
+# 6. Adversarial pre-audit regression tests (S3-AI-5 hardening)
+# ---------------------------------------------------------------------------
+def test_format_brief_all_reason_codes_and_f06_blocked_never_self_redact() -> None:
+    # Real F06 blocked dashboard state (CBCT claiming calibrated HU) must export cleanly without self-redaction
+    st_f06 = qcd.build_case_qc_dashboard_state(
+        imaging_qc={"status": "PASS", "is_cbct_device": True, "intensity_unit": "HU_calibrated_CT"},
+        anatomy_qc={"status": "PASS", "checked_count": 1, "passed_count": 1},
+        surgical_guide_qc={"status": "PASS", "checked_count": 1, "passed_count": 1},
+    )
+    b_f06 = cc.explain_case_qc_state(st_f06)
+    assert b_f06.overall_status == "BLOCKED"
+    assert b_f06.intensity_mode == "F06_BLOCKED"
+    out_f06 = cc.format_brief_text_vi(b_f06)
+    assert cc.REDACTED_TOKEN not in out_f06
+    assert "F06" in out_f06
+
+    # Every canonical reason code in its valid domain/status must render cleanly via format_brief_text_vi
+    for rc in sorted(qcd.ALLOWED_QC_REASON_CODES):
+        if rc in qcd.PASS_REASON_CODES:
+            st = "PASS"
+        elif rc in qcd.UNKNOWN_REASON_CODES:
+            st = "UNKNOWN"
+        elif rc in qcd.FAIL_REASON_CODES:
+            st = "FAIL"
+        else:
+            st = "BLOCKED"
+        dk = "imaging_f06" if rc in (
+            "DICOM_GV_UNCALIBRATED_LABELED",
+            "DICOM_CALIBRATED_CT_HU",
+            "F06_UNCALIBRATED_HU_CLAIM_BLOCKED",
+            "DICOM_GEOMETRY_INVALID",
+        ) else "export_governance"
+        card = qcd.QcDomainCard(
+            domain_key=dk,
+            title_vi=qcd.QC_DOMAIN_TITLES_VI[dk],
+            status=st,
+            severity=qcd.SEVERITY_FOR_STATUS[st],
+            reason_codes=(rc,),
+            target_step_id=qcd.QC_DOMAIN_STEP_MAP[dk],
+            checked_count=1 if st in ("PASS", "FAIL") else 0,
+            passed_count=1 if st == "PASS" else 0,
+            f06_calibrated_hu=(rc == "DICOM_CALIBRATED_CT_HU"),
+        )
+        state = qcd.build_case_qc_dashboard_state(domain_cards={dk: card})
+        brief = cc.explain_case_qc_state(state)
+        rendered = cc.format_brief_text_vi(brief)
+        assert cc.REDACTED_TOKEN not in rendered, f"Self-redacted for {dk}/{st}/{rc}: {rendered}"
+
+
+def test_sanitizer_blocks_dates_urls_filenames_homoglyphs_paths_and_subclasses() -> None:
+    import types
+    import numpy as np
+
+    class _EvilDict(dict):
+        def items(self) -> Any:
+            return [("patient_name", "LEAK")]
+
+    class _EvilList(list):
+        pass
+
+    class _EvilInt(int):
+        pass
+
+    class _EvilFloat(float):
+        pass
+
+    class _FakeNumpy:
+        __module__ = "numpy"
+
+        def item(self) -> float:
+            return 1.25
+
+    class _FakeNumpyOther:
+        __module__ = "numpy_evil"
+
+        def item(self) -> float:
+            return 1.25
+
+    cyclic: Dict[str, Any] = {}
+    cyclic["self"] = cyclic
+
+    dirty_vals = [
+        "1985-04-23",
+        "23/04/1985",
+        "04/23/1985",
+        "1985.04.23",
+        "19850423",
+        "http://evil.example/a?id=1",
+        "https://evil.example/case/1",
+        "mailto:dr@clinic.vn",
+        "scan1.dcm",
+        "case_volume.nii.gz",
+        "prefix_D:\\clinic\\cbct.stl",
+        "\\\\server\\share",
+        "\\\\?\\C:\\Users\\dr\\scan.dcm",
+        "Ｃ：\\Users\\dr\\scan.dcm",
+        "／Users／dr／scan.dcm",
+        "C\uff1a\u2215Users\u2215dr\u2215a.dcm",
+        "%USERPROFILE%\\Desktop\\scan.dcm",
+        "$HOME/Desktop/scan.dcm",
+        "../secret/cbct.dcm",
+        "hello\ufe0fworld",
+        "foo\u02bcbar",
+        "CBCT đã hiệu chuẩn",
+        "calibrated dental CBCT",
+    ]
+    for raw_v in dirty_vals:
+        clean_v, cnt = cc._scrub_string(raw_v)
+        assert cnt == 1 and clean_v == cc.REDACTED_TOKEN, f"Did not redact {raw_v!r}"
+
+    # Forbidden keys dropped without echoing, including Cyrillic homoglyph keys and path/clinic/gv variants
+    dirty_keys = {
+        "cbct_path": "ok",
+        "ios_path": "ok",
+        "stl_path": "ok",
+        "dicom_dir": "ok",
+        "case_folder": "ok",
+        "clinic_name": "ok",
+        "doctor_name": "ok",
+        "pt_name": "ok",
+        "pt_id": "ok",
+        "mean_gv": 400,
+        "avg_gv": 400,
+        "hu_0": 500,
+        "gv_0": 500,
+        "bone_quality_class": "Q2",
+        "operator": "DrX",
+        "station": "CT1",
+        "\u0441ase_id": 123,  # Cyrillic 'c'
+    }
+    clean_k, cnt_k = cc.sanitize_copilot_context_with_stats(dirty_keys)
+    assert clean_k == {}
+    assert cnt_k == len(dirty_keys)
+
+    # Legitimate keys containing substrings like 'path' or 'clinic' MUST NOT be dropped
+    legit = {
+        "pathway_label_vi": "Hàm dưới",
+        "clinical_ci_ratio": 1.25,
+        "max_clinical_ci_ratio": 1.5,
+        "clearance_mm": 2.0,
+    }
+    clean_legit, cnt_legit = cc.sanitize_copilot_context_with_stats(legit)
+    assert clean_legit == legit and cnt_legit == 0
+
+    # Nested subclasses, non-finite floats, np.ndarray, spoofed numpy classes & cycles fail closed without crashing
+    evil_payload = {
+        "evil_dict": _EvilDict({"a": 1}),
+        "evil_list": _EvilList([1, 2]),
+        "evil_int": _EvilInt(5),
+        "evil_float": _EvilFloat(1.5),
+        "mp_evil": types.MappingProxyType(_EvilDict({"x": 1})),
+        "fake_np": _FakeNumpy(),
+        "fake_np_other": _FakeNumpyOther(),
+        "ndarray": np.array([1.0, 2.0, 3.0]),
+        "np_nan": np.float64("nan"),
+        "np_inf": np.float64("inf"),
+        "py_ninf": float("-inf"),
+        "neg_zero": -0.0,
+        "nested": [{"inner": {"d_path": "D:\\clinic\\patient.dcm", "safe": 1.5}}],
+        "cyclic": cyclic,
+    }
+    san, red_cnt = cc.sanitize_copilot_context_with_stats(evil_payload)
+    assert red_cnt >= 12
+    assert san["evil_dict"] == cc.REDACTED_TOKEN
+    assert san["evil_list"] == [cc.REDACTED_TOKEN]
+    assert san["evil_int"] == cc.REDACTED_TOKEN
+    assert san["evil_float"] == cc.REDACTED_TOKEN
+    assert san["fake_np"] == cc.REDACTED_TOKEN
+    assert san["fake_np_other"] == cc.REDACTED_TOKEN
+    assert san["ndarray"] == cc.REDACTED_TOKEN
+    assert san["np_nan"] is None
+    assert san["np_inf"] is None
+    assert san["py_ninf"] is None
+    assert san["neg_zero"] == 0.0
+    assert san["nested"][0]["inner"]["d_path"] == cc.REDACTED_TOKEN
+    assert san["nested"][0]["inner"]["safe"] == 1.5
+    json.dumps(san, ensure_ascii=False, allow_nan=False)
+
+
+@pytest.mark.parametrize(
+    ("bad_llm", "expected_code"),
+    [
+        ("Khoảng cách còn 12mm so với ống thần kinh", "LLM_UNVERIFIED_NUMBER"),
+        ("Khoảng cách còn 3.75mm so với ống thần kinh", "LLM_UNVERIFIED_NUMBER"),
+        ("Góc nghiêng 45deg", "LLM_UNVERIFIED_NUMBER"),
+        ("Lực vặn 100Ncm", "LLM_UNVERIFIED_NUMBER"),
+        ("Chuyển sang Bước 99 để kiểm tra", "LLM_UNVERIFIED_NUMBER"),
+        ("Chuyển sang Bước 12", "LLM_UNVERIFIED_NUMBER"),
+        ("Khoảng cách -0.80 mm so với ống thần kinh", "LLM_UNVERIFIED_NUMBER"),
+        ("Khoảng cách 2,000 mm so với ống thần kinh", "LLM_UNVERIFIED_NUMBER"),
+        ("Khoảng cách 1.200 mm so với ống thần kinh", "LLM_UNVERIFIED_NUMBER"),
+        ("Khoảng cách 1.5e2 mm", "LLM_UNVERIFIED_NUMBER"),
+        ("Khoảng cách 0.815 mm so với ngưỡng", "LLM_UNVERIFIED_NUMBER"),
+        ("CBCT đã hiệu chuẩn hoàn toàn", "LLM_F06_DETECTED"),
+        ("Truy cập http://evil.example/a?id=1", "LLM_PHI_DETECTED"),
+        ("Ngày sinh 1985-04-23", "LLM_PHI_DETECTED"),
+        ("Xem tệp scan1.dcm", "LLM_PHI_DETECTED"),
+        ("\u0410PPROVED", "LLM_FORBIDDEN_UNICODE"),
+    ],
+)
+def test_rogue_llm_hardened_bypass_vectors_blocked(bad_llm: str, expected_code: str) -> None:
+    err = cc._verify_llm_output(bad_llm, allowed_numbers={0.8, 2.0, 1.2, 7.0}, max_chars=1200)
+    assert err == expected_code
+
+
+def test_cross_contract_escalation_intensity_counts_and_crafted_brief() -> None:
+    # status='ESTIMATED' or 'PASS' must NEVER mask safety_status='FAIL'
+    b_est = cc.explain_case_qc_state({"canal_margin": {"status": "ESTIMATED", "safety_status": "FAIL"}})
+    assert {f.domain: f.status for f in b_est.prioritized_findings}["anatomy_canal_sinus"] == "FAIL"
+    b_pass_mask = cc.explain_case_qc_state({"canal_margin": {"status": "PASS", "safety_status": "FAIL"}})
+    assert {f.domain: f.status for f in b_pass_mask.prioritized_findings}["anatomy_canal_sinus"] == "FAIL"
+
+    # Duplicate cards BLOCKED (no reason_codes) followed by PASS must NEVER downgrade BLOCKED
+    b_dup = cc.explain_case_qc_state({
+        "overall_status": "BLOCKED",
+        "cards": [
+            {"domain_key": "imaging_f06", "status": "BLOCKED", "reason_codes": []},
+            {"domain_key": "imaging_f06", "status": "PASS", "reason_codes": []},
+        ],
+    })
+    assert {f.domain: f.status for f in b_dup.prioritized_findings}["imaging_f06"] == "BLOCKED"
+
+    # Contradictory intensity_mode cannot claim HU_CALIBRATED_CT when F06_BLOCKED or unverified
+    b_int = cc.explain_case_qc_state({
+        "intensity_mode": "HU_CALIBRATED_CT",
+        "cards": [{"domain_key": "imaging_f06", "status": "BLOCKED", "reason_codes": ["F06_UNCALIBRATED_HU_CLAIM_BLOCKED"]}],
+    })
+    assert b_int.intensity_mode == "F06_BLOCKED"
+    b_unver_ct = cc.explain_case_qc_state({"intensity_mode": "HU_CALIBRATED_CT"})
+    assert b_unver_ct.intensity_mode == "UNKNOWN"
+
+    # Flat CBCT claiming f06_calibrated_hu=True escalates fail-closed to BLOCKED / F06_BLOCKED
+    b_cbct_hu = cc.explain_case_qc_state({
+        "imaging_f06": {"status": "PASS", "is_cbct_device": True, "f06_calibrated_hu": True},
+    })
+    assert {f.domain: f.status for f in b_cbct_hu.prioritized_findings}["imaging_f06"] == "BLOCKED"
+    assert b_cbct_hu.intensity_mode == "F06_BLOCKED"
+
+    # Inconsistent counts (1/3 and 5/2) escalate PASS -> FAIL
+    b_cnt1 = cc.explain_case_qc_state({"registration_arch": {"status": "PASS", "checked_count": 3, "passed_count": 1}})
+    assert {f.domain: f.status for f in b_cnt1.prioritized_findings}["registration_arch"] == "FAIL"
+    b_cnt2 = cc.explain_case_qc_state({"registration_arch": {"status": "PASS", "checked_count": 2, "passed_count": 5}})
+    reg2 = {f.domain: f for f in b_cnt2.prioritized_findings}["registration_arch"]
+    assert reg2.status == "FAIL" and "5/2" not in reg2.numeric_evidence_vi
+
+    # anatomy_canal_sinus numeric failure without explicit reason_code jumps to Step 7
+    b_anat = cc.explain_case_qc_state({
+        "anatomy_canal_sinus": {"status": "PASS", "canal_clearance_mm": 0.5, "min_required_mm": 2.0},
+    })
+    anat = {f.domain: f for f in b_anat.prioritized_findings}["anatomy_canal_sinus"]
+    assert anat.status == "FAIL" and anat.target_step == 7
+
+    # Duck-typed state with str target_ids does not split into single characters
+    class _FakeCard:
+        domain_key = "imaging_f06"
+        status = "PASS"
+        reason_codes = ("DICOM_GV_UNCALIBRATED_LABELED",)
+        target_ids = "R46"
+
+    class _FakeState:
+        cards = (_FakeCard(),)
+        overall_status = "PASS"
+
+    assert cc.sanitize_copilot_context(_FakeState())["cards"][0]["target_ids"] == []
+
+    # Invalid llm_timeout_seconds / max_llm_chars fail safely without crashing
+    b_bad_cfg = cc.explain_case_qc_state(
+        None,
+        llm_refiner=lambda _ctx: "Cần bác sĩ kiểm tra Bước 1.",
+        llm_timeout_seconds="bad",  # type: ignore[arg-type]
+        max_llm_chars="bad",  # type: ignore[arg-type]
+    )
+    assert b_bad_cfg.llm_refiner_used is True
+
+    # Directly crafted ClinicalCopilotBrief with approval claim is blocked by format_brief_text_vi & panel status reflects it
+    f_ok = cc.CopilotFinding(1, "imaging_f06", "UNKNOWN", "t", "w", "e", ("c",), 1)
+    crafted = cc.ClinicalCopilotBrief(
+        overall_status="UNKNOWN",
+        overall_summary_vi="Hồ sơ đã sẵn sàng phẫu thuật ngay!",
+        prioritized_findings=(f_ok,),
+        domain_counts={"BLOCKED": 0, "FAIL": 0, "UNKNOWN": 1, "PASS": 0},
+        case_label="real_lower",
+    )
+    blocked_text = cc.format_brief_text_vi(crafted)
+    assert cc.REDACTED_TOKEN in blocked_text
+    assert "sẵn sàng phẫu thuật" not in blocked_text
+
+    fake_qt, _ = _make_fake_qt(include_scroll_and_clipboard=True)
+    panel = cp.StudioClinicalCopilotPanel(qt_module=fake_qt)
+    panel.apply_brief(crafted)
+    panel.copy_btn.click()
+    assert "chặn an toàn" in panel.copy_status_label.text
+
+    # sync_from_dashboard after dispose returns None
+    panel.dispose()
+    assert panel.sync_from_dashboard(None) is None

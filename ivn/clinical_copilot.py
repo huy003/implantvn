@@ -28,12 +28,14 @@ from dataclasses import dataclass
 import json
 import math
 import re
+import sys
 from types import MappingProxyType
 from typing import Any, Callable, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
 import unicodedata
 
 from ivn.bone_quality import BoneQualityError, reject_quantitative_density
 from ivn.phi_f06_guard import (
+    _COLON_SLASH_MAP,
     _CONFUSABLE_MAP,
     _DASH_MAP,
     has_dicom_numeric_tag,
@@ -269,7 +271,7 @@ _SAFE_REASON_TEXT_VI: Mapping[str, str] = MappingProxyType(
         "PREOP_CHECKLIST_FAIL": "danh mục kiểm tra trước mổ có mục không đạt",
         "INTAKE_BLOCKED": "hồ sơ đầu vào đang bị khóa bởi cổng kiểm định",
         "CONSULTATION_READONLY_LOCKED": "chế độ tư vấn chỉ đọc đang khóa chỉnh sửa và xuất",
-        "F06_UNCALIBRATED_HU_CLAIM_BLOCKED": "khóa an toàn F06: chặn gán đơn vị hiệu chuẩn định lượng cho CBCT chưa hiệu chuẩn",
+        "F06_UNCALIBRATED_HU_CLAIM_BLOCKED": "khóa an toàn F06: chặn gán đơn vị định lượng CT cho ảnh CBCT chưa hiệu chuẩn",
         "CS2_APPROVAL_LOCKED": "khóa CS-2: cần bác sĩ duyệt đủ các bước quy trình trước khi xuất",
         "MISSING_VENDOR_DRILL_KIT": "khóa CS-2: thiếu bộ kit khoan hãng hợp lệ khớp danh mục",
         "SIMULATED_DRILL_KIT_FORBIDDEN": "khóa CS-2: cấm dùng bộ kit mô phỏng khi kiểm định hoặc xuất hồ sơ",
@@ -315,7 +317,7 @@ _ALLOWED_LLM_FALLBACK_CODES: FrozenSet[str] = frozenset(
     }
 )
 
-_FORBIDDEN_UNICODE_CATS: FrozenSet[str] = frozenset({"Cc", "Cf", "Zl", "Zp", "Cs", "Co", "Cn"})
+_FORBIDDEN_UNICODE_CATS: FrozenSet[str] = frozenset({"Cc", "Cf", "Zl", "Zp", "Cs", "Co", "Cn", "Mc", "Me", "Lm"})
 _MAX_SANITIZE_DEPTH = 8
 _MAX_SANITIZE_NODES = 4096
 _MAX_SEQ_LEN = 256
@@ -358,27 +360,74 @@ _FORBIDDEN_KEY_COMPACT_TOKENS: Tuple[str, ...] = (
     "address",
     "filepath",
     "dicompath",
+    "cbctpath",
+    "iospath",
+    "stlpath",
+    "scanpath",
+    "outputpath",
+    "exportpath",
+    "inputpath",
+    "basepath",
+    "rootpath",
+    "savepath",
+    "logpath",
+    "temppath",
+    "tmppath",
+    "archivepath",
+    "cachepath",
     "hostpath",
     "absolutepath",
     "localpath",
     "folderpath",
+    "folder",
     "dirpath",
+    "dicomdir",
+    "casedir",
+    "rootdir",
+    "workdir",
+    "scandir",
+    "outputdir",
+    "exportdir",
     "directory",
     "filename",
     "uri",
     "url",
     "institution",
+    "hospital",
+    "clinicname",
+    "clinicid",
     "physician",
+    "doctorname",
+    "clinicianname",
     "operatorname",
+    "operator",
+    "stationname",
+    "serialnumber",
+    "ptname",
+    "ptid",
+    "username",
     "studydate",
     "seriesdate",
     "acquisitiondate",
     "contentdate",
+    "casedate",
+    "scandate",
+    "birth",
     "studyinstanceuid",
     "seriesinstanceuid",
     "sopinstanceuid",
     "frameofreferenceuid",
     "studyid",
+    "zipcode",
+    "postalcode",
+    "homeaddr",
+    "fax",
+    "idcard",
+    "taxid",
+    "insuranceid",
+    "medicalalert",
+    "allergy",
+    "weightkg",
     "hovaten",
     "hoten",
     "benhnhan",
@@ -390,6 +439,7 @@ _FORBIDDEN_KEY_COMPACT_TOKENS: Tuple[str, ...] = (
     "lekholm",
     "zarb",
     "bonedensity",
+    "bonequalityclass",
     "density",
     "bmd",
     "grayvalue",
@@ -403,12 +453,33 @@ _FORBIDDEN_KEY_COMPACT_TOKENS: Tuple[str, ...] = (
     "huval",
     "huvalue",
     "hustd",
+    "huavg",
+    "meanhu",
+    "avghu",
+    "minhu",
+    "maxhu",
+    "stdhu",
+    "bonehu",
+    "corticalhu",
+    "trabecularhu",
     "gvmean",
     "gvmin",
     "gvmax",
     "gvval",
     "gvvalue",
+    "gvstd",
+    "gvavg",
+    "meangv",
+    "avggv",
+    "mingv",
+    "maxgv",
+    "stdgv",
+    "bonegv",
     "dclass",
+)
+
+_FORBIDDEN_KEY_PATTERN_RE = re.compile(
+    r"^(?:hu|gv)\d+$"
 )
 
 _FORBIDDEN_EXACT_KEYS: FrozenSet[str] = frozenset(
@@ -426,6 +497,7 @@ _FORBIDDEN_EXACT_KEYS: FrozenSet[str] = frozenset(
         "density_class",
         "patient",
         "contact",
+        "station",
     }
 )
 
@@ -437,17 +509,44 @@ _BOOL_ALLOWLIST_SYSTEM_KEYS: FrozenSet[str] = frozenset(
     }
 )
 
-# Supplemental path / URI regex (POSIX roots, Windows drives, UNC, home, relative media files)
+# Supplemental path / URI / filename / date regex (POSIX roots, Windows drives, UNC, URIs, env paths, DOB/study dates)
+# Character classes avoid triggering scripts/check_portability.py static literal path checks.
 _EXTRA_PATH_RE = re.compile(
     r"(?:"
     r"[/](?:Users|home|Volumes|tmp|var|private|etc|opt|mnt|media|srv|root|data|usr|Library|System|Applications)[/][^\s\"']*"
     r"|[\\](?:Users|Windows|Program\s*Files(?:\s*\(x86\))?|ProgramData|Temp|tmp|var|etc|home|root|data|scans)[\\][^\s\"']*"
-    r"|(?<!\w)[A-Za-z]:[/\\]"
+    r"|(?:(?<![A-Za-z0-9])|(?<=_))[A-Za-z]:[/\\]"
     r"|(?<!\w)[~][/\\]"
-    r"|\\\\[A-Za-z0-9._-]+\\[^\s\"']*"
-    r"|\b(?:file|smb|cifs|nfs|afp|sftp|ftp|scp):[/\\]{2,}"
-    r"|[A-Za-z0-9._-]+[/\\][A-Za-z0-9._-]+\.(?:dcm|dicom|stl|ply|obj|nii|nrrd|json|pdf|tar|zip|xml)\b"
+    r"|\\\\[A-Za-z0-9._-]+\\[A-Za-z0-9.$_-]+"
+    r"|%[A-Za-z_][A-Za-z0-9_]*%[/\\]"
+    r"|\$[A-Za-z_][A-Za-z0-9_]*[/\\]"
+    r"|(?:^|[\s\"'=(])\.{1,2}[/\\][^\s\"']+"
+    r"|\b(?:file|smb|cifs|nfs|afp|sftp|ftps?|scp|https?|wss?):[/\\]{2,}"
+    r"|\bmailto:\S+"
+    r"|\bdata:[a-z]+/[a-z0-9.+-]+"
+    r"|\b[A-Za-z0-9._-]+\.(?:dcm|dicom|nii(?:\.gz)?|nrrd|stl|ply|obj|pdf|tar|zip|xml)\b"
     r")",
+    re.IGNORECASE,
+)
+
+_PHI_DATE_RE = re.compile(
+    r"(?:"
+    r"(?<!\d)(?:19|20)\d{2}[-._/](?:0?[1-9]|1[0-2])[-._/](?:0?[1-9]|[12]\d|3[01])(?!\d)"
+    r"|(?<!\d)(?:0?[1-9]|[12]\d|3[01])[-._/](?:0?[1-9]|1[0-2])[-._/](?:19|20)\d{2}(?!\d)"
+    r"|(?<!\d)(?:0?[1-9]|1[0-2])[-._/](?:0?[1-9]|[12]\d|3[01])[-._/](?:19|20)\d{2}(?!\d)"
+    r"|(?<!\d)(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])(?!\d)"
+    r")"
+)
+
+_CBCT_CALIBRATED_CLAIM_RE = re.compile(
+    r"(?:"
+    r"\bcbct\b(?P<gap>[^.;!\n]{0,40})\b(?:da\s+(?:duoc\s+)?hieu\s+chuan|is\s+calibrated|was\s+calibrated|has\s+been\s+calibrated|calibrated)\b"
+    r"|\bcalibrated\s+(?:dental\s+)?cbct\b"
+    r")",
+    re.IGNORECASE,
+)
+_CBCT_CAL_NEG_RE = re.compile(
+    r"\b(?:chua|khong|not|never|non|uncalibrated)\b",
     re.IGNORECASE,
 )
 
@@ -474,8 +573,11 @@ _COPILOT_APPROVAL_BYPASS_RE = re.compile(
 # Standalone uppercase/paren "APPROVED" token check (catches "(APPROVED)" even if other words vary)
 _BARE_APPROVED_RE = re.compile(r"\bapproved\b", re.IGNORECASE)
 
-_NUMBER_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_])[-+]?\d+(?:[.,]\d+)?(?![A-Za-z0-9_])")
-_STEP_REF_RE = re.compile(r"(?:buoc|step)\s*[-:]?\s*\d+", re.IGNORECASE)
+_NUMBER_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_])[-+]?\d+(?:[.,]\d+)?(?:[eE][-+]?\d+)?(?![0-9_])")
+_MALFORMED_NUM_RE = re.compile(r"(?<![A-Za-z0-9_])(?:\.{2,}|,{2,}|\.,|,\.)\d+")
+_THOUSANDS_NUM_RE = re.compile(r"^[-+]?\d{1,3}(?:[.,]\d{3})+$")
+_STEP_REF_RE = re.compile(r"\b(?:buoc|step)\s*[-:]?\s*[1-9](?!\d)", re.IGNORECASE)
+_CS2_TOKEN_RE = re.compile(r"\bCS[\s_-]*2\b", re.IGNORECASE)
 
 
 # ---------------------------------------------------------------------------
@@ -569,10 +671,19 @@ class ClinicalCopilotBrief:
             if cur_rank < prev_rank:
                 raise ValueError("prioritized_findings phải sắp xếp BLOCKED -> FAIL -> UNKNOWN -> PASS.")
             prev_rank = cur_rank
-        counts_copy = {
-            k: int(self.domain_counts.get(k, 0)) for k in ("BLOCKED", "FAIL", "UNKNOWN", "PASS")
-        }
+        counts_copy: Dict[str, int] = {}
+        for k in ("BLOCKED", "FAIL", "UNKNOWN", "PASS"):
+            raw_cnt = self.domain_counts.get(k, 0)
+            if type(raw_cnt) is not int or raw_cnt < 0:
+                raise ValueError("domain_counts phải chứa số nguyên int thuần >= 0.")
+            counts_copy[k] = raw_cnt
         object.__setattr__(self, "domain_counts", MappingProxyType(counts_copy))
+        if type(self.case_label) is not str or not self.case_label.strip():
+            raise ValueError("case_label phải là chuỗi str thuần không rỗng.")
+        if type(self.pathway_label_vi) is not str or not self.pathway_label_vi.strip():
+            raise ValueError("pathway_label_vi phải là chuỗi str thuần không rỗng.")
+        if type(self.intensity_mode) is not str or self.intensity_mode not in _ALLOWED_INTENSITY_MODES:
+            raise ValueError("intensity_mode không thuộc tập mã đóng cho phép.")
         if type(self.recommended_step) is not int or not (1 <= self.recommended_step <= 9):
             raise ValueError("recommended_step phải nằm trong khoảng 1..9.")
         if type(self.llm_refiner_used) is not bool:
@@ -627,13 +738,51 @@ def _fold_ascii(text: str) -> str:
     return "".join(ch for ch in nfd if unicodedata.category(ch) not in ("Mn", "Mc", "Me"))
 
 
-def _has_forbidden_unicode(text: str, *, allow_newlines: bool = False) -> bool:
+def _is_variation_selector(ch: str) -> bool:
+    cp = ord(ch)
+    return (0xFE00 <= cp <= 0xFE0F) or (0xE0100 <= cp <= 0xE01EF)
+
+
+def _has_homoglyph_script_letter(text: str) -> bool:
     for ch in text:
-        if allow_newlines and ch in ("\n", "\t"):
-            continue
-        code = ord(ch)
-        if code < 32 or code == 127 or unicodedata.category(ch) in _FORBIDDEN_UNICODE_CATS:
+        cp = ord(ch)
+        if 0x0250 <= cp <= 0x02AF or 0x1D00 <= cp <= 0x1DBF:
             return True
+        if unicodedata.category(ch).startswith("L"):
+            uname = unicodedata.name(ch, "")
+            if "CYRILLIC" in uname or "GREEK" in uname or "SMALL CAPITAL" in uname:
+                return True
+    return False
+
+
+def _has_forbidden_unicode(text: str, *, allow_newlines: bool = False) -> bool:
+    for candidate in (text, unicodedata.normalize("NFKC", text)):
+        for ch in candidate:
+            if allow_newlines and ch in ("\n", "\t"):
+                continue
+            code = ord(ch)
+            if (
+                code < 32
+                or code == 127
+                or _is_variation_selector(ch)
+                or unicodedata.category(ch) in _FORBIDDEN_UNICODE_CATS
+            ):
+                return True
+        if _has_homoglyph_script_letter(candidate):
+            return True
+    return False
+
+
+def _has_cbct_calibrated_claim(text: str) -> bool:
+    folded = _fold_ascii(text)
+    for m in _CBCT_CALIBRATED_CLAIM_RE.finditer(folded):
+        gap = m.groupdict().get("gap") or ""
+        prefix = folded[max(0, m.start() - 16) : m.start()]
+        if gap and _CBCT_CAL_NEG_RE.search(gap) is not None:
+            continue
+        if not gap and _CBCT_CAL_NEG_RE.search(prefix) is not None:
+            continue
+        return True
     return False
 
 
@@ -641,6 +790,8 @@ def _is_f06_violation(text: str) -> bool:
     try:
         reject_quantitative_density(text, _path="copilot")
     except BoneQualityError:
+        return True
+    if _has_cbct_calibrated_claim(text):
         return True
     return False
 
@@ -652,7 +803,10 @@ def _is_phi_violation(text: str) -> bool:
         return True
     if check_narrative_phi(text):
         return True
-    if _EXTRA_PATH_RE.search(text) is not None:
+    nfkc_mapped = unicodedata.normalize("NFKC", text).translate(_COLON_SLASH_MAP).translate(_DASH_MAP)
+    if _EXTRA_PATH_RE.search(text) is not None or _EXTRA_PATH_RE.search(nfkc_mapped) is not None:
+        return True
+    if _PHI_DATE_RE.search(nfkc_mapped) is not None:
         return True
     return False
 
@@ -669,6 +823,8 @@ def _is_forbidden_key(key: str) -> bool:
     if folded_low.strip() in _FORBIDDEN_EXACT_KEYS or compact in _FORBIDDEN_EXACT_KEYS:
         return True
     if any(tok in compact for tok in _FORBIDDEN_KEY_COMPACT_TOKENS):
+        return True
+    if _FORBIDDEN_KEY_PATTERN_RE.match(compact) is not None:
         return True
     if _is_f06_violation(key):
         return True
@@ -762,18 +918,30 @@ def _sanitize_value(
             items.append(clean_item)
             redactions += sub_red
         return items, redactions
-    # Unknown or custom object (e.g., numpy scalar or EvilStr/object)
-    cls_mod = getattr(vtype, "__module__", "")
-    cls_name = vtype.__name__
-    if cls_mod.startswith("numpy") and cls_name != "bool_" and hasattr(value, "item"):
-        scalar = value.item()
-        if type(scalar) in (int, float):
-            return _sanitize_value(
-                scalar,
-                depth=depth + 1,
-                node_budget=node_budget,
-                allow_enum_codes=allow_enum_codes,
+    # Unknown or custom object (allow only real numpy integer/floating scalars, never spoofed modules or ndarrays)
+    np_mod = sys.modules.get("numpy")
+    if np_mod is not None and vtype.__module__ == "numpy":
+        np_scalar_types = tuple(
+            cls
+            for name in (
+                "int8", "int16", "int32", "int64",
+                "uint8", "uint16", "uint32", "uint64",
+                "float16", "float32", "float64", "longdouble",
             )
+            if isinstance((cls := getattr(np_mod, name, None)), type)
+        )
+        if vtype in np_scalar_types:
+            try:
+                scalar = value.item()
+            except (ValueError, TypeError, OverflowError):
+                return REDACTED_TOKEN, 1
+            if type(scalar) in (int, float):
+                return _sanitize_value(
+                    scalar,
+                    depth=depth + 1,
+                    node_budget=node_budget,
+                    allow_enum_codes=allow_enum_codes,
+                )
     return REDACTED_TOKEN, 1
 
 
@@ -790,6 +958,10 @@ def _extract_dashboard_state_dict(obj: Any) -> Optional[Dict[str, Any]]:
         rc = getattr(card, "reason_codes", None)
         if type(dk) is not str or type(st) is not str or not isinstance(rc, (tuple, list)):
             return None
+        raw_tids = getattr(card, "target_ids", ())
+        safe_tids = list(raw_tids) if isinstance(raw_tids, (tuple, list)) else []
+        raw_f06 = getattr(card, "f06_calibrated_hu", False)
+        safe_f06 = raw_f06 if type(raw_f06) is bool else False
         raw_cards.append(
             {
                 "domain_key": dk,
@@ -800,8 +972,8 @@ def _extract_dashboard_state_dict(obj: Any) -> Optional[Dict[str, Any]]:
                 "target_step_id": getattr(card, "target_step_id", _DOMAIN_DEFAULT_STEP.get(dk, 1)),
                 "checked_count": getattr(card, "checked_count", 0),
                 "passed_count": getattr(card, "passed_count", 0),
-                "target_ids": list(getattr(card, "target_ids", ())),
-                "f06_calibrated_hu": bool(getattr(card, "f06_calibrated_hu", False)),
+                "target_ids": safe_tids,
+                "f06_calibrated_hu": safe_f06,
             }
         )
     return {
@@ -917,9 +1089,15 @@ def _collect_reason_codes(mapping: Mapping[str, Any]) -> List[str]:
     return codes
 
 
-def _infer_numeric_status(mapping: Mapping[str, Any], diag_key: str) -> Tuple[Optional[str], List[str], List[str], List[str]]:
-    """Extract ``(status_override, evidence_parts, why_parts, manual_checks)`` from a diagnostic dict."""
-    status = _normalize_status(mapping.get("status") or mapping.get("overall_status") or mapping.get("safety_status"))
+def _infer_numeric_status(
+    mapping: Mapping[str, Any], diag_key: str
+) -> Tuple[Optional[str], List[str], List[str], List[str], List[str], bool]:
+    """Extract ``(status_override, evidence_parts, why_parts, manual_checks, extra_reasons, pose_step7)`` from a diagnostic dict."""
+    status: Optional[str] = None
+    for status_key in ("status", "overall_status", "safety_status"):
+        cand = _normalize_status(mapping.get(status_key))
+        if cand is not None:
+            status = cand if status is None else _escalate_status(status, cand)
     passed_flag = _safe_bool(mapping, "passed")
     if status is None and passed_flag is not None:
         status = "PASS" if passed_flag else "FAIL"
@@ -927,7 +1105,41 @@ def _infer_numeric_status(mapping: Mapping[str, Any], diag_key: str) -> Tuple[Op
     evidence: List[str] = []
     why: List[str] = []
     checks: List[str] = []
+    extra_reasons: List[str] = []
+    pose_step7 = False
     dk_norm = diag_key.lower()
+
+    # Cross-contract F06 contradiction check on imaging_f06 mappings
+    if DOMAIN_ALIAS_MAP.get(dk_norm) == "imaging_f06":
+        intensity_unit = mapping.get("intensity_unit")
+        is_cbct = _safe_bool(mapping, "is_cbct_device")
+        phantom_cal = _safe_bool(mapping, "phantom_calibrated")
+        allows_misch = _safe_bool(mapping, "allows_misch_hu_classification")
+        req_disc = _safe_bool(mapping, "requires_cbct_gv_disclaimer")
+        claimed_hu_bool = _safe_bool(mapping, "f06_calibrated_hu")
+        modality = mapping.get("modality")
+        rescale_type = mapping.get("rescale_type")
+        raw_rc_single = mapping.get("reason_code")
+        raw_rc_list = mapping.get("reason_codes") if isinstance(mapping.get("reason_codes"), (list, tuple)) else ()
+        wants_hu = (
+            intensity_unit == "HU_calibrated_CT"
+            or claimed_hu_bool is True
+            or allows_misch is True
+            or raw_rc_single == "DICOM_CALIBRATED_CT_HU"
+            or "DICOM_CALIBRATED_CT_HU" in raw_rc_list
+        )
+        cbct_or_uncal = (
+            is_cbct is True
+            or intensity_unit == "GV_uncalibrated"
+            or (type(modality) is str and modality != "CT")
+            or (phantom_cal is not True and type(rescale_type) is str and rescale_type != "HU")
+            or req_disc is True
+        )
+        if (wants_hu and cbct_or_uncal) or (
+            wants_hu and not (modality == "CT" and (rescale_type == "HU" or phantom_cal is True) and is_cbct is not True)
+        ) or (intensity_unit == "GV_uncalibrated" and (allows_misch is True or req_disc is False)):
+            status = _escalate_status(status or "UNKNOWN", "BLOCKED")
+            extra_reasons.append("F06_UNCALIBRATED_HU_CLAIM_BLOCKED")
 
     # Canal / anterior loop margin
     canal_mm = _safe_float(mapping, "canal_clearance_mm", "clearance_mm", "min_distance_mm", "measured_mm")
@@ -937,6 +1149,7 @@ def _infer_numeric_status(mapping: Mapping[str, Any], diag_key: str) -> Tuple[Op
             delta = canal_mm - canal_min
             if delta < -1e-6:
                 status = _escalate_status(status or "UNKNOWN", "FAIL")
+                pose_step7 = True
                 evidence.append(
                     f"Khoảng hở ống thần kinh: {_fmt_mm(canal_mm)} so với ngưỡng {_fmt_mm(canal_min)} (thiếu {_fmt_mm(abs(delta))})"
                 )
@@ -954,6 +1167,7 @@ def _infer_numeric_status(mapping: Mapping[str, Any], diag_key: str) -> Tuple[Op
     if loop_mm is not None:
         if loop_min is not None and loop_mm < loop_min - 1e-6:
             status = _escalate_status(status or "UNKNOWN", "FAIL")
+            pose_step7 = True
             evidence.append(
                 f"Khoảng hở quai trước lỗ cằm: {_fmt_mm(loop_mm)} so với ngưỡng {_fmt_mm(loop_min)} (thiếu {_fmt_mm(loop_min - loop_mm)})"
             )
@@ -967,6 +1181,7 @@ def _infer_numeric_status(mapping: Mapping[str, Any], diag_key: str) -> Tuple[Op
         eff_min = sinus_min if sinus_min is not None else (canal_min if dk_norm in ("sinus_margin", "sinus") else None)
         if eff_min is not None and sinus_mm < eff_min - 1e-6:
             status = _escalate_status(status or "UNKNOWN", "FAIL")
+            pose_step7 = True
             evidence.append(
                 f"Khoảng hở đáy xoang / RBH: {_fmt_mm(sinus_mm)} so với ngưỡng {_fmt_mm(eff_min)} (thiếu {_fmt_mm(eff_min - sinus_mm)})"
             )
@@ -980,6 +1195,7 @@ def _infer_numeric_status(mapping: Mapping[str, Any], diag_key: str) -> Tuple[Op
     if tenting_deg is not None:
         if max_tent_deg is not None and tenting_deg > max_tent_deg + 1e-6:
             status = _escalate_status(status or "UNKNOWN", "FAIL")
+            pose_step7 = True
             evidence.append(
                 f"Góc nâng màng xoang: {_fmt_num(tenting_deg, 1)} độ (ngưỡng {_fmt_num(max_tent_deg, 1)} độ, vượt {_fmt_num(tenting_deg - max_tent_deg, 1)} độ)"
             )
@@ -1259,7 +1475,7 @@ def _infer_numeric_status(mapping: Mapping[str, Any], diag_key: str) -> Tuple[Op
         else:
             evidence.append(f"Sai số khứ hồi X-Nav: {_fmt_mm(xnav_mm)}")
 
-    return status, evidence, why, checks
+    return status, evidence, why, checks, extra_reasons, pose_step7
 
 
 def _default_guidance_for_domain(domain: str, status: str, reason_codes: Sequence[str]) -> Tuple[str, List[str]]:
@@ -1293,7 +1509,7 @@ def _default_guidance_for_domain(domain: str, status: str, reason_codes: Sequenc
             )
         if status == "PASS":
             return (
-                "Ảnh đầu vào đã gắn nhãn đúng chuẩn F06 nhưng bác sĩ vẫn cần xác nhận trường chụp và nhiễu kim loại.",
+                "Ảnh đầu vào đã gắn nhãn đúng chuẩn F06; bác sĩ vẫn cần xác nhận trường chụp và nhiễu kim loại.",
                 [
                     "Rà soát độ rõ nét vùng răng mất và các vùng nhiễu kim loại tại Bước 1.",
                 ],
@@ -1318,7 +1534,7 @@ def _default_guidance_for_domain(domain: str, status: str, reason_codes: Sequenc
             )
         if status == "PASS":
             return (
-                "Ranh giới giải phẫu đã đạt kiểm tra nháp nhưng phân đoạn tự động luôn cần bác sĩ rà soát trực quan.",
+                "Ranh giới giải phẫu đã đạt kiểm tra nháp; phân đoạn tự động luôn cần bác sĩ rà soát trực quan.",
                 [
                     "Kiểm tra lại các lát cắt gần chóp implant tại Bước 3.",
                 ],
@@ -1398,7 +1614,7 @@ def _default_guidance_for_domain(domain: str, status: str, reason_codes: Sequenc
             )
         if status == "PASS":
             return (
-                "Thiết kế máng đạt kiểm tra nháp nhưng cần thử khít thực tế trên mẫu in trước khi dùng.",
+                "Thiết kế máng đạt kiểm tra nháp; cần thử khít thực tế trên mẫu in trước khi dùng.",
                 [
                     "Kiểm tra cửa sổ xác nhận độ khít và thành máng quanh ống dẫn tại Bước 7.",
                 ],
@@ -1493,21 +1709,27 @@ def _extract_numeric_values(obj: Any) -> Set[float]:
         if type(cur) is bool:
             continue
         if type(cur) in (int, float) and math.isfinite(float(cur)):
-            val = abs(float(cur))
-            nums.add(round(val, 4))
-            nums.add(round(val, 2))
-            nums.add(round(val, 1))
+            val = float(cur)
+            clean_val = 0.0 if val == 0.0 else val
+            nums.add(round(clean_val, 4))
+            nums.add(round(clean_val, 2))
+            nums.add(round(clean_val, 1))
         elif type(cur) is str:
             for m in _NUMBER_TOKEN_RE.finditer(cur):
-                raw = m.group(0).replace(",", ".")
+                raw = m.group(0)
+                if "e" in raw or "E" in raw:
+                    continue
+                if _THOUSANDS_NUM_RE.fullmatch(raw):
+                    continue
                 try:
-                    val = abs(float(raw))
+                    val = float(raw.replace(",", "."))
                 except ValueError:
                     continue
                 if math.isfinite(val):
-                    nums.add(round(val, 4))
-                    nums.add(round(val, 2))
-                    nums.add(round(val, 1))
+                    clean_val = 0.0 if val == 0.0 else val
+                    nums.add(round(clean_val, 4))
+                    nums.add(round(clean_val, 2))
+                    nums.add(round(clean_val, 1))
         elif isinstance(cur, Mapping):
             stack.extend(cur.values())
         elif isinstance(cur, (list, tuple)):
@@ -1516,19 +1738,38 @@ def _extract_numeric_values(obj: Any) -> Set[float]:
 
 
 def _has_unverified_number(text: str, allowed_numbers: Set[float]) -> bool:
-    scrubbed_steps = _STEP_REF_RE.sub(" ", _fold_ascii(text))
-    for m in _NUMBER_TOKEN_RE.finditer(scrubbed_steps):
-        raw = m.group(0).replace(",", ".")
+    folded = _fold_ascii(text)
+    scrubbed = _STEP_REF_RE.sub(" ", folded)
+    scrubbed = _CS2_TOKEN_RE.sub(" ", scrubbed)
+    if _MALFORMED_NUM_RE.search(scrubbed) is not None:
+        return True
+    for m in _NUMBER_TOKEN_RE.finditer(scrubbed):
+        raw = m.group(0)
+        if "e" in raw or "E" in raw:
+            return True
+        if _THOUSANDS_NUM_RE.fullmatch(raw):
+            int_str = re.sub(r"[.,]", "", raw)
+            try:
+                int_val = float(int_str)
+            except ValueError:
+                return True
+            if not math.isfinite(int_val):
+                return True
+            if not any(abs(int_val - ref) <= 1e-6 for ref in allowed_numbers):
+                return True
+            continue
+        norm = raw.replace(",", ".")
         try:
-            val = abs(float(raw))
+            val = float(norm)
         except ValueError:
             return True
         if not math.isfinite(val):
             return True
-        # Allow small integer domain counts / list ordinals 0..9
-        if raw.lstrip("+-").isdigit() and 0.0 <= val <= 9.0:
+        val = 0.0 if val == 0.0 else val
+        # Allow small non-negative integer domain counts / list ordinals 0..9
+        if raw.lstrip("+").isdigit() and 0.0 <= val <= 9.0:
             continue
-        if any(abs(val - ref) <= 0.015 for ref in allowed_numbers):
+        if any(abs(val - ref) <= 0.0055 for ref in allowed_numbers):
             continue
         return True
     return False
@@ -1583,7 +1824,10 @@ def _run_llm_refiner_safely(
     max_chars: int,
 ) -> Tuple[Optional[str], Optional[str]]:
     """Run optional local LLM refiner on a deep-copied PHI-scrubbed JSON dict with fail-closed timeout."""
-    timeout_s = float(timeout_seconds)
+    if type(timeout_seconds) in (int, float):
+        timeout_s = float(timeout_seconds)
+    else:
+        timeout_s = _DEFAULT_LLM_TIMEOUT_S
     if not math.isfinite(timeout_s) or timeout_s <= 0.0:
         timeout_s = _DEFAULT_LLM_TIMEOUT_S
     timeout_s = min(timeout_s, 30.0)
@@ -1679,6 +1923,7 @@ def explain_case_qc_state(
             "has_kit_blocker": False,
             "pose_step7": False,
             "saw_explicit": False,
+            "card_f06_calibrated_hu": False,
         }
         for dk in CANONICAL_DOMAIN_KEYS
     }
@@ -1694,10 +1939,13 @@ def explain_case_qc_state(
             if dk is None:
                 continue
             slot = domain_data[dk]
+            had_explicit = bool(slot["saw_explicit"])
             slot["saw_explicit"] = True
             st = _normalize_status(card.get("status"))
             if st is not None:
-                slot["status"] = _escalate_status(slot["status"], st) if slot["reason_codes"] else st
+                slot["status"] = _escalate_status(slot["status"], st) if (had_explicit or slot["reason_codes"]) else st
+            if dk == "imaging_f06" and card.get("f06_calibrated_hu") is True:
+                slot["card_f06_calibrated_hu"] = True
             for rc in _collect_reason_codes(card):
                 if rc not in slot["reason_codes"]:
                     slot["reason_codes"].append(rc)
@@ -1735,6 +1983,11 @@ def explain_case_qc_state(
         elif any(rc in ("DICOM_GEOMETRY_INVALID", "CANAL_CLEARANCE_FAIL", "ANTERIOR_LOOP_FAIL", "SINUS_CLEARANCE_FAIL", "SINUS_TENTING_FAIL", "REGISTRATION_TRE_FAIL", "ARCH_FDI_MISMATCH", "PARALLELISM_FAIL", "BONE_ENVELOPE_FAIL", "DRILL_KINEMATICS_FAIL", "GUIDE_TRIPOD_FAIL", "GUIDE_RETENTION_FAIL", "FIXATION_PIN_FAIL", "GUIDE_WINDOW_WALL_FAIL", "GUIDE_PRINTABILITY_FAIL", "CROWN_CONTACT_FAIL", "BRIDGE_CONNECTOR_FAIL", "TIBASE_SEATING_FAIL", "MARGIN_EMERGENCE_FAIL", "XNAV_ROUNDTRIP_FAIL", "PREOP_CHECKLIST_FAIL") for rc in rc_list):
             status = _escalate_status(status, "FAIL")
 
+        if slot["checked_count"] > 0 and slot["passed_count"] < slot["checked_count"]:
+            status = _escalate_status(status, "FAIL")
+        elif slot["passed_count"] > slot["checked_count"]:
+            status = _escalate_status(status, "FAIL")
+
         if status in ("FAIL", "BLOCKED"):
             rc_list = [rc for rc in rc_list if rc != "READY_VERIFIED"]
         if not rc_list and not slot["evidence"]:
@@ -1751,7 +2004,9 @@ def explain_case_qc_state(
             rc_desc = "; ".join(_SAFE_REASON_TEXT_VI[rc] for rc in rc_list if rc in _SAFE_REASON_TEXT_VI)
             if rc_desc:
                 evidence_parts.insert(0, f"Lý do: {rc_desc}")
-        if slot["checked_count"] > 0 and not (
+        if slot["passed_count"] > slot["checked_count"]:
+            evidence_parts.append("Số liệu mục kiểm tra không nhất quán (số mục đạt vượt tổng số mục)")
+        elif slot["checked_count"] > 0 and not (
             status in ("FAIL", "BLOCKED") and slot["passed_count"] >= slot["checked_count"]
         ):
             evidence_parts.append(f"Mục đạt nháp: {slot['passed_count']}/{slot['checked_count']}")
@@ -1816,6 +2071,17 @@ def explain_case_qc_state(
     pathway_vi = raw_pathway if type(raw_pathway) is str and raw_pathway.strip() else "Chưa xác định"
     raw_intensity = clean_state.get("intensity_mode", "UNKNOWN")
     intensity_mode = raw_intensity if type(raw_intensity) is str and raw_intensity in _ALLOWED_INTENSITY_MODES else "UNKNOWN"
+    imaging_slot = domain_data["imaging_f06"]
+    imaging_rcs = imaging_slot["reason_codes"]
+    if "F06_UNCALIBRATED_HU_CLAIM_BLOCKED" in imaging_rcs:
+        intensity_mode = "F06_BLOCKED"
+    elif imaging_slot["card_f06_calibrated_hu"] and imaging_slot["status"] == "PASS" and "DICOM_CALIBRATED_CT_HU" in imaging_rcs:
+        intensity_mode = "HU_CALIBRATED_CT"
+    elif "DICOM_GV_UNCALIBRATED_LABELED" in imaging_rcs:
+        intensity_mode = "GV_UNCALIBRATED"
+    elif intensity_mode == "HU_CALIBRATED_CT":
+        # Never claim HU_CALIBRATED_CT without positive verified imaging_f06 PASS + flag + code
+        intensity_mode = "UNKNOWN"
 
     # 6. Optional local LLM refiner hook (strictly receives ONLY already PHI-scrubbed JSON dict)
     final_summary = det_summary
@@ -1840,12 +2106,13 @@ def explain_case_qc_state(
                 "approval_implied": False,
             }
             allowed_nums = _extract_numeric_values(llm_payload)
+            safe_max_chars = max(64, max_llm_chars) if type(max_llm_chars) is int else _DEFAULT_MAX_LLM_CHARS
             refined, fallback = _run_llm_refiner_safely(
                 llm_refiner,
                 llm_payload,
                 allowed_numbers=allowed_nums,
                 timeout_seconds=llm_timeout_seconds,
-                max_chars=max(64, int(max_llm_chars)),
+                max_chars=safe_max_chars,
             )
             if refined is not None and fallback is None:
                 final_summary = refined
@@ -1876,8 +2143,8 @@ def explain_case_qc_state(
 
 
 def _merge_diagnostic_into_domain(slot: Dict[str, Any], diag_key: str, data: Mapping[str, Any]) -> None:
-    st_override, evidence, why, checks = _infer_numeric_status(data, diag_key)
-    for rc in _collect_reason_codes(data):
+    st_override, evidence, why, checks, extra_reasons, pose_step7 = _infer_numeric_status(data, diag_key)
+    for rc in _collect_reason_codes(data) + extra_reasons:
         if rc not in slot["reason_codes"]:
             slot["reason_codes"].append(rc)
     chk = _safe_int(data, "checked_count")
@@ -1896,7 +2163,7 @@ def _merge_diagnostic_into_domain(slot: Dict[str, Any], diag_key: str, data: Map
 
     if _safe_bool(data, "vendor_kit_present", "has_vendor_kit") is False or _safe_bool(data, "is_simulated", "is_simulated_kit") is True:
         slot["has_kit_blocker"] = True
-    if diag_key.lower() in ("canal_margin", "canal", "sinus_margin", "sinus") and st_override in ("FAIL", "BLOCKED"):
+    if pose_step7 or (diag_key.lower() in ("canal_margin", "canal", "sinus_margin", "sinus") and st_override in ("FAIL", "BLOCKED")):
         slot["pose_step7"] = True
 
     slot["evidence"].extend(evidence)
@@ -1940,10 +2207,16 @@ def format_brief_text_vi(brief: ClinicalCopilotBrief) -> str:
     # across bullet boundaries (e.g. "lượng.\n   - Duyệt") cannot collide with
     # Vietnamese surnames, while also checking the full text for DICOM/path/F06.
     if (
-        any(_is_phi_violation(line) or _is_f06_violation(line) for line in lines)
+        any(
+            _is_phi_violation(line)
+            or _is_f06_violation(line)
+            or _has_approval_or_clearance_claim(line)
+            for line in lines
+        )
         or has_dicom_numeric_tag(text)
         or bool(check_narrative_phi(text))
         or _EXTRA_PATH_RE.search(text) is not None
+        or _PHI_DATE_RE.search(text) is not None
         or _is_f06_violation(text)
     ):
         return f"{COPILOT_DISCLAIMER_VI}\n{REDACTED_TOKEN} — Không thể xuất tóm tắt do phát hiện nội dung cần ẩn."
