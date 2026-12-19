@@ -463,9 +463,142 @@ def _fan_fill(v: np.ndarray, f: np.ndarray, loops: List[np.ndarray]) -> Tuple[np
     return v, f
 
 
+_NONPLANAR_DP_MAX_EDGES = 1024  # O(m^3) time / O(m^2) memory guard for non-planar 3D hole DP
+_PLANAR_LOOP_REL_TOL = 1e-9     # loops flatter than this stay strictly on the fail-closed planar path
+
+
+def _loop_forbidden_matrix(f: np.ndarray, loop: np.ndarray, nv: int, extra_edges: set) -> np.ndarray:
+    """Validate simple rim orientation against ``f`` and mark existing undirected chords forbidden.
+
+    Every directed patch rim edge ``loop[i] -> loop[(i+1)%m]`` must be opposed by an existing
+    mesh directed edge ``loop[(i+1)%m] -> loop[i]``; matching direction fails closed.
+    """
+    m = int(loop.shape[0])
+    if m < 3:
+        raise IOSCloseError("vòng vá < 3 đỉnh")
+    pos = np.full(nv, -1, dtype=np.int64)
+    pos[loop] = np.arange(m, dtype=np.int64)
+    if int(np.count_nonzero(pos >= 0)) != m:
+        raise IOSCloseError("vòng vá có đỉnh lặp")
+    in_lp = pos >= 0
+    forb = np.zeros((m, m), dtype=bool)
+    has_opp = np.zeros(m, dtype=bool)
+    for c0, c1 in ((0, 1), (1, 2), (2, 0)):
+        u, w = f[:, c0], f[:, c1]
+        both = in_lp[u] & in_lp[w]
+        if not np.any(both):
+            continue
+        iu, iw = pos[u[both]], pos[w[both]]
+        forb[iu, iw] = True
+        forb[iw, iu] = True
+        opp = iu == (iw + 1) % m
+        if np.any(opp):
+            has_opp[iw[opp]] = True
+        if np.any(iw == (iu + 1) % m):
+            raise IOSCloseError("vòng vá không ngược chiều cạnh biên của lưới")
+    if not np.all(has_opp):
+        raise IOSCloseError("vòng vá thiếu cạnh biên đối hướng trên lưới")
+    if extra_edges:
+        for a, b in extra_edges:
+            if 0 <= a < nv and 0 <= b < nv:
+                ia, ib = int(pos[a]), int(pos[b])
+                if ia >= 0 and ib >= 0:
+                    forb[ia, ib] = True
+                    forb[ib, ia] = True
+    return forb
+
+
+def _min_area_dp_triangulation(pts: np.ndarray, forb: np.ndarray) -> np.ndarray:
+    """Clean-room 3D minimum-area dynamic programming hole triangulation (Barequet & Sharir 1995 / Liepa 2003).
+
+    Uses two-pass centroid centering and unit-cube scaling so DP costs and degeneracy checks are
+    SE(3) translation/rotation and scale invariant. Emits patch-wound local triples ``(i, k, j)``
+    with ``0 <= i < k < j < m``, preserving exact rim edge order ``loop[r] -> loop[(r+1)%m]``.
+    """
+    n = int(pts.shape[0])
+    if n < 3:
+        raise IOSCloseError("vòng vá < 3 đỉnh")
+    m1 = pts.mean(axis=0)
+    pc = pts - (m1 + (pts - m1).mean(axis=0))
+    if not np.all(np.isfinite(pc)):
+        raise IOSCloseError("vòng vá suy biến (tọa độ không hữu hạn)")
+    scale = float(np.max(np.abs(pc)))
+    if not math.isfinite(scale) or scale <= 0.0:
+        raise IOSCloseError("vòng vá suy biến (tọa độ trùng nhau)")
+    ps = np.ascontiguousarray(pc / scale, dtype=np.float64)
+    px, py, pz = ps[:, 0], ps[:, 1], ps[:, 2]
+    dx = px[:, None] - px[None, :]
+    dy = py[:, None] - py[None, :]
+    dz = pz[:, None] - pz[None, :]
+    d2 = dx * dx + dy * dy + dz * dz
+
+    inf = math.inf
+    eps = _CROSS_ROUNDOFF
+    cost = np.full((n, n), inf, dtype=np.float64)
+    min_a = np.full((n, n), inf, dtype=np.float64)
+    split = np.full((n, n), -1, dtype=np.int64)
+    idx = np.arange(n - 1, dtype=np.int64)
+    cost[idx, idx + 1] = 0.0
+
+    for span in range(2, n):
+        last_i = n - span
+        for i in range(last_i):
+            j = i + span
+            if span < n - 1 and forb[i, j]:
+                continue
+            xi, yi, zi = px[i], py[i], pz[i]
+            wx, wy, wz = px[j] - xi, py[j] - yi, pz[j] - zi
+            ux = px[i + 1:j] - xi
+            uy = py[i + 1:j] - yi
+            uz = pz[i + 1:j] - zi
+            cx = uy * wz - uz * wy
+            cy = uz * wx - ux * wz
+            cz = ux * wy - uy * wx
+            a2 = np.sqrt(cx * cx + cy * cy + cz * cz)
+            s2 = np.maximum(np.maximum(d2[i, i + 1:j], d2[i + 1:j, j]), d2[i, j])
+            tri = np.where((s2 > 0.0) & (a2 > eps * s2), 0.5 * a2, inf)
+            tot = cost[i, i + 1:j] + cost[i + 1:j, j] + tri
+            best_m = int(np.argmin(tot))
+            tm = float(tot[best_m])
+            if math.isfinite(tm):
+                weakest = np.minimum(tri, np.minimum(min_a[i, i + 1:j], min_a[i + 1:j, j]))
+                # Maximize minimum triangle area among numerical ties to avoid slivers.
+                tied = tot <= tm * (1.0 + eps)
+                if int(np.count_nonzero(tied)) > 1:
+                    best_m = int(np.argmax(np.where(tied, weakest, -1.0)))
+                cost[i, j] = tot[best_m]
+                min_a[i, j] = weakest[best_m]
+                split[i, j] = i + 1 + best_m
+
+    if not math.isfinite(float(cost[0, n - 1])):
+        raise IOSCloseError("không tìm được tam giác hóa 3D hợp lệ cho vòng vá không phẳng")
+    tris = np.empty((n - 2, 3), dtype=np.int64)
+    stack = [(0, n - 1)]
+    t_idx = 0
+    while stack:
+        i, j = stack.pop()
+        if j - i < 2:
+            continue
+        k = int(split[i, j])
+        if k <= i or k >= j:
+            raise IOSCloseError("tam giác hóa 3D lỗi chỉ số")
+        tris[t_idx, 0] = i
+        tris[t_idx, 1] = k
+        tris[t_idx, 2] = j
+        t_idx += 1
+        stack.append((i, k))
+        stack.append((k, j))
+    if t_idx != n - 2:
+        raise IOSCloseError("tam giác hóa 3D thiếu mặt")
+    return tris
+
+
 def _fill_small_loops(v, f, loops):
     """Use a centroid fan when the projected centroid sees every rim edge."""
-    fans, ears = [], []
+    fans, ears, dp_patches = [], [], []
+    extra_edges = set()
+    ears_recorded = 0
+    nv = int(v.shape[0])
     for loop in loops:
         pts = v[loop]
         p = pts - pts.mean(axis=0)
@@ -478,7 +611,33 @@ def _fill_small_loops(v, f, loops):
         normal = area / length
         xy = p @ np.column_stack(_plane_axes(normal))
         if _polygon_crossings(xy):
-            raise IOSCloseError("vòng vá tự cắt khi chiếu")
+            # Keep genuinely planar self-intersecting loops fail-closed; fall back to
+            # 3D minimum-area DP only when the rim truly leaves its mean-area plane.
+            m1 = pts.mean(axis=0)
+            pc = pts - (m1 + (pts - m1).mean(axis=0))
+            extent = float(np.linalg.norm(pc, axis=1).max()) if np.all(np.isfinite(pc)) else 0.0
+            max_dev = float(np.abs(pc @ normal).max()) if extent > 0.0 else 0.0
+            if extent <= 0.0 or max_dev <= _PLANAR_LOOP_REL_TOL * extent:
+                raise IOSCloseError("vòng vá tự cắt khi chiếu")
+            if len(loop) > _NONPLANAR_DP_MAX_EDGES:
+                raise IOSCloseError(
+                    f"vòng vá tự cắt khi chiếu (vòng không phẳng {len(loop)} đỉnh > {_NONPLANAR_DP_MAX_EDGES})"
+                )
+            while ears_recorded < len(ears):
+                for a_id, b_id, c_id in ears[ears_recorded].tolist():
+                    for u_id, w_id in ((a_id, b_id), (b_id, c_id), (c_id, a_id)):
+                        extra_edges.add((u_id, w_id) if u_id < w_id else (w_id, u_id))
+                ears_recorded += 1
+            forb = _loop_forbidden_matrix(f, loop, nv, extra_edges)
+            patch = loop[_min_area_dp_triangulation(pts, forb)]
+            pa, pb, pc3 = v[patch].transpose(1, 0, 2)
+            if np.any(np.linalg.norm(np.cross(pb - pa, pc3 - pa), axis=1) <= 0.0):
+                raise IOSCloseError("tam giác vá 3D suy biến")
+            for a_id, b_id, c_id in patch.tolist():
+                for u_id, w_id in ((a_id, b_id), (b_id, c_id), (c_id, a_id)):
+                    extra_edges.add((u_id, w_id) if u_id < w_id else (w_id, u_id))
+            dp_patches.append(patch)
+            continue
         # A strictly positive signed area puts the centroid inside every
         # edge half-plane. Local turns on subdivided straight edges can
         # change sign under translation without invalidating this fan.
@@ -490,8 +649,8 @@ def _fill_small_loops(v, f, loops):
             if np.any(np.cross(b - a, c - a) @ area <= 0):
                 raise IOSCloseError("tam giác vá suy biến hoặc đảo hướng")
             ears.append(patch)
-    if ears:
-        f = np.vstack([f] + ears)
+    if ears or dp_patches:
+        f = np.vstack([f] + ears + dp_patches)
     return _fan_fill(v, f, fans)
 
 
