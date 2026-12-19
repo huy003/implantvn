@@ -580,10 +580,13 @@ class ChairsideWindow:
         self.chrome.sync()
 
     def start(self, args):
+        if args.mode == "clinic" and args.case:
+            raise ValueError("Clinic mode cannot auto-load a demo case")
+        effective_mode = "audit" if args.mode == "clinic" else args.mode
         shell = self.shell
         chrome = getattr(self, "chrome", None)
         shell.chairside.advanced.setChecked(False)
-        shell.set_workflow_mode(args.mode)
+        shell.set_workflow_mode(effective_mode)
         if chrome is not None:
             chrome.sync()
         if args.headless_smoke:
@@ -601,7 +604,7 @@ class ChairsideWindow:
                 raise RuntimeError("Demo load failed")
         if chrome is not None:
             chrome.sync()
-        if (shell.session.workflow_mode != args.mode or shell.chairside.advanced.checked
+        if (shell.session.workflow_mode != effective_mode or shell.chairside.advanced.checked
                 or len(shell.chairside.pages) != 4 or not shell.root_widget.visible
                 or self.manager.threeDWidget(0) is None
                 or any(self.manager.sliceWidget(name) is None for name in ("Red", "Yellow", "Green"))):

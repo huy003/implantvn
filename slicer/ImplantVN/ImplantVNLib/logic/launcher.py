@@ -15,7 +15,7 @@ from typing import Mapping, Optional
 ROOT = Path(__file__).resolve().parents[4]
 BUNDLE_ENV = "IMPLANTVN_DEMO_BUNDLE_DIR"
 CASES = ("real_lower", "real_upper")
-MODES = ("demo", "audit")
+MODES = ("demo", "audit", "clinic")
 MIN_SLICER_VERSION = (5, 8)
 
 
@@ -269,6 +269,8 @@ def build_environment(root=ROOT, env=None, *, bundle_dir=None, platform=None):
 def build_command(executable, root=ROOT, *, case=None, mode=None, bundle_dir=None, headless_smoke=False):
     if (case is not None and case not in CASES) or (mode is not None and mode not in MODES):
         raise ValueError("Invalid Chairside case or mode")
+    if mode == "clinic" and case is not None:
+        raise ValueError("Clinic mode cannot auto-load a demo case")
     root = Path(root).resolve()
     command = [str(executable), "--no-splash", "--no-main-window",
                "--ignore-slicerrc", "--disable-settings",
@@ -296,7 +298,10 @@ def parse_args(argv=None):
     parser.add_argument("--bundle-dir", type=Path)
     parser.add_argument("--headless-smoke", action="store_true")
     args = sys.argv[1:] if argv is None else argv
-    return parser.parse_args(args[1:] if args and args[0] == "--" else args)
+    parsed = parser.parse_args(args[1:] if args and args[0] == "--" else args)
+    if parsed.mode == "clinic" and parsed.case is not None:
+        parser.error("Clinic mode cannot be combined with --case")
+    return parsed
 
 
 def main(argv=None):

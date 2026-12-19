@@ -464,3 +464,100 @@ def test_crash_hook_retention_10_newest_thread_safety_and_hostile_inputs(
         assert set(data.keys()) == {"schema", "timestamp_utc", "exception_type", "frames"}
         raw_txt = f.read_text(encoding="utf-8")
         assert "SECRET" not in raw_txt and "NGUYEN" not in raw_txt and "secret" not in raw_txt
+
+
+# ---------------------------------------------------------------------------
+# 6. S3-PKG-1 R2 (AUDIT_S3_PKG_2 P1-1): clinic mode CLI & ChairsideWindow mapping
+# ---------------------------------------------------------------------------
+def _load_launcher_module() -> Any:
+    spec = importlib.util.spec_from_file_location("_test_s3_pkg_launcher", str(LAUNCHER_PATH))
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["_test_s3_pkg_launcher"] = mod
+    try:
+        spec.loader.exec_module(mod)
+        return mod
+    finally:
+        sys.modules.pop("_test_s3_pkg_launcher", None)
+
+
+def test_clinic_mode_cli_and_chairside_start_fail_closed_mapping(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    launcher = _load_launcher_module()
+    assert launcher.MODES == ("demo", "audit", "clinic")
+    assert launcher.parse_args([]).mode == "demo"
+
+    # (a) parse_args accepts --mode clinic --headless-smoke with default empty case.
+    args = launcher.parse_args(["--", "--mode", "clinic", "--headless-smoke"])
+    assert args.mode == "clinic"
+    assert args.case is None
+    assert args.headless_smoke is True
+
+    # (b) build_command emits isolation flags plus -- --mode clinic --headless-smoke.
+    exe = tmp_path / "Slicer"
+    cmd = launcher.build_command(exe, tmp_path, mode="clinic", headless_smoke=True)
+    assert "--ignore-slicerrc" in cmd and "--disable-settings" in cmd
+    sep_idx = cmd.index("--")
+    assert cmd[:sep_idx] == [
+        str(exe),
+        "--no-splash",
+        "--no-main-window",
+        "--ignore-slicerrc",
+        "--disable-settings",
+        "--additional-module-paths",
+        str(tmp_path / "slicer" / "ImplantVN"),
+        "--python-script",
+        str(tmp_path / "scripts" / "launch_implantvn_chairside.py"),
+    ]
+    assert cmd[sep_idx:] == ["--", "--mode", "clinic", "--headless-smoke"]
+
+    # (c) combining --mode clinic with --case fails closed in parse_args and build_command.
+    with pytest.raises(SystemExit) as exc_info:
+        launcher.parse_args(["--", "--mode", "clinic", "--case", "real_lower"])
+    assert exc_info.value.code == 2
+    assert capsys.readouterr().err == "Invalid options. Use --help.\n"
+    with pytest.raises(ValueError, match="Clinic mode"):
+        launcher.build_command(exe, tmp_path, mode="clinic", case="real_lower")
+
+    # (d) ChairsideWindow.start maps args.mode='clinic' -> effective_mode='audit', empty state.
+    modes_set: list[str] = []
+    opened_cases: list[str] = []
+    shown: list[str] = []
+    synced: list[str] = []
+    session = SimpleNamespace(workflow_mode="demo", demo_bundle=None, demo_scene=None)
+
+    def _set_mode(mode: str) -> None:
+        modes_set.append(mode)
+        session.workflow_mode = mode
+
+    window = chairside.ChairsideWindow.__new__(chairside.ChairsideWindow)
+    window.window = SimpleNamespace(
+        show=lambda: shown.append("show"),
+        showMaximized=lambda: shown.append("showMaximized"),
+        hide=lambda: shown.append("hide"),
+    )
+    window.manager = SimpleNamespace(threeDWidget=lambda i: i, sliceWidget=lambda name: name)
+    window.slicer = SimpleNamespace(app=SimpleNamespace(processEvents=lambda: None))
+    window.chrome = SimpleNamespace(sync=lambda: synced.append(session.workflow_mode))
+    advanced = SimpleNamespace(setChecked=lambda _checked: None, checked=False)
+    window.shell = SimpleNamespace(
+        chairside=SimpleNamespace(pages=range(4), advanced=advanced),
+        set_workflow_mode=_set_mode,
+        session=session,
+        open_case=opened_cases.append,
+        root_widget=SimpleNamespace(visible=True),
+    )
+
+    with pytest.raises(ValueError, match="Clinic mode"):
+        window.start(SimpleNamespace(mode="clinic", case="real_lower", headless_smoke=True))
+    assert modes_set == [] and opened_cases == [] and shown == []
+
+    window.start(args)
+    assert modes_set == ["audit"]
+    assert session.workflow_mode == "audit"
+    assert opened_cases == []
+    assert session.demo_bundle is None and session.demo_scene is None
+    assert shown == ["show"]
+    assert synced == ["audit", "audit"]
