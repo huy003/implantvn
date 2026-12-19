@@ -634,18 +634,24 @@ def test_astra_r2_refine_face_dtypes_and_float32_threshold():
         assert f_o.dtype.kind in "iu"
         assert v_o[f_o].shape[1:] == (3, 3)
 
-    # [P2-2] float32 edge length 0.10000000149011612 > 0.1 and float32 1.0 > nextafter(1.0, 0.0).
-    v_f32_a = np.array([[0.0, 0.0, 0.0], [0.1, 0.0, 0.0], [0.0, 0.05, 0.0], [0.1, 0.05, 0.0]], dtype=np.float32)
+    # [P2-2] Exact parity with base scalar semantics (l > max_edge) across float32/float64 and threshold types.
     f_q = np.array([[0, 1, 2], [1, 3, 2]], dtype=np.int64)
-    v_sa, f_sa = ic.refine_long_interior_edges(v_f32_a, f_q, 0, 0.1)
-    assert f_sa.shape[0] > f_q.shape[0]
-    assert v_sa.shape[0] > v_f32_a.shape[0]
-
+    v_f32_a = np.array([[0.0, 0.0, 0.0], [0.1, 0.0, 0.0], [0.0, 0.05, 0.0], [0.1, 0.05, 0.0]], dtype=np.float32)
     v_f32_b = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.5, 0.0], [1.0, 0.5, 0.0]], dtype=np.float32)
-    thresh = float(np.nextafter(1.0, 0.0))
-    v_sb, f_sb = ic.refine_long_interior_edges(v_f32_b, f_q, 0, thresh)
-    assert f_sb.shape[0] > f_q.shape[0]
-    assert v_sb.shape[0] > v_f32_b.shape[0]
+    v_f64_a = v_f32_a.astype(np.float64)
+    v_f64_b = v_f32_b.astype(np.float64)
+    for strip, base_thresh in (
+        (v_f32_a, 0.1),
+        (v_f32_b, float(np.nextafter(1.0, 0.0))),
+        (v_f64_a, 0.1),
+        (v_f64_b, float(np.nextafter(1.0, 0.0))),
+    ):
+        for ctor in (float, np.float32, np.float64):
+            thr = ctor(base_thresh)
+            vr, fr = _ref_refine_long_interior_edges(strip, f_q, 0, thr)
+            vg, fg = ic.refine_long_interior_edges(strip, f_q, 0, thr)
+            assert np.array_equal(fg, fr), f"dtype={strip.dtype}, thr={ctor.__name__}({thr!r})"
+            assert np.array_equal(vg, vr), f"dtype={strip.dtype}, thr={ctor.__name__}({thr!r})"
 
 
 def test_astra_r2_weld_exact_fallback_preserves_first_signed_zero():

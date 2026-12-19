@@ -1013,9 +1013,10 @@ def refine_long_interior_edges(v: np.ndarray, f: np.ndarray, start: int, max_edg
         if cand.size == 0:
             break
         cln = np.linalg.norm(cur_v[ua[cand]] - cur_v[ub[cand]], axis=1)
-        # Promote to float64 before comparing against max_edge to match scalar float(norm) > float(max_edge)
-        # across both NumPy 1.26.x and NumPy 2.x (NEP 50).
-        split_ids = cand[cln.astype(np.float64, copy=False) > float(max_edge)]
+        # Derive runtime scalar comparison dtype so vectorized > matches base's scalar l > max_edge
+        # on both NumPy 1.26.x (value-based promotion) and NumPy 2.x (NEP 50).
+        cmp_dt = np.asarray(cln.dtype.type(0) - max_edge).dtype
+        split_ids = cand[cln.astype(cmp_dt, copy=False) > cmp_dt.type(max_edge)]
         if split_ids.size == 0:
             break
         newp = 0.5 * (vv[ua[split_ids]] + vv[ub[split_ids]])
