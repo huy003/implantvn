@@ -43,6 +43,23 @@ ALLONX_QC_KEYS: Tuple[str, ...] = (
 )
 
 _BUSY_TEXT_VI = "Đang tính..."
+_QUIET_MARKUPS_KEYS = frozenset({"axis", "samples"})
+
+
+def _quiet_markups_display(node: Any, key: str) -> None:
+    """Hide overlapping 2D/3D text callouts on auxiliary markups nodes."""
+    if key not in _QUIET_MARKUPS_KEYS or node is None:
+        return
+    get_disp = getattr(node, "GetDisplayNode", None)
+    disp = get_disp() if callable(get_disp) else None
+    if disp is None:
+        return
+    if hasattr(disp, "SetTextScale") and callable(disp.SetTextScale):
+        disp.SetTextScale(0.0)
+    if hasattr(disp, "SetPropertiesLabelVisibility") and callable(disp.SetPropertiesLabelVisibility):
+        disp.SetPropertiesLabelVisibility(False)
+    if hasattr(disp, "SetPointLabelsVisibility") and callable(disp.SetPointLabelsVisibility):
+        disp.SetPointLabelsVisibility(False)
 
 _TOKEN_VI_MAP: Tuple[Tuple[str, str], ...] = (
     ("ivn_estimated_no_bsr_formula", "ước lượng ImplantVN"),
@@ -325,7 +342,13 @@ class MultiImplantPanel:
             box.noneEnabled = True
             box.setMRMLScene(slicer.mrmlScene)
             box.setCurrentNode(None)
-            box.connect("currentNodeChanged(vtkMRMLNode*)", self.invalidate)
+            if key in _QUIET_MARKUPS_KEYS:
+                box.connect(
+                    "currentNodeChanged(vtkMRMLNode*)",
+                    lambda selected=None, _k=key, _b=box: self._on_aux_node_changed(_k, selected, _b),
+                )
+            else:
+                box.connect("currentNodeChanged(vtkMRMLNode*)", self.invalidate)
             parent.addWidget(box)
             self.nodes[key] = box
 
@@ -793,8 +816,16 @@ class MultiImplantPanel:
                 self._observers.append((node, node.AddObserver(event, self.invalidate)))
         return node
 
+    def _on_aux_node_changed(self, key: str, selected: Any = None, box: Any = None) -> None:
+        node = selected if selected is not None else (
+            box.currentNode() if box is not None and callable(getattr(box, "currentNode", None)) else None
+        )
+        _quiet_markups_display(node, key)
+        self.invalidate()
+
     def _points(self, key, minimum):
         node = self._watch(self.nodes[key].currentNode())
+        _quiet_markups_display(node, key)
         points = points_from_markups_node(node, minimum=minimum)
         if len(points) != node.GetNumberOfControlPoints():
             raise ValueError("Còn mốc chưa đặt")

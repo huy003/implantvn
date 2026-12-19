@@ -486,3 +486,244 @@ def test_doctor_qa_progress_indicator_detects_multi_panel_and_avoids_false_freez
     )
     assert ev_silent.ui_freeze_alert is True
     assert fd.alerts[-1]["reason"] == "async_wait_unannounced"
+
+
+# ---------------------------------------------------------------------------
+# (d) Vision QA #222 follow-up: 5 live-GUI fixes
+# ---------------------------------------------------------------------------
+def test_chairside_open_drill_protocol_keeps_drill_box_expanded_in_full_mode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ImplantVNLib.ui import chairside_panel as cp
+
+    class _Box:
+        def __init__(self, collapsed: bool = True) -> None:
+            self.collapsed = collapsed
+            self.visible = False
+
+        def setVisible(self, flag: bool) -> None:
+            self.visible = bool(flag)
+
+    class _FocusTarget:
+        def __init__(self, parent: Any = None) -> None:
+            self._parent = parent
+            self.focused = False
+
+        def setFocus(self) -> None:
+            self.focused = True
+
+        def parentWidget(self) -> Any:
+            return self._parent
+
+    outer_scroll = NS(visible=True, ensureWidgetVisible=Mock(), parentWidget=lambda: None)
+    basic_scroll = NS(visible=False, ensureWidgetVisible=Mock(), parentWidget=lambda: None)
+    drill_box = _Box(collapsed=True)
+    drill_kit = _FocusTarget(parent=outer_scroll)
+    refresh_drill = Mock()
+
+    def _make_chair(*, advanced: bool) -> Any:
+        session = NS(
+            demo_bundle=object(),
+            current_step=7,
+            layers=NS(mode="clinician"),
+            gate=NS(is_intake_blocked=False),
+        )
+        guide = NS(
+            drill_box=drill_box,
+            drill_kit=drill_kit,
+            drill_panel=None,
+            _drill_available=lambda: True,
+            _refresh_drill=refresh_drill,
+        )
+        shell = NS(
+            _loading=False,
+            _closing=False,
+            _set_status=Mock(),
+            _on_select_step=lambda _i: None,
+            guide_export_panel=guide,
+        )
+        chair = object.__new__(cp.ChairsidePanel)
+        chair.session = session
+        chair.shell = shell
+        chair.page = 1
+        chair.tool = None
+        chair.advanced = NS(checked=advanced)
+        chair.quick_toggle = NS(setChecked=Mock())
+        chair._quick_box = drill_box  # simulate stale binding from prior Basic mode
+        chair.scroll = basic_scroll
+        chair.show_message = Mock()
+        chair.refresh = lambda: chair._close_quick() if advanced else None
+        return chair
+
+    pending_callbacks = []
+    monkeypatch.setitem(
+        sys.modules,
+        "qt",
+        NS(QTimer=NS(singleShot=lambda _ms, fn: pending_callbacks.append(fn))),
+    )
+
+    # Full 9-step mode: must NOT bind _quick_box, must stay expanded after refresh/_close_quick,
+    # and must scroll the visible outer scroll area instead of hidden Basic scroll.
+    chair_full = _make_chair(advanced=True)
+    assert chair_full.open_drill_protocol() is True
+    assert chair_full._quick_box is None
+    assert drill_box.collapsed is False
+    assert drill_box.visible is True
+    assert drill_kit.focused is True
+    for cb in pending_callbacks:
+        cb()
+    outer_scroll.ensureWidgetVisible.assert_called_once_with(drill_kit)
+    basic_scroll.ensureWidgetVisible.assert_not_called()
+
+    # Basic mode: still binds _quick_box so closing quick view collapses drill_box.
+    pending_callbacks.clear()
+    drill_box.collapsed = True
+    chair_basic = _make_chair(advanced=False)
+    chair_basic._quick_box = None
+    chair_basic.open_tool = lambda step: (
+        setattr(chair_basic, "tool", step),
+        setattr(chair_basic.session, "current_step", step),
+    )
+    chair_basic.refresh = Mock()
+    assert chair_basic.open_drill_protocol() is True
+    assert chair_basic._quick_box is drill_box
+    assert drill_box.collapsed is False
+    chair_basic._close_quick()
+    assert drill_box.collapsed is True
+    assert chair_basic._quick_box is None
+
+
+def test_guide_export_panel_layout_wrapping_none_display_and_escaped_ampersands() -> None:
+    src = (
+        ROOT / "slicer" / "ImplantVN" / "ImplantVNLib" / "ui" / "guide_export_panel.py"
+    ).read_text(encoding="utf-8")
+    tree = ast.parse(src)
+
+    # Verify WrapAllRows guard, noneDisplay, full-row draw button, stacked dx/dy/dz, and '&&' escaping.
+    assert 'combo.noneDisplay = "Chưa chọn (không dùng)"' in src
+    assert 'form.addRow(draw)' in src
+    assert 'form.addRow("", draw)' not in src
+    assert "directions.addRow(spin)" in src
+    assert "spin.setDecimals(6)" in src
+    assert src.count("setRowWrapPolicy(qt.QFormLayout.WrapAllRows)") >= 3
+
+    expected_escaped = (
+        "Hướng lắp máng && vùng lẹm (Undercut · NHÁP)",
+        "Kiểm hướng lắp && vùng lẹm",
+        "Kiểm tra sleeve offset && khe hở ống dẫn",
+        "Trình tự mũi khoan && Cữ 3D · NHÁP",
+    )
+    for literal in expected_escaped:
+        assert literal in src
+
+    # Ensure none of those 4 labels have an unescaped single '&'.
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            val = node.value
+            if any(tok in val for tok in ("Hướng lắp máng", "Kiểm hướng lắp", "Kiểm tra sleeve offset", "Trình tự mũi khoan")):
+                if "&" in val:
+                    assert re.search(r"(?<!&)&(?!&)", val) is None, f"Unescaped '&' in {val!r}"
+
+
+def test_prosthetic_panel_groupbox_title_is_short_with_wrapped_subtitle() -> None:
+    src = (
+        ROOT / "slicer" / "ImplantVN" / "ImplantVNLib" / "ui" / "prosthetic_panel.py"
+    ).read_text(encoding="utf-8")
+    assert 'qt.QGroupBox("Phục hình · NHÁP nghiên cứu")' in src
+    assert 'qt.QLabel("Margin → đáy mão → mão trên Ti-base + kênh vít")' in src
+    assert "subtitle.setWordWrap(True)" in src
+    assert len("Phục hình · NHÁP nghiên cứu") <= 32
+
+
+def test_multi_implant_quiets_auxiliary_markups_display_nodes_only() -> None:
+    from ImplantVNLib.ui import multi_implant_panel as multi_ui
+
+    def _make_node():
+        disp = NS(
+            SetTextScale=Mock(),
+            SetPropertiesLabelVisibility=Mock(),
+            SetPointLabelsVisibility=Mock(),
+        )
+        return NS(GetDisplayNode=lambda: disp), disp
+
+    for aux_key in ("axis", "samples"):
+        node, disp = _make_node()
+        multi_ui._quiet_markups_display(node, aux_key)
+        disp.SetTextScale.assert_called_once_with(0.0)
+        disp.SetPropertiesLabelVisibility.assert_called_once_with(False)
+        disp.SetPointLabelsVisibility.assert_called_once_with(False)
+
+    # Non-auxiliary markups stay untouched.
+    centers_node, centers_disp = _make_node()
+    multi_ui._quiet_markups_display(centers_node, "centers")
+    centers_disp.SetTextScale.assert_not_called()
+    centers_disp.SetPropertiesLabelVisibility.assert_not_called()
+    centers_disp.SetPointLabelsVisibility.assert_not_called()
+
+    # Missing display node / missing methods do not crash.
+    multi_ui._quiet_markups_display(NS(GetDisplayNode=lambda: None), "axis")
+    multi_ui._quiet_markups_display(NS(GetDisplayNode=lambda: NS()), "samples")
+
+    # _on_aux_node_changed silences selected node and invalidates panel state.
+    panel = _bare_multi_panel()
+    panel.invalidate = Mock()
+    aux_node, aux_disp = _make_node()
+    panel._on_aux_node_changed("samples", aux_node, None)
+    aux_disp.SetTextScale.assert_called_once_with(0.0)
+    aux_disp.SetPropertiesLabelVisibility.assert_called_once_with(False)
+    aux_disp.SetPointLabelsVisibility.assert_called_once_with(False)
+    panel.invalidate.assert_called_once_with()
+
+
+def test_main_shell_select_step_concise_status_and_load_demo_repaints(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ImplantVNLib.ui import main_shell as ms
+
+    raw_note = (
+        "Bước 7 đang khóa vì thiếu dữ liệu: Bước 7 (Ứng viên implant) còn thiếu: "
+        "không có file config/catalogs/real_catalog.local.json"
+    )
+    shell = object.__new__(ms.ImplantVNShellView)
+    shell._loading = False
+    shell._closing = False
+    shell._status_label = _FakeLabel()
+    shell.chairside = None
+    shell.decision_panel = NS(clear=Mock())
+    shell.session = NS(
+        demo_mode=True,
+        demo_scene=None,
+        layers=NS(mode="clinician"),
+        select_step=Mock(),
+        missing_note=lambda _idx: raw_note,
+    )
+    shell._step_open_or_explain = lambda _idx: True
+    shell._auto_adjust_bone_opacity_for_step = Mock()
+    shell.refresh = Mock()
+
+    shell._on_select_step(7)
+    status_text = shell._status_label.text
+    assert status_text.startswith("Đang mở Bước 7.")
+    assert "Bước 7 đang khóa" not in status_text
+    assert "config/catalogs/real_catalog.local.json" not in status_text
+    assert re.search(r"\bfile\s+file\b", status_text, re.IGNORECASE) is None
+    assert len(status_text) < 90
+
+    # _on_load_demo must repaint + processEvents right after "Đang nạp ca..." BEFORE demo_loader runs.
+    events = []
+    status_repaint = Mock(side_effect=lambda: events.append(("repaint", shell._status_label.text)))
+    shell._status_label.repaint = status_repaint
+    fake_qt = NS(QApplication=NS(processEvents=lambda: events.append(("processEvents", shell._status_label.text))))
+    monkeypatch.setattr(ms, "qt", fake_qt)
+    shell._demo_case_combo = NS(currentData="real_lower")
+    shell.demo_loader = lambda key: events.append(("demo_loader", key))
+    shell._before_case_change = Mock()
+    shell._bind_session_case = Mock()
+    shell._loaded_disclaimer = lambda: "DEMO"
+    shell.session.is_real_case = lambda: True
+
+    shell._on_load_demo()
+    assert events[0][0] == "repaint"
+    assert "Đang nạp ca REAL_LOWER" in events[0][1]
+    assert events[1][0] == "processEvents"
+    assert events[2] == ("demo_loader", "real_lower")

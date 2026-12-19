@@ -1416,6 +1416,14 @@ class ImplantVNShellView:
         if self.chairside is not None and self.session.demo_bundle is bundle:
             self.chairside.prepare_masks()
 
+    def _flush_ui_events(self) -> None:
+        if self._status_label is not None and callable(getattr(self._status_label, "repaint", None)):
+            self._status_label.repaint()
+        app = getattr(qt, "QApplication", None) if qt is not None else None
+        proc = getattr(app, "processEvents", None) if app is not None else None
+        if callable(proc):
+            proc()
+
     def _on_load_demo(self) -> None:
         if self._loading or self._closing or self.session.layers.mode != "clinician":
             return
@@ -1425,6 +1433,7 @@ class ImplantVNShellView:
         key = self._demo_case_combo.currentData
         self._loading = True
         self._set_status(f"Đang nạp ca {str(key).upper()} (~10-20 giây)...")
+        self._flush_ui_events()
         loaded = False
         try:
             self._before_case_change()
@@ -1585,7 +1594,10 @@ class ImplantVNShellView:
                 self._set_status(ACTOR_REQUIRED_MESSAGE_VI)
             else:
                 note = self.session.missing_note(step_idx) if self.session.demo_mode else None
-                self._set_status(f"Đang mở Bước {step_idx}." + (f" (xem tự do) {note}" if note else ""))
+                self._set_status(
+                    f"Đang mở Bước {step_idx}."
+                    + (" (xem tự do — thiếu dữ liệu; xem chi tiết bên dưới)" if note else "")
+                )
         except Exception as exc:  # noqa: BLE001
             self._set_status(f"BLOCKED: {exc}")
         self.refresh()

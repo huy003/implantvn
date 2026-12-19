@@ -401,8 +401,11 @@ class ProstheticPanel:
         return sp
 
     def _build(self) -> None:
-        box = qt.QGroupBox("Phục hình (NHÁP nghiên cứu): margin → đáy mão → mão trên Ti-base + kênh vít")
+        box = qt.QGroupBox("Phục hình · NHÁP nghiên cứu")
         lay = qt.QVBoxLayout(box)
+        subtitle = qt.QLabel("Margin → đáy mão → mão trên Ti-base + kênh vít")
+        subtitle.setWordWrap(True)
+        lay.addWidget(subtitle)
         banner = qt.QLabel(PROSTHETIC_LABELS_VI)
         banner.setWordWrap(True)
         banner.setStyleSheet(_WARN_STYLE)

@@ -283,12 +283,16 @@ class GuideExportPanel:
         note.setWordWrap(True)
         layout.addWidget(note)
         form = qt.QFormLayout()
+        if hasattr(form, "setRowWrapPolicy") and hasattr(qt, "QFormLayout") and hasattr(qt.QFormLayout, "WrapAllRows"):
+            form.setRowWrapPolicy(qt.QFormLayout.WrapAllRows)
         layout.addLayout(form)
 
         def picker(label: str, node_type: str, rows=form) -> Any:
             combo = slicer.qMRMLNodeComboBox()
             combo.nodeTypes = [node_type]
             combo.noneEnabled = True
+            if hasattr(combo, "noneDisplay"):
+                combo.noneDisplay = "Chưa chọn (không dùng)"
             combo.selectNodeUponCreation = False
             combo.addEnabled = False
             combo.removeEnabled = False
@@ -307,7 +311,7 @@ class GuideExportPanel:
         self.rim.connect("currentNodeChanged(vtkMRMLNode*)", place.setCurrentNode)
         draw = qt.QPushButton("Chấm đường viền trên IOS")
         draw.clicked.connect(self._draw_rim)
-        form.addRow("", draw)
+        form.addRow(draw)
         self.implant_axis = picker("Trục implant thủ công (platform đến chóp)", "vtkMRMLMarkupsLineNode")
         self.window = picker("Cửa sổ (đường qua tâm, kích thước preset BSR)", "vtkMRMLMarkupsLineNode")
 
@@ -334,16 +338,16 @@ class GuideExportPanel:
         form.addRow("Phía mở hốc", self.opening_side)
 
         self.insertion_box = ctk.ctkCollapsibleButton()
-        self.insertion_box.text = "Hướng lắp máng & vùng lẹm (Undercut · NHÁP)"
+        self.insertion_box.text = "Hướng lắp máng && vùng lẹm (Undercut · NHÁP)"
         layout.addWidget(self.insertion_box)
         directions = qt.QFormLayout(self.insertion_box)
-        directions.setRowWrapPolicy(qt.QFormLayout.WrapAllRows)
+        if hasattr(directions, "setRowWrapPolicy") and hasattr(qt, "QFormLayout") and hasattr(qt.QFormLayout, "WrapAllRows"):
+            directions.setRowWrapPolicy(qt.QFormLayout.WrapAllRows)
         self.insertion_mode = qt.QComboBox()
         self.insertion_mode.addItems(["Tự động theo trục implant", "Theo đường tham chiếu", "Tùy chỉnh vector LPS"])
         directions.addRow("Hướng từ miệng vào mô", self.insertion_mode)
         self.direction = picker("Đường tham chiếu", "vtkMRMLMarkupsLineNode", directions)
         self.direction_spins = (qt.QDoubleSpinBox(), qt.QDoubleSpinBox(), qt.QDoubleSpinBox())
-        components = qt.QHBoxLayout()
         for name, spin in zip(("dx", "dy", "dz"), self.direction_spins):
             spin.setPrefix(name + " ")
             spin.setDecimals(6)
@@ -351,9 +355,8 @@ class GuideExportPanel:
             spin.setToolTip("Nhập thành phần từ −1000 đến 1000, không gồm hai đầu. Có thể thu nhỏ cả vector.")
             spin.setSingleStep(.01)
             spin.connect("valueChanged(double)", self._input_changed)
-            components.addWidget(spin)
-        directions.addRow(components)
-        self.insertion_button = qt.QPushButton("Kiểm hướng lắp & vùng lẹm")
+            directions.addRow(spin)
+        self.insertion_button = qt.QPushButton("Kiểm hướng lắp && vùng lẹm")
         self.insertion_button.clicked.connect(self._check_insertion)
         directions.addRow(self.insertion_button)
         self.insertion_status = qt.QLabel()
@@ -364,7 +367,7 @@ class GuideExportPanel:
         self.undercut_heatmap_check.setChecked(True)
         self.undercut_heatmap_check.connect("toggled(bool)", self._sync_undercut_heatmap)
         directions.addRow(self.undercut_heatmap_check)
-        self.sleeve_check_button = qt.QPushButton("Kiểm tra sleeve offset & khe hở ống dẫn")
+        self.sleeve_check_button = qt.QPushButton("Kiểm tra sleeve offset && khe hở ống dẫn")
         self.sleeve_check_button.clicked.connect(self._on_check_sleeve_offset)
         directions.addRow(self.sleeve_check_button)
         self.sleeve_check_status = qt.QLabel()
@@ -383,7 +386,7 @@ class GuideExportPanel:
         layout.addWidget(self.drill_status)
 
         self.drill_box = ctk.ctkCollapsibleButton()
-        self.drill_box.text = "Trình tự mũi khoan & Cữ 3D · NHÁP"
+        self.drill_box.text = "Trình tự mũi khoan && Cữ 3D · NHÁP"
         self.drill_box.collapsed = True
         layout.addWidget(self.drill_box)
         drill_layout = qt.QVBoxLayout(self.drill_box)
