@@ -1581,6 +1581,13 @@ class _InSlicerDoctorQARunner:
             )
         if getattr(reg, "auto_busy", False):
             raise TimeoutError(f"{key}: auto-registration still busy before _drag_pose")
+        checks["loaded_and_registered"] = bool(
+            getattr(shell.session.demo_bundle, "case_key", None) == key
+            and reg.last_proposal is not None
+            and reg.last_proposal.status == "ESTIMATED"
+            and reg._model is not None
+            and reg._model.GetParentTransformNode() is not None
+        )
         if not checks["loaded_and_registered"]:
             reg_status_txt = self.auditor.sanitize_text(str(_qt_attr_value(getattr(reg, "_status", None), "text", "") or "")[:180])
             raise AssertionError(
@@ -1798,14 +1805,16 @@ class _InSlicerDoctorQARunner:
                 self._capture("07_persona_a_real_lower_step7_multi_papilla_bridge_qc.png")
             finally:
                 scene = self.slicer.mrmlScene
-                for node in temp_nodes:
-                    if scene.IsNodePresent(node):
-                        scene.RemoveNode(node)
-                clear_rows = getattr(mp, "_clear_rows", None)
-                if callable(clear_rows):
-                    clear_rows()
-                if getattr(shell.session, "multi_implant_drafts", ()):
-                    shell.session.multi_implant_drafts = ()
+                try:
+                    clear_rows = getattr(mp, "_clear_rows", None)
+                    if callable(clear_rows):
+                        clear_rows()
+                finally:
+                    if getattr(shell.session, "multi_implant_drafts", ()):
+                        shell.session.multi_implant_drafts = ()
+                    for node in temp_nodes:
+                        if scene.IsNodePresent(node):
+                            scene.RemoveNode(node)
                 ie.multi_box.collapsed = True
                 _pump(self.slicer, cycles=2)
                 ie.editor.set_platform(saved_pose.platform_lps)
@@ -1873,8 +1882,10 @@ class _InSlicerDoctorQARunner:
         )
         if not checks["guide_preview_visible"]:
             g_status_txt = self.auditor.sanitize_text(str(_qt_attr_value(getattr(guide, "status", None), "text", "") or "")[:180])
+            ins_status_txt = self.auditor.sanitize_text(str(_qt_attr_value(getattr(guide, "insertion_status", None), "text", "") or "")[:180])
+            detail = g_status_txt or ins_status_txt
             if len(self.error_counters["sanitized_error_samples"]) < 12:
-                self.error_counters["sanitized_error_samples"].append(f"{key}:guide_preview_hidden:{g_status_txt}")
+                self.error_counters["sanitized_error_samples"].append(f"{key}:guide_preview_hidden:{detail}")
         layout_target = "OneUp3D" if key == "real_lower" else "Conventional"
         if layout_target in chrome.topbar.layout_buttons:
             chrome.topbar.layout_buttons[layout_target].click()

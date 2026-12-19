@@ -1226,7 +1226,8 @@ class RegistrationPanel:
             return
         status = getattr(self, "_status", None)
         if status is not None and hasattr(status, "setText"):
-            cur = str(getattr(status, "text", "") or "")
+            raw_text = getattr(status, "text", "")
+            cur = str((raw_text() if callable(raw_text) else raw_text) or "")
             if cur == _AUTO_BUSY_STATUS or cur.startswith("Đang ghép tự động"):
                 status.setText("Đề xuất ghép tự động trước đã bị hủy do thay đổi ngữ cảnh.")
 
@@ -1287,7 +1288,9 @@ class RegistrationPanel:
                 self._mesh.blockSignals(False)
                 self._select_mesh_impl(idx + 1, actor)  # tạo transform node + danh sách mốc
                 if self._model is None:
-                    raise reg.RegistrationError("Không chọn được lưới IOS: " + str(self._status.text))
+                    raw_status = getattr(self._status, "text", "")
+                    status_msg = str((raw_status() if callable(raw_status) else raw_status) or "")
+                    raise reg.RegistrationError("Không chọn được lưới IOS: " + status_msg)
 
             self._timer.stop()
             self._invalidate(actor, user_edit=False)

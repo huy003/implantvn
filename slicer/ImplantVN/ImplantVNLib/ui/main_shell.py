@@ -682,6 +682,8 @@ class ImplantVNShellView:
         self._tabs.addTab(audit_tab, "Kiểm định / Audit")
         def _on_tab_changed(_i: int) -> None:
             self._refresh_audit_text()
+            if getattr(self, "_closing", False):
+                return
             cs = getattr(self, "chairside", None)
             if cs is not None and callable(getattr(cs, "reset_scroll", None)):
                 cs.reset_scroll()

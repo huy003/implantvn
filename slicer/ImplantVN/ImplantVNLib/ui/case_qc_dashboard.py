@@ -2405,7 +2405,18 @@ class StudioCaseQcDashboard:
                 scroll.setFrameShape(q.QFrame.NoFrame)
             if hasattr(scroll, "setMinimumHeight") and callable(scroll.setMinimumHeight):
                 scroll.setMinimumHeight(0)
+            if hasattr(scroll, "setStyleSheet") and callable(scroll.setStyleSheet):
+                scroll.setStyleSheet(
+                    "QScrollArea#dibixQcCardsScroll, "
+                    "QScrollArea#dibixQcCardsScroll > QWidget, "
+                    "QScrollArea#dibixQcCardsScroll > QWidget > QWidget "
+                    "{ background: transparent; border: none; }"
+                )
             cards_container = q.QWidget()
+            if hasattr(cards_container, "setObjectName") and callable(cards_container.setObjectName):
+                cards_container.setObjectName("dibixQcCardsContainer")
+            if hasattr(cards_container, "setAutoFillBackground") and callable(cards_container.setAutoFillBackground):
+                cards_container.setAutoFillBackground(False)
             cards_layout = q.QVBoxLayout(cards_container)
             cards_layout.setContentsMargins(0, 0, 0, 0)
             cards_layout.setSpacing(4)

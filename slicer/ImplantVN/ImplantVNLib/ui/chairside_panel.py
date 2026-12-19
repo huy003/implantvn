@@ -733,11 +733,16 @@ class ChairsidePanel:
 
     def reset_scroll(self):
         scroll = getattr(self, "scroll", None)
-        bar_fn = getattr(scroll, "verticalScrollBar", None) if scroll is not None else None
-        bar = bar_fn() if callable(bar_fn) else None
-        set_val = getattr(bar, "setValue", None) if bar is not None else None
-        if callable(set_val):
-            set_val(0)
+        if scroll is None:
+            return
+        try:
+            bar_fn = getattr(scroll, "verticalScrollBar", None)
+            bar = bar_fn() if callable(bar_fn) else None
+            set_val = getattr(bar, "setValue", None) if bar is not None else None
+            if callable(set_val):
+                set_val(0)
+        except (RuntimeError, ValueError) as exc:
+            _LOGGER.debug("ChairsidePanel.reset_scroll skipped (%s)", type(exc).__name__)
 
     def _toggle(self, checked):
         self._close_quick()

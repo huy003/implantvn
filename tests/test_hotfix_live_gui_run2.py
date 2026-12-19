@@ -275,15 +275,17 @@ def test_doctor_qa_e2e_multi_cleanup_and_pre_drag_registration_guards() -> None:
     source = (SCRIPTS_DIR / "doctor_qa_e2e.py").read_text(encoding="utf-8")
     tree = ast.parse(source)
 
-    # Confirm multi_implant finally clears rows & session.multi_implant_drafts before collapsing.
+    # Confirm multi_implant finally detaches observers before removing temp nodes and clears drafts before guide_preview.
     assert 'getattr(mp, "_clear_rows", None)' in source
     assert "shell.session.multi_implant_drafts = ()" in source
+    assert source.index("clear_rows()") < source.index("scene.RemoveNode(node)")
     assert source.index("multi_implant_drafts = ()") < source.index("guide_preview")
 
-    # Confirm pre-_drag_pose guard fails closed before reading IOS vertices.
+    # Confirm pre-_drag_pose guard fails closed before reading IOS vertices and falls back to insertion_status.
     assert "auto-registration still busy before _drag_pose" in source
     assert "registration missing/unapplied before _drag_pose" in source
     assert source.index("registration missing/unapplied before _drag_pose") < source.index("_drag_pose(shell, reg._model)")
+    assert "detail = g_status_txt or ins_status_txt" in source
 
     # Confirm every wait_auto call passes explicit timeout_s.
     wait_calls = [
@@ -409,10 +411,18 @@ def test_qc_dashboard_caps_height_scrolls_and_deduplicates_pathway_label() -> No
             self.resizable = None
             self.frame_shape = None
             self.inner_widget = None
+            self.stylesheet = ""
+            self.auto_fill = None
             self.clicked = _Sig()
 
         def setObjectName(self, name: str) -> None:
             self.object_name = name
+
+        def setStyleSheet(self, qss: str) -> None:
+            self.stylesheet = qss
+
+        def setAutoFillBackground(self, flag: bool) -> None:
+            self.auto_fill = bool(flag)
 
         def setMaximumHeight(self, h: int) -> None:
             self.max_height = h
@@ -473,6 +483,9 @@ def test_qc_dashboard_caps_height_scrolls_and_deduplicates_pathway_label() -> No
     assert dash.cards_scroll.frame_shape == 0
     assert dash.cards_scroll.min_height == 0
     assert dash.cards_scroll.inner_widget is not None
+    assert "background: transparent" in dash.cards_scroll.stylesheet
+    assert dash.cards_scroll.inner_widget.object_name == "dibixQcCardsContainer"
+    assert dash.cards_scroll.inner_widget.auto_fill is False
 
     # Deduplicate when case_label already ends with " · <pathway_label_vi>"
     import dataclasses
@@ -524,13 +537,20 @@ def test_chairside_and_main_shell_reset_scroll_on_step_and_tab_switch() -> None:
     assert bar.value == 0
     assert panel.tool is None
 
-    # Safe no-op when scroll area is absent.
+    # Safe no-op when scroll area is absent or already destroyed in PythonQt.
     panel.scroll = None
     panel.reset_scroll()
 
-    # Confirm main_shell connects _tabs.currentChanged to reset chairside scroll.
+    def _destroyed_bar():
+        raise ValueError("Trying to call verticalScrollBar on a destroyed QScrollArea")
+
+    panel.scroll = NS(verticalScrollBar=_destroyed_bar)
+    panel.reset_scroll()
+
+    # Confirm main_shell connects _tabs.currentChanged to reset chairside scroll and guards _closing.
     ms_src = (EXTENSION_DIR / "ImplantVNLib" / "ui" / "main_shell.py").read_text(encoding="utf-8")
     assert "def _on_tab_changed" in ms_src
+    assert 'if getattr(self, "_closing", False):' in ms_src
     assert 'callable(getattr(cs, "reset_scroll", None))' in ms_src
     assert "cs.reset_scroll()" in ms_src
     assert "self._tabs.currentChanged.connect(_on_tab_changed)" in ms_src
@@ -625,6 +645,7 @@ def test_guide_export_panel_placeholders_populated_without_prefilling_blanks(mon
         assert panel.fields["channel"][0].placeholder == "Mặc định nháp: 3.0 mm"
         assert panel.fields["height"][0].placeholder == "Mặc định nháp: 8.0 mm"
         assert panel.fields["offset"][0].placeholder == "Tự động (mô mềm + 0.5 mm)"
+        assert panel.fields["eps"][0].placeholder == "Gợi ý BSR: 0.001 mm (trống: 0.05 mm)"
         assert panel.fields["eps"][0].text == "0.001"
 
         auditor = PhiF06UiAuditor()

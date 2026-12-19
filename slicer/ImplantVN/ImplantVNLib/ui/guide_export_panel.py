@@ -333,7 +333,7 @@ class GuideExportPanel:
             "offset": f"Tự động (mô mềm + {site_defaults.sleeve_occlusal_gap_mm:.1f} mm)",
             "shoulder": f"Mặc định nháp: {site_defaults.seat_shoulder_mm:.1f} mm",
             "undercut": "Mặc định nháp: 0.5",
-            "eps": "Mặc định nháp: 0.001 mm",
+            "eps": "Gợi ý BSR: 0.001 mm (trống: 0.05 mm)",
             "spacing": f"Mặc định nháp: 0.23 mm (xem trước {PREVIEW_SPACING_MM:g} mm)",
         }
         self.fields = {}
