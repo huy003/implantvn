@@ -186,7 +186,11 @@ NATIVE_KERNELS: Tuple[KernelSpec, ...] = (
         macos_filename="libivn_bvh.dylib",
         linux_filename="libivn_bvh.so",
         env_var="IVN_BVH_LIB",
-        exported_symbols=("ivn_bvh_batch_unsigned_distance",),
+        exported_symbols=(
+            "ivn_bvh_batch_unsigned_distance",
+            "ivn_bvh_winding_numbers",
+            "ivn_bvh_batch_ray_first_hit",
+        ),
         strict_warnings=False,
     ),
     KernelSpec(

@@ -1,19 +1,27 @@
-// Zero-dependency C++17 exact Euclidean point-to-triangle unsigned distance kernel
-// using a deterministic median-split AABB BVH (LEAF_SIZE = 4).
+// Zero-dependency C++17 exact AABB-BVH & winding-number kernels:
+//   - ivn_bvh_batch_unsigned_distance: exact Euclidean point-to-triangle unsigned distance
+//     using a deterministic median-split AABB BVH (LEAF_SIZE = 4).
+//   - ivn_bvh_winding_numbers: exact Van Oosterom-Strackee generalized winding numbers
+//     with Neumaier compensated summation (zero approximation).
+//   - ivn_bvh_batch_ray_first_hit: exact Moller-Trumbore first-hit raycast matching
+//     ivn/guide_body.py:first_hits with conservatively padded AABB-BVH traversal.
 //
 // Reference:
 //   - Ericson, "Real-Time Collision Detection", Section 5.1.5 (Voronoi regions).
+//   - Van Oosterom & Strackee (1983), IEEE Trans. Biomed. Eng. (solid angle formula).
+//   - Moller & Trumbore (1997), J. Graphics Tools (ray-triangle intersection).
+//   - Ize (2013), JCGT "Robust BVH Ray Traversal" (conservative slab rounding).
 //   - ImplantVN OSS reference: DentCraft/crates/dentcraft-mesh/src/bvh.rs (median split, LEAF_SIZE=4).
 //   - ImplantVN degenerate/collinear roundoff scaling: ivn/mesh_offset.py (_CROSS_ROUNDOFF).
 //
-// Error codes returned by ivn_bvh_batch_unsigned_distance:
+// Error codes returned by exported kernels:
 //   0: success
 //   1: null pointer for required buffer
 //   2: invalid array count or negative n_threads
-//   3: non-finite or non-positive max_dist
+//   3: invalid scalar parameter (non-finite/non-positive max_dist or t_min/reach)
 //   4: non-finite vertex coordinate
-//   5: out-of-range face index
-//   6: non-finite query coordinate
+//   5: out-of-range face, own_vertex, or own_face index
+//   6: non-finite query, origin, or direction coordinate
 //   7: input size exceeds index capacity
 //   8: internal failure (e.g. out of memory)
 
@@ -54,6 +62,16 @@ constexpr int kMaxStackDepth = 128;
 constexpr double kSafeMinCoord = 1e-60;
 constexpr double kSafeMaxCoord = 1e60;
 constexpr double kMinSqSafeEdge2 = 1e-120;
+constexpr double kTwoPi = 2.0 * 3.141592653589793238462643383279502884;
+constexpr double kRayDetTol = 1e-14;
+constexpr double kRayBaryTol = 1e-9;
+constexpr double kRayBoxPadRel = 4e-9;
+constexpr double kRayCoordPadFactor = 128.0 * kEps;
+constexpr double kRaySlabPadLo = 1.0 - 16.0 * kEps;
+constexpr double kRaySlabPadHi = 1.0 + 16.0 * kEps;
+constexpr uint64_t kWindingParallelMinWork = 65536ULL;
+constexpr int64_t kRayParallelMinQueries = 256;
+constexpr int kMaxRayCands = 32;
 
 static_assert(kLeafSize >= 2, "kLeafSize must be >= 2 for strict median halving");
 // With mid = start + count / 2 and kMaxFaces = 2^30, max depth is <= 28 (stack <= 29).
@@ -938,12 +956,32 @@ inline void pad_bound(double& lo, double& hi) noexcept {
     }
 }
 
-void build_bvh(
+inline void pad_bound_ray(double& lo, double& hi, double base_pad) noexcept {
+    const double scale = std::max(std::abs(lo), std::abs(hi));
+    const double half_span = 0.5 * hi - 0.5 * lo;
+    const double span_pad = std::isfinite(half_span) && half_span > 0.0
+        ? (2.0 * kRayBoxPadRel * half_span)
+        : 0.0;
+    const double coord_pad = scale * kRayCoordPadFactor;
+    double pad = std::max(base_pad, std::max(span_pad, coord_pad));
+    if (!std::isfinite(pad)) {
+        pad = std::isfinite(span_pad) ? std::max(span_pad, coord_pad) : coord_pad;
+    }
+    if (std::isfinite(pad) && pad > 0.0) {
+        const double plo = lo - pad;
+        const double phi = hi + pad;
+        if (std::isfinite(plo)) lo = plo;
+        if (std::isfinite(phi)) hi = phi;
+    }
+}
+
+void build_bvh_nodes_and_order(
     const double* vertices,
     const int64_t* faces,
     uint32_t n_faces,
+    bool pad_for_rays,
     std::vector<BvhNode>& nodes,
-    std::vector<Tri>& tris
+    std::vector<uint32_t>& order
 ) {
     struct FaceBox {
         double min_x, min_y, min_z;
@@ -952,7 +990,9 @@ void build_bvh(
     };
 
     std::vector<FaceBox> boxes(n_faces);
-    std::vector<uint32_t> order(n_faces);
+    order.resize(n_faces);
+    double g_min_x = 0.0, g_min_y = 0.0, g_min_z = 0.0;
+    double g_max_x = 0.0, g_max_y = 0.0, g_max_z = 0.0;
     for (uint32_t i = 0; i < n_faces; ++i) {
         const int64_t f0 = faces[static_cast<size_t>(i) * 3 + 0];
         const int64_t f1 = faces[static_cast<size_t>(i) * 3 + 1];
@@ -982,6 +1022,28 @@ void build_bvh(
         b.cz = safe_midpoint(b.min_z, b.max_z);
         boxes[i] = b;
         order[i] = i;
+        if (i == 0) {
+            g_min_x = b.min_x; g_min_y = b.min_y; g_min_z = b.min_z;
+            g_max_x = b.max_x; g_max_y = b.max_y; g_max_z = b.max_z;
+        } else {
+            g_min_x = std::min(g_min_x, b.min_x);
+            g_min_y = std::min(g_min_y, b.min_y);
+            g_min_z = std::min(g_min_z, b.min_z);
+            g_max_x = std::max(g_max_x, b.max_x);
+            g_max_y = std::max(g_max_y, b.max_y);
+            g_max_z = std::max(g_max_z, b.max_z);
+        }
+    }
+
+    double ray_base_pad = 0.0;
+    if (pad_for_rays) {
+        const double dx = g_max_x - g_min_x;
+        const double dy = g_max_y - g_min_y;
+        const double dz = g_max_z - g_min_z;
+        const double diag = safe_vec_norm(dx, dy, dz);
+        if (std::isfinite(diag)) {
+            ray_base_pad = kRayBoxPadRel * std::max(diag, 1.0);
+        }
     }
 
     nodes.clear();
@@ -1028,9 +1090,15 @@ void build_bvh(
             cmax_z = std::max(cmax_z, b.cz);
         }
 
-        pad_bound(min_x, max_x);
-        pad_bound(min_y, max_y);
-        pad_bound(min_z, max_z);
+        if (pad_for_rays) {
+            pad_bound_ray(min_x, max_x, ray_base_pad);
+            pad_bound_ray(min_y, max_y, ray_base_pad);
+            pad_bound_ray(min_z, max_z, ray_base_pad);
+        } else {
+            pad_bound(min_x, max_x);
+            pad_bound(min_y, max_y);
+            pad_bound(min_z, max_z);
+        }
 
         BvhNode& node = nodes[task.node_idx];
         node.min_x = min_x;
@@ -1088,6 +1156,17 @@ void build_bvh(
         stack.push_back(BuildTask{left_idx + 1, mid, task.end});
         stack.push_back(BuildTask{left_idx, task.start, mid});
     }
+}
+
+void build_bvh(
+    const double* vertices,
+    const int64_t* faces,
+    uint32_t n_faces,
+    std::vector<BvhNode>& nodes,
+    std::vector<Tri>& tris
+) {
+    std::vector<uint32_t> order;
+    build_bvh_nodes_and_order(vertices, faces, n_faces, false, nodes, order);
 
     // Store triangles contiguously in leaf order for cache-friendly traversal.
     tris.resize(n_faces);
@@ -1254,6 +1333,568 @@ void query_range_safe(
     }
 }
 
+struct WindingTri {
+    double ax, ay, az;
+    double bx, by, bz;
+    double cx, cy, cz;
+    double fnx, fny, fnz;
+};
+
+struct RayTri {
+    double ax, ay, az;
+    double e1x, e1y, e1z;
+    double e2x, e2y, e2z;
+    double fn_ux, fn_uy, fn_uz;
+    int64_t f0, f1, f2;
+    uint32_t orig_face;
+    uint32_t pad0;
+};
+
+struct RayHitCand {
+    double tt;
+    double cos_val;
+    int64_t face;
+};
+
+inline void neumaier_add(double& sum, double& comp, double val) noexcept {
+    const double t = sum + val;
+    if (std::abs(sum) >= std::abs(val)) {
+        comp += (sum - t) + val;
+    } else {
+        comp += (val - t) + sum;
+    }
+    sum = t;
+}
+
+inline double solid_angle_face_safe(
+    double px, double py, double pz,
+    const WindingTri& tri
+) noexcept {
+    const double raw_ax = tri.ax - px;
+    const double raw_ay = tri.ay - py;
+    const double raw_az = tri.az - pz;
+    const double raw_bx = tri.bx - px;
+    const double raw_by = tri.by - py;
+    const double raw_bz = tri.bz - pz;
+    const double raw_cx = tri.cx - px;
+    const double raw_cy = tri.cy - py;
+    const double raw_cz = tri.cz - pz;
+
+    double m = std::max(std::abs(raw_ax), std::max(std::abs(raw_ay), std::abs(raw_az)));
+    m = std::max(m, std::max(std::abs(raw_bx), std::max(std::abs(raw_by), std::abs(raw_bz))));
+    m = std::max(m, std::max(std::abs(raw_cx), std::max(std::abs(raw_cy), std::abs(raw_cz))));
+    if (!(m > 0.0)) {
+        return 0.0;
+    }
+
+    const int e_v = std::isfinite(m) ? -std::ilogb(m) : -1020;
+    const double ax = std::scalbn(raw_ax, e_v);
+    const double ay = std::scalbn(raw_ay, e_v);
+    const double az = std::scalbn(raw_az, e_v);
+    const double bx = std::scalbn(raw_bx, e_v);
+    const double by = std::scalbn(raw_by, e_v);
+    const double bz = std::scalbn(raw_bz, e_v);
+    const double cx = std::scalbn(raw_cx, e_v);
+    const double cy = std::scalbn(raw_cy, e_v);
+    const double cz = std::scalbn(raw_cz, e_v);
+
+    const double la = safe_vec_norm(ax, ay, az);
+    const double lb = safe_vec_norm(bx, by, bz);
+    const double lc = safe_vec_norm(cx, cy, cz);
+    if (!(la > 0.0) || !(lb > 0.0) || !(lc > 0.0)) {
+        return 0.0;
+    }
+    const double den = la * lb * lc +
+                       dot3(ax, ay, az, bx, by, bz) * lc +
+                       dot3(bx, by, bz, cx, cy, cz) * la +
+                       dot3(cx, cy, cz, ax, ay, az) * lb;
+
+    double raw_e1x = tri.bx - tri.ax;
+    double raw_e1y = tri.by - tri.ay;
+    double raw_e1z = tri.bz - tri.az;
+    double raw_e2x = tri.cx - tri.ax;
+    double raw_e2y = tri.cy - tri.ay;
+    double raw_e2z = tri.cz - tri.az;
+    int e_pre = 0;
+    if (!std::isfinite(raw_e1x) || !std::isfinite(raw_e1y) || !std::isfinite(raw_e1z) ||
+        !std::isfinite(raw_e2x) || !std::isfinite(raw_e2y) || !std::isfinite(raw_e2z)) {
+        e_pre = -1;
+        raw_e1x = std::scalbn(tri.bx, -1) - std::scalbn(tri.ax, -1);
+        raw_e1y = std::scalbn(tri.by, -1) - std::scalbn(tri.ay, -1);
+        raw_e1z = std::scalbn(tri.bz, -1) - std::scalbn(tri.az, -1);
+        raw_e2x = std::scalbn(tri.cx, -1) - std::scalbn(tri.ax, -1);
+        raw_e2y = std::scalbn(tri.cy, -1) - std::scalbn(tri.ay, -1);
+        raw_e2z = std::scalbn(tri.cz, -1) - std::scalbn(tri.az, -1);
+    }
+    const double m1 = std::max(std::abs(raw_e1x), std::max(std::abs(raw_e1y), std::abs(raw_e1z)));
+    const double m2 = std::max(std::abs(raw_e2x), std::max(std::abs(raw_e2y), std::abs(raw_e2z)));
+    if (!(m1 > 0.0) || !(m2 > 0.0)) {
+        return std::atan2(0.0, den);
+    }
+    const int e1s = std::isfinite(m1) ? -std::ilogb(m1) : -1020;
+    const int e2s = std::isfinite(m2) ? -std::ilogb(m2) : -1020;
+    const double e1x = std::scalbn(raw_e1x, e1s);
+    const double e1y = std::scalbn(raw_e1y, e1s);
+    const double e1z = std::scalbn(raw_e1z, e1s);
+    const double e2x = std::scalbn(raw_e2x, e2s);
+    const double e2y = std::scalbn(raw_e2y, e2s);
+    const double e2z = std::scalbn(raw_e2z, e2s);
+    const double fnx = e1y * e2z - e1z * e2y;
+    const double fny = e1z * e2x - e1x * e2z;
+    const double fnz = e1x * e2y - e1y * e2x;
+    const double num_s = dot3(ax, ay, az, fnx, fny, fnz);
+    const int shift = 2 * (e_v - e_pre) - e1s - e2s;
+    const double num = std::scalbn(num_s, shift);
+    return std::atan2(num, den);
+}
+
+inline double solid_angle_face_fast(
+    double px, double py, double pz,
+    const WindingTri& tri
+) noexcept {
+    const double ax = tri.ax - px;
+    const double ay = tri.ay - py;
+    const double az = tri.az - pz;
+    const double bx = tri.bx - px;
+    const double by = tri.by - py;
+    const double bz = tri.bz - pz;
+    const double cx = tri.cx - px;
+    const double cy = tri.cy - py;
+    const double cz = tri.cz - pz;
+    const double la = std::sqrt(ax * ax + ay * ay + az * az);
+    const double lb = std::sqrt(bx * bx + by * by + bz * bz);
+    const double lc = std::sqrt(cx * cx + cy * cy + cz * cz);
+    if (!(la > 0.0) || !(lb > 0.0) || !(lc > 0.0)) {
+        return 0.0;
+    }
+    const double ab = ax * bx + ay * by + az * bz;
+    const double bc = bx * cx + by * cy + bz * cz;
+    const double ca = cx * ax + cy * ay + cz * az;
+    const double num = ax * tri.fnx + ay * tri.fny + az * tri.fnz;
+    const double den = la * lb * lc + ab * lc + bc * la + ca * lb;
+    return std::atan2(num, den);
+}
+
+void winding_range(
+    const WindingTri* tris,
+    size_t n_faces,
+    const double* queries,
+    int64_t q_begin,
+    int64_t q_end,
+    bool fast_safe,
+    double* out_winding
+) noexcept {
+    if (!fast_safe) {
+        for (int64_t q = q_begin; q < q_end; ++q) {
+            const size_t base = static_cast<size_t>(q) * 3;
+            const double px = queries[base + 0];
+            const double py = queries[base + 1];
+            const double pz = queries[base + 2];
+            double sum = 0.0;
+            double comp = 0.0;
+            for (size_t fi = 0; fi < n_faces; ++fi) {
+                neumaier_add(sum, comp, solid_angle_face_safe(px, py, pz, tris[fi]));
+            }
+            out_winding[q] = (sum + comp) / kTwoPi;
+        }
+        return;
+    }
+
+    int64_t q = q_begin;
+    for (; q + 3 < q_end; q += 4) {
+        const size_t b0 = static_cast<size_t>(q + 0) * 3;
+        const size_t b1 = static_cast<size_t>(q + 1) * 3;
+        const size_t b2 = static_cast<size_t>(q + 2) * 3;
+        const size_t b3 = static_cast<size_t>(q + 3) * 3;
+        const double p0x = queries[b0 + 0], p0y = queries[b0 + 1], p0z = queries[b0 + 2];
+        const double p1x = queries[b1 + 0], p1y = queries[b1 + 1], p1z = queries[b1 + 2];
+        const double p2x = queries[b2 + 0], p2y = queries[b2 + 1], p2z = queries[b2 + 2];
+        const double p3x = queries[b3 + 0], p3y = queries[b3 + 1], p3z = queries[b3 + 2];
+
+        double s0 = 0.0, c0 = 0.0;
+        double s1 = 0.0, c1 = 0.0;
+        double s2 = 0.0, c2 = 0.0;
+        double s3 = 0.0, c3 = 0.0;
+        for (size_t fi = 0; fi < n_faces; ++fi) {
+            const WindingTri& tri = tris[fi];
+            neumaier_add(s0, c0, solid_angle_face_fast(p0x, p0y, p0z, tri));
+            neumaier_add(s1, c1, solid_angle_face_fast(p1x, p1y, p1z, tri));
+            neumaier_add(s2, c2, solid_angle_face_fast(p2x, p2y, p2z, tri));
+            neumaier_add(s3, c3, solid_angle_face_fast(p3x, p3y, p3z, tri));
+        }
+        out_winding[q + 0] = (s0 + c0) / kTwoPi;
+        out_winding[q + 1] = (s1 + c1) / kTwoPi;
+        out_winding[q + 2] = (s2 + c2) / kTwoPi;
+        out_winding[q + 3] = (s3 + c3) / kTwoPi;
+    }
+
+    for (; q < q_end; ++q) {
+        const size_t base = static_cast<size_t>(q) * 3;
+        const double px = queries[base + 0];
+        const double py = queries[base + 1];
+        const double pz = queries[base + 2];
+        double sum = 0.0;
+        double comp = 0.0;
+        for (size_t fi = 0; fi < n_faces; ++fi) {
+            neumaier_add(sum, comp, solid_angle_face_fast(px, py, pz, tris[fi]));
+        }
+        out_winding[q] = (sum + comp) / kTwoPi;
+    }
+}
+
+inline bool slab_update(
+    double bmin,
+    double bmax,
+    double orig,
+    double dir,
+    double inv_dir,
+    bool finite_inv,
+    double& tmin,
+    double& tmax
+) noexcept {
+    if (finite_inv) {
+        const double t1 = (bmin - orig) * inv_dir;
+        const double t2 = (bmax - orig) * inv_dir;
+        if (std::isnan(t1) || std::isnan(t2)) {
+            return true;
+        }
+        const double smin = std::min(t1, t2);
+        const double smax = std::max(t1, t2);
+        if (smin > tmin) tmin = smin;
+        if (smax < tmax) tmax = smax;
+        return true;
+    }
+    if (!(std::abs(dir) > 0.0)) {
+        return !(orig < bmin || orig > bmax);
+    }
+    const double t1 = (bmin - orig) / dir;
+    const double t2 = (bmax - orig) / dir;
+    if (std::isnan(t1) || std::isnan(t2)) {
+        return true;
+    }
+    const double smin = std::min(t1, t2);
+    const double smax = std::max(t1, t2);
+    if (smin > tmin) tmin = smin;
+    if (smax < tmax) tmax = smax;
+    return true;
+}
+
+inline bool ray_aabb_intersect(
+    const BvhNode& node,
+    double ox, double oy, double oz,
+    double dx, double dy, double dz,
+    double inv_dx, double inv_dy, double inv_dz,
+    bool finite_inv_x, bool finite_inv_y, bool finite_inv_z,
+    double t_lo_bound,
+    double t_hi_bound,
+    double& out_t_near
+) noexcept {
+    double tmin = 0.0;
+    double tmax = std::numeric_limits<double>::infinity();
+    if (!slab_update(node.min_x, node.max_x, ox, dx, inv_dx, finite_inv_x, tmin, tmax)) {
+        return false;
+    }
+    if (!slab_update(node.min_y, node.max_y, oy, dy, inv_dy, finite_inv_y, tmin, tmax)) {
+        return false;
+    }
+    if (!slab_update(node.min_z, node.max_z, oz, dz, inv_dz, finite_inv_z, tmin, tmax)) {
+        return false;
+    }
+    const double padded_min = (tmin >= 0.0) ? (tmin * kRaySlabPadLo) : (tmin * kRaySlabPadHi);
+    const double padded_max = (tmax >= 0.0) ? (tmax * kRaySlabPadHi) : (tmax * kRaySlabPadLo);
+    if (padded_min > padded_max) {
+        return false;
+    }
+    if (padded_max < t_lo_bound || padded_min > t_hi_bound) {
+        return false;
+    }
+    out_t_near = padded_min;
+    return true;
+}
+
+inline bool ray_face_excluded(
+    const RayTri& tri,
+    int64_t ov,
+    int64_t of_idx
+) noexcept {
+    if (ov >= 0 && (tri.f0 == ov || tri.f1 == ov || tri.f2 == ov)) {
+        return true;
+    }
+    if (of_idx >= 0 && static_cast<int64_t>(tri.orig_face) == of_idx) {
+        return true;
+    }
+    return false;
+}
+
+inline bool ray_triangle_hit(
+    const RayTri& tri,
+    double ox, double oy, double oz,
+    double dx, double dy, double dz,
+    double t_min,
+    double reach,
+    double& out_tt
+) noexcept {
+    const double pvx = dy * tri.e2z - dz * tri.e2y;
+    const double pvy = dz * tri.e2x - dx * tri.e2z;
+    const double pvz = dx * tri.e2y - dy * tri.e2x;
+    const double det = tri.e1x * pvx + tri.e1y * pvy + tri.e1z * pvz;
+    if (!(std::abs(det) > kRayDetTol)) {
+        return false;
+    }
+    const double inv = 1.0 / det;
+    const double tvx = ox - tri.ax;
+    const double tvy = oy - tri.ay;
+    const double tvz = oz - tri.az;
+    const double u = (tvx * pvx + tvy * pvy + tvz * pvz) * inv;
+    const double qvx = tvy * tri.e1z - tvz * tri.e1y;
+    const double qvy = tvz * tri.e1x - tvx * tri.e1z;
+    const double qvz = tvx * tri.e1y - tvy * tri.e1x;
+    const double w = (dx * qvx + dy * qvy + dz * qvz) * inv;
+    const double tt = (tri.e2x * qvx + tri.e2y * qvy + tri.e2z * qvz) * inv;
+    if (u >= -kRayBaryTol && w >= -kRayBaryTol && (u + w) <= 1.0 + kRayBaryTol &&
+        tt > t_min && tt <= reach) {
+        out_tt = tt;
+        return true;
+    }
+    return false;
+}
+
+inline bool better_exit_hit(
+    double cand_cos,
+    int64_t cand_face,
+    double best_cos,
+    int64_t best_face
+) noexcept {
+    if (best_face < 0) {
+        return true;
+    }
+    if (cand_cos < best_cos) {
+        return true;
+    }
+    if (!(best_cos < cand_cos) && cand_face < best_face) {
+        return true;
+    }
+    return false;
+}
+
+void ray_range(
+    const BvhNode* nodes,
+    const RayTri* tris,
+    const double* origins,
+    const double* directions,
+    const int64_t* own_vertex,
+    const int64_t* own_face,
+    int64_t r_begin,
+    int64_t r_end,
+    double t_min,
+    double reach,
+    double* out_t1,
+    int64_t* out_face
+) noexcept {
+    StackItem stack[kMaxStackDepth];
+    RayHitCand cands[kMaxRayCands];
+    const BvhNode& root = nodes[0];
+    const double inf = std::numeric_limits<double>::infinity();
+
+    for (int64_t r = r_begin; r < r_end; ++r) {
+        const size_t base = static_cast<size_t>(r) * 3;
+        const double ox = origins[base + 0];
+        const double oy = origins[base + 1];
+        const double oz = origins[base + 2];
+        const double dx = directions[base + 0];
+        const double dy = directions[base + 1];
+        const double dz = directions[base + 2];
+
+        if (!(std::abs(dx) > 0.0 || std::abs(dy) > 0.0 || std::abs(dz) > 0.0)) {
+            out_t1[r] = inf;
+            out_face[r] = -1;
+            continue;
+        }
+
+        const bool nz_x = std::abs(dx) > 0.0;
+        const bool nz_y = std::abs(dy) > 0.0;
+        const bool nz_z = std::abs(dz) > 0.0;
+        const double inv_dx = nz_x ? (1.0 / dx) : 0.0;
+        const double inv_dy = nz_y ? (1.0 / dy) : 0.0;
+        const double inv_dz = nz_z ? (1.0 / dz) : 0.0;
+        const bool fin_inv_x = nz_x && std::isfinite(inv_dx);
+        const bool fin_inv_y = nz_y && std::isfinite(inv_dy);
+        const bool fin_inv_z = nz_z && std::isfinite(inv_dz);
+
+        double root_t_near = 0.0;
+        if (!ray_aabb_intersect(
+                root, ox, oy, oz, dx, dy, dz,
+                inv_dx, inv_dy, inv_dz, fin_inv_x, fin_inv_y, fin_inv_z,
+                t_min, reach, root_t_near)) {
+            out_t1[r] = inf;
+            out_face[r] = -1;
+            continue;
+        }
+
+        const int64_t ov = (own_vertex != nullptr) ? own_vertex[r] : -1;
+        const int64_t of_idx = (own_face != nullptr) ? own_face[r] : -1;
+
+        double best_t1 = inf;
+        int n_cands = 0;
+        bool need_tie_rescan = false;
+
+        int sp = 0;
+        stack[sp++] = StackItem{root_t_near, 0, 0};
+
+        while (sp > 0) {
+            const StackItem item = stack[--sp];
+            const double cur_limit = std::min(reach, best_t1 + t_min);
+            if (item.dist > cur_limit) {
+                continue;
+            }
+            const BvhNode& node = nodes[item.node_idx];
+            if (node.count > 0) {
+                const uint32_t end = node.first + node.count;
+                for (uint32_t k = node.first; k < end; ++k) {
+                    const RayTri& tri = tris[k];
+                    if (ray_face_excluded(tri, ov, of_idx)) {
+                        continue;
+                    }
+                    double tt = 0.0;
+                    if (!ray_triangle_hit(tri, ox, oy, oz, dx, dy, dz, t_min, reach, tt)) {
+                        continue;
+                    }
+                    const double cur_win = best_t1 + t_min;
+                    if (tt <= cur_win) {
+                        if (tt < best_t1) {
+                            best_t1 = tt;
+                            const double new_win = best_t1 + t_min;
+                            int keep = 0;
+                            for (int ci = 0; ci < n_cands; ++ci) {
+                                if (cands[ci].tt <= new_win) {
+                                    cands[keep++] = cands[ci];
+                                }
+                            }
+                            n_cands = keep;
+                        }
+                        const double cos_val = dx * tri.fn_ux + dy * tri.fn_uy + dz * tri.fn_uz;
+                        if (cos_val > 0.0) {
+                            if (n_cands < kMaxRayCands) {
+                                cands[n_cands++] = RayHitCand{tt, cos_val, static_cast<int64_t>(tri.orig_face)};
+                            } else {
+                                need_tie_rescan = true;
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+
+            const uint32_t left_idx = node.first;
+            const uint32_t right_idx = left_idx + 1;
+            double t_left = 0.0;
+            double t_right = 0.0;
+            const double limit_now = std::min(reach, best_t1 + t_min);
+            const bool hit_left = ray_aabb_intersect(
+                nodes[left_idx], ox, oy, oz, dx, dy, dz,
+                inv_dx, inv_dy, inv_dz, fin_inv_x, fin_inv_y, fin_inv_z,
+                t_min, limit_now, t_left);
+            const bool hit_right = ray_aabb_intersect(
+                nodes[right_idx], ox, oy, oz, dx, dy, dz,
+                inv_dx, inv_dy, inv_dz, fin_inv_x, fin_inv_y, fin_inv_z,
+                t_min, limit_now, t_right);
+
+            if (hit_left && hit_right) {
+                if (t_left <= t_right) {
+                    stack[sp++] = StackItem{t_right, right_idx, 0};
+                    stack[sp++] = StackItem{t_left, left_idx, 0};
+                } else {
+                    stack[sp++] = StackItem{t_left, left_idx, 0};
+                    stack[sp++] = StackItem{t_right, right_idx, 0};
+                }
+            } else if (hit_left) {
+                stack[sp++] = StackItem{t_left, left_idx, 0};
+            } else if (hit_right) {
+                stack[sp++] = StackItem{t_right, right_idx, 0};
+            }
+        }
+
+        if (!std::isfinite(best_t1)) {
+            out_t1[r] = inf;
+            out_face[r] = -1;
+            continue;
+        }
+
+        const double final_win = std::min(reach, best_t1 + t_min);
+        double best_cos = 0.0;
+        int64_t best_face = -1;
+
+        if (!need_tie_rescan) {
+            for (int ci = 0; ci < n_cands; ++ci) {
+                if (cands[ci].tt <= final_win &&
+                    better_exit_hit(cands[ci].cos_val, cands[ci].face, best_cos, best_face)) {
+                    best_cos = cands[ci].cos_val;
+                    best_face = cands[ci].face;
+                }
+            }
+        } else {
+            // Exact allocation-free second pass when > kMaxRayCands exit faces tie within [t1, t1 + t_min].
+            sp = 0;
+            stack[sp++] = StackItem{root_t_near, 0, 0};
+            while (sp > 0) {
+                const StackItem item = stack[--sp];
+                if (item.dist > final_win) {
+                    continue;
+                }
+                const BvhNode& node = nodes[item.node_idx];
+                if (node.count > 0) {
+                    const uint32_t end = node.first + node.count;
+                    for (uint32_t k = node.first; k < end; ++k) {
+                        const RayTri& tri = tris[k];
+                        if (ray_face_excluded(tri, ov, of_idx)) {
+                            continue;
+                        }
+                        double tt = 0.0;
+                        if (!ray_triangle_hit(tri, ox, oy, oz, dx, dy, dz, t_min, final_win, tt)) {
+                            continue;
+                        }
+                        const double cos_val = dx * tri.fn_ux + dy * tri.fn_uy + dz * tri.fn_uz;
+                        const int64_t face_id = static_cast<int64_t>(tri.orig_face);
+                        if (cos_val > 0.0 && better_exit_hit(cos_val, face_id, best_cos, best_face)) {
+                            best_cos = cos_val;
+                            best_face = face_id;
+                        }
+                    }
+                    continue;
+                }
+                const uint32_t left_idx = node.first;
+                const uint32_t right_idx = left_idx + 1;
+                double t_left = 0.0;
+                double t_right = 0.0;
+                const bool hit_left = ray_aabb_intersect(
+                    nodes[left_idx], ox, oy, oz, dx, dy, dz,
+                    inv_dx, inv_dy, inv_dz, fin_inv_x, fin_inv_y, fin_inv_z,
+                    t_min, final_win, t_left);
+                const bool hit_right = ray_aabb_intersect(
+                    nodes[right_idx], ox, oy, oz, dx, dy, dz,
+                    inv_dx, inv_dy, inv_dz, fin_inv_x, fin_inv_y, fin_inv_z,
+                    t_min, final_win, t_right);
+                if (hit_left && hit_right) {
+                    if (t_left <= t_right) {
+                        stack[sp++] = StackItem{t_right, right_idx, 0};
+                        stack[sp++] = StackItem{t_left, left_idx, 0};
+                    } else {
+                        stack[sp++] = StackItem{t_left, left_idx, 0};
+                        stack[sp++] = StackItem{t_right, right_idx, 0};
+                    }
+                } else if (hit_left) {
+                    stack[sp++] = StackItem{t_left, left_idx, 0};
+                } else if (hit_right) {
+                    stack[sp++] = StackItem{t_right, right_idx, 0};
+                }
+            }
+        }
+
+        out_t1[r] = best_t1;
+        out_face[r] = best_face;
+    }
+}
+
 }  // namespace
 
 extern "C" IVN_BVH_API int32_t ivn_bvh_batch_unsigned_distance(
@@ -1398,6 +2039,314 @@ extern "C" IVN_BVH_API int32_t ivn_bvh_batch_unsigned_distance(
                 q0, q1, max_dist, init_best_d2, out_dist
             );
             q0 = q1;
+        }
+        return 0;
+    } catch (...) {
+        return 8;
+    }
+}
+
+extern "C" IVN_BVH_API int32_t ivn_bvh_winding_numbers(
+    const double* vertices,
+    int64_t n_vertices,
+    const int64_t* faces,
+    int64_t n_faces,
+    const double* queries,
+    int64_t n_queries,
+    double* out_winding,
+    int32_t n_threads
+) {
+    if (n_vertices <= 0 || n_faces <= 0 || n_queries < 0 || n_threads < 0) {
+        return 2;
+    }
+    if (n_faces > kMaxFaces) {
+        return 7;
+    }
+    if (vertices == nullptr || faces == nullptr) {
+        return 1;
+    }
+    if (n_queries > 0 && (queries == nullptr || out_winding == nullptr)) {
+        return 1;
+    }
+
+    const size_t max_size_t = std::numeric_limits<size_t>::max();
+    if (static_cast<uint64_t>(n_vertices) > max_size_t / 3ULL ||
+        static_cast<uint64_t>(n_faces) > max_size_t / 3ULL ||
+        static_cast<uint64_t>(n_queries) > max_size_t / 3ULL) {
+        return 7;
+    }
+
+    double max_abs_coord = 0.0;
+    const size_t n_v_vals = static_cast<size_t>(n_vertices) * 3;
+    for (size_t i = 0; i < n_v_vals; ++i) {
+        const double val = vertices[i];
+        if (!std::isfinite(val)) {
+            return 4;
+        }
+        max_abs_coord = std::max(max_abs_coord, std::abs(val));
+    }
+
+    const size_t n_f_vals = static_cast<size_t>(n_faces) * 3;
+    for (size_t i = 0; i < n_f_vals; ++i) {
+        const int64_t idx = faces[i];
+        if (idx < 0 || idx >= n_vertices) {
+            return 5;
+        }
+    }
+
+    const size_t n_q_vals = static_cast<size_t>(n_queries) * 3;
+    for (size_t i = 0; i < n_q_vals; ++i) {
+        const double val = queries[i];
+        if (!std::isfinite(val)) {
+            return 6;
+        }
+        max_abs_coord = std::max(max_abs_coord, std::abs(val));
+    }
+
+    if (n_queries == 0) {
+        return 0;
+    }
+
+    try {
+        const size_t nf = static_cast<size_t>(n_faces);
+        std::vector<WindingTri> tris(nf);
+        bool fast_safe = (max_abs_coord <= kSafeMaxCoord) &&
+                         (max_abs_coord <= 0.0 || max_abs_coord >= kSafeMinCoord);
+
+        for (size_t fi = 0; fi < nf; ++fi) {
+            const size_t f0 = static_cast<size_t>(faces[fi * 3 + 0]) * 3;
+            const size_t f1 = static_cast<size_t>(faces[fi * 3 + 1]) * 3;
+            const size_t f2 = static_cast<size_t>(faces[fi * 3 + 2]) * 3;
+            const double ax = vertices[f0 + 0], ay = vertices[f0 + 1], az = vertices[f0 + 2];
+            const double bx = vertices[f1 + 0], by = vertices[f1 + 1], bz = vertices[f1 + 2];
+            const double cx = vertices[f2 + 0], cy = vertices[f2 + 1], cz = vertices[f2 + 2];
+            const double e1x = bx - ax, e1y = by - ay, e1z = bz - az;
+            const double e2x = cx - ax, e2y = cy - ay, e2z = cz - az;
+            const double fnx = e1y * e2z - e1z * e2y;
+            const double fny = e1z * e2x - e1x * e2z;
+            const double fnz = e1x * e2y - e1y * e2x;
+            if (fast_safe) {
+                const double edge_max = std::max(
+                    std::max(std::abs(e1x), std::max(std::abs(e1y), std::abs(e1z))),
+                    std::max(std::abs(e2x), std::max(std::abs(e2y), std::abs(e2z))));
+                if (!std::isfinite(fnx) || !std::isfinite(fny) || !std::isfinite(fnz) ||
+                    (edge_max > 0.0 && edge_max < kSafeMinCoord)) {
+                    fast_safe = false;
+                }
+            }
+            tris[fi] = WindingTri{ax, ay, az, bx, by, bz, cx, cy, cz, fnx, fny, fnz};
+        }
+
+        const unsigned hw = std::thread::hardware_concurrency();
+        const int64_t hw_threads = (hw > 0) ? static_cast<int64_t>(hw) : 1;
+        const int64_t max_threads = std::max<int64_t>(hw_threads, 256);
+
+        int64_t eff_threads = n_threads;
+        if (eff_threads == 0) {
+            const uint64_t uq = static_cast<uint64_t>(n_queries);
+            const uint64_t uf = static_cast<uint64_t>(n_faces);
+            const bool enough_work = (uq >= 2ULL) && (uf >= (kWindingParallelMinWork / uq));
+            eff_threads = enough_work ? hw_threads : 1;
+        }
+        if (eff_threads > max_threads) {
+            eff_threads = max_threads;
+        }
+        if (eff_threads > n_queries) {
+            eff_threads = n_queries;
+        }
+
+        const WindingTri* tris_ptr = tris.data();
+        if (eff_threads <= 1) {
+            winding_range(tris_ptr, nf, queries, 0, n_queries, fast_safe, out_winding);
+            return 0;
+        }
+
+        std::vector<std::thread> workers;
+        ThreadJoinGuard join_guard{workers};
+        workers.reserve(static_cast<size_t>(eff_threads));
+
+        const int64_t chunk = n_queries / eff_threads;
+        const int64_t rem = n_queries % eff_threads;
+        int64_t q0 = 0;
+        for (int64_t t = 0; t < eff_threads; ++t) {
+            const int64_t q1 = q0 + chunk + (t < rem ? 1 : 0);
+            workers.emplace_back(
+                winding_range,
+                tris_ptr, nf, queries, q0, q1, fast_safe, out_winding
+            );
+            q0 = q1;
+        }
+        return 0;
+    } catch (...) {
+        return 8;
+    }
+}
+
+extern "C" IVN_BVH_API int32_t ivn_bvh_batch_ray_first_hit(
+    const double* vertices,
+    int64_t n_vertices,
+    const int64_t* faces,
+    int64_t n_faces,
+    const double* origins,
+    const double* directions,
+    const int64_t* own_vertex,
+    const int64_t* own_face,
+    int64_t n_rays,
+    double t_min,
+    double reach,
+    double* out_t1,
+    int64_t* out_face,
+    int32_t n_threads
+) {
+    if (n_vertices <= 0 || n_faces <= 0 || n_rays < 0 || n_threads < 0) {
+        return 2;
+    }
+    if (n_faces > kMaxFaces) {
+        return 7;
+    }
+    if (vertices == nullptr || faces == nullptr) {
+        return 1;
+    }
+    if (n_rays > 0 && (origins == nullptr || directions == nullptr ||
+                       out_t1 == nullptr || out_face == nullptr)) {
+        return 1;
+    }
+    if (!std::isfinite(t_min) || t_min <= 0.0 || !std::isfinite(reach) || reach <= t_min) {
+        return 3;
+    }
+
+    const size_t max_size_t = std::numeric_limits<size_t>::max();
+    if (static_cast<uint64_t>(n_vertices) > max_size_t / 3ULL ||
+        static_cast<uint64_t>(n_faces) > max_size_t / 3ULL ||
+        static_cast<uint64_t>(n_rays) > max_size_t / 3ULL) {
+        return 7;
+    }
+
+    const size_t n_v_vals = static_cast<size_t>(n_vertices) * 3;
+    for (size_t i = 0; i < n_v_vals; ++i) {
+        if (!std::isfinite(vertices[i])) {
+            return 4;
+        }
+    }
+
+    const size_t n_f_vals = static_cast<size_t>(n_faces) * 3;
+    for (size_t i = 0; i < n_f_vals; ++i) {
+        const int64_t idx = faces[i];
+        if (idx < 0 || idx >= n_vertices) {
+            return 5;
+        }
+    }
+
+    const size_t n_r_vals = static_cast<size_t>(n_rays) * 3;
+    for (size_t i = 0; i < n_r_vals; ++i) {
+        if (!std::isfinite(origins[i]) || !std::isfinite(directions[i])) {
+            return 6;
+        }
+    }
+
+    if (own_vertex != nullptr) {
+        for (int64_t r = 0; r < n_rays; ++r) {
+            const int64_t ov = own_vertex[r];
+            if (ov < -1 || ov >= n_vertices) {
+                return 5;
+            }
+        }
+    }
+    if (own_face != nullptr) {
+        for (int64_t r = 0; r < n_rays; ++r) {
+            const int64_t of_idx = own_face[r];
+            if (of_idx < -1 || of_idx >= n_faces) {
+                return 5;
+            }
+        }
+    }
+
+    if (n_rays == 0) {
+        return 0;
+    }
+
+    try {
+        const uint32_t nf32 = static_cast<uint32_t>(n_faces);
+        std::vector<BvhNode> nodes;
+        std::vector<uint32_t> order;
+        build_bvh_nodes_and_order(vertices, faces, nf32, true, nodes, order);
+
+        std::vector<RayTri> ray_tris(nf32);
+        for (uint32_t k = 0; k < nf32; ++k) {
+            const size_t fi = static_cast<size_t>(order[k]);
+            const int64_t f0 = faces[fi * 3 + 0];
+            const int64_t f1 = faces[fi * 3 + 1];
+            const int64_t f2 = faces[fi * 3 + 2];
+            const size_t v0 = static_cast<size_t>(f0) * 3;
+            const size_t v1 = static_cast<size_t>(f1) * 3;
+            const size_t v2 = static_cast<size_t>(f2) * 3;
+            const double ax = vertices[v0 + 0], ay = vertices[v0 + 1], az = vertices[v0 + 2];
+            const double e1x = vertices[v1 + 0] - ax;
+            const double e1y = vertices[v1 + 1] - ay;
+            const double e1z = vertices[v1 + 2] - az;
+            const double e2x = vertices[v2 + 0] - ax;
+            const double e2y = vertices[v2 + 1] - ay;
+            const double e2z = vertices[v2 + 2] - az;
+            const double fnx = e1y * e2z - e1z * e2y;
+            const double fny = e1z * e2x - e1x * e2z;
+            const double fnz = e1x * e2y - e1y * e2x;
+            const double area2 = safe_vec_norm(fnx, fny, fnz);
+            double fn_ux = 0.0, fn_uy = 0.0, fn_uz = 0.0;
+            if (area2 > 0.0 && std::isfinite(area2)) {
+                fn_ux = fnx / area2;
+                fn_uy = fny / area2;
+                fn_uz = fnz / area2;
+            }
+            ray_tris[k] = RayTri{
+                ax, ay, az,
+                e1x, e1y, e1z,
+                e2x, e2y, e2z,
+                fn_ux, fn_uy, fn_uz,
+                f0, f1, f2,
+                order[k], 0
+            };
+        }
+
+        const unsigned hw = std::thread::hardware_concurrency();
+        const int64_t hw_threads = (hw > 0) ? static_cast<int64_t>(hw) : 1;
+        const int64_t max_threads = std::max<int64_t>(hw_threads, 256);
+
+        int64_t eff_threads = n_threads;
+        if (eff_threads == 0) {
+            eff_threads = (n_rays >= kRayParallelMinQueries) ? hw_threads : 1;
+        }
+        if (eff_threads > max_threads) {
+            eff_threads = max_threads;
+        }
+        if (eff_threads > n_rays) {
+            eff_threads = n_rays;
+        }
+
+        const BvhNode* nodes_ptr = nodes.data();
+        const RayTri* tris_ptr = ray_tris.data();
+        if (eff_threads <= 1) {
+            ray_range(
+                nodes_ptr, tris_ptr, origins, directions, own_vertex, own_face,
+                0, n_rays, t_min, reach, out_t1, out_face
+            );
+            return 0;
+        }
+
+        std::vector<std::thread> workers;
+        ThreadJoinGuard join_guard{workers};
+        workers.reserve(static_cast<size_t>(eff_threads));
+
+        const int64_t chunk = n_rays / eff_threads;
+        const int64_t rem = n_rays % eff_threads;
+        int64_t r0 = 0;
+        for (int64_t t = 0; t < eff_threads; ++t) {
+            const int64_t r1 = r0 + chunk + (t < rem ? 1 : 0);
+            workers.emplace_back(
+                ray_range,
+                nodes_ptr, tris_ptr, origins, directions, own_vertex, own_face,
+                r0, r1, t_min, reach, out_t1, out_face
+            );
+            r0 = r1;
         }
         return 0;
     } catch (...) {
