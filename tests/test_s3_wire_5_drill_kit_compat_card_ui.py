@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import ast
 from copy import deepcopy
+from datetime import datetime, timedelta, timezone
 import hashlib
 import importlib
 import json
@@ -164,7 +165,10 @@ def _make_pythonqt_fake(
             self.placeholder = ""
 
         def setText(self, text: str) -> None:
+            changed = text != self.text
             self.text = text
+            if changed:
+                self._emit("textChanged(QString)", text)
 
         def setPlaceholderText(self, text: str) -> None:
             self.placeholder = text
@@ -186,7 +190,11 @@ def _make_pythonqt_fake(
             return None
 
         def setCurrentIndex(self, idx: int) -> None:
-            self.currentIndex = int(idx)
+            iv = int(idx)
+            changed = iv != self.currentIndex
+            self.currentIndex = iv
+            if changed:
+                self._emit("currentIndexChanged(int)", iv)
 
     class _QPlainTextEdit(_QWidget):
         WidgetWidth = 1
@@ -334,9 +342,24 @@ class _FakeModelNode:
         self.save_with_scene = bool(flag)
 
 
+def _make_ctk_fake(qt_mod: ModuleType) -> ModuleType:
+    """Fake ``ctk`` module providing ``ctkCollapsibleButton`` defaulting to expanded until set."""
+    ctk_mod = ModuleType("ctk")
+
+    class _CtkCollapsibleButton(qt_mod.QWidget):  # type: ignore[misc]
+        def __init__(self, parent: Any = None) -> None:
+            super().__init__(parent)
+            self.text = ""
+            self.collapsed = False
+
+    ctk_mod.ctkCollapsibleButton = _CtkCollapsibleButton
+    return ctk_mod
+
+
 def _is_isolated_mod(name: str) -> bool:
     return (
         name == "qt"
+        or name == "ctk"
         or name == "slicer"
         or name == "ImplantVNLib"
         or name.startswith("ImplantVNLib.")
@@ -365,9 +388,11 @@ def panel_env():
 
 
 @pytest.fixture(autouse=True)
-def _restore_qt_per_test():
+def _restore_qt_ctk_per_test():
     had_qt = "qt" in sys.modules
     orig_qt = sys.modules.get("qt")
+    had_ctk = "ctk" in sys.modules
+    orig_ctk = sys.modules.get("ctk")
     try:
         yield
     finally:
@@ -375,6 +400,10 @@ def _restore_qt_per_test():
             sys.modules["qt"] = orig_qt  # type: ignore[assignment]
         else:
             sys.modules.pop("qt", None)
+        if had_ctk:
+            sys.modules["ctk"] = orig_ctk  # type: ignore[assignment]
+        else:
+            sys.modules.pop("ctk", None)
 
 
 def _teeth_grid() -> np.ndarray:
@@ -387,6 +416,11 @@ def _sim_inputs(guide_step: Any):
     return guide_step.simulated_drill_inputs(plan, _teeth_grid(), "lower")
 
 
+_VALID_PDF_SHA256 = "0123456789abcdef" * 4
+_VALID_REVISION = "Rev B"
+_ALPHA_SOURCE_NOTE = "FictionalAlpha IFU Rev B verified"
+
+
 def _make_verified_bundle(
     *,
     manufacturer: str = "FictionalAlpha",
@@ -395,37 +429,62 @@ def _make_verified_bundle(
     kit_ref: str = "ALPHA-KIT-1",
     implant_ref: str = "ALPHA-IMP-4010",
     sleeve_ref: str = "ALPHA-SLV-50",
+    source_note: Optional[str] = None,
     roles: Optional[List[str]] = None,
     handpiece_head_height_mm: float = 15.0,
     available_drill_lengths_mm: Optional[List[float]] = None,
+    sleeve_inner_diameter_mm: float = 5.0,
+    sleeve_outer_diameter_mm: float = 6.0,
+    drill_tip_length_mm: float = 0.5,
+    working_length_mm: float = 20.0,
+    collar_height_mm: float = 0.5,
     extra_provenance: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     step_roles = roles or ["pilot", "twist", "final"]
+    eff_source = source_note or f"{manufacturer} IFU {_VALID_REVISION} verified"
+    if manufacturer == "FictionalAlpha" and source_note is None:
+        eff_source = _ALPHA_SOURCE_NOTE
+    verified_at = (datetime.now(timezone.utc) - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
     return {
         "units": "mm",
         "manufacturer": manufacturer,
         "system": system,
         "catalog_version": catalog_version,
-        "source_note": "Fictional unit-test fixture only",
-        "provenance": extra_provenance or {
+        "source_note": eff_source,
+        "not_real_clinical_products": False,
+        "is_template": False,
+        "provenance": extra_provenance if extra_provenance is not None else {
+            "document_code": f"{kit_ref}-DOC-01",
+            "revision": _VALID_REVISION,
+            "pdf_sha256": _VALID_PDF_SHA256,
+            "publication_date": "2026-06-15",
+            "pdf_page_refs": {"implants": 3, "sleeves": 7, "drill_protocol": 12},
             "human_verified": True,
-            "verified_by": "DR-TEST-REVIEWER",
-            "verified_at": "2026-12-19T00:00:00Z",
+            "verified_by": "BAC-SI-TAI-MAY",
+            "verified_at": verified_at,
         },
         "items": [
             {
+                "id": f"{implant_ref}-ID",
                 "component": "implant",
+                "manufacturer": manufacturer,
+                "system": system,
+                "model": "AlphaTaper",
                 "ref": implant_ref,
+                "kind": "standard",
+                "platform": "ALPHA-RP",
                 "diameter_mm": 4.0,
                 "length_mm": 10.0,
+                "apex_diameter_mm": 3.0,
             }
         ],
         "components": [
             {
+                "id": f"{sleeve_ref}-ID",
                 "component": "sleeve",
                 "ref": sleeve_ref,
-                "inner_diameter_mm": 5.0,
-                "outer_diameter_mm": 6.0,
+                "inner_diameter_mm": sleeve_inner_diameter_mm,
+                "outer_diameter_mm": sleeve_outer_diameter_mm,
                 "height_mm": 4.0,
                 "offset_mm": 5.0,
             }
@@ -434,9 +493,22 @@ def _make_verified_bundle(
             "kit_ref": kit_ref,
             "compatible_implant_refs": [implant_ref],
             "compatible_sleeve_refs": [sleeve_ref],
-            "available_drill_lengths_mm": available_drill_lengths_mm or [19.0, 19.5],
-            "drill_tip_length_mm": 0.0,
+            "available_drill_lengths_mm": available_drill_lengths_mm or [20.0, 20.5],
+            "drill_tip_length_mm": drill_tip_length_mm,
             "handpiece_head_height_mm": handpiece_head_height_mm,
+            "handpiece": {
+                "ref": f"{kit_ref}-HP",
+                "kit_ref": kit_ref,
+                "short_mm": 19.0,
+                "long_mm": 28.0,
+                "source": eff_source,
+            },
+            "drill_stop": {
+                "inner_diameter_mm": 4.5,
+                "outer_diameter_mm": 9.0,
+                "min_wall_mm": 1.5,
+                "opening_angle_deg": 150.0,
+            },
             "key_od_mm": 4.8,
             "key_id_mm": 4.2,
             "drill_protocol": [
@@ -444,9 +516,27 @@ def _make_verified_bundle(
                     "implant_ref": implant_ref,
                     "sleeve_ref": sleeve_ref,
                     "steps": [
-                        {"drill_ref": f"{kit_ref}-DRL-1", "role": step_roles[0], "diameter_mm": 2.0},
-                        {"drill_ref": f"{kit_ref}-DRL-2", "role": step_roles[1], "diameter_mm": 3.2},
-                        {"drill_ref": f"{kit_ref}-DRL-3", "role": step_roles[2], "diameter_mm": 4.0},
+                        {
+                            "drill_ref": f"{kit_ref}-DRL-1",
+                            "role": step_roles[0],
+                            "diameter_mm": 2.0,
+                            "working_length_mm": working_length_mm,
+                            "collar_height_mm": collar_height_mm,
+                        },
+                        {
+                            "drill_ref": f"{kit_ref}-DRL-2",
+                            "role": step_roles[1],
+                            "diameter_mm": 3.2,
+                            "working_length_mm": working_length_mm,
+                            "collar_height_mm": collar_height_mm,
+                        },
+                        {
+                            "drill_ref": f"{kit_ref}-DRL-3",
+                            "role": step_roles[2],
+                            "diameter_mm": 4.0,
+                            "working_length_mm": working_length_mm,
+                            "collar_height_mm": collar_height_mm,
+                        },
                     ],
                 }
             ],
@@ -454,7 +544,15 @@ def _make_verified_bundle(
     }
 
 
-def _make_matching_vendor_sequence():
+def _make_matching_vendor_sequence(
+    *,
+    document_revision: str = _VALID_REVISION,
+    document_pdf_sha256: str = _VALID_PDF_SHA256,
+    enforce_declared_order: bool = True,
+    source: str = _ALPHA_SOURCE_NOTE,
+    kit_ref: str = "ALPHA-KIT-1",
+    sleeve_inner_diameter_mm: float = 5.0,
+):
     plan = ImplantPlan(
         "standard",
         4.0,
@@ -464,8 +562,8 @@ def _make_matching_vendor_sequence():
         "none",
         catalog_ref="ALPHA-IMP-4010",
     )
-    sleeve = SleeveSpec(5.0, 6.0, 4.0, 5.0)
-    hp = HandpiecePreset("ALPHA-HP", "ALPHA-KIT-1", 19.0, 28.0, "FictionalAlpha IFU test")
+    sleeve = SleeveSpec(sleeve_inner_diameter_mm, 6.0, 4.0, 5.0)
+    hp = HandpiecePreset("ALPHA-HP", kit_ref, 19.0, 28.0, source)
     implant = {
         "component": "implant",
         "catalog_ref": "ALPHA-IMP-4010",
@@ -476,7 +574,7 @@ def _make_matching_vendor_sequence():
     tube = {
         "component": "sleeve",
         "catalog_ref": "ALPHA-SLV-50",
-        "inner_diameter_mm": 5.0,
+        "inner_diameter_mm": sleeve_inner_diameter_mm,
         "outer_diameter_mm": 6.0,
         "height_mm": 4.0,
         "offset_mm": 5.0,
@@ -501,30 +599,43 @@ def _make_matching_vendor_sequence():
         "items": [dict(implant, ref="ALPHA-IMP-4010")],
         "components": [dict(tube, ref="ALPHA-SLV-50")],
     }
-    stop = DrillStopSpec(5.0, 9.5, 2.25, 150.0)
+    stop = DrillStopSpec(4.5, 9.0, 1.5, 150.0)
     kit = ProtocolKitSpec(
         0.5,
-        (20.0, 21.0),
+        (20.0, 20.5),
         hp.kit_ref,
         ("ALPHA-IMP-4010",),
         hp,
         implant_ref="ALPHA-IMP-4010",
         sleeve_ref="ALPHA-SLV-50",
         catalog_version="2026.1",
-        source="FictionalAlpha IFU 2026.1",
+        source=source,
         drills=(
             DrillSpec("ALPHA-DRL-1", "pilot", 2.0, 20.0),
             DrillSpec("ALPHA-DRL-2", "twist", 3.2, 20.0),
             DrillSpec("ALPHA-DRL-3", "final", 4.0, 20.0),
         ),
         drill_stop=stop,
+        enforce_declared_order=enforce_declared_order,
+        document_revision=document_revision,
+        document_pdf_sha256=document_pdf_sha256,
     )
     return build_drilling_sequence(plan, sleeve, kit, review_catalog(saved, catalog))
 
 
-def _install_panel_env(monkeypatch: pytest.MonkeyPatch, panel_mod: Any, fake_qt: ModuleType) -> _FakeScene:
+def _install_panel_env(
+    monkeypatch: pytest.MonkeyPatch,
+    panel_mod: Any,
+    fake_qt: ModuleType,
+    *,
+    with_ctk: bool = True,
+) -> _FakeScene:
     fake_scene = _FakeScene()
     monkeypatch.setitem(sys.modules, "qt", fake_qt)
+    if with_ctk:
+        monkeypatch.setitem(sys.modules, "ctk", _make_ctk_fake(fake_qt))
+    else:
+        monkeypatch.delitem(sys.modules, "ctk", raising=False)
     monkeypatch.setattr(
         panel_mod,
         "model_node_from_mesh_lps",
@@ -542,6 +653,8 @@ def test_compat_panel_pass_warn_fail_and_zero_fabrication(
     panel = panel_mod.DrillProtocolPanel()
     assert panel.compat_group is not None
     assert panel.card_group is not None
+    assert panel.compat_group.collapsed is True
+    assert panel.card_group.collapsed is True
 
     # 1. Fail-closed with zero fabricated vendor specs when no catalog is loaded.
     assert panel.check_kit_compatibility() is None
@@ -549,7 +662,7 @@ def test_compat_panel_pass_warn_fail_and_zero_fabrication(
     assert panel.compat_table.rowCount == 0
     assert "không tự bịa" in panel.compat_status.text
 
-    # 2. Verified bundle -> PASS with exact Fraction rationale.
+    # 2. Verified READY_FOR_L6 bundle -> PASS with exact Fraction rationale.
     alpha = _make_verified_bundle()
     matrix = panel.check_kit_compatibility([alpha], require_verified_vendor=True)
     assert matrix is not None
@@ -557,12 +670,12 @@ def test_compat_panel_pass_warn_fail_and_zero_fabrication(
     assert panel.compat_table.columnCount == len(panel_mod.COMPAT_TABLE_HEADERS)
     assert panel.compat_table.cells[(0, 0)] == "PASS"
     assert "1/10" in panel.compat_table.cells[(0, 5)]
-    assert "-> 19" in panel.compat_table.cells[(0, 4)]
-    assert "34" in panel.compat_detail.plainText
+    assert "-> 39/2" in panel.compat_table.cells[(0, 4)]
+    assert "69/2" in panel.compat_detail.plainText
     assert "1/10" in panel.compat_detail.plainText
     assert "draft_ai" in panel.compat_detail.plainText
 
-    # 3. Posterior mouth-opening margin -> WARN (34 > 38 - 5 = 33).
+    # 3. Posterior mouth-opening margin -> WARN (34.5 > 38 - 5 = 33).
     panel.max_opening_spin.setValue(38.0)
     assert panel.compat_table.rowCount == 0  # stale PASS wiped immediately!
     assert panel.compat_matrix is None
@@ -571,13 +684,13 @@ def test_compat_panel_pass_warn_fail_and_zero_fabrication(
     assert panel.compat_table.cells[(0, 0)] == "WARN"
     assert "POSTERIOR_MOLAR_ACCESS_WARNING" in panel.compat_table.cells[(0, 6)]
 
-    # 4. Insufficient mouth opening -> FAIL (34 > 33.9).
-    panel.max_opening_spin.setValue(33.9)
+    # 4. Insufficient mouth opening -> FAIL (34.5 > 34.4).
+    panel.max_opening_spin.setValue(34.4)
     panel.compat_check_btn.click()
     assert panel.compat_table.cells[(0, 0)] == "FAIL"
     assert "MOUTH_OPENING_INSUFFICIENT" in panel.compat_table.cells[(0, 6)]
 
-    # 5. Cross-vendor & cortical partial-depth role -> FAIL with rationale (zero crash).
+    # 5. Cross-vendor & cortical partial-depth role -> FAIL (zero crash, zero bypass).
     beta_mismatch = _make_verified_bundle(
         manufacturer="FictionalBeta",
         system="BetaSystem",
@@ -596,7 +709,11 @@ def test_compat_panel_pass_warn_fail_and_zero_fabrication(
     assert "CROSS_KIT_MISMATCH" in reasons_joined
 
     cortical_bundle = _make_verified_bundle(roles=["pilot", "cortical", "final"])
-    panel.check_kit_compatibility([cortical_bundle], require_verified_vendor=True)
+    assert panel.check_kit_compatibility([cortical_bundle], require_verified_vendor=True) is None
+    assert panel.compat_error == "CATALOG_NOT_READY_FOR_L6"
+    assert panel.compat_table.rowCount == 0
+    # In demo_only mode, cortical partial-depth role is still shown as FAIL (never WARN/PASS).
+    panel.check_kit_compatibility([cortical_bundle], require_verified_vendor=False)
     assert panel.compat_table.cells[(0, 0)] == "FAIL"
     assert "UNMODELLED_PARTIAL_DEPTH_ROLE" in panel.compat_table.cells[(0, 6)]
 
@@ -627,12 +744,57 @@ def test_compat_synthetic_template_blocked_and_demo_mode_never_passes(
     assert "FAIL" in panel.compat_status.text
     assert panel.compat_table.rowCount == 0
 
-    # Even with demo_only checked, a clean demo bundle can ONLY show WARN (never PASS).
-    unverified_clean = _make_verified_bundle()
-    unverified_clean["provenance"] = {"human_verified": False, "verified_by": None, "verified_at": None}
+    # Non-READY_FOR_L6 bundles (minimal provenance, missing drill_stop, human_verified=False,
+    # mixed drill_kit+drill_kits, drill_kits-only, incompatible sleeve/drill diameter) MUST fail closed.
+    minimal_non_l6 = _make_verified_bundle(
+        extra_provenance={
+            "human_verified": True,
+            "verified_by": "BAC-SI-TAI-MAY",
+            "verified_at": "2026-12-19T00:00:00Z",
+        }
+    )
+    assert panel.check_kit_compatibility([minimal_non_l6], require_verified_vendor=True) is None
+    assert panel.compat_error == "CATALOG_NOT_READY_FOR_L6"
+
+    no_stop = _make_verified_bundle()
+    del no_stop["drill_kit"]["drill_stop"]
+    assert panel.check_kit_compatibility([no_stop], require_verified_vendor=True) is None
+    assert panel.compat_error == "CATALOG_NOT_READY_FOR_L6"
+
+    mixed_kits = _make_verified_bundle()
+    mixed_kits["drill_kits"] = [deepcopy(mixed_kits["drill_kit"])]
+    assert panel.check_kit_compatibility([mixed_kits], require_verified_vendor=True) is None
+    assert panel.compat_error == "CATALOG_NOT_READY_FOR_L6"
+
+    legacy_only = _make_verified_bundle()
+    legacy_only["drill_kits"] = [legacy_only.pop("drill_kit")]
+    assert panel.check_kit_compatibility([legacy_only], require_verified_vendor=True) is None
+    assert panel.compat_error == "CATALOG_NOT_READY_FOR_L6"
+
+    bad_diam = _make_verified_bundle(sleeve_inner_diameter_mm=3.8, sleeve_outer_diameter_mm=6.0)
+    assert panel.check_kit_compatibility([bad_diam], require_verified_vendor=True) is None
+    assert panel.compat_error == "CATALOG_NOT_READY_FOR_L6"
+    # Even in demo_only mode, drill >= sleeve ID MUST be FAIL (never WARN/PASS).
+    panel.check_kit_compatibility([bad_diam], require_verified_vendor=False)
+    assert panel.compat_table.cells[(0, 0)] == "FAIL"
+    assert "DRILL_EXCEEDS_SLEEVE_ID" in panel.compat_table.cells[(0, 6)]
+
+    # Even with demo_only checked, a clean unverified bundle can ONLY show WARN (never PASS).
+    unverified_clean = _make_verified_bundle(
+        extra_provenance={
+            "document_code": "ALPHA-DOC-01",
+            "revision": _VALID_REVISION,
+            "pdf_sha256": _VALID_PDF_SHA256,
+            "publication_date": "2026-06-15",
+            "pdf_page_refs": {"implants": 3, "sleeves": 7, "drill_protocol": 12},
+            "human_verified": False,
+            "verified_by": None,
+            "verified_at": None,
+        }
+    )
     panel.load_catalog_bundles([unverified_clean])
     assert panel.check_kit_compatibility() is None
-    assert panel.compat_error == "SYNTHETIC_CATALOG_BLOCKED"
+    assert panel.compat_error == "CATALOG_NOT_READY_FOR_L6"
 
     panel.demo_catalog_checkbox.setChecked(True)
     matrix_demo = panel.check_kit_compatibility()
@@ -645,13 +807,14 @@ def test_compat_synthetic_template_blocked_and_demo_mode_never_passes(
     assert panel.compat_table.rowCount == 0
     assert panel.compat_matrix is None
 
-    # Malformed JSON, NaN, duplicate keys, symlink -> zero-echo rejection.
+    # Malformed JSON, NaN, duplicate keys, leaf symlink, parent symlink, >10MB -> zero-echo rejection.
     bad_nan = tmp_path / "SecretPatient_999_nan.json"
     bad_nan.write_text('{"units": "mm", "val": NaN}', encoding="utf-8")
     with pytest.raises(KitCompatibilityError) as exc_nan:
         panel.load_catalog_files([bad_nan])
     assert exc_nan.value.code == "CATALOG_JSON_INVALID"
     assert "SecretPatient_999" not in panel.compat_status.text
+    assert panel.compat_error == "CATALOG_JSON_INVALID"
 
     dup_keys = tmp_path / "SecretPatient_888_dup.json"
     dup_keys.write_text('{"units": "mm", "units": "cm"}', encoding="utf-8")
@@ -671,8 +834,44 @@ def test_compat_synthetic_template_blocked_and_demo_mode_never_passes(
         assert exc_sym.value.code == "CATALOG_SYMLINK_REJECTED"
         assert "SecretPatient_777" not in panel.compat_status.text
 
-    # str/bytes must never be unpacked character-by-character.
+    real_parent = tmp_path / "SecretRealDir_666"
+    real_parent.mkdir()
+    good_inside = real_parent / "alpha.json"
+    good_inside.write_text(json.dumps(_make_verified_bundle()), encoding="utf-8")
+    sym_parent = tmp_path / "SecretSymDir_666"
+    try:
+        sym_parent.symlink_to(real_parent, target_is_directory=True)
+    except OSError:
+        pass
+    else:
+        with pytest.raises(KitCompatibilityError) as exc_psym:
+            panel.load_catalog_files([sym_parent / "alpha.json"])
+        assert exc_psym.value.code == "CATALOG_SYMLINK_REJECTED"
+        assert "SecretSymDir_666" not in panel.compat_status.text
+        assert "SecretRealDir_666" not in panel.compat_status.text
+
+    huge_file = tmp_path / "SecretHuge_555.json"
+    with huge_file.open("wb") as fh:
+        fh.truncate(10 * 1024 * 1024 + 1)
+    with pytest.raises(KitCompatibilityError) as exc_huge:
+        panel.load_catalog_files([huge_file])
+    assert exc_huge.value.code == "CATALOG_FILE_TOO_LARGE"
+    assert "SecretHuge_555" not in panel.compat_status.text
+
+    # str/bytes/bytearray/dict/non-dict must fail closed AND wipe stale loaded bundles.
+    panel.load_catalog_bundles([_make_verified_bundle()])
+    for bad_arg in ("invalid", b"invalid", bytearray(b"x"), {"units": "mm"}):
+        with pytest.raises(KitCompatibilityError):
+            panel.load_catalog_bundles(bad_arg)  # type: ignore[arg-type]
+    with pytest.raises(KitCompatibilityError) as exc_item:
+        panel.load_catalog_bundles(["not-a-dict"])  # type: ignore[list-item]
+    assert exc_item.value.code == "INVALID_BUNDLE"
+
+    panel.load_catalog_bundles([_make_verified_bundle()])
     assert panel.check_kit_compatibility("invalid") is None  # type: ignore[arg-type]
+    assert panel.compat_error == "MISSING_CATALOG_BUNDLE"
+    # Calling again with no arg MUST NOT resurrect the prior bundle!
+    assert panel.check_kit_compatibility() is None
     assert panel.compat_error == "MISSING_CATALOG_BUNDLE"
     panel.dispose()
 
@@ -789,17 +988,82 @@ def test_surgical_card_preview_export_watermark_phi_f06_and_no_auto_approve(
     assert ver_card.requires_demo_watermark is True
     assert DEMO_WATERMARK_TEXT in ver_html
 
-    # 8. Cortical-blocked combo must NOT false-trigger F06 via reason_vi in QcSummaryItem.
+    # 8. Cortical-blocked combo (in demo_only mode) must NOT false-trigger F06 via reason_vi.
     panel.check_kit_compatibility(
         [_make_verified_bundle(roles=["pilot", "cortical", "final"])],
-        require_verified_vendor=True,
+        require_verified_vendor=False,
     )
     cort_preview = panel.preview_surgical_card(case_code="CASE-PARTIAL-036", site_fdi=36)
     assert cort_preview is not None
     cort_card = cort_preview[0]
+    assert cort_card.catalog_provenance_status == CATALOG_PROVENANCE_SYNTHETIC
+    assert cort_card.requires_demo_watermark is True
     compat_qc = next(q for q in cort_card.qc_items if q.check_id == "KIT-COMPAT-MATRIX")
     assert compat_qc.status == "BLOCK"
     assert "UNMODELLED_PARTIAL_DEPTH_ROLE" in compat_qc.detail
+
+    # 8b. Sequence provenance/order mismatch or forged VERIFIED_VENDOR card MUST NOT bypass provenance!
+    panel.check_kit_compatibility([_make_verified_bundle()], require_verified_vendor=True)
+    for bad_seq in (
+        _make_matching_vendor_sequence(document_pdf_sha256="f" * 64),
+        _make_matching_vendor_sequence(enforce_declared_order=False),
+        _make_matching_vendor_sequence(sleeve_inner_diameter_mm=5.2),
+        _make_matching_vendor_sequence(source="simulated demo"),
+    ):
+        panel.vendor_sequence = bad_seq
+        prev_bad = panel.preview_surgical_card(case_code="CASE-MISMATCH-036", site_fdi=36)
+        assert prev_bad is not None
+        assert prev_bad[0].catalog_provenance_status == CATALOG_PROVENANCE_SYNTHETIC
+        assert prev_bad[0].is_demo_or_synthetic is True
+        assert prev_bad[0].requires_demo_watermark is True
+    panel.vendor_sequence = vendor_seq
+
+    # Changing case_code or FDI invalidates stale card preview immediately.
+    panel.card_case_code_edit.setText("CASE-NEW-036")
+    assert panel.last_card_input is None
+    assert panel.card_preview_text.plainText == ""
+    panel.card_preview_btn.click()
+    assert panel.last_card_input is not None
+    panel.card_fdi_combo.setCurrentIndex(fdi_idx + 1)
+    assert panel.last_card_input is None
+    assert panel.card_preview_text.plainText == ""
+    panel.card_fdi_combo.setCurrentIndex(fdi_idx)
+
+    # Forged VERIFIED_VENDOR card_input rejected when no READY_FOR_L6 binding is active.
+    panel.clear("Reset before forged card check")
+    forged_ver_draft = SurgicalCardInput(
+        case_code="CASE-FORGED-036",
+        implants=ver_card.implants,
+        catalog_provenance_status=CATALOG_PROVENANCE_VERIFIED,
+        is_demo_or_synthetic=False,
+        research_only=True,
+        review_status="draft_ai",
+    )
+    assert panel.export_surgical_card_bundle(tmp_path / "blocked_forged", card_input=forged_ver_draft) is None
+    assert panel.last_card_error == "catalog_provenance_status: UNVERIFIED_CARD_PROVENANCE"
+    assert not (tmp_path / "blocked_forged").exists()
+
+    # Re-establish sequence & verify failed export clears any stale preview/export state.
+    panel.refresh(demo, sleeve, kit, review, opening_direction_lps=opening)
+    assert panel.preview_surgical_card(case_code="CASE-OK-036", site_fdi=36) is not None
+    assert panel.export_surgical_card_bundle(tmp_path / "card_ok2", case_code="CASE-OK-036", site_fdi=36) is not None
+    assert panel.export_surgical_card_bundle(tmp_path / "card_fail", case_code="BN_NGUYEN_VAN_A", site_fdi=36) is None
+    assert panel.last_card_input is None
+    assert panel.last_card_html is None
+    assert panel.last_card_svg is None
+    assert panel.last_card_export_result is None
+    assert panel.card_preview_text.plainText == ""
+    assert DEMO_WATERMARK_TEXT in panel.card_watermark_label.text
+
+    # 8c. PHI/host-path in seq.kit.implant_ref is never echoed into compat_status.
+    panel.vendor_sequence = SimpleNamespace(
+        kit=SimpleNamespace(implant_ref="/Users/secret_patient/cbct.nii", sleeve_ref="S", kit_ref="K")
+    )
+    panel.sequence = None
+    panel.check_kit_compatibility([_make_verified_bundle()], require_verified_vendor=True)
+    assert "secret_patient" not in panel.compat_status.text
+    assert "/Users/" not in panel.compat_status.text
+    panel.refresh(demo, sleeve, kit, review, opening_direction_lps=opening)
 
     # 9. Zero-echo PHI / DICOM / F06 rejection on case_code and clinical_notes.
     assert panel.preview_surgical_card(case_code="BN_NGUYEN_VAN_A", site_fdi=36) is None
@@ -832,8 +1096,10 @@ def test_wrap_safe_374px_pythonqt_properties_and_py39_ast_clean(
 ) -> None:
     panel_mod = panel_env.panel_mod
     fake_qt = _make_pythonqt_fake()
-    _install_panel_env(monkeypatch, panel_mod, fake_qt)
+    _install_panel_env(monkeypatch, panel_mod, fake_qt, with_ctk=True)
     panel = panel_mod.DrillProtocolPanel()
+    assert panel.compat_group.collapsed is True
+    assert panel.card_group.collapsed is True
 
     ignored = fake_qt.QSizePolicy.Ignored
     for w in (
@@ -867,6 +1133,14 @@ def test_wrap_safe_374px_pythonqt_properties_and_py39_ast_clean(
     panel.dispose()
     # Every registered connection cleanly detached.
     assert panel._connections == []
+
+    # Fallback without ctk still builds QGroupBox cleanly without crashing.
+    _install_panel_env(monkeypatch, panel_mod, fake_qt, with_ctk=False)
+    fb_panel = panel_mod.DrillProtocolPanel()
+    assert isinstance(fb_panel.compat_group, fake_qt.QGroupBox)
+    assert isinstance(fb_panel.card_group, fake_qt.QGroupBox)
+    fb_panel.dispose()
+    assert fb_panel._connections == []
 
     # Py3.9 AST clean, zero bare except, zero forbidden Qt method calls in panel source.
     for path in (_PANEL_PATH, Path(__file__).resolve()):

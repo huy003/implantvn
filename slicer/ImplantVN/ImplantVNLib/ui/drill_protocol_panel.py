@@ -1,12 +1,17 @@
 """Read-only preview. Call clear on a case/pose change and dispose before teardown."""
 from __future__ import annotations
 
+from collections.abc import Sequence as _AbcSequence
+import errno
 import json
+import math
 import os
 from pathlib import Path
 import stat
+import sys
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
+from ivn.catalog import _validate_commercial_dicts
 from ivn.drill_protocol import build_drill_stop_mesh, build_drilling_sequence
 from ivn.drill_sequence_qc import DrillSequenceQCError
 from ivn.guide import GuideError
@@ -17,8 +22,12 @@ from ivn.kit_compatibility_matrix import (
     KitCompatibilityMatrix,
     build_kit_compatibility_matrix,
 )
-from ivn.phi_f06_guard import PhiF06GuardError
-from ivn.report_data import build_drill_protocol_table
+from ivn.phi_f06_guard import PhiF06GuardError, validate_clean_identifier
+from ivn.report_data import (
+    build_drill_protocol_table,
+    is_simulated_kit,
+    is_untrusted_kit_source,
+)
 from ivn.surgical_card_export import (
     CATALOG_PROVENANCE_SYNTHETIC,
     CATALOG_PROVENANCE_VERIFIED,
@@ -83,6 +92,12 @@ _COMPAT_ERROR_VI: Dict[str, str] = {
     "CATALOG_FILE_TOO_LARGE": "Tệp danh mục vượt giới hạn kích thước an toàn (10 MB).",
     "CATALOG_JSON_INVALID": "Tệp danh mục JSON sai cú pháp, chứa NaN/Infinity hoặc trùng khóa.",
     "MISSING_CATALOG_BUNDLE": "Chưa nạp danh mục hãng (JSON) — hệ thống không tự bịa thông số.",
+    "INVALID_BUNDLE": "Cấu trúc danh mục JSON không hợp lệ (bắt buộc là dict).",
+    "CATALOG_NOT_READY_FOR_L6": (
+        "Danh mục chưa đạt cổng provenance nghiêm ngặt READY_FOR_L6 "
+        "(thiếu document_code/revision/pdf_sha256/drill_stop/handpiece hoặc còn lỗi kiểm định; "
+        "chỉ xem thử khi bật demo_only)."
+    ),
 }
 
 
@@ -107,6 +122,26 @@ def _is_symlink_or_reparse(path: Path) -> bool:
     return reparse_tag in _LINK_REPARSE_TAGS
 
 
+def _is_os_root_symlink(path: Path) -> bool:
+    if len(path.parts) != 2 or path.parts[0] != "/":
+        return False
+    if sys.platform == "darwin":
+        return path.parts[1] in ("var", "tmp", "etc")
+    if sys.platform.startswith("linux"):
+        return path.parts[1] in ("bin", "sbin", "lib", "lib64")
+    return False
+
+
+def _has_symlink_or_reparse_in_chain(path: Path) -> bool:
+    abs_path = Path(os.path.abspath(os.fspath(path)))
+    for cur in [abs_path, *abs_path.parents]:
+        if _is_os_root_symlink(cur):
+            continue
+        if _is_symlink_or_reparse(cur):
+            return True
+    return False
+
+
 def _reject_json_constant(token: str) -> Any:
     raise ValueError(f"NON_FINITE_JSON_TOKEN:{token}")
 
@@ -121,30 +156,59 @@ def _reject_duplicate_json_keys(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
 
 
 def load_vendor_catalog_json(path: Union[str, Path]) -> Dict[str, Any]:
-    """Load one caller-supplied vendor catalog JSON bundle safely (zero echo)."""
+    """Load one caller-supplied vendor catalog JSON bundle safely (zero echo, no-follow, bounded)."""
     if not isinstance(path, (str, os.PathLike)):
         raise KitCompatibilityError("CATALOG_FILE_REJECTED", _COMPAT_ERROR_VI["CATALOG_FILE_REJECTED"])
     raw_path = os.fspath(path)
     if type(raw_path) is not str or not raw_path.strip():
         raise KitCompatibilityError("CATALOG_FILE_REJECTED", _COMPAT_ERROR_VI["CATALOG_FILE_REJECTED"])
     fpath = Path(raw_path)
-    if _is_symlink_or_reparse(fpath):
+    if _is_symlink_or_reparse(fpath) or _has_symlink_or_reparse_in_chain(fpath):
         raise KitCompatibilityError("CATALOG_SYMLINK_REJECTED", _COMPAT_ERROR_VI["CATALOG_SYMLINK_REJECTED"])
+    open_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
     try:
-        st = os.lstat(fpath)
-    except OSError:
+        fd = os.open(os.fspath(fpath), open_flags)
+    except OSError as exc:
+        if exc.errno is not None and exc.errno == getattr(errno, "ELOOP", -1):
+            raise KitCompatibilityError(
+                "CATALOG_SYMLINK_REJECTED", _COMPAT_ERROR_VI["CATALOG_SYMLINK_REJECTED"]
+            ) from None
         raise KitCompatibilityError("CATALOG_FILE_REJECTED", _COMPAT_ERROR_VI["CATALOG_FILE_REJECTED"]) from None
-    if not stat.S_ISREG(st.st_mode):
-        raise KitCompatibilityError("CATALOG_FILE_REJECTED", _COMPAT_ERROR_VI["CATALOG_FILE_REJECTED"])
-    if st.st_size > _MAX_CATALOG_BYTES:
-        raise KitCompatibilityError("CATALOG_FILE_TOO_LARGE", _COMPAT_ERROR_VI["CATALOG_FILE_TOO_LARGE"])
     try:
-        text = fpath.read_text(encoding="utf-8")
+        with os.fdopen(fd, "rb") as fh:
+            st = os.fstat(fh.fileno())
+            if not stat.S_ISREG(st.st_mode):
+                raise KitCompatibilityError("CATALOG_FILE_REJECTED", _COMPAT_ERROR_VI["CATALOG_FILE_REJECTED"])
+            if st.st_size > _MAX_CATALOG_BYTES:
+                raise KitCompatibilityError(
+                    "CATALOG_FILE_TOO_LARGE", _COMPAT_ERROR_VI["CATALOG_FILE_TOO_LARGE"]
+                )
+            chunks: List[bytes] = []
+            total = 0
+            while True:
+                chunk = fh.read(min(65536, _MAX_CATALOG_BYTES + 1 - total))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                total += len(chunk)
+                if total > _MAX_CATALOG_BYTES:
+                    raise KitCompatibilityError(
+                        "CATALOG_FILE_TOO_LARGE", _COMPAT_ERROR_VI["CATALOG_FILE_TOO_LARGE"]
+                    )
+            raw_bytes = b"".join(chunks)
+        text = raw_bytes.decode("utf-8")
         data = json.loads(
             text,
             parse_constant=_reject_json_constant,
             object_pairs_hook=_reject_duplicate_json_keys,
         )
+    except KitCompatibilityError:
+        raise
     except (OSError, UnicodeDecodeError):
         raise KitCompatibilityError("CATALOG_FILE_REJECTED", _COMPAT_ERROR_VI["CATALOG_FILE_REJECTED"]) from None
     except (json.JSONDecodeError, ValueError):
@@ -152,6 +216,83 @@ def load_vendor_catalog_json(path: Union[str, Path]) -> Dict[str, Any]:
     if type(data) is not dict:
         raise KitCompatibilityError("CATALOG_JSON_INVALID", _COMPAT_ERROR_VI["CATALOG_JSON_INVALID"])
     return data
+
+
+def _validate_ready_for_l6_bundle(bundle: Dict[str, Any]) -> Dict[str, Any]:
+    """Enforce strict READY_FOR_L6 provenance on a caller-supplied vendor bundle (zero echo)."""
+    if type(bundle) is not dict:
+        raise KitCompatibilityError("INVALID_BUNDLE", _COMPAT_ERROR_VI["INVALID_BUNDLE"])
+    if "drill_kit" in bundle and "drill_kits" in bundle:
+        raise KitCompatibilityError(
+            "CATALOG_NOT_READY_FOR_L6", _COMPAT_ERROR_VI["CATALOG_NOT_READY_FOR_L6"]
+        )
+    if "drill_kits" in bundle:
+        raise KitCompatibilityError(
+            "CATALOG_NOT_READY_FOR_L6", _COMPAT_ERROR_VI["CATALOG_NOT_READY_FOR_L6"]
+        )
+    try:
+        report = _validate_commercial_dicts(bundle, None, strict_provenance=True)
+    except (TypeError, ValueError):
+        raise KitCompatibilityError(
+            "CATALOG_NOT_READY_FOR_L6", _COMPAT_ERROR_VI["CATALOG_NOT_READY_FOR_L6"]
+        ) from None
+    if report.get("phi_detected"):
+        raise KitCompatibilityError("PHI_DETECTED", _COMPAT_ERROR_VI["PHI_DETECTED"])
+    error_codes = set((report.get("summary") or {}).get("error_codes") or ())
+    if any("F06" in str(code) or "BONE_QUALITY" in str(code) or "DENSITY" in str(code) for code in error_codes):
+        raise KitCompatibilityError(
+            "F06_DENSITY_CLAIM_DETECTED", _COMPAT_ERROR_VI["F06_DENSITY_CLAIM_DETECTED"]
+        )
+    if report.get("is_placeholder"):
+        raise KitCompatibilityError(
+            "SYNTHETIC_CATALOG_BLOCKED", _COMPAT_ERROR_VI["SYNTHETIC_CATALOG_BLOCKED"]
+        )
+    prov_summary = report.get("provenance_summary")
+    if (
+        report.get("valid") is not True
+        or report.get("status") != "READY_FOR_L6"
+        or report.get("clinic_unlock_allowed") is not True
+        or type(prov_summary) is not dict
+        or type(prov_summary.get("revision")) is not str
+        or not prov_summary["revision"].strip()
+        or type(prov_summary.get("pdf_sha256")) is not str
+        or len(prov_summary["pdf_sha256"]) != 64
+    ):
+        raise KitCompatibilityError(
+            "CATALOG_NOT_READY_FOR_L6", _COMPAT_ERROR_VI["CATALOG_NOT_READY_FOR_L6"]
+        )
+    return report
+
+
+def _geom_close(a: Any, b: Any, *, tol: float = 1e-9) -> bool:
+    return (
+        type(a) in (int, float)
+        and type(b) in (int, float)
+        and math.isfinite(float(a))
+        and math.isfinite(float(b))
+        and abs(float(a) - float(b)) <= tol
+    )
+
+
+def _try_import_ctk() -> Any:
+    try:
+        import ctk  # type: ignore[import-not-found]
+    except ImportError:
+        return None
+    return ctk if hasattr(ctk, "ctkCollapsibleButton") else None
+
+
+def _make_collapsible_section(qt: Any, title: str) -> Any:
+    """Create a default-collapsed ``ctkCollapsibleButton`` (falling back to QGroupBox without ctk)."""
+    ctk_mod = _try_import_ctk()
+    if ctk_mod is not None:
+        box = ctk_mod.ctkCollapsibleButton()
+        box.text = title
+        box.collapsed = True
+    else:
+        box = qt.QGroupBox(title)
+    _apply_wrap_safe(box, qt, vertical="Preferred")
+    return box
 
 
 def classify_compatibility_combo(combo: CompatibilityCombo, *, demo_only: bool = False) -> str:
@@ -375,6 +516,7 @@ class DrillProtocolPanel:
         self.preview_node = None
         self._qc_preset_path = qc_preset_path
         self._loaded_catalog_bundles: Tuple[Dict[str, Any], ...] = ()
+        self._verified_bundle_bindings: Dict[Tuple[str, str, str], Dict[str, str]] = {}
         self.vendor_sequence = None
         self.compat_matrix: Optional[KitCompatibilityMatrix] = None
         self.compat_rows: Tuple[CompatibilityCombo, ...] = ()
@@ -394,8 +536,7 @@ class DrillProtocolPanel:
         self._connections.append((obj, signal, slot))
 
     def _build_compat_section(self, qt: Any, parent_layout: Any) -> None:
-        box = qt.QGroupBox(COMPAT_SECTION_TITLE)
-        _apply_wrap_safe(box, qt, vertical="Preferred")
+        box = _make_collapsible_section(qt, COMPAT_SECTION_TITLE)
         lay = qt.QVBoxLayout(box)
 
         note = qt.QLabel(
@@ -477,8 +618,7 @@ class DrillProtocolPanel:
         parent_layout.addWidget(box)
 
     def _build_card_section(self, qt: Any, parent_layout: Any) -> None:
-        box = qt.QGroupBox(CARD_SECTION_TITLE)
-        _apply_wrap_safe(box, qt, vertical="Preferred")
+        box = _make_collapsible_section(qt, CARD_SECTION_TITLE)
         lay = qt.QVBoxLayout(box)
 
         self.card_watermark_label = qt.QLabel(f"CS-2 Watermark: {DEMO_WATERMARK_TEXT}")
@@ -536,6 +676,8 @@ class DrillProtocolPanel:
         _apply_wrap_safe(self.card_preview_text, qt, vertical="Fixed")
         lay.addWidget(self.card_preview_text)
 
+        self._connect(self.card_case_code_edit, "textChanged(QString)", self._on_card_param_changed)
+        self._connect(self.card_fdi_combo, "currentIndexChanged(int)", self._on_card_param_changed)
         self._connect(self.card_preview_btn, "clicked(bool)", self._on_preview_card_clicked)
         self._connect(self.card_export_btn, "clicked(bool)", self._on_export_card_clicked)
 
@@ -568,6 +710,7 @@ class DrillProtocolPanel:
     ) -> None:
         if clear_bundles:
             self._loaded_catalog_bundles = ()
+        self._verified_bundle_bindings = {}
         self.compat_matrix = None
         self.compat_rows = ()
         self.compat_error = None
@@ -589,6 +732,8 @@ class DrillProtocolPanel:
         self.last_card_error = None
         if self.card_preview_text is not None:
             self.card_preview_text.setPlainText("")
+        if self.card_watermark_label is not None:
+            self.card_watermark_label.setText(f"CS-2 Watermark: {DEMO_WATERMARK_TEXT}")
         if self.card_status is not None:
             self.card_status.setText(f"BLOCKED · {reason}")
 
@@ -663,6 +808,9 @@ class DrillProtocolPanel:
     # DoD #8: Multi-Vendor Drill Kit Compatibility Matrix wiring
     # ------------------------------------------------------------------
 
+    def _on_card_param_changed(self, *_args) -> None:
+        self._clear_card_state("Thông số phiếu khoan vừa thay đổi — cần xem trước lại")
+
     def _on_compat_param_changed(self, *_args) -> None:
         self._clear_compat_state(
             clear_bundles=False,
@@ -710,8 +858,14 @@ class DrillProtocolPanel:
                 self.compat_status.setText(_format_compat_error_vi(err))
             raise err
         loaded: List[Dict[str, Any]] = []
-        for item in paths:
-            loaded.append(load_vendor_catalog_json(item))
+        try:
+            for item in paths:
+                loaded.append(load_vendor_catalog_json(item))
+        except KitCompatibilityError as exc:
+            self.compat_error = exc.code
+            if self.compat_status is not None:
+                self.compat_status.setText(_format_compat_error_vi(exc))
+            raise
         self._loaded_catalog_bundles = tuple(loaded)
         return self._loaded_catalog_bundles
 
@@ -719,8 +873,18 @@ class DrillProtocolPanel:
         """Store caller-supplied catalog bundle dicts and invalidate any stale results."""
         self._clear_compat_state(clear_bundles=True)
         self._clear_card_state("Danh mục hãng thay đổi — cần xem trước lại")
-        if isinstance(catalog_bundles, (str, bytes)) or not catalog_bundles:
+        if (
+            isinstance(catalog_bundles, (str, bytes, bytearray, memoryview, dict))
+            or not isinstance(catalog_bundles, _AbcSequence)
+            or not catalog_bundles
+        ):
             err = KitCompatibilityError("EMPTY_BUNDLES", _COMPAT_ERROR_VI["EMPTY_BUNDLES"])
+            self.compat_error = err.code
+            if self.compat_status is not None:
+                self.compat_status.setText(_format_compat_error_vi(err))
+            raise err
+        if any(type(item) is not dict for item in catalog_bundles):
+            err = KitCompatibilityError("INVALID_BUNDLE", _COMPAT_ERROR_VI["INVALID_BUNDLE"])
             self.compat_error = err.code
             if self.compat_status is not None:
                 self.compat_status.setText(_format_compat_error_vi(err))
@@ -763,8 +927,12 @@ class DrillProtocolPanel:
     ) -> Optional[KitCompatibilityMatrix]:
         """Evaluate exact-Fraction compatibility via ``ivn.kit_compatibility_matrix``."""
         if catalog_bundles is not None:
-            if isinstance(catalog_bundles, (str, bytes)):
-                bundles = ()
+            if (
+                isinstance(catalog_bundles, (str, bytes, bytearray, memoryview, dict))
+                or not isinstance(catalog_bundles, _AbcSequence)
+            ):
+                self._loaded_catalog_bundles = ()
+                bundles: Tuple[Dict[str, Any], ...] = ()
             else:
                 self._loaded_catalog_bundles = tuple(catalog_bundles)
                 bundles = self._loaded_catalog_bundles
@@ -806,9 +974,33 @@ class DrillProtocolPanel:
         if stop_tolerance_mm is not None:
             kwargs["stop_tolerance_mm"] = stop_tolerance_mm
 
+        pending_bindings: Dict[Tuple[str, str, str], Dict[str, str]] = {}
         try:
+            if require_verified_vendor:
+                for bundle in bundles:
+                    l6_report = _validate_ready_for_l6_bundle(bundle)
+                    prov_summary = l6_report["provenance_summary"]
+                    b_ver = bundle["catalog_version"]
+                    b_src = bundle["source_note"]
+                    dk = bundle["drill_kit"]
+                    dk_ref = dk["kit_ref"]
+                    imp_refs = [it["ref"] for it in bundle["items"]]
+                    slv_refs = [
+                        c["ref"]
+                        for c in bundle["components"]
+                        if c.get("component") in ("sleeve", "drill_sleeve")
+                    ]
+                    for imp_r in imp_refs:
+                        for slv_r in slv_refs:
+                            pending_bindings[(dk_ref, imp_r, slv_r)] = {
+                                "catalog_version": b_ver,
+                                "revision": prov_summary["revision"],
+                                "pdf_sha256": prov_summary["pdf_sha256"],
+                                "source_note": b_src,
+                            }
             matrix = build_kit_compatibility_matrix(bundles, **kwargs)
         except KitCompatibilityError as exc:
+            self._verified_bundle_bindings = {}
             self.compat_matrix = None
             self.compat_rows = ()
             self.compat_error = exc.code
@@ -817,6 +1009,7 @@ class DrillProtocolPanel:
             return None
 
         rows = tuple(matrix.compatible_combos) + tuple(matrix.blocked_combos)
+        self._verified_bundle_bindings = pending_bindings if not matrix.demo_only else {}
         self.compat_matrix = matrix
         self.compat_rows = rows
         self.compat_error = None
@@ -859,14 +1052,17 @@ class DrillProtocolPanel:
             imp_ref = getattr(seq.kit, "implant_ref", None)
             if imp_ref:
                 try:
-                    matches = matrix.lookup_compatible_kits(
-                        imp_ref, max_opening_mm=max_interincisal_opening_mm
+                    safe_imp_ref = validate_clean_identifier(
+                        imp_ref, field_name="implant_ref", ascii_only=False, max_len=128
                     )
-                except KitCompatibilityError:
+                    matches = matrix.lookup_compatible_kits(
+                        safe_imp_ref, max_opening_mm=max_interincisal_opening_mm
+                    )
+                except (KitCompatibilityError, PhiF06GuardError):
                     seq_note = "\nCảnh báo: không lọc được mã implant hiện tại."
                 else:
                     seq_note = (
-                        f"\nKhớp implant đang chọn ({imp_ref}): {len(matches)} tổ hợp tương thích."
+                        f"\nKhớp implant đang chọn ({safe_imp_ref}): {len(matches)} tổ hợp tương thích."
                     )
         summary_line = (
             f"Ma trận tương thích ({tier_txt}) · PASS: {counts['PASS']} · "
@@ -936,16 +1132,40 @@ class DrillProtocolPanel:
         seq = self._active_sequence()
         matched_combo = self._find_matching_combo(seq)
 
-        # Provenance is VERIFIED_VENDOR only when backed by a non-demo compatibility matrix
-        # matching the active vendor sequence; panel always remains research_only=True & draft_ai.
-        verified_vendor_active = bool(
+        # Provenance is VERIFIED_VENDOR only when backed by a non-demo READY_FOR_L6 matrix
+        # whose strict provenance & geometry match the active non-simulated vendor sequence.
+        # Panel always remains research_only=True & review_status='draft_ai'.
+        verified_vendor_active = False
+        if (
             self.compat_matrix is not None
             and not self.compat_matrix.demo_only
             and seq is not None
             and matched_combo is not None
             and matched_combo.compatible
-            and getattr(seq.kit, "catalog_version", None) != "simulation"
-        )
+            and getattr(seq, "kit", None) is not None
+            and getattr(seq, "sleeve", None) is not None
+            and getattr(seq, "plan", None) is not None
+            and not is_simulated_kit(seq.kit)
+            and not is_untrusted_kit_source(getattr(seq.kit, "source", None))
+            and getattr(seq.kit, "enforce_declared_order", False) is True
+        ):
+            bind_key = (matched_combo.kit_ref, matched_combo.implant_ref, matched_combo.sleeve_ref)
+            binding = self._verified_bundle_bindings.get(bind_key)
+            if (
+                binding is not None
+                and getattr(seq.kit, "catalog_version", None) == binding["catalog_version"]
+                and getattr(seq.kit, "document_revision", None) == binding["revision"]
+                and getattr(seq.kit, "document_pdf_sha256", None) == binding["pdf_sha256"]
+                and getattr(seq.kit, "source", None) == binding["source_note"]
+                and _geom_close(seq.plan.diameter_mm, matched_combo.implant_diameter_mm)
+                and _geom_close(seq.plan.length_mm, matched_combo.implant_length_mm)
+                and _geom_close(seq.sleeve.inner_diameter_mm, matched_combo.sleeve_id_mm)
+                and _geom_close(seq.sleeve.height_mm, matched_combo.sleeve_height_mm)
+                and _geom_close(seq.sleeve.offset_mm, matched_combo.sleeve_offset_mm)
+                and _geom_close(seq.sleeve.lip_height_mm, matched_combo.sleeve_lip_height_mm)
+                and _geom_close(seq.kit.drill_tip_length_mm, matched_combo.drill_tip_length_mm)
+            ):
+                verified_vendor_active = True
         provenance_status = (
             CATALOG_PROVENANCE_VERIFIED
             if verified_vendor_active
@@ -960,7 +1180,7 @@ class DrillProtocolPanel:
             if seq is None:
                 raise SurgicalCardError("implants: MISSING_DRILLING_SEQUENCE")
             eff_fdi = self._selected_fdi(site_fdi)
-            if eff_fdi not in VALID_FDI_TEETH:
+            if type(eff_fdi) is not int or eff_fdi not in VALID_FDI_TEETH:
                 raise SurgicalCardError("site_fdi: INVALID_FDI_TOOTH")
             if matched_combo is not None and verified_vendor_active:
                 manufacturer = matched_combo.implant_manufacturer
@@ -1084,7 +1304,7 @@ class DrillProtocolPanel:
                     "Đã xem trước (chưa chọn thư mục — không ghi tệp ra đĩa)."
                 )
             return
-        self.export_surgical_card_bundle(folder, card_input=self.last_card_input)
+        self.export_surgical_card_bundle(folder, card_input=preview[0])
 
     def preview_surgical_card(
         self,
@@ -1173,6 +1393,15 @@ class DrillProtocolPanel:
                     raise SurgicalCardError("review_status: UI_AUTO_APPROVE_FORBIDDEN")
                 if not card_input.research_only:
                     raise SurgicalCardError("research_only: UI_AUTO_RELEASE_FORBIDDEN")
+                if (
+                    card_input.catalog_provenance_status == CATALOG_PROVENANCE_VERIFIED
+                    and (
+                        self.compat_matrix is None
+                        or self.compat_matrix.demo_only
+                        or not self._verified_bundle_bindings
+                    )
+                ):
+                    raise SurgicalCardError("catalog_provenance_status: UNVERIFIED_CARD_PROVENANCE")
                 eff_card = card_input
             else:
                 eff_card = self.build_surgical_card_input(
@@ -1195,16 +1424,12 @@ class DrillProtocolPanel:
                 if isinstance(exc, (SurgicalCardError, PhiF06GuardError))
                 else "CARD_EXPORT_FAILED"
             )
-            self.last_card_export_result = None
+            self._clear_card_state(err_code)
             self.last_card_error = err_code
-            if self.card_status is not None:
-                self.card_status.setText(f"BLOCKED · {err_code}")
             return None
         except OSError:
-            self.last_card_export_result = None
+            self._clear_card_state("CARD_EXPORT_IO_ERROR")
             self.last_card_error = "CARD_EXPORT_IO_ERROR"
-            if self.card_status is not None:
-                self.card_status.setText("BLOCKED · CARD_EXPORT_IO_ERROR")
             return None
 
         self.last_card_input = eff_card
