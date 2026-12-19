@@ -98,15 +98,22 @@ struct CornerOffset {
 };
 
 // All 6 Kuhn tetrahedra sharing the main cube diagonal (0,0,0) -> (1,1,1),
-// with corner order adjusted so det([v1 - v0, v2 - v0, v3 - v0]) == +1 for every tet.
+// in the exact permutation and corner order of ivn/mesh_offset.py (_KUHN):
+// permutations (0,1,2), (0,2,1), (1,0,2), (1,2,0), (2,0,1), (2,1,0).
+// Keeping the exact corner order guarantees the stable inside-first sort for
+// 2-in/2-out quad splits selects the exact same diagonal as Python for every
+// sign mask (specifically masks 6={1,2} and 9={0,3} on odd permutations).
+// Odd permutations (ti = 1, 2, 5) have det([v1 - v0, v2 - v0, v3 - v0]) == -1,
+// so their emitted triangle winding is reversed (1 <-> 2) to stay outward.
 constexpr CornerOffset kKuhnTets[6][4] = {
     {{0, 0, 0}, {1, 0, 0}, {1, 1, 0}, {1, 1, 1}},  // perm (0,1,2), det = +1
-    {{0, 0, 0}, {1, 0, 1}, {1, 0, 0}, {1, 1, 1}},  // perm (0,2,1) swapped (1,2), det = +1
-    {{0, 0, 0}, {1, 1, 0}, {0, 1, 0}, {1, 1, 1}},  // perm (1,0,2) swapped (1,2), det = +1
+    {{0, 0, 0}, {1, 0, 0}, {1, 0, 1}, {1, 1, 1}},  // perm (0,2,1), det = -1
+    {{0, 0, 0}, {0, 1, 0}, {1, 1, 0}, {1, 1, 1}},  // perm (1,0,2), det = -1
     {{0, 0, 0}, {0, 1, 0}, {0, 1, 1}, {1, 1, 1}},  // perm (1,2,0), det = +1
     {{0, 0, 0}, {0, 0, 1}, {1, 0, 1}, {1, 1, 1}},  // perm (2,0,1), det = +1
-    {{0, 0, 0}, {0, 1, 1}, {0, 0, 1}, {1, 1, 1}},  // perm (2,1,0) swapped (1,2), det = +1
+    {{0, 0, 0}, {0, 0, 1}, {0, 1, 1}, {1, 1, 1}},  // perm (2,1,0), det = -1
 };
+constexpr bool kKuhnNegDet[6] = {false, true, true, false, false, true};
 
 struct TriEdges {
     uint8_t a[3];  // first tet-local corner index of each triangle vertex
@@ -118,7 +125,10 @@ struct MaskEntry {
     TriEdges tris[2];
 };
 
-// Exact outward-oriented triangle table for any positive-Jacobian tetrahedron (v0, v1, v2, v3).
+// Exact outward-oriented triangle table for any positive-Jacobian tetrahedron (v0, v1, v2, v3),
+// matching ivn/mesh_offset.py (_extract_isosurface) stable inside-first quad split
+// (q0q2, q0q3, q1q3) + (q0q2, q1q3, q1q2). Negative-Jacobian odd-permutation tets
+// (kKuhnNegDet[ti] == true) swap emitted triangle vertices (1, 2) after lookup.
 // Bit c of mask is 1 when corner c is strictly inside (phi < 0).
 // Verified against reference tet (0,0,0), (1,0,0), (0,1,0), (0,0,1): dot(cross(p1-p0, p2-p0), c_out - c_in) > 0.
 constexpr MaskEntry kTetTable[16] = {
@@ -694,6 +704,7 @@ int32_t extract_marching_tets_impl(
 
                     for (int ti = 0; ti < 6; ++ti) {
                         const CornerOffset* tet = kKuhnTets[ti];
+                        const bool flip_winding = kKuhnNegDet[ti];
                         double tv[4];
                         uint32_t mask = 0;
                         for (int c = 0; c < 4; ++c) {
@@ -750,6 +761,9 @@ int32_t extract_marching_tets_impl(
                             }
                             if (static_cast<uint64_t>(out.n_faces) >= kMaxMeshElems) {
                                 return 5;
+                            }
+                            if (flip_winding) {
+                                std::swap(tri_vid[1], tri_vid[2]);
                             }
                             out.faces.push_back(tri_vid[0]);
                             out.faces.push_back(tri_vid[1]);
