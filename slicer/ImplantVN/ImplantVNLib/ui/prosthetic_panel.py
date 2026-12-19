@@ -64,6 +64,57 @@ _COLOR_MARGIN = (1.0, 0.2, 0.2)
 _COLOR_BOTTOM = (0.2, 0.7, 1.0)
 _COLOR_CROWN = (0.95, 0.9, 0.4)
 _MARGIN_DEBOUNCE_MS = 120
+
+_PROSTHETIC_QC_TOKEN_VI: tuple = (
+    ("CEMENT_MARGIN_TOO_DEEP_SUBGINGIVAL", "đường hoàn tất nằm quá sâu dưới bờ nướu"),
+    ("MARGIN_EXPOSED_SUPRAGINGIVAL", "viền đường hoàn tất lộ trên nướu ngoài dự kiến"),
+    ("CHIMNEY_RETENTION_TOO_SHORT", "chiều cao phần cùi lưu giữ chưa đủ"),
+    ("EMERGENCE_FLARE_ANGLE_EXCEEDED", "góc thoát cổ phục hình quá lớn"),
+    ("INDEXING_CLEARANCE_OUT_OF_RANGE", "khe chống xoay vượt ngoài phạm vi cho phép"),
+    ("INDEXING_CLEARANCE_UNVERIFIED", "khe chống xoay chưa được xác minh"),
+    ("SOFT_TISSUE_OVERCOMPRESSION", "cổ trụ ép mô mềm quá mức"),
+    ("NO_GINGIVAL_SURFACE_OVERLAP", "chưa có vùng chồng lấp với bề mặt nướu"),
+    ("MESH_TOPOLOGY_INVALID", "lưới bề mặt phục hình không hợp lệ"),
+    ("INSUFFICIENT_INTRAOSSEOUS_ANCHORAGE", "chiều dài neo trong xương chưa đủ"),
+    ("ECCENTRICITY_TO_DIAMETER_EXCEEDED", "độ lệch tâm so với đường kính trụ vượt ngưỡng"),
+    ("OCCLUSAL_ECCENTRICITY_EXCEEDED", "độ lệch tâm điểm nhai vượt ngưỡng"),
+    ("OFF_AXIS_LOAD_ANGLE_EXCEEDED", "góc lực lệch trục vượt ngưỡng"),
+    ("BENDING_LEVER_INDEX_EXCEEDED", "chỉ số đòn bẩy uốn vượt ngưỡng"),
+    ("CLINICAL_CI_RATIO_EXCEEDED", "tỷ lệ mão-implant lâm sàng vượt ngưỡng"),
+    ("preset bsr_observed", "thông số tham khảo BSR"),
+    ("ivn_estimated_no_bsr_formula", "ước lượng nội bộ ImplantVN"),
+    ("bsr_observed", "tham khảo BSR"),
+    ("sdf/flying_edges", "tạo khối trường khoảng cách (SDF)"),
+    ("flying_edges", "lưới đẳng trị"),
+    ("vtk_loop", "cắt lưới Loop"),
+    ("vtk_boolean", "cắt lưới Boolean"),
+    ("bone_level", "ngang xương"),
+    ("tissue_level", "ngang nướu"),
+    ("draft_ai", "bản nháp chưa duyệt"),
+)
+
+
+def _localize_prosthetic_qc_text_vi(text: str, *, preserve_ci_codes: bool = False) -> str:
+    """Replace internal QC enum/provenance tokens with clinician-friendly Vietnamese labels.
+
+    Keeps machine diagnostics dicts and ``UNKNOWN (QC_UNAVAILABLE)`` untouched.
+    """
+    out = str(text or "")
+    for raw_tok, vi_tok in _PROSTHETIC_QC_TOKEN_VI:
+        if raw_tok in out:
+            out = out.replace(raw_tok, vi_tok)
+    if "ANATOMICAL_CI_RATIO_EXCEEDED" in out:
+        if preserve_ci_codes:
+            out = out.replace(
+                "ANATOMICAL_CI_RATIO_EXCEEDED",
+                "tỷ lệ mão-implant giải phẫu vượt ngưỡng (ANATOMICAL_CI_RATIO_EXCEEDED)",
+            )
+        else:
+            out = out.replace(
+                "ANATOMICAL_CI_RATIO_EXCEEDED",
+                "tỷ lệ mão-implant giải phẫu vượt ngưỡng",
+            )
+    return out
 _VALID_PERMANENT_FDI = frozenset(
     list(range(11, 19))
     + list(range(21, 29))
@@ -406,7 +457,7 @@ class ProstheticPanel:
         subtitle = qt.QLabel("Margin → đáy mão → mão trên Ti-base + kênh vít")
         subtitle.setWordWrap(True)
         lay.addWidget(subtitle)
-        banner = qt.QLabel(PROSTHETIC_LABELS_VI)
+        banner = qt.QLabel(_localize_prosthetic_qc_text_vi(PROSTHETIC_LABELS_VI))
         banner.setWordWrap(True)
         banner.setStyleSheet(_WARN_STYLE)
         lay.addWidget(banner)
@@ -449,8 +500,8 @@ class ProstheticPanel:
         grid.addWidget(qt.QLabel("Ống khói"), 10, 0)
         grid.addWidget(self.reach_combo, 10, 1, 1, 2)
         self.backend_combo = qt.QComboBox()
-        for key, text in (("sdf", "SDF + FlyingEdges (mặc định)"), ("vtk_loop", "VTK Loop Boolean (A/B)"),
-                          ("vtk_boolean", "VTK Boolean (A/B)")):
+        for key, text in (("sdf", "Tạo khối trường khoảng cách (mặc định)"), ("vtk_loop", "Cắt lưới Loop (đối chiếu)"),
+                          ("vtk_boolean", "Cắt lưới Boolean (đối chiếu)")):
             self.backend_combo.addItem(text, key)
         grid.addWidget(qt.QLabel("Backend CSG"), 11, 0)
         grid.addWidget(self.backend_combo, 11, 1, 1, 2)
@@ -837,10 +888,11 @@ class ProstheticPanel:
             except Exception:  # noqa: BLE001 - MRML metadata failure must not abort Step 6 draft or lose QC state
                 _LOGGER.debug("ProstheticPanel._publish_collision: SetAttribute skipped")
         if self.ci_ratio_label is not None:
-            self.ci_ratio_label.setText(ci_txt)
+            self.ci_ratio_label.setText(_localize_prosthetic_qc_text_vi(ci_txt))
         if ci_status == "PASS":
+            ci_src_vi = _localize_prosthetic_qc_text_vi(str(ci_src))
             self._show(
-                f"Mão minh họa · QC C-I PASS · nguồn {ci_src} · ESTIMATED · không đánh giá khớp cắn thật, cần bác sĩ xác nhận.",
+                f"Mão minh họa · QC C-I PASS · nguồn {ci_src_vi} · ESTIMATED · không đánh giá khớp cắn thật, cần bác sĩ xác nhận.",
                 _WARN_STYLE,
             )
         else:
@@ -977,15 +1029,17 @@ class ProstheticPanel:
                 f"Lỗ thoát Ø{2*model.drain_radius_mm:.2f} mm. Đã bỏ {model.removed_scan_faces} mặt IOS, "
                 "chiếu mặt nhai và lấp vùng lẹm. Chỉ xem nháp." + qc_summary
             )
+        preset_src_vi = _localize_prosthetic_qc_text_vi(str(preset_source))
+        qc_detail_vi = _localize_prosthetic_qc_text_vi(qc_detail)
         if qc_status != "PASS":
             self._show(
-                f"QC mẫu in {qc_status}{qc_detail} · nguồn {preset_source} · ESTIMATED · chỉ xem nháp, cần bác sĩ xác nhận.",
+                f"QC mẫu in {qc_status}{qc_detail_vi} · nguồn {preset_src_vi} · ESTIMATED · chỉ xem nháp, cần bác sĩ xác nhận.",
                 _ERR_STYLE,
             )
         else:
             warning = "Thành lấy mẫu mỏng hơn yêu cầu. " if model.min_wall_mm < model.wall_mm else ""
             self._show(
-                warning + f"Mẫu in · QC {qc_status} · nguồn {preset_source} · ESTIMATED · cần bác sĩ xác nhận.",
+                warning + f"Mẫu in · QC {qc_status} · nguồn {preset_src_vi} · ESTIMATED · cần bác sĩ xác nhận.",
                 _WARN_STYLE,
             )
 
@@ -1519,7 +1573,7 @@ class ProstheticPanel:
             except Exception:  # noqa: BLE001 - MRML metadata failure must not abort Step 6 draft or lose QC state
                 _LOGGER.debug("ProstheticPanel._publish_tibase: SetAttribute skipped")
         if self.custom_abutment_qc_label is not None:
-            self.custom_abutment_qc_label.setText(abt_txt)
+            self.custom_abutment_qc_label.setText(_localize_prosthetic_qc_text_vi(abt_txt))
         qc_note = f" QC trụ Ti-base: {abt_status}."
         if res.warnings:
             self._show("Đã tạo mão trên Ti-base (nháp). CÓ CẢNH BÁO — xem bên dưới." + qc_note, _WARN_STYLE)
@@ -1626,16 +1680,25 @@ class ProstheticPanel:
 
     def _show(self, text: str, style: str) -> None:
         if self.status_label is not None:
-            self.status_label.setText(text)
+            self.status_label.setText(_localize_prosthetic_qc_text_vi(text))
             self.status_label.setStyleSheet(style)
         if self.report_text is not None:
-            self.report_text.setPlainText("\n".join(self.presenter.status_lines_vi()))
+            self.report_text.setPlainText(
+                "\n".join(_localize_prosthetic_qc_text_vi(ln) for ln in self.presenter.status_lines_vi())
+            )
 
     def _input_key(self) -> tuple:
         # Các bản nháp mới phụ thuộc IOS cả trong chế độ kiểm định.
+        demo_mode = bool(getattr(self.session, "demo_mode", False))
         key = (_Identity(self.session.demo_bundle), self.session.demo_mode)
         model = self._ios_provider() if self._ios_provider else None
-        return key + (self.session.current_real_pose(), self.session.real_fdi_confirmed, registered_ios_key(model))
+        draft_pose = getattr(self.session, "draft_implant_pose", None) if demo_mode else None
+        return key + (
+            self.session.current_real_pose(),
+            draft_pose,
+            self.session.real_fdi_confirmed,
+            registered_ios_key(model),
+        )
 
     def _watch_ios(self) -> None:
         model = self._ios_provider() if self._ios_provider else None
@@ -1723,7 +1786,9 @@ class ProstheticPanel:
         if self.widget is not None:
             self._auto_note.setVisible(self.session.demo_mode and self.session.is_real_case())
         if self.report_text is not None:
-            self.report_text.setPlainText("\n".join(self.presenter.status_lines_vi()))
+            self.report_text.setPlainText(
+                "\n".join(_localize_prosthetic_qc_text_vi(ln) for ln in self.presenter.status_lines_vi())
+            )
 
 
 def _polyline_tube(points: Any, radius: float = 0.08, sides: int = 6):

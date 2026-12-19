@@ -55,6 +55,13 @@ _CLINICIAN_CASE_LABELS: Dict[str, str] = {
     "r16": "Ca mô phỏng R16",
 }
 
+_CASE_LABELS_VI: Dict[str, str] = {
+    "real_lower": "Hàm dưới (Ca mẫu)",
+    "real_upper": "Hàm trên (Ca mẫu)",
+    "r46": "Ca mô phỏng R46",
+    "r16": "Ca mô phỏng R16",
+}
+
 _PATHWAY_LABELS: Dict[str, str] = {
     "mandible": "Hàm dưới",
     "maxilla": "Hàm trên",
@@ -871,10 +878,11 @@ def compute_chrome_state(
     else:
         drill_tooltip = "Mở nhanh trình tự mũi khoan & cữ 3D (Bước 7 · Ctrl+D)."
     app_key = "ortho" if str(active_app).strip().lower() == "ortho" else "implant"
+    case_display_label = format_case_clinician_label(session)
     hud_status = format_hud_status(session, layout_key=preset.key, pdf_state=pdf_state)
     shortcut_hint = format_shortcut_hud_hint()
     return ChromeState(
-        window_title=brand.window_title_for(case_status),
+        window_title=brand.window_title_for(case_display_label),
         topbar_title=brand.topbar_title,
         case_status=case_status,
         mode_label=format_mode_button_text(advanced),
@@ -894,7 +902,7 @@ def compute_chrome_state(
         pdf_block_reason=pdf_state.block_reason_vi,
         hud_status=hud_status,
         shortcut_hint=shortcut_hint,
-        case_display_label=format_case_clinician_label(session),
+        case_display_label=case_display_label,
     )
 
 
@@ -1382,8 +1390,9 @@ class StudioTopBar:
         self._syncing = True
         try:
             self.brand_label.setText(state.topbar_title)
-            self.case_status_label.setText(state.case_status)
-            case_tip = state.case_display_label or state.case_status
+            display_label = state.case_display_label or state.case_status
+            self.case_status_label.setText(display_label)
+            case_tip = display_label
             if not case_tip or case_tip == "Chưa mở ca":
                 self.case_status_label.setToolTip(
                     "Chưa mở ca: chọn ca mẫu hoặc mở thư mục ca phòng khám DICOM + IOS."
@@ -1619,6 +1628,10 @@ class StudioChrome:
         self._show_ortho_card = False
         self._show_qc_drawer = False
         self._disposed = False
+        self._last_qc_case_token: Any = None
+        self._last_qc_bundle_ref: Any = None
+        self._qc_case_token_initialized = False
+        self._tabs_connected: Any = None
         self._qt = _require_qt(qt_module)
         self._shortcuts: List[Tuple[Any, Callable[..., None], str]] = []
         self._extra_shortcuts: List[Tuple[Any, Callable[..., None], str]] = []
@@ -1677,6 +1690,7 @@ class StudioChrome:
 
         self._sync_cb: Callable[[], Any] = self.sync
         self._advanced_toggled_cb: Callable[[bool], None] = self._on_shell_advanced_toggled
+        self._tabs_changed_cb: Callable[[int], None] = self._on_shell_tab_changed
         self._advanced_btn_connected: Any = None
 
         add_listener = getattr(self.shell, "add_refresh_listener", None)
@@ -1693,6 +1707,18 @@ class StudioChrome:
                     "StudioChrome.__init__: connect advanced.toggled skipped (%s)",
                     type(exc).__name__,
                 )
+        tabs = getattr(self.shell, "_tabs", None)
+        tabs_changed = getattr(tabs, "currentChanged", None) if tabs is not None else None
+        if tabs_changed is not None and callable(getattr(tabs_changed, "connect", None)):
+            try:
+                tabs_changed.connect(self._tabs_changed_cb)
+                self._tabs_connected = tabs
+            except (RuntimeError, TypeError, AttributeError, ValueError) as exc:
+                _LOGGER.debug(
+                    "StudioChrome.__init__: connect _tabs.currentChanged skipped (%s)",
+                    type(exc).__name__,
+                )
+        self._record_qc_case_token(getattr(self.shell, "session", None))
         self._install_shortcuts(self._qt)
 
     def _install_shortcuts(self, qt_module: Any) -> None:
@@ -1846,11 +1872,74 @@ class StudioChrome:
             return True
         return False
 
+    def _is_audit_tab_active(self) -> bool:
+        tabs = getattr(self.shell, "_tabs", None)
+        if tabs is None:
+            return False
+        raw_idx = getattr(tabs, "currentIndex", -1)
+        try:
+            idx = int(raw_idx() if callable(raw_idx) else raw_idx)
+        except (TypeError, ValueError):
+            return False
+        if idx < 0:
+            return False
+        tab_text_fn = getattr(tabs, "tabText", None)
+        if callable(tab_text_fn):
+            try:
+                label = str(tab_text_fn(idx) or "")
+            except (RuntimeError, TypeError, ValueError):
+                label = ""
+            if label:
+                return "kiểm định" in label.lower()
+        return idx == 1
+
+    def _on_shell_tab_changed(self, _index: int = -1) -> None:
+        if self._disposed:
+            return
+        if self._is_audit_tab_active() and self._show_qc_drawer:
+            self._show_qc_drawer = False
+            if self.qc_drawer is not None:
+                self.qc_drawer.widget.setVisible(False)
+            self.sync()
+
+    def _case_token_for_session(self, session: Any) -> Tuple[Any, Any]:
+        bundle = getattr(session, "demo_bundle", None) if session is not None else None
+        if bundle is None:
+            return None, None
+        case_key = str(getattr(bundle, "case_key", "") or "")
+        case_id = str(getattr(bundle, "case_id", "") or "")
+        try:
+            bref: Any = weakref.ref(bundle)
+        except TypeError:
+            bref = None
+        return (id(bundle), case_key, case_id), bref
+
+    def _record_qc_case_token(self, session: Any) -> bool:
+        token, bref = self._case_token_for_session(session)
+        prev_token = self._last_qc_case_token
+        prev_bref = self._last_qc_bundle_ref
+        was_init = self._qc_case_token_initialized
+        self._last_qc_case_token = token
+        self._last_qc_bundle_ref = bref
+        self._qc_case_token_initialized = True
+        if not was_init:
+            return False
+        if token != prev_token:
+            return True
+        if token is not None and prev_bref is not None and bref is not None:
+            prev_obj = prev_bref()
+            cur_obj = bref()
+            if prev_obj is None or prev_obj is not cur_obj:
+                return True
+        return False
+
     def toggle_qc_dashboard(self, visible: Optional[bool] = None) -> bool:
         """Show or hide the read-only 7-domain ``StudioCaseQcDashboard`` drawer."""
         if self._disposed:
             return False
         target = (not self._show_qc_drawer) if visible is None else bool(visible)
+        if target and self._is_audit_tab_active():
+            target = False
         self._show_qc_drawer = target
         if self.qc_drawer is not None:
             self.qc_drawer.widget.setVisible(target)
@@ -1999,6 +2088,136 @@ class StudioChrome:
         self.sync()
         return "ortho_module" if switched else "ortho_placeholder"
 
+    def _reveal_drill_table(self) -> None:
+        if self._disposed:
+            return
+        guide = getattr(self.shell, "guide_export_panel", None)
+        if guide is None or getattr(guide, "_disposed", False):
+            return
+        drill_box = getattr(guide, "drill_box", None)
+        if drill_box is not None and bool(getattr(drill_box, "collapsed", False)):
+            return
+        dp = getattr(guide, "drill_panel", None)
+        table = getattr(dp, "table", None) if dp is not None else None
+        if table is None:
+            return
+
+        def _is_visible(w: Any) -> bool:
+            vis = getattr(w, "visible", None)
+            if vis is None:
+                vis_fn = getattr(w, "isVisible", None)
+                return bool(vis_fn()) if callable(vis_fn) else True
+            return bool(vis() if callable(vis) else vis)
+
+        if not _is_visible(table):
+            return
+
+        def _sb_int(bar: Any, name: str, default: int = 0) -> int:
+            attr = getattr(bar, name, default)
+            try:
+                return int(attr() if callable(attr) else attr)
+            except (TypeError, ValueError):
+                return int(default)
+
+        node: Any = table
+        seen = set()
+        for _ in range(16):
+            if node is None or id(node) in seen:
+                break
+            seen.add(id(node))
+            lay_fn = getattr(node, "layout", None)
+            lay = lay_fn() if callable(lay_fn) else None
+            if lay is not None and callable(getattr(lay, "activate", None)):
+                try:
+                    lay.activate()
+                except (RuntimeError, TypeError, ValueError):
+                    _LOGGER.debug("StudioChrome._reveal_drill_table: layout.activate skipped")
+            parent_fn = getattr(node, "parentWidget", None)
+            node = parent_fn() if callable(parent_fn) else None
+
+        app_cls = getattr(self._qt, "QApplication", None)
+        proc = getattr(app_cls, "processEvents", None) if app_cls is not None else None
+        if callable(proc):
+            try:
+                proc()
+            except (RuntimeError, TypeError, ValueError):
+                _LOGGER.debug("StudioChrome._reveal_drill_table: processEvents skipped")
+
+        scroll_areas: List[Any] = []
+        parent_fn = getattr(table, "parentWidget", None)
+        node = parent_fn() if callable(parent_fn) else None
+        seen_s = set()
+        for _ in range(64):
+            if node is None or id(node) in seen_s:
+                break
+            seen_s.add(id(node))
+            if callable(getattr(node, "ensureWidgetVisible", None)) and _is_visible(node):
+                scroll_areas.append(node)
+            parent_fn = getattr(node, "parentWidget", None)
+            node = parent_fn() if callable(parent_fn) else None
+        if not scroll_areas:
+            chairside = getattr(self.shell, "chairside", None)
+            fallback = getattr(chairside, "scroll", None) if chairside is not None else None
+            if fallback is not None:
+                scroll_areas.append(fallback)
+
+        qpoint_cls = getattr(self._qt, "QPoint", None)
+        for scroll in scroll_areas:
+            widget_fn = getattr(scroll, "widget", None)
+            inner_w = widget_fn() if callable(widget_fn) else None
+            lay_fn = getattr(inner_w, "layout", None) if inner_w is not None else None
+            inner_lay = lay_fn() if callable(lay_fn) else None
+            if inner_lay is not None and callable(getattr(inner_lay, "activate", None)):
+                try:
+                    inner_lay.activate()
+                except (RuntimeError, TypeError, ValueError):
+                    _LOGGER.debug("StudioChrome._reveal_drill_table: inner layout.activate skipped")
+            if callable(getattr(scroll, "ensureWidgetVisible", None)):
+                try:
+                    scroll.ensureWidgetVisible(table, 0, 12)
+                except TypeError:
+                    scroll.ensureWidgetVisible(table)
+            map_fn = getattr(table, "mapTo", None)
+            vbar_fn = getattr(scroll, "verticalScrollBar", None)
+            vbar = vbar_fn() if callable(vbar_fn) else None
+            if inner_w is not None and qpoint_cls is not None and callable(map_fn) and vbar is not None:
+                try:
+                    pos = map_fn(inner_w, qpoint_cls(0, 0))
+                    tbl_h = _sb_int(table, "height", -1)
+                    vp_fn = getattr(scroll, "viewport", None)
+                    vp = vp_fn() if callable(vp_fn) else None
+                    vp_h = _sb_int(vp, "height", 0) if vp is not None else 0
+                    if pos is not None and tbl_h >= 0 and vp_h > 0 and callable(getattr(vbar, "setValue", None)):
+                        top_y = _sb_int(pos, "y", 0)
+                        bottom_y = top_y + tbl_h + 12
+                        cur_v = _sb_int(vbar, "value", 0)
+                        if tbl_h + 24 > vp_h:
+                            want_v = max(0, top_y - 12)
+                        else:
+                            want_v = cur_v
+                            if bottom_y - vp_h > want_v:
+                                want_v = bottom_y - vp_h
+                            if top_y - 12 < want_v:
+                                want_v = max(0, top_y - 12)
+                        lo_v = _sb_int(vbar, "minimum", 0)
+                        hi_v = _sb_int(vbar, "maximum", want_v)
+                        if hi_v >= lo_v:
+                            want_v = max(lo_v, min(want_v, hi_v))
+                        vbar.setValue(want_v)
+                except (AttributeError, RuntimeError, TypeError, ValueError):
+                    _LOGGER.debug("StudioChrome._reveal_drill_table: table rect scroll skipped")
+
+    def _schedule_drill_table_reveal(self) -> None:
+        self._reveal_drill_table()
+        qtimer = getattr(self._qt, "QTimer", None)
+        single_shot = getattr(qtimer, "singleShot", None) if qtimer is not None else None
+        if callable(single_shot):
+            for delay_ms in (0, 150):
+                try:
+                    single_shot(delay_ms, self._reveal_drill_table)
+                except (AttributeError, RuntimeError, TypeError, ValueError):
+                    _LOGGER.debug("StudioChrome._schedule_drill_table_reveal skipped (%sms)", delay_ms)
+
     def open_drill_protocol(self) -> bool:
         """1-click Bảng khoan routed through MainShell / ChairsidePanel without mutating ReviewGraph."""
         if self._disposed:
@@ -2009,12 +2228,16 @@ class StudioChrome:
         if callable(open_fn):
             ok = bool(open_fn())
             self.sync()
+            if ok:
+                self._schedule_drill_table_reveal()
             return ok
         chairside = getattr(self.shell, "chairside", None)
         chair_fn = getattr(chairside, "open_drill_protocol", None)
         if callable(chair_fn):
             ok = bool(chair_fn())
             self.sync()
+            if ok:
+                self._schedule_drill_table_reveal()
             return ok
         set_status = getattr(self.shell, "_set_status", None)
         if callable(set_status):
@@ -2080,6 +2303,18 @@ class StudioChrome:
     def _sync_qc_dashboard(self, session: Any) -> None:
         from .case_qc_dashboard import build_case_qc_dashboard_state, collect_live_case_qc_inputs
 
+        case_changed = self._record_qc_case_token(session)
+        audit_active = self._is_audit_tab_active()
+        if case_changed or audit_active:
+            self._show_qc_drawer = False
+            if self.qc_drawer is not None:
+                self.qc_drawer.widget.setVisible(False)
+            self.topbar.apply_qc_badge("QC: CHƯA ĐỦ DỮ LIỆU (0/7) · ESTIMATED", checked=False)
+        if case_changed and self.qc_drawer is not None:
+            try:
+                self.qc_drawer.apply_state(build_case_qc_dashboard_state(None))
+            except Exception as reset_exc:  # noqa: BLE001 - fail-closed clear must never break chrome refresh
+                _LOGGER.debug("StudioChrome._sync_qc_dashboard reset skipped (%s)", type(reset_exc).__name__)
         try:
             inputs = collect_live_case_qc_inputs(self.shell)
             qc_state = build_case_qc_dashboard_state(session, **inputs)
@@ -2094,6 +2329,8 @@ class StudioChrome:
     def dispose(self) -> None:
         self._disposed = True
         self._show_qc_drawer = False
+        self._last_qc_case_token = None
+        self._last_qc_bundle_ref = None
         if self.qc_drawer is not None:
             self.qc_drawer.dispose()
             self.qc_drawer.widget.setVisible(False)
@@ -2126,6 +2363,15 @@ class StudioChrome:
         remove_listener = getattr(self.shell, "remove_refresh_listener", None)
         if callable(remove_listener):
             remove_listener(self._sync_cb)
+        tabs = self._tabs_connected
+        self._tabs_connected = None
+        if tabs is not None and hasattr(tabs, "currentChanged"):
+            disconnect_tabs = getattr(tabs.currentChanged, "disconnect", None)
+            if callable(disconnect_tabs):
+                try:
+                    disconnect_tabs(self._tabs_changed_cb)
+                except (RuntimeError, TypeError, AttributeError, ValueError) as exc:
+                    _LOGGER.debug("StudioChrome.dispose: disconnect _tabs.currentChanged skipped (%s)", type(exc).__name__)
         btn = self._advanced_btn_connected
         self._advanced_btn_connected = None
         if btn is not None and hasattr(btn, "toggled"):

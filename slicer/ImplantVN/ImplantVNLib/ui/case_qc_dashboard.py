@@ -250,6 +250,17 @@ _KNOWN_SAFE_CASE_LABELS: Mapping[str, str] = MappingProxyType(
     }
 )
 
+_CASE_LABELS_VI: Mapping[str, str] = MappingProxyType(
+    {
+        "real_lower": "Hàm dưới (Ca mẫu)",
+        "real_upper": "Hàm trên (Ca mẫu)",
+        "real_lower · Hàm dưới": "Hàm dưới (Ca mẫu)",
+        "real_upper · Hàm trên": "Hàm trên (Ca mẫu)",
+        "r46": "Ca mô phỏng R46",
+        "r16": "Ca mô phỏng R16",
+    }
+)
+
 _PATHWAY_LABELS_VI: Mapping[str, str] = MappingProxyType(
     {
         "mandible": "Hàm dưới",
@@ -2329,13 +2340,27 @@ def _require_qt(qt_module: Any) -> Any:
 
 
 def _format_meta_label_vi(state: CaseQcDashboardState) -> str:
-    case_txt = str(state.case_label)
+    raw_case = str(state.case_label)
+    case_txt = _CASE_LABELS_VI.get(raw_case, raw_case)
     pw_txt = str(state.pathway_label_vi)
-    if pw_txt and (case_txt == pw_txt or case_txt.endswith(f" · {pw_txt}")):
+    if pw_txt and (
+        case_txt == pw_txt
+        or case_txt.endswith(f" · {pw_txt}")
+        or case_txt == f"{pw_txt} (Ca mẫu)"
+    ):
         prefix = case_txt
     else:
         prefix = f"{case_txt} · {pw_txt}" if pw_txt else case_txt
     return f"{prefix} · {_INTENSITY_SUMMARY_VI[state.intensity_mode]} · Ưu tiên Bước {state.recommended_step_id}"
+
+
+def _set_fixed_btn_policy(btn: Any, q: Any) -> None:
+    if hasattr(btn, "setMinimumHeight") and callable(btn.setMinimumHeight):
+        btn.setMinimumHeight(22)
+    sp_cls = getattr(q, "QSizePolicy", None)
+    fixed = getattr(sp_cls, "Fixed", None) if sp_cls is not None else None
+    if fixed is not None and hasattr(btn, "setSizePolicy") and callable(btn.setSizePolicy):
+        btn.setSizePolicy(fixed, fixed)
 
 
 class StudioCaseQcDashboard:
@@ -2365,9 +2390,16 @@ class StudioCaseQcDashboard:
         self.widget.setObjectName("DibixCaseQcDashboard")
         if hasattr(self.widget, "setMaximumHeight") and callable(self.widget.setMaximumHeight):
             self.widget.setMaximumHeight(self._max_height)
+        if (
+            not self._compact
+            and self._max_height >= 260
+            and hasattr(self.widget, "setMinimumHeight")
+            and callable(self.widget.setMinimumHeight)
+        ):
+            self.widget.setMinimumHeight(min(self._max_height, 260))
         root_layout = q.QVBoxLayout(self.widget)
-        root_layout.setContentsMargins(10, 6, 10, 6)
-        root_layout.setSpacing(3)
+        root_layout.setContentsMargins(10, 4 if not self._compact else 6, 10, 4 if not self._compact else 6)
+        root_layout.setSpacing(2 if not self._compact else 3)
 
         header_row = q.QVBoxLayout() if self._compact else q.QHBoxLayout()
         header_row.setSpacing(4 if self._compact else 8)
@@ -2386,6 +2418,7 @@ class StudioCaseQcDashboard:
 
         self.refresh_btn = q.QPushButton("Làm mới QC")
         self.refresh_btn.setObjectName("dibixActionBtn")
+        _set_fixed_btn_policy(self.refresh_btn, q)
         self.refresh_btn.setToolTip("Cập nhật trạng thái sẵn sàng QC toàn ca (chỉ đọc, không tự duyệt).")
         self.refresh_btn.clicked.connect(lambda _checked=False: self._handle_refresh())
         header_row.addWidget(self.refresh_btn)
@@ -2410,8 +2443,19 @@ class StudioCaseQcDashboard:
                 and hasattr(q.QFrame, "NoFrame")
             ):
                 scroll.setFrameShape(q.QFrame.NoFrame)
+            qt_ns = getattr(q, "Qt", None)
+            if qt_ns is not None:
+                v_policy = getattr(qt_ns, "ScrollBarAsNeeded", None)
+                h_policy = getattr(qt_ns, "ScrollBarAlwaysOff", None)
+                if v_policy is not None and hasattr(scroll, "setVerticalScrollBarPolicy"):
+                    scroll.setVerticalScrollBarPolicy(v_policy)
+                if h_policy is not None and hasattr(scroll, "setHorizontalScrollBarPolicy"):
+                    scroll.setHorizontalScrollBarPolicy(h_policy)
             if hasattr(scroll, "setMinimumHeight") and callable(scroll.setMinimumHeight):
-                scroll.setMinimumHeight(180 if self._compact and self._max_height >= 300 else 0)
+                if (self._compact and self._max_height >= 300) or (not self._compact and self._max_height >= 260):
+                    scroll.setMinimumHeight(180)
+                else:
+                    scroll.setMinimumHeight(0)
             if hasattr(scroll, "setStyleSheet") and callable(scroll.setStyleSheet):
                 scroll.setStyleSheet(
                     "QScrollArea#dibixQcCardsScroll, "
@@ -2426,7 +2470,7 @@ class StudioCaseQcDashboard:
                 cards_container.setAutoFillBackground(False)
             cards_layout = q.QVBoxLayout(cards_container)
             cards_layout.setContentsMargins(0, 0, 0, 0)
-            cards_layout.setSpacing(3)
+            cards_layout.setSpacing(2 if not self._compact else 3)
             if hasattr(scroll, "setWidget") and callable(scroll.setWidget):
                 scroll.setWidget(cards_container)
             root_layout.addWidget(scroll, 1)
@@ -2447,6 +2491,7 @@ class StudioCaseQcDashboard:
 
             nav_btn = q.QPushButton(f"Bước {step_id}")
             nav_btn.setObjectName("dibixActionBtn")
+            _set_fixed_btn_policy(nav_btn, q)
             nav_btn.setToolTip(f"Chuyển tới Bước {step_id} để kiểm tra phân hệ {QC_DOMAIN_TITLES_VI[domain_key]}.")
             nav_btn.clicked.connect(lambda _checked=False, dk=domain_key: self.navigate_to_domain(dk))
 
@@ -2463,7 +2508,7 @@ class StudioCaseQcDashboard:
                 row_layout.addWidget(status_label)
             else:
                 row_layout = q.QHBoxLayout(row_frame)
-                row_layout.setContentsMargins(8, 2, 8, 2)
+                row_layout.setContentsMargins(8, 1, 8, 1)
                 row_layout.setSpacing(6)
                 row_layout.addWidget(domain_label)
                 row_layout.addWidget(status_label)

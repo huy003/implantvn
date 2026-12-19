@@ -1052,42 +1052,137 @@ class ChairsidePanel:
             set_vis = getattr(drill_box, "setVisible", None)
             if callable(set_vis):
                 set_vis(True)
-        focus_target = drill_kit if drill_kit is not None else drill_box
+        dp = getattr(guide, "drill_panel", None)
+        drill_table = getattr(dp, "table", None) if dp is not None else None
+        reveal_target = drill_table if drill_table is not None else (drill_kit if drill_kit is not None else drill_box)
+        focus_target = drill_kit if drill_kit is not None else reveal_target
         if focus_target is not None and callable(getattr(focus_target, "setFocus", None)):
             focus_target.setFocus()
         try:
             import qt
 
-            def _resolve_scroll_area():
-                if is_advanced and focus_target is not None:
-                    parent_fn = getattr(focus_target, "parentWidget", None)
+            def _is_widget_visible(w):
+                vis = getattr(w, "visible", None)
+                if vis is None:
+                    vis_fn = getattr(w, "isVisible", None)
+                    return bool(vis_fn()) if callable(vis_fn) else True
+                return bool(vis() if callable(vis) else vis)
+
+            def _iter_scroll_areas():
+                found = []
+                if is_advanced and reveal_target is not None:
+                    parent_fn = getattr(reveal_target, "parentWidget", None)
                     node = parent_fn() if callable(parent_fn) else None
                     seen = set()
                     for _ in range(64):
                         if node is None or id(node) in seen:
                             break
                         seen.add(id(node))
-                        if callable(getattr(node, "ensureWidgetVisible", None)):
-                            vis = getattr(node, "visible", True)
-                            if bool(vis() if callable(vis) else vis):
-                                return node
+                        if callable(getattr(node, "ensureWidgetVisible", None)) and _is_widget_visible(node):
+                            found.append(node)
                         parent_fn = getattr(node, "parentWidget", None)
                         node = parent_fn() if callable(parent_fn) else None
-                return getattr(self, "scroll", None)
+                if not found:
+                    fallback = getattr(self, "scroll", None)
+                    if fallback is not None:
+                        found.append(fallback)
+                return found
+
+            def _scroll_bar_int(bar, name, default=0):
+                attr = getattr(bar, name, default)
+                try:
+                    return int(attr() if callable(attr) else attr)
+                except (TypeError, ValueError):
+                    return int(default)
+
+            def _activate_chain_layouts(target):
+                node = target
+                seen = set()
+                for _ in range(16):
+                    if node is None or id(node) in seen:
+                        break
+                    seen.add(id(node))
+                    lay_fn = getattr(node, "layout", None)
+                    lay = lay_fn() if callable(lay_fn) else None
+                    if lay is not None and callable(getattr(lay, "activate", None)):
+                        try:
+                            lay.activate()
+                        except (RuntimeError, TypeError, ValueError):
+                            _LOGGER.debug("ChairsidePanel.open_drill_protocol: layout.activate skipped")
+                    parent_fn = getattr(node, "parentWidget", None)
+                    node = parent_fn() if callable(parent_fn) else None
+
+            def _activate_and_reveal(scroller, target):
+                if scroller is None or target is None or not callable(getattr(scroller, "ensureWidgetVisible", None)):
+                    return
+                widget_fn = getattr(scroller, "widget", None)
+                inner_w = widget_fn() if callable(widget_fn) else None
+                layout_fn = getattr(inner_w, "layout", None) if inner_w is not None else None
+                inner_lay = layout_fn() if callable(layout_fn) else None
+                if inner_lay is not None and callable(getattr(inner_lay, "activate", None)):
+                    inner_lay.activate()
+                if target is drill_table:
+                    try:
+                        scroller.ensureWidgetVisible(target, 0, 12)
+                    except TypeError:
+                        scroller.ensureWidgetVisible(target)
+                    map_fn = getattr(target, "mapTo", None)
+                    vbar_fn = getattr(scroller, "verticalScrollBar", None)
+                    vbar = vbar_fn() if callable(vbar_fn) else None
+                    if inner_w is not None and callable(map_fn) and vbar is not None:
+                        try:
+                            pos = map_fn(inner_w, qt.QPoint(0, 0))
+                            tbl_h = _scroll_bar_int(target, "height", -1)
+                            vp_fn = getattr(scroller, "viewport", None)
+                            vp = vp_fn() if callable(vp_fn) else None
+                            vp_h = _scroll_bar_int(vp, "height", 0) if vp is not None else 0
+                            if pos is not None and tbl_h >= 0 and vp_h > 0 and callable(getattr(vbar, "setValue", None)):
+                                top_y = _scroll_bar_int(pos, "y", 0)
+                                bottom_y = top_y + tbl_h + 12
+                                cur_v = _scroll_bar_int(vbar, "value", 0)
+                                if tbl_h + 24 > vp_h:
+                                    want_v = max(0, top_y - 12)
+                                else:
+                                    want_v = cur_v
+                                    if bottom_y - vp_h > want_v:
+                                        want_v = bottom_y - vp_h
+                                    if top_y - 12 < want_v:
+                                        want_v = max(0, top_y - 12)
+                                lo_v = _scroll_bar_int(vbar, "minimum", 0)
+                                hi_v = _scroll_bar_int(vbar, "maximum", want_v)
+                                if hi_v >= lo_v:
+                                    want_v = max(lo_v, min(want_v, hi_v))
+                                vbar.setValue(want_v)
+                        except (AttributeError, RuntimeError, TypeError, ValueError):
+                            _LOGGER.debug("ChairsidePanel.open_drill_protocol: table rect scroll skipped")
+                else:
+                    scroller.ensureWidgetVisible(target)
 
             def reveal():
                 if getattr(shell, "_closing", False) or getattr(guide, "_disposed", False):
                     return
-                scroller = _resolve_scroll_area()
-                if (
-                    focus_target is not None
-                    and scroller is not None
-                    and callable(getattr(scroller, "ensureWidgetVisible", None))
-                ):
-                    scroller.ensureWidgetVisible(focus_target)
+                if drill_box is not None and bool(getattr(drill_box, "collapsed", False)):
+                    return
+                if reveal_target is drill_table and not _is_widget_visible(drill_table):
+                    return
+                if reveal_target is drill_table:
+                    _activate_chain_layouts(drill_table)
+                    app_cls = getattr(qt, "QApplication", None)
+                    proc = getattr(app_cls, "processEvents", None) if app_cls is not None else None
+                    if callable(proc):
+                        try:
+                            proc()
+                        except (RuntimeError, TypeError, ValueError):
+                            _LOGGER.debug("ChairsidePanel.open_drill_protocol: processEvents skipped")
+                for scroller in _iter_scroll_areas():
+                    _activate_and_reveal(scroller, reveal_target)
 
+            if reveal_target is drill_table:
+                reveal()
             if hasattr(qt, "QTimer") and hasattr(qt.QTimer, "singleShot"):
                 qt.QTimer.singleShot(0, reveal)
+                if reveal_target is drill_table:
+                    qt.QTimer.singleShot(150, reveal)
         except (ImportError, RuntimeError, AttributeError) as exc:
             _LOGGER.debug(
                 "ChairsidePanel.open_drill_protocol: QTimer reveal skipped (%s)",
