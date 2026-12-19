@@ -559,6 +559,146 @@ def test_build_bridge_reuses_validated_token_and_keeps_arrays_writable(monkeypat
     assert large_si_calls[0] == 4
 
 
+def test_x_interval_index_nan_inf_degenerate_and_validation() -> None:
+    def _brute(
+        lo: np.ndarray,
+        hi: np.ndarray,
+        lo_u: float,
+        hi_l: float,
+        strict_lo: bool,
+        incl_hi: bool,
+    ) -> np.ndarray:
+        m1 = (lo < lo_u) if strict_lo else (lo <= lo_u)
+        m2 = (hi >= hi_l) if incl_hi else (hi > hi_l)
+        return np.flatnonzero(m1 & m2)
+
+    # Single NaN hi must NOT poison valid intervals in the same block (fmax vs max).
+    lo = np.linspace(0.0, 10.0, 300)
+    hi = lo + 2.0
+    hi[5] = math.nan
+    idx = _v291_build_x_interval_index(lo, hi, block_size=256)
+    for strict_lo in (True, False):
+        for incl_hi in (True, False):
+            got = _v291_query_x_intervals(idx, 5.0, 5.0, strict_lo=strict_lo, inclusive_hi=incl_hi)
+            exp = _brute(lo, hi, 5.0, 5.0, strict_lo, incl_hi)
+            assert np.array_equal(got, exp)
+
+    # NaN lo_upper or hi_lower must return empty (never searchsorted -> len).
+    lo_c = np.linspace(0.0, 10.0, 300)
+    hi_c = lo_c + 2.0
+    idx_c = _v291_build_x_interval_index(lo_c, hi_c, block_size=256)
+    for lu, hl in ((math.nan, 5.0), (5.0, math.nan), (math.nan, math.nan)):
+        for strict_lo in (True, False):
+            for incl_hi in (True, False):
+                got = _v291_query_x_intervals(idx_c, lu, hl, strict_lo=strict_lo, inclusive_hi=incl_hi)
+                exp = _brute(lo_c, hi_c, lu, hl, strict_lo, incl_hi)
+                assert np.array_equal(got, exp) and got.size == 0
+
+    # NaN in lo, +-inf, -0.0/+0.0, vertical (lo == hi), and inverted (lo > hi) segments.
+    lo_m = np.array([-math.inf, -math.inf, math.nan, -1.0, -0.0, 0.0, 2.0, 5.0, math.inf], dtype=np.float64)
+    hi_m = np.array([-math.inf, math.inf, 10.0, 0.0, -0.0, 0.0, 2.0, 2.0, math.inf], dtype=np.float64)
+    for bs in (1, 2, 4, 256):
+        idx_m = _v291_build_x_interval_index(lo_m, hi_m, block_size=bs)
+        for lu in (-math.inf, -1.0, -0.0, 0.0, 2.0, 5.0, math.inf, math.nan):
+            for hl in (-math.inf, -1.0, -0.0, 0.0, 2.0, 5.0, math.inf, math.nan):
+                for strict_lo in (True, False):
+                    for incl_hi in (True, False):
+                        got = _v291_query_x_intervals(idx_m, lu, hl, strict_lo=strict_lo, inclusive_hi=incl_hi)
+                        exp = _brute(lo_m, hi_m, lu, hl, strict_lo, incl_hi)
+                        assert np.array_equal(got, exp)
+
+    # Validation: invalid block_size or shape mismatch fails closed.
+    for bad_bs in (0, -1, True, False, 1.5):
+        with pytest.raises(ValueError):
+            _v291_build_x_interval_index(lo_c, hi_c, block_size=bad_bs)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        _v291_build_x_interval_index(lo_c[:10], hi_c[:9])
+    with pytest.raises(ValueError):
+        _v291_build_x_interval_index(lo_c.reshape(10, 30), hi_c.reshape(10, 30))
+
+    # _v291_slice_bridge_plane with an unused NaN face in the same block matches x_index=None.
+    poly = [(-1.5, -2.0), (1.5, -2.0), (1.5, 2.0), (-1.5, 2.0)]
+    vs, fs = _extrude_polygon_along_x(poly, [0.0, 10.0])
+    vs_nan = np.vstack([vs, np.array([[math.nan, 0.0, 0.0]], dtype=np.float64)])
+    fs_nan = np.vstack([fs, np.array([[len(vs), 0, 1]], dtype=np.int64)])
+    bx = vs_nan[fs_nan, 0]
+    idx_nan = _v291_build_x_interval_index(bx.min(axis=1), bx.max(axis=1), block_size=256)
+    s_ref = _v291_slice_bridge_plane(vs_nan, fs_nan, 5.0, x_index=None)
+    s_opt = _v291_slice_bridge_plane(vs_nan, fs_nan, 5.0, x_index=idx_nan)
+    assert math.isclose(s_opt["area_mm2"], s_ref["area_mm2"], rel_tol=0.0, abs_tol=1e-13)
+
+
+def test_limbs_extreme_and_tier_c_scales_and_unique_dtype(monkeypatch: pytest.MonkeyPatch) -> None:
+    # 7-limb _limbs_abs / _limbs_cmp_abs at |x| = 2^62 - 1 and 1-LSB limb-0 tie-breaks.
+    m_val = (1 << 62) - 1
+    a = np.array([m_val, m_val, -m_val, -m_val, m_val, 0, m_val, m_val], dtype=np.int64)
+    b = np.array([m_val, -m_val, m_val, -m_val, m_val, 0, m_val, 1], dtype=np.int64)
+    c = np.array([-m_val, m_val, m_val, m_val, m_val, 0, m_val - 1, -m_val], dtype=np.int64)
+    d = np.array([m_val, m_val, -m_val, -m_val, -m_val, 0, m_val, 1], dtype=np.int64)
+    l1 = ms._minor2_limbs(a, b, c, d)
+    l2 = ms._minor2_limbs(c, d, a, b)
+    l2_lsb = [arr.copy() for arr in l2]
+    l2_lsb[0][0] += 1
+    l2_lsb[0][4] -= 1
+    abs1, s1 = ms._limbs_abs(l1)
+    abs2, s2 = ms._limbs_abs(l2_lsb)
+    cmp12 = ms._limbs_cmp_abs(abs1, abs2)
+    for i in range(len(a)):
+        v1 = int(a[i]) * int(b[i]) - int(c[i]) * int(d[i])
+        v2 = int(c[i]) * int(d[i]) - int(a[i]) * int(b[i]) + int(l2_lsb[0][i] - l2[0][i])
+        assert int(s1[i]) == (0 if v1 == 0 else (1 if v1 > 0 else -1))
+        assert int(s2[i]) == (0 if v2 == 0 else (1 if v2 > 0 else -1))
+        assert int(cmp12[i]) == (0 if abs(v1) == abs(v2) else (1 if abs(v1) > abs(v2) else -1))
+
+    # _unique_sorted_int64 preserves int64 dtype across INT64_MIN/MAX and int32 inputs.
+    i64_min = np.iinfo(np.int64).min
+    i64_max = np.iinfo(np.int64).max
+    for arr in (
+        np.array([i64_max, i64_min, 0, i64_min, -1, 1, i64_max], dtype=np.int64),
+        np.array([5, 3, 5, 1, 3], dtype=np.int32),
+        np.arange(50, dtype=np.int64)[::-2],
+    ):
+        got = ms._unique_sorted_int64(arr)
+        assert got.dtype == np.int64
+        assert np.array_equal(got, np.unique(arr).astype(np.int64))
+
+    # Extreme scales (1e150, 1e-308, 2^500, 2^-1022, 5e-324) mixed with scale-1.0 row (forces Tier C).
+    ref_a = np.array([[0.0, 0.0, 1.0], [1.0, 0.0, 1.0], [0.0, 1.0, 0.0]], dtype=np.float64)
+    ref_b = np.array([[0.2, 0.2, 0.8], [0.8, 0.2, 0.8], [0.2, 0.8, 0.2]], dtype=np.float64)
+    rows_a = [ref_a]
+    rows_b = [ref_b]
+    tiny_sub = np.nextafter(0.0, 1.0)
+    for sc in (1e150, -1e150, 1e-308, 2.0 ** 500, 2.0 ** -1022, 4.0 * tiny_sub):
+        rows_a.append(np.array([[0.0, 0.0, sc], [sc, 0.0, sc], [0.0, sc, 0.0]], dtype=np.float64))
+        rows_b.append(np.array([[0.25 * sc, 0.25 * sc, 0.75 * sc], [0.75 * sc, 0.25 * sc, 0.75 * sc], [0.25 * sc, 0.75 * sc, 0.25 * sc]], dtype=np.float64))
+    ax_e = np.stack(rows_a, axis=0)
+    bx_e = np.stack(rows_b, axis=0)
+    got_e = ms._coplanar_overlap(ax_e, bx_e, exact_coplanar_rows=False)
+    exp_e = np.array([ms._exact_coplanar_overlap_pair(ax_e[i], bx_e[i]) for i in range(len(ax_e))], dtype=bool)
+    assert np.array_equal(got_e, exp_e)
+
+    # Confirm 45-deg & 3-way ties resolve inside Tier C with 0 Fraction fallbacks and preserve first-index tie-break.
+    orig_ex = ms._exact_coplanar_overlap_pair
+    ex_calls = [0]
+
+    def _spy(t1: np.ndarray, t2: np.ndarray) -> bool:
+        ex_calls[0] += 1
+        return orig_ex(t1, t2)
+
+    monkeypatch.setattr(ms, "_exact_coplanar_overlap_pair", _spy)
+    a_tie = np.array([
+        [[0.0, 0.0, 0.0], [1.0, 0.0, 1.0], [0.0, 1.0, 1.0]],
+        [[0.0, 0.0, 0.0], [1.0, 0.0, 1.0], [0.0, 1.0, 1.0]],
+    ], dtype=np.float64)
+    b_tie = np.array([
+        [[2.0, 0.2, 0.6], [2.5, 0.2, 0.8], [2.2, 0.5, 0.8]],  # True only under drop=0
+        [[0.2, 0.8, 0.2], [0.5, 0.9, 0.3], [0.3, 0.85, 0.4]],  # False only under drop=0
+    ], dtype=np.float64)
+    got_tie = ms._coplanar_overlap(a_tie, b_tie, exact_coplanar_rows=False)
+    assert ex_calls[0] == 0
+    assert got_tie.tolist() == [True, False]
+
+
 def test_real_lower_and_upper_optional_smoke() -> None:
     if not os.environ.get("IMPLANTVN_DEMO_BUNDLE_DIR"):
         pytest.skip("IMPLANTVN_DEMO_BUNDLE_DIR not set")

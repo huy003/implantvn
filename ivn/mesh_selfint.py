@@ -439,7 +439,8 @@ def _unique_sorted_int64(arr: np.ndarray) -> np.ndarray:
     keep = np.empty(s.size, dtype=bool)
     keep[0] = True
     np.not_equal(s[1:], s[:-1], out=keep[1:])
-    return s[keep]
+    out = s[keep]
+    return out if out.dtype == np.int64 else out.astype(np.int64, copy=False)
 
 
 def _candidate_pairs(tri: np.ndarray, query: Optional[np.ndarray], pad: float = 0.) -> np.ndarray:
@@ -749,14 +750,14 @@ def _limbs_sign(limbs: list) -> np.ndarray:
 
 
 def _limbs_abs(limbs: list) -> Tuple[list, np.ndarray]:
-    """Exact magnitude limbs and sign ``{-1, 0, +1}`` for a signed base-2^16 limb list."""
+    """Exact magnitude limbs (signed-digit, value ``>= 0``) and sign ``{-1, 0, +1}`` (requires ``|limb| < 2**63``)."""
     sgn = _limbs_sign(limbs)
     neg = sgn < 0
     return [np.where(neg, -limb, limb) for limb in limbs], sgn
 
 
 def _limbs_cmp_abs(abs_a: list, abs_b: list) -> np.ndarray:
-    """Exact sign of ``|A| - |B|`` for non-negative base-2^16 limb lists (``|limb| < 2**35``)."""
+    """Exact sign of ``|A| - |B|`` for signed-digit base-2^16 limb lists representing ``|A|, |B| >= 0`` (``|limb| < 2**35``)."""
     return _limbs_sign([la - lb for la, lb in zip(abs_a, abs_b)])
 
 

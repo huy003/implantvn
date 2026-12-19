@@ -1051,24 +1051,32 @@ def _v291_build_x_interval_index(
     block_size: int = 256,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, int]:
     """Build exact blocked-max sorted interval index for 1D ``[lo, hi]`` queries (zero rounding)."""
-    n = int(lo.shape[0])
+    if isinstance(block_size, bool) or not isinstance(block_size, (int, np.integer)) or int(block_size) < 1:
+        raise ValueError("block_size must be a positive integer")
+    bs = int(block_size)
+    lo_arr = np.asarray(lo, dtype=np.float64)
+    hi_arr = np.asarray(hi, dtype=np.float64)
+    if lo_arr.ndim != 1 or hi_arr.shape != lo_arr.shape:
+        raise ValueError("lo and hi must be 1D arrays of equal shape")
+    n = int(lo_arr.shape[0])
     if n == 0:
         empty_i = np.empty(0, dtype=np.int64)
         empty_f = np.empty(0, dtype=np.float64)
-        return empty_i, empty_f, empty_f, empty_f, block_size
-    order = np.argsort(lo, kind="quicksort")
-    lo_s = np.ascontiguousarray(lo[order], dtype=np.float64)
-    hi_s = np.ascontiguousarray(hi[order], dtype=np.float64)
-    n_blocks = (n + block_size - 1) // block_size
-    pad = n_blocks * block_size - n
+        return empty_i, empty_f, empty_f, empty_f, bs
+    order = np.argsort(lo_arr, kind="quicksort")
+    lo_s = np.ascontiguousarray(lo_arr[order], dtype=np.float64)
+    hi_s = np.ascontiguousarray(hi_arr[order], dtype=np.float64)
+    n_blocks = (n + bs - 1) // bs
+    pad = n_blocks * bs - n
     if pad:
-        hi_pad = np.empty(n_blocks * block_size, dtype=np.float64)
+        hi_pad = np.empty(n_blocks * bs, dtype=np.float64)
         hi_pad[:n] = hi_s
         hi_pad[n:] = -math.inf
     else:
         hi_pad = hi_s
-    block_max_hi = hi_pad.reshape(n_blocks, block_size).max(axis=1)
-    return order, lo_s, hi_s, block_max_hi, block_size
+    # Use fmax (not max) so a single NaN hi cannot poison valid intervals in the same block.
+    block_max_hi = np.fmax.reduce(hi_pad.reshape(n_blocks, bs), axis=1)
+    return order, lo_s, hi_s, block_max_hi, bs
 
 
 def _v291_query_x_intervals(
@@ -1081,7 +1089,7 @@ def _v291_query_x_intervals(
 ) -> np.ndarray:
     """Return sorted original indices matching ``(lo < lo_upper)``/``<=`` and ``(hi >= hi_lower)``/``>``."""
     order, lo_s, hi_s, block_max_hi, block_size = x_index
-    if order.size == 0:
+    if order.size == 0 or math.isnan(lo_upper) or math.isnan(hi_lower):
         return np.empty(0, dtype=np.int64)
     end = int(np.searchsorted(lo_s, lo_upper, side="left" if strict_lo else "right"))
     if end == 0:
