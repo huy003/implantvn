@@ -9,8 +9,29 @@ from typing import Any, Callable
 
 import numpy as np
 
+from ivn.ai_anatomy_extractors import (
+    PROTOCOL_CRESTAL_SINUS_LIFT,
+    PROTOCOL_LATERAL_WINDOW_SINUS_LIFT,
+    PROTOCOL_NO_SINUS_OVERLYING,
+    PROTOCOL_NO_SUBANTRAL_BONE,
+    PROTOCOL_STANDARD_IMPLANT,
+    AnatomyExtractionError,
+    SinusFloorRBHProfile,
+    extract_sinus_floor_rbh_profile,
+)
+from ivn.bone_graft_reduction_sim import (
+    ALLOWED_DOME_PROFILES,
+    DEFAULT_PROSTHETIC_SPACE_MM,
+    BoneGraftReductionError,
+    BoneReductionSimResult,
+    SinusGraftDomeResult,
+    SocketJumpingGapResult,
+    estimate_sinus_graft_dome_volume,
+    estimate_socket_jumping_gap_volume,
+    simulate_bone_reduction_plane,
+)
 from ivn.frames import FrameError
-from ivn.geom.grid import GeometryError, LabelMap
+from ivn.geom.grid import GeometryError, LabelMap, assert_affine_matches
 from ivn.graft_region import GraftRegionError
 from ivn.review import ReviewGraph as _REVIEW_GRAPH_CLS
 from ivn.sinus import SinusError
@@ -18,11 +39,206 @@ from ivn.sinus_lift import SinusLiftPlanSpec
 
 from ..logic import lateral_sinus_window_step, sinus_step
 
+_AI_SINUS_RBH_BTN_TEXT = "AI đo sàn xoang & chiều cao xương RBH (Nháp)"
+_AI_GRAFT_SIM_BTN_TEXT = "Mô phỏng ghép xương xoang / hạ mào xương"
+_AI_DRAFT_HEADER = "BẢN NHÁP AI (draft_ai / ESTIMATED) · Cần bác sĩ xác nhận · CHƯA duyệt CS-2."
+_DOME_PROFILE_KEYS: tuple[str, ...] = ("ellipsoid", "paraboloid", "cylinder")
+_DOME_PROFILE_LABELS: tuple[str, ...] = (
+    "Elipxoit (ellipsoid)",
+    "Parabol (paraboloid)",
+    "Trụ (cylinder)",
+)
+_RBH_PROTOCOL_BADGES: dict[str, str] = {
+    PROTOCOL_STANDARD_IMPLANT: "[CHUẨN · Standard ≥8 mm]",
+    PROTOCOL_CRESTAL_SINUS_LIFT: "[NÂNG QUA MÀO · Crestal 4–8 mm]",
+    PROTOCOL_LATERAL_WINDOW_SINUS_LIFT: "[CỬA SỔ BÊN · Lateral <4 mm]",
+    PROTOCOL_NO_SINUS_OVERLYING: "[KHÔNG CÓ XOANG PHÍA TRÊN]",
+    PROTOCOL_NO_SUBANTRAL_BONE: "[KHÔNG CÓ XƯƠNG DƯỚI XOANG · UNKNOWN]",
+}
+
 
 def _sanitize_status(text: str) -> str:
     from .chairside_panel import _sanitize_ui_status_text
 
     return _sanitize_ui_status_text(text)
+
+
+def _qt_current_index(combo: Any) -> int:
+    if combo is None:
+        return -1
+    raw = getattr(combo, "currentIndex", -1)
+    val = raw() if callable(raw) else raw
+    if isinstance(val, (bool, np.bool_)) or not isinstance(val, (int, np.integer)):
+        return -1
+    return int(val)
+
+
+def _qt_wrap_safe_button(qt: Any, button: Any, tooltip: str) -> None:
+    set_tip = getattr(button, "setToolTip", None)
+    if callable(set_tip):
+        set_tip(tooltip)
+    set_min_w = getattr(button, "setMinimumWidth", None)
+    if callable(set_min_w):
+        set_min_w(0)
+    sp_cls = getattr(qt, "QSizePolicy", None)
+    ignored = getattr(sp_cls, "Ignored", None) if sp_cls is not None else None
+    fixed = getattr(sp_cls, "Fixed", None) if sp_cls is not None else None
+    set_sp = getattr(button, "setSizePolicy", None)
+    if ignored is not None and fixed is not None and callable(set_sp):
+        set_sp(ignored, fixed)
+
+
+def _qt_wrap_safe_combo(qt: Any, combo: Any, tooltip: str = "") -> None:
+    if tooltip:
+        set_tip = getattr(combo, "setToolTip", None)
+        if callable(set_tip):
+            set_tip(tooltip)
+    set_min_w = getattr(combo, "setMinimumWidth", None)
+    if callable(set_min_w):
+        set_min_w(0)
+    sp_cls = getattr(qt, "QSizePolicy", None)
+    ignored = getattr(sp_cls, "Ignored", None) if sp_cls is not None else None
+    fixed = getattr(sp_cls, "Fixed", None) if sp_cls is not None else None
+    set_sp = getattr(combo, "setSizePolicy", None)
+    if ignored is not None and fixed is not None and callable(set_sp):
+        set_sp(ignored, fixed)
+    adj_cls = getattr(type(combo), "AdjustToMinimumContentsLengthWithIcon", None)
+    if adj_cls is None:
+        cb_cls = getattr(qt, "QComboBox", None)
+        adj_cls = getattr(cb_cls, "AdjustToMinimumContentsLengthWithIcon", None) if cb_cls is not None else None
+    set_adj = getattr(combo, "setSizeAdjustPolicy", None)
+    if adj_cls is not None and callable(set_adj):
+        set_adj(adj_cls)
+
+
+def _qt_wrap_form_rows(qt: Any, form_layout: Any) -> None:
+    wrap_cls = getattr(qt, "QFormLayout", None)
+    wrap_all = getattr(wrap_cls, "WrapAllRows", None) if wrap_cls is not None else None
+    set_policy = getattr(form_layout, "setRowWrapPolicy", None)
+    if wrap_all is not None and callable(set_policy):
+        set_policy(wrap_all)
+
+
+def _make_collapsible_section(qt: Any, title_qt: str, title_ctk: str | None = None, *, collapsed: bool = True) -> Any:
+    ctk_cls = None
+    try:
+        import ctk  # type: ignore
+    except ImportError:
+        ctk = None
+    if ctk is not None:
+        ctk_cls = getattr(ctk, "ctkCollapsibleButton", None)
+    if ctk_cls is not None:
+        box = ctk_cls()
+        box.text = title_qt if title_ctk is None else title_ctk
+        _set_section_collapsed(box, collapsed)
+        return box
+    return qt.QGroupBox(title_qt)
+
+
+def _set_section_collapsed(box: Any, value: bool) -> None:
+    if box is None:
+        return
+    flag = bool(value)
+    if hasattr(box, "collapsed"):
+        try:
+            box.collapsed = flag
+            return
+        except (AttributeError, TypeError):
+            pass
+    setter = getattr(box, "setCollapsed", None)
+    if callable(setter):
+        setter(flag)
+
+
+def _qt_set_label_text(label: Any, text: str) -> None:
+    if label is not None and hasattr(label, "setText"):
+        label.setText(text)
+
+
+def _qt_set_enabled(widget: Any, flag: bool) -> None:
+    if widget is not None and hasattr(widget, "setEnabled"):
+        widget.setEnabled(bool(flag))
+
+
+def _real_scalar(value: Any, label: str, *, allow_zero: bool = False) -> float:
+    if isinstance(value, (bool, np.bool_)) or not isinstance(
+        value, (int, float, np.integer, np.floating)
+    ):
+        raise ValueError(f"{label}: không hợp lệ.")
+    if np.iscomplexobj(value):
+        raise ValueError(f"{label}: không chấp nhận số phức.")
+    out = float(value)
+    if not math.isfinite(out) or out < 0.0 or (out == 0.0 and not allow_zero):
+        op = "≥ 0" if allow_zero else "> 0"
+        raise ValueError(f"{label}: phải hữu hạn và {op}.")
+    return out
+
+
+def _point_vec3(values: Any, label: str) -> np.ndarray:
+    if values is None or sinus_step._has_bool_elements(values) or np.iscomplexobj(values):
+        raise ValueError(f"{label}: tọa độ không hợp lệ.")
+    try:
+        raw = np.asarray(values)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{label}: không chuyển được sang mảng số.") from exc
+    if raw.dtype == np.dtype(bool) or raw.dtype.kind not in "iuf" or np.iscomplexobj(raw):
+        raise ValueError(f"{label}: chỉ chấp nhận tọa độ số thực.")
+    arr = np.asarray(raw, dtype=np.float64)
+    if arr.shape != (3,) or not np.all(np.isfinite(arr)):
+        raise ValueError(f"{label}: cần 3 tọa độ hữu hạn.")
+    return arr
+
+
+def _is_real_affine_like(affine: Any) -> bool:
+    if affine is None:
+        return False
+    arr = np.asarray(affine)
+    if arr.dtype == np.dtype(bool) or arr.dtype.kind not in "iuf" or np.iscomplexobj(arr):
+        return False
+    return True
+
+
+def _unit_vec3(values: Any, label: str) -> np.ndarray:
+    arr = _point_vec3(values, label)
+    norm = float(np.linalg.norm(arr))
+    if not math.isfinite(norm) or norm <= 1e-9:
+        raise ValueError(f"{label}: vector suy biến.")
+    return arr / norm
+
+
+def _mask_bool_copy(label_map: LabelMap, label: str) -> np.ndarray:
+    raw = label_map.data
+    if not isinstance(raw, np.ndarray) or raw.ndim != 3:
+        raise ValueError(f"{label}: cần mặt nạ 3D [k, j, i].")
+    if np.iscomplexobj(raw) or raw.dtype.kind not in "biu":
+        raise ValueError(f"{label}: chỉ chấp nhận mặt nạ nhị phân hoặc số nguyên.")
+    if raw.dtype.kind == "i" and bool(np.any(raw < 0)):
+        raise ValueError(f"{label}: mặt nạ chứa nhãn âm không hợp lệ.")
+    if raw.dtype == np.dtype(bool):
+        return np.array(raw, dtype=bool, copy=True)
+    return np.array(raw > 0, dtype=bool, copy=True)
+
+
+def _mask_from_bundle(bundle: Any, keys: tuple[str, ...]) -> LabelMap | None:
+    if bundle is None:
+        return None
+    masks = getattr(bundle, "masks", None)
+    if not isinstance(masks, Mapping):
+        return None
+    for key in keys:
+        raw = masks.get(key)
+        if raw is None:
+            continue
+        if isinstance(raw, LabelMap):
+            return raw
+        data = getattr(raw, "data", None)
+        affine = getattr(raw, "affine_ijk_to_lps", None)
+        if isinstance(data, np.ndarray) and _is_real_affine_like(affine):
+            return LabelMap(data, affine)
+        vol_aff = getattr(bundle, "volume_affine_lps", None)
+        if isinstance(raw, np.ndarray) and _is_real_affine_like(vol_aff):
+            return LabelMap(raw, vol_aff)
+    return None
 
 
 class SinusPanel:
@@ -41,6 +257,27 @@ class SinusPanel:
     _window_wall_thickness: Any = None
     _window_run_button: Any = None
     _window_fields: tuple[Any, ...] = ()
+    last_ai_sinus_rbh_profile: SinusFloorRBHProfile | None = None
+    ai_sinus_rbh_error: str | None = None
+    last_sinus_graft_dome: SinusGraftDomeResult | None = None
+    last_socket_jumping_gap: SocketJumpingGapResult | None = None
+    last_bone_reduction_sim: BoneReductionSimResult | None = None
+    bone_graft_sim_error: str | None = None
+    _get_sinus_mask: Callable[[], LabelMap | None] | None = None
+    _get_socket_mask: Callable[[], LabelMap | None] | None = None
+    _ai_sinus_box: Any = None
+    _ai_sinus_rbh_button: Any = None
+    _ai_sinus_rbh_status: Any = None
+    _ai_graft_box: Any = None
+    _ai_graft_elevation: Any = None
+    _ai_graft_radius: Any = None
+    _ai_graft_profile: Any = None
+    _ai_socket_apex_diam: Any = None
+    _ai_reduction_depth: Any = None
+    _ai_prosthetic_space: Any = None
+    _ai_graft_sim_button: Any = None
+    _ai_graft_sim_status: Any = None
+    _ai_graft_fields: tuple[Any, ...] = ()
 
     def __init__(
         self,
@@ -112,6 +349,70 @@ class SinusPanel:
         self._run = qt.QPushButton("Phân đoạn xoang và đo RBH")
         self._run.clicked.connect(lambda _checked=False: self.run())
         form.addRow(self._run)
+
+        self._ai_sinus_box = _make_collapsible_section(
+            qt,
+            "AI sàn xoang & RBH (Nháp)",
+            "AI sàn xoang && RBH (Nháp)",
+            collapsed=True,
+        )
+        ai_sinus_form = qt.QFormLayout(self._ai_sinus_box)
+        _qt_wrap_form_rows(qt, ai_sinus_form)
+        ai_sinus_note = qt.QLabel(
+            "Đo RBH xuyên xương hàm trên tới sàn xương xoang theo trục +k của ảnh (draft_ai / ESTIMATED). "
+            "Cần bác sĩ xác nhận trên CBCT."
+        )
+        ai_sinus_note.setWordWrap(True)
+        ai_sinus_form.addRow(ai_sinus_note)
+        self._ai_sinus_rbh_button = qt.QPushButton(_AI_SINUS_RBH_BTN_TEXT)
+        _qt_wrap_safe_button(qt, self._ai_sinus_rbh_button, _AI_SINUS_RBH_BTN_TEXT)
+        self._ai_sinus_rbh_button.clicked.connect(lambda _checked=False: self.run_ai_sinus_rbh())
+        ai_sinus_form.addRow(self._ai_sinus_rbh_button)
+        self._ai_sinus_rbh_status = qt.QLabel("")
+        self._ai_sinus_rbh_status.setTextFormat(qt.Qt.PlainText)
+        self._ai_sinus_rbh_status.setWordWrap(True)
+        ai_sinus_form.addRow(self._ai_sinus_rbh_status)
+        form.addRow(self._ai_sinus_box)
+
+        self._ai_graft_box = _make_collapsible_section(
+            qt,
+            "Mô phỏng ghép xương xoang / hạ mào xương (Nháp)",
+            collapsed=True,
+        )
+        ai_graft_form = qt.QFormLayout(self._ai_graft_box)
+        _qt_wrap_form_rows(qt, ai_graft_form)
+        ai_graft_note = qt.QLabel(
+            "Ước lượng thể tích ghép vòm xoang, jumping-gap ổ nhổ và mặt cắt hạ mào xương "
+            "(guideline_default · ESTIMATED, không thay thế phê duyệt lâm sàng)."
+        )
+        ai_graft_note.setWordWrap(True)
+        ai_graft_form.addRow(ai_graft_note)
+        self._ai_graft_elevation = qt.QLineEdit()
+        self._ai_graft_radius = qt.QLineEdit()
+        self._ai_graft_profile = qt.QComboBox()
+        self._ai_graft_profile.addItems(list(_DOME_PROFILE_LABELS))
+        _qt_wrap_safe_combo(qt, self._ai_graft_profile, "Chọn dạng vòm ghép xoang")
+        self._ai_socket_apex_diam = qt.QLineEdit()
+        self._ai_reduction_depth = qt.QLineEdit()
+        self._ai_prosthetic_space = qt.QLineEdit()
+        ai_graft_form.addRow("Độ nâng xoang (mm)", self._ai_graft_elevation)
+        ai_graft_form.addRow("Bán kính vòm ghép (mm)", self._ai_graft_radius)
+        ai_graft_form.addRow("Dạng vòm ghép", self._ai_graft_profile)
+        ai_graft_form.addRow("Đường kính chóp (mm, tùy chọn)", self._ai_socket_apex_diam)
+        ai_graft_form.addRow("Sâu hạ mào xương (mm, tùy chọn)", self._ai_reduction_depth)
+        ai_graft_form.addRow(
+            f"Khoảng phục hình (mm, trống={DEFAULT_PROSTHETIC_SPACE_MM:g})",
+            self._ai_prosthetic_space,
+        )
+        self._ai_graft_sim_button = qt.QPushButton(_AI_GRAFT_SIM_BTN_TEXT)
+        _qt_wrap_safe_button(qt, self._ai_graft_sim_button, _AI_GRAFT_SIM_BTN_TEXT)
+        self._ai_graft_sim_button.clicked.connect(lambda _checked=False: self.run_bone_graft_reduction_sim())
+        ai_graft_form.addRow(self._ai_graft_sim_button)
+        self._ai_graft_sim_status = qt.QLabel("")
+        self._ai_graft_sim_status.setTextFormat(qt.Qt.PlainText)
+        self._ai_graft_sim_status.setWordWrap(True)
+        ai_graft_form.addRow(self._ai_graft_sim_status)
+        form.addRow(self._ai_graft_box)
         title = "Mô phỏng nâng màng xoang & vùng ghép xương · NHÁP"
         try:
             import ctk
@@ -229,6 +530,16 @@ class SinusPanel:
         )
         for field in self._window_fields:
             field.textChanged.connect(self._clear_lateral_window_qc)
+        self._ai_graft_fields = (
+            self._ai_graft_elevation,
+            self._ai_graft_radius,
+            self._ai_socket_apex_diam,
+            self._ai_reduction_depth,
+            self._ai_prosthetic_space,
+        )
+        for field in self._ai_graft_fields:
+            field.textChanged.connect(self._clear_bone_graft_sim)
+        self._ai_graft_profile.currentIndexChanged.connect(self._clear_bone_graft_sim)
         self._approach.currentIndexChanged.connect(self._invalidate)
         self.refresh()
 
@@ -280,6 +591,18 @@ class SinusPanel:
         if lbl is not None and hasattr(lbl, "setText"):
             lbl.setText(text)
 
+    def _clear_ai_sinus_rbh(self, *_args: Any, text: str = "") -> None:
+        self.last_ai_sinus_rbh_profile = None
+        self.ai_sinus_rbh_error = None
+        _qt_set_label_text(getattr(self, "_ai_sinus_rbh_status", None), _sanitize_status(text) if text else "")
+
+    def _clear_bone_graft_sim(self, *_args: Any, text: str = "") -> None:
+        self.last_sinus_graft_dome = None
+        self.last_socket_jumping_gap = None
+        self.last_bone_reduction_sim = None
+        self.bone_graft_sim_error = None
+        _qt_set_label_text(getattr(self, "_ai_graft_sim_status", None), _sanitize_status(text) if text else "")
+
     def _invalidate(self, *_args: Any) -> None:
         nodes = self._preview, self._lift_preview, self._graft_preview
         self._preview = self._lift_preview = self._graft_preview = None
@@ -287,6 +610,8 @@ class SinusPanel:
         for node in nodes:
             sinus_step.remove_draft_node(node)
         self._clear_lateral_window_qc()
+        self._clear_ai_sinus_rbh()
+        self._clear_bone_graft_sim()
         self._status.setText(sinus_step.UNKNOWN_RBH)
         # Seed moves arrive here through the point observers: let an open Step 7 editor re-read the sinus.
         self._notify_sinus_change()
@@ -336,12 +661,29 @@ class SinusPanel:
 
     def _reset_fields(self) -> None:
         self._set_draft_collapsed(True)
+        _set_section_collapsed(getattr(self, "_ai_sinus_box", None), True)
+        _set_section_collapsed(getattr(self, "_ai_graft_box", None), True)
         for field in self._case_fields:
             field.clear()
         for field in getattr(self, "_window_fields", ()):
             if field is not None and hasattr(field, "clear"):
                 field.clear()
+        for field in getattr(self, "_ai_graft_fields", ()):
+            if field is not None and hasattr(field, "clear"):
+                field.clear()
+        prof_combo = getattr(self, "_ai_graft_profile", None)
+        if prof_combo is not None and hasattr(prof_combo, "setCurrentIndex"):
+            block = getattr(prof_combo, "blockSignals", None)
+            if callable(block):
+                block(True)
+            try:
+                prof_combo.setCurrentIndex(0)
+            finally:
+                if callable(block):
+                    block(False)
         self._clear_lateral_window_qc()
+        self._clear_ai_sinus_rbh()
+        self._clear_bone_graft_sim()
         self._approach.setCurrentIndex(0)
         preset = self._preset
         defaults = (*preset.roi_size_mm, preset.air_threshold, preset.bone_threshold, preset.error_budget_mm)
@@ -393,6 +735,8 @@ class SinusPanel:
         self._graft.setEnabled(False)
         if self._window_box is not None and hasattr(self._window_box, "setEnabled"):
             self._window_box.setEnabled(False)
+        _qt_set_enabled(getattr(self, "_ai_sinus_box", None), False)
+        _qt_set_enabled(getattr(self, "_ai_graft_box", None), False)
         if hasattr(self._draft, "setEnabled"):
             self._draft.setEnabled(False)
 
@@ -450,6 +794,8 @@ class SinusPanel:
         self._graft.setEnabled(active and implant is not None)
         if self._window_box is not None and hasattr(self._window_box, "setEnabled"):
             self._window_box.setEnabled(active and implant is not None)
+        _qt_set_enabled(getattr(self, "_ai_sinus_box", None), active)
+        _qt_set_enabled(getattr(self, "_ai_graft_box", None), active)
         if hasattr(self._draft, "setEnabled"):
             self._draft.setEnabled(active)
         if volume is None:
@@ -463,6 +809,11 @@ class SinusPanel:
         self._clear_points()
         self._invalidate()
         self._clear_lateral_window_qc()
+        self._clear_ai_sinus_rbh()
+        self._clear_bone_graft_sim()
+        self._set_draft_collapsed(True)
+        _set_section_collapsed(getattr(self, "_ai_sinus_box", None), True)
+        _set_section_collapsed(getattr(self, "_ai_graft_box", None), True)
 
     def _place_point(self, kind: str) -> None:
         import slicer
@@ -716,6 +1067,413 @@ class SinusPanel:
         if lbl is not None and hasattr(lbl, "setText"):
             lbl.setText(status_text)
 
+    def _current_pathway(self) -> str | None:
+        getter = getattr(self, "_get_pathway", None)
+        raw = getter() if callable(getter) else None
+        return None if raw is None else str(raw)
+
+    def _resolve_sinus_mask_for_ai(self) -> LabelMap | None:
+        # Clinician mask takes precedence; if it went stale or moved, fail closed (never fall back to AI).
+        clinician_lm = self.clinician_sinus_mask()
+        if clinician_lm is not None:
+            return clinician_lm
+        getter = getattr(self, "_get_sinus_mask", None)
+        return getter() if callable(getter) else None
+
+    def _parse_optional_scalar(
+        self,
+        field: Any,
+        label: str,
+        *,
+        allow_zero: bool = False,
+        max_abs: float = 1.0e6,
+    ) -> float | None:
+        raw = self._field_text(field)
+        if not raw:
+            return None
+        try:
+            val = float(raw.replace(",", "."))
+        except ValueError as exc:
+            raise ValueError(f"{label}: phải là giá trị số hợp lệ.") from exc
+        if not math.isfinite(val) or abs(val) > max_abs:
+            raise ValueError(f"{label}: giá trị không hữu hạn hoặc vượt giới hạn.")
+        if val < 0.0 or (val == 0.0 and not allow_zero):
+            op = "≥ 0" if allow_zero else "> 0"
+            raise ValueError(f"{label}: phải {op}.")
+        return 0.0 if val == 0.0 else val
+
+    def _collect_rbh_stations(self) -> tuple[list[tuple[float, float, float]], list[str]]:
+        stations: list[tuple[float, float, float]] = []
+        labels: list[str] = []
+        site = sinus_step.point_node_to_lps(self._points.get("site"))
+        if site is not None:
+            stations.append(tuple(float(c) for c in site))
+            labels.append("Điểm mào xương")
+        implant = self._implant()
+        if implant is not None and getattr(implant, "platform_lps", None) is not None:
+            plat_vec = np.asarray(implant.platform_lps, dtype=np.float64)
+            if (
+                sinus_step._has_bool_elements(implant.platform_lps)
+                or np.iscomplexobj(plat_vec)
+                or plat_vec.shape != (3,)
+                or not np.all(np.isfinite(plat_vec))
+            ):
+                raise ValueError("Platform implant không hợp lệ.")
+            plat = (float(plat_vec[0]), float(plat_vec[1]), float(plat_vec[2]))
+            if not any(float(np.linalg.norm(np.asarray(plat) - np.asarray(s))) <= 1e-6 for s in stations):
+                stations.append(plat)
+                labels.append("Platform implant")
+        return stations, labels
+
+    def _format_ai_sinus_rbh_status(
+        self,
+        profile: SinusFloorRBHProfile,
+        station_labels: list[str],
+    ) -> str:
+        min_text = f"{profile.min_rbh_mm:.2f} mm" if profile.min_rbh_mm is not None else "UNKNOWN"
+        lines = [
+            _AI_DRAFT_HEADER,
+            f"Sàn xoang: Phải {profile.right_floor_point_count_total} điểm · "
+            f"Trái {profile.left_floor_point_count_total} điểm.",
+            f"RBH tối thiểu: {min_text} (đã đo {profile.measured_station_count}/{len(profile.stations)} trạm).",
+        ]
+        if profile.sinus_fov_truncated:
+            faces = ", ".join(profile.sinus_fov_touched_faces) or "FOV"
+            lines.append(f"⚠ Chạm biên FOV ({faces}): kiểm tra biên cắt trước khi tin RBH.")
+        combined_warnings: list[str] = list(profile.warnings)
+        for st in profile.stations:
+            label = station_labels[st.station_index] if st.station_index < len(station_labels) else f"Trạm {st.station_index + 1}"
+            badge = _RBH_PROTOCOL_BADGES.get(st.protocol_hint, f"[{st.protocol_hint}]")
+            rbh_str = f"{st.rbh_mm:.2f} mm" if st.rbh_mm is not None else "UNKNOWN"
+            mucosa_str = (
+                f" · khe niêm mạc {st.mucosa_gap_mm:.2f} mm"
+                if st.mucosa_gap_mm is not None and st.mucosa_gap_mm > 0.0
+                else ""
+            )
+            fov_str = " · ⚠ FOV" if st.fov_truncated else ""
+            lines.append(f"• {label}: RBH {rbh_str}{mucosa_str} {badge}{fov_str}")
+            if st.lateral_window_qc_recommended:
+                lines.append("  → Khuyến nghị chạy QC cửa sổ mở xoang bên (Caldwell-Luc).")
+            combined_warnings.extend(st.warnings)
+        lines.append(
+            f"Sai số tham khảo: {profile.sinus_error_budget_ref_mm:.2f} mm "
+            "(ivn_synthetic_check, KHÔNG phải ngưỡng BSR)."
+        )
+        dedup_warnings = list(dict.fromkeys(w for w in combined_warnings if str(w).strip()))
+        if dedup_warnings:
+            lines.append("Cảnh báo:")
+            for warning in dedup_warnings:
+                lines.append(f"• {warning}")
+        else:
+            lines.append(
+                "Cảnh báo: Chưa có cảnh báo tự động — UNKNOWN lâm sàng "
+                "(bắt buộc bác sĩ kiểm trên CBCT)."
+            )
+        return _sanitize_status("\n".join(lines))
+
+    def run_ai_sinus_rbh(self) -> SinusFloorRBHProfile | None:
+        """Extract draft maxillary sinus floor & bony RBH profile (never auto-approves CS-2)."""
+        self.refresh()
+        self._clear_ai_sinus_rbh()
+        self._clear_bone_graft_sim()
+        if not self._active:
+            return None
+        pathway = self._current_pathway()
+        if pathway == "mandible":
+            msg = "UNKNOWN · Chỉ hỗ trợ đo sàn xoang trên ca hàm trên / hai hàm."
+            self.ai_sinus_rbh_error = msg
+            _qt_set_label_text(self._ai_sinus_rbh_status, _sanitize_status(msg))
+            return None
+        try:
+            sinus_lm = self._resolve_sinus_mask_for_ai()
+            if sinus_lm is None:
+                msg = (
+                    "UNKNOWN · Thiếu mặt nạ xoang hàm (maxillary_sinus). "
+                    "Hãy chạy 'Phân đoạn xoang và đo RBH' hoặc nạp mặt nạ trước."
+                )
+                self.ai_sinus_rbh_error = msg
+                _qt_set_label_text(self._ai_sinus_rbh_status, _sanitize_status(msg))
+                return None
+            bone_lm = self._get_bone() if callable(self._get_bone) else None
+            if bone_lm is None:
+                msg = "UNKNOWN · Thiếu mặt nạ xương hàm trên (maxilla_skull / bone)."
+                self.ai_sinus_rbh_error = msg
+                _qt_set_label_text(self._ai_sinus_rbh_status, _sanitize_status(msg))
+                return None
+            assert_affine_matches(sinus_lm.affine, bone_lm.affine, "sinus/bone")
+            stations, labels = self._collect_rbh_stations()
+            if not stations:
+                msg = "UNKNOWN · Đặt điểm mào xương hoặc chọn vị trí implant trước khi AI đo RBH."
+                self.ai_sinus_rbh_error = msg
+                _qt_set_label_text(self._ai_sinus_rbh_status, _sanitize_status(msg))
+                return None
+            profile = extract_sinus_floor_rbh_profile(
+                sinus_lm,
+                bone_lm,
+                sinus_lm.affine,
+                np.asarray(stations, dtype=np.float64),
+            )
+        except (AnatomyExtractionError, SinusError, FrameError, GeometryError, ValueError, RuntimeError) as exc:
+            msg = _sanitize_status(f"BLOCKED · Không đo được sàn xoang/RBH AI: {exc}")
+            self.ai_sinus_rbh_error = msg
+            _qt_set_label_text(self._ai_sinus_rbh_status, msg)
+            return None
+
+        self.last_ai_sinus_rbh_profile = profile
+        self.ai_sinus_rbh_error = None
+        _qt_set_label_text(
+            self._ai_sinus_rbh_status,
+            self._format_ai_sinus_rbh_status(profile, labels),
+        )
+        return profile
+
+    def run_bone_graft_reduction_sim(self) -> dict[str, Any]:
+        """Run draft sinus graft dome, socket jumping-gap, and bone reduction plane sims."""
+        self.refresh()
+        self._clear_bone_graft_sim()
+        summary: dict[str, Any] = {
+            "sinus_graft_dome": None,
+            "socket_jumping_gap": None,
+            "bone_reduction": None,
+            "errors": [],
+        }
+        if not self._active:
+            return summary
+
+        pathway = self._current_pathway()
+        implant = self._implant()
+        lines: list[str] = [_AI_DRAFT_HEADER]
+        errors: list[str] = []
+        ran_any = False
+
+        # 1) Sinus graft dome volume simulation
+        try:
+            elev_mm = self._parse_optional_scalar(self._ai_graft_elevation, "Độ nâng xoang")
+            rad_mm = self._parse_optional_scalar(self._ai_graft_radius, "Bán kính vòm ghép")
+            if (elev_mm is None) != (rad_mm is None):
+                raise ValueError("Cần nhập đủ cả độ nâng xoang và bán kính vòm ghép.")
+            if elev_mm is None and rad_mm is None:
+                lines.append("• Vòm ghép xoang: chưa chạy (chưa nhập độ nâng & bán kính vòm).")
+            elif pathway == "mandible":
+                lines.append("• Vòm ghép xoang: UNKNOWN (chỉ hỗ trợ ca hàm trên / hai hàm).")
+            elif implant is None:
+                lines.append("• Vòm ghép xoang: UNKNOWN (cần vị trí implant).")
+            else:
+                sinus_lm = self._resolve_sinus_mask_for_ai()
+                if sinus_lm is None:
+                    lines.append("• Vòm ghép xoang: UNKNOWN (thiếu mặt nạ xoang hàm).")
+                else:
+                    sinus_bool = _mask_bool_copy(sinus_lm, "sinus_mask")
+                    axis_u = _unit_vec3(implant.axis_lps, "axis_lps")
+                    plat_v = _point_vec3(implant.platform_lps, "Platform implant")
+                    length_val = _real_scalar(implant.length_mm, "Chiều dài implant")
+                    apex_lps = plat_v + length_val * axis_u
+                    if self._ai_graft_profile is None:
+                        dome_profile = "ellipsoid"
+                    else:
+                        prof_idx = _qt_current_index(self._ai_graft_profile)
+                        if not (0 <= prof_idx < len(_DOME_PROFILE_KEYS)):
+                            raise ValueError("Chưa chọn dạng vòm ghép hợp lệ.")
+                        dome_profile = _DOME_PROFILE_KEYS[prof_idx]
+                    if dome_profile not in ALLOWED_DOME_PROFILES:
+                        raise ValueError("Dạng vòm ghép không được hỗ trợ.")
+                    dome_res = estimate_sinus_graft_dome_volume(
+                        sinus_bool,
+                        sinus_lm.affine,
+                        apex_lps,
+                        axis_u,
+                        elev_mm,
+                        rad_mm,
+                        dome_profile=dome_profile,
+                    )
+                    self.last_sinus_graft_dome = dome_res
+                    summary["sinus_graft_dome"] = dome_res
+                    ran_any = True
+                    vial_text = (
+                        f"lọ {dome_res.suggested_vial_cc:g} mL"
+                        if dome_res.suggested_vial_cc is not None
+                        else (
+                            "tổ hợp " + " + ".join(f"{v:g} mL" for v in dome_res.suggested_vial_combo_cc)
+                            if dome_res.suggested_vial_combo_cc
+                            else "UNKNOWN"
+                        )
+                    )
+                    perf_text = " · ⚠ NGUY CƠ THỦNG MÀNG" if dome_res.perforation_risk else ""
+                    lines.append(
+                        f"• Vòm ghép xoang ({dome_res.dome_profile}): "
+                        f"{dome_res.graft_volume_cc:.3f} mL ({dome_res.graft_volume_mm3:.1f} mm³) · "
+                        f"giải tích {dome_res.analytic_unclipped_dome_volume_cc:.3f} mL · "
+                        f"tỷ lệ lấp {dome_res.cavity_fill_ratio:.2f} · gợi ý {vial_text}{perf_text}"
+                    )
+                    if dome_res.flags:
+                        lines.append(f"  Cờ: {', '.join(dome_res.flags)}")
+                    lines.append(f"  {dome_res.note_vi}")
+        except (BoneGraftReductionError, SinusError, FrameError, GeometryError, ValueError, RuntimeError, ArithmeticError) as exc:
+            err = f"Vòm ghép xoang BLOCKED • {exc}"
+            errors.append(err)
+            lines.append(f"• {err}")
+
+        # 2) Immediate-socket jumping-gap volume simulation
+        try:
+            socket_getter = getattr(self, "_get_socket_mask", None)
+            socket_lm = socket_getter() if callable(socket_getter) else None
+            if socket_lm is None:
+                lines.append("• Jumping-gap ổ nhổ: UNKNOWN (thiếu mặt nạ ổ nhổ răng).")
+            elif implant is None:
+                lines.append("• Jumping-gap ổ nhổ: UNKNOWN (cần vị trí implant).")
+            else:
+                socket_bool = _mask_bool_copy(socket_lm, "socket_mask")
+                diam_val = _real_scalar(implant.diameter_mm, "Đường kính implant")
+                length_val = _real_scalar(implant.length_mm, "Chiều dài implant")
+                apex_diam_opt = self._parse_optional_scalar(
+                    self._ai_socket_apex_diam,
+                    "Đường kính chóp implant",
+                )
+                apex_diam = diam_val if apex_diam_opt is None else apex_diam_opt
+                apex_note = (
+                    f" (giả định trụ đều, đường kính chóp = thân {diam_val:.2f} mm)"
+                    if apex_diam_opt is None
+                    else ""
+                )
+                gap_res = estimate_socket_jumping_gap_volume(
+                    socket_bool,
+                    socket_lm.affine,
+                    _point_vec3(implant.platform_lps, "Platform implant"),
+                    _unit_vec3(implant.axis_lps, "axis_lps"),
+                    diam_val,
+                    apex_diam,
+                    length_val,
+                )
+                self.last_socket_jumping_gap = gap_res
+                summary["socket_jumping_gap"] = gap_res
+                ran_any = True
+                g1 = f"{gap_res.buccal_gap_1mm_mm:.2f} mm" if gap_res.buccal_gap_1mm_mm is not None else "UNKNOWN"
+                g3 = f"{gap_res.buccal_gap_3mm_mm:.2f} mm" if gap_res.buccal_gap_3mm_mm is not None else "UNKNOWN"
+                gmax = f"{gap_res.max_buccal_gap_mm:.2f} mm" if gap_res.max_buccal_gap_mm is not None else "UNKNOWN"
+                lines.append(
+                    f"• Jumping-gap ổ nhổ [{gap_res.graft_recommendation}]: "
+                    f"{gap_res.jumping_gap_volume_cc:.3f} mL ({gap_res.jumping_gap_volume_mm3:.1f} mm³) · "
+                    f"khe ngoài 1 mm={g1}, 3 mm={g3}, max={gmax}{apex_note}"
+                )
+                if gap_res.flags:
+                    lines.append(f"  Cờ: {', '.join(gap_res.flags)}")
+                lines.append(f"  {gap_res.recommendation_vi}")
+        except (BoneGraftReductionError, SinusError, FrameError, GeometryError, ValueError, RuntimeError, ArithmeticError) as exc:
+            err = f"Jumping-gap BLOCKED • {exc}"
+            errors.append(err)
+            lines.append(f"• {err}")
+
+        # 3) Bone reduction plane simulation
+        try:
+            bone_lm = self._get_bone() if callable(self._get_bone) else None
+            if bone_lm is None:
+                lines.append("• Mặt cắt hạ mào xương: UNKNOWN (thiếu mặt nạ xương).")
+            else:
+                site = sinus_step.point_node_to_lps(self._points.get("site"))
+                anchor: np.ndarray | None = None
+                n_occ: np.ndarray | None = None
+                if implant is not None and getattr(implant, "platform_lps", None) is not None:
+                    plat_v = _point_vec3(implant.platform_lps, "Platform implant")
+                    axis_u = _unit_vec3(implant.axis_lps, "axis_lps")
+                    anchor = plat_v
+                    # Implant axis points apically; negated unit axis points occlusally in both arches.
+                    n_occ = -axis_u
+                elif site is not None:
+                    anchor = np.asarray(site, dtype=np.float64)
+                    col_k = _unit_vec3(bone_lm.affine[:3, 2], "affine_k")
+                    n_occ = col_k if pathway == "mandible" else -col_k
+                if anchor is None or n_occ is None:
+                    lines.append("• Mặt cắt hạ mào xương: UNKNOWN (đặt điểm mào xương hoặc chọn implant).")
+                else:
+                    bone_bool = _mask_bool_copy(bone_lm, "bone_mask")
+                    depth_opt = self._parse_optional_scalar(
+                        self._ai_reduction_depth,
+                        "Chiều sâu hạ mào xương",
+                        allow_zero=True,
+                        max_abs=50.0,
+                    )
+                    depth_mm = 0.0 if depth_opt is None else depth_opt
+                    space_opt = self._parse_optional_scalar(
+                        self._ai_prosthetic_space,
+                        "Khoảng phục hình mục tiêu",
+                        allow_zero=False,
+                        max_abs=100.0,
+                    )
+                    target_space = DEFAULT_PROSTHETIC_SPACE_MM if space_opt is None else space_opt
+                    plane_origin = anchor - depth_mm * n_occ
+
+                    hazards: list[tuple[float, float, float]] | None = None
+                    rbh_prof = self.last_ai_sinus_rbh_profile
+                    stale = getattr(self, "_sinus_stale", None)
+                    if stale is not None and stale[1] is self._get_volume():
+                        raise SinusError(stale[0])
+                    if rbh_prof is not None:
+                        combined_floors: list[tuple[float, float, float]] = [
+                            st.sinus_floor_point_lps
+                            for st in rbh_prof.stations
+                            if st.sinus_floor_point_lps is not None
+                        ]
+                        combined_floors.extend(rbh_prof.left_floor_points_lps)
+                        combined_floors.extend(rbh_prof.right_floor_points_lps)
+                        dedup_floors = list(dict.fromkeys(combined_floors))
+                        if dedup_floors:
+                            hazards = dedup_floors
+
+                    red_res = simulate_bone_reduction_plane(
+                        bone_bool,
+                        bone_lm.affine,
+                        plane_origin,
+                        n_occ,
+                        hazard_points_lps=hazards,
+                        target_prosthetic_space_mm=target_space,
+                    )
+                    self.last_bone_reduction_sim = red_res
+                    summary["bone_reduction"] = red_res
+                    ran_any = True
+                    p_prof = red_res.plateau_width_profile
+                    plat_str = (
+                        f"{p_prof.min_mm:.2f}–{p_prof.max_mm:.2f} mm (trung vị {p_prof.median_mm:.2f} mm)"
+                        if p_prof is not None
+                        else "UNKNOWN"
+                    )
+                    haz_str = (
+                        f"{red_res.min_height_to_hazard_mm:.2f} mm"
+                        if red_res.min_height_to_hazard_mm is not None
+                        else "UNKNOWN (thiếu mốc sàn xoang/nguy hiểm)"
+                    )
+                    lines.append(
+                        f"• Mặt cắt hạ mào xương [{red_res.status}] ({red_res.frozen_cut_plane.plane_id}): "
+                        f"cắt {red_res.resected_bone_volume_cc:.3f} mL ({red_res.resected_bone_volume_mm3:.1f} mm³) · "
+                        f"sâu max {red_res.max_resection_depth_mm:.2f} mm / TB {red_res.mean_resection_depth_mm:.2f} mm."
+                    )
+                    lines.append(
+                        f"  Bề rộng plateau: {plat_str} · chiều cao còn lại tới mốc nguy hiểm: {haz_str} · "
+                        f"khoảng phục hình: {red_res.target_prosthetic_space_mm:.1f} mm ({red_res.preset_source})."
+                    )
+                    if rbh_prof is not None and rbh_prof.sinus_fov_truncated:
+                        lines.append(
+                            "  ⚠ Mốc sàn xoang tham khảo chạm biên FOV ảnh CBCT; kiểm tra trước khi tin chiều cao còn lại."
+                        )
+                    if pathway == "both":
+                        lines.append(
+                            "  ⚠ Ca hai hàm: mặt cắt này chỉ kiểm tra mốc sàn xoang hàm trên (CHƯA kiểm tra ống thần kinh IAN)."
+                        )
+                    if red_res.flags:
+                        lines.append(f"  Cờ: {', '.join(red_res.flags)}")
+                    lines.append(f"  {red_res.note_vi}")
+        except (BoneGraftReductionError, SinusError, FrameError, GeometryError, ValueError, RuntimeError, ArithmeticError) as exc:
+            err = f"Hạ mào xương BLOCKED • {exc}"
+            errors.append(err)
+            lines.append(f"• {err}")
+
+        if not ran_any and not errors:
+            errors.append("UNKNOWN · Chưa đủ dữ liệu đầu vào để chạy bất kỳ mô phỏng nào.")
+            lines.append("• " + errors[-1])
+        summary["errors"] = errors
+        self.bone_graft_sim_error = "; ".join(errors) if errors else None
+        _qt_set_label_text(self._ai_graft_sim_status, _sanitize_status("\n".join(lines)))
+        return summary
+
 
 def attach_sinus_panel(
     layout: Any,
@@ -796,4 +1554,10 @@ def register_sinus_step(session: Any, layout: Any) -> SinusPanel:
 
         panel._get_review_graph = lambda: getattr(getattr(session, "gate", None), "graph", None)
         panel._get_pathway = _get_pathway
+        panel._get_sinus_mask = lambda: _mask_from_bundle(
+            getattr(session, "demo_bundle", None), ("maxillary_sinus",)
+        )
+        panel._get_socket_mask = lambda: _mask_from_bundle(
+            getattr(session, "demo_bundle", None), ("extraction_socket", "socket_mask")
+        )
     return panel

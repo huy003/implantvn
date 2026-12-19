@@ -1,9 +1,21 @@
 """Slicer Step 3 controls for drawing and editing a mandibular canal."""
 from __future__ import annotations
 
-import math
+from collections.abc import Mapping
 from dataclasses import replace
-from typing import Any, Callable, MutableMapping, Optional
+import math
+from typing import Any, Callable, Optional
+
+import numpy as np
+
+from ivn import frames
+from ivn.ai_anatomy_extractors import (
+    AnatomyExtractionError,
+    IANCanalResult,
+    IANExtractionReport,
+    extract_ian_canals_from_mask,
+)
+from ivn.geom.grid import LabelMap, assert_affine_matches
 
 from ..logic.canal_step import (
     ARTIFACT_ID,
@@ -11,11 +23,229 @@ from ..logic.canal_step import (
     STEP_INDEX,
     CanalDraft,
     SlicerCanalScene,
+    _check_fov,
     load_canal_radius_mm,
 )
 from ..logic.workflow_gate import is_ai_actor
 
 _DRAFT_LABEL = "Ước lượng (ESTIMATED) · Cần bác sĩ xác nhận trước khi duyệt."
+_AI_EXTRACT_BTN_TEXT = "AI tự trích xuất ống thần kinh IAN & vòng lặp trước (Nháp)"
+_AI_APPLY_BTN_TEXT = "Áp dụng nháp AI vào điểm điều khiển (chưa duyệt CS-2)"
+_AI_CONFIRM_TEXT = "Tôi đã kiểm tra nháp AI trên CBCT trước khi áp dụng"
+_AI_DRAFT_HEADER = "BẢN NHÁP AI (draft_ai / ESTIMATED) · Cần bác sĩ xác nhận · CHƯA duyệt CS-2."
+_AI_MAX_INTERACTIVE_POINTS = 60
+# Full-arch clinic CBCT bilateral IAN bboxes exceed 4M voxels (e.g. real_lower ~5.97M);
+# cap at 16M to stay fail-closed against oversized/OOM masks.
+_CANAL_AI_MAX_BBOX_VOXELS = 16_000_000
+_SIDE_LABELS_VI = {"left": "Trái", "right": "Phải", "midline": "Giữa"}
+
+
+def _sanitize_status(text: str) -> str:
+    from .chairside_panel import _sanitize_ui_status_text
+
+    return _sanitize_ui_status_text(text)
+
+
+def _qt_checked(widget: Any) -> bool:
+    if widget is None:
+        return False
+    is_checked = getattr(widget, "isChecked", None)
+    if callable(is_checked):
+        return bool(is_checked()) is True
+    raw = getattr(widget, "checked", False)
+    val = raw() if callable(raw) else raw
+    return val is True
+
+
+def _qt_current_index(combo: Any) -> int:
+    if combo is None:
+        return -1
+    raw = getattr(combo, "currentIndex", -1)
+    val = raw() if callable(raw) else raw
+    if isinstance(val, (bool, np.bool_)) or not isinstance(val, (int, np.integer)):
+        return -1
+    return int(val)
+
+
+def _qt_value_float(spin: Any) -> float:
+    raw = getattr(spin, "value", 0.0)
+    val = raw() if callable(raw) else raw
+    return float(val)
+
+
+def _qt_count(widget: Any) -> int:
+    raw = getattr(widget, "count", 0)
+    val = raw() if callable(raw) else raw
+    if isinstance(val, (bool, np.bool_)) or not isinstance(val, (int, np.integer)):
+        return 0
+    return int(val)
+
+
+def _qt_current_row(widget: Any) -> int:
+    raw = getattr(widget, "currentRow", -1)
+    val = raw() if callable(raw) else raw
+    if isinstance(val, (bool, np.bool_)) or not isinstance(val, (int, np.integer)):
+        return -1
+    return int(val)
+
+
+def _qt_bool_prop(widget: Any, name: str) -> bool:
+    if widget is None:
+        return False
+    raw = getattr(widget, name, False)
+    val = raw() if callable(raw) else raw
+    return val is True
+
+
+def _qt_wrap_safe_button(qt: Any, button: Any, tooltip: str) -> None:
+    set_tip = getattr(button, "setToolTip", None)
+    if callable(set_tip):
+        set_tip(tooltip)
+    set_min_w = getattr(button, "setMinimumWidth", None)
+    if callable(set_min_w):
+        set_min_w(0)
+    sp_cls = getattr(qt, "QSizePolicy", None)
+    ignored = getattr(sp_cls, "Ignored", None) if sp_cls is not None else None
+    fixed = getattr(sp_cls, "Fixed", None) if sp_cls is not None else None
+    set_sp = getattr(button, "setSizePolicy", None)
+    if ignored is not None and fixed is not None and callable(set_sp):
+        set_sp(ignored, fixed)
+
+
+def _qt_wrap_safe_combo(qt: Any, combo: Any, tooltip: str = "") -> None:
+    if tooltip:
+        set_tip = getattr(combo, "setToolTip", None)
+        if callable(set_tip):
+            set_tip(tooltip)
+    set_min_w = getattr(combo, "setMinimumWidth", None)
+    if callable(set_min_w):
+        set_min_w(0)
+    sp_cls = getattr(qt, "QSizePolicy", None)
+    ignored = getattr(sp_cls, "Ignored", None) if sp_cls is not None else None
+    fixed = getattr(sp_cls, "Fixed", None) if sp_cls is not None else None
+    set_sp = getattr(combo, "setSizePolicy", None)
+    if ignored is not None and fixed is not None and callable(set_sp):
+        set_sp(ignored, fixed)
+    adj_cls = getattr(type(combo), "AdjustToMinimumContentsLengthWithIcon", None)
+    if adj_cls is None:
+        cb_cls = getattr(qt, "QComboBox", None)
+        adj_cls = getattr(cb_cls, "AdjustToMinimumContentsLengthWithIcon", None) if cb_cls is not None else None
+    set_adj = getattr(combo, "setSizeAdjustPolicy", None)
+    if adj_cls is not None and callable(set_adj):
+        set_adj(adj_cls)
+
+
+def _make_collapsible_section(qt: Any, title: str, *, collapsed: bool = True) -> Any:
+    ctk_cls = None
+    try:
+        import ctk  # type: ignore
+    except ImportError:
+        ctk = None
+    if ctk is not None:
+        ctk_cls = getattr(ctk, "ctkCollapsibleButton", None)
+    if ctk_cls is not None:
+        box = ctk_cls()
+        box.text = title
+        _set_section_collapsed(box, collapsed)
+        return box
+    return qt.QGroupBox(title)
+
+
+def _set_section_collapsed(box: Any, value: bool) -> None:
+    if box is None:
+        return
+    flag = bool(value)
+    if hasattr(box, "collapsed"):
+        try:
+            box.collapsed = flag
+            return
+        except (AttributeError, TypeError):
+            pass
+    setter = getattr(box, "setCollapsed", None)
+    if callable(setter):
+        setter(flag)
+
+
+def _qt_set_label_text(label: Any, text: str) -> None:
+    if label is not None and hasattr(label, "setText"):
+        label.setText(text)
+
+
+def _qt_set_enabled(widget: Any, flag: bool) -> None:
+    if widget is not None and hasattr(widget, "setEnabled"):
+        widget.setEnabled(bool(flag))
+
+
+def _qt_set_checked(widget: Any, flag: bool) -> None:
+    if widget is None:
+        return
+    block = getattr(widget, "blockSignals", None)
+    if callable(block):
+        block(True)
+    try:
+        setter = getattr(widget, "setChecked", None)
+        if callable(setter):
+            setter(bool(flag))
+    finally:
+        if callable(block):
+            block(False)
+
+
+def _is_real_affine_like(affine: Any) -> bool:
+    if affine is None:
+        return False
+    arr = np.asarray(affine)
+    if arr.dtype == np.dtype(bool) or arr.dtype.kind not in "iuf" or np.iscomplexobj(arr):
+        return False
+    return True
+
+
+def _unpack_bundle_mask(raw: Any, bundle: Any) -> Optional[tuple[np.ndarray, np.ndarray]]:
+    if raw is None:
+        return None
+    if isinstance(raw, LabelMap):
+        return raw.data, raw.affine
+    data = getattr(raw, "data", None)
+    affine = getattr(raw, "affine_ijk_to_lps", None)
+    if isinstance(data, np.ndarray) and _is_real_affine_like(affine):
+        return data, np.asarray(affine, dtype=np.float64)
+    vol_aff = getattr(bundle, "volume_affine_lps", None)
+    if isinstance(raw, np.ndarray) and _is_real_affine_like(vol_aff):
+        return raw, np.asarray(vol_aff, dtype=np.float64)
+    return None
+
+
+def _fmt_pt_lps(pt: Optional[tuple[float, float, float]]) -> str:
+    if pt is None or len(pt) != 3:
+        return "UNKNOWN"
+    return f"({pt[0]:.1f}, {pt[1]:.1f}, {pt[2]:.1f}) mm"
+
+
+def _subsample_centerline_for_ui(
+    canal: IANCanalResult,
+    max_points: int = _AI_MAX_INTERACTIVE_POINTS,
+) -> tuple[list[tuple[float, float, float]], bool]:
+    pts = list(canal.centerline_lps)
+    n_pts = len(pts)
+    if n_pts <= max_points:
+        return pts, False
+    must_keep = {0, n_pts - 1}
+    if canal.anterior_loop_apex_lps is not None:
+        apex = np.asarray(canal.anterior_loop_apex_lps, dtype=np.float64)
+        arr = np.asarray(pts, dtype=np.float64)
+        apex_idx = int(np.argmin(np.linalg.norm(arr - apex[None, :], axis=1)))
+        must_keep.add(apex_idx)
+    stride_idx = np.linspace(0, n_pts - 1, max_points, dtype=int).tolist()
+    indices = sorted(set(stride_idx) | must_keep)
+    if len(indices) > max_points:
+        interior = [i for i in indices if i not in must_keep]
+        budget = max(0, max_points - len(must_keep))
+        if budget == 0:
+            indices = sorted(must_keep)
+        else:
+            pick = np.linspace(0, len(interior) - 1, budget, dtype=int).tolist()
+            indices = sorted(must_keep | {interior[k] for k in pick})
+    return [pts[i] for i in indices], True
 
 
 class _CanalTimer:
@@ -69,6 +299,18 @@ class _CanalTimer:
 
 
 class CanalPanel:
+    last_ai_canal_report: Optional[IANExtractionReport] = None
+    ai_canal_error: Optional[str] = None
+    _ai_canal_choices: tuple[IANCanalResult, ...] = ()
+    _ai_bundle_ref: Any = None
+    _ai_volume_ref: Any = None
+    _ai_box: Any = None
+    _ai_extract_button: Any = None
+    _ai_side_combo: Any = None
+    _ai_status: Any = None
+    _ai_confirm_check: Any = None
+    _ai_apply_button: Any = None
+
     def __init__(
         self, session: Any, actor_provider: Callable[[], str], on_change: Optional[Callable[[], None]] = None,
     ) -> None:
@@ -161,6 +403,38 @@ class CanalPanel:
 
         self._timer = _CanalTimer(qt.QTimer.singleShot)
         self._timer.timeout.connect(self._update_draft)
+
+        self._ai_box = _make_collapsible_section(
+            qt,
+            "Trích xuất AI ống thần kinh IAN (Bản nháp)",
+            collapsed=True,
+        )
+        ai_layout = qt.QVBoxLayout(self._ai_box)
+        self._ai_extract_button = qt.QPushButton(_AI_EXTRACT_BTN_TEXT)
+        _qt_wrap_safe_button(qt, self._ai_extract_button, _AI_EXTRACT_BTN_TEXT)
+        self._ai_extract_button.clicked.connect(lambda _checked=False: self.extract_ai_canal())
+        ai_layout.addWidget(self._ai_extract_button)
+        self._ai_side_combo = qt.QComboBox()
+        _qt_wrap_safe_combo(qt, self._ai_side_combo, "Chọn nhánh ống thần kinh IAN")
+        self._ai_side_combo.currentIndexChanged.connect(self._on_ai_side_changed)
+        ai_layout.addWidget(self._ai_side_combo)
+        self._ai_status = qt.QLabel("")
+        self._ai_status.setWordWrap(True)
+        plain_fmt = getattr(getattr(qt, "Qt", None), "PlainText", None)
+        if plain_fmt is not None and hasattr(self._ai_status, "setTextFormat"):
+            self._ai_status.setTextFormat(plain_fmt)
+        ai_layout.addWidget(self._ai_status)
+        self._ai_confirm_check = qt.QCheckBox(_AI_CONFIRM_TEXT)
+        _qt_wrap_safe_button(qt, self._ai_confirm_check, _AI_CONFIRM_TEXT)
+        self._ai_confirm_check.toggled.connect(self._sync_ai_controls)
+        ai_layout.addWidget(self._ai_confirm_check)
+        self._ai_apply_button = qt.QPushButton(_AI_APPLY_BTN_TEXT)
+        _qt_wrap_safe_button(qt, self._ai_apply_button, _AI_APPLY_BTN_TEXT)
+        self._ai_apply_button.setEnabled(False)
+        self._ai_apply_button.clicked.connect(lambda _checked=False: self.apply_ai_canal_draft())
+        ai_layout.addWidget(self._ai_apply_button)
+        layout.addWidget(self._ai_box)
+
         self.widget.destroyed.connect(self.dispose)
 
     def _eligible(self) -> bool:
@@ -201,6 +475,7 @@ class CanalPanel:
             self._end_placement()
         self._draw.setEnabled(editable)
         self._radius.setEnabled(editable and self._scene is not None)
+        self._sync_ai_controls()
         self._sync_selection()
         if self._scene is not None:
             visible = self.session.layers.mode != "patient_consultation" and self.session.step_available(STEP_INDEX)
@@ -214,7 +489,7 @@ class CanalPanel:
         self._draw.blockSignals(False)
 
     def _end_placement(self) -> None:
-        if self._place.currentNodeActive:
+        if _qt_bool_prop(self._place, "currentNodeActive"):
             self._place.setCurrentNodeActive(False)
         self._place.setCurrentNode(None)
         self._set_place_checked(False)
@@ -227,7 +502,7 @@ class CanalPanel:
         if self._scene is None:
             try:
                 self._scene = SlicerCanalScene(
-                    self._volume, self._bundle.volume_affine_lps, self._radius.value, self._queue_update,
+                    self._volume, self._bundle.volume_affine_lps, _qt_value_float(self._radius), self._queue_update,
                 )
             except GEOMETRY_ERRORS as exc:
                 self._startup_error = str(exc)
@@ -246,7 +521,7 @@ class CanalPanel:
     def _selected_index(self) -> Optional[int]:
         if self._scene is None or not self._can_edit():
             return None
-        row = self._points.currentRow
+        row = _qt_current_row(self._points)
         indices = self._scene.point_indices()
         return indices[row] if 0 <= row < len(indices) else None
 
@@ -254,7 +529,7 @@ class CanalPanel:
         index = self._selected_index()
         selected = index is not None
         self._delete.setEnabled(selected)
-        self._insert.setEnabled(selected and self._points.currentRow + 1 < self._points.count)
+        self._insert.setEnabled(selected and _qt_current_row(self._points) + 1 < _qt_count(self._points))
         point = None
         if selected:
             try:
@@ -279,10 +554,11 @@ class CanalPanel:
     def _insert_point(self, *_args: Any) -> None:
         self._end_placement()
         index = self._selected_index()
-        if index is not None and self._points.currentRow + 1 < self._points.count:
+        row = _qt_current_row(self._points)
+        if index is not None and row + 1 < _qt_count(self._points):
             try:
                 self._scene.insert_midpoint(index)
-                self._points.setCurrentRow(self._points.currentRow + 1)
+                self._points.setCurrentRow(row + 1)
             except GEOMETRY_ERRORS as exc:
                 self._status.setText(str(exc))
 
@@ -294,7 +570,9 @@ class CanalPanel:
             self._scene.markups.RemoveNthControlPoint(index)
 
     def _radius_changed(self, value: float) -> None:
-        if not math.isfinite(value) or value == self._radius.maximum:
+        max_rad_raw = getattr(self._radius, "maximum", 1000.001)
+        max_rad = float(max_rad_raw() if callable(max_rad_raw) else max_rad_raw)
+        if not math.isfinite(value) or value == max_rad:
             # The zero position is an invalid input and blocks both draft and approval.
             self._radius.blockSignals(True)
             self._radius.setValue(0.0)
@@ -316,7 +594,8 @@ class CanalPanel:
                 or getattr(self.session.gate, "is_intake_blocked", None) is not False
                 or is_ai_actor(self._actor_provider())):
             return
-        if not math.isfinite(self._radius.value) or self._radius.value <= 0:
+        rad_val = _qt_value_float(self._radius)
+        if not math.isfinite(rad_val) or rad_val <= 0:
             return
         try:
             inputs = adapter._canal_inputs()
@@ -351,7 +630,7 @@ class CanalPanel:
         had_fault = self._sync_error is not None
         prev_inputs = getattr(self._scene, "_inputs", None)
         try:
-            changed = self._scene.update(self._radius.value)
+            changed = self._scene.update(_qt_value_float(self._radius))
             if self._scene.draft is None:
                 if changed:
                     self._version_invalid_change()
@@ -382,13 +661,13 @@ class CanalPanel:
         # update() also reports rejected edits. Keep the editor in sync for correction.
         self._sync_step7()
 
-        current_row = self._points.currentRow
+        current_row = _qt_current_row(self._points)
         self._points.blockSignals(True)
         self._points.clear()
         markups = self._scene.markups
         for number, index in enumerate(self._scene.point_indices(), 1):
             self._points.addItem(f"{number} · {markups.GetNthControlPointLabel(index)}")
-        self._points.setCurrentRow(min(max(0, current_row), self._points.count - 1))
+        self._points.setCurrentRow(min(max(0, current_row), _qt_count(self._points) - 1))
         self._points.blockSignals(False)
         self.refresh()
         if self._on_change is not None:
@@ -509,6 +788,472 @@ class CanalPanel:
         if self._scene is not None:
             self._scene.dispose()
             self._scene = None
+        self._clear_ai_canal_draft()
+        _set_section_collapsed(self._ai_box, True)
+
+    def _clear_ai_canal_draft(self, status_text: str = "") -> None:
+        self.last_ai_canal_report = None
+        self.ai_canal_error = None
+        self._ai_canal_choices = ()
+        self._ai_bundle_ref = None
+        self._ai_volume_ref = None
+        combo = self._ai_side_combo
+        if combo is not None:
+            block = getattr(combo, "blockSignals", None)
+            if callable(block):
+                block(True)
+            try:
+                if hasattr(combo, "clear"):
+                    combo.clear()
+            finally:
+                if callable(block):
+                    block(False)
+        _qt_set_checked(self._ai_confirm_check, False)
+        _qt_set_label_text(self._ai_status, _sanitize_status(status_text))
+        self._sync_ai_controls()
+
+    def _selected_ai_canal(self) -> Optional[IANCanalResult]:
+        choices = self._ai_canal_choices
+        if not choices or self.last_ai_canal_report is None:
+            return None
+        if self._ai_side_combo is None:
+            return choices[0]
+        idx = _qt_current_index(self._ai_side_combo)
+        if 0 <= idx < len(choices):
+            return choices[idx]
+        return None
+
+    def _ai_draft_matches_live_case(self) -> bool:
+        return (
+            self.last_ai_canal_report is not None
+            and self._ai_bundle_ref is self.session.demo_bundle
+            and self._ai_volume_ref == getattr(self.session.demo_scene, "volume_node", None)
+            and self._selected_ai_canal() is not None
+        )
+
+    def _sync_ai_controls(self, *_args: Any) -> None:
+        editable = self._can_edit()
+        has_draft = self._ai_draft_matches_live_case()
+        if not editable or not has_draft:
+            _qt_set_checked(self._ai_confirm_check, False)
+        _qt_set_enabled(self._ai_extract_button, editable)
+        _qt_set_enabled(self._ai_side_combo, editable and has_draft and len(self._ai_canal_choices) > 0)
+        _qt_set_enabled(self._ai_confirm_check, editable and has_draft)
+        _qt_set_enabled(
+            self._ai_apply_button,
+            editable and has_draft and _qt_checked(self._ai_confirm_check),
+        )
+
+    def _on_ai_side_changed(self, *_args: Any) -> None:
+        _qt_set_checked(self._ai_confirm_check, False)
+        if self.last_ai_canal_report is not None:
+            _qt_set_label_text(
+                self._ai_status,
+                self._format_ai_canal_status(self.last_ai_canal_report, self._selected_ai_canal()),
+            )
+        self._sync_ai_controls()
+
+    def _format_ai_canal_status(
+        self,
+        report: IANExtractionReport,
+        selected: Optional[IANCanalResult],
+    ) -> str:
+        lines = [
+            _AI_DRAFT_HEADER,
+            f"Trích xuất: {len(report.canals)} nhánh · loại {report.rejected_components} đảo nhỏ "
+            f"({report.rejected_voxels} voxel).",
+            f"Khe gián đoạn nội bộ: Trái {report.left_interior_gap_mm:.2f} mm · "
+            f"Phải {report.right_interior_gap_mm:.2f} mm.",
+            "Độ tin cậy AI: CHƯA HIỆU CHUẨN (UNKNOWN · bản nháp hình học từ mask, "
+            "không có xác suất lâm sàng).",
+        ]
+        if selected is not None:
+            side_vi = _SIDE_LABELS_VI.get(selected.side, selected.side)
+            radii = [float(r) for r in selected.radii_mm]
+            mid_pt = (
+                selected.centerline_lps[len(selected.centerline_lps) // 2]
+                if selected.centerline_lps
+                else None
+            )
+            lines.append(
+                f"Nhánh chọn: {side_vi} ({selected.side}) · {selected.voxel_count} voxel · "
+                f"{len(selected.centerline_lps)} điểm tâm · dài {selected.total_length_mm:.2f} mm."
+            )
+            if radii and all(math.isfinite(r) for r in radii):
+                diams = [2.0 * r for r in radii]
+                d_min, d_med, d_max = min(diams), float(np.median(diams)), max(diams)
+                r_med = float(np.median(radii))
+                lines.append(
+                    f"Đường kính: {d_min:.2f}–{d_max:.2f} mm (trung vị {d_med:.2f} mm · "
+                    f"bán kính trung vị {r_med:.2f} mm; tham khảo BSR {2.0 * selected.bsr_observed_radius_mm:.2f} mm)."
+                )
+            else:
+                lines.append("Đường kính: UNKNOWN (thiếu dữ liệu bán kính hợp lệ).")
+            lines.append(
+                f"Tâm (LPS): sau {_fmt_pt_lps(selected.posterior_foramen_lps)} → "
+                f"giữa {_fmt_pt_lps(mid_pt)} → lỗ cằm {_fmt_pt_lps(selected.mental_foramen_lps)}."
+            )
+            if selected.anterior_loop_present:
+                lines.append(
+                    f"Vòng lặp trước: CÓ ({selected.anterior_loop_length_mm:.2f} mm "
+                    f"≥ ngưỡng {report.anterior_loop_threshold_mm:.1f} mm) · "
+                    f"Đỉnh: {_fmt_pt_lps(selected.anterior_loop_apex_lps)}."
+                )
+            else:
+                lines.append(
+                    f"Vòng lặp trước: Chưa vượt ngưỡng {report.anterior_loop_threshold_mm:.1f} mm "
+                    f"(đo {selected.anterior_loop_length_mm:.2f} mm) · "
+                    f"Đỉnh: {_fmt_pt_lps(selected.anterior_loop_apex_lps)}."
+                )
+            lines.append(
+                f"Tham chiếu: lề an toàn {selected.safety_margin_ref_mm:.1f} mm · "
+                f"sai số inward p95 OSS {selected.inward_p95_ref_mm:.2f} mm."
+            )
+        else:
+            lines.append("Nhánh chọn: UNKNOWN (chưa có dữ liệu nhánh ống thần kinh).")
+
+        combined_warnings: list[str] = list(report.warnings)
+        if selected is not None:
+            combined_warnings.extend(selected.warnings)
+        dedup_warnings = list(dict.fromkeys(w for w in combined_warnings if str(w).strip()))
+        if dedup_warnings:
+            lines.append("Cảnh báo:")
+            for warning in dedup_warnings:
+                lines.append(f"• {warning}")
+            if selected is not None and not selected.warnings:
+                lines.append(
+                    "Nhánh đang chọn chưa có cảnh báo hình học tự động — UNKNOWN lâm sàng "
+                    "(bắt buộc bác sĩ tự kiểm trên lát cắt CBCT)."
+                )
+        else:
+            lines.append(
+                "Cảnh báo: Không có cảnh báo hình học tự động — UNKNOWN lâm sàng "
+                "(bắt buộc bác sĩ tự kiểm trên lát cắt CBCT trước khi áp dụng/duyệt)."
+            )
+        lines.append("Tích xác nhận và bấm Áp dụng để chép vào điểm điều khiển (KHÔNG tự duyệt CS-2).")
+        return _sanitize_status("\n".join(lines))
+
+    def _canal_masks_from_bundle(self) -> tuple[Optional[tuple[np.ndarray, np.ndarray]], Optional[np.ndarray]]:
+        bundle = self.session.demo_bundle
+        masks = getattr(bundle, "masks", None)
+        if not isinstance(masks, Mapping):
+            return None, None
+        canal_pair = _unpack_bundle_mask(masks.get("mandibular_canal"), bundle)
+        if canal_pair is None:
+            return None, None
+        canal_data, canal_aff = canal_pair
+        vol_aff = getattr(bundle, "volume_affine_lps", None)
+        if vol_aff is not None:
+            assert_affine_matches(canal_aff, vol_aff, "mandibular_canal")
+        mand_raw = masks.get("mandible")
+        if mand_raw is None:
+            mand_raw = masks.get("bone")
+        mand_data: Optional[np.ndarray] = None
+        if mand_raw is not None:
+            mand_pair = _unpack_bundle_mask(mand_raw, bundle)
+            if mand_pair is None:
+                raise AnatomyExtractionError("mandible_mask không hợp lệ để xác định đường giữa.")
+            mand_arr, mand_aff = mand_pair
+            assert_affine_matches(mand_aff, canal_aff, "mandible_mask")
+            mand_data = mand_arr
+        return (canal_data, canal_aff), mand_data
+
+    def extract_ai_canal(self) -> Optional[IANExtractionReport]:
+        """Run draft IAN canal & anterior-loop extraction from the case mask (NEVER auto-approves CS-2)."""
+        self.refresh()
+        self._clear_ai_canal_draft()
+        if not self._can_edit():
+            msg = "BLOCKED · Cần chế độ bác sĩ (Bước 3) và mã bác sĩ để chạy trích xuất AI."
+            if is_ai_actor(self._actor_provider()):
+                msg = "BLOCKED · Tác nhân AI không được phép tự chạy/áp dụng trích xuất lâm sàng."
+            self.ai_canal_error = msg
+            _qt_set_label_text(self._ai_status, _sanitize_status(msg))
+            self._sync_ai_controls()
+            return None
+        try:
+            canal_pair, mand_data = self._canal_masks_from_bundle()
+            if canal_pair is None:
+                msg = (
+                    "UNKNOWN · Không tìm thấy mặt nạ ống thần kinh hàm dưới (mandibular_canal) "
+                    "trong ca hiện tại để AI trích xuất."
+                )
+                self.ai_canal_error = msg
+                _qt_set_label_text(self._ai_status, _sanitize_status(msg))
+                self._sync_ai_controls()
+                return None
+            canal_data, canal_aff = canal_pair
+            report = extract_ian_canals_from_mask(
+                canal_data,
+                canal_aff,
+                mandible_mask=mand_data,
+                max_bbox_voxels=_CANAL_AI_MAX_BBOX_VOXELS,
+            )
+        except (AnatomyExtractionError, *GEOMETRY_ERRORS, ValueError, RuntimeError, TypeError) as exc:
+            msg = _sanitize_status(f"BLOCKED · Không trích xuất được ống thần kinh IAN: {exc}")
+            self.ai_canal_error = msg
+            _qt_set_label_text(self._ai_status, msg)
+            self._sync_ai_controls()
+            return None
+
+        self.last_ai_canal_report = report
+        self.ai_canal_error = None
+        self._ai_canal_choices = tuple(report.canals)
+        self._ai_bundle_ref = self.session.demo_bundle
+        self._ai_volume_ref = getattr(self.session.demo_scene, "volume_node", None)
+
+        combo = self._ai_side_combo
+        if combo is not None:
+            block = getattr(combo, "blockSignals", None)
+            if callable(block):
+                block(True)
+            try:
+                if hasattr(combo, "clear"):
+                    combo.clear()
+                add_item = getattr(combo, "addItem", None)
+                if callable(add_item):
+                    for idx, canal in enumerate(self._ai_canal_choices, 1):
+                        side_vi = _SIDE_LABELS_VI.get(canal.side, canal.side)
+                        loop_tag = "có quai trước" if canal.anterior_loop_present else "không vượt ngưỡng quai"
+                        add_item(
+                            f"{idx}. {side_vi} ({canal.side}) · {canal.total_length_mm:.1f} mm · {loop_tag}"
+                        )
+                if hasattr(combo, "setCurrentIndex") and self._ai_canal_choices:
+                    combo.setCurrentIndex(0)
+            finally:
+                if callable(block):
+                    block(False)
+
+        _qt_set_checked(self._ai_confirm_check, False)
+        _qt_set_label_text(
+            self._ai_status,
+            self._format_ai_canal_status(report, self._selected_ai_canal()),
+        )
+        self._sync_ai_controls()
+        return report
+
+    def apply_ai_canal_draft(self) -> bool:
+        """Apply clinician-confirmed AI canal draft into editable markups (still unapproved, never CS-2 pass)."""
+        if not self._can_edit():
+            msg = "BLOCKED · Cần chế độ bác sĩ (Bước 3) và mã bác sĩ để áp dụng nháp AI."
+            if is_ai_actor(self._actor_provider()):
+                msg = "BLOCKED · Tác nhân AI không được phép tự áp dụng trích xuất lâm sàng."
+            self.ai_canal_error = msg
+            _qt_set_label_text(self._ai_status, _sanitize_status(msg))
+            self._sync_ai_controls()
+            return False
+        if not self._ai_draft_matches_live_case():
+            msg = "UNKNOWN · Chưa có nháp AI hợp lệ cho ca hiện tại. Hãy chạy trích xuất AI trước."
+            self.ai_canal_error = msg
+            _qt_set_label_text(self._ai_status, _sanitize_status(msg))
+            self._sync_ai_controls()
+            return False
+        if not _qt_checked(self._ai_confirm_check):
+            msg = "BLOCKED · Cần tích xác nhận đã xem xét nháp AI trên CBCT trước khi áp dụng."
+            self.ai_canal_error = msg
+            _qt_set_label_text(self._ai_status, _sanitize_status(msg))
+            self._sync_ai_controls()
+            return False
+
+        selected = self._selected_ai_canal()
+        report = self.last_ai_canal_report
+        if selected is None or report is None:
+            msg = "UNKNOWN · Chưa có nhánh nháp AI được chọn cho ca hiện tại."
+            self.ai_canal_error = msg
+            _qt_set_label_text(self._ai_status, _sanitize_status(msg))
+            self._sync_ai_controls()
+            return False
+
+        pts_lps, was_subsampled = _subsample_centerline_for_ui(selected)
+        if len(pts_lps) < 2:
+            msg = "BLOCKED · Nháp AI có ít hơn 2 điểm tâm, không thể áp dụng."
+            self.ai_canal_error = msg
+            _qt_set_label_text(self._ai_status, _sanitize_status(msg))
+            return False
+
+        try:
+            pts_lps_arr = np.asarray(pts_lps, dtype=np.float64)
+            if pts_lps_arr.ndim != 2 or pts_lps_arr.shape[1] != 3 or not np.all(np.isfinite(pts_lps_arr)):
+                raise AnatomyExtractionError("tọa độ tâm ống thần kinh AI không hữu hạn.")
+            raw_radii = np.asarray(selected.radii_mm, dtype=np.float64)
+            if raw_radii.size == 0 or not np.all(np.isfinite(raw_radii)):
+                raise AnatomyExtractionError("bán kính ống thần kinh AI rỗng hoặc không hữu hạn.")
+            med_radius = float(np.median(raw_radii))
+            max_rad_raw = getattr(self._radius, "maximum", 1000.001)
+            max_rad = float(max_rad_raw() if callable(max_rad_raw) else max_rad_raw)
+            if not math.isfinite(med_radius) or med_radius <= 0.0 or med_radius >= max_rad:
+                raise AnatomyExtractionError("bán kính ống thần kinh AI nằm ngoài miền hợp lệ.")
+            img_data = self._volume.GetImageData() if self._volume is not None else None
+            if img_data is not None and hasattr(img_data, "GetExtent"):
+                _check_fov(pts_lps_arr, self._bundle.volume_affine_lps, img_data.GetExtent())
+            pts_ras_arr = frames.lps_to_ras_points(pts_lps_arr)
+            if not np.all(np.isfinite(pts_ras_arr)):
+                raise AnatomyExtractionError("tọa độ chuyển đổi sang RAS không hữu hạn.")
+        except (AnatomyExtractionError, *GEOMETRY_ERRORS, ValueError, RuntimeError) as exc:
+            msg = _sanitize_status(f"BLOCKED · Không áp dụng được nháp AI: {exc}")
+            self.ai_canal_error = msg
+            _qt_set_label_text(self._ai_status, msg)
+            return False
+
+        self._end_placement()
+        if self._scene is None:
+            try:
+                self._scene = SlicerCanalScene(
+                    self._volume, self._bundle.volume_affine_lps, med_radius, self._queue_update,
+                )
+            except GEOMETRY_ERRORS as exc:
+                self._startup_error = str(exc)
+                self.ai_canal_error = _sanitize_status(f"BLOCKED · Không khởi tạo được cảnh ống thần kinh: {exc}")
+                _qt_set_label_text(self._ai_status, self.ai_canal_error)
+                self._update_status()
+                self._sync_step7()
+                return False
+            self._startup_error = ""
+
+        markups = self._scene.markups
+        if not (hasattr(markups, "RemoveAllControlPoints") and hasattr(markups, "AddControlPointWorld")):
+            msg = "BLOCKED · Node điểm điều khiển thiếu API nạp hàng loạt nháp AI."
+            self.ai_canal_error = msg
+            _qt_set_label_text(self._ai_status, msg)
+            return False
+
+        timer = getattr(self, "_timer", None)
+        if timer is not None:
+            timer.stop()
+
+        snapshot: list[tuple[list[float], str]] = []
+        if hasattr(markups, "GetNumberOfControlPoints") and hasattr(markups, "GetNthControlPointPositionWorld"):
+            n_old = int(markups.GetNumberOfControlPoints())
+            for idx in range(n_old):
+                buf = [math.nan, math.nan, math.nan]
+                if markups.GetNthControlPointPositionWorld(idx, buf) and np.isfinite(buf).all():
+                    lbl = markups.GetNthControlPointLabel(idx) if hasattr(markups, "GetNthControlPointLabel") else f"IAN {idx + 1}"
+                    snapshot.append((list(buf), str(lbl)))
+
+        managed_attrs = (
+            "ImplantVN.ai_draft_applied",
+            "ImplantVN.draft_ai",
+            "ImplantVN.requires_doctor_confirmation",
+            "ImplantVN.status",
+        )
+        attr_snapshots: list[tuple[Any, dict[str, Optional[str]]]] = []
+        for node in (markups, self._scene.model):
+            get_attr = getattr(node, "GetAttribute", None)
+            snap_map: dict[str, Optional[str]] = {}
+            for key in managed_attrs:
+                if callable(get_attr):
+                    raw_val = get_attr(key)
+                    snap_map[key] = None if raw_val is None else str(raw_val)
+                else:
+                    snap_map[key] = None
+            attr_snapshots.append((node, snap_map))
+
+        prev_radius = _qt_value_float(self._radius)
+        prev_inputs = getattr(self._scene, "_inputs", None)
+        prev_draft = getattr(self._scene, "draft", None)
+        prev_error = getattr(self._scene, "error", None)
+        prev_user_edited = getattr(self._scene, "user_edited", False)
+        try:
+            markups.RemoveAllControlPoints()
+            for idx, pt_ras in enumerate(pts_ras_arr, 1):
+                res_idx = markups.AddControlPointWorld([float(c) for c in pt_ras], f"IAN AI {idx}")
+                if isinstance(res_idx, (int, np.integer)) and int(res_idx) < 0:
+                    raise RuntimeError("Không thêm được điểm điều khiển AI.")
+            if timer is not None:
+                timer.stop()
+            for node in (markups, self._scene.model):
+                set_attr = getattr(node, "SetAttribute", None)
+                if callable(set_attr):
+                    set_attr("ImplantVN.ai_draft_applied", "true")
+                    set_attr("ImplantVN.draft_ai", "true")
+                    set_attr("ImplantVN.requires_doctor_confirmation", "true")
+                    set_attr("ImplantVN.status", "ESTIMATED")
+            self._radius.blockSignals(True)
+            self._radius.setValue(med_radius)
+            self._radius.blockSignals(False)
+            self._update_draft()
+            if self._scene.draft is None or self._scene.error:
+                raise RuntimeError(self._scene.error or "Không dựng được đường ống thần kinh từ nháp AI.")
+        except Exception as exc:  # noqa: BLE001 - restore prior control points and fail closed
+            if timer is not None:
+                timer.stop()
+            restore_note = ""
+            try:
+                markups.RemoveAllControlPoints()
+                for pos, lbl in snapshot:
+                    markups.AddControlPointWorld(pos, lbl)
+            except (RuntimeError, ValueError, TypeError) as restore_exc:
+                restore_note = f" (cảnh báo khôi phục điểm cũ thất bại: {type(restore_exc).__name__})"
+            if timer is not None:
+                timer.stop()
+            for node, snap_map in attr_snapshots:
+                rm_attr = getattr(node, "RemoveAttribute", None)
+                set_attr = getattr(node, "SetAttribute", None)
+                for key, old_val in snap_map.items():
+                    if old_val is None and callable(rm_attr):
+                        rm_attr(key)
+                    elif callable(set_attr):
+                        set_attr(key, "" if old_val is None else old_val)
+            self._radius.blockSignals(True)
+            self._radius.setValue(prev_radius)
+            self._radius.blockSignals(False)
+            try:
+                if snapshot and prev_draft is not None:
+                    self._scene._inputs = None
+                    self._scene.update(prev_radius)
+                    self._scene._inputs = prev_inputs
+                    self._scene.user_edited = prev_user_edited
+                else:
+                    self._scene._inputs = prev_inputs
+                    self._scene.draft = prev_draft
+                    self._scene.error = prev_error
+                    self._scene.user_edited = prev_user_edited
+            except Exception as scene_exc:  # noqa: BLE001 - keep rollback error visible
+                restore_note += f" (cảnh báo khôi phục mô hình cũ: {type(scene_exc).__name__})"
+            if timer is not None:
+                timer.stop()
+            points_w = getattr(self, "_points", None)
+            if points_w is not None and hasattr(points_w, "clear") and hasattr(points_w, "addItem"):
+                block_pts = getattr(points_w, "blockSignals", None)
+                if callable(block_pts):
+                    block_pts(True)
+                try:
+                    points_w.clear()
+                    for number, idx_pt in enumerate(self._scene.point_indices(), 1):
+                        lbl_fn = getattr(markups, "GetNthControlPointLabel", None)
+                        pt_lbl = lbl_fn(idx_pt) if callable(lbl_fn) else f"IAN {number}"
+                        points_w.addItem(f"{number} · {pt_lbl}")
+                    if hasattr(points_w, "setCurrentRow") and _qt_count(points_w) > 0:
+                        points_w.setCurrentRow(0)
+                finally:
+                    if callable(block_pts):
+                        block_pts(False)
+            msg = _sanitize_status(
+                f"BLOCKED · Lỗi khi nạp nháp AI vào điểm điều khiển ({type(exc).__name__}): {exc}{restore_note}"
+            )
+            self.ai_canal_error = msg
+            _qt_set_label_text(self._ai_status, msg)
+            self._sync_step7()
+            self._update_status()
+            self._sync_ai_controls()
+            return False
+
+        self.ai_canal_error = None
+        _qt_set_checked(self._ai_confirm_check, False)
+        sub_note = (
+            f" (đã lấy mẫu còn {len(pts_lps)}/{len(selected.centerline_lps)} điểm để kéo mượt)"
+            if was_subsampled
+            else ""
+        )
+        art = self.session.gate.graph.a.get(ARTIFACT_ID)
+        state_label = str(art.state) if art is not None else "UNKNOWN"
+        applied_text = (
+            f"{self._format_ai_canal_status(report, selected)}\n"
+            f"ĐÃ ÁP DỤNG NHÁP AI{sub_note} · bán kính trung vị đồng đều {med_radius:.2f} mm · "
+            f"Trạng thái: {state_label} (CHƯA duyệt CS-2)."
+        )
+        _qt_set_label_text(self._ai_status, _sanitize_status(applied_text))
+        self._sync_ai_controls()
+        return True
 
 
 def attach_canal_panel(
