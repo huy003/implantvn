@@ -1,0 +1,2 @@
+protocol_id,implant_ref,sleeve_ref,step_index,drill_ref,role,diameter_mm,working_length_mm,collar_height_mm,tip_length_mm_optional,pdf_page
+TEMPLATE_PLACEHOLDER_NOT_CLINICAL_PROTO_1,TEMPLATE_PLACEHOLDER_NOT_CLINICAL_IMP_1,TEMPLATE_PLACEHOLDER_NOT_CLINICAL_SLV_1,,TEMPLATE_PLACEHOLDER_NOT_CLINICAL_DRILL_1,pilot,,,,,
