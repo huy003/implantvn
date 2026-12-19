@@ -434,18 +434,99 @@ def test_slicer_command_isolation_allowlist_and_safe_parser(tmp_path: Path, caps
     assert "killall" not in " ".join(cmd)
     assert "pkill" not in " ".join(cmd)
 
-    env = dqa.build_slicer_env(work_tmp_dir=tmp_path / "work", phantom=True)
+    env = dqa.build_slicer_env(work_tmp_dir=tmp_path / "work", phantom=True, git_sha="f5403e46")
     assert env["IMPLANTVN_NO_AUTOLOAD"] == "1"
     assert env["PYTHONUTF8"] == "1"
     assert env["IVN_SHOW_PHANTOM"] == "1"
+    assert env[dqa.GIT_SHA_ENV] == "f5403e46"
     assert Path(env["IVN_CLINIC_CASE_DIR"]).is_dir()
     assert Path(env["IVN_SEG_HOME"]).is_dir()
 
 
+def test_git_sha_propagation_and_injection_rejection(tmp_path: Path) -> None:
+    live_dir = tmp_path / "sha_sim"
+    (live_dir / "screenshots").mkdir(parents=True)
+    shot_rel = "screenshots/02_sha.png"
+    (live_dir / shot_rel).write_bytes(_make_minimal_png(64, 40))
+    auditor = dqa.PhiF06UiAuditor()
+
+    # Valid git_sha is forwarded via IVN_DOCTOR_QA_GIT_SHA; invalid/injection values are dropped.
+    good_env = dqa.build_slicer_env(work_tmp_dir=tmp_path / "work_good", git_sha="f5403e46")
+    assert good_env[dqa.GIT_SHA_ENV] == "f5403e46"
+    for bad_sha in ("nogit", "", "abc", "a" * 41, "deadbeef; rm -rf /", "deadbeef\nwhoami", "$(id)"):
+        bad_env = dqa.build_slicer_env(
+            work_tmp_dir=tmp_path / "work_bad",
+            base_env={**os.environ, dqa.GIT_SHA_ENV: "poison;echo"},
+            git_sha=bad_sha,
+        )
+        assert dqa.GIT_SHA_ENV not in bad_env
+
+    # Runner fallback uses env only when local git lookup fails (simulated via non-repo dir).
+    non_repo = tmp_path / "not_a_git_repo"
+    non_repo.mkdir()
+    assert dqa._resolve_runner_git_sha(non_repo, {dqa.GIT_SHA_ENV: "ce440294"}) == "ce440294"
+    assert dqa._resolve_runner_git_sha(non_repo, {dqa.GIT_SHA_ENV: "bad;whoami"}) == "nogit"
+
+    # reconcile_host_telemetry replaces missing/empty/"nogit" with valid host_git_sha.
+    for placeholder in (None, "", "nogit"):
+        payload = _passing_live_telemetry(live_dir, shot_rel)
+        payload["git_sha"] = placeholder
+        reconciled = dqa.reconcile_host_telemetry(
+            payload,
+            child_stdout="",
+            child_returncode=0,
+            timed_out=False,
+            out_dir=live_dir,
+            max_width=1440,
+            auditor=auditor,
+            host_git_sha="f5403e46",
+        )
+        assert reconciled["git_sha"] == "f5403e46"
+        assert reconciled["overall_passed"] is True
+
+    # Invalid/injection host_git_sha is ignored; existing valid telemetry git_sha is preserved.
+    nogit_payload = _passing_live_telemetry(live_dir, shot_rel)
+    nogit_payload["git_sha"] = "nogit"
+    for bad_sha in ("nogit", "", "abc", "deadbeef; id", "deadbeef\nid", "0" * 41):
+        reconciled_bad = dqa.reconcile_host_telemetry(
+            copy.deepcopy(nogit_payload),
+            child_stdout="",
+            child_returncode=0,
+            timed_out=False,
+            out_dir=live_dir,
+            max_width=1440,
+            auditor=auditor,
+            host_git_sha=bad_sha,
+        )
+        assert reconciled_bad["git_sha"] == "nogit"
+
+    existing_payload = _passing_live_telemetry(live_dir, shot_rel)
+    existing_payload["git_sha"] = "876ea66b"
+    reconciled_keep = dqa.reconcile_host_telemetry(
+        existing_payload,
+        child_stdout="",
+        child_returncode=0,
+        timed_out=False,
+        out_dir=live_dir,
+        max_width=1440,
+        auditor=auditor,
+        host_git_sha="f5403e46",
+    )
+    assert reconciled_keep["git_sha"] == "876ea66b"
+
+
 def test_static_gates_ast39_rubric_and_gitignore() -> None:
-    # 1. Python 3.9 AST compatibility on both new Python files
-    for py_file in (SCRIPT_PATH, Path(__file__).resolve()):
-        ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file), feature_version=(3, 9))
+    # 1. Python 3.9 AST compatibility & zero bare `except Exception: pass` on touched files
+    reg_panel_path = ROOT / "slicer" / "ImplantVN" / "ImplantVNLib" / "ui" / "reg_panel.py"
+    for py_file in (SCRIPT_PATH, Path(__file__).resolve(), reg_panel_path):
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file), feature_version=(3, 9))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ExceptHandler):
+                is_broad = node.type is None or (
+                    isinstance(node.type, ast.Name) and node.type.id in ("Exception", "BaseException")
+                )
+                is_bare_pass = len(node.body) == 1 and isinstance(node.body[0], ast.Pass)
+                assert not (is_broad and is_bare_pass), f"Bare except pass in {py_file.name}:{node.lineno}"
 
     # 2. Static cross-platform portability & strict Windows-readiness gates (DQA-11)
     env = {**os.environ, "PYTHONUTF8": "1"}

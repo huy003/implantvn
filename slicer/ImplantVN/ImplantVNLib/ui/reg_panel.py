@@ -636,8 +636,8 @@ class RegistrationPanel:
         if job is not None:
             try:
                 job[0].cancel()
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # noqa: BLE001
+                _LOGGER.debug("RegPanel._invalidate_auto_job: cancel skipped (%s)", type(exc).__name__)
         self._sync_auto_controls()
         return was_busy
 
@@ -764,8 +764,8 @@ class RegistrationPanel:
         if executor is not None:
             try:
                 executor.shutdown(wait=False)
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # noqa: BLE001
+                _LOGGER.debug("RegPanel.dispose: executor.shutdown skipped (%s)", type(exc).__name__)
         for combo in (getattr(self, "_ext_reference_node", None), getattr(self, "_ext_bite_node", None)):
             if combo is not None and hasattr(combo, "setMRMLScene"):
                 try:
