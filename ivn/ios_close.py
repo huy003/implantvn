@@ -218,7 +218,8 @@ def _has_duplicate_directed_edges(f: np.ndarray, nv: int) -> bool:
     if nf == 0:
         return False
     m = 3 * nf
-    if 0 < nv <= _INT32_MAX and m <= _INT32_MAX:
+    in_range = nv > 0 and int(f.min()) >= 0 and int(f.max()) < nv
+    if in_range and nv < _INT32_MAX and m <= _INT32_MAX and nv <= max(65536, 4 * m):
         try:
             from scipy.sparse import csr_matrix
             u = np.empty(m, dtype=np.int32)
@@ -230,7 +231,7 @@ def _has_duplicate_directed_edges(f: np.ndarray, nv: int) -> bool:
             return bool(mat.nnz != m)
         except Exception:  # noqa: BLE001 - fall back to pure NumPy sort
             pass
-    if nv <= _MAX_PACK_NV:
+    if in_range and nv <= _MAX_PACK_NV:
         ks = np.sort(_dir_edges(f, nv))
         return bool(np.any(ks[1:] == ks[:-1]))
     u = np.concatenate([f[:, 0], f[:, 1], f[:, 2]])
@@ -284,13 +285,14 @@ def _weld_exact(v: np.ndarray, f: np.ndarray) -> Tuple[np.ndarray, np.ndarray, i
     u, inv = np.unique(v, axis=0, return_inverse=True)
     inv = np.asarray(inv).reshape(-1)
     if u.shape[0] == v.shape[0]:
-        w = f
-    else:
-        w = inv[f]
+        bad = (f[:, 0] == f[:, 1]) | (f[:, 1] == f[:, 2]) | (f[:, 0] == f[:, 2])
+        n_bad = int(bad.sum())
+        if n_bad == 0:
+            return v, f, 0
+        return v, np.ascontiguousarray(f[~bad]), n_bad
+    w = inv[f]
     bad = (w[:, 0] == w[:, 1]) | (w[:, 1] == w[:, 2]) | (w[:, 0] == w[:, 2])
     n_bad = int(bad.sum())
-    if u.shape[0] == v.shape[0] and n_bad == 0:
-        return v, f, 0
     return u, np.ascontiguousarray(w[~bad]), n_bad
 
 
@@ -298,9 +300,12 @@ def _dir_edges(f: np.ndarray, nv: int) -> np.ndarray:
     nf = int(f.shape[0])
     out = np.empty(3 * nf, dtype=np.int64)
     nv64 = np.int64(nv)
-    out[:nf] = f[:, 0] * nv64 + f[:, 1]
-    out[nf:2 * nf] = f[:, 1] * nv64 + f[:, 2]
-    out[2 * nf:] = f[:, 2] * nv64 + f[:, 0]
+    f0 = f[:, 0].astype(np.int64, copy=False)
+    f1 = f[:, 1].astype(np.int64, copy=False)
+    f2 = f[:, 2].astype(np.int64, copy=False)
+    out[:nf] = f0 * nv64 + f1
+    out[nf:2 * nf] = f1 * nv64 + f2
+    out[2 * nf:] = f2 * nv64 + f0
     return out
 
 
@@ -346,7 +351,8 @@ def _boundary_directed_edges(f: np.ndarray, nv: int) -> np.ndarray:
     if nf == 0:
         return np.empty((0, 2), dtype=np.int64)
     m = 3 * nf
-    if 0 < nv <= _INT32_MAX and m <= _INT32_MAX:
+    in_range = nv > 0 and int(f.min()) >= 0 and int(f.max()) < nv
+    if in_range and nv < _INT32_MAX and m <= _INT32_MAX and nv <= max(65536, 4 * m):
         try:
             from scipy.sparse import csr_matrix
             u = np.empty(m, dtype=np.int32)
@@ -393,14 +399,18 @@ def _boundary_directed_edges(f: np.ndarray, nv: int) -> np.ndarray:
         except Exception:  # noqa: BLE001 - fall back to pure NumPy sort
             pass
     d = np.concatenate([f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]]])
-    if nv <= _MAX_PACK_NV:
+    if in_range and nv <= _MAX_PACK_NV:
         nv64 = np.int64(nv)
-        k = d[:, 0] * nv64 + d[:, 1]
-        rk_s = np.sort(d[:, 1] * nv64 + d[:, 0])
+        d0 = d[:, 0].astype(np.int64, copy=False)
+        d1 = d[:, 1].astype(np.int64, copy=False)
+        k = d0 * nv64 + d1
+        rk_s = np.sort(d1 * nv64 + d0)
         return d[~_isin_sorted(k, rk_s)]
-    k_fallback = d[:, 0] * nv + d[:, 1]
-    rk_fallback = d[:, 1] * nv + d[:, 0]
-    return d[~np.isin(k_fallback, rk_fallback)]
+    dt = np.uint64 if d.dtype == np.uint64 else np.int64
+    pair_dt = [("a", dt), ("b", dt)]
+    k_pair = np.ascontiguousarray(d, dtype=dt).view(pair_dt).ravel()
+    rk_pair = np.sort(np.ascontiguousarray(d[:, ::-1], dtype=dt).view(pair_dt).ravel())
+    return d[~_isin_sorted(k_pair, rk_pair)]
 
 
 def boundary_loops(f: np.ndarray, nv: int) -> List[np.ndarray]:
@@ -1256,8 +1266,10 @@ def _validate_closed(v: np.ndarray, f: np.ndarray) -> Tuple[int, float]:
     nv = int(v.shape[0])
     nf = int(f.shape[0])
     m = 3 * nf
+    if nf > 0 and (nv <= 0 or int(f.min()) < 0 or int(f.max()) >= nv):
+        raise IOSCloseError("faces chứa chỉ số ngoài phạm vi")
     checked_csr = False
-    if nf > 0 and 0 < nv <= _INT32_MAX and m <= _INT32_MAX:
+    if nf > 0 and nv < _INT32_MAX and m <= _INT32_MAX and nv <= max(65536, 4 * m):
         try:
             from scipy.sparse import csr_matrix
             u = np.empty(m, dtype=np.int32)
@@ -1280,14 +1292,17 @@ def _validate_closed(v: np.ndarray, f: np.ndarray) -> Tuple[int, float]:
     if not checked_csr and nf > 0:
         if nv <= _MAX_PACK_NV:
             nv64 = np.int64(nv)
+            f0 = f[:, 0].astype(np.int64, copy=False)
+            f1 = f[:, 1].astype(np.int64, copy=False)
+            f2 = f[:, 2].astype(np.int64, copy=False)
             k = _dir_edges(f, nv)
             ks = np.sort(k)
             if ks.size > 1 and np.any(ks[1:] == ks[:-1]):
                 raise IOSCloseError("kết quả không đa tạp/không định hướng nhất quán (cạnh có hướng lặp)")
             rk = np.empty(m, dtype=np.int64)
-            rk[:nf] = f[:, 1] * nv64 + f[:, 0]
-            rk[nf:2 * nf] = f[:, 2] * nv64 + f[:, 1]
-            rk[2 * nf:] = f[:, 0] * nv64 + f[:, 2]
+            rk[:nf] = f1 * nv64 + f0
+            rk[nf:2 * nf] = f2 * nv64 + f1
+            rk[2 * nf:] = f0 * nv64 + f2
             if not np.array_equal(ks, np.sort(rk)):
                 raise IOSCloseError("kết quả vẫn còn cạnh biên (không kín)")
         else:

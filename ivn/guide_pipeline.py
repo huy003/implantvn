@@ -1719,7 +1719,8 @@ def _undirected_boundary_edges(F: np.ndarray, nv: int) -> np.ndarray:
     if nf == 0:
         return np.empty((0, 2), dtype=np.int64)
     m = 3 * nf
-    if 0 < nv <= 0x7FFFFFFF and m <= 0x7FFFFFFF:
+    in_range = nv > 0 and int(F.min()) >= 0 and int(F.max()) < nv
+    if in_range and nv < 0x7FFFFFFF and m <= 0x7FFFFFFF and nv <= max(65536, 4 * m):
         try:
             from scipy.sparse import csr_matrix
             u = np.empty(m, dtype=np.int32)
@@ -1748,9 +1749,11 @@ def _undirected_boundary_edges(F: np.ndarray, nv: int) -> np.ndarray:
         except Exception:  # noqa: BLE001 - fall back to pure NumPy
             pass
     edges = np.vstack([F[:, [0, 1]], F[:, [1, 2]], F[:, [2, 0]]])
-    if nv <= 3_037_000_499:
+    if in_range and nv <= 3_037_000_499:
         nv64 = np.int64(nv)
-        uk = np.minimum(edges[:, 0], edges[:, 1]) * nv64 + np.maximum(edges[:, 0], edges[:, 1])
+        e0 = edges[:, 0].astype(np.int64, copy=False)
+        e1 = edges[:, 1].astype(np.int64, copy=False)
+        uk = np.minimum(e0, e1) * nv64 + np.maximum(e0, e1)
         order = np.argsort(uk)
         us = uk[order]
         eq = np.empty(us.size, dtype=bool)

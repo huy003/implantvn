@@ -483,6 +483,79 @@ def test_open_mesh_outward_check_se3_1500mm():
         gp._open_mesh_outward_check(vm, fh_rev, ar, crr, area2r, float(area2r.sum()), nr)
 
 
+def test_adversarial_s3_perf_12_regressions(monkeypatch):
+    """Regressions for separate-session adversarial audit findings."""
+    # 1. _weld_exact fallback (float32, int32, float64 with NaN) must keep unsorted unique v unscrambled.
+    for v_bad in (
+        np.array([[5.0, 0.0, 0.0], [0.0, 0.0, 0.0], [1.0, 1.0, 0.0]], dtype=np.float32),
+        np.array([[5, 0, 0], [0, 0, 0], [1, 1, 0]], dtype=np.int32),
+        np.array([[np.nan, 0.0, 0.0], [0.0, 0.0, 0.0], [1.0, 1.0, 0.0]], dtype=np.float64),
+    ):
+        f_deg = np.array([[0, 1, 2], [0, 0, 2]], dtype=np.int64)
+        u_got, w_got, b_got = ic._weld_exact(v_bad, f_deg)
+        assert b_got == 1
+        assert np.array_equal(w_got, np.array([[0, 1, 2]], dtype=np.int64))
+        assert np.array_equal(np.isnan(u_got), np.isnan(v_bad))
+        fin = ~np.isnan(v_bad)
+        assert np.array_equal(u_got[fin], v_bad[fin])
+
+    # 2. Out-of-range int64 (>= 2^32), uint32 (>= 2^31), and negative indices must never silently truncate to int32.
+    f_oob = np.array([[0, 1, 1 << 32]], dtype=np.int64)
+    assert ic._has_duplicate_directed_edges(f_oob, 10) is False
+    assert sorted(ic._boundary_directed_edges(f_oob, 10).tolist()) == [[0, 1], [1, 1 << 32], [1 << 32, 0]]
+    assert sorted(gp._undirected_boundary_edges(f_oob, 10).tolist()) == [[0, 1], [1, 1 << 32], [1 << 32, 0]]
+
+    f_oob_dup = np.array([[0, 1, 1 << 32], [0, 1, 0]], dtype=np.int64)
+    assert ic._has_duplicate_directed_edges(f_oob_dup, 10) is True
+    f_oob_nodup = np.array([[0, 1, 1 << 32], [1, 0, 1 << 32]], dtype=np.int64)
+    assert ic._has_duplicate_directed_edges(f_oob_nodup, 10) is False
+    with pytest.raises(ic.IOSCloseError):
+        ic._validate_closed(np.zeros((10, 3), dtype=np.float64), f_oob_nodup)
+
+    f_neg = np.array([[-1, 0, 1], [2, 0, 3]], dtype=np.int64)
+    assert sorted(ic._boundary_directed_edges(f_neg, 4).tolist()) == [[-1, 0], [0, 1], [0, 3], [1, -1], [2, 0], [3, 2]]
+    assert sorted(gp._undirected_boundary_edges(f_neg, 4).tolist()) == [[-1, 0], [0, 1], [0, 3], [1, -1], [2, 0], [3, 2]]
+    with pytest.raises(ic.IOSCloseError):
+        ic._validate_closed(np.zeros((4, 3), dtype=np.float64), f_neg)
+
+    f_u32_oob = np.array([[0, 1, 0x80000000]], dtype=np.uint32)
+    assert sorted(ic._boundary_directed_edges(f_u32_oob, 10).tolist()) == [[0, 1], [1, 0x80000000], [0x80000000, 0]]
+    assert sorted(gp._undirected_boundary_edges(f_u32_oob, 10).tolist()) == [[0, 1], [1, 0x80000000], [0x80000000, 0]]
+
+    # 3. uint64 faces with nv = 2^28 must not promote to float64 and collide above 2^53.
+    nv_big = 1 << 28
+    f_u64 = np.array([[nv_big - 2, nv_big - 1, nv_big - 3], [nv_big - 2, nv_big - 1, nv_big - 4]], dtype=np.uint64)
+    de = ic._dir_edges(f_u64, nv_big)
+    assert de.dtype == np.int64
+    assert de[0] == np.int64(nv_big - 2) * np.int64(nv_big) + np.int64(nv_big - 1)
+    assert de[0] != np.int64(nv_big - 2) * np.int64(nv_big) + np.int64(nv_big - 2)
+    monkeypatch.setattr(ic, "_INT32_MAX", 0)
+    assert ic._has_duplicate_directed_edges(f_u64, nv_big) is True
+    be_u64 = ic._boundary_directed_edges(np.array([[nv_big - 2, nv_big - 1, nv_big - 3]], dtype=np.uint64), nv_big)
+    assert len(be_u64) == 3
+    monkeypatch.undo()
+    ue_u64 = gp._undirected_boundary_edges(f_u64, nv_big)
+    assert len(ue_u64) == 4
+
+    # 4. _boundary_directed_edges fallback for nv > _MAX_PACK_NV must not wrap int64 or raise OverflowError.
+    monkeypatch.setattr(ic, "_INT32_MAX", 0)
+    assert sorted(ic._boundary_directed_edges(f_oob, 1 << 32).tolist()) == [[0, 1], [1, 1 << 32], [1 << 32, 0]]
+    f_open = np.array([[0, 1, 2]], dtype=np.int64)
+    assert sorted(ic._boundary_directed_edges(f_open, 1 << 63).tolist()) == [[0, 1], [1, 2], [2, 0]]
+    f_u64_hi = np.array([[0, 1, (1 << 64) - 1]], dtype=np.uint64)
+    assert len(ic._boundary_directed_edges(f_u64_hi, 1 << 64)) == 3
+    monkeypatch.undo()
+
+    # 5. Huge sparse nv (0x7FFFFFFE with 1 face) and nv == 0 with non-empty faces avoid O(nv) indptr OOM and key collapse.
+    assert ic._has_duplicate_directed_edges(f_open, 0x7FFFFFFE) is False
+    assert len(ic._boundary_directed_edges(f_open, 0x7FFFFFFE)) == 3
+    assert len(gp._undirected_boundary_edges(f_open, 0x7FFFFFFE)) == 3
+    assert sorted(ic._boundary_directed_edges(f_open, 0).tolist()) == [[0, 1], [1, 2], [2, 0]]
+    assert sorted(gp._undirected_boundary_edges(f_open, 0).tolist()) == [[0, 1], [1, 2], [2, 0]]
+    with pytest.raises(ic.IOSCloseError):
+        ic._validate_closed(np.empty((0, 3), dtype=np.float64), f_open)
+
+
 def test_prepare_pose_real_bundles_smoke_when_available():
     bundle_dir = os.environ.get("IMPLANTVN_DEMO_BUNDLE_DIR")
     if not bundle_dir:
