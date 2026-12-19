@@ -24,9 +24,10 @@ Không bao giờ tuyên bố tương đương hay vượt trội so với Blue S
 1. **Cùng chuỗi CBCT DICOM & cùng tệp IOS STL gốc:**
    - Cả DIBIX Implant và Blue Sky Plan phải nạp **cùng một thư mục DICOM CBCT** (khớp kích thước lưới voxel, `PixelSpacing`, `SliceThickness`, `SHA-256`) và **cùng một tệp `.stl` quét trong miệng (IOS)** chưa qua cắt tỉa hay dời gốc tọa độ bên ngoài.
    - Bắt buộc chạy trên 2 bộ ca mẫu kỹ thuật nội bộ (`real_lower`, `real_upper` tại chỗ qua biến môi trường máy trạm) và các ca đơn răng đại diện đã ẩn danh hoàn toàn tại máy phòng khám (`R46` ống thần kinh hàm dưới, `R16` xoang hàm trên).
-2. **Mã định danh giả danh sạch PHI (`Pseudonymous ID`):**
+2. **Mã định danh giả danh sạch PHI (`Pseudonymous ID`) & Khóa cặp nguồn độc lập:**
    - Đặt nhãn ca theo mẫu `BENCH-LOWER-01`, `BENCH-UPPER-01`, `BENCH-R46-01`, `BENCH-R16-01`.
-   - Công cụ `scripts/benchmark_vs_bsr.py` tự động chạy `ivn.phi_f06_guard` trên toàn bộ chuỗi ký tự và chỉ ghi mã băm `SHA-256` của tệp đầu vào (xóa sạch đường dẫn hệ thống tệp của máy chủ).
+   - Công cụ `scripts/benchmark_vs_bsr.py` tự động chạy `ivn.phi_f06_guard` đệ quy trên toàn bộ dữ liệu đầu vào (kể cả cột phụ CSV và metadata lồng trong JSON), từ chối symlink trên cả đầu vào lẫn đầu ra, ghi mã băm `SHA-256` của tệp từ cùng một bản chụp (`snapshot`) đã đọc, và chặn ghi đè lên bất kỳ tệp đầu vào nào (xuất cặp JSON/Markdown có sao lưu và rollback nguyên tử).
+   - **Tách biệt định danh nguồn vs hash tệp xuất:** `dataset_pairing` đối chiếu riêng `image.volume_sha256` (CBCT), `ios_sha256` (IOS), `dataset_id`, `case_id` và hình học ảnh giữa hai kế hoạch (hai tệp JSON xuất có thể khác byte hợp lệ), đồng thời từ chối tự so sánh cùng một tệp. Trạng thái ghép cặp được ghi rõ: `INDEPENDENTLY_VERIFIED` (khớp cả CBCT + IOS `SHA-256`), `OPERATOR_ATTESTED` (cờ `--pairing-attestation operator_attested` khi không có mâu thuẫn), hoặc `UNAVAILABLE`. Các lượt chạy tổng hợp (`--synthetic`) hoặc thiếu mục DoD #11 được phân tách rõ trong `evidence_classification` và dòng disclaimer riêng (không gắn nhãn "paired dataset" cho báo cáo chỉ có kiểm định in 3D `--physical-log`).
 
 ### 2.2 Kiểm chứng hệ tọa độ mù `CBCT_LPS` vs `RAS` trước khi so sánh (Blinded Coordinate Frame Check)
 - **Khung tọa độ chuẩn của DIBIX Implant:** `CBCT_LPS` (đơn vị `mm`, hệ tay phải `det(R) = +1`). Trong khi đó, 3D Slicer dùng `RAS` bên trong (`x_LPS = -x_RAS`, `y_LPS = -y_RAS`, `z_LPS = +z_RAS` qua `ivn.frames`), và Blue Sky Plan chỉ xuất STL khớp khung CT khi xuất theo hệ tọa độ CT gốc (cùng khung DICOM `LPS`; cần xác nhận lại tùy chọn xuất cụ thể trên phiên bản Blue Sky Plan đang chạy).
@@ -52,12 +53,12 @@ Ghi nhận đầy đủ bảng dưới đây cho từng ca đối chiếu (khôn
 | | Độ lệch tâm chóp implant 3D (`3D Apex Delta`) | `mm` | — | Tham chiếu | `apex_deviation_mm` | `compare_implant_poses` |
 | | Độ lệch góc trục 3D (`Angular Axis Deviation`) | `deg` | — | Tham chiếu | `angular_deviation_deg` | `compare_implant_poses` |
 | | Độ lệch chiều sâu dọc trục (`Axial Depth Delta`) | `mm` | — | Tham chiếu | `depth_delta_mm` | `compare_implant_poses` |
-| | Khớp kích thước danh mục (`Diameter Ø & Length L Match`) | `PASS/MISMATCH` | | | `diameter_match`, `length_match` | `compare_implant_poses` |
+| | Khớp kích thước danh mục (`Diameter Ø & Length L Match`) | `PASS/MISMATCH` | | | `diameter_match`, `length_match` (tách riêng `catalog_length_mm` và `geometric_length_mm`, ghi `length_match_basis`) | `compare_implant_poses` |
 | **3. Dựng Máng CAD & Hình học STL** (`Guide CAD & STL Geometry`) | Thời gian dựng máng & đục lỗ / cửa sổ (`Guide CAD time`) | `s` | | | `t_BSR / t_DIBIX` | `timings.csv` |
 | | Tính đa tạp kín & tự giao (`Closed Manifold & Self-Int`) | `bool / count` | | | `is_closed_manifold`, `si == 0` | `ivn.mesh_qc` |
 | | Số lượng tam giác lưới (`STL Face Count`) | `faces` | | | `face_count_delta` | `compare_guide_meshes` |
-| | Khoảng cách bề mặt đối xứng (`Mean` / `RMS` — `ESTIMATED`) | `mm` | — | Tham chiếu | `mean_mm`, `rms_mm` | `cKDTree` (`0.20 mm`) |
-| | Phân vị cao & cực đại (`P95` / `P99` / `Hausdorff Max`) | `mm` | — | Tham chiếu | `p95_mm`, `p99_mm`, `hausdorff_max_mm` | `compare_guide_meshes` |
+| | Khoảng cách bề mặt đối xứng (`Mean` / `RMS` — `ESTIMATED`) | `mm` | — | Tham chiếu | `mean_mm`, `rms_mm` | Exact AABB BVH (`0.20 mm` source) |
+| | Phân vị cao & cực đại lấy mẫu (`P95` / `P99` / `Hausdorff Max sampled` + cận trên sai số) | `mm` | — | Tham chiếu | `p95_mm`, `p99_mm`, `hausdorff_max_mm`, `hausdorff_exact_upper_bound_mm` (`subdivision_cap=256`, báo cáo `actual_max_subedge_mm`) | `compare_guide_meshes` |
 | | Sai lệch trục & bán kính lỗ ống dẫn (`Sleeve Bore Axis / R`) | `deg / mm` | | | `axis_angle_deg`, `radius_delta_mm` | `compare_guide_meshes` |
 | **4. Cảnh báo An toàn & QC** (`Safety & QC Warnings`) | Cảnh báo ống thần kinh / xoang / chân răng kề / vách xương | `status` | | | So sánh tính bảo thủ & `UNKNOWN` | Bảng QC ghế nha |
 | | Kiểm tra va chạm mũi khoan – tay khoan – độ rơ ống dẫn | `status` | | | Đối chiếu cảnh báo cơ học | `DrillProtocolPanel` |
@@ -97,8 +98,8 @@ python scripts/benchmark_vs_bsr.py \
 ### 4.3 Đo Thước kẹp / Dưỡng trụ Lỗ Sleeve & Thử Ép Sleeve (`Sleeve Bore Caliper & Press-Fit Test`)
 1. **Đo đường kính trong lỗ in (`Printed Bore Inner Diameter — ID`) TRƯỚC khi gắn sleeve kim loại:**
    - Dùng thước kẹp điện tử độ chia `0.01 mm` đã hiệu chuẩn (hoặc bộ dưỡng trụ chuẩn `pin gauge` bước `0.02 mm`) đo đường kính lòng lỗ theo **2 phương vuông góc `ID_X` và `ID_Y`** tại vùng giữa chiều cao cổ máng:
-     - Đường kính đo trung bình: `measured_bore_id_mm = 0.5 * (ID_X + ID_Y)`.
-     - Sai số đường kính lỗ in: `bore_id_error_mm = measured_bore_id_mm - nominal_bore_id_mm` (ngưỡng kiểm định kỹ thuật tạm thời `ESTIMATED`, chưa xác minh lâm sàng/IFU: **`|bore_id_error_mm| <= 0.10 mm`** theo đường kính, tức `±0.05 mm` theo bán kính — chặt hơn `max_sleeve_bore_radial_error_mm = 0.06 mm` trong `config/presets/guide_shrinkage_qc_ivn.json`).
+     - Đường kính đo trung bình: `measured_bore_id_mm = 0.5 * (ID_X + ID_Y)` (cả `nominal_bore_id_mm` lẫn `measured_bore_id_mm` phải dương `> 0` và đi theo cặp đầy đủ khi khai báo).
+     - Sai số đường kính lỗ in: `bore_id_error_mm = measured_bore_id_mm - nominal_bore_id_mm`. Khi cung cấp đồng thời cả `bore_id_error_mm` trực tiếp lẫn cặp `(nominal, measured)`, hệ thống kiểm tra tính nhất quán và áp dụng ngưỡng cho **cả hai** giá trị (báo cáo độ lớn bảo thủ lớn hơn; ngưỡng tạm thời `ESTIMATED`, chưa xác minh lâm sàng/IFU: **`|bore_id_error_mm| <= 0.10 mm`** theo đường kính, tức `±0.05 mm` theo bán kính — chặt hơn `max_sleeve_bore_radial_error_mm = 0.06 mm` trong `config/presets/guide_shrinkage_qc_ivn.json`).
      - Độ méo bầu dục (`bore_ovality_mm = |ID_X - ID_Y|`): ngưỡng kiểm định kỹ thuật tạm thời `ESTIMATED` **`<= 0.05 mm`** (khớp `config/presets/guide_shrinkage_qc_ivn.json`).
 2. **Thử lắp ống dẫn kim loại (`Metal Sleeve Press-Fit & Retention`):**
    - Ấn ống sleeve kim loại chính hãng vào lỗ cổ máng: ống phải xuống hết gờ chặn (`lip`) êm, **không nứt trắng thành cổ nhựa**, **không rơ dọc trục**, và **không xoay trơn tự do** khi tác dụng lực xoắn ngón tay / chìa dẫn khoan (`sleeve_press_fit: PASS`, hoặc mô-men giữ `sleeve_torque_ncm >= 5.0 N·cm` — ngưỡng QA tạm thời `ESTIMATED`, không phải chuẩn BSR/lâm sàng).

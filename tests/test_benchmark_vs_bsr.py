@@ -453,6 +453,8 @@ def test_cli_e2e_zero_host_path_echo_and_mandatory_disclaimer_stamp(
     bsr_plan = nested_dir / "bsr_plan.json"
     plan_obj = {
         "coordinate_frame": "CBCT_LPS",
+        "dataset_id": "BENCH-R46-01",
+        "image": {"volume_sha256": "a" * 64, "ios_sha256": "b" * 64},
         "implants": [
             {"fdi": 46, "platform_lps": [0.0, 0.0, 0.0], "apex_lps": [0.0, 0.0, -10.0], "diameter_mm": 4.1}
         ],
@@ -501,6 +503,8 @@ def test_cli_e2e_zero_host_path_echo_and_mandatory_disclaimer_stamp(
     parsed = json.loads(json_text)
 
     assert parsed["disclaimer"] == bench.BENCHMARK_DISCLAIMER_STAMP
+    assert parsed["dataset_pairing"]["pairing_status"] == "INDEPENDENTLY_VERIFIED"
+    assert parsed["evidence_classification"]["dod11_complete"] is True
     assert bench.BENCHMARK_DISCLAIMER_STAMP in md_text
     assert "private_host_folder_do_not_echo" not in json_text
     assert "private_host_folder_do_not_echo" not in md_text
@@ -1048,3 +1052,557 @@ def test_sha256_path_scoping_deepcopy_evildict_alias_conflicts_and_atomic_out_pa
     same_out = tmp_path / "same.out"
     assert bench.main(["--timings", str(t_csv), "--out-json", str(same_out), "--out-md", str(same_out)]) == 2
     assert not same_out.exists()
+
+
+# =============================================================================
+# 8. Codex Independent Audit R2 Regression Tests (P1-1..P1-6, P2-1..P2-8, P3-1)
+# =============================================================================
+
+
+def _make_closed_prism(
+    *,
+    radius_mm: float,
+    z_bot: float,
+    z_top: float,
+    n_sides: int,
+    top_center_xy: Tuple[float, float] = (0.0, 0.0),
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Build a watertight outward-oriented closed regular n-sided prism with fan-triangulated caps."""
+    angles = np.linspace(0.0, 2.0 * math.pi, n_sides, endpoint=False)
+    cx_b, cy_b = 0.0, 0.0
+    cx_t, cy_t = top_center_xy
+    verts = np.vstack(
+        [
+            np.column_stack((radius_mm * np.cos(angles), radius_mm * np.sin(angles), np.full(n_sides, z_bot))),
+            np.column_stack((radius_mm * np.cos(angles), radius_mm * np.sin(angles), np.full(n_sides, z_top))),
+            np.array([[cx_b, cy_b, z_bot], [cx_t, cy_t, z_top]], dtype=np.float64),
+        ]
+    )
+    bot_c = 2 * n_sides
+    top_c = 2 * n_sides + 1
+    faces_list: List[Tuple[int, int, int]] = []
+    for i in range(n_sides):
+        ip = (i + 1) % n_sides
+        b0, b1 = i, ip
+        t0, t1 = n_sides + i, n_sides + ip
+        faces_list.append((b0, b1, t1))
+        faces_list.append((b0, t1, t0))
+        faces_list.append((bot_c, b1, b0))
+        faces_list.append((top_c, t0, t1))
+    return verts, np.asarray(faces_list, dtype=np.int64)
+
+
+def _make_cube_with_split_lid(
+    *,
+    side_mm: float,
+    split_lid_at_center: bool,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Cube of side ``side_mm`` with its top face centered at ``(0, 0, 0)``."""
+    hs = 0.5 * side_mm
+    verts = [
+        [-hs, -hs, -side_mm],
+        [+hs, -hs, -side_mm],
+        [+hs, +hs, -side_mm],
+        [-hs, +hs, -side_mm],
+        [-hs, -hs, 0.0],
+        [+hs, -hs, 0.0],
+        [+hs, +hs, 0.0],
+        [-hs, +hs, 0.0],
+    ]
+    faces = [
+        [0, 2, 1],
+        [0, 3, 2],
+        [0, 1, 5],
+        [0, 5, 4],
+        [2, 3, 7],
+        [2, 7, 6],
+        [0, 4, 7],
+        [0, 7, 3],
+        [1, 2, 6],
+        [1, 6, 5],
+    ]
+    if split_lid_at_center:
+        verts.append([0.0, 0.0, 0.0])
+        c = 8
+        faces.extend([[4, 5, c], [5, 6, c], [6, 7, c], [7, 4, c]])
+    else:
+        faces.extend([[4, 5, 6], [4, 6, 7]])
+    return np.asarray(verts, dtype=np.float64), np.asarray(faces, dtype=np.int64)
+
+
+def _combine_meshes(
+    m1: Tuple[np.ndarray, np.ndarray],
+    m2: Tuple[np.ndarray, np.ndarray],
+) -> Tuple[np.ndarray, np.ndarray]:
+    v1, f1 = m1
+    v2, f2 = m2
+    return np.vstack((v1, v2)), np.vstack((f1, f2 + len(v1)))
+
+
+def test_p1_1_dataset_pairing_validation_self_cmp_and_evidence_classification(tmp_path: Path) -> None:
+    from ivn import nav_export
+
+    def _nav_plan_json(vol_sha: str, *, notes_source: str, ios_sha: str | None = None) -> dict:
+        img = nav_export.make_image(volume_sha256=vol_sha, modality="CBCT")
+        imp = nav_export.make_implant(
+            id="IMP-46",
+            fdi=46,
+            platform_lps=[0.0, 0.0, 0.0],
+            apex_lps=[0.0, 0.0, -10.0],
+            diameter_mm=4.1,
+        )
+        pl = nav_export.make_plan(img, [imp], source=notes_source, created_utc="2026-12-19T00:00:00Z")
+        obj = nav_export.plan_to_dict(pl)
+        if ios_sha is not None:
+            obj["ios_sha256"] = ios_sha
+        return obj
+
+    # 1. Conflicting image.volume_sha256 must fail closed even under operator_attested.
+    p_a = _nav_plan_json("a" * 64, notes_source="dibix_export", ios_sha="c" * 64)
+    p_b = _nav_plan_json("b" * 64, notes_source="bsr_export", ios_sha="c" * 64)
+    with pytest.raises(bench.BenchmarkError):
+        bench.compare_implant_poses(p_a, p_b)
+    with pytest.raises(bench.BenchmarkError):
+        bench.run_benchmark(dibix_plan=p_a, bsr_plan=p_b, pairing_attestation="operator_attested")
+
+    # 2. Conflicting dataset_id / case_id / ios_sha256 / shape_ijk must fail closed.
+    p_ds1 = {
+        "dataset_id": "DS-01",
+        "image": {"volume_sha256": "a" * 64, "shape_ijk": [100, 100, 100]},
+        "implants": [{"fdi": 46, "platform_lps": [0, 0, 0], "apex_lps": [0, 0, -10]}],
+    }
+    for patch in (
+        {"dataset_id": "DS-02"},
+        {"image": {"volume_sha256": "a" * 64, "shape_ijk": [128, 100, 100]}},
+    ):
+        p_bad = dict(p_ds1)
+        p_bad.update(patch)
+        with pytest.raises(bench.BenchmarkError):
+            bench.compare_implant_poses(p_ds1, p_bad)
+
+    p_ios_a = _nav_plan_json("a" * 64, notes_source="dibix_export", ios_sha="c" * 64)
+    p_ios_b = _nav_plan_json("a" * 64, notes_source="bsr_export", ios_sha="d" * 64)
+    with pytest.raises(bench.BenchmarkError):
+        bench.compare_implant_poses(p_ios_a, p_ios_b)
+
+    # 3. Matching source hashes with DIFFERENT exported plan bytes -> INDEPENDENTLY_VERIFIED.
+    f_d = tmp_path / "dibix_plan.json"
+    f_b = tmp_path / "bsr_plan.json"
+    p_match_d = _nav_plan_json("a" * 64, notes_source="dibix_export", ios_sha="c" * 64)
+    p_match_b = _nav_plan_json("a" * 64, notes_source="bsr_export", ios_sha="c" * 64)
+    f_d.write_text(json.dumps(p_match_d), encoding="utf-8")
+    f_b.write_text(json.dumps(p_match_b), encoding="utf-8")
+    v, f = _make_closed_box(size_xyz=(10.0, 10.0, 10.0))
+    s_d = tmp_path / "dibix.stl"
+    s_b = tmp_path / "bsr.stl"
+    mesh_io.write_stl_binary(s_d, v, f)
+    mesh_io.write_stl_binary(s_b, v, f)
+    t_csv = tmp_path / "t.csv"
+    t_csv.write_text("step,dibix_seconds,bsr_seconds\ncad,5,5\n", encoding="utf-8")
+
+    rep_ok = bench.run_benchmark(
+        dibix_plan=f_d, bsr_plan=f_b, dibix_stl=s_d, bsr_stl=s_b, timings=t_csv
+    )
+    assert rep_ok["dataset_pairing"]["pairing_status"] == "INDEPENDENTLY_VERIFIED"
+    assert rep_ok["dataset_pairing"]["plan_file_digests_identical"] is False
+    assert rep_ok["evidence_classification"]["dod11_complete"] is True
+    assert rep_ok["evidence_classification"]["evidence_status"] == "DOD11_MEASURED_PAIRED"
+    assert rep_ok["disclaimer"] == bench.BENCHMARK_DISCLAIMER_STAMP
+
+    # 4. Self-comparison rejected for both plans and STLs.
+    with pytest.raises(bench.BenchmarkError):
+        bench.run_benchmark(dibix_plan=f_d, bsr_plan=f_d)
+    with pytest.raises(bench.BenchmarkError):
+        bench.run_benchmark(dibix_stl=s_d, bsr_stl=s_d)
+
+    # 5. Role-specific unambiguous directory selection.
+    shared_dir = tmp_path / "shared_export"
+    shared_dir.mkdir()
+    (shared_dir / "nav_plan_RESEARCH_ONLY.json").write_text(json.dumps(p_match_d), encoding="utf-8")
+    (shared_dir / "bsr_plan.json").write_text(json.dumps(p_match_b), encoding="utf-8")
+    rep_dir = bench.run_benchmark(dibix_plan=shared_dir, bsr_plan=shared_dir)
+    assert rep_dir["inputs"]["dibix_plan"]["sha256"] != rep_dir["inputs"]["bsr_plan"]["sha256"]
+    assert rep_dir["dataset_pairing"]["pairing_status"] == "INDEPENDENTLY_VERIFIED"
+
+    dibix_only_dir = tmp_path / "dibix_only_dir"
+    dibix_only_dir.mkdir()
+    (dibix_only_dir / "nav_plan_RESEARCH_ONLY.json").write_text(json.dumps(p_match_d), encoding="utf-8")
+    with pytest.raises(bench.BenchmarkError):
+        bench.load_implant_plan(dibix_only_dir, role="bsr_plan")
+
+    # 6. Physical-only, synthetic, and unverified/attested runs are distinguished clearly.
+    phys_row = {
+        "sample_id": "G-01",
+        "passive_seating": "PASS",
+        "rocking": "PASS",
+        "sleeve_press_fit": "PASS",
+        "bore_id_error_mm": 0.02,
+    }
+    rep_phys = bench.run_benchmark(physical_log=[phys_row])
+    assert rep_phys["disclaimer"] == bench.PHYSICAL_ONLY_DISCLAIMER_STAMP
+    assert "on paired dataset" not in rep_phys["disclaimer"]
+    assert rep_phys["dataset_pairing"]["pairing_status"] == "UNAVAILABLE"
+    assert rep_phys["evidence_classification"]["evidence_status"] == "PHYSICAL_ONLY_INCOMPLETE"
+    assert rep_phys["evidence_classification"]["dod11_complete"] is False
+
+    rep_syn = bench.run_benchmark(
+        dibix_plan=f_d, bsr_plan=f_b, dibix_stl=s_d, bsr_stl=s_b, timings=t_csv, is_synthetic=True
+    )
+    assert rep_syn["disclaimer"] == bench.SYNTHETIC_DISCLAIMER_STAMP
+    assert rep_syn["evidence_classification"]["evidence_status"] == "SYNTHETIC_HARNESS_RUN"
+    assert rep_syn["evidence_classification"]["dod11_complete"] is False
+
+    p_no_ios = _nav_plan_json("a" * 64, notes_source="dibix_export", ios_sha=None)
+    p_no_ios_b = _nav_plan_json("a" * 64, notes_source="bsr_export", ios_sha=None)
+    rep_unv = bench.run_benchmark(dibix_plan=p_no_ios, bsr_plan=p_no_ios_b)
+    assert rep_unv["dataset_pairing"]["pairing_status"] == "UNAVAILABLE"
+    assert rep_unv["disclaimer"] == bench.UNPAIRED_DISCLAIMER_STAMP
+    rep_att = bench.run_benchmark(
+        dibix_plan=p_no_ios, bsr_plan=p_no_ios_b, pairing_attestation="operator_attested"
+    )
+    assert rep_att["dataset_pairing"]["pairing_status"] == "OPERATOR_ATTESTED"
+    assert rep_att["evidence_classification"]["dod11_complete"] is False
+
+
+def test_p1_2_malformed_timing_csv_rejected(tmp_path: Path) -> None:
+    malformed_samples = [
+        'step,dibix_seconds,bsr_seconds\ncad,5,"1\n2"\n',
+        'step,dibix_seconds,bsr_seconds\ncad,5,"1\r2"\n',
+        'step,dibix_seconds,bsr_seconds\ncad,5,"1"2\n',
+        'step,dibix_seconds,bsr_seconds\ncad,5,"12\n',
+        "step,dibix_seconds,bsr_seconds\ncad,5\n",
+    ]
+    for idx, payload in enumerate(malformed_samples):
+        csv_p = tmp_path / f"bad_{idx}.csv"
+        csv_p.write_bytes(payload.encode("utf-8"))
+        with pytest.raises(bench.BenchmarkError):
+            bench.compare_timings(csv_p)
+
+    # Valid Windows CRLF CSV continues to parse cleanly.
+    good_crlf = tmp_path / "good_crlf.csv"
+    good_crlf.write_bytes(b"step,dibix_seconds,bsr_seconds\r\ncad,5,10\r\n")
+    res = bench.compare_timings(good_crlf)
+    assert res["steps"][0]["bsr_seconds"] == pytest.approx(10.0, abs=1e-12)
+    assert res["steps"][0]["speedup_ratio"] == pytest.approx(2.0, abs=1e-12)
+
+
+def test_p1_3_exact_bvh_beats_sparse_kdtree_on_codex_meshes_and_exhaustive_check() -> None:
+    # Codex Case 1: 0.12 mm cube centered at origin + closed 24-sided prism at z=0.02..0.10 mm.
+    cube_2 = _make_cube_with_split_lid(side_mm=0.12, split_lid_at_center=False)
+    cube_4 = _make_cube_with_split_lid(side_mm=0.12, split_lid_at_center=True)
+    prism_24 = _make_closed_prism(radius_mm=0.08, z_bot=0.02, z_top=0.10, n_sides=24)
+    mesh_a = _combine_meshes(cube_2, prism_24)
+    mesh_b = _combine_meshes(cube_4, prism_24)
+
+    res1 = bench.compare_guide_meshes(mesh_a, mesh_b, sample_spacing_mm=0.20)
+    assert res1["symmetric_surface_distance_mm"]["hausdorff_max_mm"] == pytest.approx(0.0, abs=1e-12)
+
+    # Codex Case 2: regular 64-sided prism with one cap fan center shifted 0.04 mm in-plane.
+    p64_a = _make_closed_prism(radius_mm=8.0, z_bot=0.0, z_top=2.0, n_sides=64, top_center_xy=(0.0, 0.0))
+    p64_b = _make_closed_prism(radius_mm=8.0, z_bot=0.0, z_top=2.0, n_sides=64, top_center_xy=(0.04, 0.0))
+    res2 = bench.compare_guide_meshes(p64_a, p64_b, sample_spacing_mm=0.20)
+    assert res2["symmetric_surface_distance_mm"]["hausdorff_max_mm"] == pytest.approx(0.0, abs=1e-12)
+
+    # Exhaustive brute-force verification against BVH on random query points & retriangulated meshes.
+    rng = np.random.default_rng(1337)
+    v_t, f_t = mesh_a
+    pts = rng.uniform(low=[-0.15, -0.15, -0.20], high=[0.15, 0.15, 0.20], size=(120, 3))
+    q_pts, _w, t_pts, t_fids, _eff = bench._sample_surface_deterministic(
+        v_t, f_t, target_spacing_mm=0.20, max_subtriangles=120_000, sampling_mode="dense_surface"
+    )
+    assert len(q_pts) > 0
+    trees = bench._build_scale_bucket_trees(t_pts, t_fids, v_t, f_t, sampling_mode="dense_surface")
+    d_bvh = bench._query_nearest_surface_dist(
+        pts, trees, t_fids, v_t, f_t, sampling_mode="dense_surface"
+    )
+    d_brute = np.full(len(pts), np.inf, dtype=np.float64)
+    for fi in range(len(f_t)):
+        tri = f_t[fi]
+        a_r = np.broadcast_to(v_t[tri[0]], pts.shape)
+        b_r = np.broadcast_to(v_t[tri[1]], pts.shape)
+        c_r = np.broadcast_to(v_t[tri[2]], pts.shape)
+        d_brute = np.minimum(d_brute, bench._point_to_triangle_dist(pts, a_r, b_r, c_r))
+    np.testing.assert_allclose(d_bvh, d_brute, atol=1e-12, rtol=1e-12)
+
+
+def test_p1_4_zero_raw_echo_on_invalid_fdi_and_cli_argparse(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    fdi_canary = 91234567891
+    path_canary = "secret_canary_path_token_99"
+    bad_plan_int = tmp_path / "bad_fdi_int.json"
+    bad_plan_int.write_text(
+        json.dumps({"implants": [{"fdi": fdi_canary, "platform_lps": [0, 0, 0], "apex_lps": [0, 0, -10]}]}),
+        encoding="utf-8",
+    )
+    ok_plan = tmp_path / "ok_plan.json"
+    ok_plan.write_text(
+        json.dumps({"implants": [{"fdi": 46, "platform_lps": [0, 0, 0], "apex_lps": [0, 0, -10]}]}),
+        encoding="utf-8",
+    )
+    assert bench.main(["--dibix-plan", str(bad_plan_int), "--bsr-plan", str(ok_plan)]) == 2
+    cap1 = capsys.readouterr()
+    assert str(fdi_canary) not in cap1.out and str(fdi_canary) not in cap1.err
+
+    bad_plan_str = tmp_path / "bad_fdi_str.json"
+    bad_plan_str.write_text(
+        json.dumps({"implants": [{"fdi": str(fdi_canary), "platform_lps": [0, 0, 0], "apex_lps": [0, 0, -10]}]}),
+        encoding="utf-8",
+    )
+    assert bench.main(["--dibix-plan", str(bad_plan_str), "--bsr-plan", str(ok_plan)]) == 2
+    cap2 = capsys.readouterr()
+    assert str(fdi_canary) not in cap2.out and str(fdi_canary) not in cap2.err
+
+    secret_val = "/" + "/".join(("Users", path_canary, "file.stl"))
+    for bad_argv in (
+        ["--sample-spacing-mm", secret_val],
+        [f"--out-jsn={secret_val}"],
+        ["--out-j", secret_val],
+        ["--out-json"],
+    ):
+        assert bench.main(bad_argv) == 2
+        cap = capsys.readouterr()
+        assert path_canary not in cap.out and path_canary not in cap.err
+
+
+def test_p1_5_output_preflight_refuses_to_clobber_any_input(tmp_path: Path) -> None:
+    export_dir = tmp_path / "exp_in"
+    export_dir.mkdir()
+    v, f = _make_closed_box(size_xyz=(10.0, 10.0, 10.0))
+    d_stl = export_dir / "guide.stl"
+    b_stl = tmp_path / "bsr_guide.stl"
+    mesh_io.write_stl_binary(d_stl, v, f)
+    mesh_io.write_stl_binary(b_stl, v, f)
+    plan_obj = {
+        "image": {"volume_sha256": "a" * 64, "ios_sha256": "b" * 64},
+        "implants": [{"fdi": 46, "platform_lps": [0, 0, 0], "apex_lps": [0, 0, -10]}],
+    }
+    d_plan = export_dir / "nav_plan_RESEARCH_ONLY.json"
+    b_plan = tmp_path / "bsr_plan.json"
+    d_plan.write_text(json.dumps(plan_obj), encoding="utf-8")
+    b_plan.write_text(json.dumps(plan_obj), encoding="utf-8")
+    t_csv = tmp_path / "timings.csv"
+    t_csv.write_text("step,dibix_seconds,bsr_seconds\ncad,5,10\n", encoding="utf-8")
+    p_csv = tmp_path / "phys.csv"
+    p_csv.write_text(
+        "sample_id,passive_seating,rocking,sleeve_press_fit,bore_id_error_mm\nS1,PASS,PASS,PASS,0.02\n",
+        encoding="utf-8",
+    )
+
+    base_argv = [
+        "--dibix-stl", str(export_dir),
+        "--bsr-stl", str(b_stl),
+        "--dibix-plan", str(export_dir),
+        "--bsr-plan", str(b_plan),
+        "--timings", str(t_csv),
+        "--physical-log", str(p_csv),
+    ]
+    protected = (d_stl, b_stl, d_plan, b_plan, t_csv, p_csv)
+    originals = {p: p.read_bytes() for p in protected}
+    for flag in ("--out-json", "--out-md"):
+        for target in protected:
+            assert bench.main([*base_argv, flag, str(target)]) == 2
+            assert target.read_bytes() == originals[target]
+
+    # Writing a fresh report file inside export_dir is still allowed.
+    fresh_json = export_dir / "fresh_report.json"
+    fresh_md = export_dir / "fresh_report.md"
+    assert bench.main([*base_argv, "--out-json", str(fresh_json), "--out-md", str(fresh_md)]) == 0
+    assert fresh_json.is_file() and fresh_md.is_file()
+
+
+def test_p1_6_physical_fit_invalid_and_dual_bore_measurements() -> None:
+    base = {
+        "sample_id": "GUIDE-BORE-01",
+        "passive_seating": "PASS",
+        "rocking": "PASS",
+        "inspection_window": "PASS",
+        "sleeve_press_fit": "PASS",
+        "bore_ovality_mm": 0.01,
+    }
+    # Direct error 0.1000 passes limit alone, but measured 5.1009 - nominal 5.0000 = 0.1009 exceeds limit.
+    over_row = dict(base)
+    over_row.update({"bore_id_error_mm": 0.1000, "nominal_bore_id_mm": 5.0000, "measured_bore_id_mm": 5.1009})
+    res_over = bench.evaluate_physical_fit_log([over_row])
+    assert res_over["overall_status"] == "FAIL"
+    assert "BORE_ID_ERROR_EXCEEDED" in res_over["samples"][0]["failure_reasons"]
+    assert res_over["samples"][0]["bore_id_error_mm"] == pytest.approx(0.1009, abs=1e-12)
+
+    # Negative / incomplete supplemental diameters must fail closed even when direct error is supplied.
+    for bad_patch in (
+        {"bore_id_error_mm": 0.10, "measured_bore_id_mm": -1.0},
+        {"bore_id_error_mm": 0.10, "nominal_bore_id_mm": 0.0},
+        {"bore_id_error_mm": 0.10, "measured_bore_id_mm": 5.05},
+        {"bore_id_error_mm": 0.10, "nominal_bore_id_mm": 5.00},
+    ):
+        row = dict(base)
+        row.update(bad_patch)
+        res = bench.evaluate_physical_fit_log([row])
+        assert res["overall_status"] == "FAIL"
+        assert "MISSING_REQUIRED_MEASUREMENT" in res["samples"][0]["failure_reasons"]
+
+
+def test_p2_1_atomic_output_pair_rollback_on_second_replace_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os as _os
+
+    t_csv = tmp_path / "t.csv"
+    t_csv.write_text("step,dibix_seconds,bsr_seconds\ncad,10,12\n", encoding="utf-8")
+    out_json = tmp_path / "out.json"
+    out_md = tmp_path / "out.md"
+
+    real_replace = _os.replace
+    state = {"count": 0}
+
+    def _fail_second_replace(src: str, dst: str) -> None:
+        state["count"] += 1
+        if state["count"] == 2:
+            raise OSError("simulated_replace_failure")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(_os, "replace", _fail_second_replace)
+
+    # Case 1: neither output existed beforehand -> JSON must be removed on MD failure.
+    assert bench.main(["--timings", str(t_csv), "--out-json", str(out_json), "--out-md", str(out_md)]) == 2
+    assert not out_json.exists() and not out_md.exists()
+    assert list(tmp_path.glob(".bench_*.tmp")) == []
+
+    # Case 2: prior JSON existed -> original bytes must be restored on MD failure.
+    out_json.write_text('{"previous": true}\n', encoding="utf-8")
+    state["count"] = 0
+    assert bench.main(["--timings", str(t_csv), "--out-json", str(out_json), "--out-md", str(out_md)]) == 2
+    assert out_json.read_text(encoding="utf-8") == '{"previous": true}\n'
+    assert not out_md.exists()
+    assert list(tmp_path.glob(".bench_*.tmp")) == []
+
+
+def test_p2_2_input_symlink_rejection_and_single_snapshot_hashing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os as _os
+
+    real_csv = tmp_path / "real_timings.csv"
+    real_csv.write_text("step,dibix_seconds,bsr_seconds\ncad,5,10\n", encoding="utf-8")
+    link_csv = tmp_path / "link_timings.csv"
+    link_csv.symlink_to(real_csv)
+    with pytest.raises(bench.BenchmarkError):
+        bench.load_timings(link_csv)
+
+    real_dir = tmp_path / "real_dir"
+    real_dir.mkdir()
+    nested_csv = real_dir / "t.csv"
+    nested_csv.write_text("step,dibix_seconds,bsr_seconds\ncad,5,10\n", encoding="utf-8")
+    link_dir = tmp_path / "link_dir"
+    link_dir.symlink_to(real_dir)
+    with pytest.raises(bench.BenchmarkError):
+        bench.load_timings(link_dir / "t.csv")
+
+    # Single-snapshot invariant: os.open called once per input file (no double hashing / TOCTOU).
+    real_open = _os.open
+    open_calls: List[str] = []
+
+    def _counting_open(path: str, flags: int, *args: object, **kwargs: object) -> int:
+        if path == str(real_csv):
+            open_calls.append(path)
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(_os, "open", _counting_open)
+    rep = bench.run_benchmark(timings=real_csv)
+    assert len(open_calls) == 1
+    assert rep["timing_comparison"]["steps"][0]["speedup_ratio"] == pytest.approx(2.0, abs=1e-12)
+
+
+def test_p2_3_to_p3_1_audit_regressions() -> None:
+    # P2-3: contradictory top-level fdi/site_fdi on 'implant' wrapper & simultaneous containers rejected.
+    with pytest.raises(bench.BenchmarkError):
+        bench.load_implant_plan(
+            {"fdi": 36, "site_fdi": 46, "implant": {"fdi": 46, "platform_lps": [0, 0, 0], "apex_lps": [0, 0, -10]}}
+        )
+    with pytest.raises(bench.BenchmarkError):
+        bench.load_implant_plan(
+            {
+                "implants": [{"fdi": 46, "platform_lps": [0, 0, 0], "apex_lps": [0, 0, -10]}],
+                "implant": {"fdi": 46, "platform_lps": [0, 0, 0], "apex_lps": [0, 0, -10]},
+            }
+        )
+
+    # P2-4: nominal catalog length preserved separately from derived endpoint span.
+    cmp_cat_diff = bench.compare_implant_poses(
+        [{"fdi": 46, "platform_lps": [0, 0, 0], "apex_lps": [0, 0, -10.0], "length_mm": 10.004}],
+        [{"fdi": 46, "platform_lps": [0, 0, 0], "apex_lps": [0, 0, -10.0], "length_mm": 10.000}],
+    )
+    s_cd = cmp_cat_diff["sites"][0]
+    assert s_cd["length_match"] is False
+    assert s_cd["length_delta_mm"] == pytest.approx(0.004, abs=1e-12)
+    assert s_cd["geometric_length_delta_mm"] == pytest.approx(0.0, abs=1e-12)
+    assert s_cd["length_match_basis"] == "catalog_nominal"
+
+    cmp_span_diff = bench.compare_implant_poses(
+        [{"fdi": 46, "platform_lps": [0, 0, 0], "apex_lps": [0, 0, -10.004], "length_mm": 10.000}],
+        [{"fdi": 46, "platform_lps": [0, 0, 0], "apex_lps": [0, 0, -10.000], "length_mm": 10.000}],
+    )
+    s_sd = cmp_span_diff["sites"][0]
+    assert s_sd["length_match"] is True
+    assert s_sd["length_delta_mm"] == pytest.approx(0.0, abs=1e-12)
+    assert s_sd["geometric_length_delta_mm"] == pytest.approx(0.004, abs=1e-12)
+
+    # P2-5: reversed unit axis on pre-loaded sites_by_fdi must fail closed.
+    loaded_d = bench.load_implant_plan([{"fdi": 46, "platform_lps": [0, 0, 0], "apex_lps": [0, 0, -10.0]}])
+    loaded_b = bench.load_implant_plan([{"fdi": 46, "platform_lps": [0, 0, 0], "apex_lps": [0, 0, -10.0]}])
+    loaded_d["sites_by_fdi"][46]["axis_lps"] = -loaded_d["sites_by_fdi"][46]["axis_lps"]
+    with pytest.raises(bench.BenchmarkError):
+        bench.compare_implant_poses(loaded_d, loaded_b)
+
+    # P2-6: extra timing columns & nested plan metadata containing DICOM/F06 rejected with zero echo.
+    with pytest.raises(bench.BenchmarkError) as exc_t:
+        bench.compare_timings([{"step": "cad", "dibix_seconds": 5, "bsr_seconds": 5, "extra_col": "(0010,0010)"}])
+    assert "0010" not in str(exc_t.value)
+    with pytest.raises(bench.BenchmarkError) as exc_p:
+        bench.load_implant_plan(
+            {
+                "meta": {"bone": "1250 HU"},
+                "implants": [{"fdi": 46, "platform_lps": [0, 0, 0], "apex_lps": [0, 0, -10.0]}],
+            }
+        )
+    assert "1250" not in str(exc_p.value)
+
+    # P2-7: pipe/backtick step names rejected at intake; _md_code_cell escapes safely.
+    for bad_step in ("cad|1|2", "cad`tick"):
+        with pytest.raises(bench.BenchmarkError) as exc_s:
+            bench.compare_timings([{"step": bad_step, "dibix_seconds": 5, "bsr_seconds": 6}])
+        assert bad_step not in str(exc_s.value)
+    assert "\\|" in bench._md_code_cell("a|b")
+    assert bench._md_code_cell("a`b").startswith("``")
+
+    # P2-8: slab vs slab with centered 0.030 mm square through-hole discloses sampled lower bound & exact upper bound.
+    slab_intact = _make_closed_box(size_xyz=(0.12, 0.12, 0.012), offset_xyz=(-0.06, -0.06, 0.0))
+    # Build slab with 0.030 mm square through-hole centered at (0, 0) using 4 outer strips.
+    v_parts = [
+        _make_closed_box(size_xyz=(0.12, 0.045, 0.012), offset_xyz=(-0.06, -0.06, 0.0)),
+        _make_closed_box(size_xyz=(0.12, 0.045, 0.012), offset_xyz=(-0.06, 0.015, 0.0)),
+        _make_closed_box(size_xyz=(0.045, 0.030, 0.012), offset_xyz=(-0.06, -0.015, 0.0)),
+        _make_closed_box(size_xyz=(0.045, 0.030, 0.012), offset_xyz=(0.015, -0.015, 0.0)),
+    ]
+    slab_hole = _combine_meshes(_combine_meshes(v_parts[0], v_parts[1]), _combine_meshes(v_parts[2], v_parts[3]))
+    res_slab = bench.compare_guide_meshes(slab_intact, slab_hole, sample_spacing_mm=0.20)
+    sym_s = res_slab["symmetric_surface_distance_mm"]
+    assert sym_s["hausdorff_is_sampled_lower_bound"] is True
+    assert sym_s["hausdorff_max_mm"] <= 0.015 + 1e-12
+    assert sym_s["hausdorff_exact_upper_bound_mm"] >= 0.015
+    md_slab = bench.render_markdown_report(
+        bench.run_benchmark(dibix_stl=slab_intact, bsr_stl=slab_hole, sample_spacing_mm=0.20)
+    )
+    assert "Hausdorff Max (sampled, ESTIMATED)" in md_slab
+
+    # P3-1: 60 x 0.2 mm right triangle reports subdivision cap and true max subedge length.
+    v_rt = np.array([[0.0, 0.0, 0.0], [60.0, 0.0, 0.0], [0.0, 0.2, 0.0]], dtype=np.float64)
+    f_rt = np.array([[0, 1, 2]], dtype=np.int64)
+    res_rt = bench.compare_guide_meshes((v_rt, f_rt), (v_rt, f_rt), sample_spacing_mm=0.20)
+    disc_rt = res_rt["sampling_disclosure"]
+    assert disc_rt["subdivision_cap"] == 256
+    assert disc_rt["dibix_subdivision_capped"] is True
+    assert disc_rt["dibix_actual_max_subedge_mm"] == pytest.approx(math.hypot(60.0, 0.2) / 256.0, abs=1e-9)

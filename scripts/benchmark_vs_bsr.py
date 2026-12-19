@@ -23,14 +23,16 @@ from collections.abc import Mapping, Sequence as _AbcSequence
 import csv
 from datetime import datetime, timezone
 import hashlib
+import io
 import json
 import math
 import os
 from pathlib import Path
 import re
+import stat
 import sys
 import tempfile
-from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, FrozenSet, List, NoReturn, Optional, Sequence, Tuple, Union
 
 import numpy as np
 from scipy.spatial import cKDTree
@@ -56,6 +58,9 @@ __all__ = [
     "BENCHMARK_SCHEMA_ID",
     "BenchmarkError",
     "PHYSICAL_FIT_FAILURE_REASONS",
+    "PHYSICAL_ONLY_DISCLAIMER_STAMP",
+    "SYNTHETIC_DISCLAIMER_STAMP",
+    "UNPAIRED_DISCLAIMER_STAMP",
     "assert_zero_phi_and_paths",
     "compare_guide_meshes",
     "compare_implant_poses",
@@ -76,7 +81,30 @@ BENCHMARK_DISCLAIMER_STAMP = (
     "Head-to-head technical benchmark on paired dataset — "
     "NOT regulatory clinical equivalence certification."
 )
+PHYSICAL_ONLY_DISCLAIMER_STAMP = (
+    "Physical 3D-printed guide fit verification — "
+    "NOT a paired digital benchmark or regulatory clinical equivalence certification."
+)
+SYNTHETIC_DISCLAIMER_STAMP = (
+    "Synthetic harness verification run — "
+    "NOT paired real-case evidence or regulatory clinical equivalence certification."
+)
+UNPAIRED_DISCLAIMER_STAMP = (
+    "Technical benchmark run (dataset pairing unverified or incomplete) — "
+    "NOT regulatory clinical equivalence certification."
+)
+_ALLOWED_DISCLAIMER_STAMPS: FrozenSet[str] = frozenset(
+    {
+        BENCHMARK_DISCLAIMER_STAMP,
+        PHYSICAL_ONLY_DISCLAIMER_STAMP,
+        SYNTHETIC_DISCLAIMER_STAMP,
+        UNPAIRED_DISCLAIMER_STAMP,
+    }
+)
 RESEARCH_ONLY_NOTICE = "RESEARCH ONLY — NOT FOR CLINICAL USE"
+_MAX_INPUT_FILE_BYTES = 512 * 1024 * 1024
+_SUBDIVISION_CAP = 256
+_FORBIDDEN_STEP_CHARS_RE = re.compile(r"[|`<>]")
 
 PERMANENT_FDI_SET: FrozenSet[int] = frozenset(
     q * 10 + n for q in (1, 2, 3, 4) for n in range(1, 9)
@@ -187,6 +215,8 @@ def _finite_float(
     if isinstance(value, (bool, np.bool_)):
         raise BenchmarkError(f"{field_name}: boolean not allowed where float expected")
     if isinstance(value, str):
+        if "\n" in value or "\r" in value:
+            raise BenchmarkError(f"{field_name}: multiline numeric string not allowed")
         stripped = value.strip()
         if not stripped:
             raise BenchmarkError(f"{field_name}: empty numeric string")
@@ -239,7 +269,7 @@ def _parse_fdi(value: object, field_name: str = "fdi") -> int:
     else:
         raise BenchmarkError(f"{field_name}: unsupported FDI type")
     if fdi not in PERMANENT_FDI_SET:
-        raise BenchmarkError(f"{field_name}: FDI {fdi} outside permanent dentition (11..48)")
+        raise BenchmarkError(f"{field_name}: FDI value outside permanent dentition (11..48)")
     return fdi
 
 
@@ -247,30 +277,79 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _file_artifact_digest(path: Path, role: str) -> Dict[str, Any]:
-    """Compute SHA-256 and byte count of an input file without recording any host path."""
-    safe_role = _clean_pseudo_id(role, "role")
+def _assert_not_symlink_path(path: Path, role: str, *, label: str) -> None:
+    """Reject symlinks on the leaf path and all ancestor directories (except macOS system links)."""
     try:
-        if not path.exists() or not path.is_file():
-            raise BenchmarkError(f"{safe_role}: input file not found or not a regular file")
+        candidates = [path]
+        if not path.is_absolute():
+            candidates.append(Path.cwd() / path)
+        for cand in candidates:
+            if cand.is_symlink():
+                raise BenchmarkError(f"{role}: {label} path must not be a symlink")
+            for parent in cand.parents:
+                if parent == Path(".") or parent == Path(".."):
+                    continue
+                if sys.platform == "darwin" and parent.is_absolute() and str(parent) in ("/var", "/tmp", "/etc"):
+                    continue
+                if parent.is_symlink():
+                    raise BenchmarkError(f"{role}: {label} parent directory must not be a symlink")
+    except BenchmarkError:
+        raise
+    except OSError:
+        raise BenchmarkError(f"{role}: invalid {label} path") from None
+
+
+def _read_file_snapshot(path: Path, role: str) -> Tuple[bytes, Dict[str, Any]]:
+    """Read an input file once without following symlinks and hash the exact snapshot returned."""
+    safe_role = _clean_pseudo_id(role, "role")
+    _assert_not_symlink_path(path, safe_role, label="input")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except OSError:
+        raise BenchmarkError(f"{safe_role}: input file not found, symlinked, or unreadable") from None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise BenchmarkError(f"{safe_role}: input file is not a regular file")
+        if st.st_size > _MAX_INPUT_FILE_BYTES:
+            raise BenchmarkError(f"{safe_role}: input file exceeds maximum supported size")
         h = hashlib.sha256()
-        size_bytes = 0
-        with path.open("rb") as fh:
+        chunks: List[bytes] = []
+        total = 0
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
             while True:
                 chunk = fh.read(65536)
                 if not chunk:
                     break
+                total += len(chunk)
+                if total > _MAX_INPUT_FILE_BYTES:
+                    raise BenchmarkError(f"{safe_role}: input file exceeds maximum supported size")
                 h.update(chunk)
-                size_bytes += len(chunk)
+                chunks.append(chunk)
     except BenchmarkError:
         raise
     except OSError:
         raise BenchmarkError(f"{safe_role}: unable to read input file") from None
-    return {
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                sys.stderr.write("warning: unable to close input file descriptor\n")
+    raw_bytes = b"".join(chunks)
+    return raw_bytes, {
         "role": safe_role,
         "sha256": h.hexdigest(),
-        "size_bytes": int(size_bytes),
+        "size_bytes": int(total),
     }
+
+
+def _file_artifact_digest(path: Path, role: str) -> Dict[str, Any]:
+    """Compute SHA-256 and byte count of a non-symlink input file without recording any host path."""
+    _raw, art = _read_file_snapshot(path, role)
+    return art
 
 
 def _strict_json_loads(text: str, role: str) -> Any:
@@ -285,7 +364,7 @@ def _strict_json_loads(text: str, role: str) -> Any:
         return obj
 
     def _no_nonfinite(token: str) -> Any:
-        raise BenchmarkError(f"{role}: non-finite JSON constant not allowed ({token})")
+        raise BenchmarkError(f"{role}: non-finite JSON constant not allowed")
 
     try:
         return json.loads(
@@ -300,25 +379,37 @@ def _strict_json_loads(text: str, role: str) -> Any:
 
 
 def _strict_csv_rows(text: str, role: str) -> List[Dict[str, str]]:
-    """Parse CSV rows strictly, rejecting missing/duplicate headers, csv errors, and ragged rows."""
+    """Parse CSV strictly from a newline-preserving stream, rejecting malformed syntax and ragged rows."""
     try:
-        reader = csv.DictReader(text.splitlines())
-        fieldnames = reader.fieldnames
-        if not fieldnames:
+        reader = csv.reader(io.StringIO(text, newline=""), strict=True)
+        header = next(reader, None)
+        if not header:
             raise BenchmarkError(f"{role}: CSV missing header row")
+        fieldnames: List[str] = []
         seen_cols: set[str] = set()
-        for col in fieldnames:
-            if type(col) is not str or not col.strip():
-                raise BenchmarkError(f"{role}: CSV contains empty column header")
-            cf = col.strip().casefold()
+        for col in header:
+            if type(col) is not str or "\n" in col or "\r" in col or not col.strip():
+                raise BenchmarkError(f"{role}: CSV contains empty or multiline column header")
+            cleaned_col = col.strip()
+            _clean_str(cleaned_col, f"{role}.header", max_len=64)
+            cf = cleaned_col.casefold()
             if cf in seen_cols:
                 raise BenchmarkError(f"{role}: CSV contains duplicate column header")
             seen_cols.add(cf)
+            fieldnames.append(cleaned_col)
+        expected_width = len(fieldnames)
         rows: List[Dict[str, str]] = []
-        for idx, raw_row in enumerate(reader):
-            if None in raw_row:
-                raise BenchmarkError(f"{role}[{idx}]: CSV row has extra unkeyed columns")
-            rows.append(dict(raw_row))
+        for idx, raw_cells in enumerate(reader):
+            if len(raw_cells) == 0:
+                continue
+            if len(raw_cells) != expected_width:
+                raise BenchmarkError(f"{role}[{idx}]: CSV row width mismatch")
+            row_dict: Dict[str, str] = {}
+            for col_name, cell in zip(fieldnames, raw_cells):
+                if "\n" in cell or "\r" in cell:
+                    raise BenchmarkError(f"{role}[{idx}]: multiline CSV field not allowed")
+                row_dict[col_name] = cell
+            rows.append(row_dict)
         return rows
     except BenchmarkError:
         raise
@@ -334,66 +425,133 @@ def _reject_dicom_forbidden_keys(mapping: Mapping[str, Any], label: str) -> None
             raise BenchmarkError(f"{label}: forbidden DICOM identifier key detected")
 
 
-def _assert_not_symlink_output(dest: Path, role: str) -> None:
+def _paths_alias(path_a: Path, path_b: Path) -> bool:
+    """Return True if two paths resolve to the same target or refer to the same inode."""
     try:
-        if dest.is_symlink():
-            raise BenchmarkError(f"{role}: output path must not be a symlink")
+        if path_a.resolve(strict=False) == path_b.resolve(strict=False):
+            return True
+        if path_a.exists() and path_b.exists():
+            return bool(os.path.samefile(str(path_a), str(path_b)))
+    except OSError:
+        return True
+    return False
+
+
+def _assert_not_symlink_output(dest: Path, role: str) -> None:
+    _assert_not_symlink_path(dest, role, label="output")
+    try:
         if dest.exists() and not dest.is_file():
             raise BenchmarkError(f"{role}: output path is not a regular file")
-        for parent in dest.parents:
-            if parent == Path(".") or parent == Path(".."):
-                continue
-            if sys.platform == "darwin" and parent.is_absolute() and str(parent) in ("/var", "/tmp", "/etc"):
-                continue
-            if parent.is_symlink():
-                raise BenchmarkError(f"{role}: output parent directory must not be a symlink")
-        if not dest.is_absolute():
-            anchored = Path.cwd() / dest
-            if anchored.is_symlink():
-                raise BenchmarkError(f"{role}: output path must not be a symlink")
-            for parent in anchored.parents:
-                if sys.platform == "darwin" and parent.is_absolute() and str(parent) in ("/var", "/tmp", "/etc"):
-                    continue
-                if parent.is_symlink():
-                    raise BenchmarkError(f"{role}: output parent directory must not be a symlink")
     except BenchmarkError:
         raise
     except OSError:
         raise BenchmarkError(f"{role}: invalid output path") from None
 
 
-def _atomic_write_utf8(dest: Path, content: str, *, role: str) -> None:
-    _assert_not_symlink_output(dest, role)
+def _write_staged_temp(directory: Path, data: bytes, role: str) -> Path:
     try:
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp_name = tempfile.mkstemp(
-            prefix=".bench_",
-            suffix=".tmp",
-            dir=str(dest.parent),
-        )
+        fd, tmp_name = tempfile.mkstemp(prefix=".bench_", suffix=".tmp", dir=str(directory))
     except OSError:
         raise BenchmarkError(f"{role}: unable to stage atomic output file") from None
     tmp_path = Path(tmp_name)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
-            handle.write(content)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(str(tmp_path), str(dest))
     except OSError:
-        if tmp_path.exists():
-            try:
-                tmp_path.unlink()
-            except OSError:
-                sys.stderr.write("warning: unable to remove temporary output file\n")
-        raise BenchmarkError(f"{role}: unable to write output file") from None
+        try:
+            tmp_path.unlink()
+        except OSError:
+            sys.stderr.write("warning: unable to remove temporary output file\n")
+        raise BenchmarkError(f"{role}: unable to stage atomic output file") from None
     except BaseException:
-        if tmp_path.exists():
-            try:
-                tmp_path.unlink()
-            except OSError:
-                sys.stderr.write("warning: unable to remove temporary output file\n")
+        try:
+            tmp_path.unlink()
+        except OSError:
+            sys.stderr.write("warning: unable to remove temporary output file\n")
         raise
+    return tmp_path
+
+
+def _atomic_write_utf8_pair(
+    targets: Sequence[Tuple[Path, str, str]],
+    *,
+    forbidden_input_paths: Sequence[Path] = (),
+) -> None:
+    """Atomically stage, publish, and roll back all output files as an all-or-nothing set."""
+    if not targets:
+        return
+    for dest, _content, role in targets:
+        _assert_not_symlink_output(dest, role)
+        for inp in forbidden_input_paths:
+            if _paths_alias(dest, inp):
+                raise BenchmarkError(f"{role}: output path must not match or alias any input artifact")
+    for i in range(len(targets)):
+        for j in range(i + 1, len(targets)):
+            if _paths_alias(targets[i][0], targets[j][0]):
+                raise BenchmarkError("out_json and out_md must refer to distinct files")
+
+    staged: List[Tuple[Path, Path, str]] = []
+    backups: List[Tuple[Path, bool, Optional[Path], str]] = []
+    published: List[Tuple[Path, bool, Optional[Path], str]] = []
+
+    try:
+        for dest, content, role in targets:
+            try:
+                dest.parent.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                raise BenchmarkError(f"{role}: unable to create output directory") from None
+            tmp_path = _write_staged_temp(dest.parent, content.encode("utf-8"), role)
+            staged.append((dest, tmp_path, role))
+            existed = dest.exists()
+            backup_path: Optional[Path] = None
+            if existed:
+                try:
+                    prev_bytes = dest.read_bytes()
+                except OSError:
+                    raise BenchmarkError(f"{role}: unable to snapshot existing output for rollback") from None
+                backup_path = _write_staged_temp(dest.parent, prev_bytes, role)
+            backups.append((dest, existed, backup_path, role))
+
+        for idx, (dest, tmp_path, role) in enumerate(staged):
+            try:
+                os.replace(str(tmp_path), str(dest))
+            except OSError:
+                raise BenchmarkError(f"{role}: unable to publish output file") from None
+            published.append(backups[idx])
+    except BaseException:
+        rollback_failed = False
+        for dest, existed, backup_path, role in reversed(published):
+            try:
+                if existed and backup_path is not None:
+                    os.replace(str(backup_path), str(dest))
+                elif dest.exists():
+                    dest.unlink()
+            except OSError:
+                rollback_failed = True
+                sys.stderr.write(f"error: rollback failed for {role}; manual recovery required\n")
+        for _dest, tmp_path, _role in staged:
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    sys.stderr.write("warning: unable to remove temporary output file\n")
+        if not rollback_failed:
+            for _dest, _existed, backup_path, _role in backups:
+                if backup_path is not None and backup_path.exists():
+                    try:
+                        backup_path.unlink()
+                    except OSError:
+                        sys.stderr.write("warning: unable to remove backup output file\n")
+        raise
+    else:
+        for _dest, _existed, backup_path, _role in backups:
+            if backup_path is not None and backup_path.exists():
+                try:
+                    backup_path.unlink()
+                except OSError:
+                    sys.stderr.write("warning: unable to remove backup output file\n")
 
 
 # =============================================================================
@@ -401,21 +559,369 @@ def _atomic_write_utf8(dest: Path, content: str, *, role: str) -> None:
 # =============================================================================
 
 
-def _resolve_plan_json_path(path: Path, role: str) -> Path:
-    if path.is_dir():
-        candidates = (
-            "nav_plan_RESEARCH_ONLY.json",
-            "plan.json",
-            "case.json",
-            "bsr_plan.json",
+_PLAN_SHA256_ROOT_KEYS: FrozenSet[str] = frozenset(
+    {"volume_sha256", "ios_sha256", "cbct_sha256", "source_cbct_sha256", "source_ios_sha256"}
+)
+_PLAN_SHA256_IMAGE_KEYS: FrozenSet[str] = frozenset(
+    {"volume_sha256", "ios_sha256", "cbct_sha256"}
+)
+_PAIRING_SHA256_KEYS: FrozenSet[str] = frozenset(
+    {
+        "dibix_volume_sha256",
+        "bsr_volume_sha256",
+        "dibix_ios_sha256",
+        "bsr_ios_sha256",
+    }
+)
+
+
+def _sanitize_intake_sha256(
+    obj: Any,
+    *,
+    _depth: int = 0,
+    _in_image: bool = False,
+    _allow_plan_digests: bool = True,
+    _allow_empty_values: bool = False,
+) -> Any:
+    """Replace validated 64-hex digests at allowlisted source-hash keys (and optional blank cells)."""
+    if _depth > 32:
+        raise BenchmarkError("intake: maximum nesting depth exceeded")
+    if type(obj) is dict:
+        out: Dict[str, Any] = {}
+        for k, v in obj.items():
+            if _allow_plan_digests and _depth == 0 and k == "image" and type(v) is dict:
+                out[k] = _sanitize_intake_sha256(
+                    v,
+                    _depth=_depth + 1,
+                    _in_image=True,
+                    _allow_plan_digests=True,
+                    _allow_empty_values=_allow_empty_values,
+                )
+            elif _allow_plan_digests and _depth == 0 and k in _PLAN_SHA256_ROOT_KEYS and v is not None:
+                if type(v) is not str or _SHA256_HEX_RE.fullmatch(v) is None:
+                    raise BenchmarkError(f"intake.{k}: invalid sha256 digest format")
+                out[k] = "verified_sha256_64hex_digest"
+            elif _allow_plan_digests and _in_image and _depth == 1 and k in _PLAN_SHA256_IMAGE_KEYS and v is not None:
+                if type(v) is not str or _SHA256_HEX_RE.fullmatch(v) is None:
+                    raise BenchmarkError(f"intake.image.{k}: invalid sha256 digest format")
+                out[k] = "verified_sha256_64hex_digest"
+            elif _allow_empty_values and type(v) is str and not v.strip() and "\n" not in v and "\r" not in v:
+                out[k] = None
+            else:
+                out[k] = _sanitize_intake_sha256(
+                    v,
+                    _depth=_depth + 1,
+                    _allow_plan_digests=_allow_plan_digests,
+                    _allow_empty_values=_allow_empty_values,
+                )
+        return out
+    if type(obj) is list:
+        return [
+            _sanitize_intake_sha256(
+                x,
+                _depth=_depth + 1,
+                _allow_plan_digests=_allow_plan_digests,
+                _allow_empty_values=_allow_empty_values,
+            )
+            for x in obj
+        ]
+    if type(obj) is tuple:
+        return tuple(
+            _sanitize_intake_sha256(
+                x,
+                _depth=_depth + 1,
+                _allow_plan_digests=_allow_plan_digests,
+                _allow_empty_values=_allow_empty_values,
+            )
+            for x in obj
         )
-        found = [path / name for name in candidates if (path / name).is_file()]
-        if found:
-            return found[0]
-        raise BenchmarkError(f"{role}: export directory contains no recognized plan JSON")
+    return obj
+
+
+def _validate_intake_payload_zero_phi(
+    obj: Any,
+    role: str,
+    *,
+    allow_plan_digests: bool = False,
+    allow_empty_values: bool = False,
+) -> None:
+    """Recursively validate all ingested JSON/mapping metadata via ``ivn.phi_f06_guard``."""
+    sanitized = (
+        _sanitize_intake_sha256(
+            obj,
+            _allow_plan_digests=allow_plan_digests,
+            _allow_empty_values=allow_empty_values,
+        )
+        if (allow_plan_digests or allow_empty_values)
+        else obj
+    )
+    try:
+        validate_clean_nested_payload(sanitized, allow_iso_utc=True)
+    except PhiF06GuardError as exc:
+        raise BenchmarkError(f"{role}: {exc}") from None
+
+
+def _resolve_plan_json_path(path: Path, role: str) -> Path:
+    _assert_not_symlink_path(path, role, label="input")
+    if path.is_dir():
+        if role == "dibix_plan":
+            candidates = ("nav_plan_RESEARCH_ONLY.json", "dibix_plan.json")
+        elif role == "bsr_plan":
+            candidates = ("bsr_plan.json", "blue_sky_plan.json")
+        else:
+            candidates = ("nav_plan_RESEARCH_ONLY.json", "dibix_plan.json", "bsr_plan.json", "plan.json")
+        found = [path / name for name in candidates if (path / name).exists()]
+        if len(found) == 1:
+            resolved = found[0]
+            _assert_not_symlink_path(resolved, role, label="input")
+            if not resolved.is_file():
+                raise BenchmarkError(f"{role}: resolved plan path is not a regular file")
+            return resolved
+        if len(found) > 1:
+            raise BenchmarkError(f"{role}: export directory contains multiple ambiguous plan JSON files")
+        raise BenchmarkError(f"{role}: export directory contains no recognized role-specific plan JSON")
     if not path.exists() or not path.is_file():
         raise BenchmarkError(f"{role}: plan JSON file not found")
     return path
+
+
+def _validate_sha256_field(value: object, label: str) -> str:
+    if type(value) is not str or _SHA256_HEX_RE.fullmatch(value) is None:
+        raise BenchmarkError(f"{label}: expected 64-char lowercase hex SHA-256 digest")
+    return value
+
+
+def _extract_source_identity(raw_payload: Mapping[str, Any], role: str) -> Dict[str, Any]:
+    """Extract and self-consistency-check source CBCT/IOS identity fields separate from file hash."""
+    image_raw = raw_payload.get("image")
+    image_map: Optional[Mapping[str, Any]] = None
+    if image_raw is not None:
+        if not isinstance(image_raw, Mapping):
+            raise BenchmarkError(f"{role}.image: expected object")
+        _reject_dicom_forbidden_keys(image_raw, f"{role}.image")
+        image_map = image_raw
+
+    vol_hashes: List[str] = []
+    for k in ("volume_sha256", "cbct_sha256", "source_cbct_sha256"):
+        if raw_payload.get(k) is not None:
+            vol_hashes.append(_validate_sha256_field(raw_payload[k], f"{role}.{k}"))
+    if image_map is not None:
+        for k in ("volume_sha256", "cbct_sha256"):
+            if image_map.get(k) is not None:
+                vol_hashes.append(_validate_sha256_field(image_map[k], f"{role}.image.{k}"))
+    if len(set(vol_hashes)) > 1:
+        raise BenchmarkError(f"{role}: conflicting source CBCT volume_sha256 declarations")
+    volume_sha256 = vol_hashes[0] if vol_hashes else None
+
+    ios_hashes: List[str] = []
+    for k in ("ios_sha256", "source_ios_sha256"):
+        if raw_payload.get(k) is not None:
+            ios_hashes.append(_validate_sha256_field(raw_payload[k], f"{role}.{k}"))
+    if image_map is not None and image_map.get("ios_sha256") is not None:
+        ios_hashes.append(_validate_sha256_field(image_map["ios_sha256"], f"{role}.image.ios_sha256"))
+    if len(set(ios_hashes)) > 1:
+        raise BenchmarkError(f"{role}: conflicting source IOS ios_sha256 declarations")
+    ios_sha256 = ios_hashes[0] if ios_hashes else None
+
+    ds_ids: List[str] = []
+    for k in ("dataset_id", "source_dataset_id"):
+        if raw_payload.get(k) is not None:
+            ds_ids.append(_clean_str(raw_payload[k], f"{role}.{k}", max_len=128))
+    if len({d.casefold() for d in ds_ids}) > 1:
+        raise BenchmarkError(f"{role}: conflicting dataset_id declarations")
+    dataset_id = ds_ids[0] if ds_ids else None
+
+    case_id = (
+        _clean_str(raw_payload["case_id"], f"{role}.case_id", max_len=128)
+        if raw_payload.get("case_id") is not None
+        else None
+    )
+
+    modality: Optional[str] = None
+    shape_ijk: Optional[List[int]] = None
+    spacing_mm: Optional[List[float]] = None
+    origin_lps_mm: Optional[List[float]] = None
+    direction_lps: Optional[List[List[float]]] = None
+    if image_map is not None:
+        if image_map.get("modality") is not None:
+            modality = _clean_str(image_map["modality"], f"{role}.image.modality", max_len=32)
+        if image_map.get("shape_ijk") is not None:
+            raw_shp = image_map["shape_ijk"]
+            if isinstance(raw_shp, (str, bytes, bytearray, Mapping)) or not isinstance(raw_shp, _AbcSequence) or len(raw_shp) != 3:
+                raise BenchmarkError(f"{role}.image.shape_ijk: expected 3 positive integers")
+            shp_vals: List[int] = []
+            for idx_s, sv in enumerate(raw_shp):
+                if isinstance(sv, (bool, np.bool_)) or not isinstance(sv, (int, np.integer)) or int(sv) <= 0:
+                    raise BenchmarkError(f"{role}.image.shape_ijk[{idx_s}]: expected positive integer")
+                shp_vals.append(int(sv))
+            shape_ijk = shp_vals
+        if image_map.get("spacing_mm") is not None:
+            sp_vec = _vec3_float(image_map["spacing_mm"], f"{role}.image.spacing_mm")
+            if bool(np.any(sp_vec <= 0.0)):
+                raise BenchmarkError(f"{role}.image.spacing_mm: all spacing values must be > 0")
+            spacing_mm = [float(x) for x in sp_vec]
+        if image_map.get("origin_lps_mm") is not None:
+            org_vec = _vec3_float(image_map["origin_lps_mm"], f"{role}.image.origin_lps_mm")
+            origin_lps_mm = [float(x) for x in org_vec]
+        if image_map.get("direction_lps") is not None:
+            raw_dir = image_map["direction_lps"]
+            if isinstance(raw_dir, (str, bytes, bytearray, Mapping)) or not isinstance(raw_dir, _AbcSequence) or len(raw_dir) != 3:
+                raise BenchmarkError(f"{role}.image.direction_lps: expected 3x3 rotation matrix")
+            dir_rows = [[float(x) for x in _vec3_float(row, f"{role}.image.direction_lps[{ri}]")] for ri, row in enumerate(raw_dir)]
+            d_mat = np.asarray(dir_rows, dtype=np.float64)
+            if float(np.max(np.abs(d_mat.T @ d_mat - np.eye(3)))) > 1e-6 or abs(float(np.linalg.det(d_mat)) - 1.0) > 1e-6:
+                raise BenchmarkError(f"{role}.image.direction_lps: must be proper orthonormal rotation matrix")
+            direction_lps = dir_rows
+
+    return {
+        "volume_sha256": volume_sha256,
+        "ios_sha256": ios_sha256,
+        "dataset_id": dataset_id,
+        "case_id": case_id,
+        "modality": modality,
+        "shape_ijk": shape_ijk,
+        "spacing_mm": spacing_mm,
+        "origin_lps_mm": origin_lps_mm,
+        "direction_lps": direction_lps,
+    }
+
+
+def _reconcile_source_identities(
+    dibix_identity: Optional[Mapping[str, Any]],
+    bsr_identity: Optional[Mapping[str, Any]],
+    *,
+    pairing_attestation: str = "none",
+) -> Dict[str, Any]:
+    """Verify paired source CBCT/IOS identity consistency and classify pairing provenance."""
+    if pairing_attestation not in ("none", "operator_attested"):
+        raise BenchmarkError("pairing_attestation: expected 'none' or 'operator_attested'")
+
+    if dibix_identity is None or bsr_identity is None:
+        return {
+            "pairing_status": "UNAVAILABLE",
+            "pairing_attestation": pairing_attestation,
+            "pairing_detail": "no_digital_plan_comparison",
+            "cbct_volume_pairing": "MISSING_BOTH",
+            "ios_source_pairing": "MISSING_BOTH",
+            "dataset_id_pairing": "MISSING_BOTH",
+            "source_hashes": {
+                "dibix_volume_sha256": None,
+                "bsr_volume_sha256": None,
+                "dibix_ios_sha256": None,
+                "bsr_ios_sha256": None,
+            },
+        }
+
+    d_vol = dibix_identity.get("volume_sha256")
+    b_vol = bsr_identity.get("volume_sha256")
+    d_ios = dibix_identity.get("ios_sha256")
+    b_ios = bsr_identity.get("ios_sha256")
+    d_ds = dibix_identity.get("dataset_id")
+    b_ds = bsr_identity.get("dataset_id")
+    d_case = dibix_identity.get("case_id")
+    b_case = bsr_identity.get("case_id")
+
+    for val, lbl in (
+        (d_vol, "dibix_plan.volume_sha256"),
+        (b_vol, "bsr_plan.volume_sha256"),
+        (d_ios, "dibix_plan.ios_sha256"),
+        (b_ios, "bsr_plan.ios_sha256"),
+    ):
+        if val is not None:
+            _validate_sha256_field(val, lbl)
+
+    if d_vol is not None and b_vol is not None:
+        if d_vol != b_vol:
+            raise BenchmarkError("dataset_pairing: conflicting image.volume_sha256 between dibix_plan and bsr_plan")
+        vol_status = "MATCH"
+    elif d_vol is not None or b_vol is not None:
+        vol_status = "MISSING_ONE_SIDE"
+    else:
+        vol_status = "MISSING_BOTH"
+
+    if d_ios is not None and b_ios is not None:
+        if d_ios != b_ios:
+            raise BenchmarkError("dataset_pairing: conflicting ios_sha256 between dibix_plan and bsr_plan")
+        ios_status = "MATCH"
+    elif d_ios is not None or b_ios is not None:
+        ios_status = "MISSING_ONE_SIDE"
+    else:
+        ios_status = "MISSING_BOTH"
+
+    if d_ds is not None and b_ds is not None:
+        if _clean_str(d_ds, "dibix_plan.dataset_id").casefold() != _clean_str(b_ds, "bsr_plan.dataset_id").casefold():
+            raise BenchmarkError("dataset_pairing: conflicting dataset_id between dibix_plan and bsr_plan")
+        ds_status = "MATCH"
+    elif d_ds is not None or b_ds is not None:
+        ds_status = "MISSING_ONE_SIDE"
+    else:
+        ds_status = "MISSING_BOTH"
+
+    if d_case is not None and b_case is not None:
+        if _clean_str(d_case, "dibix_plan.case_id").casefold() != _clean_str(b_case, "bsr_plan.case_id").casefold():
+            raise BenchmarkError("dataset_pairing: conflicting case_id between dibix_plan and bsr_plan")
+
+    d_mod = dibix_identity.get("modality")
+    b_mod = bsr_identity.get("modality")
+    if d_mod is not None and b_mod is not None and str(d_mod).casefold() != str(b_mod).casefold():
+        raise BenchmarkError("dataset_pairing: conflicting image.modality between dibix_plan and bsr_plan")
+
+    d_shp = dibix_identity.get("shape_ijk")
+    b_shp = bsr_identity.get("shape_ijk")
+    if d_shp is not None and b_shp is not None and list(d_shp) != list(b_shp):
+        raise BenchmarkError("dataset_pairing: conflicting image.shape_ijk between dibix_plan and bsr_plan")
+
+    d_sp = dibix_identity.get("spacing_mm")
+    b_sp = bsr_identity.get("spacing_mm")
+    if d_sp is not None and b_sp is not None:
+        if float(np.max(np.abs(np.asarray(d_sp, dtype=np.float64) - np.asarray(b_sp, dtype=np.float64)))) > 1e-6:
+            raise BenchmarkError("dataset_pairing: conflicting image.spacing_mm between dibix_plan and bsr_plan")
+
+    d_org = dibix_identity.get("origin_lps_mm")
+    b_org = bsr_identity.get("origin_lps_mm")
+    if d_org is not None and b_org is not None:
+        if float(np.max(np.abs(np.asarray(d_org, dtype=np.float64) - np.asarray(b_org, dtype=np.float64)))) > 1e-5:
+            raise BenchmarkError("dataset_pairing: conflicting image.origin_lps_mm between dibix_plan and bsr_plan")
+
+    d_dir = dibix_identity.get("direction_lps")
+    b_dir = bsr_identity.get("direction_lps")
+    if d_dir is not None and b_dir is not None:
+        if float(np.max(np.abs(np.asarray(d_dir, dtype=np.float64) - np.asarray(b_dir, dtype=np.float64)))) > 1e-6:
+            raise BenchmarkError("dataset_pairing: conflicting image.direction_lps between dibix_plan and bsr_plan")
+
+    if vol_status == "MATCH" and ios_status == "MATCH":
+        pairing_status = "INDEPENDENTLY_VERIFIED"
+        pairing_detail = "cbct_and_ios_digests_matched"
+    elif pairing_attestation == "operator_attested":
+        pairing_status = "OPERATOR_ATTESTED"
+        pairing_detail = (
+            "cbct_volume_matched_ios_attested"
+            if vol_status == "MATCH"
+            else "operator_attested_without_full_source_digests"
+        )
+    else:
+        pairing_status = "UNAVAILABLE"
+        if vol_status == "MATCH" and ios_status != "MATCH":
+            pairing_detail = "cbct_volume_matched_ios_digest_missing"
+        elif ios_status == "MATCH" and vol_status != "MATCH":
+            pairing_detail = "ios_digest_matched_cbct_volume_missing"
+        else:
+            pairing_detail = "no_plan_source_identity_available"
+
+    return {
+        "pairing_status": pairing_status,
+        "pairing_attestation": pairing_attestation,
+        "pairing_detail": pairing_detail,
+        "cbct_volume_pairing": vol_status,
+        "ios_source_pairing": ios_status,
+        "dataset_id_pairing": ds_status,
+        "source_hashes": {
+            "dibix_volume_sha256": d_vol,
+            "bsr_volume_sha256": b_vol,
+            "dibix_ios_sha256": d_ios,
+            "bsr_ios_sha256": b_ios,
+        },
+    }
 
 
 def _normalize_frame_tag(raw_payload: Mapping[str, Any], role: str) -> str:
@@ -648,6 +1154,7 @@ def _normalize_single_site(
             if mat_ang > 1e-3:
                 raise BenchmarkError(f"{label}: matrix_4x4 z-axis inconsistent with implant axis")
         length_mm = geom_len
+        catalog_length_mm: Optional[float] = explicit_length_mm
     else:
         if explicit_length_mm is None:
             raise BenchmarkError(f"{label}: length_mm required when apex_lps is omitted")
@@ -670,6 +1177,7 @@ def _normalize_single_site(
             if mat_ang > 1e-3:
                 raise BenchmarkError(f"{label}: matrix_4x4 z-axis inconsistent with axis_lps")
         length_mm = explicit_length_mm
+        catalog_length_mm = explicit_length_mm
         apex_lps = entry_lps + length_mm * axis_lps
 
     # Optional sleeve hint for mesh bore comparison.
@@ -733,32 +1241,42 @@ def _normalize_single_site(
         "apex_lps": apex_lps,
         "axis_lps": axis_lps,
         "diameter_mm": diameter_mm,
-        "length_mm": float(length_mm),
+        "length_mm": float(catalog_length_mm if catalog_length_mm is not None else length_mm),
+        "catalog_length_mm": None if catalog_length_mm is None else float(catalog_length_mm),
+        "geometric_length_mm": float(length_mm),
         "sleeve": sleeve_info,
     }
 
 
-def load_implant_plan(
+def _load_implant_plan_with_path(
     source: Union[str, os.PathLike[str], Mapping[str, Any], Sequence[Mapping[str, Any]]],
     *,
     role: str = "plan",
-) -> Dict[str, Any]:
-    """Load and validate an implant plan from a JSON path, export directory, dict, or site list."""
+) -> Tuple[Dict[str, Any], List[Path]]:
     safe_role = _clean_pseudo_id(role, "role")
     artifact: Optional[Dict[str, Any]] = None
+    source_paths: List[Path] = []
 
     if isinstance(source, (str, os.PathLike)):
-        resolved = _resolve_plan_json_path(Path(source), safe_role)
-        artifact = _file_artifact_digest(resolved, safe_role)
+        raw_path = Path(source)
+        resolved = _resolve_plan_json_path(raw_path, safe_role)
+        source_paths.append(resolved)
+        if raw_path.is_dir():
+            source_paths.append(raw_path)
+        raw_bytes, artifact = _read_file_snapshot(resolved, safe_role)
         try:
-            plan_text = resolved.read_text(encoding="utf-8").lstrip("\ufeff")
-        except (OSError, UnicodeDecodeError):
-            raise BenchmarkError(f"{safe_role}: invalid or unreadable JSON plan") from None
+            plan_text = raw_bytes.decode("utf-8").lstrip("\ufeff")
+        except UnicodeDecodeError:
+            raise BenchmarkError(f"{safe_role}: invalid UTF-8 JSON plan") from None
         raw_data = _strict_json_loads(plan_text, safe_role)
+        _validate_intake_payload_zero_phi(raw_data, safe_role, allow_plan_digests=True)
     elif isinstance(source, Mapping):
         raw_data = dict(source)
+        _validate_intake_payload_zero_phi(raw_data, safe_role, allow_plan_digests=True)
     elif isinstance(source, _AbcSequence) and not isinstance(source, (bytes, bytearray)):
-        raw_data = {"implants": list(source)}
+        raw_list = list(source)
+        _validate_intake_payload_zero_phi(raw_list, safe_role, allow_plan_digests=True)
+        raw_data = {"implants": raw_list}
     else:
         raise BenchmarkError(f"{safe_role}: unsupported plan input type")
 
@@ -770,36 +1288,52 @@ def load_implant_plan(
         raise BenchmarkError(f"{safe_role}: plan JSON root must be an object or array")
 
     _reject_dicom_forbidden_keys(raw_payload, safe_role)
-    for meta_str_key in ("case_id", "plan_id", "dataset_id", "label", "notes", "comment"):
+    for meta_str_key in ("case_id", "plan_id", "dataset_id", "source_dataset_id", "label", "notes", "comment"):
         val = raw_payload.get(meta_str_key)
         if val is not None:
             _clean_str(val, f"{safe_role}.{meta_str_key}", max_len=128)
 
+    source_identity = _extract_source_identity(raw_payload, safe_role)
     _check_plan_units(raw_payload, safe_role)
     default_frame = _normalize_frame_tag(raw_payload, safe_role)
 
+    # Reject ambiguous simultaneous site containers (e.g. both 'implants' and 'implant').
+    container_keys = ("implants", "implant_sites", "sites", "implant")
+    present_containers = [ck for ck in container_keys if ck in raw_payload and raw_payload[ck] is not None]
+    if len(present_containers) > 1:
+        raise BenchmarkError(f"{safe_role}: ambiguous plan layout with multiple implant containers")
+
     raw_sites: List[Tuple[Mapping[str, Any], Optional[int]]] = []
-    if isinstance(raw_payload.get("implants"), list):
-        for item in raw_payload["implants"]:
-            if not isinstance(item, Mapping):
-                raise BenchmarkError(f"{safe_role}: each entry in 'implants' must be an object")
-            raw_sites.append((item, None))
-    elif isinstance(raw_payload.get("implant_sites"), list) and len(raw_payload["implant_sites"]) > 0:
-        for item in raw_payload["implant_sites"]:
-            if not isinstance(item, Mapping):
-                raise BenchmarkError(f"{safe_role}: each entry in 'implant_sites' must be an object")
-            raw_sites.append((item, None))
-    elif isinstance(raw_payload.get("sites"), Mapping):
-        for fdi_key, item in raw_payload["sites"].items():
-            if not isinstance(item, Mapping):
-                raise BenchmarkError(f"{safe_role}: each entry in 'sites' map must be an object")
-            parsed_key = _parse_fdi(fdi_key, f"{safe_role}.sites_key")
-            raw_sites.append((item, parsed_key))
-    elif isinstance(raw_payload.get("implant"), Mapping):
-        top_fdi = raw_payload.get("site_fdi", raw_payload.get("fdi"))
-        fb_fdi = _parse_fdi(top_fdi, f"{safe_role}.site_fdi") if top_fdi is not None else None
-        raw_sites.append((raw_payload["implant"], fb_fdi))
-    elif "fdi" in raw_payload or "site_fdi" in raw_payload:
+    if len(present_containers) == 1:
+        ck = present_containers[0]
+        container_val = raw_payload[ck]
+        if ck in ("implants", "implant_sites"):
+            if not isinstance(container_val, list):
+                raise BenchmarkError(f"{safe_role}: '{ck}' container must be an array")
+            for item in container_val:
+                if not isinstance(item, Mapping):
+                    raise BenchmarkError(f"{safe_role}: each entry in '{ck}' must be an object")
+                raw_sites.append((item, None))
+        elif ck == "sites":
+            if not isinstance(container_val, Mapping):
+                raise BenchmarkError(f"{safe_role}: 'sites' container must be an object")
+            for fdi_key, item in container_val.items():
+                if not isinstance(item, Mapping):
+                    raise BenchmarkError(f"{safe_role}: each entry in 'sites' map must be an object")
+                parsed_key = _parse_fdi(fdi_key, f"{safe_role}.sites_key")
+                raw_sites.append((item, parsed_key))
+        else:
+            if not isinstance(container_val, Mapping):
+                raise BenchmarkError(f"{safe_role}: 'implant' container must be an object")
+            top_fdi_vals: List[int] = []
+            for fk in ("fdi", "site_fdi"):
+                if raw_payload.get(fk) is not None:
+                    top_fdi_vals.append(_parse_fdi(raw_payload[fk], f"{safe_role}.{fk}"))
+            if len(set(top_fdi_vals)) > 1:
+                raise BenchmarkError(f"{safe_role}: conflicting top-level fdi and site_fdi identifiers")
+            fb_fdi = top_fdi_vals[0] if top_fdi_vals else None
+            raw_sites.append((container_val, fb_fdi))
+    elif raw_payload.get("fdi") is not None or raw_payload.get("site_fdi") is not None:
         raw_sites.append((raw_payload, None))
     else:
         raise BenchmarkError(f"{safe_role}: no implant sites found in plan")
@@ -818,14 +1352,78 @@ def load_implant_plan(
         )
         fdi = norm["fdi"]
         if fdi in sites_by_fdi:
-            raise BenchmarkError(f"{safe_role}: duplicate FDI site {fdi} in plan")
+            raise BenchmarkError(f"{safe_role}: duplicate FDI site in plan")
         sites_by_fdi[fdi] = norm
 
-    return {
-        "role": safe_role,
-        "source_frame": default_frame,
-        "sites_by_fdi": sites_by_fdi,
-        "artifact": artifact,
+    return (
+        {
+            "role": safe_role,
+            "source_frame": default_frame,
+            "source_identity": source_identity,
+            "sites_by_fdi": sites_by_fdi,
+            "artifact": artifact,
+        },
+        source_paths,
+    )
+
+
+def load_implant_plan(
+    source: Union[str, os.PathLike[str], Mapping[str, Any], Sequence[Mapping[str, Any]]],
+    *,
+    role: str = "plan",
+) -> Dict[str, Any]:
+    """Load and validate an implant plan from a JSON path, export directory, dict, or site list."""
+    loaded, _paths = _load_implant_plan_with_path(source, role=role)
+    return loaded
+
+
+def _validate_normalized_site(fdi_key: object, site: object, label: str) -> Tuple[int, Dict[str, Any]]:
+    """Revalidate a normalized site record on entry to ``compare_implant_poses``."""
+    fdi = _parse_fdi(fdi_key, f"{label}.fdi")
+    if not isinstance(site, Mapping):
+        raise BenchmarkError(f"{label}: expected normalized site mapping")
+    entry_lps = _vec3_float(site.get("entry_lps"), f"{label}.entry_lps")
+    apex_lps = _vec3_float(site.get("apex_lps"), f"{label}.apex_lps")
+    axis_raw = _vec3_float(site.get("axis_lps"), f"{label}.axis_lps")
+    axis_norm = float(np.linalg.norm(axis_raw))
+    if not math.isfinite(axis_norm) or abs(axis_norm - 1.0) > 1e-6:
+        raise BenchmarkError(f"{label}: non-unit axis_lps")
+    axis_lps = axis_raw / axis_norm
+    vec = apex_lps - entry_lps
+    geom_len = float(np.linalg.norm(vec))
+    if not math.isfinite(geom_len) or geom_len <= 1e-6:
+        raise BenchmarkError(f"{label}: degenerate implant (|apex - entry| <= 1e-6 mm)")
+    derived_axis = vec / geom_len
+    ang = math.atan2(
+        float(np.linalg.norm(np.cross(axis_lps, derived_axis))),
+        float(np.dot(axis_lps, derived_axis)),
+    )
+    if ang > 1e-3:
+        raise BenchmarkError(f"{label}: axis_lps inconsistent with (apex - entry)")
+
+    diam_raw = site.get("diameter_mm")
+    diam_mm = _finite_float(diam_raw, f"{label}.diameter_mm", positive=True) if diam_raw is not None else None
+
+    cat_raw = site.get("catalog_length_mm")
+    if cat_raw is not None:
+        catalog_len_mm: Optional[float] = _finite_float(cat_raw, f"{label}.catalog_length_mm", positive=True)
+        if abs(catalog_len_mm - geom_len) > 5e-3:
+            raise BenchmarkError(f"{label}: catalog_length_mm inconsistent with |apex - entry|")
+    else:
+        catalog_len_mm = None
+
+    conv_ras = site.get("converted_from_ras", False)
+    if type(conv_ras) is not bool:
+        raise BenchmarkError(f"{label}: converted_from_ras must be bool")
+
+    return fdi, {
+        "entry_lps": entry_lps,
+        "apex_lps": apex_lps,
+        "axis_lps": axis_lps,
+        "diameter_mm": diam_mm,
+        "catalog_length_mm": catalog_len_mm,
+        "geometric_length_mm": float(geom_len),
+        "converted_from_ras": conv_ras,
     }
 
 
@@ -848,8 +1446,31 @@ def compare_implant_poses(
         else load_implant_plan(bsr_plan, role="bsr_plan")
     )
 
-    dibix_sites: Dict[int, Dict[str, Any]] = dibix_loaded["sites_by_fdi"]
-    bsr_sites: Dict[int, Dict[str, Any]] = bsr_loaded["sites_by_fdi"]
+    if not isinstance(dibix_loaded["sites_by_fdi"], Mapping) or not isinstance(bsr_loaded["sites_by_fdi"], Mapping):
+        raise BenchmarkError("compare_implant_poses: sites_by_fdi must be a mapping")
+
+    d_ident = dibix_loaded.get("source_identity")
+    b_ident = bsr_loaded.get("source_identity")
+    if d_ident is not None or b_ident is not None:
+        if d_ident is not None and not isinstance(d_ident, Mapping):
+            raise BenchmarkError("compare_implant_poses: invalid dibix source_identity")
+        if b_ident is not None and not isinstance(b_ident, Mapping):
+            raise BenchmarkError("compare_implant_poses: invalid bsr source_identity")
+        _reconcile_source_identities(d_ident, b_ident)
+
+    dibix_sites: Dict[int, Dict[str, Any]] = {}
+    for k, v in dibix_loaded["sites_by_fdi"].items():
+        fdi_k, norm_s = _validate_normalized_site(k, v, "dibix_plan.site")
+        if fdi_k in dibix_sites:
+            raise BenchmarkError("compare_implant_poses: duplicate FDI site in dibix_plan")
+        dibix_sites[fdi_k] = norm_s
+
+    bsr_sites: Dict[int, Dict[str, Any]] = {}
+    for k, v in bsr_loaded["sites_by_fdi"].items():
+        fdi_k, norm_s = _validate_normalized_site(k, v, "bsr_plan.site")
+        if fdi_k in bsr_sites:
+            raise BenchmarkError("compare_implant_poses: duplicate FDI site in bsr_plan")
+        bsr_sites[fdi_k] = norm_s
 
     dibix_fdis = sorted(dibix_sites.keys())
     bsr_fdis = sorted(bsr_sites.keys())
@@ -862,18 +1483,12 @@ def compare_implant_poses(
         d_site = dibix_sites[fdi]
         b_site = bsr_sites[fdi]
 
-        d_entry = _vec3_float(d_site["entry_lps"], f"dibix_plan.site[{fdi}].entry_lps")
-        b_entry = _vec3_float(b_site["entry_lps"], f"bsr_plan.site[{fdi}].entry_lps")
-        d_apex = _vec3_float(d_site["apex_lps"], f"dibix_plan.site[{fdi}].apex_lps")
-        b_apex = _vec3_float(b_site["apex_lps"], f"bsr_plan.site[{fdi}].apex_lps")
-        d_axis_raw = _vec3_float(d_site["axis_lps"], f"dibix_plan.site[{fdi}].axis_lps")
-        b_axis_raw = _vec3_float(b_site["axis_lps"], f"bsr_plan.site[{fdi}].axis_lps")
-        d_ax_norm = float(np.linalg.norm(d_axis_raw))
-        b_ax_norm = float(np.linalg.norm(b_axis_raw))
-        if abs(d_ax_norm - 1.0) > 1e-6 or abs(b_ax_norm - 1.0) > 1e-6:
-            raise BenchmarkError(f"compare_implant_poses: non-unit axis_lps at FDI {fdi}")
-        d_axis = d_axis_raw / d_ax_norm
-        b_axis = b_axis_raw / b_ax_norm
+        d_entry: np.ndarray = d_site["entry_lps"]
+        b_entry: np.ndarray = b_site["entry_lps"]
+        d_apex: np.ndarray = d_site["apex_lps"]
+        b_apex: np.ndarray = b_site["apex_lps"]
+        d_axis: np.ndarray = d_site["axis_lps"]
+        b_axis: np.ndarray = b_site["axis_lps"]
 
         delta_entry_vec = d_entry - b_entry
         entry_dev_mm = float(np.linalg.norm(delta_entry_vec))
@@ -896,10 +1511,30 @@ def compare_implant_poses(
             diam_delta = None
             diam_match = None
 
-        d_len = float(d_site["length_mm"])
-        b_len = float(b_site["length_mm"])
-        len_delta = float(d_len - b_len)
-        len_match = bool(abs(len_delta) <= dim_tol)
+        d_cat_len = d_site["catalog_length_mm"]
+        b_cat_len = b_site["catalog_length_mm"]
+        d_geom_len = float(d_site["geometric_length_mm"])
+        b_geom_len = float(b_site["geometric_length_mm"])
+        geom_len_delta = float(d_geom_len - b_geom_len)
+
+        if d_cat_len is not None and b_cat_len is not None:
+            d_len_out: Optional[float] = float(d_cat_len)
+            b_len_out: Optional[float] = float(b_cat_len)
+            len_delta: Optional[float] = float(d_cat_len - b_cat_len)
+            len_match: Optional[bool] = bool(abs(len_delta) <= dim_tol)
+            length_match_basis = "catalog_nominal"
+        elif d_cat_len is None and b_cat_len is None:
+            d_len_out = d_geom_len
+            b_len_out = b_geom_len
+            len_delta = geom_len_delta
+            len_match = bool(abs(len_delta) <= dim_tol)
+            length_match_basis = "derived_endpoint_span"
+        else:
+            d_len_out = d_cat_len
+            b_len_out = b_cat_len
+            len_delta = None
+            len_match = None
+            length_match_basis = "missing_nominal_on_one_side"
 
         per_site.append(
             {
@@ -914,10 +1549,16 @@ def compare_implant_poses(
                 "bsr_diameter_mm": b_diam,
                 "diameter_delta_mm": diam_delta,
                 "diameter_match": diam_match,
-                "dibix_length_mm": d_len,
-                "bsr_length_mm": b_len,
+                "dibix_length_mm": d_len_out,
+                "bsr_length_mm": b_len_out,
                 "length_delta_mm": len_delta,
                 "length_match": len_match,
+                "length_match_basis": length_match_basis,
+                "dibix_catalog_length_mm": d_cat_len,
+                "bsr_catalog_length_mm": b_cat_len,
+                "dibix_geometric_length_mm": d_geom_len,
+                "bsr_geometric_length_mm": b_geom_len,
+                "geometric_length_delta_mm": geom_len_delta,
                 "dibix_converted_from_ras": bool(d_site["converted_from_ras"]),
                 "bsr_converted_from_ras": bool(b_site["converted_from_ras"]),
             }
@@ -929,12 +1570,11 @@ def compare_implant_poses(
         ang_vals = [s["angular_deviation_deg"] for s in per_site]
         abs_depth_vals = [s["abs_depth_delta_mm"] for s in per_site]
         known_diam_matches = [s["diameter_match"] for s in per_site if s["diameter_match"] is not None]
-        if len(known_diam_matches) == len(per_site):
-            all_dims_matched: Optional[bool] = bool(
-                all(known_diam_matches) and all(s["length_match"] for s in per_site)
-            )
-        elif any(m is False for m in known_diam_matches) or any(not s["length_match"] for s in per_site):
-            all_dims_matched = False
+        known_len_matches = [s["length_match"] for s in per_site if s["length_match"] is not None]
+        if any(m is False for m in known_diam_matches) or any(m is False for m in known_len_matches):
+            all_dims_matched: Optional[bool] = False
+        elif len(known_diam_matches) == len(per_site) and len(known_len_matches) == len(per_site):
+            all_dims_matched = True
         else:
             all_dims_matched = None
         summary: Dict[str, Any] = {
@@ -1006,12 +1646,51 @@ def _validate_mesh_arrays(
     return v, f
 
 
-def read_stl_mesh(
+def _resolve_stl_path(path: Path, role: str) -> Path:
+    _assert_not_symlink_path(path, role, label="input")
+    if path.is_dir():
+        if role == "dibix_stl":
+            role_names = ("dibix_guide.stl", "guide.stl")
+            excluded_prefix = "bsr"
+        elif role == "bsr_stl":
+            role_names = ("bsr_guide.stl", "bsr.stl")
+            excluded_prefix = "dibix"
+        else:
+            role_names = ("guide.stl",)
+            excluded_prefix = ""
+        named = [path / name for name in role_names if (path / name).exists()]
+        if len(named) == 1:
+            cand = named[0]
+            _assert_not_symlink_path(cand, role, label="input")
+            if not cand.is_file():
+                raise BenchmarkError(f"{role}: resolved STL path is not a regular file")
+            return cand
+        if len(named) > 1:
+            raise BenchmarkError(f"{role}: directory contains multiple ambiguous role STL files")
+        stl_files = sorted(
+            p for p in path.iterdir()
+            if p.suffix.lower() == ".stl"
+            and (not excluded_prefix or not p.name.casefold().startswith(excluded_prefix))
+        )
+        if len(stl_files) == 1:
+            cand = stl_files[0]
+            _assert_not_symlink_path(cand, role, label="input")
+            if not cand.is_file():
+                raise BenchmarkError(f"{role}: resolved STL path is not a regular file")
+            return cand
+        raise BenchmarkError(
+            f"{role}: directory must contain an unambiguous role-specific .stl file"
+        )
+    if path.suffix.lower() != ".stl":
+        raise BenchmarkError(f"{role}: expected .stl mesh extension")
+    return path
+
+
+def _read_stl_mesh_with_path(
     source: Union[str, os.PathLike[str], Tuple[np.ndarray, np.ndarray]],
     *,
     role: str = "guide_stl",
-) -> Tuple[np.ndarray, np.ndarray, Optional[Dict[str, Any]]]:
-    """Load an ASCII or binary STL mesh via ``ivn.mesh_io`` without echoing host paths."""
+) -> Tuple[np.ndarray, np.ndarray, Optional[Dict[str, Any]], List[Path]]:
     safe_role = _clean_pseudo_id(role, "role")
     if (
         isinstance(source, tuple)
@@ -1020,37 +1699,38 @@ def read_stl_mesh(
         and isinstance(source[1], np.ndarray)
     ):
         v, f = _validate_mesh_arrays(source[0], source[1], safe_role)
-        return v, f, None
+        return v, f, None, []
 
     if not isinstance(source, (str, os.PathLike)):
         raise BenchmarkError(f"{safe_role}: expected STL file path or (vertices, faces) tuple")
 
-    path = Path(source)
-    if path.is_dir():
-        stl_candidate = path / "guide.stl"
-        if stl_candidate.is_file():
-            path = stl_candidate
-        else:
-            stl_files = sorted(
-                p for p in path.iterdir() if p.is_file() and p.suffix.lower() == ".stl"
-            )
-            if len(stl_files) == 1:
-                path = stl_files[0]
-            else:
-                raise BenchmarkError(
-                    f"{safe_role}: directory must contain guide.stl or a single unambiguous .stl file"
-                )
+    raw_path = Path(source)
+    resolved = _resolve_stl_path(raw_path, safe_role)
+    source_paths: List[Path] = [resolved]
+    if raw_path.is_dir():
+        source_paths.append(raw_path)
 
-    if path.suffix.lower() != ".stl":
-        raise BenchmarkError(f"{safe_role}: expected .stl mesh extension")
-
-    artifact = _file_artifact_digest(path, safe_role)
+    raw_bytes, artifact = _read_file_snapshot(resolved, safe_role)
     stl_loader = getattr(mesh_io, "read_stl", mesh_io.load_mesh)
     try:
-        v_loaded, f_loaded = stl_loader(path)
+        # Parse from an immutable temp copy of the exact hashed snapshot (zero TOCTOU race).
+        with tempfile.TemporaryDirectory(prefix="ivn_stl_snap_") as tmp_dir:
+            snap_path = Path(tmp_dir) / "snapshot.stl"
+            snap_path.write_bytes(raw_bytes)
+            v_loaded, f_loaded = stl_loader(snap_path)
     except (mesh_io.MeshIOError, MeshError, OSError, ValueError):
         raise BenchmarkError(f"{safe_role}: failed to load valid STL mesh") from None
     v, f = _validate_mesh_arrays(v_loaded, f_loaded, safe_role)
+    return v, f, artifact, source_paths
+
+
+def read_stl_mesh(
+    source: Union[str, os.PathLike[str], Tuple[np.ndarray, np.ndarray]],
+    *,
+    role: str = "guide_stl",
+) -> Tuple[np.ndarray, np.ndarray, Optional[Dict[str, Any]]]:
+    """Load an ASCII or binary STL mesh via ``ivn.mesh_io`` without echoing host paths."""
+    v, f, artifact, _paths = _read_stl_mesh_with_path(source, role=role)
     return v, f, artifact
 
 
@@ -1106,17 +1786,24 @@ def _point_to_triangle_dist(
     ab = b - a
     ac = c - a
     ap = pts - a
+    # Scale per-row to eliminate float64 overflow (>1e77) and underflow (<1e-77) in quartic terms.
+    edge_scale = np.maximum(np.max(np.abs(ab), axis=1), np.max(np.abs(ac), axis=1))
+    row_scale = np.maximum(edge_scale, np.max(np.abs(ap), axis=1) * 1e-6)
+    safe_scale = np.where(row_scale > 0.0, row_scale, 1.0)
+    inv_s = 1.0 / safe_scale
 
-    d1 = np.einsum("ij,ij->i", ab, ap)
-    d2 = np.einsum("ij,ij->i", ac, ap)
+    ab_s = ab * inv_s[:, None]
+    ac_s = ac * inv_s[:, None]
+    ap_s = ap * inv_s[:, None]
+    bp_s = (pts - b) * inv_s[:, None]
+    cp_s = (pts - c) * inv_s[:, None]
 
-    bp = pts - b
-    d3 = np.einsum("ij,ij->i", ab, bp)
-    d4 = np.einsum("ij,ij->i", ac, bp)
-
-    cp = pts - c
-    d5 = np.einsum("ij,ij->i", ab, cp)
-    d6 = np.einsum("ij,ij->i", ac, cp)
+    d1 = np.einsum("ij,ij->i", ab_s, ap_s)
+    d2 = np.einsum("ij,ij->i", ac_s, ap_s)
+    d3 = np.einsum("ij,ij->i", ab_s, bp_s)
+    d4 = np.einsum("ij,ij->i", ac_s, bp_s)
+    d5 = np.einsum("ij,ij->i", ab_s, cp_s)
+    d6 = np.einsum("ij,ij->i", ac_s, cp_s)
 
     vc = d1 * d4 - d3 * d2
     vb = d5 * d2 - d1 * d6
@@ -1151,18 +1838,189 @@ def _point_to_triangle_dist(
     return np.linalg.norm(pts - closest, axis=1)
 
 
-def _sample_surface_deterministic(
+class _TriangleBVH:
+    """Exact binary AABB BVH over non-degenerate triangles with guaranteed branch-and-bound pruning."""
+
+    def __init__(self, vertices: np.ndarray, faces: np.ndarray, leaf_size: int = 8) -> None:
+        v0 = vertices[faces[:, 0]]
+        v1 = vertices[faces[:, 1]]
+        v2 = vertices[faces[:, 2]]
+        areas = 0.5 * np.linalg.norm(np.cross(v1 - v0, v2 - v0), axis=1)
+        valid = areas > 1e-12
+        if not bool(np.any(valid)):
+            raise BenchmarkError("guide_stl: mesh has zero non-degenerate surface area")
+        a_all = np.ascontiguousarray(v0[valid], dtype=np.float64)
+        b_all = np.ascontiguousarray(v1[valid], dtype=np.float64)
+        c_all = np.ascontiguousarray(v2[valid], dtype=np.float64)
+        tri_min = np.minimum(np.minimum(a_all, b_all), c_all)
+        tri_max = np.maximum(np.maximum(a_all, b_all), c_all)
+        centroids = (a_all + b_all + c_all) / 3.0
+
+        n_tris = len(a_all)
+        tri_order = np.arange(n_tris, dtype=np.int64)
+        node_min_list: List[np.ndarray] = []
+        node_max_list: List[np.ndarray] = []
+        node_left_list: List[int] = []
+        node_right_list: List[int] = []
+        node_start_list: List[int] = []
+        node_end_list: List[int] = []
+
+        def _alloc_node(start: int, end: int) -> int:
+            idx_slice = tri_order[start:end]
+            nid = len(node_min_list)
+            node_min_list.append(np.min(tri_min[idx_slice], axis=0))
+            node_max_list.append(np.max(tri_max[idx_slice], axis=0))
+            node_left_list.append(-1)
+            node_right_list.append(-1)
+            node_start_list.append(start)
+            node_end_list.append(end)
+            return nid
+
+        root_id = _alloc_node(0, n_tris)
+        build_stack: List[Tuple[int, int, int]] = [(root_id, 0, n_tris)]
+        while build_stack:
+            nid, start, end = build_stack.pop()
+            count = end - start
+            if count <= leaf_size:
+                continue
+            idx_slice = tri_order[start:end]
+            c_slice = centroids[idx_slice]
+            extents = np.max(c_slice, axis=0) - np.min(c_slice, axis=0)
+            axis = int(np.argmax(extents))
+            if float(extents[axis]) > 0.0:
+                order_local = np.argsort(c_slice[:, axis], kind="mergesort")
+                tri_order[start:end] = idx_slice[order_local]
+            mid = start + (count // 2)
+            left_id = _alloc_node(start, mid)
+            right_id = _alloc_node(mid, end)
+            node_left_list[nid] = left_id
+            node_right_list[nid] = right_id
+            build_stack.append((right_id, mid, end))
+            build_stack.append((left_id, start, mid))
+
+        self.a = np.ascontiguousarray(a_all[tri_order], dtype=np.float64)
+        self.b = np.ascontiguousarray(b_all[tri_order], dtype=np.float64)
+        self.c = np.ascontiguousarray(c_all[tri_order], dtype=np.float64)
+        self.node_min = np.ascontiguousarray(np.vstack(node_min_list), dtype=np.float64)
+        self.node_max = np.ascontiguousarray(np.vstack(node_max_list), dtype=np.float64)
+        self.node_left = np.asarray(node_left_list, dtype=np.int64)
+        self.node_right = np.asarray(node_right_list, dtype=np.int64)
+        self.node_start = np.asarray(node_start_list, dtype=np.int64)
+        self.node_end = np.asarray(node_end_list, dtype=np.int64)
+
+    def query(self, query_pts: np.ndarray, init_upper: np.ndarray) -> np.ndarray:
+        n_q = len(query_pts)
+        if n_q == 0:
+            return np.zeros(0, dtype=np.float64)
+        best = np.asarray(init_upper, dtype=np.float64).copy()
+        active_q = np.flatnonzero(best > 0.0).astype(np.int64)
+        if len(active_q) == 0:
+            return best
+
+        chunk_limit = 200_000
+        stack: List[Tuple[np.ndarray, np.ndarray]] = [
+            (active_q, np.zeros(len(active_q), dtype=np.int64))
+        ]
+        n_min = self.node_min
+        n_max = self.node_max
+        n_left = self.node_left
+        n_right = self.node_right
+        n_start = self.node_start
+        n_end = self.node_end
+        tri_a = self.a
+        tri_b = self.b
+        tri_c = self.c
+
+        while stack:
+            q_idx, n_idx = stack.pop()
+            if len(q_idx) == 0:
+                continue
+            pts = query_pts[q_idx]
+            lo = n_min[n_idx]
+            hi = n_max[n_idx]
+            dx = np.maximum(0.0, np.maximum(lo[:, 0] - pts[:, 0], pts[:, 0] - hi[:, 0]))
+            dy = np.maximum(0.0, np.maximum(lo[:, 1] - pts[:, 1], pts[:, 1] - hi[:, 1]))
+            dz = np.maximum(0.0, np.maximum(lo[:, 2] - pts[:, 2], pts[:, 2] - hi[:, 2]))
+            d_box = np.sqrt(dx * dx + dy * dy + dz * dz)
+
+            scale = np.maximum(
+                np.max(np.abs(pts), axis=1),
+                np.maximum(np.max(np.abs(lo), axis=1), np.max(np.abs(hi), axis=1)),
+            )
+            slack = 1e-12 * np.maximum(scale, 1e-15)
+            keep = d_box <= (best[q_idx] + slack)
+            if not bool(np.any(keep)):
+                continue
+            q_idx = q_idx[keep]
+            n_idx = n_idx[keep]
+
+            left_ids = n_left[n_idx]
+            is_leaf = left_ids < 0
+            if bool(np.any(is_leaf)):
+                ql = q_idx[is_leaf]
+                nl = n_idx[is_leaf]
+                starts = n_start[nl]
+                counts = n_end[nl] - starts
+                offset = 0
+                while offset < len(ql):
+                    acc = 0
+                    end_off = offset
+                    while end_off < len(ql) and (
+                        acc + int(counts[end_off]) <= chunk_limit or end_off == offset
+                    ):
+                        acc += int(counts[end_off])
+                        end_off += 1
+                    sub_q = ql[offset:end_off]
+                    sub_s = starts[offset:end_off]
+                    sub_c = counts[offset:end_off]
+                    q_rep = np.repeat(sub_q, sub_c)
+                    cum = np.cumsum(sub_c)
+                    base_idx = np.repeat(sub_s - (cum - sub_c), sub_c)
+                    tri_idx = base_idx + np.arange(acc, dtype=np.int64)
+                    d_tri = _point_to_triangle_dist(
+                        query_pts[q_rep],
+                        tri_a[tri_idx],
+                        tri_b[tri_idx],
+                        tri_c[tri_idx],
+                    )
+                    np.minimum.at(best, q_rep, d_tri)
+                    offset = end_off
+
+            is_int = ~is_leaf
+            if bool(np.any(is_int)):
+                qi = q_idx[is_int]
+                li = left_ids[is_int]
+                ri = n_right[n_idx[is_int]]
+                pts_i = query_pts[qi]
+                l_lo, l_hi = n_min[li], n_max[li]
+                r_lo, r_hi = n_min[ri], n_max[ri]
+                ldx = np.maximum(0.0, np.maximum(l_lo[:, 0] - pts_i[:, 0], pts_i[:, 0] - l_hi[:, 0]))
+                ldy = np.maximum(0.0, np.maximum(l_lo[:, 1] - pts_i[:, 1], pts_i[:, 1] - l_hi[:, 1]))
+                ldz = np.maximum(0.0, np.maximum(l_lo[:, 2] - pts_i[:, 2], pts_i[:, 2] - l_hi[:, 2]))
+                ld2 = ldx * ldx + ldy * ldy + ldz * ldz
+                rdx = np.maximum(0.0, np.maximum(r_lo[:, 0] - pts_i[:, 0], pts_i[:, 0] - r_hi[:, 0]))
+                rdy = np.maximum(0.0, np.maximum(r_lo[:, 1] - pts_i[:, 1], pts_i[:, 1] - r_hi[:, 1]))
+                rdz = np.maximum(0.0, np.maximum(r_lo[:, 2] - pts_i[:, 2], pts_i[:, 2] - r_hi[:, 2]))
+                rd2 = rdx * rdx + rdy * rdy + rdz * rdz
+                left_near = ld2 <= rd2
+                near_n = np.where(left_near, li, ri)
+                far_n = np.where(left_near, ri, li)
+                for start_c in range(0, len(qi), chunk_limit):
+                    end_c = start_c + chunk_limit
+                    stack.append((qi[start_c:end_c], far_n[start_c:end_c]))
+                    stack.append((qi[start_c:end_c], near_n[start_c:end_c]))
+        return best
+
+
+def _sample_surface_deterministic_ex(
     vertices: np.ndarray,
     faces: np.ndarray,
     *,
     target_spacing_mm: float,
     max_subtriangles: int,
     sampling_mode: str,
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]:
-    """Deterministically sample triangle surface for symmetric ``cKDTree`` queries.
-
-    Returns ``(query_points, area_weights, kdtree_points, kdtree_face_ids, effective_spacing_mm)``.
-    """
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float, float, bool]:
+    """Deterministically sample triangle surface and report actual subedge length & cap state."""
     if sampling_mode == "vertices_only":
         ref_idx = np.unique(faces)
         ref_v = vertices[ref_idx]
@@ -1170,7 +2028,7 @@ def _sample_surface_deterministic(
         vert_to_face = np.zeros(len(vertices), dtype=np.int64)
         vert_to_face[faces.ravel()] = np.repeat(np.arange(len(faces), dtype=np.int64), 3)
         weights = np.ones(len(uniq_v), dtype=np.float64)
-        return uniq_v, weights, uniq_v, vert_to_face[ref_idx[uniq_pos]], 0.0
+        return uniq_v, weights, uniq_v, vert_to_face[ref_idx[uniq_pos]], 0.0, 0.0, False
 
     v0 = vertices[faces[:, 0]]
     v1 = vertices[faces[:, 1]]
@@ -1201,7 +2059,10 @@ def _sample_surface_deterministic(
     else:
         eff_spacing = float(target_spacing_mm)
 
-    k_per_tri = np.clip(np.ceil(max_edge_v / eff_spacing).astype(np.int64), 1, 256)
+    raw_k = np.ceil(max_edge_v / eff_spacing)
+    subdivision_capped = bool(np.any(raw_k > float(_SUBDIVISION_CAP)))
+    k_per_tri = np.clip(raw_k.astype(np.int64), 1, _SUBDIVISION_CAP)
+    actual_max_subedge_mm = float(np.max(max_edge_v / k_per_tri.astype(np.float64)))
 
     query_chunks: List[np.ndarray] = []
     weight_chunks: List[np.ndarray] = []
@@ -1245,7 +2106,34 @@ def _sample_surface_deterministic(
     area_weights = np.concatenate(weight_chunks)
     tree_pts = np.vstack(tree_chunks)
     tree_face_ids = np.concatenate(tree_fids)
-    return query_pts, area_weights, tree_pts, tree_face_ids, eff_spacing
+    return (
+        query_pts,
+        area_weights,
+        tree_pts,
+        tree_face_ids,
+        eff_spacing,
+        actual_max_subedge_mm,
+        subdivision_capped,
+    )
+
+
+def _sample_surface_deterministic(
+    vertices: np.ndarray,
+    faces: np.ndarray,
+    *,
+    target_spacing_mm: float,
+    max_subtriangles: int,
+    sampling_mode: str,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]:
+    """Deterministically sample triangle surface (5-tuple compatibility wrapper)."""
+    q_pts, w, t_pts, t_fids, eff, _max_sub, _capped = _sample_surface_deterministic_ex(
+        vertices,
+        faces,
+        target_spacing_mm=target_spacing_mm,
+        max_subtriangles=max_subtriangles,
+        sampling_mode=sampling_mode,
+    )
+    return q_pts, w, t_pts, t_fids, eff
 
 
 def _build_scale_bucket_trees(
@@ -1302,8 +2190,9 @@ def _query_nearest_surface_dist(
     target_faces: np.ndarray,
     *,
     sampling_mode: str,
+    target_bvh: Optional[_TriangleBVH] = None,
 ) -> np.ndarray:
-    """Query nearest surface distance in mm via multi-scale ``cKDTree`` + exact triangle projection."""
+    """Query exact nearest point-to-triangle distance via ``cKDTree`` seed + AABB BVH branch-and-bound."""
     if isinstance(target_tree, cKDTree):
         trees: List[Tuple[cKDTree, np.ndarray, float]] = [(target_tree, target_tree_face_ids, 0.0)]
     else:
@@ -1316,6 +2205,7 @@ def _query_nearest_surface_dist(
             raise BenchmarkError("guide_stl: non-finite surface distance encountered")
         return out_v
 
+    # Fast initial upper bound from multi-scale cKDTree + candidate face projections.
     best: Optional[np.ndarray] = None
     for b_idx, (tree_obj, fids_map, _b_edge) in enumerate(trees):
         k_neighbors = min(8 if b_idx > 0 else 16, int(tree_obj.n))
@@ -1327,10 +2217,7 @@ def _query_nearest_surface_dist(
             kd_idx_arr = kd_idx_arr[:, None]
 
         cand_best = kd_dists_arr[:, 0].copy()
-        if best is None:
-            best = cand_best
-        else:
-            best = np.minimum(best, cand_best)
+        best = cand_best if best is None else np.minimum(best, cand_best)
         nonzero = best > 1e-13
         if not bool(np.any(nonzero)):
             return np.zeros(len(query_pts), dtype=np.float64)
@@ -1352,9 +2239,12 @@ def _query_nearest_surface_dist(
         best[nonzero] = best_nz
 
     assert best is not None
-    if not bool(np.all(np.isfinite(best))):
+    # Exact geometric lower-bound verification over ALL target triangles via AABB BVH.
+    bvh = target_bvh if target_bvh is not None else _TriangleBVH(target_vertices, target_faces)
+    exact = bvh.query(query_pts, best)
+    if not bool(np.all(np.isfinite(exact))):
         raise BenchmarkError("guide_stl: non-finite surface distance encountered")
-    return best
+    return exact
 
 
 def _weighted_quantiles(values: np.ndarray, weights: np.ndarray, qs: Sequence[float]) -> List[float]:
@@ -1702,14 +2592,14 @@ def compare_guide_meshes(
         bsr_v, bsr_f, check_self_intersections=check_self_intersections, role="bsr_stl"
     )
 
-    q_a, w_a, tree_pts_a, tree_fids_a, eff_a = _sample_surface_deterministic(
+    q_a, w_a, tree_pts_a, tree_fids_a, eff_a, max_sub_a, capped_a = _sample_surface_deterministic_ex(
         dibix_v,
         dibix_f,
         target_spacing_mm=spacing,
         max_subtriangles=max_subtriangles,
         sampling_mode=sampling_mode,
     )
-    q_b, w_b, tree_pts_b, tree_fids_b, eff_b = _sample_surface_deterministic(
+    q_b, w_b, tree_pts_b, tree_fids_b, eff_b, max_sub_b, capped_b = _sample_surface_deterministic_ex(
         bsr_v,
         bsr_f,
         target_spacing_mm=spacing,
@@ -1723,6 +2613,12 @@ def compare_guide_meshes(
     trees_b = _build_scale_bucket_trees(
         tree_pts_b, tree_fids_b, bsr_v, bsr_f, sampling_mode=sampling_mode
     )
+    bvh_a: Optional[_TriangleBVH] = (
+        _TriangleBVH(dibix_v, dibix_f) if sampling_mode == "dense_surface" else None
+    )
+    bvh_b: Optional[_TriangleBVH] = (
+        _TriangleBVH(bsr_v, bsr_f) if sampling_mode == "dense_surface" else None
+    )
 
     dibix_ref_v = np.unique(dibix_v[np.unique(dibix_f)], axis=0)
     bsr_ref_v = np.unique(bsr_v[np.unique(bsr_f)], axis=0)
@@ -1734,6 +2630,7 @@ def compare_guide_meshes(
         bsr_v,
         bsr_f,
         sampling_mode=sampling_mode,
+        target_bvh=bvh_b,
     )
     d_va2b_arr = _query_nearest_surface_dist(
         dibix_ref_v,
@@ -1742,6 +2639,7 @@ def compare_guide_meshes(
         bsr_v,
         bsr_f,
         sampling_mode=sampling_mode,
+        target_bvh=bvh_b,
     )
     d_b2a_arr = _query_nearest_surface_dist(
         q_b,
@@ -1750,6 +2648,7 @@ def compare_guide_meshes(
         dibix_v,
         dibix_f,
         sampling_mode=sampling_mode,
+        target_bvh=bvh_a,
     )
     d_vb2a_arr = _query_nearest_surface_dist(
         bsr_ref_v,
@@ -1758,6 +2657,7 @@ def compare_guide_meshes(
         dibix_v,
         dibix_f,
         sampling_mode=sampling_mode,
+        target_bvh=bvh_a,
     )
 
     stats_a2b = _directional_stats(d_a2b_arr, w_a, d_va2b_arr)
@@ -1777,7 +2677,16 @@ def compare_guide_meshes(
     sym_p95, sym_p99 = _weighted_quantiles(sym_dists, sym_weights, (0.95, 0.99))
     sym_hausdorff = float(max(stats_a2b["max_mm"], stats_b2a["max_mm"]))
     if not all(math.isfinite(x) for x in (sym_mean, sym_rms, sym_p95, sym_p99, sym_hausdorff)):
-        raise BenchmarkError("guide_stl: non-finite symmetric surface distance metric")
+        raise BenchmarkError("guide_stl: non-finite surface distance metric")
+
+    # By 1-Lipschitzness of point-to-surface distance and subtriangle convexity, every point in a
+    # subtriangle lies within (2/3) * max_subedge of its sampled centroid.
+    if sampling_mode == "dense_surface":
+        h_err_bound: Optional[float] = float((2.0 / 3.0) * max(max_sub_a, max_sub_b))
+        h_upper_bound: Optional[float] = float(sym_hausdorff + h_err_bound)
+    else:
+        h_err_bound = None
+        h_upper_bound = None
 
     vol_a = dibix_qc["signed_volume_mm3"]
     vol_b = bsr_qc["signed_volume_mm3"]
@@ -1790,12 +2699,13 @@ def compare_guide_meshes(
     ]
 
     method_name = (
-        "cKDTree_dense_barycentric_surface"
+        "exact_aabb_bvh_dense_barycentric_surface"
         if sampling_mode == "dense_surface"
         else "cKDTree_vertices_only"
     )
     disclosure_text = (
-        "ESTIMATED — Dense barycentric surface sampling via scipy.spatial.cKDTree in CBCT_LPS (mm)."
+        "ESTIMATED — Dense source sampling, exact AABB BVH point-to-triangle lookup in CBCT_LPS (mm); "
+        "max is sampled lower bound."
         if sampling_mode == "dense_surface"
         else "ESTIMATED — Vertices-only sampling via scipy.spatial.cKDTree in CBCT_LPS (mm)."
     )
@@ -1833,6 +2743,9 @@ def compare_guide_meshes(
             "p95_mm": sym_p95,
             "p99_mm": sym_p99,
             "hausdorff_max_mm": sym_hausdorff,
+            "hausdorff_is_sampled_lower_bound": True,
+            "hausdorff_sampling_error_bound_mm": h_err_bound,
+            "hausdorff_exact_upper_bound_mm": h_upper_bound,
         },
         "dibix_to_bsr_distance_mm": stats_a2b,
         "bsr_to_dibix_distance_mm": stats_b2a,
@@ -1840,8 +2753,15 @@ def compare_guide_meshes(
             "evidence_tier": "ESTIMATED",
             "method": method_name,
             "target_sample_spacing_mm": spacing,
+            "subdivision_cap": _SUBDIVISION_CAP,
             "dibix_effective_spacing_mm": eff_a,
             "bsr_effective_spacing_mm": eff_b,
+            "dibix_actual_max_subedge_mm": max_sub_a,
+            "bsr_actual_max_subedge_mm": max_sub_b,
+            "dibix_subdivision_capped": capped_a,
+            "bsr_subdivision_capped": capped_b,
+            "hausdorff_sampling_error_bound_mm": h_err_bound,
+            "hausdorff_exact_upper_bound_mm": h_upper_bound,
             "dibix_query_samples": int(len(q_a)),
             "bsr_query_samples": int(len(q_b)),
             "dibix_kdtree_points": int(len(tree_pts_a)),
@@ -1857,28 +2777,43 @@ def compare_guide_meshes(
 # =============================================================================
 
 
+def _load_timings_with_path(
+    source: Union[str, os.PathLike[str], Mapping[str, Any], Sequence[Mapping[str, Any]]],
+) -> Tuple[List[Dict[str, Any]], Optional[Dict[str, Any]], List[Path]]:
+    artifact: Optional[Dict[str, Any]] = None
+    source_paths: List[Path] = []
+    if isinstance(source, (str, os.PathLike)):
+        path = Path(source)
+        raw_bytes, artifact = _read_file_snapshot(path, "timings")
+        source_paths.append(path)
+        ext = path.suffix.lower()
+        try:
+            text = raw_bytes.decode("utf-8").lstrip("\ufeff")
+        except UnicodeDecodeError:
+            raise BenchmarkError("timings: invalid UTF-8 timings file") from None
+        if ext == ".csv":
+            raw_rows: List[Mapping[str, Any]] = _strict_csv_rows(text, "timings")
+            return _normalize_timing_rows(raw_rows), artifact, source_paths
+        if ext == ".json":
+            parsed = _strict_json_loads(text, "timings")
+            _validate_intake_payload_zero_phi(
+                parsed, "timings", allow_plan_digests=False, allow_empty_values=True
+            )
+            return _normalize_timing_container(parsed), artifact, source_paths
+        raise BenchmarkError("timings: unsupported extension (expected .csv or .json)")
+
+    _validate_intake_payload_zero_phi(
+        source, "timings", allow_plan_digests=False, allow_empty_values=True
+    )
+    return _normalize_timing_container(source), None, source_paths
+
+
 def load_timings(
     source: Union[str, os.PathLike[str], Mapping[str, Any], Sequence[Mapping[str, Any]]],
 ) -> Tuple[List[Dict[str, Any]], Optional[Dict[str, Any]]]:
     """Load per-stage DIBIX vs BSR wall-clock timings from CSV, JSON, dict, or list."""
-    artifact: Optional[Dict[str, Any]] = None
-    if isinstance(source, (str, os.PathLike)):
-        path = Path(source)
-        artifact = _file_artifact_digest(path, "timings")
-        ext = path.suffix.lower()
-        try:
-            text = path.read_text(encoding="utf-8").lstrip("\ufeff")
-        except (OSError, UnicodeDecodeError):
-            raise BenchmarkError("timings: unable to read timings file") from None
-        if ext == ".csv":
-            raw_rows: List[Mapping[str, Any]] = _strict_csv_rows(text, "timings")
-            return _normalize_timing_rows(raw_rows), artifact
-        if ext == ".json":
-            parsed = _strict_json_loads(text, "timings")
-            return _normalize_timing_container(parsed), artifact
-        raise BenchmarkError("timings: unsupported extension (expected .csv or .json)")
-
-    return _normalize_timing_container(source), None
+    rows, artifact, _paths = _load_timings_with_path(source)
+    return rows, artifact
 
 
 def _normalize_timing_container(raw: Any) -> List[Dict[str, Any]]:
@@ -1918,6 +2853,13 @@ def _normalize_timing_rows(rows: Sequence[Any]) -> List[Dict[str, Any]]:
     for idx, row in enumerate(rows):
         if not isinstance(row, Mapping):
             raise BenchmarkError(f"timings[{idx}]: each step row must be an object")
+        # Recursively screen ALL keys and string values (including extra columns) against PHI/F06/paths.
+        for k, v in row.items():
+            if type(k) is not str:
+                raise BenchmarkError(f"timings[{idx}]: non-string column key not allowed")
+            _clean_str(k, f"timings[{idx}].col", max_len=64)
+            if type(v) is str and v.strip():
+                _clean_str(v.strip(), f"timings[{idx}].val", max_len=128)
         step_candidates: List[str] = []
         for sk in ("step", "stage", "step_id", "name"):
             raw_step = row.get(sk)
@@ -1926,6 +2868,8 @@ def _normalize_timing_rows(rows: Sequence[Any]) -> List[Dict[str, Any]]:
                     raw_step.strip() if type(raw_step) is str else raw_step,
                     f"timings[{idx}].{sk}",
                 )
+                if _FORBIDDEN_STEP_CHARS_RE.search(cleaned_step):
+                    raise BenchmarkError(f"timings[{idx}]: step name contains disallowed delimiter character")
                 step_candidates.append(cleaned_step)
         if not step_candidates:
             raise BenchmarkError(f"timings[{idx}]: missing step name")
@@ -1997,7 +2941,7 @@ def compare_timings(
         delta_s = float(d_sec - b_sec)
         ratio = float(b_sec / d_sec)
         if not (math.isfinite(delta_s) and math.isfinite(ratio) and ratio > 0.0):
-            raise BenchmarkError(f"timings[{step}]: non-finite or underflowed speedup ratio")
+            raise BenchmarkError("timings: non-finite or underflowed speedup ratio")
         tol = 1e-9 * max(1.0, b_sec, d_sec)
         if d_sec > b_sec + tol:
             outcome = "SLOWER"
@@ -2058,27 +3002,42 @@ def compare_timings(
 # =============================================================================
 
 
+def _load_physical_fit_log_with_path(
+    source: Union[str, os.PathLike[str], Mapping[str, Any], Sequence[Mapping[str, Any]]],
+) -> Tuple[List[Dict[str, Any]], Optional[Dict[str, Any]], List[Path]]:
+    artifact: Optional[Dict[str, Any]] = None
+    source_paths: List[Path] = []
+    if isinstance(source, (str, os.PathLike)):
+        path = Path(source)
+        raw_bytes, artifact = _read_file_snapshot(path, "physical_log")
+        source_paths.append(path)
+        ext = path.suffix.lower()
+        try:
+            text = raw_bytes.decode("utf-8").lstrip("\ufeff")
+        except UnicodeDecodeError:
+            raise BenchmarkError("physical_log: invalid UTF-8 physical fit log") from None
+        if ext == ".csv":
+            return _strict_csv_rows(text, "physical_log"), artifact, source_paths
+        if ext == ".json":
+            parsed = _strict_json_loads(text, "physical_log")
+            _validate_intake_payload_zero_phi(
+                parsed, "physical_log", allow_plan_digests=False, allow_empty_values=True
+            )
+            return _unwrap_physical_container(parsed), artifact, source_paths
+        raise BenchmarkError("physical_log: unsupported extension (expected .csv or .json)")
+
+    _validate_intake_payload_zero_phi(
+        source, "physical_log", allow_plan_digests=False, allow_empty_values=True
+    )
+    return _unwrap_physical_container(source), None, source_paths
+
+
 def load_physical_fit_log(
     source: Union[str, os.PathLike[str], Mapping[str, Any], Sequence[Mapping[str, Any]]],
 ) -> Tuple[List[Dict[str, Any]], Optional[Dict[str, Any]]]:
     """Load physical 3D-printed guide caliper and optical-scan fit records from CSV, JSON, or Python."""
-    artifact: Optional[Dict[str, Any]] = None
-    if isinstance(source, (str, os.PathLike)):
-        path = Path(source)
-        artifact = _file_artifact_digest(path, "physical_log")
-        ext = path.suffix.lower()
-        try:
-            text = path.read_text(encoding="utf-8").lstrip("\ufeff")
-        except (OSError, UnicodeDecodeError):
-            raise BenchmarkError("physical_log: unable to read physical fit log") from None
-        if ext == ".csv":
-            return _strict_csv_rows(text, "physical_log"), artifact
-        if ext == ".json":
-            parsed = _strict_json_loads(text, "physical_log")
-            return _unwrap_physical_container(parsed), artifact
-        raise BenchmarkError("physical_log: unsupported extension (expected .csv or .json)")
-
-    return _unwrap_physical_container(source), None
+    rows, artifact, _paths = _load_physical_fit_log_with_path(source)
+    return rows, artifact
 
 
 def _unwrap_physical_container(raw: Any) -> List[Dict[str, Any]]:
@@ -2364,29 +3323,46 @@ def evaluate_physical_fit_log(
         )
 
         bore_err_mm: Optional[float] = None
-        if not (err_valid and meas_valid and nom_valid):
+        bore_limit_exceeded = False
+        diam_pair_invalid = False
+        if meas_id is not None and meas_id <= 0.0:
+            diam_pair_invalid = True
+        if nom_id is not None and nom_id <= 0.0:
+            diam_pair_invalid = True
+        if (meas_id is None) != (nom_id is None):
+            diam_pair_invalid = True
+
+        if not (err_valid and meas_valid and nom_valid) or diam_pair_invalid:
             reasons.append("MISSING_REQUIRED_MEASUREMENT")
-        elif direct_bore_err is not None and meas_id is not None and nom_id is not None:
-            if meas_id <= 0.0 or nom_id <= 0.0:
-                reasons.append("MISSING_REQUIRED_MEASUREMENT")
-            else:
-                calc_err = float(meas_id - nom_id)
-                if abs(direct_bore_err - calc_err) > 1e-3:
-                    raise BenchmarkError(
-                        f"{label}: bore_id_error_mm conflicts with (measured_bore_id_mm - nominal_bore_id_mm)"
-                    )
+            if direct_bore_err is not None:
                 bore_err_mm = direct_bore_err
+                if abs(direct_bore_err) > max_bore_err + 1e-12:
+                    bore_limit_exceeded = True
+        elif direct_bore_err is not None and meas_id is not None and nom_id is not None:
+            calc_err = float(meas_id - nom_id)
+            if abs(direct_bore_err - calc_err) > 1e-3:
+                raise BenchmarkError(
+                    f"{label}: bore_id_error_mm conflicts with (measured_bore_id_mm - nominal_bore_id_mm)"
+                )
+            # Enforce the configured limit against BOTH representations and report worst magnitude.
+            bore_err_mm = calc_err if abs(calc_err) >= abs(direct_bore_err) else direct_bore_err
+            if (
+                abs(direct_bore_err) > max_bore_err + 1e-12
+                or abs(calc_err) > max_bore_err + 1e-12
+            ):
+                bore_limit_exceeded = True
         elif direct_bore_err is not None:
             bore_err_mm = direct_bore_err
+            if abs(direct_bore_err) > max_bore_err + 1e-12:
+                bore_limit_exceeded = True
         elif meas_id is not None and nom_id is not None:
-            if meas_id <= 0.0 or nom_id <= 0.0:
-                reasons.append("MISSING_REQUIRED_MEASUREMENT")
-            else:
-                bore_err_mm = float(meas_id - nom_id)
+            bore_err_mm = float(meas_id - nom_id)
+            if abs(bore_err_mm) > max_bore_err + 1e-12:
+                bore_limit_exceeded = True
         else:
             reasons.append("MISSING_REQUIRED_MEASUREMENT")
 
-        if bore_err_mm is not None and abs(bore_err_mm) > max_bore_err + 1e-12:
+        if bore_limit_exceeded:
             reasons.append("BORE_ID_ERROR_EXCEEDED")
 
         # Optional bore ovality check (|ID_x - ID_y| in mm).
@@ -2504,8 +3480,9 @@ def _replace_verified_sha256_tokens(
     *,
     _depth: int = 0,
     _allow_sha256_key: bool = False,
+    _allow_pairing_hashes: bool = False,
 ) -> Any:
-    """Verify 64-hex SHA-256 digests strictly under ``report['inputs'][<role>]['sha256']``.
+    """Verify 64-hex SHA-256 digests strictly under allowlisted input/pairing hash paths.
 
     Never calls ``copy.deepcopy`` (so malicious subclasses cannot run custom ``__deepcopy__``)
     and preserves non-plain container subclasses (``EvilDict``, ``EvilList``, ``EvilStr``) so
@@ -2528,10 +3505,29 @@ def _replace_verified_sha256_tokens(
                             role_v, _depth=_depth + 2, _allow_sha256_key=False
                         )
                 out[k] = sanitized_inputs
+            elif _depth == 0 and k == "dataset_pairing" and type(v) is dict:
+                sanitized_pairing: Dict[str, Any] = {}
+                for pk, pv in v.items():
+                    if pk == "source_hashes" and type(pv) is dict:
+                        sanitized_pairing[pk] = _replace_verified_sha256_tokens(
+                            pv, _depth=_depth + 2, _allow_pairing_hashes=True
+                        )
+                    else:
+                        sanitized_pairing[pk] = _replace_verified_sha256_tokens(
+                            pv, _depth=_depth + 2
+                        )
+                out[k] = sanitized_pairing
             elif _allow_sha256_key and type(k) is str and k == "sha256":
                 if type(v) is not str or _SHA256_HEX_RE.fullmatch(v) is None:
                     raise BenchmarkError("report: invalid sha256 digest format")
                 out[k] = "verified_sha256_64hex_digest"
+            elif _allow_pairing_hashes and type(k) is str and k in _PAIRING_SHA256_KEYS:
+                if v is None:
+                    out[k] = None
+                elif type(v) is str and _SHA256_HEX_RE.fullmatch(v) is not None:
+                    out[k] = "verified_sha256_64hex_digest"
+                else:
+                    raise BenchmarkError("report: invalid source sha256 digest format")
             else:
                 out[k] = _replace_verified_sha256_tokens(v, _depth=_depth + 1)
         return out
@@ -2546,7 +3542,7 @@ def assert_zero_phi_and_paths(report: Dict[str, Any]) -> None:
     """Fail-closed ``ivn.phi_f06_guard`` validation over the entire emitted JSON report."""
     if type(report) is not dict:
         raise BenchmarkError("report: root payload must be plain dict")
-    if report.get("disclaimer") != BENCHMARK_DISCLAIMER_STAMP:
+    if report.get("disclaimer") not in _ALLOWED_DISCLAIMER_STAMPS:
         raise BenchmarkError("report: missing mandatory benchmark disclaimer stamp")
     sanitized_copy = _replace_verified_sha256_tokens(report)
     try:
@@ -2561,6 +3557,16 @@ def _fmt_num(val: Optional[float], digits: int = 3) -> str:
     return f"{val:.{digits}f}"
 
 
+def _md_code_cell(val: object) -> str:
+    """Render text safely inside a Markdown table cell code span (escapes pipes and backtick runs)."""
+    text = str(val).replace("\r", " ").replace("\n", " ").replace("|", "\\|")
+    runs = re.findall(r"`+", text)
+    fence = "`" * (max((len(r) for r in runs), default=0) + 1)
+    if text.startswith("`") or text.endswith("`"):
+        return f"{fence} {text} {fence}"
+    return f"{fence}{text}{fence}"
+
+
 def render_markdown_report(report: Mapping[str, Any]) -> str:
     """Render a zero-PHI, zero-host-path Markdown summary report stamped with the mandatory notice."""
     if type(report) is not dict:
@@ -2572,10 +3578,11 @@ def render_markdown_report(report: Mapping[str, Any]) -> str:
     if report["schema"] != BENCHMARK_SCHEMA_ID:
         raise BenchmarkError("render_markdown_report: unsupported benchmark schema")
 
+    disclaimer_text = str(report["disclaimer"])
     lines: List[str] = [
         "# DIBIX Implant vs Blue Sky Plan — Technical Benchmark & 3D-Print Verification Report",
         "",
-        f"> **{BENCHMARK_DISCLAIMER_STAMP}**",
+        f"> **{disclaimer_text}**",
         f"> **{RESEARCH_ONLY_NOTICE}** (`evidence_tier: ESTIMATED`)",
         "",
         f"- **Schema:** `{report['schema']}`",
@@ -2583,7 +3590,20 @@ def render_markdown_report(report: Mapping[str, Any]) -> str:
         f"- **Coordinate Frame / Units:** `{report['coordinate_frame']}` / `{report['units']}`",
     ]
     if report.get("case_label") is not None:
-        lines.append(f"- **Case Label:** `{report['case_label']}`")
+        lines.append(f"- **Case Label:** {_md_code_cell(report['case_label'])}")
+
+    pairing = report.get("dataset_pairing")
+    if isinstance(pairing, Mapping):
+        lines.append(
+            f"- **Dataset Pairing:** {_md_code_cell(pairing['pairing_status'])} "
+            f"({_md_code_cell(pairing['pairing_detail'])})"
+        )
+    ev_cls = report.get("evidence_classification")
+    if isinstance(ev_cls, Mapping):
+        lines.append(
+            f"- **Evidence Classification:** {_md_code_cell(ev_cls['evidence_status'])} "
+            f"(DoD #11 complete: `{ev_cls['dod11_complete']}`, synthetic: `{ev_cls['is_synthetic']}`)"
+        )
 
     inputs = report.get("inputs") or {}
     if inputs:
@@ -2598,7 +3618,9 @@ def render_markdown_report(report: Mapping[str, Any]) -> str:
         )
         for role_key in sorted(inputs.keys()):
             art = inputs[role_key]
-            lines.append(f"| `{art['role']}` | `{art['sha256']}` | {art['size_bytes']} |")
+            lines.append(
+                f"| {_md_code_cell(art['role'])} | {_md_code_cell(art['sha256'])} | {art['size_bytes']} |"
+            )
 
     poses = report.get("implant_pose_comparison")
     if isinstance(poses, Mapping):
@@ -2625,7 +3647,7 @@ def render_markdown_report(report: Mapping[str, Any]) -> str:
         )
         for s in poses["sites"]:
             d_m = "UNKNOWN" if s["diameter_match"] is None else ("PASS" if s["diameter_match"] else "MISMATCH")
-            l_m = "PASS" if s["length_match"] else "MISMATCH"
+            l_m = "UNKNOWN" if s["length_match"] is None else ("PASS" if s["length_match"] else "MISMATCH")
             lines.append(
                 f"| {s['fdi']} | {_fmt_num(s['entry_deviation_mm'])} | "
                 f"{_fmt_num(s['entry_lateral_deviation_mm'])} | {_fmt_num(s['apex_deviation_mm'])} | "
@@ -2646,6 +3668,10 @@ def render_markdown_report(report: Mapping[str, Any]) -> str:
                 "",
                 f"- **Sampling Disclosure:** `{disc['method']}` (`evidence_tier: {disc['evidence_tier']}`, "
                 f"target `{_fmt_num(disc['target_sample_spacing_mm'])} mm`, "
+                f"max subedge DIBIX `{_fmt_num(disc.get('dibix_actual_max_subedge_mm'), 4)} mm` "
+                f"(capped: `{disc.get('dibix_subdivision_capped')}`), "
+                f"BSR `{_fmt_num(disc.get('bsr_actual_max_subedge_mm'), 4)} mm` "
+                f"(capped: `{disc.get('bsr_subdivision_capped')}`), "
                 f"DIBIX `{disc['dibix_query_samples']}` samples, BSR `{disc['bsr_query_samples']}` samples)",
                 "",
                 "| Metric | Symmetric Surface Delta (mm) |",
@@ -2654,7 +3680,8 @@ def render_markdown_report(report: Mapping[str, Any]) -> str:
                 f"| RMS | {_fmt_num(sym['rms_mm'], 4)} |",
                 f"| P95 | {_fmt_num(sym['p95_mm'], 4)} |",
                 f"| P99 | {_fmt_num(sym['p99_mm'], 4)} |",
-                f"| Hausdorff Max | {_fmt_num(sym['hausdorff_max_mm'], 4)} |",
+                f"| Hausdorff Max (sampled, ESTIMATED) | {_fmt_num(sym['hausdorff_max_mm'], 4)} |",
+                f"| Hausdorff Exact Upper Bound (ESTIMATED) | {_fmt_num(sym.get('hausdorff_exact_upper_bound_mm'), 4)} |",
                 "",
                 "| Topology / Mesh QC | DIBIX Guide STL | BSR Guide STL |",
                 "|---|---:|---:|",
@@ -2683,7 +3710,7 @@ def render_markdown_report(report: Mapping[str, Any]) -> str:
             )
             for b_row in bores:
                 lines.append(
-                    f"| `{b_row['sleeve_id']}` | `{b_row['status']}` | "
+                    f"| {_md_code_cell(b_row['sleeve_id'])} | `{b_row['status']}` | "
                     f"{_fmt_num(b_row['dibix_radius_mm'])} | {_fmt_num(b_row['bsr_radius_mm'])} | "
                     f"{_fmt_num(b_row['radius_delta_mm'])} | {_fmt_num(b_row['axis_angle_deg'])} |"
                 )
@@ -2701,7 +3728,7 @@ def render_markdown_report(report: Mapping[str, Any]) -> str:
         )
         for st in tim["steps"]:
             lines.append(
-                f"| `{st['step']}` | {_fmt_num(st['dibix_seconds'], 2)} | "
+                f"| {_md_code_cell(st['step'])} | {_fmt_num(st['dibix_seconds'], 2)} | "
                 f"{_fmt_num(st['bsr_seconds'], 2)} | {_fmt_num(st['delta_seconds'], 2)} | "
                 f"{_fmt_num(st['speedup_ratio'], 3)}x | **{st['outcome']}** |"
             )
@@ -2719,7 +3746,7 @@ def render_markdown_report(report: Mapping[str, Any]) -> str:
             f"**{_fmt_num(tim['overall_speedup_ratio'], 3)}x** | {tot_outcome} |"
         )
         if tim["slower_steps"]:
-            slower_joined = ", ".join(f"`{name}`" for name in tim["slower_steps"])
+            slower_joined = ", ".join(_md_code_cell(name) for name in tim["slower_steps"])
             lines.extend(["", f"- **Slower Steps (`ratio < 1.0`):** {slower_joined}"])
 
     phys = report.get("physical_fit_verification")
@@ -2739,7 +3766,7 @@ def render_markdown_report(report: Mapping[str, Any]) -> str:
         for sp in phys["samples"]:
             reasons_txt = ", ".join(f"`{r}`" for r in sp["failure_reasons"]) if sp["failure_reasons"] else "—"
             lines.append(
-                f"| `{sp['sample_id']}` | **{sp['status']}** | `{sp['passive_seating_pass']}` | "
+                f"| {_md_code_cell(sp['sample_id'])} | **{sp['status']}** | `{sp['passive_seating_pass']}` | "
                 f"`{sp['rocking_pass']}` | {_fmt_num(sp['bore_id_error_mm'], 3)} | {reasons_txt} |"
             )
 
@@ -2754,7 +3781,14 @@ def render_markdown_report(report: Mapping[str, Any]) -> str:
 # =============================================================================
 
 
-def run_benchmark(
+class _ZeroEchoArgumentParser(argparse.ArgumentParser):
+    """ArgumentParser subclass that raises fixed value-free errors instead of echoing CLI tokens."""
+
+    def error(self, message: str) -> NoReturn:  # type: ignore[override]
+        raise BenchmarkError("cli: invalid or unrecognized command-line arguments")
+
+
+def _run_benchmark_with_sources(
     *,
     dibix_stl: Optional[Union[str, os.PathLike[str], Tuple[np.ndarray, np.ndarray]]] = None,
     bsr_stl: Optional[Union[str, os.PathLike[str], Tuple[np.ndarray, np.ndarray]]] = None,
@@ -2768,8 +3802,9 @@ def run_benchmark(
     min_sleeve_torque_ncm: float = DEFAULT_MIN_SLEEVE_TORQUE_NCM,
     max_optical_scan_rms_mm: float = DEFAULT_MAX_OPTICAL_RMS_MM,
     sleeve_specs: Optional[Sequence[Mapping[str, Any]]] = None,
-) -> Dict[str, Any]:
-    """Execute requested side-by-side benchmark sections and return a zero-PHI report payload."""
+    pairing_attestation: str = "none",
+    is_synthetic: bool = False,
+) -> Tuple[Dict[str, Any], List[Path]]:
     if (dibix_stl is None) != (bsr_stl is None):
         raise BenchmarkError("Both --dibix-stl and --bsr-stl must be provided together")
     if (dibix_plan is None) != (bsr_plan is None):
@@ -2779,22 +3814,35 @@ def run_benchmark(
             "At least one comparison input (--dibix-stl/--bsr-stl, --dibix-plan/--bsr-plan, "
             "--timings, or --physical-log) is required"
         )
+    if pairing_attestation not in ("none", "operator_attested"):
+        raise BenchmarkError("pairing_attestation: expected 'none' or 'operator_attested'")
+    if type(is_synthetic) is not bool:
+        raise BenchmarkError("is_synthetic: must be bool")
 
     clean_case_label = (
         _clean_pseudo_id(case_label, "case_label") if case_label is not None else None
     )
 
     inputs: Dict[str, Dict[str, Any]] = {}
+    source_paths: List[Path] = []
     pose_report: Optional[Dict[str, Any]] = None
     inferred_sleeves: List[Dict[str, Any]] = []
+    d_plan_identity: Optional[Dict[str, Any]] = None
+    b_plan_identity: Optional[Dict[str, Any]] = None
 
     if dibix_plan is not None and bsr_plan is not None:
-        d_plan_loaded = load_implant_plan(dibix_plan, role="dibix_plan")
-        b_plan_loaded = load_implant_plan(bsr_plan, role="bsr_plan")
+        d_plan_loaded, d_plan_paths = _load_implant_plan_with_path(dibix_plan, role="dibix_plan")
+        b_plan_loaded, b_plan_paths = _load_implant_plan_with_path(bsr_plan, role="bsr_plan")
+        if d_plan_paths and b_plan_paths and _paths_alias(d_plan_paths[0], b_plan_paths[0]):
+            raise BenchmarkError("dibix_plan and bsr_plan must not refer to the same file")
+        source_paths.extend(d_plan_paths)
+        source_paths.extend(b_plan_paths)
         if d_plan_loaded["artifact"] is not None:
             inputs["dibix_plan"] = d_plan_loaded["artifact"]
         if b_plan_loaded["artifact"] is not None:
             inputs["bsr_plan"] = b_plan_loaded["artifact"]
+        d_plan_identity = d_plan_loaded["source_identity"]
+        b_plan_identity = b_plan_loaded["source_identity"]
         pose_report = compare_implant_poses(d_plan_loaded, b_plan_loaded)
 
         for fdi in pose_report["matched_fdi_sites"]:
@@ -2806,8 +3854,12 @@ def run_benchmark(
 
     mesh_report: Optional[Dict[str, Any]] = None
     if dibix_stl is not None and bsr_stl is not None:
-        d_v, d_f, d_art = read_stl_mesh(dibix_stl, role="dibix_stl")
-        b_v, b_f, b_art = read_stl_mesh(bsr_stl, role="bsr_stl")
+        d_v, d_f, d_art, d_stl_paths = _read_stl_mesh_with_path(dibix_stl, role="dibix_stl")
+        b_v, b_f, b_art, b_stl_paths = _read_stl_mesh_with_path(bsr_stl, role="bsr_stl")
+        if d_stl_paths and b_stl_paths and _paths_alias(d_stl_paths[0], b_stl_paths[0]):
+            raise BenchmarkError("dibix_stl and bsr_stl must not refer to the same file")
+        source_paths.extend(d_stl_paths)
+        source_paths.extend(b_stl_paths)
         if d_art is not None:
             inputs["dibix_stl"] = d_art
         if b_art is not None:
@@ -2826,30 +3878,106 @@ def run_benchmark(
 
     timing_report: Optional[Dict[str, Any]] = None
     if timings is not None:
-        if isinstance(timings, (str, os.PathLike)):
-            inputs["timings"] = _file_artifact_digest(Path(timings), "timings")
-        timing_report = compare_timings(timings)
+        t_rows, t_art, t_paths = _load_timings_with_path(timings)
+        source_paths.extend(t_paths)
+        if t_art is not None:
+            inputs["timings"] = t_art
+        timing_report = compare_timings(t_rows)
 
     physical_report: Optional[Dict[str, Any]] = None
     if physical_log is not None:
-        if isinstance(physical_log, (str, os.PathLike)):
-            inputs["physical_log"] = _file_artifact_digest(Path(physical_log), "physical_log")
+        p_rows, p_art, p_paths = _load_physical_fit_log_with_path(physical_log)
+        source_paths.extend(p_paths)
+        if p_art is not None:
+            inputs["physical_log"] = p_art
         physical_report = evaluate_physical_fit_log(
-            physical_log,
+            p_rows,
             max_abs_bore_id_error_mm=max_abs_bore_id_error_mm,
             min_sleeve_torque_ncm=min_sleeve_torque_ncm,
             max_optical_scan_rms_mm=max_optical_scan_rms_mm,
         )
 
+    dataset_pairing = _reconcile_source_identities(
+        d_plan_identity,
+        b_plan_identity,
+        pairing_attestation=pairing_attestation,
+    )
+    if "dibix_plan" in inputs and "bsr_plan" in inputs:
+        dataset_pairing["plan_file_digests_identical"] = bool(
+            inputs["dibix_plan"]["sha256"] == inputs["bsr_plan"]["sha256"]
+        )
+    else:
+        dataset_pairing["plan_file_digests_identical"] = None
+    if "dibix_stl" in inputs and "bsr_stl" in inputs:
+        dataset_pairing["stl_file_digests_identical"] = bool(
+            inputs["dibix_stl"]["sha256"] == inputs["bsr_stl"]["sha256"]
+        )
+    else:
+        dataset_pairing["stl_file_digests_identical"] = None
+
+    completed_sections: List[str] = []
+    for sec_name, sec_val in (
+        ("implant_pose_comparison", pose_report),
+        ("guide_mesh_comparison", mesh_report),
+        ("timing_comparison", timing_report),
+        ("physical_fit_verification", physical_report),
+    ):
+        if sec_val is not None:
+            completed_sections.append(sec_name)
+    dod11_keys = ("implant_pose_comparison", "guide_mesh_comparison", "timing_comparison")
+    missing_dod11 = [k for k in dod11_keys if k not in completed_sections]
+    sites_all_matched = bool(pose_report is not None and pose_report["all_sites_matched"])
+    dod11_complete = bool(
+        len(missing_dod11) == 0
+        and not is_synthetic
+        and sites_all_matched
+        and dataset_pairing["pairing_status"] == "INDEPENDENTLY_VERIFIED"
+    )
+    physical_only = bool(
+        physical_report is not None
+        and pose_report is None
+        and mesh_report is None
+        and timing_report is None
+    )
+    if is_synthetic:
+        evidence_status = "SYNTHETIC_HARNESS_RUN"
+        disclaimer = SYNTHETIC_DISCLAIMER_STAMP
+    elif physical_only:
+        evidence_status = "PHYSICAL_ONLY_INCOMPLETE"
+        disclaimer = PHYSICAL_ONLY_DISCLAIMER_STAMP
+    elif dataset_pairing["pairing_status"] == "UNAVAILABLE":
+        evidence_status = "INCOMPLETE_DOD11_UNPAIRED"
+        disclaimer = UNPAIRED_DISCLAIMER_STAMP
+    elif len(missing_dod11) == 0 and sites_all_matched:
+        if dataset_pairing["pairing_status"] == "INDEPENDENTLY_VERIFIED":
+            evidence_status = "DOD11_MEASURED_PAIRED"
+        else:
+            evidence_status = "DOD11_MEASURED_OPERATOR_ATTESTED"
+        disclaimer = BENCHMARK_DISCLAIMER_STAMP
+    else:
+        evidence_status = "INCOMPLETE_DOD11"
+        disclaimer = BENCHMARK_DISCLAIMER_STAMP
+
+    evidence_classification: Dict[str, Any] = {
+        "is_synthetic": is_synthetic,
+        "completed_sections": completed_sections,
+        "missing_dod11_sections": missing_dod11,
+        "dod11_complete": dod11_complete,
+        "dod12_present": physical_report is not None,
+        "evidence_status": evidence_status,
+    }
+
     report: Dict[str, Any] = {
         "schema": BENCHMARK_SCHEMA_ID,
-        "disclaimer": BENCHMARK_DISCLAIMER_STAMP,
+        "disclaimer": disclaimer,
         "research_notice": RESEARCH_ONLY_NOTICE,
         "evidence_tier": "ESTIMATED",
         "coordinate_frame": "CBCT_LPS",
         "units": "mm",
         "generated_utc": _utc_now_iso(),
         "case_label": clean_case_label,
+        "dataset_pairing": dataset_pairing,
+        "evidence_classification": evidence_classification,
         "inputs": inputs,
         "implant_pose_comparison": pose_report,
         "guide_mesh_comparison": mesh_report,
@@ -2857,15 +3985,53 @@ def run_benchmark(
         "physical_fit_verification": physical_report,
     }
     assert_zero_phi_and_paths(report)
+    return report, source_paths
+
+
+def run_benchmark(
+    *,
+    dibix_stl: Optional[Union[str, os.PathLike[str], Tuple[np.ndarray, np.ndarray]]] = None,
+    bsr_stl: Optional[Union[str, os.PathLike[str], Tuple[np.ndarray, np.ndarray]]] = None,
+    dibix_plan: Optional[Union[str, os.PathLike[str], Mapping[str, Any], Sequence[Mapping[str, Any]]]] = None,
+    bsr_plan: Optional[Union[str, os.PathLike[str], Mapping[str, Any], Sequence[Mapping[str, Any]]]] = None,
+    timings: Optional[Union[str, os.PathLike[str], Mapping[str, Any], Sequence[Mapping[str, Any]]]] = None,
+    physical_log: Optional[Union[str, os.PathLike[str], Mapping[str, Any], Sequence[Mapping[str, Any]]]] = None,
+    case_label: Optional[str] = None,
+    sample_spacing_mm: float = DEFAULT_SAMPLE_SPACING_MM,
+    max_abs_bore_id_error_mm: float = DEFAULT_MAX_BORE_ID_ERROR_MM,
+    min_sleeve_torque_ncm: float = DEFAULT_MIN_SLEEVE_TORQUE_NCM,
+    max_optical_scan_rms_mm: float = DEFAULT_MAX_OPTICAL_RMS_MM,
+    sleeve_specs: Optional[Sequence[Mapping[str, Any]]] = None,
+    pairing_attestation: str = "none",
+    is_synthetic: bool = False,
+) -> Dict[str, Any]:
+    """Execute requested side-by-side benchmark sections and return a zero-PHI report payload."""
+    report, _sources = _run_benchmark_with_sources(
+        dibix_stl=dibix_stl,
+        bsr_stl=bsr_stl,
+        dibix_plan=dibix_plan,
+        bsr_plan=bsr_plan,
+        timings=timings,
+        physical_log=physical_log,
+        case_label=case_label,
+        sample_spacing_mm=sample_spacing_mm,
+        max_abs_bore_id_error_mm=max_abs_bore_id_error_mm,
+        min_sleeve_torque_ncm=min_sleeve_torque_ncm,
+        max_optical_scan_rms_mm=max_optical_scan_rms_mm,
+        sleeve_specs=sleeve_specs,
+        pairing_attestation=pairing_attestation,
+        is_synthetic=is_synthetic,
+    )
     return report
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = _ZeroEchoArgumentParser(
+        allow_abbrev=False,
         description=(
             "Side-by-side DIBIX Implant vs Blue Sky Plan (BSR) technical benchmark "
             "and physical 3D-print verification kit (DoD #11 & DoD #12)."
-        )
+        ),
     )
     parser.add_argument("--dibix-stl", type=Path, default=None, help="DIBIX guide STL file or export directory.")
     parser.add_argument("--bsr-stl", type=Path, default=None, help="Blue Sky Plan reference guide STL file.")
@@ -2876,6 +4042,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--out-json", type=Path, default=None, help="Output path for zero-PHI JSON benchmark report.")
     parser.add_argument("--out-md", type=Path, default=None, help="Output path for zero-PHI Markdown summary report.")
     parser.add_argument("--case-label", type=str, default=None, help="Optional pseudonymous benchmark case ID.")
+    parser.add_argument(
+        "--pairing-attestation",
+        choices=("none", "operator_attested"),
+        default="none",
+        help="Optional attestation when full CBCT+IOS source SHA-256 digests are not embedded in both plans.",
+    )
+    parser.add_argument(
+        "--synthetic",
+        action="store_true",
+        help="Mark run explicitly as synthetic harness execution (never DoD #11 real-case evidence).",
+    )
     parser.add_argument(
         "--sample-spacing-mm",
         type=float,
@@ -2905,9 +4082,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = build_arg_parser()
-    args = parser.parse_args(list(argv) if argv is not None else None)
     try:
-        report = run_benchmark(
+        args = parser.parse_args(list(argv) if argv is not None else None)
+        report, source_paths = _run_benchmark_with_sources(
             dibix_stl=args.dibix_stl,
             bsr_stl=args.bsr_stl,
             dibix_plan=args.dibix_plan,
@@ -2919,6 +4096,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             max_abs_bore_id_error_mm=args.max_bore_id_error_mm,
             min_sleeve_torque_ncm=args.min_sleeve_torque_ncm,
             max_optical_scan_rms_mm=args.max_optical_rms_mm,
+            pairing_attestation=args.pairing_attestation,
+            is_synthetic=bool(args.synthetic),
         )
         assert_zero_phi_and_paths(report)
         serialized_json = json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
@@ -2926,20 +4105,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             raise BenchmarkError("report: host path detected in serialized JSON")
         md_text = render_markdown_report(report)
 
-        # Pre-validate both output targets before writing either (no partial output pair).
+        out_targets: List[Tuple[Path, str, str]] = []
         if args.out_json is not None:
-            _assert_not_symlink_output(args.out_json, "out_json")
+            out_targets.append((args.out_json, serialized_json, "out_json"))
         if args.out_md is not None:
-            _assert_not_symlink_output(args.out_md, "out_md")
-        if args.out_json is not None and args.out_md is not None:
-            if args.out_json.resolve() == args.out_md.resolve():
-                raise BenchmarkError("out_json and out_md must refer to distinct files")
+            out_targets.append((args.out_md, md_text, "out_md"))
 
-        if args.out_json is not None:
-            _atomic_write_utf8(args.out_json, serialized_json, role="out_json")
-        if args.out_md is not None:
-            _atomic_write_utf8(args.out_md, md_text, role="out_md")
-        if args.out_json is None and args.out_md is None:
+        if out_targets:
+            _atomic_write_utf8_pair(out_targets, forbidden_input_paths=source_paths)
+        else:
             sys.stdout.write(serialized_json)
         return 0
     except BenchmarkError as exc:
