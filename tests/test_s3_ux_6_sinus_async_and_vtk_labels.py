@@ -32,15 +32,29 @@ def _should_track(name: str) -> bool:
 
 @pytest.fixture(scope="module", autouse=True)
 def _restore_sys_modules():
-    """Snapshot and restore mocked Slicer/Qt/VTK/ImplantVNLib modules across this test file."""
+    """Snapshot and restore mocked Slicer/Qt/VTK/ImplantVNLib modules and parent attrs."""
     snapshot = {k: v for k, v in sys.modules.items() if _should_track(k)}
+    parent_attrs = {
+        k: set(vars(v).keys())
+        for k, v in snapshot.items()
+        if hasattr(v, "__dict__")
+    }
     yield
     for key in list(sys.modules):
         if _should_track(key):
             if key in snapshot:
                 sys.modules[key] = snapshot[key]
             else:
-                sys.modules.pop(key, None)
+                removed = sys.modules.pop(key, None)
+                if "." in key:
+                    parent_name, child_name = key.rsplit(".", 1)
+                    parent_mod = snapshot.get(parent_name)
+                    if (
+                        parent_mod is not None
+                        and child_name not in parent_attrs.get(parent_name, set())
+                        and getattr(parent_mod, child_name, None) is removed
+                    ):
+                        delattr(parent_mod, child_name)
     for key, val in snapshot.items():
         if key not in sys.modules:
             sys.modules[key] = val
@@ -204,6 +218,9 @@ class _FakeTextProperty:
 
     def SetFontFamily(self, family: Any) -> None:  # noqa: N802
         self.family = family
+
+    def GetFontFamily(self) -> Any:  # noqa: N802
+        return self.family
 
     def SetFontFile(self, path: str) -> None:  # noqa: N802
         self.font_file = path
@@ -390,6 +407,7 @@ def _install_fake_vtk(monkeypatch: pytest.MonkeyPatch, *, glyph_max_alpha: float
             return True
 
     vtk_mod = NS(
+        VTK_ARIAL=0,
         VTK_FONT_FILE=4,
         vtkTextProperty=_FakeTextProperty,
         vtkImageData=_FakeImageData,
@@ -550,9 +568,11 @@ def assert_main_thread(expected_tid: int) -> bool:
 
 
 def test_sinus_cancel_and_stale_guards_discard_background_results(monkeypatch: pytest.MonkeyPatch) -> None:
+    implant_box = {"val": NS(platform_lps=(0.0, 0.0, 0.0), axis_lps=(0.0, 0.0, 1.0), diameter_mm=4.0, length_mm=10.0)}
     _sinus_panel, sinus_step, panel, _scene, _vol, active, _notifications, _events = _make_panel(
-        monkeypatch, with_qtimer=True
+        monkeypatch, with_qtimer=True, implant=implant_box["val"]
     )
+    panel._get_implant = lambda: implant_box["val"]
     gate = threading.Event()
     started = threading.Event()
     preview_calls: List[int] = []
@@ -603,6 +623,61 @@ def test_sinus_cancel_and_stale_guards_discard_background_results(monkeypatch: p
         panel.wait_sinus(timeout_s=5.0)
         assert panel.result is None
         assert preview_calls == []
+
+        # (d) Live implant pose change without refresh() discards stale background result.
+        active["flag"] = True
+        panel.refresh()
+        gate.clear()
+        started.clear()
+        panel.run()
+        assert started.wait(timeout=2.0)
+        implant_box["val"] = NS(platform_lps=(5.0, 0.0, 0.0), axis_lps=(0.0, 0.0, 1.0), diameter_mm=4.0, length_mm=10.0)
+        gate.set()
+        panel.wait_sinus(timeout_s=5.0)
+        assert panel.result is None
+        assert preview_calls == []
+    finally:
+        gate.set()
+        panel.dispose()
+
+
+def test_sinus_bare_instance_wait_and_lift_spec_snapshot(monkeypatch: pytest.MonkeyPatch) -> None:
+    sinus_panel, sinus_step, panel, _scene, _vol, _active, _notifications, _events = _make_panel(
+        monkeypatch, with_qtimer=True
+    )
+    bare = object.__new__(sinus_panel.SinusPanel)
+    assert bare.sinus_busy is False
+    assert bare.wait_sinus(timeout_s=0.1) is None
+
+    plat = np.array([0.0, 0.0, 0.0], dtype=float)
+    axis = np.array([0.0, 0.0, 1.0], dtype=float)
+    implant = NS(platform_lps=plat, axis_lps=axis, diameter_mm=4.0, length_mm=10.0)
+    panel._get_implant = lambda: implant
+    panel._points.pop("site")
+    panel._approach.setCurrentIndex(2)
+    panel._lift_height.setText("4")
+    panel._lift_radius.setText("5")
+    panel._membrane.setText("1")
+    seen: List[Any] = []
+    gate = threading.Event()
+    started = threading.Event()
+
+    def _capture(*_a: Any, **kwargs: Any) -> Any:
+        started.set()
+        gate.wait(timeout=5.0)
+        seen.append(kwargs["lift_spec"].spec.site_lps.copy())
+        return _make_fake_sinus_result()
+
+    monkeypatch.setattr(sinus_step, "run_sinus_step", _capture)
+    monkeypatch.setattr(sinus_step, "create_sinus_preview", lambda _r: object())
+    monkeypatch.setattr(sinus_step, "create_graft_preview", lambda _m, membrane=False: object())
+    try:
+        panel.run(simulate=True)
+        assert started.wait(timeout=2.0)
+        plat[0] = 42.0
+        gate.set()
+        panel.wait_sinus(timeout_s=5.0)
+        assert seen and float(seen[0][0]) == 0.0
     finally:
         gate.set()
         panel.dispose()
@@ -728,12 +803,16 @@ def test_vtk_vietnamese_font_applied_and_ascii_fallback(monkeypatch: pytest.Monk
     assert node_ascii.GetName() == "ImplantVN - Hat giong xoang"
     assert node_ascii.GetDisplayNode().text_property.font_file is None
 
-    # Rename pre-existing control point labels when switching to ASCII fallback.
+    # Rename pre-existing control point labels (including NFD) and reset stale VTK_FONT_FILE on fallback.
+    import unicodedata
+
     node_vi.AddControlPoint((0.0, 0.0, 0.0))
-    assert node_vi.GetNthControlPointLabel(0) == "ImplantVN • Điểm mào xương-1"
+    node_vi.SetNthControlPointLabel(0, unicodedata.normalize("NFD", "ImplantVN • Điểm mào xương-1"))
     assert sinus_panel.ensure_sinus_point_label_and_font(node_vi, "site") is False
     assert node_vi.GetName() == "ImplantVN - Diem mao xuong"
     assert node_vi.GetNthControlPointLabel(0) == "ImplantVN - Diem mao xuong-1"
+    assert node_vi.GetDisplayNode().text_property.family == 0
+    assert node_vi.GetDisplayNode().text_property.font_file == ""
 
 
 def test_vtk_font_fallback_when_vtk_missing(monkeypatch: pytest.MonkeyPatch) -> None:

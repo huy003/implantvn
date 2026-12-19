@@ -62,7 +62,12 @@ SINUS_POINT_LABELS_ASCII: dict[str, str] = {
     "direction": "ImplantVN - Huong ghep song ham",
     "window_center": "ImplantVN - Tam cua so xoang ben",
 }
-_VTK_VIET_SENTINELS: tuple[str, ...] = ("\u0110", "\u0111", "\u01a1", "\u01b0", "\u1ec3", "\u1ea1", "\u1ed1")
+_VTK_VIET_SENTINELS: tuple[str, ...] = tuple(
+    dict.fromkeys(
+        ("\u0110", "\u0111", "\u01a1", "\u01b0", "\u1ec3", "\u1ea1", "\u1ed1", "\u2022")
+        + tuple(ch for label in SINUS_POINT_LABELS_VI.values() for ch in label if ord(ch) > 127)
+    )
+)
 _FONT_VERIFY_CACHE: dict[tuple[str, int, int], bool] = {}
 
 
@@ -84,6 +89,17 @@ def _snapshot_vec3(value: Any) -> Any:
     if isinstance(value, (tuple, list)):
         return tuple(value)
     return value
+
+
+def _implant_pose_key(implant: Any) -> Any:
+    if implant is None:
+        return None
+    return (
+        tuple(implant.platform_lps),
+        tuple(implant.axis_lps),
+        implant.diameter_mm,
+        implant.length_mm,
+    )
 
 
 def _snapshot_implant(implant: Any) -> _ImplantSnapshot | None:
@@ -255,6 +271,31 @@ def ensure_sinus_point_label_and_font(
             create_dn()
             dn = get_dn() if callable(get_dn) else None
     font_ok = apply_vtk_vietnamese_font(dn, font_path=font_path)
+    if not font_ok and dn is not None:
+        get_tp = getattr(dn, "GetTextProperty", None)
+        tp = get_tp() if callable(get_tp) else None
+        vtk_mod = sys.modules.get("vtk")
+        vtk_font_file = getattr(vtk_mod, "VTK_FONT_FILE", None) if vtk_mod is not None else None
+        vtk_arial = getattr(vtk_mod, "VTK_ARIAL", None) if vtk_mod is not None else None
+        get_family = getattr(tp, "GetFontFamily", None) if tp is not None else None
+        set_family = getattr(tp, "SetFontFamily", None) if tp is not None else None
+        set_file = getattr(tp, "SetFontFile", None) if tp is not None else None
+        if (
+            tp is not None
+            and vtk_font_file is not None
+            and callable(get_family)
+            and get_family() == vtk_font_file
+        ):
+            changed = False
+            if callable(set_file):
+                set_file("")
+                changed = True
+            if vtk_arial is not None and callable(set_family):
+                set_family(vtk_arial)
+                changed = True
+            modified = getattr(dn, "Modified", None)
+            if changed and callable(modified):
+                modified()
     vi_base = SINUS_POINT_LABELS_VI[kind]
     ascii_base = SINUS_POINT_LABELS_ASCII[kind]
     target_base = vi_base if font_ok else ascii_base
@@ -275,8 +316,10 @@ def ensure_sinus_point_label_and_font(
             count = 0
         for idx in range(max(0, count)):
             cur = get_label(idx)
-            if isinstance(cur, str) and cur.startswith(alt_base):
-                set_label(idx, target_base + cur[len(alt_base):])
+            if isinstance(cur, str):
+                cur_nfc = unicodedata.normalize("NFC", cur)
+                if cur_nfc.startswith(alt_base):
+                    set_label(idx, target_base + cur_nfc[len(alt_base):])
     return font_ok
 
 
@@ -899,7 +942,7 @@ class SinusPanel:
 
     def _sync_run_controls(self) -> None:
         active = getattr(self, "_active", False) is True and not getattr(self, "_disposed", False)
-        busy = bool(getattr(self, "_sinus_busy", False))
+        busy = self.sinus_busy
         implant = self._implant() if active and callable(getattr(self, "_get_implant", None)) else None
         _qt_set_enabled(getattr(self, "_run", None), active and not busy)
         _qt_set_enabled(getattr(self, "_simulate", None), active and not busy)
@@ -1091,9 +1134,7 @@ class SinusPanel:
         if volume is not None and volume.GetScene() is None:
             volume = None
         implant = self._implant()
-        implant_key = None if implant is None else (
-            tuple(implant.platform_lps), tuple(implant.axis_lps), implant.diameter_mm, implant.length_mm,
-        )
+        implant_key = _implant_pose_key(implant)
         volume_changed = volume != self._volume
         active = volume is not None and self._is_active() is True
         if volume_changed or (self._active and not active):
@@ -1254,6 +1295,13 @@ class SinusPanel:
             or self._implant_key != job["implant_key"]
         ):
             return True
+        try:
+            live_implant = self._implant() if callable(getattr(self, "_get_implant", None)) else None
+            live_implant_key = _implant_pose_key(live_implant)
+        except (TypeError, ValueError):
+            return True
+        if live_implant_key != job["implant_key"]:
+            return True
         get_scene = getattr(job["volume_node"], "GetScene", None)
         if callable(get_scene) and get_scene() is not getattr(self, "_scene", None):
             return True
@@ -1318,7 +1366,7 @@ class SinusPanel:
             if not self.sinus_busy or time.monotonic() >= deadline:
                 break
             time.sleep(0.02)
-        return self.result
+        return getattr(self, "result", None)
 
     def run(self, *, simulate: bool = False) -> None:
         self.refresh()
@@ -1339,7 +1387,8 @@ class SinusPanel:
             site = None if simulate else sinus_step.point_node_to_lps(self._points.get("site"))
             site_tuple = None if site is None else tuple(float(c) for c in site)
             implant = self._implant() if site is None else None
-            lift_spec = self._draft_lift(implant) if simulate else None
+            implant_snap = _snapshot_implant(implant)
+            lift_spec = self._draft_lift(implant_snap) if simulate else None
             volume = sinus_step.volume_from_mrml(self._volume)
         except (SinusError, FrameError, GeometryError, RuntimeError, ValueError, ArithmeticError) as exc:
             self._handle_sinus_error(exc)
@@ -1349,13 +1398,13 @@ class SinusPanel:
             try:
                 result = sinus_step.run_sinus_step(
                     volume, seed_lps=seed_tuple, preset=preset, site_lps=site_tuple,
-                    implant=implant, lift_spec=lift_spec,
+                    implant=implant_snap, lift_spec=lift_spec,
                 )
                 self._apply_sinus_result(
                     result,
                     seed=seed_tuple,
                     site=site_tuple,
-                    implant_present=implant is not None,
+                    implant_present=implant_snap is not None,
                     simulate=bool(simulate),
                     volume_node=self._volume,
                 )
@@ -1369,7 +1418,7 @@ class SinusPanel:
             "seed": seed_tuple,
             "preset": preset,
             "site": site_tuple,
-            "implant": _snapshot_implant(implant),
+            "implant": implant_snap,
             "lift_spec": lift_spec,
         }
         self._sinus_job = {
@@ -1377,7 +1426,7 @@ class SinusPanel:
             "volume_node": self._volume,
             "seed": seed_tuple,
             "site": site_tuple,
-            "implant_present": implant is not None,
+            "implant_present": implant_snap is not None,
             "implant_key": self._implant_key,
             "simulate": bool(simulate),
         }
