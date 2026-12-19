@@ -871,3 +871,306 @@ def test_ios_se3_invariance() -> None:
     assert math.isclose(r0.signed_volume_mm3 or 0.0, r1.signed_volume_mm3 or 0.0, rel_tol=1e-11)
     assert r0.self_intersection_count == r1.self_intersection_count == 0
     assert r0.is_watertight == r1.is_watertight is True
+
+
+# ---------------------------------------------------------------------------
+# 5. Adversarial regression tests (pre-audit findings)
+# ---------------------------------------------------------------------------
+def test_adversarial_nested_phi_dotted_uid_paths_and_spoofed_scalars() -> None:
+    secret_name = "Nguyễn Văn An"
+    raw_uid = "1.2.840.113619.2.55.123456"
+    short_uid = "1.2.3.4"
+    secret_path = "../secret_clinic/bn_an_scan.dcm"
+
+    # Nested dict/list/bytes/spoof under innocuous unknown keys -> PHI_FIELD_REJECTED with zero echo
+    class _EvilStr(str):
+        pass
+
+    class _EvilFloat(float):
+        pass
+
+    nested_attacks = [
+        {"meta": {"PatientName": secret_name}},
+        {"meta": {"nested": [raw_uid]}},
+        {"extra": [short_uid]},
+        {"extra": {"info": secret_path}},
+        {"extra": b"PatientName=Nguyen Van An"},
+        {"extra": [_EvilStr("harmless")]},
+        {"extra": {"f\u0456le_path": "secret"}},
+        {"extra": {"ng\u00e0y_sinh": "1990-01-01"}},
+        {"extra": {"p\u200bath": "secret"}},
+    ]
+    for payload in nested_attacks:
+        s0 = _make_slice_dict(0, 0.0)
+        s0.update(payload)
+        with pytest.raises(ClinicIntakeError) as exc:
+            audit_cbct_dicom_series([s0, _make_slice_dict(1, 0.3)])
+        msg = str(exc.value)
+        assert exc.value.reason_code == "PHI_FIELD_REJECTED", f"Failed for {payload!r}: {exc.value}"
+        assert secret_name not in msg
+        assert raw_uid not in msg
+        assert short_uid not in msg
+        assert secret_path not in msg
+
+    # Benign unknown scalar key still reports UNKNOWN_HEADER_FIELD
+    s_benign = _make_slice_dict(0, 0.0)
+    s_benign["vendor_note_code"] = 42
+    with pytest.raises(ClinicIntakeError) as exc_unk:
+        audit_cbct_dicom_series([s_benign, _make_slice_dict(1, 0.3)])
+    assert exc_unk.value.reason_code == "UNKNOWN_HEADER_FIELD"
+
+    # Dotted UIDs & paths & control/variation-selector characters in manufacturer/modality
+    for bad_mfr in (
+        short_uid,
+        "Acme 1.2.840.113",
+        "../secret/scan.dcm",
+        "/data/clinic/scan.dcm",
+        "foo\\bar",
+        "Vatech / scan.dcm",
+        "Vatech\ufe0f",
+        "\n\r\t",
+        "C\uff1a\\Users\\secret",
+    ):
+        s0 = _make_slice_dict(0, 0.0, manufacturer=bad_mfr)
+        s1 = _make_slice_dict(1, 0.3, manufacturer=bad_mfr)
+        with pytest.raises(ClinicIntakeError) as exc_mfr:
+            audit_cbct_dicom_series([s0, s1])
+        assert exc_mfr.value.reason_code == "PHI_FIELD_REJECTED", f"mfr={bad_mfr!r}"
+        assert bad_mfr not in str(exc_mfr.value)
+
+    for bad_mod in (short_uid, "\nCT\n", "CT\ufe0f", "a\u2044b"):
+        with pytest.raises(ClinicIntakeError) as exc_mod:
+            audit_cbct_dicom_series([
+                _make_slice_dict(0, 0.0, modality=bad_mod),
+                _make_slice_dict(1, 0.3, modality=bad_mod),
+            ])
+        assert exc_mod.value.reason_code == "PHI_FIELD_REJECTED", f"mod={bad_mod!r}"
+        assert bad_mod not in str(exc_mod.value)
+
+    # Arbitrary 8-digit token in modality is never echoed into report/JSON
+    rep_mod = audit_cbct_dicom_series([
+        _make_slice_dict(0, 0.0, modality="12345678", manufacturer="Siemens Healthineers"),
+        _make_slice_dict(1, 0.3, modality="12345678", manufacturer="Siemens Healthineers"),
+    ])
+    assert rep_mod.modality == "OTHER_NON_CT"
+    assert rep_mod.intensity_calibration_status == "UNVERIFIED_CBCT_GRAYSCALE"
+    assert "12345678" not in json.dumps(rep_mod.to_dict(), allow_nan=False)
+
+    # EvilStr, EvilFloat, Decimal("sNaN") strictly rejected
+    with pytest.raises(ClinicIntakeError) as exc_es:
+        audit_cbct_dicom_series([_make_slice_dict(0, 0.0, manufacturer=_EvilStr("Vatech")), _make_slice_dict(1, 0.3)])
+    assert exc_es.value.reason_code == "INVALID_SLICE_HEADER"
+
+    with pytest.raises(ClinicIntakeError) as exc_ef:
+        audit_cbct_dicom_series([_make_slice_dict(0, 0.0, rescale_slope=_EvilFloat(1.0)), _make_slice_dict(1, 0.3)])
+    assert exc_ef.value.reason_code == "INVALID_RESCALE"
+
+    from decimal import Decimal
+
+    with pytest.raises(ClinicIntakeError) as exc_snan:
+        audit_cbct_dicom_series([_make_slice_dict(0, 0.0, gantry_tilt_deg=Decimal("sNaN")), _make_slice_dict(1, 0.3)])
+    assert exc_snan.value.reason_code == "GANTRY_TILT_UNSUPPORTED"
+
+
+def test_adversarial_pydicom_coercion_and_f06_vendor_lock() -> None:
+    base_ds: Dict[str, Any] = {
+        "ImagePositionPatient": [0.0, 0.0, 0.0],
+        "ImageOrientationPatient": [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+        "PixelSpacing": [0.3, 0.3],
+        "Rows": 512,
+        "Columns": 512,
+        "Modality": "CT",
+        "Manufacturer": "Siemens Healthineers",
+    }
+    # String IPP must not split into characters ("1","2","3")
+    with pytest.raises(ClinicIntakeError) as exc_ipp:
+        slice_header_from_pydicom(dict(base_ds, ImagePositionPatient="123"))
+    assert exc_ipp.value.reason_code == "INVALID_SLICE_HEADER"
+
+    # Float Rows must not truncate silently (512.7 -> 512)
+    with pytest.raises(ClinicIntakeError) as exc_rows:
+        slice_header_from_pydicom(dict(base_ds, Rows=512.7))
+    assert exc_rows.value.reason_code == "INVALID_SLICE_HEADER"
+
+    # Bytes SeriesInstanceUID/Modality/Manufacturer must fail closed
+    for bad_key, bad_val in (
+        ("SeriesInstanceUID", b"1.2.3.4"),
+        ("Modality", b"CT"),
+        ("Manufacturer", b"Vatech"),
+    ):
+        with pytest.raises(ClinicIntakeError) as exc_b:
+            slice_header_from_pydicom(dict(base_ds, **{bad_key: bad_val}))
+        assert exc_b.value.reason_code == "INVALID_SLICE_HEADER"
+
+    # C-arm / flat-panel CBCT signatures on Siemens host never pass as CT candidate
+    for mfr in ("Siemens Artis DynaCT", "Siemens C-arm", "Siemens FDCT", "Xoran MiniCAT"):
+        rep = audit_cbct_dicom_series([
+            _make_slice_dict(i, i * 0.5, modality="CT", manufacturer=mfr, rescale_slope=1.0, rescale_intercept=-1024.0)
+            for i in range(3)
+        ])
+        assert rep.intensity_calibration_status == "UNVERIFIED_CBCT_GRAYSCALE"
+        assert rep.hu_calibrated is False
+        assert rep.f06_block_quantitative_hu is True
+
+    # Mixed CBCT manufacturers produce order-independent vendor_family and warn
+    r_vp = audit_cbct_dicom_series([
+        _make_slice_dict(0, 0.0, manufacturer="Vatech"),
+        _make_slice_dict(1, 0.3, manufacturer="Planmeca"),
+    ])
+    r_pv = audit_cbct_dicom_series([
+        _make_slice_dict(0, 0.0, manufacturer="Planmeca"),
+        _make_slice_dict(1, 0.3, manufacturer="Vatech"),
+    ])
+    assert r_vp.vendor_family == r_pv.vendor_family == "cbct_other"
+    assert "MIXED_MANUFACTURERS_DETECTED" in r_vp.warnings
+    assert "MIXED_MANUFACTURERS_DETECTED" in r_pv.warnings
+
+
+def test_adversarial_cbct_overflow_and_report_tamper() -> None:
+    # Extreme PixelSpacing overflow must fail closed with NON_FINITE_GEOMETRY (never inf in JSON)
+    with pytest.raises(ClinicIntakeError) as exc_ovf:
+        audit_cbct_dicom_series([
+            _make_slice_dict(0, 0.0, pixel_spacing=(1e308, 1e308)),
+            _make_slice_dict(1, 0.3, pixel_spacing=(1e308, 1e308)),
+        ])
+    assert exc_ovf.value.reason_code == "NON_FINITE_GEOMETRY"
+
+    # Tampered CbctSeriesPreflightReport cannot serialize hu_calibrated=True
+    rep = audit_cbct_dicom_series([_make_slice_dict(0, 0.0), _make_slice_dict(1, 0.3)])
+    object.__setattr__(rep, "hu_calibrated", True)
+    with pytest.raises(ClinicIntakeError) as exc_tamp:
+        rep.to_dict()
+    assert exc_tamp.value.reason_code == "F06_VIOLATION"
+
+    # Invalid anisotropy_warning_ratio < 1.0 rejected
+    with pytest.raises(ClinicIntakeError) as exc_aniso:
+        audit_cbct_dicom_series(
+            [_make_slice_dict(0, 0.0), _make_slice_dict(1, 0.3)],
+            anisotropy_warning_ratio=0.5,
+        )
+    assert exc_aniso.value.reason_code == "INVALID_PARAMETER"
+
+
+def test_adversarial_read_dicom_bytes_safe_uncollapsed_symlink_dotdot_and_bounds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sub = tmp_path / "Bệnh nhân Thử Nghiệm"
+    sub.mkdir()
+    real_file = tmp_path / "target_secret.dcm"
+    real_file.write_bytes(b"DICM_TARGET")
+
+    sym_dir = tmp_path / "sym_link_dir"
+    try:
+        sym_dir.symlink_to(sub, target_is_directory=True)
+    except OSError:
+        pytest.skip("Platform does not permit creating symlinks")
+
+    # Uncollapsed symlink/../target (both absolute and relative) must fail closed with zero echo
+    attack_abs = f"{sym_dir}{os.sep}..{os.sep}target_secret.dcm"
+    with pytest.raises(ClinicIntakeError) as exc_abs:
+        read_dicom_bytes_safe(attack_abs)
+    assert exc_abs.value.reason_code == "SYMLINK_OR_REPARSE_POINT_REJECTED"
+    assert "sym_link_dir" not in str(exc_abs.value)
+    assert "target_secret" not in str(exc_abs.value)
+
+    monkeypatch.chdir(tmp_path)
+    attack_rel = f"sym_link_dir{os.sep}..{os.sep}target_secret.dcm"
+    with pytest.raises(ClinicIntakeError) as exc_rel:
+        read_dicom_bytes_safe(attack_rel)
+    assert exc_rel.value.reason_code == "SYMLINK_OR_REPARSE_POINT_REJECTED"
+    assert "sym_link_dir" not in str(exc_rel.value)
+
+    # Trailing slash on regular file must fail closed
+    with pytest.raises(ClinicIntakeError) as exc_slash:
+        read_dicom_bytes_safe(str(real_file) + os.sep)
+    assert exc_slash.value.reason_code == "UNSAFE_PATH_REJECTED"
+
+    # Huge max_bytes must not raise OverflowError
+    assert read_dicom_bytes_safe(real_file, max_bytes=1 << 80) == b"DICM_TARGET"
+
+    # Named pipe / FIFO must fail closed without hanging (POSIX only)
+    if hasattr(os, "mkfifo"):
+        fifo = tmp_path / "pipe.dcm"
+        os.mkfifo(fifo)
+        with pytest.raises(ClinicIntakeError) as exc_fifo:
+            read_dicom_bytes_safe(fifo)
+        assert exc_fifo.value.reason_code == "UNSAFE_PATH_REJECTED"
+
+
+def test_adversarial_ios_pinch_vertex_never_passes_and_report_tamper() -> None:
+    # Horn torus: watertight, consistently oriented, 0 non-manifold edges, 0 self-intersections, 1 pinch vertex
+    n_seg, m_seg = 6, 4
+    radius = 15.0
+    v_list: List[List[float]] = [[0.0, 0.0, 0.0]]
+    ring_idx: Dict[Tuple[int, int], int] = {}
+    for i in range(n_seg):
+        phi = 2.0 * math.pi * i / n_seg
+        for j in range(1, m_seg):
+            th = math.pi + 2.0 * math.pi * j / m_seg
+            rad = radius + radius * math.cos(th)
+            v_list.append([rad * math.cos(phi), rad * math.sin(phi), radius * math.sin(th)])
+            ring_idx[(i, j)] = len(v_list) - 1
+
+    def _vid(i: int, j: int) -> int:
+        return 0 if (j % m_seg == 0) else ring_idx[(i % n_seg, j % m_seg)]
+
+    f_list: List[List[int]] = []
+    for i in range(n_seg):
+        for j in range(m_seg):
+            a, b, c, d = _vid(i, j), _vid(i + 1, j), _vid(i + 1, j + 1), _vid(i, j + 1)
+            if a != b and b != c and a != c:
+                f_list.append([a, b, c])
+            if a != c and c != d and a != d:
+                f_list.append([a, c, d])
+
+    vt = np.asarray(v_list, dtype=np.float64)
+    ft = np.asarray(f_list, dtype=np.int64)
+    rep_t, _, _ = preflight_and_repair_ios_mesh(vt, ft)
+    assert rep_t.status == "WARN"
+    assert "NON_MANIFOLD_VERTICES_DETECTED" in rep_t.warnings
+
+    # Tampered IosPreflightReport cannot serialize arbitrary field injection
+    object.__setattr__(rep_t, "phi_free", False)
+    with pytest.raises(ClinicIntakeError) as exc_rep:
+        rep_t.to_dict()
+    assert exc_rep.value.reason_code == "INVARIANT_VIOLATION"
+
+    # uint64 out-of-range face index rejected before int64 cast
+    vb, _ = _make_box_mesh(20.0, 20.0, 20.0)
+    bad_u64 = np.array([[0, 1, (1 << 64) - 1]], dtype=np.uint64)
+    with pytest.raises(ClinicIntakeError) as exc_u64:
+        preflight_and_repair_ios_mesh(vb, bad_u64)
+    assert exc_u64.value.reason_code == "INVALID_FACE_INDEX"
+
+    # Removed area ratio strictly > 0.25 fails closed; exact 0.25 passes
+    v_main, f_main = _make_box_mesh(20.0, 20.0, 20.0)  # area = 2400 mm²
+    # Add a detached triangle of area = 800 mm² -> ratio = 800 / 3200 = 0.25 (exact boundary)
+    v_ok, f_ok = _append_fragment(
+        v_main,
+        f_main,
+        np.array([[40.0, 0.0, 0.0], [80.0, 0.0, 0.0], [40.0, 40.0, 0.0]], dtype=np.float64),
+    )
+    rep_eq, _, _ = preflight_and_repair_ios_mesh(v_ok, f_ok)
+    assert math.isclose(rep_eq.removed_area_ratio, 0.25, rel_tol=1e-12)
+    assert rep_eq.removed_fragments_count == 1
+
+    # Area = 801 mm² -> ratio = 801 / 3201 > 0.25 -> fail closed
+    v_bad, f_bad = _append_fragment(
+        v_main,
+        f_main,
+        np.array([[40.0, 0.0, 0.0], [80.05, 0.0, 0.0], [40.0, 40.0, 0.0]], dtype=np.float64),
+    )
+    with pytest.raises(ClinicIntakeError) as exc_ratio:
+        preflight_and_repair_ios_mesh(v_bad, f_bad)
+    assert exc_ratio.value.reason_code == "REMOVED_AREA_RATIO_EXCEEDED"
+
+    # Exact unit-scale boundaries: 10mm passes, 300mm passes, 9.99mm & 300.01mm fail
+    for ok_sz in (10.0, 300.0):
+        v_b, f_b = _make_box_mesh(ok_sz, 10.0, 10.0)
+        rep_b, _, _ = preflight_and_repair_ios_mesh(v_b, f_b)
+        assert rep_b.status == "PASS"
+    for bad_sz in (9.99, 300.01):
+        v_b, f_b = _make_box_mesh(bad_sz, 5.0, 5.0)
+        with pytest.raises(ClinicIntakeError) as exc_sc:
+            preflight_and_repair_ios_mesh(v_b, f_b)
+        assert exc_sc.value.reason_code == "SUSPECT_UNIT_SCALE_NOT_MM"
