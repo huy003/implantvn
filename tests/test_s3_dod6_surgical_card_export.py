@@ -930,3 +930,298 @@ def test_export_uses_atomic_replace_with_retry_for_all_three_files(
         "surgical_card_manifest.json",
         "surgical_drill_card.html",
     ]
+
+
+# ---------------------------------------------------------------------------
+# 8. Adversarial Pre-Audit & BSR/OSS Parity Regression Tests
+# ---------------------------------------------------------------------------
+def test_drill_step_physical_reach_and_card_step_consistency() -> None:
+    # stop > working_length
+    with pytest.raises(SurgicalCardError, match="STOP_EXCEEDS_WORKING_LENGTH"):
+        DrillStepRow(1, "DR-1", "pilot", 2.0, 12.0, 15.0, site_fdi=36)
+    # tip > working_length
+    with pytest.raises(SurgicalCardError, match="TIP_EXCEEDS_WORKING_LENGTH"):
+        DrillStepRow(1, "DR-1", "pilot", 2.0, 15.0, 14.5, tip_depth_mm=16.0, site_fdi=36)
+    # stop + collar > working_length
+    with pytest.raises(SurgicalCardError, match="STOP_PLUS_COLLAR_EXCEEDS_WORKING_LENGTH"):
+        DrillStepRow(1, "DR-1", "pilot", 2.0, 18.0, 15.0, collar_height_mm=4.0, tip_depth_mm=None, site_fdi=36)
+    # tip + collar > working_length
+    with pytest.raises(SurgicalCardError, match="TIP_PLUS_COLLAR_EXCEEDS_WORKING_LENGTH"):
+        DrillStepRow(1, "DR-1", "pilot", 2.0, 18.0, 15.0, collar_height_mm=3.0, tip_depth_mm=15.8, site_fdi=36)
+    # Invalid torque_ncm
+    for bad_torque in (0.0, -35.0, math.nan, math.inf, 200.0):
+        with pytest.raises(SurgicalCardError):
+            DrillStepRow(1, "DR-1", "final", 3.5, 20.0, 15.0, torque_ncm=bad_torque)
+
+    imp = SurgicalImplantRow(
+        36,
+        "IMP-36",
+        "Osstem",
+        "TSIII-4010",
+        4.0,
+        10.0,
+        sleeve_offset_mm=5.0,
+        drill_steps=(DrillStepRow(1, "DR-1", "pilot", 2.0, 20.0, 15.0, site_fdi=36),),
+    )
+    # Duplicate (site_fdi, step_index) across implant + card levels
+    with pytest.raises(SurgicalCardError, match="DUPLICATE_DRILL_STEP"):
+        SurgicalCardInput(
+            case_code="CASE-DUP-STEP",
+            implants=(imp,),
+            drill_steps=(DrillStepRow(1, "DR-2", "twist", 3.0, 20.0, 15.0, site_fdi=36),),
+        )
+    # Unplanned site_fdi in card-level drill step
+    with pytest.raises(SurgicalCardError, match="UNPLANNED_DRILL_SITE_FDI"):
+        SurgicalCardInput(
+            case_code="CASE-UNPLANNED",
+            implants=(imp,),
+            drill_steps=(DrillStepRow(1, "DR-2", "pilot", 2.0, 20.0, 15.0, site_fdi=46),),
+        )
+
+
+def test_bsr_decomposed_drill_stop_math_and_svg_segments() -> None:
+    # R-08 §5.3 analytic case: L = 10 + 2 + 5 + 0 + 1 = 18 mm; stop_h = 4 -> max(18, 17) = 18 mm
+    imp_r08 = SurgicalImplantRow(
+        site_fdi=36,
+        implant_id="IMP-R08",
+        manufacturer="Straumann",
+        catalog_ref="BLT-4110",
+        diameter_mm=4.1,
+        length_mm=10.0,
+        sleeve_offset_mm=2.0,
+        sleeve_height_mm=5.0,
+        lip_height_mm=0.0,
+        key_height_mm=0.0,
+        drill_tip_length_mm=1.0,
+        drill_stop_height_mm=4.0,
+        longest_drill_length_mm=20.0,
+        abutment_height_mm=2.5,
+        insertion_torque_ncm=35.0,
+    )
+    assert math.isclose(imp_r08.reference_to_platform_mm, 7.0, abs_tol=1e-9)
+    assert math.isclose(imp_r08.total_drilling_depth_mm, 17.0, abs_tol=1e-9)
+    assert imp_r08.total_depth_with_tip_mm is not None
+    assert math.isclose(imp_r08.total_depth_with_tip_mm, 18.0, abs_tol=1e-9)
+    assert imp_r08.builtin_stop_depth_mm is not None
+    assert math.isclose(imp_r08.builtin_stop_depth_mm, 18.0, abs_tol=1e-9)
+    assert imp_r08.drill_spare_mm is not None
+    assert math.isclose(imp_r08.drill_spare_mm, 2.0, abs_tol=1e-9)
+
+    # stop_h = 6 > H = 5 -> max(18, 18 + 6 - 5) = 19 mm; with drill_key = 2.0 and lip = 0.5
+    imp_key = SurgicalImplantRow(
+        site_fdi=46,
+        implant_id="IMP-KEY",
+        manufacturer="Nobel",
+        catalog_ref="PMC-4310",
+        diameter_mm=4.3,
+        length_mm=10.0,
+        sleeve_offset_mm=3.0,
+        sleeve_height_mm=4.0,
+        lip_height_mm=0.5,
+        key_height_mm=2.0,
+        drill_tip_length_mm=0.7,
+        drill_stop_height_mm=6.0,
+        longest_drill_length_mm=18.0,  # short!
+        drill_steps=(
+            DrillStepRow(
+                step_index=1,
+                drill_ref="DR-WIDE-50",
+                role="final",
+                drill_diameter_mm=5.0,  # wider than 4.3 mm implant!
+                working_length_mm=25.0,
+                stop_depth_mm=20.0,  # deeper than 19.5 nominal stop!
+                tip_depth_mm=20.7,
+                site_fdi=46,
+                drill_shaft="SHAFT-L",
+                torque_ncm=40.0,
+            ),
+        ),
+    )
+    assert math.isclose(imp_key.reference_to_platform_mm, 9.5, abs_tol=1e-9)
+    assert math.isclose(imp_key.total_drilling_depth_mm, 19.5, abs_tol=1e-9)
+    assert imp_key.total_depth_with_tip_mm is not None
+    assert math.isclose(imp_key.total_depth_with_tip_mm, 20.2, abs_tol=1e-9)
+    # L = 20.2, H = 4.0 + 0.5 = 4.5, stop = 6.0 -> L_ds = 20.2 + 6.0 - 4.5 = 21.7
+    assert imp_key.builtin_stop_depth_mm is not None
+    assert math.isclose(imp_key.builtin_stop_depth_mm, 21.7, abs_tol=1e-9)
+    assert imp_key.drill_spare_mm is not None
+    assert math.isclose(imp_key.drill_spare_mm, -3.7, abs_tol=1e-9)
+
+    card = SurgicalCardInput(case_code="CASE-BSR-DEPTH", implants=(imp_r08, imp_key))
+    depth_svg = render_drill_depth_svg(card, standalone=True)
+    root = ET.fromstring(depth_svg)
+    g46 = next(el for el in root.iter() if el.tag.endswith("g") and el.attrib.get("data-site-fdi") == "46")
+    segs = {
+        el.attrib["data-segment"]: float(el.attrib["width"])
+        for el in g46.iter()
+        if el.tag.endswith("rect") and "data-segment" in el.attrib
+    }
+    assert {"sleeve_offset", "sleeve_lip_height", "key_height", "bone_osteotomy", "drill_tip"} <= set(segs)
+    assert math.isclose(segs["bone_osteotomy"] / segs["key_height"], 10.0 / 2.0, rel_tol=1e-3)
+    assert math.isclose(segs["sleeve_lip_height"] / segs["sleeve_offset"], 4.5 / 3.0, rel_tol=1e-3)
+
+    html_doc = render_surgical_card_html(card)
+    assert "NGẮN HƠN độ sâu yêu cầu" in html_doc
+    assert "ÂM: mũi ngắn hơn độ sâu" in html_doc
+    assert "LỚN HƠN đường kính implant" in html_doc
+    assert "SÂU HƠN tổng độ sâu kế hoạch" in html_doc
+    assert "không suy từ CBCT" in html_doc
+    assert "SHAFT-L" in html_doc
+    assert "40.0 Ncm" in html_doc
+    assert "35.0 Ncm" in html_doc
+    assert "H_abut 2.5 mm" in html_doc
+
+
+def test_fail_closed_qc_approval_claims_and_demo_approved_label() -> None:
+    # Unmeasured QC with declared threshold can NEVER be PASS
+    with pytest.raises(SurgicalCardError, match="UNMEASURED_CANNOT_PASS"):
+        QcSummaryItem(check_id="QC-BAD", label="Ống thần kinh", status="PASS", measured_mm=None, threshold_mm=2.0)
+
+    imp = SurgicalImplantRow(36, "IMP-36", "Osstem", "TSIII-4010", 4.0, 10.0)
+    # Approval claims blocked in EVERY free-text field when review_status != approved
+    for kwargs in (
+        {"implants": (SurgicalImplantRow(36, "IMP-36", "Osstem", "TSIII-4010", 4.0, 10.0, notes="Đã được bác sĩ phê duyệt"),)},
+        {"implants": (SurgicalImplantRow(36, "IMP-36", "Osstem", "TSIII-4010", 4.0, 10.0, drill_steps=(DrillStepRow(1, "DR-1", "pilot", 2.0, 18.0, 10.0, notes="sẵn sàng phẫu thuật", site_fdi=36),)),)},
+        {"implants": (imp,), "qc_items": (QcSummaryItem("QC-1", "Kiểm", "PASS", 2.5, 2.0, detail="approved by doctor"),)},
+        {"implants": (imp,), "arch_label": "clinician approved"},
+        {"implants": (imp,), "kit_ref": "ready for surgery"},
+        {"implants": (imp,), "guide_ref": "ready for surgery"},
+    ):
+        with pytest.raises(SurgicalCardError, match="UNAPPROVED_CASE_APPROVAL_CLAIM"):
+            SurgicalCardInput(case_code="CASE-APP-BYPASS", review_status="draft_ai", **kwargs)  # type: ignore[arg-type]
+
+    # Demo/synthetic card with review_status="approved" must NOT masquerade as clinically approved
+    demo_approved = SurgicalCardInput(
+        case_code="CASE-DEMO-APP",
+        implants=(imp,),
+        review_status="approved",
+        is_demo_or_synthetic=True,
+        research_only=True,
+    )
+    html_doc = render_surgical_card_html(demo_approved)
+    assert "Đã duyệt nghiên cứu / demo (KHÔNG dùng điều trị bệnh nhân)" in html_doc
+    assert DEMO_WATERMARK_TEXT in html_doc
+
+
+def test_data_uri_and_relative_doc_path_bypasses_and_xss_in_new_fields() -> None:
+    for payload, sentinel in (
+        ("data:model/stl;base64,AAAA", "AAAA"),
+        ("data:;base64,QWERTY", "QWERTY"),
+        ("clinic/case01/report.pdf", "case01"),
+    ):
+        with pytest.raises(SurgicalCardError) as exc_info:
+            SurgicalImplantRow(36, "IMP-36", "Osstem", "TSIII-4010", 4.0, 10.0, notes=payload)
+        assert sentinel not in str(exc_info.value)
+
+    # XSS in drill_shaft must be escaped in HTML
+    imp = SurgicalImplantRow(
+        36,
+        "IMP-36",
+        "Osstem",
+        "TSIII-4010",
+        4.0,
+        10.0,
+        drill_steps=(
+            DrillStepRow(
+                1,
+                "DR-1",
+                "pilot",
+                2.0,
+                18.0,
+                10.0,
+                site_fdi=36,
+                drill_shaft='<img src=x onerror="boom()">',
+            ),
+        ),
+    )
+    html_doc = render_surgical_card_html(SurgicalCardInput("CASE-SHAFT-XSS", (imp,)))
+    assert "<img" not in html_doc.lower()
+    assert "&lt;img src=x onerror=&quot;boom()&quot;&gt;" in html_doc
+
+
+def test_neg_zero_tiny_scientific_long_id_and_manifest_flags(tmp_path: Path) -> None:
+    long_id = "IMP-" + "X" * 60
+    imp = SurgicalImplantRow(
+        site_fdi=36,
+        implant_id=long_id,
+        manufacturer="Osstem",
+        catalog_ref="TSIII-4010",
+        diameter_mm=1e-300,
+        length_mm=10.0,
+        sleeve_offset_mm=-0.0,
+        mua_angle_deg=-0.0,
+        axis_tilt_deg=-0.0,
+    )
+    card = SurgicalCardInput(
+        case_code="CASE-EDGE-FMT",
+        implants=(imp,),
+        qc_items=(QcSummaryItem("QC-BLK", "Chưa đạt", "BLOCK", None, 2.0),),
+    )
+    arch_svg = render_fdi_arch_svg(card, standalone=True)
+    depth_svg = render_drill_depth_svg(card, standalone=True)
+    html_doc = render_surgical_card_html(card)
+    ET.fromstring(arch_svg)
+    ET.fromstring(depth_svg)
+    assert "-0.000" not in depth_svg
+    assert "1.00e-300" in arch_svg
+    assert "…" in depth_svg
+    assert long_id in html_doc
+    assert "CÓ 1 HẠNG MỤC KIỂM SOÁT AN TOÀN BỊ CHẶN (BLOCK)" in html_doc
+
+    res = export_surgical_card(card, tmp_path / "edge_bundle")
+    assert res.manifest["has_block_qc"] is True
+    assert res.manifest["drill_step_count"] == 0
+    assert res.manifest["has_missing_drill_protocol"] is True
+    assert res.manifest["has_drill_safety_warning"] is False
+
+
+def test_export_rejects_fifo_control_chars_and_rolls_back_mid_replace(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    imp = SurgicalImplantRow(36, "IMP-36", "Osstem", "TSIII-4010", 4.0, 10.0)
+    card_v1 = SurgicalCardInput("CASE-V1", (imp,), review_status="draft_ai")
+    card_v2 = SurgicalCardInput("CASE-V2", (imp,), review_status="draft_ai")
+
+    # Control char in out_dir rejected
+    with pytest.raises(SurgicalCardError, match="INVALID_OUT_DIR_PATH"):
+        export_surgical_card(card_v1, tmp_path / "bad\ndir")
+
+    # FIFO target rejected (POSIX)
+    if hasattr(os, "mkfifo"):
+        fifo_dir = tmp_path / "fifo_dir"
+        fifo_dir.mkdir()
+        os.mkfifo(fifo_dir / "surgical_drill_card.html")
+        with pytest.raises(SurgicalCardError, match="TARGET_NOT_REGULAR_FILE"):
+            export_surgical_card(card_v1, fifo_dir)
+
+    # Mid-replace failure on fresh directory leaves zero orphaned files
+    fresh_dir = tmp_path / "fresh_rollback"
+    orig_replace = sce_mod.atomic_replace_with_retry
+    state = {"n": 0}
+
+    def _fail_second(src: object, dst: object, **kwargs: object) -> Path:
+        state["n"] += 1
+        if state["n"] == 2:
+            raise OSError("simulated replace failure")
+        return orig_replace(src, dst, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(sce_mod, "atomic_replace_with_retry", _fail_second)
+    with pytest.raises(OSError, match="simulated replace failure"):
+        export_surgical_card(card_v1, fresh_dir)
+    assert list(fresh_dir.iterdir()) == []
+
+    # Mid-replace failure on overwrite restores v1 files bit-for-bit with zero leftover .tmp/.bak
+    monkeypatch.setattr(sce_mod, "atomic_replace_with_retry", orig_replace)
+    overwrite_dir = tmp_path / "overwrite_rollback"
+    res_v1 = export_surgical_card(card_v1, overwrite_dir)
+    v1_bytes = {p.name: p.read_bytes() for p in (res_v1.html_path, res_v1.svg_path, res_v1.manifest_path)}
+
+    state["n"] = 0
+    monkeypatch.setattr(sce_mod, "atomic_replace_with_retry", _fail_second)
+    with pytest.raises(OSError, match="simulated replace failure"):
+        export_surgical_card(card_v2, overwrite_dir)
+    assert sorted(p.name for p in overwrite_dir.iterdir()) == sorted(v1_bytes.keys())
+    for fname, raw in v1_bytes.items():
+        assert (overwrite_dir / fname).read_bytes() == raw
+

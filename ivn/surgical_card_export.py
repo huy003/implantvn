@@ -125,16 +125,18 @@ _LINK_REPARSE_TAGS: Tuple[int, int] = (_IO_REPARSE_TAG_MOUNT_POINT, _IO_REPARSE_
 _FORBIDDEN_UNICODE_CATS: FrozenSet[str] = frozenset({"Cc", "Cf", "Zl", "Zp", "Cs", "Co", "Cn", "Mc", "Me"})
 _EXTERNAL_URL_RE = re.compile(
     r"(?:(?:https?|ftp|file|smb|cifs|sftp|javascript|vbscript)\s*:"
-    r"|\bdata\s*:\s*(?:(?:text|image|application|audio|video)/|base64))",
+    r"|\bdata\s*:\s*(?:[A-Za-z0-9!#$&^_.+-]+/[A-Za-z0-9!#$&^_.+-]+|[^,\s]{0,64};\s*base64\b|base64\b|,))",
     re.IGNORECASE,
 )
 _LOCAL_REL_MEDIA_PATH_RE = re.compile(
-    r"(?:^|(?<=[\s\"'=:(\[{<,|;]))[A-Za-z0-9._-]+/[A-Za-z0-9._/-]+\.(?:dcm|dicom|nii(?:\.gz)?|nrrd|mhd|mha|stl|ply|obj)\b",
+    r"(?:^|(?<=[\s\"'=:(\[{<,|;]))[A-Za-z0-9._-]+/[A-Za-z0-9._/-]+\."
+    r"(?:dcm|dicom|nii(?:\.gz)?|nrrd|mhd|mha|stl|ply|obj|pdf|txt|csv|json|xml|html?|zip|7z|rar|png|jpe?g|webp|gif|svg|bmp|tiff?|docx?|xlsx?)\b",
     re.IGNORECASE,
 )
 _CSS_IMPORT_RE = re.compile(r"@import\b", re.IGNORECASE)
 _FORBIDDEN_HTML_OUTPUT_RE = re.compile(
-    r"(?:https?://|<script\b|@import\b|\bdata\s*:\s*(?:text|image|application|audio|video)/)",
+    r"(?:(?:https?|ftp|file|smb|cifs|sftp)://|\b(?:javascript|vbscript)\s*:|<script\b|@import\b"
+    r"|\bdata\s*:\s*(?:[A-Za-z0-9!#$&^_.+-]+/[A-Za-z0-9!#$&^_.+-]+|[^,\s]{0,64};\s*base64\b|base64\b|,))",
     re.IGNORECASE,
 )
 _SHA256_HEX_RE = re.compile(r"\A[0-9a-f]{64}\Z")
@@ -369,13 +371,42 @@ def _coerce_strict_tuple(value: object, field_name: str, item_type: type) -> Tup
 
 
 # ---------------------------------------------------------------------------
-# Conservative display formatters
+# Conservative display formatters & exact decimal helpers
 # ---------------------------------------------------------------------------
+def _dec(value: float) -> Decimal:
+    """Convert a validated finite float to its decimal representation (avoids IEEE-754 drift)."""
+    fv = float(value)
+    return Decimal("0") if fv == 0.0 else Decimal(str(fv))
+
+
+def _norm_zero(value: float) -> float:
+    fv = float(value)
+    return 0.0 if fv == 0.0 else fv
+
+
+def _truncate_label(text: str, max_chars: int = 24) -> str:
+    if len(text) <= max_chars:
+        return text
+    return text[: max_chars - 1] + "…"
+
+
+def _check_approval_text(value: str, field_name: str, review_status: str) -> None:
+    """Reject unapproved approval/ready-for-surgery claims in any user-facing text field (zero echo)."""
+    if not value or review_status == "approved":
+        return
+    sf = _safe_field(field_name)
+    app_reasons = check_narrative_approval_claims(value, {"review_status": review_status})
+    if app_reasons:
+        raise SurgicalCardError(f"{sf}: {app_reasons[0]}")
+
+
 def _fmt_mm(value: float, digits: int = 1) -> str:
     """Format finite mechanical dimensions without rounding away sub-0.1 mm specs (e.g. 3.75, 11.25)."""
-    v = float(value)
+    v = _norm_zero(value)
     if v == 0.0:
         return f"{0.0:.{digits}f}"
+    if abs(v) < 1e-6:
+        return f"{v:.2e}"
     exact = Decimal(str(v))
     rounded_6 = Decimal(f"{v:.6f}")
     if rounded_6 != 0 and abs(exact - rounded_6) <= _GRID_TOL:
@@ -428,6 +459,8 @@ class DrillStepRow:
     irrigation: str = "Tưới nước muối sinh lý liên tục"
     site_fdi: Optional[int] = None
     notes: str = ""
+    drill_shaft: str = ""
+    torque_ncm: Optional[float] = None
 
     def __post_init__(self) -> None:
         self.validate()
@@ -443,19 +476,34 @@ class DrillStepRow:
         _require_clean_text(self.drill_ref, "drill_ref", max_len=128)
         _require_clean_text(self.role, "role", max_len=64)
         _require_finite_float(self.drill_diameter_mm, "drill_diameter_mm", strictly_positive=True, max_value=25.0)
-        _require_finite_float(self.working_length_mm, "working_length_mm", strictly_positive=True, max_value=100.0)
+        work_len = _require_finite_float(self.working_length_mm, "working_length_mm", strictly_positive=True, max_value=100.0)
         stop_d = _require_finite_float(self.stop_depth_mm, "stop_depth_mm", strictly_positive=True, max_value=100.0)
-        _require_finite_float(self.collar_height_mm, "collar_height_mm", min_value=0.0, max_value=50.0)
+        collar_h = _require_finite_float(self.collar_height_mm, "collar_height_mm", min_value=0.0, max_value=50.0)
+        work_dec = _dec(work_len)
+        stop_dec = _dec(stop_d)
+        collar_dec = _dec(collar_h)
+        if stop_dec > work_dec + _GRID_TOL:
+            raise SurgicalCardError("stop_depth_mm: STOP_EXCEEDS_WORKING_LENGTH")
+        if stop_dec + collar_dec > work_dec + _GRID_TOL:
+            raise SurgicalCardError("collar_height_mm: STOP_PLUS_COLLAR_EXCEEDS_WORKING_LENGTH")
         if self.tip_depth_mm is not None:
             tip_d = _require_finite_float(self.tip_depth_mm, "tip_depth_mm", strictly_positive=True, max_value=110.0)
-            if tip_d + 1e-9 < stop_d:
+            tip_dec = _dec(tip_d)
+            if tip_dec + _GRID_TOL < stop_dec:
                 raise SurgicalCardError("tip_depth_mm: TIP_SHALLOW_THAN_STOP")
+            if tip_dec > work_dec + _GRID_TOL:
+                raise SurgicalCardError("tip_depth_mm: TIP_EXCEEDS_WORKING_LENGTH")
+            if tip_dec + collar_dec > work_dec + _GRID_TOL:
+                raise SurgicalCardError("collar_height_mm: TIP_PLUS_COLLAR_EXCEEDS_WORKING_LENGTH")
         if self.rpm_max is not None:
             _require_int(self.rpm_max, "rpm_max", min_value=1, max_value=50000)
         _require_clean_text(self.irrigation, "irrigation", allow_empty=True, max_len=160)
         if self.site_fdi is not None:
             _require_fdi(self.site_fdi, "site_fdi")
         _require_clean_text(self.notes, "notes", allow_empty=True, max_len=256)
+        _require_clean_text(self.drill_shaft, "drill_shaft", allow_empty=True, max_len=64)
+        if self.torque_ncm is not None:
+            _require_finite_float(self.torque_ncm, "torque_ncm", strictly_positive=True, max_value=150.0)
 
     @classmethod
     def from_drilling_step(
@@ -466,6 +514,8 @@ class DrillStepRow:
         rpm_max: Optional[int] = None,
         irrigation: str = "Tưới nước muối sinh lý liên tục",
         notes: str = "",
+        drill_shaft: str = "",
+        torque_ncm: Optional[float] = None,
     ) -> "DrillStepRow":
         """Convert an ``ivn.drill_protocol.DrillingStep`` into a validated ``DrillStepRow``."""
         return cls(
@@ -481,6 +531,8 @@ class DrillStepRow:
             irrigation=irrigation,
             site_fdi=site_fdi,
             notes=notes,
+            drill_shaft=drill_shaft,
+            torque_ncm=torque_ncm,
         )
 
 
@@ -489,7 +541,20 @@ _DRILL_STEP_FIELDS: FrozenSet[str] = frozenset(f.name for f in fields(DrillStepR
 
 @dataclass(frozen=True)
 class SurgicalImplantRow:
-    """Single planned implant site on the surgical drill card and FDI dental arch map."""
+    """Single planned implant site on the surgical drill card and FDI dental arch map.
+
+    Depth stack convention (matching BSR ``BSP!0x140973210`` / ``ivn.guide.drill_depth_mm``):
+    - When ``sleeve_height_mm == lip_height_mm == key_height_mm == 0.0``, ``sleeve_offset_mm``
+      may hold the combined platform-to-reference-top offset (backward compatible).
+    - When sleeve/lip/key heights are supplied explicitly, ``sleeve_offset_mm`` is the
+      platform-to-sleeve-bottom distance, and
+      ``reference_to_platform_mm = sleeve_offset_mm + sleeve_height_mm + lip_height_mm + key_height_mm``.
+    - ``total_drilling_depth_mm = length_mm + reference_to_platform_mm``.
+    - ``total_depth_with_tip_mm = total_drilling_depth_mm + drill_tip_length_mm`` when known.
+    - ``builtin_stop_depth_mm`` implements BSR ``BSP!0x140973ae0`` (``max(L, L + stop_h - (sleeve_h + lip_h))``)
+      when both ``drill_stop_height_mm`` and ``drill_tip_length_mm`` are provided.
+    - ``insertion_torque_ncm`` is strictly clinician/vendor-declared (never inferred from CBCT, 0-F06).
+    """
 
     site_fdi: int
     implant_id: str
@@ -504,6 +569,14 @@ class SurgicalImplantRow:
     axis_tilt_deg: Optional[float] = None
     drill_steps: Tuple[DrillStepRow, ...] = ()
     notes: str = ""
+    sleeve_height_mm: float = 0.0
+    lip_height_mm: float = 0.0
+    key_height_mm: float = 0.0
+    drill_tip_length_mm: Optional[float] = None
+    drill_stop_height_mm: Optional[float] = None
+    longest_drill_length_mm: Optional[float] = None
+    abutment_height_mm: Optional[float] = None
+    insertion_torque_ncm: Optional[float] = None
 
     def __post_init__(self) -> None:
         if type(self.drill_steps) is list:
@@ -511,9 +584,56 @@ class SurgicalImplantRow:
         self.validate()
 
     @property
+    def reference_to_platform_mm(self) -> float:
+        """Coronal stack height from platform to drill-stop reference plane (mm)."""
+        total = (
+            _dec(self.sleeve_offset_mm)
+            + _dec(self.sleeve_height_mm)
+            + _dec(self.lip_height_mm)
+            + _dec(self.key_height_mm)
+        )
+        return _norm_zero(float(total))
+
+    @property
     def total_drilling_depth_mm(self) -> float:
-        """Total guided drilling depth = ``length_mm + sleeve_offset_mm`` (mm)."""
-        return float(Decimal(str(float(self.length_mm))) + Decimal(str(float(self.sleeve_offset_mm))))
+        """Nominal guided stop depth = ``length_mm + sleeve_offset_mm + sleeve_height_mm + lip_height_mm + key_height_mm`` (mm)."""
+        total = _dec(self.length_mm) + _dec(self.reference_to_platform_mm)
+        return _norm_zero(float(total))
+
+    @property
+    def total_depth_with_tip_mm(self) -> Optional[float]:
+        """Guided depth including apical drill tip overshoot, or ``None`` if tip length is unspecified."""
+        if self.drill_tip_length_mm is None:
+            return None
+        return _norm_zero(float(_dec(self.total_drilling_depth_mm) + _dec(self.drill_tip_length_mm)))
+
+    @property
+    def builtin_stop_depth_mm(self) -> Optional[float]:
+        """BSR ``BSP!0x140973ae0`` built-in drill-stop depth: ``max(L, L + stop_h - (sleeve_h + lip_h))``."""
+        if self.drill_stop_height_mm is None or self.drill_tip_length_mm is None:
+            return None
+        l_dec = _dec(self.total_drilling_depth_mm) + _dec(self.drill_tip_length_mm)
+        h_dec = _dec(self.sleeve_height_mm) + _dec(self.lip_height_mm)
+        l_ds = l_dec + _dec(self.drill_stop_height_mm) - h_dec
+        return _norm_zero(float(max(l_dec, l_ds)))
+
+    @property
+    def required_drill_length_mm(self) -> float:
+        """Required working drill length: uses tip/stop-inclusive depth when known, else nominal stop depth."""
+        builtin = self.builtin_stop_depth_mm
+        if builtin is not None:
+            return builtin
+        with_tip = self.total_depth_with_tip_mm
+        if with_tip is not None:
+            return with_tip
+        return self.total_drilling_depth_mm
+
+    @property
+    def drill_spare_mm(self) -> Optional[float]:
+        """``longest_drill_length_mm - required_drill_length_mm`` (negative = drill too short)."""
+        if self.longest_drill_length_mm is None:
+            return None
+        return _norm_zero(float(_dec(self.longest_drill_length_mm) - _dec(self.required_drill_length_mm)))
 
     def validate(self) -> None:
         try:
@@ -529,8 +649,21 @@ class SurgicalImplantRow:
         _require_finite_float(self.diameter_mm, "diameter_mm", strictly_positive=True, max_value=20.0)
         length = _require_finite_float(self.length_mm, "length_mm", strictly_positive=True, max_value=80.0)
         offset = _require_finite_float(self.sleeve_offset_mm, "sleeve_offset_mm", min_value=0.0, max_value=40.0)
-        if not math.isfinite(length + offset) or (length + offset) <= 0.0:
+        sleeve_h = _require_finite_float(self.sleeve_height_mm, "sleeve_height_mm", min_value=0.0, max_value=40.0)
+        lip_h = _require_finite_float(self.lip_height_mm, "lip_height_mm", min_value=0.0, max_value=20.0)
+        key_h = _require_finite_float(self.key_height_mm, "key_height_mm", min_value=0.0, max_value=30.0)
+        if not math.isfinite(length + offset + sleeve_h + lip_h + key_h) or (length + offset + sleeve_h + lip_h + key_h) <= 0.0:
             raise SurgicalCardError("total_drilling_depth_mm: NON_FINITE_NUMBER")
+        if self.drill_tip_length_mm is not None:
+            _require_finite_float(self.drill_tip_length_mm, "drill_tip_length_mm", min_value=0.0, max_value=20.0)
+        if self.drill_stop_height_mm is not None:
+            _require_finite_float(self.drill_stop_height_mm, "drill_stop_height_mm", min_value=0.0, max_value=40.0)
+        if self.longest_drill_length_mm is not None:
+            _require_finite_float(self.longest_drill_length_mm, "longest_drill_length_mm", strictly_positive=True, max_value=120.0)
+        if self.abutment_height_mm is not None:
+            _require_finite_float(self.abutment_height_mm, "abutment_height_mm", min_value=0.0, max_value=40.0)
+        if self.insertion_torque_ncm is not None:
+            _require_finite_float(self.insertion_torque_ncm, "insertion_torque_ncm", strictly_positive=True, max_value=150.0)
         _require_clean_text(self.sleeve_ref, "sleeve_ref", allow_empty=True, max_len=128)
         _require_finite_float(self.mua_angle_deg, "mua_angle_deg", min_value=0.0, max_value=60.0)
         _require_clean_text(self.abutment_ref, "abutment_ref", allow_empty=True, max_len=128)
@@ -582,6 +715,8 @@ class QcSummaryItem:
             _require_finite_float(self.measured_mm, "measured_mm", min_value=-1000.0, max_value=1000.0)
         if self.threshold_mm is not None:
             _require_finite_float(self.threshold_mm, "threshold_mm", min_value=-1000.0, max_value=1000.0)
+        if self.status == "PASS" and self.measured_mm is None and self.threshold_mm is not None:
+            raise SurgicalCardError("qc_item: UNMEASURED_CANNOT_PASS")
         _require_clean_text(self.unit, "unit", allow_empty=True, max_len=24)
         if self.site_fdi is not None:
             _require_fdi(self.site_fdi, "site_fdi")
@@ -651,9 +786,20 @@ class SurgicalCardInput:
             seen_fdi.add(imp.site_fdi)
             seen_ids.add(imp.implant_id)
 
+        seen_step_keys: set[Tuple[Optional[int], int]] = set()
+        for imp in implants:
+            for step in imp.drill_steps:
+                seen_step_keys.add((imp.site_fdi, step.step_index))
+
         steps = _coerce_strict_tuple(self.drill_steps, "drill_steps", DrillStepRow)
         for step in steps:
             step.validate()
+            if step.site_fdi is not None and step.site_fdi not in seen_fdi:
+                raise SurgicalCardError("drill_steps: UNPLANNED_DRILL_SITE_FDI")
+            key = (step.site_fdi, step.step_index)
+            if key in seen_step_keys:
+                raise SurgicalCardError("drill_steps: DUPLICATE_DRILL_STEP")
+            seen_step_keys.add(key)
 
         qc_items = _coerce_strict_tuple(self.qc_items, "qc_items", QcSummaryItem)
         seen_qc: set[str] = set()
@@ -687,6 +833,33 @@ class SurgicalCardInput:
             max_len=1000,
             check_approval_review_status=self.review_status,
         )
+
+        # Defense-in-depth: forbid approval/ready-for-surgery claims in ALL user text fields when unapproved.
+        if self.review_status != "approved":
+            _check_approval_text(self.kit_ref, "kit_ref", self.review_status)
+            _check_approval_text(self.guide_ref, "guide_ref", self.review_status)
+            _check_approval_text(self.arch_label, "arch_label", self.review_status)
+            for imp in implants:
+                _check_approval_text(imp.manufacturer, "manufacturer", self.review_status)
+                _check_approval_text(imp.catalog_ref, "catalog_ref", self.review_status)
+                _check_approval_text(imp.sleeve_ref, "sleeve_ref", self.review_status)
+                _check_approval_text(imp.abutment_ref, "abutment_ref", self.review_status)
+                _check_approval_text(imp.notes, "notes", self.review_status)
+                for step in imp.drill_steps:
+                    _check_approval_text(step.drill_ref, "drill_ref", self.review_status)
+                    _check_approval_text(step.role, "role", self.review_status)
+                    _check_approval_text(step.irrigation, "irrigation", self.review_status)
+                    _check_approval_text(step.notes, "notes", self.review_status)
+                    _check_approval_text(step.drill_shaft, "drill_shaft", self.review_status)
+            for step in steps:
+                _check_approval_text(step.drill_ref, "drill_ref", self.review_status)
+                _check_approval_text(step.role, "role", self.review_status)
+                _check_approval_text(step.irrigation, "irrigation", self.review_status)
+                _check_approval_text(step.notes, "notes", self.review_status)
+                _check_approval_text(step.drill_shaft, "drill_shaft", self.review_status)
+            for item in qc_items:
+                _check_approval_text(item.label, "label", self.review_status)
+                _check_approval_text(item.detail, "detail", self.review_status)
 
 
 _CARD_INPUT_FIELDS: FrozenSet[str] = frozenset(f.name for f in fields(SurgicalCardInput))
@@ -746,6 +919,39 @@ def _collect_all_drill_rows(card_input: SurgicalCardInput) -> List[Tuple[Optiona
     for step in card_input.drill_steps:
         rows.append((step.site_fdi, step))
     return rows
+
+
+def _collect_drill_safety_warnings(card_input: SurgicalCardInput) -> List[str]:
+    """Collect non-fatal BSR/OSS drill-safety warnings for prominent top-level display."""
+    warnings: List[str] = []
+    imp_by_fdi = {imp.site_fdi: imp for imp in card_input.implants}
+    for imp in card_input.implants:
+        spare = imp.drill_spare_mm
+        if spare is not None and _dec(spare) < Decimal("0"):
+            tip_note = "" if imp.drill_tip_length_mm is not None else " (chưa tính đoạn chóp mũi)"
+            warnings.append(
+                f"FDI {imp.site_fdi} ({imp.implant_id}): Mũi khoan dài nhất "
+                f"({_fmt_mm(imp.longest_drill_length_mm or 0.0)} mm) NGẮN HƠN độ sâu yêu cầu "
+                f"({_fmt_mm(imp.required_drill_length_mm)} mm), thiếu {_fmt_clearance_floor(spare)}{tip_note}."
+            )
+    for fdi_opt, step in _collect_all_drill_rows(card_input):
+        if fdi_opt is None:
+            continue
+        imp = imp_by_fdi.get(fdi_opt)
+        if imp is None:
+            continue
+        if _dec(step.drill_diameter_mm) > _dec(imp.diameter_mm) + _GRID_TOL:
+            warnings.append(
+                f"FDI {imp.site_fdi} bước {step.step_index} ({step.drill_ref}): Đường kính mũi khoan "
+                f"(Ø{_fmt_mm(step.drill_diameter_mm)} mm) LỚN HƠN đường kính implant (Ø{_fmt_mm(imp.diameter_mm)} mm)."
+            )
+        if _dec(step.stop_depth_mm) > _dec(imp.total_drilling_depth_mm) + _GRID_TOL:
+            warnings.append(
+                f"FDI {imp.site_fdi} bước {step.step_index} ({step.drill_ref}): Độ sâu cữ khoan "
+                f"({_fmt_mm(step.stop_depth_mm)} mm) SÂU HƠN tổng độ sâu kế hoạch "
+                f"({_fmt_mm(imp.total_drilling_depth_mm)} mm)."
+            )
+    return warnings
 
 
 # ---------------------------------------------------------------------------
@@ -833,10 +1039,22 @@ def render_fdi_arch_svg(card_input: SurgicalCardInput, *, standalone: bool = Tru
             f'<g data-fdi="{fdi}" data-planned="{"true" if planned else "false"}">'
         )
         if planned and imp is not None:
-            tip_text = (
-                f"FDI {fdi} · {imp.implant_id} · {imp.manufacturer} {imp.catalog_ref} · "
-                f"Ø{_fmt_mm(imp.diameter_mm)}×{_fmt_mm(imp.length_mm)} mm"
-            )
+            tip_parts = [
+                f"FDI {fdi}",
+                imp.implant_id,
+                f"{imp.manufacturer} {imp.catalog_ref}",
+                f"Ø{_fmt_mm(imp.diameter_mm)}×{_fmt_mm(imp.length_mm)} mm",
+                f"Tổng cữ: {_fmt_mm(imp.total_drilling_depth_mm)} mm",
+            ]
+            if imp.total_depth_with_tip_mm is not None:
+                tip_parts.append(f"Gồm chóp: {_fmt_mm(imp.total_depth_with_tip_mm)} mm")
+            if imp.longest_drill_length_mm is not None:
+                tip_parts.append(f"Mũi dài nhất: {_fmt_mm(imp.longest_drill_length_mm)} mm")
+            if imp.abutment_height_mm is not None:
+                tip_parts.append(f"Cao abutment: {_fmt_mm(imp.abutment_height_mm)} mm")
+            if imp.insertion_torque_ncm is not None:
+                tip_parts.append(f"Torque khai báo: {_fmt_mm(imp.insertion_torque_ncm)} Ncm")
+            tip_text = " · ".join(tip_parts)
             parts.append(f"<title>{_esc(tip_text)}</title>")
         parts.append(
             f'<rect x="{x0:.1f}" y="{y0:.1f}" width="{tooth_w:.1f}" height="{tooth_h:.1f}" '
@@ -868,7 +1086,16 @@ def render_fdi_arch_svg(card_input: SurgicalCardInput, *, standalone: bool = Tru
 
         if planned and imp is not None:
             dim_txt = f"Ø{_fmt_mm(imp.diameter_mm)}×{_fmt_mm(imp.length_mm)}"
-            dim_fs = "7.1" if len(dim_txt) >= 11 else ("7.6" if len(dim_txt) >= 10 else "8.2")
+            if len(dim_txt) >= 15:
+                dim_fs = "5.3"
+            elif len(dim_txt) >= 13:
+                dim_fs = "6.0"
+            elif len(dim_txt) >= 11:
+                dim_fs = "7.1"
+            elif len(dim_txt) >= 10:
+                dim_fs = "7.6"
+            else:
+                dim_fs = "8.2"
             badge_y = (y0 - 24.0) if is_upper else (y0 + tooth_h + 6.0)
             # Callout dimension pill
             parts.append(
@@ -883,7 +1110,12 @@ def render_fdi_arch_svg(card_input: SurgicalCardInput, *, standalone: bool = Tru
             )
             if imp.mua_angle_deg > 0.0:
                 mua_txt = f"MUA {_fmt_mm(imp.mua_angle_deg)}°"
-                mua_fs = "7.2" if len(mua_txt) >= 10 else "8.0"
+                if len(mua_txt) >= 13:
+                    mua_fs = "5.8"
+                elif len(mua_txt) >= 10:
+                    mua_fs = "7.2"
+                else:
+                    mua_fs = "8.0"
                 mua_y = (badge_y - 18.0) if is_upper else (badge_y + 19.5)
                 parts.append(
                     f'<rect x="{cx - 24.0:.1f}" y="{mua_y:.1f}" width="48" height="15" rx="4" '
@@ -978,7 +1210,14 @@ def render_drill_depth_svg(card_input: SurgicalCardInput, *, standalone: bool = 
 
     plot_x = 185.0
     plot_w = 575.0
-    max_total = max(imp.total_drilling_depth_mm for imp in card.implants)
+    max_total = max(
+        max(
+            imp.total_drilling_depth_mm,
+            imp.total_depth_with_tip_mm or 0.0,
+            imp.builtin_stop_depth_mm or 0.0,
+        )
+        for imp in card.implants
+    )
     scale_max_mm = max(20.0, float(math.ceil(max_total / 5.0) * 5))
     px_per_mm = plot_w / scale_max_mm
 
@@ -994,17 +1233,17 @@ def render_drill_depth_svg(card_input: SurgicalCardInput, *, standalone: bool = 
         f'<line x1="1" y1="37" x2="{width - 1}" y2="37" stroke="#cbd5e1" stroke-width="1"/>',
         '<text x="18" y="24" font-family="Arial, Helvetica, sans-serif" font-size="13" '
         'font-weight="700" fill="#0f172a">'
-        + _esc("BIỂU ĐỒ TỈ LỆ ĐỘ SÂU KHOAN (TỔNG CỮ = CHIỀU DÀI IMPLANT + OFFSET ỐNG DẪN)")
+        + _esc("BIỂU ĐỒ TỈ LỆ ĐỘ SÂU KHOAN (CHIỀU DÀI IMPLANT + OFFSET + ỐNG/LIP + KEY + CHÓP)")
         + "</text>",
     ]
 
     # Calibrated vertical gridlines every 5 mm
-    tick_step = 5.0 if scale_max_mm <= 45.0 else 10.0
+    tick_step = 5.0 if scale_max_mm <= 45.0 else (10.0 if scale_max_mm <= 120.0 else 20.0)
     tick_vals = np.arange(0.0, scale_max_mm + 0.5 * tick_step, tick_step)
     axis_top = top_pad - 8
     axis_bot = top_pad + n_rows * row_h + 2
     for tv in tick_vals:
-        mm_val = float(tv)
+        mm_val = _norm_zero(float(tv))
         if mm_val > scale_max_mm + 1e-6:
             continue
         gx = plot_x + mm_val * px_per_mm
@@ -1020,28 +1259,56 @@ def render_drill_depth_svg(card_input: SurgicalCardInput, *, standalone: bool = 
             + "</text>"
         )
 
+    has_any_sleeve_lip = any((imp.sleeve_height_mm > 0.0 or imp.lip_height_mm > 0.0) for imp in card.implants)
+    has_any_key = any(imp.key_height_mm > 0.0 for imp in card.implants)
+    has_any_tip = any((imp.drill_tip_length_mm is not None and imp.drill_tip_length_mm > 0.0) for imp in card.implants)
+
     for idx, imp in enumerate(card.implants):
         y_top = top_pad + idx * row_h + 8.0
         bar_h = 24.0
-        sleeve_mm = float(imp.sleeve_offset_mm)
-        bone_mm = float(imp.length_mm)
-        total_mm = imp.total_drilling_depth_mm
+        sleeve_mm = _norm_zero(imp.sleeve_offset_mm)
+        sleeve_lip_mm = _norm_zero(float(_dec(imp.sleeve_height_mm) + _dec(imp.lip_height_mm)))
+        key_mm = _norm_zero(imp.key_height_mm)
+        bone_mm = _norm_zero(imp.length_mm)
+        total_mm = _norm_zero(imp.total_drilling_depth_mm)
+        tip_mm = _norm_zero(imp.drill_tip_length_mm) if imp.drill_tip_length_mm is not None else None
+        tip_total_mm = _norm_zero(imp.total_depth_with_tip_mm) if imp.total_depth_with_tip_mm is not None else None
 
         sleeve_w = sleeve_mm * px_per_mm
+        sleeve_lip_w = sleeve_lip_mm * px_per_mm
+        key_w = key_mm * px_per_mm
         bone_w = bone_mm * px_per_mm
         total_w = total_mm * px_per_mm
 
+        extra_attrs = (
+            f'data-sleeve-height-mm="{_norm_zero(imp.sleeve_height_mm):.3f}" '
+            f'data-lip-height-mm="{_norm_zero(imp.lip_height_mm):.3f}" '
+            f'data-key-height-mm="{key_mm:.3f}"'
+        )
+        if tip_total_mm is not None:
+            extra_attrs += f' data-tip-depth-mm="{tip_total_mm:.3f}"'
         parts.append(
             f'<g data-site-fdi="{imp.site_fdi}" '
             f'data-implant-length-mm="{bone_mm:.3f}" '
             f'data-sleeve-offset-mm="{sleeve_mm:.3f}" '
-            f'data-total-depth-mm="{total_mm:.3f}">'
+            f'data-total-depth-mm="{total_mm:.3f}" {extra_attrs}>'
         )
-        # Left site label
+        parts.append(
+            "<title>"
+            + _esc(
+                f"FDI {imp.site_fdi} · {imp.implant_id} · Xương {_fmt_mm(bone_mm)} + Offset {_fmt_mm(sleeve_mm)}"
+                + (f" + Ống/Lip {_fmt_mm(sleeve_lip_mm)}" if sleeve_lip_mm > 0.0 else "")
+                + (f" + Key {_fmt_mm(key_mm)}" if key_mm > 0.0 else "")
+                + f" = {_fmt_mm(total_mm)} mm"
+                + (f" (+ chóp {_fmt_mm(tip_mm)} = {_fmt_mm(tip_total_mm)} mm)" if tip_mm is not None and tip_total_mm is not None else "")
+            )
+            + "</title>"
+        )
+        # Left site label (truncated to keep clear of plot_x = 185)
         parts.append(
             f'<text x="18" y="{y_top + 11.0:.1f}" font-family="Arial, Helvetica, sans-serif" '
-            'font-size="11.5" font-weight="700" fill="#0f172a">'
-            + _esc(f"FDI {imp.site_fdi} · {imp.implant_id}")
+            'font-size="11.0" font-weight="700" fill="#0f172a">'
+            + _esc(f"FDI {imp.site_fdi} · {_truncate_label(imp.implant_id, 17)}")
             + "</text>"
         )
         parts.append(
@@ -1051,56 +1318,105 @@ def render_drill_depth_svg(card_input: SurgicalCardInput, *, standalone: bool = 
             + "</text>"
         )
 
-        # Segment 1: Sleeve / tissue height (coronal offset)
+        cursor_x = plot_x
+        # Segment 1: Sleeve offset (platform -> bottom, or combined when sleeve_h/lip_h/key_h are 0)
         if sleeve_w > 0.0:
             parts.append(
-                f'<rect data-segment="sleeve_offset" x="{plot_x:.2f}" y="{y_top:.2f}" '
+                f'<rect data-segment="sleeve_offset" x="{cursor_x:.2f}" y="{y_top:.2f}" '
                 f'width="{sleeve_w:.2f}" height="{bar_h:.2f}" rx="3" '
                 'fill="#f59e0b" fill-opacity="0.82" stroke="#b45309" stroke-width="1"/>'
             )
             if sleeve_w >= 40.0:
                 parts.append(
-                    f'<text x="{plot_x + sleeve_w / 2.0:.2f}" y="{y_top + 15.5:.2f}" '
+                    f'<text x="{cursor_x + sleeve_w / 2.0:.2f}" y="{y_top + 15.5:.2f}" '
                     'text-anchor="middle" font-family="Arial, Helvetica, sans-serif" '
                     'font-size="9.5" font-weight="700" fill="#451a03">'
                     + _esc(f"+{_fmt_mm(sleeve_mm)}")
                     + "</text>"
                 )
+            cursor_x += sleeve_w
+
+        # Segment 1b: Sleeve cylinder + lip flange height (when explicitly decomposed)
+        if sleeve_lip_w > 0.0:
+            parts.append(
+                f'<rect data-segment="sleeve_lip_height" x="{cursor_x:.2f}" y="{y_top:.2f}" '
+                f'width="{sleeve_lip_w:.2f}" height="{bar_h:.2f}" rx="3" '
+                'fill="#d97706" fill-opacity="0.88" stroke="#92400e" stroke-width="1"/>'
+            )
+            if sleeve_lip_w >= 38.0:
+                parts.append(
+                    f'<text x="{cursor_x + sleeve_lip_w / 2.0:.2f}" y="{y_top + 15.5:.2f}" '
+                    'text-anchor="middle" font-family="Arial, Helvetica, sans-serif" '
+                    'font-size="9.0" font-weight="700" fill="#ffffff">'
+                    + _esc(f"+{_fmt_mm(sleeve_lip_mm)}")
+                    + "</text>"
+                )
+            cursor_x += sleeve_lip_w
+
+        # Segment 1c: Drill-key / spoon height (when supplied)
+        if key_w > 0.0:
+            parts.append(
+                f'<rect data-segment="key_height" x="{cursor_x:.2f}" y="{y_top:.2f}" '
+                f'width="{key_w:.2f}" height="{bar_h:.2f}" rx="3" '
+                'fill="#7c3aed" fill-opacity="0.82" stroke="#5b21b6" stroke-width="1"/>'
+            )
+            if key_w >= 36.0:
+                parts.append(
+                    f'<text x="{cursor_x + key_w / 2.0:.2f}" y="{y_top + 15.5:.2f}" '
+                    'text-anchor="middle" font-family="Arial, Helvetica, sans-serif" '
+                    'font-size="9.0" font-weight="700" fill="#ffffff">'
+                    + _esc(f"+{_fmt_mm(key_mm)}")
+                    + "</text>"
+                )
+            cursor_x += key_w
 
         # Segment 2: Bone osteotomy depth (implant length)
-        bone_x = plot_x + sleeve_w
         parts.append(
-            f'<rect data-segment="bone_osteotomy" x="{bone_x:.2f}" y="{y_top:.2f}" '
+            f'<rect data-segment="bone_osteotomy" x="{cursor_x:.2f}" y="{y_top:.2f}" '
             f'width="{bone_w:.2f}" height="{bar_h:.2f}" rx="3" '
             'fill="#0f766e" stroke="#134e4a" stroke-width="1"/>'
         )
         if bone_w >= 48.0:
             parts.append(
-                f'<text x="{bone_x + bone_w / 2.0:.2f}" y="{y_top + 15.5:.2f}" '
+                f'<text x="{cursor_x + bone_w / 2.0:.2f}" y="{y_top + 15.5:.2f}" '
                 'text-anchor="middle" font-family="Arial, Helvetica, sans-serif" '
                 'font-size="10" font-weight="700" fill="#ffffff">'
                 + _esc(f"{_fmt_mm(bone_mm)} mm")
                 + "</text>"
             )
 
-        # Stop-depth marker cap at end of bar
+        # Stop-depth marker cap at nominal stop end
         end_x = plot_x + total_w
         parts.append(
             f'<line x1="{end_x:.2f}" y1="{y_top - 3.0:.2f}" x2="{end_x:.2f}" y2="{y_top + bar_h + 3.0:.2f}" '
             'stroke="#0f172a" stroke-width="2.2"/>'
         )
 
+        # Optional segment 3: apical drill tip overshoot past implant apex
+        if tip_mm is not None and tip_mm > 0.0:
+            tip_w = tip_mm * px_per_mm
+            parts.append(
+                f'<rect data-segment="drill_tip" x="{end_x:.2f}" y="{y_top + 3.0:.2f}" '
+                f'width="{tip_w:.2f}" height="{bar_h - 6.0:.2f}" rx="2" '
+                'fill="#dc2626" fill-opacity="0.35" stroke="#dc2626" stroke-width="1" stroke-dasharray="3 2"/>'
+            )
+
         # Right-side exact total readout
+        ref_stack_mm = _norm_zero(imp.reference_to_platform_mm)
+        sub_txt = (
+            f"(Xương {_fmt_mm(bone_mm)} + Cữ {_fmt_mm(ref_stack_mm)}"
+            + (f" + Chóp {_fmt_mm(tip_mm)})" if tip_mm is not None else ")")
+        )
         parts.append(
             f'<text x="{plot_x + plot_w + 14.0:.1f}" y="{y_top + 11.5:.1f}" '
-            'font-family="Arial, Helvetica, sans-serif" font-size="11.5" font-weight="700" fill="#0f172a">'
+            'font-family="Arial, Helvetica, sans-serif" font-size="11.0" font-weight="700" fill="#0f172a">'
             + _esc(f"Tổng: {_fmt_mm(total_mm)} mm")
             + "</text>"
         )
         parts.append(
             f'<text x="{plot_x + plot_w + 14.0:.1f}" y="{y_top + 24.0:.1f}" '
-            'font-family="Arial, Helvetica, sans-serif" font-size="9.5" fill="#475569">'
-            + _esc(f"(Xương {_fmt_mm(bone_mm)} + Ống {_fmt_mm(sleeve_mm)})")
+            'font-family="Arial, Helvetica, sans-serif" font-size="9.0" fill="#475569">'
+            + _esc(sub_txt)
             + "</text>"
         )
         parts.append("</g>")
@@ -1110,20 +1426,50 @@ def render_drill_depth_svg(card_input: SurgicalCardInput, *, standalone: bool = 
     parts.extend(
         [
             f'<line x1="18" y1="{leg_y - 16}" x2="{width - 18}" y2="{leg_y - 16}" stroke="#e2e8f0" stroke-width="1"/>',
-            f'<rect x="20" y="{leg_y - 6}" width="14" height="12" rx="2" fill="#f59e0b" fill-opacity="0.82" stroke="#b45309"/>',
-            f'<text x="40" y="{leg_y + 4}" font-family="Arial, Helvetica, sans-serif" font-size="10.5" fill="#334155">'
-            + _esc("Chiều cao ống dẫn / mô mềm (sleeve offset)")
+            f'<rect x="20" y="{leg_y - 6}" width="12" height="12" rx="2" fill="#f59e0b" fill-opacity="0.82" stroke="#b45309"/>',
+            f'<text x="36" y="{leg_y + 4}" font-family="Arial, Helvetica, sans-serif" font-size="10.0" fill="#334155">'
+            + _esc("Offset ống dẫn")
             + "</text>",
-            f'<rect x="330" y="{leg_y - 6}" width="14" height="12" rx="2" fill="#0f766e" stroke="#134e4a"/>',
-            f'<text x="350" y="{leg_y + 4}" font-family="Arial, Helvetica, sans-serif" font-size="10.5" fill="#334155">'
-            + _esc("Độ sâu tạo lỗ xương / chiều dài implant")
+            f'<rect x="132" y="{leg_y - 6}" width="12" height="12" rx="2" fill="#0f766e" stroke="#134e4a"/>',
+            f'<text x="148" y="{leg_y + 4}" font-family="Arial, Helvetica, sans-serif" font-size="10.0" fill="#334155">'
+            + _esc("Dài implant (xương)")
             + "</text>",
-            f'<line x1="640" y1="{leg_y - 7}" x2="640" y2="{leg_y + 7}" stroke="#0f172a" stroke-width="2.2"/>',
-            f'<text x="650" y="{leg_y + 4}" font-family="Arial, Helvetica, sans-serif" font-size="10.5" fill="#0f172a">'
-            + _esc("Mốc dừng cữ khoan tổng (mm)")
+            f'<line x1="274" y1="{leg_y - 7}" x2="274" y2="{leg_y + 7}" stroke="#0f172a" stroke-width="2.2"/>',
+            f'<text x="284" y="{leg_y + 4}" font-family="Arial, Helvetica, sans-serif" font-size="10.0" fill="#0f172a">'
+            + _esc("Mốc dừng cữ khoan (mm)")
             + "</text>",
         ]
     )
+    leg_x = 435
+    if has_any_sleeve_lip:
+        parts.append(
+            f'<rect x="{leg_x}" y="{leg_y - 6}" width="12" height="12" rx="2" fill="#d97706" fill-opacity="0.88" stroke="#92400e"/>'
+        )
+        parts.append(
+            f'<text x="{leg_x + 16}" y="{leg_y + 4}" font-family="Arial, Helvetica, sans-serif" font-size="10.0" fill="#334155">'
+            + _esc("Cao ống + lip")
+            + "</text>"
+        )
+        leg_x += 110
+    if has_any_key:
+        parts.append(
+            f'<rect x="{leg_x}" y="{leg_y - 6}" width="12" height="12" rx="2" fill="#7c3aed" fill-opacity="0.82" stroke="#5b21b6"/>'
+        )
+        parts.append(
+            f'<text x="{leg_x + 16}" y="{leg_y + 4}" font-family="Arial, Helvetica, sans-serif" font-size="10.0" fill="#334155">'
+            + _esc("Cao drill-key")
+            + "</text>"
+        )
+        leg_x += 108
+    if has_any_tip:
+        parts.append(
+            f'<rect x="{leg_x}" y="{leg_y - 4}" width="14" height="8" rx="1" fill="#dc2626" fill-opacity="0.35" stroke="#dc2626" stroke-dasharray="3 2"/>'
+        )
+        parts.append(
+            f'<text x="{leg_x + 18}" y="{leg_y + 4}" font-family="Arial, Helvetica, sans-serif" font-size="10.0" fill="#991b1b">'
+            + _esc("Đoạn chóp mũi (vượt chóp)")
+            + "</text>"
+        )
 
     if card.requires_demo_watermark:
         parts.append(
@@ -1387,7 +1733,11 @@ def render_surgical_card_html(card_input: SurgicalCardInput) -> str:
     review_map = {
         "draft_ai": "Bản nháp AI (chưa bác sĩ duyệt)",
         "reviewed": "Đã rà soát sơ bộ (chưa ký duyệt)",
-        "approved": "Đã được bác sĩ phê duyệt",
+        "approved": (
+            "Đã duyệt nghiên cứu / demo (KHÔNG dùng điều trị bệnh nhân)"
+            if card.requires_demo_watermark
+            else "Đã được bác sĩ phê duyệt"
+        ),
     }
     review_text = review_map[card.review_status]
 
@@ -1397,6 +1747,22 @@ def render_surgical_card_html(card_input: SurgicalCardInput) -> str:
         watermark_html = (
             f'<div class="watermark-overlay" aria-hidden="true">{wm_esc}</div>\n'
             f'<div class="watermark-banner" role="alert">{wm_esc}</div>\n'
+        )
+
+    drill_safety_warnings = _collect_drill_safety_warnings(card)
+    qc_block_count = sum(1 for item in card.qc_items if item.status == "BLOCK")
+    alert_lines: List[str] = []
+    if qc_block_count > 0:
+        alert_lines.append(
+            f"CÓ {qc_block_count} HẠNG MỤC KIỂM SOÁT AN TOÀN BỊ CHẶN (BLOCK) — KHÔNG TIẾN HÀNH PHẪU THUẬT KHI CHƯA XỬ LÝ."
+        )
+    alert_lines.extend(drill_safety_warnings)
+    safety_banner_html = ""
+    if alert_lines:
+        safety_banner_html = (
+            '<div class="watermark-banner" role="alert">'
+            + "<br/>".join(_esc(line) for line in alert_lines)
+            + "</div>\n"
         )
 
     # 1. Implant summary table rows
@@ -1409,7 +1775,46 @@ def render_surgical_card_html(card_input: SurgicalCardInput) -> str:
         )
         tilt_txt = f"{_fmt_mm(imp.axis_tilt_deg)}°" if imp.axis_tilt_deg is not None else "—"
         sleeve_abut_parts = [p for p in (imp.sleeve_ref, imp.abutment_ref) if p]
+        if imp.abutment_height_mm is not None:
+            sleeve_abut_parts.append(f"H_abut {_fmt_mm(imp.abutment_height_mm)} mm")
         sleeve_abut = " / ".join(sleeve_abut_parts) if sleeve_abut_parts else "—"
+        stack_parts = [f"Offset {_fmt_mm(imp.sleeve_offset_mm)}"]
+        if imp.sleeve_height_mm > 0.0:
+            stack_parts.append(f"Ống {_fmt_mm(imp.sleeve_height_mm)}")
+        if imp.lip_height_mm > 0.0:
+            stack_parts.append(f"Lip {_fmt_mm(imp.lip_height_mm)}")
+        if imp.key_height_mm > 0.0:
+            stack_parts.append(f"Key {_fmt_mm(imp.key_height_mm)}")
+        stack_cell = _esc(" + ".join(stack_parts) + " mm")
+
+        depth_extra_parts: List[str] = []
+        if imp.total_depth_with_tip_mm is not None:
+            depth_extra_parts.append(f"Gồm chóp: {_fmt_mm(imp.total_depth_with_tip_mm)} mm")
+        if imp.builtin_stop_depth_mm is not None:
+            depth_extra_parts.append(f"Cữ tích hợp: {_fmt_mm(imp.builtin_stop_depth_mm)} mm")
+        if imp.longest_drill_length_mm is not None:
+            spare = imp.drill_spare_mm
+            spare_lbl = _fmt_clearance_floor(spare)
+            if spare is not None and _dec(spare) < Decimal("0"):
+                spare_lbl += " (ÂM: mũi ngắn hơn độ sâu)"
+            elif imp.drill_tip_length_mm is None:
+                spare_lbl += " (chưa tính chóp)"
+            depth_extra_parts.append(f"Mũi dài nhất: {_fmt_mm(imp.longest_drill_length_mm)} mm · Dư: {spare_lbl}")
+        depth_extra_html = (
+            "<br/><small>" + _esc(" | ".join(depth_extra_parts)) + "</small>"
+            if depth_extra_parts
+            else ""
+        )
+
+        extra_note_parts: List[str] = []
+        if imp.insertion_torque_ncm is not None:
+            extra_note_parts.append(
+                f"Lực siết khai báo: {_fmt_mm(imp.insertion_torque_ncm)} Ncm (không suy từ CBCT)"
+            )
+        if imp.notes:
+            extra_note_parts.append(imp.notes)
+        note_cell = _esc(" · ".join(extra_note_parts)) if extra_note_parts else "—"
+
         imp_rows_html.append(
             "<tr>"
             f'<td class="center"><strong>{imp.site_fdi}</strong></td>'
@@ -1417,16 +1822,20 @@ def render_surgical_card_html(card_input: SurgicalCardInput) -> str:
             f"<td>{_esc(imp.manufacturer)}<br/><small>{_esc(imp.catalog_ref)}</small></td>"
             f'<td class="num">Ø{_esc(_fmt_mm(imp.diameter_mm))} × {_esc(_fmt_mm(imp.length_mm))}</td>'
             f'<td class="center">{mua_cell}</td>'
-            f'<td class="num">{_esc(_fmt_mm(imp.sleeve_offset_mm))} mm</td>'
-            f'<td class="num"><strong>{_esc(_fmt_mm(imp.total_drilling_depth_mm))} mm</strong></td>'
+            f'<td class="num">{stack_cell}</td>'
+            f'<td class="num"><strong>{_esc(_fmt_mm(imp.total_drilling_depth_mm))} mm</strong>{depth_extra_html}</td>'
             f'<td class="num">{_esc(tilt_txt)}</td>'
             f"<td>{_esc(sleeve_abut)}</td>"
-            f"<td>{_esc(imp.notes) if imp.notes else '—'}</td>"
+            f"<td>{note_cell}</td>"
             "</tr>"
         )
 
     # 2. Drill protocol table rows
     all_drill_rows = _collect_all_drill_rows(card)
+    missing_tip_warning = any(
+        imp.drill_tip_length_mm is None and all(s.tip_depth_mm is None for s in imp.drill_steps)
+        for imp in card.implants
+    )
     if all_drill_rows:
         drill_rows_html: List[str] = []
         for fdi_opt, step in all_drill_rows:
@@ -1437,13 +1846,18 @@ def render_surgical_card_html(card_input: SurgicalCardInput) -> str:
                 else UNMEASURED_TEXT
             )
             rpm_txt = f"{step.rpm_max} RPM" if step.rpm_max is not None else "Theo hãng"
+            if step.torque_ncm is not None:
+                rpm_txt += f" · {_fmt_mm(step.torque_ncm)} Ncm"
+            ref_html = _esc(step.drill_ref)
+            if step.drill_shaft:
+                ref_html += f"<br/><small>Trục: {_esc(step.drill_shaft)}</small>"
             note_parts = [p for p in (step.irrigation, step.notes) if p]
             note_txt = " · ".join(note_parts) if note_parts else "—"
             drill_rows_html.append(
                 "<tr>"
                 f'<td class="center"><strong>{_esc(fdi_txt)}</strong></td>'
                 f'<td class="center">{step.step_index}</td>'
-                f"<td>{_esc(step.drill_ref)}</td>"
+                f"<td>{ref_html}</td>"
                 f"<td>{_esc(step.role)}</td>"
                 f'<td class="num">Ø{_esc(_fmt_mm(step.drill_diameter_mm))}</td>'
                 f'<td class="num">{_esc(_fmt_mm(step.working_length_mm))} mm</td>'
@@ -1454,22 +1868,34 @@ def render_surgical_card_html(card_input: SurgicalCardInput) -> str:
                 f"<td>{_esc(note_txt)}</td>"
                 "</tr>"
             )
+        tip_notice_html = ""
+        if missing_tip_warning:
+            tip_notice_html = (
+                '<div class="notice-box" style="margin-top:6px">'
+                + _esc(
+                    "Lưu ý chóp mũi khoan: Chưa có chiều dài đầu chóp (drill tip) cho một hoặc nhiều vị trí; "
+                    "mũi khoan luôn vượt quá chóp implant nên bác sĩ phải cộng phần vượt chóp theo catalogue hãng "
+                    "và đối chiếu khoảng cách tới ống thần kinh / đáy xoang trên CBCT."
+                )
+                + "</div>"
+            )
         drill_section_body = (
             "<table><thead><tr>"
             '<th class="center">FDI</th>'
             '<th class="center">Bước</th>'
-            "<th>Mã mũi khoan</th>"
+            "<th>Mã mũi / Trục</th>"
             "<th>Vai trò</th>"
             '<th class="num">Ø (mm)</th>'
             '<th class="num">Dài làm việc</th>'
             '<th class="num">Độ sâu cữ</th>'
             '<th class="num">Sâu tới chóp</th>'
             '<th class="num">Cao cữ</th>'
-            '<th class="num">Tốc độ</th>'
+            '<th class="num">Tốc độ / Lực siết*</th>'
             "<th>Tưới rửa / Ghi chú</th>"
             "</tr></thead><tbody>"
             + "\n".join(drill_rows_html)
             + "</tbody></table>"
+            + tip_notice_html
         )
     else:
         drill_section_body = (
@@ -1565,6 +1991,7 @@ def render_surgical_card_html(card_input: SurgicalCardInput) -> str:
         "<body>\n"
         '<div class="sheet">\n'
         f"{watermark_html}"
+        f"{safety_banner_html}"
         '<header class="header">\n'
         f"<h1>{_esc(SURGICAL_CARD_HEADER_TITLE)}</h1>\n"
         '<div class="meta-grid">\n'
@@ -1635,8 +2062,9 @@ def render_surgical_card_html(card_input: SurgicalCardInput) -> str:
         '<footer class="footer-note">'
         + _esc(
             "Tài liệu hỗ trợ lập kế hoạch DIBIX Studio · Không chứa thông tin định danh cá nhân (0-PHI) "
-            "và không suy diễn mật độ xương định lượng từ giá trị xám CBCT (0-F06). Khoảng cách an toàn "
-            "được cắt xuống theo hướng bảo thủ; quyết định điều trị thuộc về bác sĩ phẫu thuật."
+            "và không suy diễn mật độ xương định lượng, lực siết (torque/Ncm) hay ISQ từ giá trị xám CBCT (0-F06). "
+            "*Tốc độ RPM / lực siết (nếu hiển thị) chỉ lấy từ khuyến cáo hãng hoặc số đo trong mổ do bác sĩ khai báo. "
+            "Khoảng cách an toàn được cắt xuống theo hướng bảo thủ; quyết định điều trị thuộc về bác sĩ phẫu thuật."
         )
         + "</footer>\n"
         "</div>\n"
@@ -1699,6 +2127,24 @@ def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _fsync_directory_best_effort(dest_dir: Path) -> None:
+    """Best-effort POSIX directory fsync for crash durability (unsupported on Windows/some FS)."""
+    if sys.platform == "win32" or not hasattr(os, "O_DIRECTORY"):
+        return
+    dir_fd = -1
+    try:
+        dir_fd = os.open(os.fspath(dest_dir), os.O_RDONLY | os.O_DIRECTORY)
+        os.fsync(dir_fd)
+    except OSError:
+        return
+    finally:
+        if dir_fd >= 0:
+            try:
+                os.close(dir_fd)
+            except OSError as close_exc:
+                _ = close_exc
+
+
 def _write_files_atomic(dest_dir: Path, payloads: Dict[str, bytes]) -> Dict[str, Path]:
     if _is_symlink_or_reparse(dest_dir) or _has_symlink_or_reparse_in_chain(dest_dir):
         raise SurgicalCardError("out_dir: SYMLINK_OR_REPARSE_POINT_REJECTED")
@@ -1706,22 +2152,54 @@ def _write_files_atomic(dest_dir: Path, payloads: Dict[str, bytes]) -> Dict[str,
         raise SurgicalCardError("out_dir: NOT_A_DIRECTORY")
 
     targets = {name: dest_dir / name for name in payloads}
-    for tgt in targets.values():
+    existing_regular: Dict[str, bool] = {}
+    for name, tgt in targets.items():
         if _is_symlink_or_reparse(tgt):
             raise SurgicalCardError("out_dir: TARGET_SYMLINK_OR_REPARSE_POINT_REJECTED")
-        if tgt.exists() and tgt.is_dir():
+        try:
+            st = os.lstat(tgt)
+        except FileNotFoundError:
+            existing_regular[name] = False
+            continue
+        except OSError:
+            raise SurgicalCardError("out_dir: TARGET_STAT_FAILED") from None
+        if stat.S_ISDIR(st.st_mode):
             raise SurgicalCardError("out_dir: TARGET_IS_DIRECTORY")
+        if not stat.S_ISREG(st.st_mode):
+            raise SurgicalCardError("out_dir: TARGET_NOT_REGULAR_FILE")
+        existing_regular[name] = True
 
     dest_dir.mkdir(parents=True, exist_ok=True)
     if _is_symlink_or_reparse(dest_dir) or _has_symlink_or_reparse_in_chain(dest_dir):
         raise SurgicalCardError("out_dir: SYMLINK_OR_REPARSE_POINT_REJECTED")
 
     staged: Dict[str, Path] = {}
+    backups: Dict[str, Path] = {}
+    replaced: List[str] = []
     try:
         for name, data in payloads.items():
             tgt = targets[name]
-            if _is_symlink_or_reparse(tgt) or (tgt.exists() and tgt.is_dir()):
+            if _is_symlink_or_reparse(tgt):
                 raise SurgicalCardError("out_dir: TARGET_SYMLINK_OR_REPARSE_POINT_REJECTED")
+            if tgt.exists():
+                try:
+                    st = os.lstat(tgt)
+                except OSError:
+                    raise SurgicalCardError("out_dir: TARGET_STAT_FAILED") from None
+                if stat.S_ISDIR(st.st_mode):
+                    raise SurgicalCardError("out_dir: TARGET_IS_DIRECTORY")
+                if not stat.S_ISREG(st.st_mode):
+                    raise SurgicalCardError("out_dir: TARGET_NOT_REGULAR_FILE")
+                if existing_regular.get(name):
+                    bak_fd, bak_str = tempfile.mkstemp(
+                        prefix=f".{name}.", suffix=".bak", dir=os.fspath(dest_dir)
+                    )
+                    bak_path = Path(bak_str)
+                    backups[name] = bak_path
+                    with os.fdopen(bak_fd, "wb") as bfh, open(tgt, "rb") as orig_fh:
+                        bfh.write(orig_fh.read())
+                        bfh.flush()
+                        os.fsync(bfh.fileno())
             fd, tmp_str = tempfile.mkstemp(prefix=f".{name}.", suffix=".tmp", dir=os.fspath(dest_dir))
             tmp_path = Path(tmp_str)
             staged[name] = tmp_path
@@ -1732,14 +2210,43 @@ def _write_files_atomic(dest_dir: Path, payloads: Dict[str, bytes]) -> Dict[str,
 
         for name, tmp_path in list(staged.items()):
             tgt = targets[name]
-            if _is_symlink_or_reparse(tgt) or (tgt.exists() and tgt.is_dir()):
+            if _is_symlink_or_reparse(tgt):
                 raise SurgicalCardError("out_dir: TARGET_SYMLINK_OR_REPARSE_POINT_REJECTED")
+            if tgt.exists():
+                try:
+                    st = os.lstat(tgt)
+                except OSError:
+                    raise SurgicalCardError("out_dir: TARGET_STAT_FAILED") from None
+                if stat.S_ISDIR(st.st_mode):
+                    raise SurgicalCardError("out_dir: TARGET_IS_DIRECTORY")
+                if not stat.S_ISREG(st.st_mode):
+                    raise SurgicalCardError("out_dir: TARGET_NOT_REGULAR_FILE")
             atomic_replace_with_retry(tmp_path, tgt)
             del staged[name]
+            replaced.append(name)
+        _fsync_directory_best_effort(dest_dir)
+    except Exception:
+        for done_name in reversed(replaced):
+            tgt = targets[done_name]
+            bak_path = backups.get(done_name)
+            try:
+                if bak_path is not None and bak_path.exists():
+                    atomic_replace_with_retry(bak_path, tgt)
+                    del backups[done_name]
+                elif not existing_regular.get(done_name):
+                    tgt.unlink()
+            except OSError:
+                continue
+        raise
     finally:
         for tmp_path in staged.values():
             try:
                 tmp_path.unlink()
+            except OSError:
+                continue
+        for bak_path in backups.values():
+            try:
+                bak_path.unlink()
             except OSError:
                 continue
 
@@ -1753,14 +2260,19 @@ def export_surgical_card(
     """Atomically export ``surgical_drill_card.html``, ``fdi_arch_map.svg``, and ``surgical_card_manifest.json``.
 
     Rejects symlinks and Windows NTFS reparse points on ``out_dir``, its parent chain, and any
-    pre-existing target files, writes all files atomically via ``ivn.atomic_io``, and returns
+    pre-existing target files, rejects special non-regular targets (FIFO/device/socket), writes
+    all files atomically via ``ivn.atomic_io`` with rollback on mid-replace failure, and returns
     exact SHA-256 digests for all three exported artifacts.
     """
     card = _require_card_input(card_input)
     if not isinstance(out_dir, (str, os.PathLike)):
         raise SurgicalCardError("out_dir: INVALID_OUT_DIR_TYPE")
     raw_dir = os.fspath(out_dir)
-    if type(raw_dir) is not str or not raw_dir.strip() or "\x00" in raw_dir:
+    if (
+        type(raw_dir) is not str
+        or not raw_dir.strip()
+        or _has_forbidden_chars(raw_dir, allow_newlines=False)
+    ):
         raise SurgicalCardError("out_dir: INVALID_OUT_DIR_PATH")
     dest_dir = Path(raw_dir)
 
@@ -1778,6 +2290,8 @@ def export_surgical_card(
     qc_summary = {"PASS": 0, "WARN": 0, "BLOCK": 0}
     for item in card.qc_items:
         qc_summary[item.status] += 1
+    drill_rows = _collect_all_drill_rows(card)
+    drill_warnings = _collect_drill_safety_warnings(card)
 
     manifest_core: Dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
@@ -1791,6 +2305,10 @@ def export_surgical_card(
         "implant_count": len(card.implants),
         "fdi_sites": [imp.site_fdi for imp in card.implants],
         "qc_summary": qc_summary,
+        "has_block_qc": qc_summary["BLOCK"] > 0,
+        "drill_step_count": len(drill_rows),
+        "has_missing_drill_protocol": len(drill_rows) == 0,
+        "has_drill_safety_warning": bool(drill_warnings),
     }
     # Defense-in-depth zero-PHI/F06 check on manifest metadata before attaching raw SHA-256 digests
     try:
