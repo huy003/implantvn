@@ -1234,7 +1234,9 @@ def test_p1_05_real_segmentation_rejects_duplicate_keys_and_nonfinite_json_const
     }
 
     def _run_with_files(files_map: dict[str, bytes]) -> dict[str, Any]:
-        with patch.object(Path, "is_file", return_value=True), patch.object(
+        with patch.object(rs.os.path, "lexists", lambda p: Path(p).name in files_map), patch.object(
+            rs, "_is_symlink_or_junction", return_value=False
+        ), patch.object(Path, "is_file", return_value=True), patch.object(
             Path, "read_bytes", lambda p: files_map[p.name]
         ), patch.object(Path, "read_text", lambda p, **kw: files_map[p.name].decode("utf-8")), patch(
             "builtins.open", lambda p, *a, **kw: io.BytesIO(files_map[Path(p).name])

@@ -127,6 +127,7 @@ def _build_macos(source: Path, output: Path, arch: str) -> Path:
         "-std=c++17",
         "-O3",
         "-DNDEBUG",
+        "-ffp-contract=off",
         "-fPIC",
         "-dynamiclib",
         "-fvisibility=hidden",
@@ -165,6 +166,7 @@ def _build_windows(source: Path, output: Path, arch: str) -> Path:
                 "/std:c++17",
                 "/permissive-",
                 "/O2",
+                "/fp:precise",
                 "/DNDEBUG",
                 "/MT",
                 "/EHsc",
@@ -187,7 +189,7 @@ def _build_windows(source: Path, output: Path, arch: str) -> Path:
             with tempfile.TemporaryDirectory(prefix="ivn_guide_vox_clang_msvc_") as tmp:
                 implib_path = Path(tmp) / "ivn_guide_vox.lib"
                 cmd = (
-                    [gxx, "-std=c++17", "-O3", "-DNDEBUG", "-shared"]
+                    [gxx, "-std=c++17", "-O3", "-DNDEBUG", "-ffp-contract=off", "-shared"]
                     + _STRICT_GNU_WARNINGS
                     + [str(source), "-o", str(output), f"-Wl,/IMPLIB:{implib_path}"]
                 )
@@ -199,6 +201,7 @@ def _build_windows(source: Path, output: Path, arch: str) -> Path:
                 "-std=c++17",
                 "-O3",
                 "-DNDEBUG",
+                "-ffp-contract=off",
                 "-shared",
                 "-pthread",
                 "-static",
@@ -239,6 +242,7 @@ def _build_linux(source: Path, output: Path, arch: str) -> Path:
             "-std=c++17",
             "-O3",
             "-DNDEBUG",
+            "-ffp-contract=off",
             "-fPIC",
             "-shared",
             "-fvisibility=hidden",
