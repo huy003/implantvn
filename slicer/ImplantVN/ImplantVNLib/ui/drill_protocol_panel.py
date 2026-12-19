@@ -69,6 +69,101 @@ COMPAT_TABLE_HEADERS: Tuple[str, ...] = (
     "Lý do / Cảnh báo",
 )
 
+DRILL_PROTOCOL_COMPACT_HEADERS: Dict[str, Tuple[str, str]] = {
+    "Bước": ("#", "Bước khoan trong trình tự"),
+    "Mã mũi": ("Mã", "Mã mũi khoan theo danh mục"),
+    "Loại": ("Loại", "Loại / vai trò mũi khoan"),
+    "Ø (mm)": ("Ø (mm)", "Đường kính mũi khoan (mm)"),
+    "Dài làm việc (mm)": ("Dài", "Chiều dài làm việc của mũi khoan (mm)"),
+    "Sâu danh định (mm)": ("Sâu", "Độ sâu khoan danh định qua ống dẫn (mm)"),
+    "Sâu tới chóp mũi (mm)": ("Chóp", "Độ sâu tới chóp mũi khoan (mm)"),
+    "Cao cữ (mm)": ("Cữ", "Chiều cao cữ dừng (mm)"),
+    "RPM": ("RPM", "Tốc độ vòng quay khuyến nghị (vòng/phút)"),
+}
+
+_DRILL_TABLE_MIN_HEIGHT_PX = 175
+_COMPAT_TABLE_MIN_HEIGHT_PX = 150
+_DRILL_TABLE_ROW_HEIGHT_PX = 26
+_DRILL_TABLE_MIN_SECTION_PX = 38
+
+
+def _compact_drill_header(header_text: str) -> Tuple[str, str]:
+    """Map verbose table headers to compact sidebar labels plus full Vietnamese tooltips."""
+    raw = str(header_text or "").strip()
+    mapped = DRILL_PROTOCOL_COMPACT_HEADERS.get(raw)
+    if mapped is not None:
+        return mapped
+    if raw.upper() == "RPM":
+        return DRILL_PROTOCOL_COMPACT_HEADERS["RPM"]
+    return (raw, raw)
+
+
+def _configure_table_for_sidebar(
+    table: Any,
+    qt_mod: Any,
+    *,
+    min_height: int,
+    stretch_last: bool = False,
+) -> None:
+    """Keep protocol tables readable (>=4 rows, unclipped headers) inside a 374px sidebar."""
+    if hasattr(table, "setMinimumHeight") and callable(table.setMinimumHeight):
+        table.setMinimumHeight(int(min_height))
+    qt_ns = getattr(qt_mod, "Qt", None)
+    if qt_ns is not None:
+        scroll_as_needed = getattr(qt_ns, "ScrollBarAsNeeded", None)
+        if scroll_as_needed is not None and hasattr(table, "setHorizontalScrollBarPolicy"):
+            table.setHorizontalScrollBarPolicy(scroll_as_needed)
+        elide_none = getattr(qt_ns, "ElideNone", None)
+        if elide_none is not None and hasattr(table, "setTextElideMode"):
+            table.setTextElideMode(elide_none)
+    abs_view = getattr(qt_mod, "QAbstractItemView", None)
+    scroll_px = getattr(abs_view, "ScrollPerPixel", None) if abs_view is not None else None
+    if scroll_px is not None and hasattr(table, "setHorizontalScrollMode"):
+        table.setHorizontalScrollMode(scroll_px)
+    if hasattr(table, "setWordWrap") and callable(table.setWordWrap):
+        table.setWordWrap(False)
+    if hasattr(table, "verticalHeader") and callable(table.verticalHeader):
+        vheader = table.verticalHeader()
+        if vheader is not None:
+            if hasattr(vheader, "hide") and callable(vheader.hide):
+                vheader.hide()
+            if hasattr(vheader, "setDefaultSectionSize") and callable(vheader.setDefaultSectionSize):
+                vheader.setDefaultSectionSize(_DRILL_TABLE_ROW_HEIGHT_PX)
+    if hasattr(table, "horizontalHeader") and callable(table.horizontalHeader):
+        header = table.horizontalHeader()
+        if header is not None:
+            if hasattr(header, "setStretchLastSection") and callable(header.setStretchLastSection):
+                header.setStretchLastSection(bool(stretch_last))
+            if hasattr(header, "setMinimumSectionSize") and callable(header.setMinimumSectionSize):
+                header.setMinimumSectionSize(_DRILL_TABLE_MIN_SECTION_PX)
+            if hasattr(header, "setDefaultAlignment") and qt_ns is not None:
+                align = getattr(qt_ns, "AlignCenter", None)
+                if align is not None:
+                    header.setDefaultAlignment(align)
+            hdr_view = getattr(qt_mod, "QHeaderView", None)
+            resize_contents = getattr(hdr_view, "ResizeToContents", None) if hdr_view is not None else None
+            if resize_contents is not None and hasattr(header, "setSectionResizeMode"):
+                header.setSectionResizeMode(resize_contents)
+
+
+def _apply_compact_drill_headers(table: Any, qt_mod: Any, raw_headers: Sequence[str]) -> Tuple[List[str], List[str]]:
+    """Apply compact Vietnamese labels and full descriptive tooltips to *table* headers."""
+    short_labels: List[str] = []
+    tooltips: List[str] = []
+    for raw in raw_headers:
+        short, tip = _compact_drill_header(raw)
+        short_labels.append(short)
+        tooltips.append(tip)
+    table.setColumnCount(len(short_labels))
+    table.setHorizontalHeaderLabels(short_labels)
+    if hasattr(table, "setHorizontalHeaderItem") and hasattr(qt_mod, "QTableWidgetItem"):
+        for col, (short, tip) in enumerate(zip(short_labels, tooltips)):
+            item = qt_mod.QTableWidgetItem(short)
+            if hasattr(item, "setToolTip") and callable(item.setToolTip):
+                item.setToolTip(tip)
+            table.setHorizontalHeaderItem(col, item)
+    return short_labels, tooltips
+
 _MAX_CATALOG_BYTES = 10 * 1024 * 1024
 _FILE_ATTRIBUTE_REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
 _IO_REPARSE_TAG_MOUNT_POINT = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
@@ -473,8 +568,19 @@ class DrillProtocolPanel:
         self.table.setSelectionBehavior(qt.QAbstractItemView.SelectRows)
         self.table.setSelectionMode(qt.QAbstractItemView.SingleSelection)
         self.table.setSortingEnabled(False)
-        self.table.verticalHeader().hide()
+        _configure_table_for_sidebar(self.table, qt, min_height=_DRILL_TABLE_MIN_HEIGHT_PX)
         _apply_wrap_safe(self.table, qt, vertical="Expanding")
+        _default_raw_headers = (
+            "Bước",
+            "Mã mũi",
+            "Loại",
+            "Ø (mm)",
+            "Dài làm việc (mm)",
+            "Sâu danh định (mm)",
+            "Sâu tới chóp mũi (mm)",
+            "Cao cữ (mm)",
+        )
+        _apply_compact_drill_headers(self.table, qt, _default_raw_headers)
         layout.addWidget(self.status)
         layout.addWidget(self.table)
 
@@ -589,11 +695,12 @@ class DrillProtocolPanel:
         self.compat_table.setSelectionBehavior(qt.QAbstractItemView.SelectRows)
         self.compat_table.setSelectionMode(qt.QAbstractItemView.SingleSelection)
         self.compat_table.setSortingEnabled(False)
-        self.compat_table.verticalHeader().hide()
-        if hasattr(self.compat_table, "horizontalHeader"):
-            header = self.compat_table.horizontalHeader()
-            if hasattr(header, "setStretchLastSection"):
-                header.setStretchLastSection(True)
+        _configure_table_for_sidebar(
+            self.compat_table,
+            qt,
+            min_height=_COMPAT_TABLE_MIN_HEIGHT_PX,
+            stretch_last=True,
+        )
         self.compat_table.setColumnCount(len(COMPAT_TABLE_HEADERS))
         self.compat_table.setHorizontalHeaderLabels(list(COMPAT_TABLE_HEADERS))
         _apply_wrap_safe(self.compat_table, qt, vertical="Expanding")
@@ -764,13 +871,16 @@ class DrillProtocolPanel:
         except (GuideError, TypeError) as exc:
             self._clear_all(str(exc), clear_bundles=False)
             return
-        self.table.setColumnCount(len(data["headers"]))
-        self.table.setHorizontalHeaderLabels(data["headers"])
+        _apply_compact_drill_headers(self.table, qt, data["headers"])
         self.table.setRowCount(len(data["rows"]))
         for row, values in enumerate(data["rows"]):
             for col, value in enumerate(values):
                 self.table.setItem(row, col, qt.QTableWidgetItem(value))
-        self.table.resizeColumnsToContents()
+        _configure_table_for_sidebar(self.table, qt, min_height=_DRILL_TABLE_MIN_HEIGHT_PX)
+        if hasattr(self.table, "resizeColumnsToContents") and callable(self.table.resizeColumnsToContents):
+            self.table.resizeColumnsToContents()
+        if hasattr(self.table, "resizeRowsToContents") and callable(self.table.resizeRowsToContents):
+            self.table.resizeRowsToContents()
         self.sequence = sequence
         eff_preset = qc_preset_path if qc_preset_path is not None else getattr(self, "_qc_preset_path", None)
         try:

@@ -408,6 +408,49 @@ def _qt_wrap_form_rows(qt: Any, form_layout: Any) -> None:
     set_policy = getattr(form_layout, "setRowWrapPolicy", None)
     if wrap_all is not None and callable(set_policy):
         set_policy(wrap_all)
+    if hasattr(form_layout, "setContentsMargins") and callable(form_layout.setContentsMargins):
+        form_layout.setContentsMargins(8, 10, 8, 10)
+    if hasattr(form_layout, "setVerticalSpacing") and callable(form_layout.setVerticalSpacing):
+        form_layout.setVerticalSpacing(6)
+    if hasattr(form_layout, "setHorizontalSpacing") and callable(form_layout.setHorizontalSpacing):
+        form_layout.setHorizontalSpacing(6)
+
+
+def _qt_wrap_safe_label(qt: Any, label: Any) -> None:
+    """Keep wrapped Vietnamese QLabels unclipped vertically inside narrow QFormLayouts."""
+    if label is None:
+        return
+    if hasattr(label, "setWordWrap") and callable(label.setWordWrap):
+        label.setWordWrap(True)
+    sp_cls = getattr(qt, "QSizePolicy", None)
+    if sp_cls is not None and hasattr(label, "setSizePolicy") and callable(label.setSizePolicy):
+        h_pol = getattr(sp_cls, "Ignored", None)
+        v_pol = getattr(sp_cls, "Minimum", getattr(sp_cls, "Preferred", None))
+        if h_pol is not None and v_pol is not None:
+            label.setSizePolicy(h_pol, v_pol)
+    if hasattr(label, "setMinimumHeight") and callable(label.setMinimumHeight):
+        label.setMinimumHeight(0)
+
+
+def _qt_set_wrapped_status_text(label: Any, text: str) -> None:
+    """Update a wrapped status QLabel and reserve vertical height when non-empty."""
+    if label is None or not hasattr(label, "setText"):
+        return
+    clean = str(text or "")
+    label.setText(clean)
+    if hasattr(label, "setWordWrap") and callable(label.setWordWrap):
+        label.setWordWrap(True)
+    if hasattr(label, "setMinimumHeight") and callable(label.setMinimumHeight):
+        if clean.strip():
+            # Conservative estimate for narrow ~340px inner sidebar width so text never slices.
+            est_lines = 0
+            for para in clean.splitlines() or [""]:
+                est_lines += max(1, (len(para) + 41) // 42)
+            label.setMinimumHeight(max(44, est_lines * 18 + 8))
+        else:
+            label.setMinimumHeight(0)
+    if hasattr(label, "updateGeometry") and callable(label.updateGeometry):
+        label.updateGeometry()
 
 
 def _make_collapsible_section(qt: Any, title_qt: str, title_ctk: str | None = None, *, collapsed: bool = True) -> Any:
@@ -734,11 +777,13 @@ class SinusPanel:
             self._draft.toggled.connect(self._toggle_draft)
         form.addRow(self._draft)
         draft_form = qt.QFormLayout(self._draft)
+        _qt_wrap_form_rows(qt, draft_form)
         hint = qt.QLabel("Cần vị trí implant. Chỉ ước lượng hình học, cần bác sĩ xác nhận.")
-        hint.setWordWrap(True)
+        _qt_wrap_safe_label(qt, hint)
         draft_form.addRow(hint)
         self._lift = qt.QGroupBox("Nâng xoang theo trục implant")
         lift_form = qt.QFormLayout(self._lift)
+        _qt_wrap_form_rows(qt, lift_form)
         self._lift_height = qt.QLineEdit()
         self._lift_radius = qt.QLineEdit()
         self._membrane = qt.QLineEdit()
@@ -748,14 +793,14 @@ class SinusPanel:
         lift_form.addRow("Bán kính vòm (mm)", self._lift_radius)
         lift_form.addRow("Dày màng tại đỉnh (mm)", self._membrane)
         membrane_note = qt.QLabel("Hai vòm cùng đáy. Phần dành cho màng giảm dần từ đỉnh về 0 ở mép.")
-        membrane_note.setWordWrap(True)
+        _qt_wrap_safe_label(qt, membrane_note)
         lift_form.addRow(membrane_note)
         lift_form.addRow("Đường tiếp cận", self._approach)
         ridge_note = qt.QLabel(
             "Khảo sát vỏ mào và ổ nhổ răng (nghiên cứu). Nhập hai mốc GV từ cùng ảnh CBCT "
             "và lùi từ platform dọc trục tới ngoài xương. Để trống cả ba ô nếu chưa khảo sát."
         )
-        ridge_note.setWordWrap(True)
+        _qt_wrap_safe_label(qt, ridge_note)
         lift_form.addRow(ridge_note)
         self._coronal_offset = qt.QLineEdit()
         self._air_gv = qt.QLineEdit()
@@ -770,9 +815,10 @@ class SinusPanel:
 
         self._graft = qt.QGroupBox("Ghép sống hàm quanh trụ")
         graft_form = qt.QFormLayout(self._graft)
+        _qt_wrap_form_rows(qt, graft_form)
         note = qt.QLabel("Chấm bên cần ghép để chọn hướng giữa cung. Vùng ghép từ platform về phía "
                          "chóp, ngoài thân trụ và trừ xương hiện có. Kéo mốc rồi xem lại để đổi hướng.")
-        note.setWordWrap(True)
+        _qt_wrap_safe_label(qt, note)
         graft_form.addRow(note)
         self._direction_button = qt.QPushButton("Đặt mốc hướng ghép")
         self._direction_button.clicked.connect(lambda _checked=False: self._place_point("direction"))
@@ -789,15 +835,23 @@ class SinusPanel:
         draft_form.addRow(self._graft)
 
         self._window_box = qt.QGroupBox("QC cửa sổ mở xoang bên (Caldwell-Luc · NHÁP)")
+        sp_cls = getattr(qt, "QSizePolicy", None)
+        if sp_cls is not None and hasattr(self._window_box, "setSizePolicy"):
+            h_pol = getattr(sp_cls, "Ignored", getattr(sp_cls, "Preferred", None))
+            v_pol = getattr(sp_cls, "Minimum", getattr(sp_cls, "Preferred", None))
+            if h_pol is not None and v_pol is not None:
+                self._window_box.setSizePolicy(h_pol, v_pol)
         window_form = qt.QFormLayout(self._window_box)
+        _qt_wrap_form_rows(qt, window_form)
         window_note = qt.QLabel(
             "Chỉ ước lượng hình học (ESTIMATED · draft_ai). Bề dày thành xương ngoài do bác sĩ đo trực tiếp. "
             "Chưa đánh giá mạch máu PSAA và vách ngăn hoặc chân răng. "
             "Hướng trên lấy theo trục implant nên implant đặt nghiêng sẽ làm nghiêng khung tham chiếu cửa sổ."
         )
-        window_note.setWordWrap(True)
+        _qt_wrap_safe_label(qt, window_note)
         window_form.addRow(window_note)
         self._window_center_button = qt.QPushButton("Đặt tâm cửa sổ bên")
+        _qt_wrap_safe_button(qt, self._window_center_button, "Đặt tâm cửa sổ bên")
         self._window_center_button.clicked.connect(lambda _checked=False: self._place_point("window_center"))
         window_form.addRow(self._window_center_button)
         self._window_width = qt.QLineEdit()
@@ -809,11 +863,12 @@ class SinusPanel:
         window_form.addRow("Bán kính bo góc (mm)", self._window_corner_radius)
         window_form.addRow("Bề dày thành xương ngoài (mm)", self._window_wall_thickness)
         self._window_run_button = qt.QPushButton("Kiểm tra QC cửa sổ bên")
+        _qt_wrap_safe_button(qt, self._window_run_button, "Kiểm tra QC cửa sổ bên")
         self._window_run_button.clicked.connect(lambda _checked=False: self.run_lateral_window_qc())
         window_form.addRow(self._window_run_button)
         self._window_status = qt.QLabel("")
         self._window_status.setTextFormat(qt.Qt.PlainText)
-        self._window_status.setWordWrap(True)
+        _qt_wrap_safe_label(qt, self._window_status)
         window_form.addRow(self._window_status)
         draft_form.addRow(self._window_box)
 
@@ -895,9 +950,7 @@ class SinusPanel:
         self.last_lateral_window_qc = None
         self.last_lateral_window_diagnostics = None
         self.lateral_window_qc_error = None
-        lbl = getattr(self, "_window_status", None)
-        if lbl is not None and hasattr(lbl, "setText"):
-            lbl.setText(text)
+        _qt_set_wrapped_status_text(getattr(self, "_window_status", None), text)
 
     def _clear_ai_sinus_rbh(self, *_args: Any, text: str = "") -> None:
         self.last_ai_sinus_rbh_profile = None
@@ -1497,9 +1550,7 @@ class SinusPanel:
         self.last_lateral_window_diagnostics = None
         self.lateral_window_qc_error = error_code
         text = lateral_sinus_window_step.format_lateral_sinus_window_qc_status(None, error_code=error_code)
-        lbl = getattr(self, "_window_status", None)
-        if lbl is not None and hasattr(lbl, "setText"):
-            lbl.setText(text)
+        _qt_set_wrapped_status_text(getattr(self, "_window_status", None), text)
 
     def run_lateral_window_qc(self) -> None:
         """Evaluate chairside lateral maxillary sinus-lift osteotomy window QC (draft_ai · ESTIMATED)."""
@@ -1590,9 +1641,7 @@ class SinusPanel:
         self.last_lateral_window_qc = bundle["qc"]
         self.last_lateral_window_diagnostics = bundle["diagnostics"]
         self.lateral_window_qc_error = None
-        lbl = getattr(self, "_window_status", None)
-        if lbl is not None and hasattr(lbl, "setText"):
-            lbl.setText(status_text)
+        _qt_set_wrapped_status_text(getattr(self, "_window_status", None), status_text)
 
     def _current_pathway(self) -> str | None:
         getter = getattr(self, "_get_pathway", None)

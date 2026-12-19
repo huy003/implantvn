@@ -55,6 +55,13 @@ _CLINICIAN_CASE_LABELS: Dict[str, str] = {
     "r16": "Ca mô phỏng R16",
 }
 
+_CASE_LABELS_VI: Dict[str, str] = {
+    "real_lower": "Hàm dưới (Ca mẫu)",
+    "real_upper": "Hàm trên (Ca mẫu)",
+    "r46": "Ca mô phỏng R46",
+    "r16": "Ca mô phỏng R16",
+}
+
 _PATHWAY_LABELS: Dict[str, str] = {
     "mandible": "Hàm dưới",
     "maxilla": "Hàm trên",
@@ -1619,6 +1626,10 @@ class StudioChrome:
         self._show_ortho_card = False
         self._show_qc_drawer = False
         self._disposed = False
+        self._last_qc_case_token: Any = None
+        self._last_qc_bundle_ref: Any = None
+        self._qc_case_token_initialized = False
+        self._tabs_connected: Any = None
         self._qt = _require_qt(qt_module)
         self._shortcuts: List[Tuple[Any, Callable[..., None], str]] = []
         self._extra_shortcuts: List[Tuple[Any, Callable[..., None], str]] = []
@@ -1677,6 +1688,7 @@ class StudioChrome:
 
         self._sync_cb: Callable[[], Any] = self.sync
         self._advanced_toggled_cb: Callable[[bool], None] = self._on_shell_advanced_toggled
+        self._tabs_changed_cb: Callable[[int], None] = self._on_shell_tab_changed
         self._advanced_btn_connected: Any = None
 
         add_listener = getattr(self.shell, "add_refresh_listener", None)
@@ -1693,6 +1705,18 @@ class StudioChrome:
                     "StudioChrome.__init__: connect advanced.toggled skipped (%s)",
                     type(exc).__name__,
                 )
+        tabs = getattr(self.shell, "_tabs", None)
+        tabs_changed = getattr(tabs, "currentChanged", None) if tabs is not None else None
+        if tabs_changed is not None and callable(getattr(tabs_changed, "connect", None)):
+            try:
+                tabs_changed.connect(self._tabs_changed_cb)
+                self._tabs_connected = tabs
+            except (RuntimeError, TypeError, AttributeError, ValueError) as exc:
+                _LOGGER.debug(
+                    "StudioChrome.__init__: connect _tabs.currentChanged skipped (%s)",
+                    type(exc).__name__,
+                )
+        self._record_qc_case_token(getattr(self.shell, "session", None))
         self._install_shortcuts(self._qt)
 
     def _install_shortcuts(self, qt_module: Any) -> None:
@@ -1846,11 +1870,74 @@ class StudioChrome:
             return True
         return False
 
+    def _is_audit_tab_active(self) -> bool:
+        tabs = getattr(self.shell, "_tabs", None)
+        if tabs is None:
+            return False
+        raw_idx = getattr(tabs, "currentIndex", -1)
+        try:
+            idx = int(raw_idx() if callable(raw_idx) else raw_idx)
+        except (TypeError, ValueError):
+            return False
+        if idx < 0:
+            return False
+        tab_text_fn = getattr(tabs, "tabText", None)
+        if callable(tab_text_fn):
+            try:
+                label = str(tab_text_fn(idx) or "")
+            except (RuntimeError, TypeError, ValueError):
+                label = ""
+            if label:
+                return "kiểm định" in label.lower()
+        return idx == 1
+
+    def _on_shell_tab_changed(self, _index: int = -1) -> None:
+        if self._disposed:
+            return
+        if self._is_audit_tab_active() and self._show_qc_drawer:
+            self._show_qc_drawer = False
+            if self.qc_drawer is not None:
+                self.qc_drawer.widget.setVisible(False)
+            self.sync()
+
+    def _case_token_for_session(self, session: Any) -> Tuple[Any, Any]:
+        bundle = getattr(session, "demo_bundle", None) if session is not None else None
+        if bundle is None:
+            return None, None
+        case_key = str(getattr(bundle, "case_key", "") or "")
+        case_id = str(getattr(bundle, "case_id", "") or "")
+        try:
+            bref: Any = weakref.ref(bundle)
+        except TypeError:
+            bref = None
+        return (id(bundle), case_key, case_id), bref
+
+    def _record_qc_case_token(self, session: Any) -> bool:
+        token, bref = self._case_token_for_session(session)
+        prev_token = self._last_qc_case_token
+        prev_bref = self._last_qc_bundle_ref
+        was_init = self._qc_case_token_initialized
+        self._last_qc_case_token = token
+        self._last_qc_bundle_ref = bref
+        self._qc_case_token_initialized = True
+        if not was_init:
+            return False
+        if token != prev_token:
+            return True
+        if token is not None and prev_bref is not None and bref is not None:
+            prev_obj = prev_bref()
+            cur_obj = bref()
+            if prev_obj is None or prev_obj is not cur_obj:
+                return True
+        return False
+
     def toggle_qc_dashboard(self, visible: Optional[bool] = None) -> bool:
         """Show or hide the read-only 7-domain ``StudioCaseQcDashboard`` drawer."""
         if self._disposed:
             return False
         target = (not self._show_qc_drawer) if visible is None else bool(visible)
+        if target and self._is_audit_tab_active():
+            target = False
         self._show_qc_drawer = target
         if self.qc_drawer is not None:
             self.qc_drawer.widget.setVisible(target)
@@ -2080,6 +2167,8 @@ class StudioChrome:
     def _sync_qc_dashboard(self, session: Any) -> None:
         from .case_qc_dashboard import build_case_qc_dashboard_state, collect_live_case_qc_inputs
 
+        if self._record_qc_case_token(session) or self._is_audit_tab_active():
+            self._show_qc_drawer = False
         try:
             inputs = collect_live_case_qc_inputs(self.shell)
             qc_state = build_case_qc_dashboard_state(session, **inputs)
@@ -2094,6 +2183,8 @@ class StudioChrome:
     def dispose(self) -> None:
         self._disposed = True
         self._show_qc_drawer = False
+        self._last_qc_case_token = None
+        self._last_qc_bundle_ref = None
         if self.qc_drawer is not None:
             self.qc_drawer.dispose()
             self.qc_drawer.widget.setVisible(False)
@@ -2126,6 +2217,15 @@ class StudioChrome:
         remove_listener = getattr(self.shell, "remove_refresh_listener", None)
         if callable(remove_listener):
             remove_listener(self._sync_cb)
+        tabs = self._tabs_connected
+        self._tabs_connected = None
+        if tabs is not None and hasattr(tabs, "currentChanged"):
+            disconnect_tabs = getattr(tabs.currentChanged, "disconnect", None)
+            if callable(disconnect_tabs):
+                try:
+                    disconnect_tabs(self._tabs_changed_cb)
+                except (RuntimeError, TypeError, AttributeError, ValueError) as exc:
+                    _LOGGER.debug("StudioChrome.dispose: disconnect _tabs.currentChanged skipped (%s)", type(exc).__name__)
         btn = self._advanced_btn_connected
         self._advanced_btn_connected = None
         if btn is not None and hasattr(btn, "toggled"):
