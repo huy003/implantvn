@@ -132,9 +132,23 @@ def _downsample_volume(vol: Any, target_mm: float):
     return nv, shape
 
 
-def _upsample_mask(mask: np.ndarray, shape_orig) -> np.ndarray:
+def _normalize_target_shape(shape_orig: Any) -> Tuple[int, ...]:
+    raw = tuple(shape_orig)
+    if any(isinstance(x, (bool, np.bool_)) or not isinstance(x, (int, np.integer)) for x in raw):
+        raise SegmentationUnavailable(f"Kích thước đích phóng lại mask không hợp lệ: {raw!r}")
+    return tuple(int(x) for x in raw)
+
+
+def _canonical_bool_array(mask: np.ndarray) -> np.ndarray:
     mask_b = np.asarray(mask, dtype=bool)
-    target = tuple(int(x) for x in shape_orig)
+    if mask_b.size > 0 and int(mask_b.view(np.uint8).max()) > 1:
+        return mask_b.view(np.uint8) != 0
+    return mask_b
+
+
+def _upsample_mask(mask: np.ndarray, shape_orig) -> np.ndarray:
+    mask_b = _canonical_bool_array(mask)
+    target = _normalize_target_shape(shape_orig)
     factors = _exact_repeat_factors(mask_b.shape, target)
     if factors is not None:
         out = mask_b.copy() if all(k == 1 for k in factors) else mask_b
@@ -167,17 +181,18 @@ def _upsample_mask(mask: np.ndarray, shape_orig) -> np.ndarray:
 
 def _mask_matches_upsampled(mask: np.ndarray, low_res_mask: np.ndarray, shape_orig: Optional[Tuple[int, ...]]) -> bool:
     """Return True iff *mask* matches nearest-neighbor upsampling of *low_res_mask* without allocating full-res copies."""
+    low_b = _canonical_bool_array(low_res_mask)
     if shape_orig is None:
-        low_b = np.asarray(low_res_mask, dtype=bool)
         if mask.shape != low_b.shape:
             return False
         if mask.dtype == np.bool_:
             return bool((mask.view(np.uint8) == low_b.view(np.uint8)).all())
         return bool(np.array_equal(mask, low_b))
-    low_b = np.asarray(low_res_mask, dtype=bool)
-    target = tuple(int(x) for x in shape_orig)
-    if mask.shape != target or mask.dtype != np.bool_:
-        expected = _upsample_mask(low_b, shape_orig)
+    target = _normalize_target_shape(shape_orig)
+    if mask.shape != target:
+        return False
+    if mask.dtype != np.bool_:
+        expected = _upsample_mask(low_b, target)
         return bool(np.array_equal(mask, expected))
     factors = _exact_repeat_factors(low_b.shape, target)
     if factors is not None and low_b.ndim == 3 and mask.flags.c_contiguous:
@@ -191,7 +206,7 @@ def _mask_matches_upsampled(mask: np.ndarray, low_res_mask: np.ndarray, shape_or
                     if not bool((mv_u8[:, d0, :, d1, :, d2] == low_u8).all()):
                         return False
         return True
-    expected = _upsample_mask(low_b, shape_orig)
+    expected = _upsample_mask(low_b, target)
     return bool((mask.view(np.uint8) == expected.view(np.uint8)).all())
 
 
@@ -771,8 +786,21 @@ def load_segmentation(
 ) -> Optional[Dict[str, Any]]:
     check_cancelled(cancel_requested)
     d = Path(bundle_dir)
-    if not (d / "seg.npz").is_file():
+    seg_path = d / "seg.npz"
+    if not os.path.lexists(seg_path):
         return None
+    if _is_symlink_or_junction(seg_path):
+        raise RealSampleError("Từ chối liên kết tượng trưng (symlink/junction) ở seg.npz")
+    if not seg_path.is_file():
+        raise RealSampleError("Tệp bundle không phải tệp thường: seg.npz")
+    for name in ("manifest.json", "meta.json", "arrays.npz", "seg_meta.json"):
+        fpath = d / name
+        if not os.path.lexists(fpath):
+            raise RealSampleError(f"Thiếu tệp bundle: {name}")
+        if _is_symlink_or_junction(fpath):
+            raise RealSampleError(f"Từ chối liên kết tượng trưng (symlink/junction) ở {name}")
+        if not fpath.is_file():
+            raise RealSampleError(f"Tệp bundle không phải tệp thường: {name}")
     man = _loads_strict_json((d / "manifest.json").read_text(encoding="utf-8"), "manifest.json")
     hashes = man.get("sha256")
     if not isinstance(hashes, dict):
@@ -781,15 +809,19 @@ def load_segmentation(
     if hashes.get("meta.json") != hashlib.sha256(meta_bytes).hexdigest():
         raise RealSampleError("Sai sha256 volume ở meta.json")
     meta_doc = _loads_strict_json(meta_bytes, "meta.json")
-    if not meta_doc.get("case_id") or not meta_doc.get("case_key"):
+    case_id = meta_doc.get("case_id")
+    case_key = meta_doc.get("case_key")
+    if not isinstance(case_id, str) or not case_id.strip() or not isinstance(case_key, str) or not case_key.strip():
         raise RealSampleError("Thiếu ID ca")
+    legacy_bundle: Optional[RealSampleBundle] = None
+    is_legacy = False
     with open(d / "arrays.npz", "rb") as arrays_fh:
         arrays_sha = _sha256_fileobj(arrays_fh)
         if hashes.get("arrays.npz") != arrays_sha:
             raise RealSampleError("Sai sha256 volume ở arrays.npz")
         identity = {
-            "case_id": meta_doc["case_id"],
-            "case_key": meta_doc["case_key"],
+            "case_id": case_id,
+            "case_key": case_key,
             "volume_sha256": hashes["arrays.npz"],
             "meta_sha256": hashes["meta.json"],
         }
@@ -802,17 +834,19 @@ def load_segmentation(
         if meta.get("review_status") != "draft_ai":
             raise RealSampleError("Phân đoạn phải ở trạng thái draft_ai")
         source_fields = set(identity) | {"mask_sha256", "input_sha256"}
-        cached = None
-        shape = None
         if "seg_input_sha256" not in man and source_fields.isdisjoint(meta):
             # Reuse the already-verified open file descriptor (zero TOCTOU, zero re-hash, skip meshes).
             legacy_bundle = _load_legacy_volume_bundle(d, man, meta_doc, arrays_fh)
-            cached, shape = _legacy_cache(d, meta, _verified_bundle=legacy_bundle)
-            meta.update(identity, input_sha256=cached.input_sha256, mask_sha256=hashes["seg.npz"])
+            is_legacy = True
         elif (any(meta.get(k) != v for k, v in identity.items())
               or not meta.get("input_sha256") or meta["input_sha256"] != man.get("seg_input_sha256")
               or meta.get("mask_sha256") != hashes["seg.npz"]):
             raise RealSampleError("Phân đoạn sai phiên volume hoặc mask")
+    cached = None
+    shape = None
+    if is_legacy:
+        cached, shape = _legacy_cache(d, meta, _verified_bundle=legacy_bundle)
+        meta.update(identity, input_sha256=cached.input_sha256, mask_sha256=hashes["seg.npz"])
     check_cancelled(cancel_requested)
     masks = {}
     info_block = meta_doc.get("info")
