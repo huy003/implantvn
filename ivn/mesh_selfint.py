@@ -1434,6 +1434,7 @@ def _coplanar_overlap(
 # faces that share NO vertex (zero-thickness double sheet / face-to-face
 # self-contact) off exact coplanarity, so the fallback covers shared == 0 too.
 _SHARED_COPLANAR_ULPS = 4.0
+_NEAR_COPLANAR_CHUNK = 65_536
 
 
 def _exact_tip_near_plane(tri: np.ndarray, tip: np.ndarray, ulp: float) -> bool:
@@ -1462,6 +1463,116 @@ def _exact_tip_near_plane(tri: np.ndarray, tip: np.ndarray, ulp: float) -> bool:
     return abs(det) <= Fraction(_SHARED_COPLANAR_ULPS) * sens
 
 
+def _near_coplanar_tip_stage_b(
+    tri_u: np.ndarray,
+    tip_u: np.ndarray,
+    ulp_u: np.ndarray,
+    n_h: np.ndarray,
+    n_l: np.ndarray,
+    err_n: np.ndarray,
+    gate_n: np.ndarray,
+    n_cert_nz: np.ndarray,
+    n_cert_zero: np.ndarray,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Vectorized Stage-B double-double interval filter for ``_exact_tip_near_plane``.
+
+    Returns ``(clear_rej_b, clear_acc_b)`` boolean arrays certifying exact verdicts
+    matching ``_exact_tip_near_plane`` bit-for-bit; unresolved rows (both False) fall
+    back to ``_exact_tip_near_plane``.
+
+    Interval bound summary (``u = 2**-53``, ``eps64 = 2*u``, ``tiny64 = 2**-1022``):
+      - Normal float64 results satisfy ``s / (1 + u) <= fl(s) <= s * (1 + u)``;
+        sums/differences of non-negatives landing in the subnormal range are exact
+        (Hauser's theorem), so monotone rounding preserves lower/upper bounds.
+      - Under ``ok_dd`` (``_cross_dd`` gates + finite positive ``err_det``),
+        ``_cross_dd`` bounds componentwise error by ``err = 256 * eps64**2 * scale2``
+        (actual ``<= 9 * eps64**2 * scale2``) and ``_orient3d_stage_b`` bounds
+        ``|det* - (det_h + det_l)|`` by ``err_det = 4096 * eps64**2 * scale3``
+        (actual ``<= 96 * eps64**2 * scale3``). All error floors are strictly normal
+        (``>= 2**-896 >> tiny64``).
+      - ``[ad_lo, ad_hi]`` encloses ``|det*|`` and ``[sens_lo, sens_hi]`` encloses
+        ``sens* = (|n*|_1 + |c2*|_1 + |c3*|_1) * ulp`` (addition tree depth 4 for
+        ``H_f``, ``L_f``; ``tiny64`` slack absorbs subnormal product quantization
+        ``<= 2**-1075``).
+      - ``_SHARED_COPLANAR_ULPS == 4.0 == 2**2`` scales binary64 values with zero
+        rounding error when finite, so ``fin_b & (ad_lo > lim_hi_dd)`` certifies
+        ``|det*| > 4 * sens*`` and ``fin_b & n_cert_nz & (ad_hi <= lim_lo_dd)``
+        certifies ``n* != 0`` and ``|det*| <= 4 * sens*``.
+    """
+    m = len(tri_u)
+    clear_rej_b = np.zeros(m, dtype=bool)
+    clear_acc_b = np.zeros(m, dtype=bool)
+    if m == 0:
+        return clear_rej_b, clear_acc_b
+    assert _SHARED_COPLANAR_ULPS == 4.0
+    eps64 = float(np.finfo(np.float64).eps)
+    tiny64 = float(np.finfo(np.float64).tiny)
+    with np.errstate(over="ignore", invalid="ignore", under="ignore"):
+        # Fast exit 1: certified exact zero normal -> no plane -> False.
+        clear_rej_b |= n_cert_zero
+
+        # Fast exit 2: tip has coincident float64 coordinates with a triangle vertex
+        # (distinct vertex ID, where wm == 0 fails _DD_COMP_MIN). Over Q, det* == 0
+        # and sens* >= |n*|_1 * ulp > 0 whenever n* != 0 and ulp > 0 is finite.
+        ok_ulp = np.isfinite(ulp_u) & (ulp_u > 0.0)
+        eq_tip = (
+            (tip_u == tri_u[:, 0]).all(axis=1)
+            | (tip_u == tri_u[:, 1]).all(axis=1)
+            | (tip_u == tri_u[:, 2]).all(axis=1)
+        )
+        act_eq = (~n_cert_zero) & n_cert_nz & ok_ulp & eq_tip
+        clear_acc_b |= act_eq
+
+        sub = np.flatnonzero((~n_cert_zero) & n_cert_nz & ok_ulp & (~eq_tip))
+        if sub.size:
+            a = tri_u[sub, 0]
+            b = tri_u[sub, 1]
+            c = tri_u[sub, 2]
+            d = tip_u[sub]
+            det_h, det_l, err_det, _, _ = _orient3d_stage_b(a, b, c, d, stage_c=False)
+            c2_h, c2_l, err_c2, gate_c2 = _cross_dd(a, c, d)
+            c3_h, c3_l, err_c3, gate_c3 = _cross_dd(a, d, b)
+
+            gate_n_s = gate_n[sub]
+            ok_dd = (
+                gate_n_s & gate_c2 & gate_c3
+                & np.isfinite(det_h) & np.isfinite(det_l)
+                & np.isfinite(err_det) & (err_det > 0.0)
+            )
+            ah = np.abs(det_h)
+            al = np.abs(det_l)
+            rad_det = (1.0 + 2.0 * eps64) * (al + err_det)
+            ad_hi = (1.0 + 2.0 * eps64) * (ah + rad_det)
+            ad_lo = np.where(ah > rad_det, (1.0 - eps64) * (ah - rad_det), 0.0)
+
+            nh_s = n_h[sub]
+            nl_s = n_l[sub]
+            en_s = err_n[sub]
+            ulp_s = ulp_u[sub]
+
+            def _l1_3(v: np.ndarray) -> np.ndarray:
+                return (np.abs(v[:, 0]) + np.abs(v[:, 1])) + np.abs(v[:, 2])
+
+            H_f = (_l1_3(nh_s) + _l1_3(c2_h)) + _l1_3(c3_h)
+            L_f = (_l1_3(nl_s) + _l1_3(c2_l)) + _l1_3(c3_l)
+            E_f = 3.0 * ((en_s + err_c2) + err_c3)
+            rad_S = (1.0 + 4.0 * eps64) * (L_f + E_f)
+            S_hi = (1.0 + 4.0 * eps64) * (H_f + rad_S)
+            H_lo = (1.0 - 3.0 * eps64) * H_f
+            S_lo = np.where(H_lo > rad_S, (1.0 - eps64) * (H_lo - rad_S), 0.0)
+
+            sens_hi = (1.0 + 2.0 * eps64) * (S_hi * ulp_s) + tiny64
+            sens_lo = np.maximum(0.0, (1.0 - eps64) * (S_lo * ulp_s) - tiny64)
+
+            lim_lo_dd = _SHARED_COPLANAR_ULPS * sens_lo
+            lim_hi_dd = _SHARED_COPLANAR_ULPS * sens_hi
+            fin_b = ok_dd & np.isfinite(ad_hi) & np.isfinite(lim_hi_dd)
+
+            clear_rej_b[sub] = fin_b & (ad_lo > lim_hi_dd)
+            clear_acc_b[sub] = fin_b & n_cert_nz[sub] & (ad_hi <= lim_lo_dd)
+    return clear_rej_b, clear_acc_b
+
+
 def _near_coplanar_shared(t1: np.ndarray, t2: np.ndarray, fa: np.ndarray, fb: np.ndarray) -> np.ndarray:
     """Pairs whose non-shared tips lie within input precision of the other face plane.
 
@@ -1472,12 +1583,13 @@ def _near_coplanar_shared(t1: np.ndarray, t2: np.ndarray, fa: np.ndarray, fb: np
     Tips are tested one at a time on the shrinking survivor set (same verdict as
     testing all six, but most broad-phase pairs are rejected by the first tip).
 
-    Wave19-Geom R2 (P1-1): ``n`` and ``det`` are float64 expressions that cancel
-    catastrophically on rotated slivers (error ~ eps*L^3 vs a 1-ulp sensitivity
-    ~ ulp*L*h). Like ``_tri_tri``/``_coplanar_overlap`` the verdict is filtered:
-    a rigorous float error bound decides clear accept/reject vectorised, and only
-    pairs inside the uncertain band (or with an uncertain normal) are re-decided
-    with exact ``Fraction`` arithmetic - ~0 pairs on ordinary meshes.
+    Wave19-Geom R2 (P1-1) & S2-5: ``n`` and ``det`` are float64 expressions that
+    cancel catastrophically on rotated slivers and tilted flat caps (error ~
+    eps*L^3 vs a 1-ulp sensitivity ~ ulp*L*h). Like ``_tri_tri``/``_coplanar_overlap``
+    the verdict uses a staged filter: Stage-A float64 error bounds decide clear
+    accept/reject vectorized, Stage-B double-double interval bounds with a lazy
+    per-(chunk, side) normal cache decide nearly all remaining tips, and only
+    residual boundary/out-of-gate tips fall back to exact ``Fraction`` arithmetic.
     """
     m = len(t1)
     near = np.zeros(m, dtype=bool)
@@ -1485,65 +1597,121 @@ def _near_coplanar_shared(t1: np.ndarray, t2: np.ndarray, fa: np.ndarray, fb: np
         return near
     eps64 = float(np.finfo(np.float64).eps)
     tiny64 = float(np.finfo(np.float64).tiny)
-    match = fa[:, :, None] == fb[:, None, :]
-    shared_a = match.any(axis=2)
-    shared_b = match.any(axis=1)
-    with np.errstate(over="ignore", invalid="ignore"):
-        scale = np.maximum(np.abs(t1).max(axis=(1, 2)), np.abs(t2).max(axis=(1, 2)))
-        idx = np.flatnonzero(np.isfinite(scale))
-        for side in (0, 1):
-            if not idx.size:
-                break
-            tri_all, other_all, osh_all = (t1, t2, shared_b) if side == 0 else (t2, t1, shared_a)
-            tri = tri_all[idx]
-            e1 = tri[:, 1] - tri[:, 0]
-            e2 = tri[:, 2] - tri[:, 0]
-            n = np.cross(e1, e2)
-            n_l1 = np.abs(n).sum(axis=1)
-            e1m = np.abs(e1).max(axis=1)
-            e2m = np.abs(e2).max(axis=1)
-            n_bnd = 16.0 * eps64 * e1m * e2m + 16.0 * tiny64
-            # exactly degenerate (an edge is exactly zero) -> exact normal is zero -> no plane
-            keep = (e1m > 0.0) & (e2m > 0.0)
-            # float normal not distinguishable from rounding noise (or non-finite): exact decides
-            n_unc = ~(n_l1 > 3.0 * n_bnd) | ~np.isfinite(n_l1) | ~np.isfinite(n_bnd)
-            ulp_all = np.spacing(scale[idx])
-            for k in range(3):
-                sub = np.flatnonzero(keep)
-                if not sub.size:
+    with np.errstate(over="ignore", invalid="ignore", under="ignore"):
+        for start in range(0, m, _NEAR_COPLANAR_CHUNK):
+            stop = min(start + _NEAR_COPLANAR_CHUNK, m)
+            t1_c = t1[start:stop]
+            t2_c = t2[start:stop]
+            fa_c = fa[start:stop]
+            fb_c = fb[start:stop]
+            match = fa_c[:, :, None] == fb_c[:, None, :]
+            shared_a = match.any(axis=2)
+            shared_b = match.any(axis=1)
+            scale = np.maximum(np.abs(t1_c).max(axis=(1, 2)), np.abs(t2_c).max(axis=(1, 2)))
+            idx = np.flatnonzero(np.isfinite(scale))
+            for side in (0, 1):
+                if not idx.size:
                     break
-                rows = idx[sub]
-                osh = osh_all[rows, k]
-                chk = sub[~osh]
-                if not chk.size:
-                    continue
-                rows = idx[chk]
-                t0 = tri[chk, 0]
-                rel = other_all[rows, k] - t0
-                nn = n[chk]
-                det = np.einsum("ij,ij->i", nn, rel)
-                c2 = np.cross(e2[chk], rel)
-                c3 = np.cross(rel, e1[chk])
-                ulp = ulp_all[chk]
-                sens = (n_l1[chk] + np.abs(c2).sum(axis=1) + np.abs(c3).sum(axis=1)) * ulp
-                wm = np.abs(rel).max(axis=1)
-                um, vm = e1m[chk], e2m[chk]
-                det_err = 64.0 * eps64 * (um * vm) * wm + 16.0 * tiny64 * np.maximum(wm, 1.0)
-                c2_bnd = 16.0 * eps64 * vm * wm + 16.0 * tiny64
-                c3_bnd = 16.0 * eps64 * wm * um + 16.0 * tiny64
-                sens_err = (3.0 * (n_bnd[chk] + c2_bnd + c3_bnd)) * ulp + 8.0 * eps64 * sens + 16.0 * tiny64
-                ad = np.abs(det)
-                lim_hi = _SHARED_COPLANAR_ULPS * (sens + sens_err)
-                lim_lo = _SHARED_COPLANAR_ULPS * (sens - sens_err)
-                finite = np.isfinite(det) & np.isfinite(sens) & np.isfinite(det_err) & np.isfinite(sens_err)
-                clear_rej = finite & ~n_unc[chk] & (ad - det_err > lim_hi)
-                clear_acc = finite & ~n_unc[chk] & (ad + det_err <= lim_lo)
-                tip_ok = clear_acc.copy()
-                for j in np.flatnonzero(~clear_rej & ~clear_acc).tolist():
-                    tip_ok[j] = _exact_tip_near_plane(tri[chk[j]], other_all[rows[j], k], float(ulp[j]))
-                keep[chk[~tip_ok]] = False
-            idx = idx[keep]
-        near[idx] = True
+                tri_all, other_all, osh_all = (t1_c, t2_c, shared_b) if side == 0 else (t2_c, t1_c, shared_a)
+                tri = tri_all[idx]
+                e1 = tri[:, 1] - tri[:, 0]
+                e2 = tri[:, 2] - tri[:, 0]
+                n = np.cross(e1, e2)
+                n_l1 = np.abs(n).sum(axis=1)
+                e1m = np.abs(e1).max(axis=1)
+                e2m = np.abs(e2).max(axis=1)
+                n_bnd = 16.0 * eps64 * e1m * e2m + 16.0 * tiny64
+                # exactly degenerate (an edge is exactly zero) -> exact normal is zero -> no plane
+                keep = (e1m > 0.0) & (e2m > 0.0)
+                # float normal not distinguishable from rounding noise (or non-finite): exact decides
+                n_unc = ~(n_l1 > 3.0 * n_bnd) | ~np.isfinite(n_l1) | ~np.isfinite(n_bnd)
+                ulp_all = np.spacing(scale[idx])
+                nh_c = nl_c = en_c = gn_c = nz_c = zero_c = ready_c = None
+                for k in range(3):
+                    sub = np.flatnonzero(keep)
+                    if not sub.size:
+                        break
+                    rows = idx[sub]
+                    osh = osh_all[rows, k]
+                    chk = sub[~osh]
+                    if not chk.size:
+                        continue
+                    rows = idx[chk]
+                    t0 = tri[chk, 0]
+                    tip_chk = other_all[rows, k]
+                    rel = tip_chk - t0
+                    nn = n[chk]
+                    det = np.einsum("ij,ij->i", nn, rel)
+                    c2 = np.cross(e2[chk], rel)
+                    c3 = np.cross(rel, e1[chk])
+                    ulp = ulp_all[chk]
+                    sens = (n_l1[chk] + np.abs(c2).sum(axis=1) + np.abs(c3).sum(axis=1)) * ulp
+                    wm = np.abs(rel).max(axis=1)
+                    um, vm = e1m[chk], e2m[chk]
+                    det_err = 64.0 * eps64 * (um * vm) * wm + 16.0 * tiny64 * np.maximum(wm, 1.0)
+                    c2_bnd = 16.0 * eps64 * vm * wm + 16.0 * tiny64
+                    c3_bnd = 16.0 * eps64 * wm * um + 16.0 * tiny64
+                    sens_err = (3.0 * (n_bnd[chk] + c2_bnd + c3_bnd)) * ulp + 8.0 * eps64 * sens + 16.0 * tiny64
+                    ad = np.abs(det)
+                    lim_hi = _SHARED_COPLANAR_ULPS * (sens + sens_err)
+                    lim_lo = _SHARED_COPLANAR_ULPS * (sens - sens_err)
+                    finite = np.isfinite(det) & np.isfinite(sens) & np.isfinite(det_err) & np.isfinite(sens_err)
+                    clear_rej = finite & ~n_unc[chk] & (ad - det_err > lim_hi)
+                    clear_acc = finite & ~n_unc[chk] & (ad + det_err <= lim_lo)
+                    tip_ok = clear_acc.copy()
+                    unc = np.flatnonzero(~clear_rej & ~clear_acc)
+                    if unc.size:
+                        u_rows = chk[unc]
+                        if ready_c is None:
+                            n_tri = len(tri)
+                            nh_c = np.zeros((n_tri, 3), dtype=np.float64)
+                            nl_c = np.zeros((n_tri, 3), dtype=np.float64)
+                            en_c = np.full(n_tri, np.inf, dtype=np.float64)
+                            gn_c = np.zeros(n_tri, dtype=bool)
+                            nz_c = np.zeros(n_tri, dtype=bool)
+                            zero_c = np.zeros(n_tri, dtype=bool)
+                            ready_c = np.zeros(n_tri, dtype=bool)
+                        need = u_rows[~ready_c[u_rows]]
+                        if need.size:
+                            nh, nl, en, gn = _cross_dd(tri[need, 0], tri[need, 1], tri[need, 2])
+                            nz = (~n_unc[need]) | (gn & (np.abs(nh).max(axis=1) > en))
+                            zero = np.zeros(len(need), dtype=bool)
+                            rem_n = np.flatnonzero(~nz)
+                            if rem_n.size:
+                                rn = need[rem_n]
+                                is_nz_bc, dec_bc = _cross_nonzero_stage_bc(
+                                    tri[rn, 0], tri[rn, 1], tri[rn, 2],
+                                )
+                                nz[rem_n] = dec_bc & is_nz_bc
+                                zero[rem_n] = dec_bc & (~is_nz_bc)
+                            nh_c[need] = nh
+                            nl_c[need] = nl
+                            en_c[need] = en
+                            gn_c[need] = gn
+                            nz_c[need] = nz
+                            zero_c[need] = zero
+                            ready_c[need] = True
+                            if zero.any():
+                                keep[need[zero]] = False
+                        clear_rej_b, clear_acc_b = _near_coplanar_tip_stage_b(
+                            tri[u_rows],
+                            tip_chk[unc],
+                            ulp[unc],
+                            nh_c[u_rows],
+                            nl_c[u_rows],
+                            en_c[u_rows],
+                            gn_c[u_rows],
+                            nz_c[u_rows],
+                            zero_c[u_rows],
+                        )
+                        tip_ok[unc[clear_acc_b]] = True
+                        rem = unc[(~clear_rej_b) & (~clear_acc_b)]
+                        for j in rem.tolist():
+                            tip_ok[j] = _exact_tip_near_plane(tri[chk[j]], tip_chk[j], float(ulp[j]))
+                    keep[chk[~tip_ok]] = False
+                idx = idx[keep]
+            if idx.size:
+                near[start + idx] = True
     return near
 
 
