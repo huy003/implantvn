@@ -5,15 +5,20 @@ import ast
 import json
 import math
 from pathlib import Path
+import sys
 from typing import List, Tuple
 
 import numpy as np
 import pytest
 
-import benchmark_vs_bsr as bench
-from ivn import mesh_io
-
 REPO_ROOT = Path(__file__).resolve().parents[1]
+_SCRIPTS_DIR = str(REPO_ROOT / "scripts")
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+import benchmark_vs_bsr as bench  # noqa: E402
+from ivn import mesh_io  # noqa: E402
+
 SCRIPT_PATH = REPO_ROOT / "scripts" / "benchmark_vs_bsr.py"
 PROTOCOL_PATH = REPO_ROOT / "docs" / "qa" / "BSR_BENCHMARK_AND_3DPRINT_PROTOCOL.md"
 THIS_TEST_PATH = Path(__file__).resolve()
@@ -643,3 +648,283 @@ def test_python39_ast_zero_forbidden_imports_zero_silent_except_and_portability(
     for py_path in (SCRIPT_PATH, THIS_TEST_PATH):
         violations = check_portability.scan_file(py_path)
         assert violations == [], f"Portability violations in {py_path.name}: {violations}"
+
+
+# =============================================================================
+# 7. Adversarial Pre-Audit Regression Tests
+# =============================================================================
+
+
+def test_multiscale_kdtree_never_misses_large_flat_face_behind_tiny_cluster() -> None:
+    """Dense tiny triangles hovering near a large flat face must not mask true nearest distance."""
+    v_flat = np.array(
+        [[0.0, 0.0, 0.0], [20.0, 0.0, 0.0], [20.0, 20.0, 0.0], [0.0, 20.0, 0.0]],
+        dtype=np.float64,
+    )
+    f_flat = np.array([[0, 1, 2], [0, 2, 3]], dtype=np.int64)
+    qx, qy = 10.10, 10.09
+    tiny_v: List[List[float]] = []
+    tiny_f: List[List[int]] = []
+    base = 4
+    for i in range(12):
+        ang = 2.0 * math.pi * i / 12.0
+        cx = qx + 0.005 * math.cos(ang)
+        cy = qy + 0.005 * math.sin(ang)
+        tiny_v.extend([[cx, cy, 0.04], [cx + 0.001, cy, 0.04], [cx, cy + 0.001, 0.04]])
+        tiny_f.append([base, base + 1, base + 2])
+        base += 3
+    v_b = np.vstack((v_flat, np.asarray(tiny_v, dtype=np.float64)))
+    f_b = np.vstack((f_flat, np.asarray(tiny_f, dtype=np.int64)))
+
+    q_pts, _w, t_pts, t_fids, _eff = bench._sample_surface_deterministic(
+        v_b,
+        f_b,
+        target_spacing_mm=0.20,
+        max_subtriangles=120_000,
+        sampling_mode="dense_surface",
+    )
+    assert len(q_pts) > 0
+    trees = bench._build_scale_bucket_trees(
+        t_pts, t_fids, v_b, f_b, sampling_mode="dense_surface"
+    )
+    d = bench._query_nearest_surface_dist(
+        np.array([[qx, qy, 0.005]], dtype=np.float64),
+        trees,
+        t_fids,
+        v_b,
+        f_b,
+        sampling_mode="dense_surface",
+    )
+    assert d[0] == pytest.approx(0.005, abs=1e-12)
+
+
+def test_mesh_fail_closed_on_bool_float_nonfinite_unreferenced_and_nonmanifold() -> None:
+    v_box, f_box = _make_closed_box(size_xyz=(20.0, 20.0, 20.0))
+
+    # Bool vertices & float/bool faces must be rejected strictly.
+    v_bool = np.array([[True, False, False], [False, True, False], [False, False, True]])
+    f_tri = np.array([[0, 1, 2]], dtype=np.int64)
+    with pytest.raises(bench.BenchmarkError):
+        bench.compare_guide_meshes((v_bool, f_tri), (v_box, f_box))
+    with pytest.raises(bench.BenchmarkError):
+        bench.compare_guide_meshes((v_box, np.array([[0.9, 1.1, 2.9]])), (v_box, f_box))
+    with pytest.raises(bench.BenchmarkError):
+        bench.compare_guide_meshes((v_box, np.array([[True, False, False]])), (v_box, f_box))
+
+    # NaN / Inf / all-degenerate / empty meshes must fail closed.
+    v_nan = v_box.copy()
+    v_nan[0, 0] = float("nan")
+    with pytest.raises(bench.BenchmarkError):
+        bench.compare_guide_meshes((v_nan, f_box), (v_box, f_box))
+    with pytest.raises(bench.BenchmarkError):
+        bench.compare_guide_meshes(
+            (np.zeros((0, 3), dtype=np.float64), np.zeros((0, 3), dtype=np.int64)),
+            (v_box, f_box),
+        )
+    v_degen = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]], dtype=np.float64)
+    with pytest.raises(bench.BenchmarkError):
+        bench.compare_guide_meshes((v_degen, f_tri), (v_degen, f_tri))
+
+    # Extreme overflow coordinate must wrap MeshError cleanly into BenchmarkError.
+    v_huge = v_box * 1e200
+    with pytest.raises(bench.BenchmarkError):
+        bench.compare_guide_meshes((v_huge, f_box), (v_box, f_box))
+
+    # Unreferenced stray vertex must not corrupt symmetric Hausdorff max.
+    v_with_orphan = np.vstack((v_box, np.array([[999.0, 999.0, 999.0]], dtype=np.float64)))
+    res_orphan = bench.compare_guide_meshes((v_with_orphan, f_box), (v_box, f_box), sample_spacing_mm=2.0)
+    assert res_orphan["symmetric_surface_distance_mm"]["hausdorff_max_mm"] == pytest.approx(0.0, abs=1e-7)
+
+    # Non-manifold T-junction reports fail-closed QC flags and surfaces them in Markdown.
+    v_nm = np.array(
+        [[0.0, 0.0, 0.0], [20.0, 0.0, 0.0], [10.0, 20.0, 0.0], [10.0, -20.0, 0.0], [10.0, 0.0, 20.0]],
+        dtype=np.float64,
+    )
+    f_nm = np.array([[0, 1, 2], [0, 1, 3], [0, 1, 4]], dtype=np.int64)
+    res_nm = bench.compare_guide_meshes((v_nm, f_nm), (v_nm, f_nm), sample_spacing_mm=2.0)
+    assert res_nm["dibix_mesh"]["non_manifold_edges"] == 1
+    assert res_nm["dibix_mesh"]["is_closed_manifold"] is False
+    assert res_nm["dibix_mesh"]["geometry_manifold_ok"] is False
+    assert res_nm["dibix_mesh"]["strict_cad_ok"] is False
+
+    # Vertices-only disclosure must accurately state vertices_only mode.
+    res_vo = bench.compare_guide_meshes(
+        (v_box, f_box), (v_box, f_box), sampling_mode="vertices_only"
+    )
+    assert "Vertices-only" in res_vo["sampling_disclosure"]["disclosure"]
+
+
+def test_se3_pose_nested_ras_frame_matrix_and_length_consistency() -> None:
+    # Nested K14 site_plan_spec declaring RAS inside plan must convert cleanly to CBCT_LPS.
+    lps_plan = [
+        {"fdi": 46, "platform_lps": [10.0, -20.0, 5.0], "apex_lps": [10.0, -20.0, -5.0], "length_mm": 10.0}
+    ]
+    nested_ras = {
+        "implant_sites": [
+            {
+                "fdi": 46,
+                "plan": {
+                    "coordinate_frame": "RAS",
+                    "platform_lps": [-10.0, 20.0, 5.0],
+                    "apex_lps": [-10.0, 20.0, -5.0],
+                    "length_mm": 10.0,
+                },
+            }
+        ]
+    }
+    cmp_ok = bench.compare_implant_poses(nested_ras, lps_plan)
+    assert cmp_ok["sites"][0]["dibix_converted_from_ras"] is True
+    assert cmp_ok["sites"][0]["entry_deviation_mm"] == pytest.approx(0.0, abs=1e-12)
+    assert cmp_ok["sites"][0]["apex_deviation_mm"] == pytest.approx(0.0, abs=1e-12)
+
+    # Contradictory explicit length_mm vs |apex - entry| must fail closed.
+    bad_len = [{"fdi": 46, "platform_lps": [0.0, 0.0, 0.0], "apex_lps": [0.0, 0.0, -10.0], "length_mm": 12.0}]
+    with pytest.raises(bench.BenchmarkError):
+        bench.load_implant_plan(bad_len)
+
+    # Boolean matrix_4x4 must not bypass frames.assert_rigid via float64 cast.
+    bool_mat = [
+        [True, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+    with pytest.raises(bench.BenchmarkError):
+        bench.load_implant_plan([{"fdi": 46, "matrix_4x4": bool_mat, "length_mm": 10.0}])
+
+    # Reflection matrix (det = -1) and inconsistent matrix translation/axis must fail closed.
+    refl_mat = [
+        [-1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+    with pytest.raises(bench.BenchmarkError):
+        bench.load_implant_plan([{"fdi": 46, "matrix_4x4": refl_mat, "length_mm": 10.0}])
+
+    id_mat = [
+        [1.0, 0.0, 0.0, 5.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+    with pytest.raises(bench.BenchmarkError):
+        bench.load_implant_plan(
+            [{"fdi": 46, "platform_lps": [0.0, 0.0, 0.0], "axis_lps": [0.0, 0.0, 1.0], "length_mm": 10.0, "matrix_4x4": id_mat}]
+        )
+
+    # Conflicting site map FDI key vs inner fdi, and conflicting frame aliases, must fail closed.
+    with pytest.raises(bench.BenchmarkError):
+        bench.load_implant_plan(
+            {"sites": {"46": {"fdi": 36, "entry_lps": [0.0, 0.0, 0.0], "apex_lps": [0.0, 0.0, -10.0]}}}
+        )
+    with pytest.raises(bench.BenchmarkError):
+        bench.load_implant_plan(
+            {
+                "coordinate_frame": "CBCT_LPS",
+                "frame": "RAS",
+                "implants": [{"fdi": 46, "entry_lps": [0.0, 0.0, 0.0], "apex_lps": [0.0, 0.0, -10.0]}],
+            }
+        )
+
+    # Pre-loaded site dict with NaN or non-unit axis passed directly must fail closed.
+    with pytest.raises(bench.BenchmarkError):
+        bench.compare_implant_poses(
+            {
+                "sites_by_fdi": {
+                    46: {
+                        "entry_lps": np.array([0.0, 0.0, 0.0]),
+                        "apex_lps": np.array([0.0, 0.0, -10.0]),
+                        "axis_lps": np.array([0.0, 0.0, -2.0]),
+                        "diameter_mm": 4.0,
+                        "length_mm": 10.0,
+                        "converted_from_ras": False,
+                    }
+                }
+            },
+            lps_plan,
+        )
+
+
+def test_strict_json_csv_rocking_polarity_bore_conflict_and_evildict_guards(tmp_path: Path) -> None:
+    # Bare "rocking" key must fail closed on ambiguous YES/TRUE/True instead of silently passing!
+    base_phys = {
+        "sample_id": "GUIDE-ADV-01",
+        "passive_seating": "PASS",
+        "sleeve_press_fit": "PASS",
+        "bore_id_error_mm": 0.02,
+    }
+    for ambiguous_rocking in ("YES", "TRUE", "1", True, "NO", "FALSE", False):
+        row = dict(base_phys)
+        row["rocking"] = ambiguous_rocking
+        res = bench.evaluate_physical_fit_log([row])
+        assert res["overall_status"] == "FAIL"
+        assert "MISSING_REQUIRED_MEASUREMENT" in res["samples"][0]["failure_reasons"]
+
+    # Contradictory bore_id_error_mm vs (measured_bore_id_mm - nominal_bore_id_mm) must fail closed.
+    bad_bore = dict(base_phys)
+    bad_bore.update(
+        {"rocking": "PASS", "measured_bore_id_mm": 5.30, "nominal_bore_id_mm": 5.00}
+    )
+    with pytest.raises(bench.BenchmarkError):
+        bench.evaluate_physical_fit_log([bad_bore])
+
+    # Duplicate JSON keys, NaN JSON constants, duplicate CSV headers, and ragged CSV rows must fail closed.
+    dup_json = tmp_path / "dup.json"
+    dup_json.write_text('{"fdi": 46, "fdi": 36}', encoding="utf-8")
+    with pytest.raises(bench.BenchmarkError):
+        bench.load_implant_plan(dup_json)
+
+    nan_json = tmp_path / "nan.json"
+    nan_json.write_text('[{"step": "a", "dibix_seconds": NaN, "bsr_seconds": 1.0}]', encoding="utf-8")
+    with pytest.raises(bench.BenchmarkError):
+        bench.load_timings(nan_json)
+
+    dup_csv = tmp_path / "dup.csv"
+    dup_csv.write_text("step,dibix_seconds,dibix_seconds,bsr_seconds\na,1,2,3\n", encoding="utf-8")
+    with pytest.raises(bench.BenchmarkError):
+        bench.load_timings(dup_csv)
+
+    ragged_csv = tmp_path / "ragged.csv"
+    ragged_csv.write_text("step,dibix_seconds,bsr_seconds\na,1,2,extra\n", encoding="utf-8")
+    with pytest.raises(bench.BenchmarkError):
+        bench.load_timings(ragged_csv)
+
+    # Non-plain dict subclass (EvilDict) must remain rejected by assert_zero_phi_and_paths.
+    class _EvilDict(dict):
+        pass
+
+    evil_rep = bench.run_benchmark(
+        timings=[{"step": "cad", "dibix_seconds": 12.0, "bsr_seconds": 10.0}]
+    )
+    evil_rep["extra"] = _EvilDict({"k": "v"})
+    with pytest.raises(bench.BenchmarkError):
+        bench.assert_zero_phi_and_paths(evil_rep)
+
+    # Markdown report surfaces non-manifold counts and overall timing slowdown outcome.
+    md = bench.render_markdown_report(
+        bench.run_benchmark(
+            timings=[{"step": "cad", "dibix_seconds": 12.0, "bsr_seconds": 10.0}]
+        )
+    )
+    assert "**TOTAL**" in md and "**SLOWER**" in md
+
+    # Host path scrubber handles POSIX-style //server/share paths and '+' chars.
+    unc_posix = "/" + "/server/share/case+01.stl"
+    assert bench.scrub_host_paths(f"src={unc_posix}") == "src=[REDACTED_PATH]"
+
+    # Symlink output target must fail closed with exit code 2.
+    real_target = tmp_path / "real.json"
+    link_target = tmp_path / "link.json"
+    real_target.write_text("{}", encoding="utf-8")
+    link_target.symlink_to(real_target)
+    t_csv = tmp_path / "ok.csv"
+    t_csv.write_text("step,dibix_seconds,bsr_seconds\ncad,12.0,10.0\n", encoding="utf-8")
+    assert bench.main(["--timings", str(t_csv), "--out-json", str(link_target)]) == 2
+
+    # Missing sleeve_specs required keys raise BenchmarkError instead of raw KeyError.
+    v_box, f_box = _make_closed_box(size_xyz=(20.0, 20.0, 20.0))
+    with pytest.raises(bench.BenchmarkError):
+        bench.compare_guide_meshes(
+            (v_box, f_box), (v_box, f_box), sleeve_specs=[{"fdi": 46}]
+        )

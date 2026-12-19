@@ -118,7 +118,7 @@ Mỗi tổ hợp `(Máy in 3D, Lô nhựa Guide Resin, Chiều dày lớp in)` t
 | Lỗ gắn sleeve quá chật / nứt cổ nhựa (`bore_id_error_mm < -0.05 mm`) | `guide.tube_gap_g_mm` (khe hở đường kính lỗ sleeve) | `0.20 mm` | Tăng `+0.02` đến `+0.04 mm` | In thanh coupon 3 lỗ (`-0.04`, `0.00`, `+0.04 mm` quanh mốc hiện tại); chọn mức có `|bore_id_error_mm| <= 0.04 mm` & sleeve giữ chặt không nứt. |
 | Lỗ gắn sleeve lỏng / sleeve xoay trơn (`bore_id_error_mm > +0.05 mm`) | `guide.tube_gap_g_mm` | `0.20 mm` | Giảm `-0.02` đến `-0.04 mm` | Như trên; xác nhận lại trên `3` máng in liên tiếp đạt `PASS`. |
 | Máng kích cứng, không xuống hết đỉnh múi ở cửa sổ kiểm tra (`passive_seating = FAIL`) | `guide.offset_mm` (khe hở lòng máng tựa răng) | `0.20 mm` | Tăng `+0.02` đến `+0.05 mm` (miền thường gặp `0.18–0.28 mm`) | Thử trên cả mẫu hàm dưới (`real_lower`) và hàm trên (`real_upper`): xuống khít thụ động `100%` cửa sổ, `0` bập bênh. |
-| Máng xuống dễ nhưng bập bênh nhẹ / rơ ngang (`rocking = FAIL` dù cửa sổ sát) | `guide.offset_mm` + kiểm tra vùng lẹm `guide.hug` | `0.20 mm` | Giảm `-0.02` đến `-0.04 mm` (và kiểm tra độ vênh sấy UV) | Đạt `3` lần in liên tiếp `passive_seating = PASS` và `rocking = PASS`. |
+| Máng xuống dễ nhưng bập bênh nhẹ / rơ ngang (`rocking = FAIL` dù cửa sổ sát) | `guide.offset_mm` + kiểm tra vùng lẹm `guide.hug.undercut_weight` | `0.20 mm` | Giảm `-0.02` đến `-0.04 mm` (và kiểm tra độ vênh sấy UV) | Đạt `3` lần in liên tiếp `passive_seating = PASS` và `rocking = PASS`. |
 
 ---
 

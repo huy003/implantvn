@@ -44,6 +44,7 @@ from ivn import frames  # noqa: E402
 import ivn.mesh_io as mesh_io  # noqa: E402
 from ivn.mesh_qc import MeshError, summarize_mesh_qc  # noqa: E402
 from ivn.phi_f06_guard import (  # noqa: E402
+    DICOM_FORBIDDEN_IDENTIFIER_TAGS,
     PhiF06GuardError,
     validate_clean_identifier,
     validate_clean_nested_payload,
@@ -98,14 +99,19 @@ PHYSICAL_FIT_FAILURE_REASONS: FrozenSet[str] = frozenset(
 
 _SHA256_HEX_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 
+_DICOM_FORBIDDEN_KEYS_CF: FrozenSet[str] = frozenset(
+    tag.casefold() for tag in DICOM_FORBIDDEN_IDENTIFIER_TAGS
+)
+
 # Host path scrubber built without literal OS user-home prefixes so check_portability passes cleanly.
 _HOST_PATH_SCRUB_RE = re.compile(
     r"(?:"
     r"file://[^\s\"'`<>|]+"
     r"|\\\\[A-Za-z0-9._$-]+\\[^\s\"'`<>|]+"
+    r"|(?<![A-Za-z0-9:])//[A-Za-z0-9._$-]+/[^\s\"'`<>|]+"
     r"|(?<![A-Za-z0-9])[A-Za-z]:[\\/][^\s\"'`<>|]*"
     r"|~[\\/][^\s\"'`<>|]*"
-    r"|(?<![A-Za-z0-9])/(?:[A-Za-z0-9._-]+/)*[A-Za-z0-9._-]+"
+    r"|(?<![A-Za-z0-9])/(?:[A-Za-z0-9._+@~-]+/)*[A-Za-z0-9._+@~-]+"
     r")"
 )
 
@@ -228,7 +234,7 @@ def _parse_fdi(value: object, field_name: str = "fdi") -> int:
             if upper.startswith(prefix) and upper[len(prefix):].isdigit():
                 upper = upper[len(prefix):]
                 break
-        if not upper.isdigit():
+        if not upper.isascii() or not upper.isdigit():
             raise BenchmarkError(f"{field_name}: invalid FDI tooth identifier")
         fdi = int(upper)
     else:
@@ -268,15 +274,89 @@ def _file_artifact_digest(path: Path, role: str) -> Dict[str, Any]:
     }
 
 
+def _strict_json_loads(text: str, role: str) -> Any:
+    """Parse JSON strictly, rejecting duplicate object keys and NaN/Infinity constants."""
+
+    def _no_dups(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
+        obj: Dict[str, Any] = {}
+        for k, v in pairs:
+            if k in obj:
+                raise BenchmarkError(f"{role}: duplicate JSON key detected")
+            obj[k] = v
+        return obj
+
+    def _no_nonfinite(token: str) -> Any:
+        raise BenchmarkError(f"{role}: non-finite JSON constant not allowed ({token})")
+
+    try:
+        return json.loads(
+            text,
+            object_pairs_hook=_no_dups,
+            parse_constant=_no_nonfinite,
+        )
+    except BenchmarkError:
+        raise
+    except (ValueError, TypeError, RecursionError):
+        raise BenchmarkError(f"{role}: invalid JSON syntax") from None
+
+
+def _strict_csv_rows(text: str, role: str) -> List[Dict[str, str]]:
+    """Parse CSV rows strictly, rejecting missing/duplicate headers, csv errors, and ragged rows."""
+    try:
+        reader = csv.DictReader(text.splitlines())
+        fieldnames = reader.fieldnames
+        if not fieldnames:
+            raise BenchmarkError(f"{role}: CSV missing header row")
+        seen_cols: set[str] = set()
+        for col in fieldnames:
+            if type(col) is not str or not col.strip():
+                raise BenchmarkError(f"{role}: CSV contains empty column header")
+            cf = col.strip().casefold()
+            if cf in seen_cols:
+                raise BenchmarkError(f"{role}: CSV contains duplicate column header")
+            seen_cols.add(cf)
+        rows: List[Dict[str, str]] = []
+        for idx, raw_row in enumerate(reader):
+            if None in raw_row:
+                raise BenchmarkError(f"{role}[{idx}]: CSV row has extra unkeyed columns")
+            rows.append(dict(raw_row))
+        return rows
+    except BenchmarkError:
+        raise
+    except csv.Error:
+        raise BenchmarkError(f"{role}: malformed CSV syntax") from None
+
+
+def _reject_dicom_forbidden_keys(mapping: Mapping[str, Any], label: str) -> None:
+    for k in mapping.keys():
+        if type(k) is not str:
+            raise BenchmarkError(f"{label}: non-string mapping key not allowed")
+        if k.casefold() in _DICOM_FORBIDDEN_KEYS_CF:
+            raise BenchmarkError(f"{label}: forbidden DICOM identifier key detected")
+
+
 def _assert_not_symlink_output(dest: Path, role: str) -> None:
     try:
         if dest.is_symlink():
             raise BenchmarkError(f"{role}: output path must not be a symlink")
+        if dest.exists() and not dest.is_file():
+            raise BenchmarkError(f"{role}: output path is not a regular file")
         for parent in dest.parents:
-            if sys.platform == "darwin" and str(parent) in ("/var", "/tmp", "/etc"):
+            if parent == Path(".") or parent == Path(".."):
+                continue
+            if sys.platform == "darwin" and parent.is_absolute() and str(parent) in ("/var", "/tmp", "/etc"):
                 continue
             if parent.is_symlink():
                 raise BenchmarkError(f"{role}: output parent directory must not be a symlink")
+        if not dest.is_absolute():
+            anchored = Path.cwd() / dest
+            if anchored.is_symlink():
+                raise BenchmarkError(f"{role}: output path must not be a symlink")
+            for parent in anchored.parents:
+                if sys.platform == "darwin" and parent.is_absolute() and str(parent) in ("/var", "/tmp", "/etc"):
+                    continue
+                if parent.is_symlink():
+                    raise BenchmarkError(f"{role}: output parent directory must not be a symlink")
     except BenchmarkError:
         raise
     except OSError:
@@ -301,12 +381,19 @@ def _atomic_write_utf8(dest: Path, content: str, *, role: str) -> None:
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(str(tmp_path), str(dest))
+    except OSError:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                sys.stderr.write("warning: unable to remove temporary output file\n")
+        raise BenchmarkError(f"{role}: unable to write output file") from None
     except BaseException:
         if tmp_path.exists():
             try:
                 tmp_path.unlink()
-            except OSError as unlink_err:
-                _ = unlink_err
+            except OSError:
+                sys.stderr.write("warning: unable to remove temporary output file\n")
         raise
 
 
@@ -324,9 +411,7 @@ def _resolve_plan_json_path(path: Path, role: str) -> Path:
             "bsr_plan.json",
         )
         found = [path / name for name in candidates if (path / name).is_file()]
-        if len(found) == 1:
-            return found[0]
-        if len(found) > 1:
+        if found:
             return found[0]
         raise BenchmarkError(f"{role}: export directory contains no recognized plan JSON")
     if not path.exists() or not path.is_file():
@@ -335,32 +420,38 @@ def _resolve_plan_json_path(path: Path, role: str) -> Path:
 
 
 def _normalize_frame_tag(raw_payload: Mapping[str, Any], role: str) -> str:
-    frame_val = (
-        raw_payload.get("coordinate_frame")
-        or raw_payload.get("coordinate_system")
-        or raw_payload.get("frame")
-    )
-    if frame_val is None:
+    present: List[str] = []
+    for key in ("coordinate_frame", "coordinate_system", "frame"):
+        if key in raw_payload and raw_payload[key] is not None:
+            clean_frame = _clean_str(raw_payload[key], f"{role}.{key}", max_len=32).upper()
+            if clean_frame in ("CBCT_LPS", "LPS", "DICOM_LPS"):
+                present.append("CBCT_LPS")
+            elif clean_frame in ("RAS", "SLICER_RAS", "MRML_RAS"):
+                present.append("RAS")
+            else:
+                raise BenchmarkError(f"{role}: unsupported coordinate frame (expected CBCT_LPS or RAS)")
+    if not present:
         return "CBCT_LPS"
-    clean_frame = _clean_str(frame_val, f"{role}.frame", max_len=32).upper()
-    if clean_frame in ("CBCT_LPS", "LPS", "DICOM_LPS"):
-        return "CBCT_LPS"
-    if clean_frame in ("RAS", "SLICER_RAS", "MRML_RAS"):
-        return "RAS"
-    raise BenchmarkError(f"{role}: unsupported coordinate frame (expected CBCT_LPS or RAS)")
+    if len(set(present)) > 1:
+        raise BenchmarkError(f"{role}: conflicting coordinate frame declarations")
+    return present[0]
 
 
 def _check_plan_units(raw_payload: Mapping[str, Any], role: str) -> None:
-    units_val = raw_payload.get("units", raw_payload.get("unit"))
-    if units_val is None:
-        return
-    if isinstance(units_val, Mapping):
-        len_u = units_val.get("length", "mm")
-        clean_u = _clean_str(len_u, f"{role}.units.length", max_len=16).lower()
-    else:
-        clean_u = _clean_str(units_val, f"{role}.units", max_len=16).lower()
-    if clean_u != "mm":
-        raise BenchmarkError(f"{role}: unsupported length unit (expected mm)")
+    present: List[str] = []
+    for key in ("units", "unit"):
+        if key in raw_payload and raw_payload[key] is not None:
+            units_val = raw_payload[key]
+            if isinstance(units_val, Mapping):
+                len_u = units_val.get("length", "mm")
+                clean_u = _clean_str(len_u, f"{role}.{key}.length", max_len=16).lower()
+            else:
+                clean_u = _clean_str(units_val, f"{role}.{key}", max_len=16).lower()
+            if clean_u != "mm":
+                raise BenchmarkError(f"{role}: unsupported length unit (expected mm)")
+            present.append(clean_u)
+    if len(set(present)) > 1:
+        raise BenchmarkError(f"{role}: conflicting length unit declarations")
 
 
 def _convert_point_to_lps(pt: np.ndarray, source_frame: str) -> np.ndarray:
@@ -378,58 +469,86 @@ def _normalize_single_site(
     fallback_fdi: Optional[int] = None,
 ) -> Dict[str, Any]:
     label = f"{role}.site[{idx}]"
-    site_frame = _normalize_frame_tag(raw_site, label) if (
-        "coordinate_frame" in raw_site or "coordinate_system" in raw_site or "frame" in raw_site
-    ) else default_frame
+    _reject_dicom_forbidden_keys(raw_site, label)
 
     # Unwrap K14 site_plan_spec {"fdi": 46, "plan": {...}} if present.
     inner: Mapping[str, Any] = raw_site
     if isinstance(raw_site.get("plan"), Mapping):
         inner = raw_site["plan"]
+        _reject_dicom_forbidden_keys(inner, f"{label}.plan")
 
-    raw_fdi = raw_site.get("fdi", raw_site.get("site_fdi", inner.get("fdi", fallback_fdi)))
-    if raw_fdi is None:
+    _check_plan_units(raw_site, label)
+    if inner is not raw_site:
+        _check_plan_units(inner, f"{label}.plan")
+
+    frame_keys = ("coordinate_frame", "coordinate_system", "frame")
+    raw_has_frame = any(raw_site.get(k) is not None for k in frame_keys)
+    inner_has_frame = inner is not raw_site and any(inner.get(k) is not None for k in frame_keys)
+    if raw_has_frame and inner_has_frame:
+        raw_f = _normalize_frame_tag(raw_site, label)
+        inner_f = _normalize_frame_tag(inner, f"{label}.plan")
+        if raw_f != inner_f:
+            raise BenchmarkError(f"{label}: conflicting coordinate frame between site and plan")
+        site_frame = raw_f
+    elif inner_has_frame:
+        site_frame = _normalize_frame_tag(inner, f"{label}.plan")
+    elif raw_has_frame:
+        site_frame = _normalize_frame_tag(raw_site, label)
+    else:
+        site_frame = default_frame
+
+    fdi_candidates: List[int] = []
+    if fallback_fdi is not None:
+        fdi_candidates.append(_parse_fdi(fallback_fdi, f"{label}.fdi_key"))
+    for src_map, src_lbl in ((raw_site, label), (inner, f"{label}.plan")):
+        if src_map is raw_site or inner is not raw_site:
+            for fk in ("fdi", "site_fdi"):
+                if src_map.get(fk) is not None:
+                    fdi_candidates.append(_parse_fdi(src_map[fk], f"{src_lbl}.{fk}"))
+    if not fdi_candidates:
         raise BenchmarkError(f"{label}: missing FDI site identifier")
-    fdi = _parse_fdi(raw_fdi, f"{label}.fdi")
+    if len(set(fdi_candidates)) > 1:
+        raise BenchmarkError(f"{label}: conflicting FDI site identifiers")
+    fdi = fdi_candidates[0]
 
     # Validate optional string metadata fields via ivn.phi_f06_guard (strict zero-PHI).
-    for str_key in ("id", "implant_id", "manufacturer", "model", "implant_kind", "catalog_ref", "notes"):
+    for str_key in ("id", "implant_id", "manufacturer", "model", "implant_kind", "catalog_ref", "notes", "comment"):
         for container in (raw_site, inner):
             val = container.get(str_key)
             if val is not None:
                 _clean_str(val, f"{label}.{str_key}", max_len=128)
 
-    # Extract entry / platform point.
-    entry_raw = None
-    for k in ("entry_lps", "platform_lps", "entry", "platform", "coronal_lps"):
+    # Extract entry / platform point and check consistency across any duplicate aliases.
+    entry_keys = ("entry_lps", "platform_lps", "entry", "platform", "coronal_lps")
+    entry_vecs: List[np.ndarray] = []
+    for k in entry_keys:
         if inner.get(k) is not None:
-            entry_raw = inner[k]
-            break
-        if raw_site.get(k) is not None:
-            entry_raw = raw_site[k]
-            break
-
-    if (
-        inner.get("entry_lps") is not None
-        and inner.get("platform_lps") is not None
-    ):
-        e_chk = _vec3_float(inner["entry_lps"], f"{label}.entry_lps")
-        p_chk = _vec3_float(inner["platform_lps"], f"{label}.platform_lps")
-        if float(np.linalg.norm(e_chk - p_chk)) > 1e-5:
-            raise BenchmarkError(f"{label}: entry_lps and platform_lps disagree by > 1e-5 mm")
+            entry_vecs.append(_vec3_float(inner[k], f"{label}.{k}"))
+        if inner is not raw_site and raw_site.get(k) is not None:
+            entry_vecs.append(_vec3_float(raw_site[k], f"{label}.{k}"))
+    if len(entry_vecs) > 1:
+        for other_e in entry_vecs[1:]:
+            if float(np.linalg.norm(entry_vecs[0] - other_e)) > 1e-5:
+                raise BenchmarkError(f"{label}: conflicting entry_lps / platform_lps coordinates (> 1e-5 mm)")
+    entry_raw_vec: Optional[np.ndarray] = entry_vecs[0] if entry_vecs else None
 
     mat_raw = inner.get("matrix_4x4", raw_site.get("matrix_4x4"))
     mat_4x4: Optional[np.ndarray] = None
     if mat_raw is not None:
+        # Reject bools/strings before passing raw matrix to frames.assert_rigid.
         try:
+            frames.assert_rigid(mat_raw, name=f"{label}.matrix_4x4")
             mat_arr = np.asarray(mat_raw, dtype=np.float64)
-            frames.assert_rigid(mat_arr, name=f"{label}.matrix_4x4")
+            mat_4x4 = frames.ras_to_lps_matrix(mat_arr) if site_frame == "RAS" else mat_arr
+            frames.assert_rigid(mat_4x4, name=f"{label}.matrix_4x4_lps")
         except (frames.FrameError, TypeError, ValueError):
             raise BenchmarkError(f"{label}: non-rigid or invalid matrix_4x4") from None
-        mat_4x4 = frames.ras_to_lps_matrix(mat_arr) if site_frame == "RAS" else mat_arr
 
-    if entry_raw is not None:
-        entry_lps = _convert_point_to_lps(_vec3_float(entry_raw, f"{label}.entry"), site_frame)
+    if entry_raw_vec is not None:
+        entry_lps = _convert_point_to_lps(entry_raw_vec, site_frame)
+        if mat_4x4 is not None:
+            if float(np.linalg.norm(mat_4x4[:3, 3] - entry_lps)) > 5e-3:
+                raise BenchmarkError(f"{label}: matrix_4x4 translation inconsistent with entry_lps")
     elif mat_4x4 is not None:
         entry_lps = mat_4x4[:3, 3].astype(np.float64, copy=True)
     else:
@@ -474,6 +593,8 @@ def _normalize_single_site(
         if not math.isfinite(geom_len) or geom_len <= 1e-6:
             raise BenchmarkError(f"{label}: degenerate implant (|apex - entry| <= 1e-6 mm)")
         axis_lps = vec / geom_len
+        if explicit_length_mm is not None and abs(explicit_length_mm - geom_len) > 5e-3:
+            raise BenchmarkError(f"{label}: length_mm inconsistent with |apex - entry|")
         if axis_raw is not None:
             given_ax = _convert_point_to_lps(_vec3_float(axis_raw, f"{label}.axis"), site_frame)
             ax_norm = float(np.linalg.norm(given_ax))
@@ -486,7 +607,15 @@ def _normalize_single_site(
             )
             if ang > 1e-3:
                 raise BenchmarkError(f"{label}: axis_lps inconsistent with (apex - entry)")
-        length_mm = explicit_length_mm if explicit_length_mm is not None else geom_len
+        if mat_4x4 is not None:
+            mat_ax = mat_4x4[:3, 2].astype(np.float64, copy=False)
+            mat_ang = math.atan2(
+                float(np.linalg.norm(np.cross(axis_lps, mat_ax))),
+                float(np.dot(axis_lps, mat_ax)),
+            )
+            if mat_ang > 1e-3:
+                raise BenchmarkError(f"{label}: matrix_4x4 z-axis inconsistent with implant axis")
+        length_mm = geom_len
     else:
         if explicit_length_mm is None:
             raise BenchmarkError(f"{label}: length_mm required when apex_lps is omitted")
@@ -500,6 +629,14 @@ def _normalize_single_site(
         if not math.isfinite(ax_norm) or ax_norm <= 1e-9:
             raise BenchmarkError(f"{label}: zero-length axis vector")
         axis_lps = given_ax / ax_norm
+        if axis_raw is not None and mat_4x4 is not None:
+            mat_ax = mat_4x4[:3, 2].astype(np.float64, copy=False)
+            mat_ang = math.atan2(
+                float(np.linalg.norm(np.cross(axis_lps, mat_ax))),
+                float(np.dot(axis_lps, mat_ax)),
+            )
+            if mat_ang > 1e-3:
+                raise BenchmarkError(f"{label}: matrix_4x4 z-axis inconsistent with axis_lps")
         length_mm = explicit_length_mm
         apex_lps = entry_lps + length_mm * axis_lps
 
@@ -512,7 +649,12 @@ def _normalize_single_site(
         height_s = raw_sleeve.get("height_mm", 5.0)
         offset_s = raw_sleeve.get("offset_from_platform_mm", 0.0)
         center_s = raw_sleeve.get("center_lps", raw_sleeve.get("center"))
-        if inner_r is not None:
+        if inner_r is not None and inner_d is not None:
+            nom_r = _finite_float(inner_r, f"{label}.sleeve.inner_radius_mm", positive=True)
+            nom_r_from_d = 0.5 * _finite_float(inner_d, f"{label}.sleeve.inner_diameter_mm", positive=True)
+            if abs(nom_r - nom_r_from_d) > 1e-5:
+                raise BenchmarkError(f"{label}: sleeve inner_radius_mm conflicts with inner_diameter_mm")
+        elif inner_r is not None:
             nom_r = _finite_float(inner_r, f"{label}.sleeve.inner_radius_mm", positive=True)
         elif inner_d is not None:
             nom_r = 0.5 * _finite_float(inner_d, f"{label}.sleeve.inner_diameter_mm", positive=True)
@@ -559,9 +701,10 @@ def load_implant_plan(
         resolved = _resolve_plan_json_path(Path(source), safe_role)
         artifact = _file_artifact_digest(resolved, safe_role)
         try:
-            raw_data = json.loads(resolved.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+            plan_text = resolved.read_text(encoding="utf-8").lstrip("\ufeff")
+        except (OSError, UnicodeDecodeError):
             raise BenchmarkError(f"{safe_role}: invalid or unreadable JSON plan") from None
+        raw_data = _strict_json_loads(plan_text, safe_role)
     elif isinstance(source, Mapping):
         raw_data = dict(source)
     elif isinstance(source, _AbcSequence) and not isinstance(source, (bytes, bytearray)):
@@ -576,7 +719,8 @@ def load_implant_plan(
     else:
         raise BenchmarkError(f"{safe_role}: plan JSON root must be an object or array")
 
-    for meta_str_key in ("case_id", "plan_id", "dataset_id", "label"):
+    _reject_dicom_forbidden_keys(raw_payload, safe_role)
+    for meta_str_key in ("case_id", "plan_id", "dataset_id", "label", "notes", "comment"):
         val = raw_payload.get(meta_str_key)
         if val is not None:
             _clean_str(val, f"{safe_role}.{meta_str_key}", max_len=128)
@@ -668,12 +812,18 @@ def compare_implant_poses(
         d_site = dibix_sites[fdi]
         b_site = bsr_sites[fdi]
 
-        d_entry: np.ndarray = d_site["entry_lps"]
-        b_entry: np.ndarray = b_site["entry_lps"]
-        d_apex: np.ndarray = d_site["apex_lps"]
-        b_apex: np.ndarray = b_site["apex_lps"]
-        d_axis: np.ndarray = d_site["axis_lps"]
-        b_axis: np.ndarray = b_site["axis_lps"]
+        d_entry = _vec3_float(d_site["entry_lps"], f"dibix_plan.site[{fdi}].entry_lps")
+        b_entry = _vec3_float(b_site["entry_lps"], f"bsr_plan.site[{fdi}].entry_lps")
+        d_apex = _vec3_float(d_site["apex_lps"], f"dibix_plan.site[{fdi}].apex_lps")
+        b_apex = _vec3_float(b_site["apex_lps"], f"bsr_plan.site[{fdi}].apex_lps")
+        d_axis_raw = _vec3_float(d_site["axis_lps"], f"dibix_plan.site[{fdi}].axis_lps")
+        b_axis_raw = _vec3_float(b_site["axis_lps"], f"bsr_plan.site[{fdi}].axis_lps")
+        d_ax_norm = float(np.linalg.norm(d_axis_raw))
+        b_ax_norm = float(np.linalg.norm(b_axis_raw))
+        if abs(d_ax_norm - 1.0) > 1e-6 or abs(b_ax_norm - 1.0) > 1e-6:
+            raise BenchmarkError(f"compare_implant_poses: non-unit axis_lps at FDI {fdi}")
+        d_axis = d_axis_raw / d_ax_norm
+        b_axis = b_axis_raw / b_ax_norm
 
         delta_entry_vec = d_entry - b_entry
         entry_dev_mm = float(np.linalg.norm(delta_entry_vec))
@@ -781,6 +931,31 @@ def compare_implant_poses(
 # =============================================================================
 
 
+def _validate_mesh_arrays(
+    raw_v: object,
+    raw_f: object,
+    safe_role: str,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Validate mesh vertex/face arrays strictly without coercing bools, strings, or floats."""
+    if not isinstance(raw_v, np.ndarray) or not isinstance(raw_f, np.ndarray):
+        raise BenchmarkError(f"{safe_role}: vertices and faces must be numpy ndarrays")
+    if raw_v.dtype == bool or raw_v.dtype.kind not in "fiu":
+        raise BenchmarkError(f"{safe_role}: vertices must have real numeric dtype (no bool/string/object)")
+    if raw_f.dtype == bool or raw_f.dtype.kind not in "iu":
+        raise BenchmarkError(f"{safe_role}: faces must have integer dtype (no bool/float/object)")
+    if raw_v.ndim != 2 or raw_v.shape[1] != 3 or len(raw_v) < 3:
+        raise BenchmarkError(f"{safe_role}: invalid vertex array shape")
+    if raw_f.ndim != 2 or raw_f.shape[1] != 3 or len(raw_f) < 1:
+        raise BenchmarkError(f"{safe_role}: invalid face array shape")
+    if int(raw_f.min()) < 0 or int(raw_f.max()) >= len(raw_v):
+        raise BenchmarkError(f"{safe_role}: face vertex index out of bounds")
+    v = np.ascontiguousarray(raw_v, dtype=np.float64)
+    if not bool(np.all(np.isfinite(v))) or float(np.max(np.abs(v))) > 1e100:
+        raise BenchmarkError(f"{safe_role}: vertices contain non-finite or out-of-range coordinates")
+    f = np.ascontiguousarray(raw_f, dtype=np.int64)
+    return v, f
+
+
 def read_stl_mesh(
     source: Union[str, os.PathLike[str], Tuple[np.ndarray, np.ndarray]],
     *,
@@ -794,14 +969,7 @@ def read_stl_mesh(
         and isinstance(source[0], np.ndarray)
         and isinstance(source[1], np.ndarray)
     ):
-        v = np.ascontiguousarray(source[0], dtype=np.float64)
-        f = np.ascontiguousarray(source[1], dtype=np.int64)
-        if v.ndim != 2 or v.shape[1] != 3 or len(v) < 3 or not bool(np.all(np.isfinite(v))):
-            raise BenchmarkError(f"{safe_role}: invalid vertex array")
-        if f.ndim != 2 or f.shape[1] != 3 or len(f) < 1:
-            raise BenchmarkError(f"{safe_role}: invalid face array")
-        if int(f.min()) < 0 or int(f.max()) >= len(v):
-            raise BenchmarkError(f"{safe_role}: face vertex index out of bounds")
+        v, f = _validate_mesh_arrays(source[0], source[1], safe_role)
         return v, f, None
 
     if not isinstance(source, (str, os.PathLike)):
@@ -832,11 +1000,8 @@ def read_stl_mesh(
         v_loaded, f_loaded = stl_loader(path)
     except (mesh_io.MeshIOError, MeshError, OSError, ValueError):
         raise BenchmarkError(f"{safe_role}: failed to load valid STL mesh") from None
-    return (
-        np.ascontiguousarray(v_loaded, dtype=np.float64),
-        np.ascontiguousarray(f_loaded, dtype=np.int64),
-        artifact,
-    )
+    v, f = _validate_mesh_arrays(v_loaded, f_loaded, safe_role)
+    return v, f, artifact
 
 
 def _barycentric_templates(k: int) -> Tuple[np.ndarray, np.ndarray]:
@@ -949,11 +1114,13 @@ def _sample_surface_deterministic(
     Returns ``(query_points, area_weights, kdtree_points, kdtree_face_ids, effective_spacing_mm)``.
     """
     if sampling_mode == "vertices_only":
-        uniq_v, uniq_idx = np.unique(vertices, axis=0, return_index=True)
+        ref_idx = np.unique(faces)
+        ref_v = vertices[ref_idx]
+        uniq_v, uniq_pos = np.unique(ref_v, axis=0, return_index=True)
         vert_to_face = np.zeros(len(vertices), dtype=np.int64)
         vert_to_face[faces.ravel()] = np.repeat(np.arange(len(faces), dtype=np.int64), 3)
         weights = np.ones(len(uniq_v), dtype=np.float64)
-        return uniq_v, weights, uniq_v, vert_to_face[uniq_idx], 0.0
+        return uniq_v, weights, uniq_v, vert_to_face[ref_idx[uniq_pos]], 0.0
 
     v0 = vertices[faces[:, 0]]
     v1 = vertices[faces[:, 1]]
@@ -1031,49 +1198,112 @@ def _sample_surface_deterministic(
     return query_pts, area_weights, tree_pts, tree_face_ids, eff_spacing
 
 
+def _build_scale_bucket_trees(
+    tree_pts: np.ndarray,
+    tree_face_ids: np.ndarray,
+    target_vertices: np.ndarray,
+    target_faces: np.ndarray,
+    *,
+    sampling_mode: str,
+) -> List[Tuple[cKDTree, np.ndarray, float]]:
+    """Build multi-scale ``cKDTree`` buckets so dense tiny triangles cannot hide large nearby faces.
+
+    Returns list of ``(tree, face_ids, max_subtri_edge_mm)`` covering all sampled faces.
+    """
+    full_tree = cKDTree(tree_pts)
+    if sampling_mode == "vertices_only" or len(tree_pts) == 0:
+        return [(full_tree, tree_face_ids, 0.0)]
+
+    # Compute true subtriangle edge scale per face sample using face edge length and sample multiplicity.
+    v0 = target_vertices[target_faces[:, 0]]
+    v1 = target_vertices[target_faces[:, 1]]
+    v2 = target_vertices[target_faces[:, 2]]
+    face_max_edge = np.maximum(
+        np.linalg.norm(v1 - v0, axis=1),
+        np.maximum(np.linalg.norm(v2 - v1, axis=1), np.linalg.norm(v0 - v2, axis=1)),
+    )
+    sample_edge = face_max_edge[tree_face_ids]
+    h_max = float(np.max(sample_edge))
+    if h_max <= 0.0 or float(np.min(sample_edge)) >= 0.25 * h_max:
+        return [(full_tree, tree_face_ids, h_max)]
+
+    # Estimate per-face subdivision spacing via multiplicity (samples_per_face = k^2 + (k+1)(k+2)/2).
+    # Bucket by raw face max_edge so tiny clusters (e.g. 0.005 mm) stay isolated from large faces (e.g. 20 mm).
+    buckets: List[Tuple[cKDTree, np.ndarray, float]] = [(full_tree, tree_face_ids, h_max)]
+    edges_lo = (0.05 * h_max, 0.25 * h_max)
+    masks = [
+        sample_edge < edges_lo[0],
+        (sample_edge >= edges_lo[0]) & (sample_edge < edges_lo[1]),
+        sample_edge >= edges_lo[1],
+    ]
+    non_empty = [m for m in masks if bool(np.any(m))]
+    if len(non_empty) >= 2:
+        # Only need extra bucket trees for the coarser bands (finer bands are already well-represented in full_tree,
+        # and coarse bands prevent fine clusters from crowding out large flat faces).
+        for m in masks[1:]:
+            if bool(np.any(m)):
+                buckets.append((cKDTree(tree_pts[m]), tree_face_ids[m], float(np.max(sample_edge[m]))))
+    return buckets
+
+
 def _query_nearest_surface_dist(
     query_pts: np.ndarray,
-    target_tree: cKDTree,
+    target_tree: Union[cKDTree, Sequence[Tuple[cKDTree, np.ndarray, float]]],
     target_tree_face_ids: np.ndarray,
     target_vertices: np.ndarray,
     target_faces: np.ndarray,
     *,
     sampling_mode: str,
 ) -> np.ndarray:
-    """Query nearest surface distance in mm via ``cKDTree`` + exact candidate triangle projection."""
+    """Query nearest surface distance in mm via multi-scale ``cKDTree`` + exact triangle projection."""
+    if isinstance(target_tree, cKDTree):
+        trees: List[Tuple[cKDTree, np.ndarray, float]] = [(target_tree, target_tree_face_ids, 0.0)]
+    else:
+        trees = list(target_tree)
+
     if sampling_mode == "vertices_only":
-        dists_v, _ = target_tree.query(query_pts)
-        return np.asarray(dists_v, dtype=np.float64)
+        dists_v, _ = trees[0][0].query(query_pts)
+        out_v = np.asarray(dists_v, dtype=np.float64)
+        if not bool(np.all(np.isfinite(out_v))):
+            raise BenchmarkError("guide_stl: non-finite surface distance encountered")
+        return out_v
 
-    k_neighbors = min(8, int(target_tree.n))
-    kd_dists, kd_idx = target_tree.query(query_pts, k=k_neighbors)
-    kd_dists_arr = np.asarray(kd_dists, dtype=np.float64)
-    kd_idx_arr = np.asarray(kd_idx, dtype=np.int64)
-    if kd_dists_arr.ndim == 1:
-        kd_dists_arr = kd_dists_arr[:, None]
-        kd_idx_arr = kd_idx_arr[:, None]
+    best: Optional[np.ndarray] = None
+    for b_idx, (tree_obj, fids_map, _b_edge) in enumerate(trees):
+        k_neighbors = min(8 if b_idx > 0 else 16, int(tree_obj.n))
+        kd_dists, kd_idx = tree_obj.query(query_pts, k=k_neighbors)
+        kd_dists_arr = np.asarray(kd_dists, dtype=np.float64)
+        kd_idx_arr = np.asarray(kd_idx, dtype=np.int64)
+        if kd_dists_arr.ndim == 1:
+            kd_dists_arr = kd_dists_arr[:, None]
+            kd_idx_arr = kd_idx_arr[:, None]
 
-    best = kd_dists_arr[:, 0].copy()
-    nonzero = best > 1e-13
-    if not bool(np.any(nonzero)):
-        return np.zeros(len(query_pts), dtype=np.float64)
+        cand_best = kd_dists_arr[:, 0].copy()
+        if best is None:
+            best = cand_best
+        nonzero = best > 1e-13
+        if not bool(np.any(nonzero)):
+            return np.zeros(len(query_pts), dtype=np.float64)
 
-    pts_nz = query_pts[nonzero]
-    idx_nz = kd_idx_arr[nonzero]
-    best_nz = best[nonzero]
+        pts_nz = query_pts[nonzero]
+        idx_nz = kd_idx_arr[nonzero]
+        best_nz = best[nonzero]
 
-    for col in range(idx_nz.shape[1]):
-        fids = target_tree_face_ids[idx_nz[:, col]]
-        tri = target_faces[fids]
-        tri_d = _point_to_triangle_dist(
-            pts_nz,
-            target_vertices[tri[:, 0]],
-            target_vertices[tri[:, 1]],
-            target_vertices[tri[:, 2]],
-        )
-        best_nz = np.minimum(best_nz, tri_d)
+        for col in range(idx_nz.shape[1]):
+            fids = fids_map[idx_nz[:, col]]
+            tri = target_faces[fids]
+            tri_d = _point_to_triangle_dist(
+                pts_nz,
+                target_vertices[tri[:, 0]],
+                target_vertices[tri[:, 1]],
+                target_vertices[tri[:, 2]],
+            )
+            best_nz = np.minimum(best_nz, tri_d)
+        best[nonzero] = best_nz
 
-    best[nonzero] = best_nz
+    assert best is not None
+    if not bool(np.all(np.isfinite(best))):
+        raise BenchmarkError("guide_stl: non-finite surface distance encountered")
     return best
 
 
@@ -1099,11 +1329,28 @@ def _directional_stats(
     weights: np.ndarray,
     vertex_dists: np.ndarray,
 ) -> Dict[str, float]:
+    if (
+        len(query_dists) == 0
+        or len(vertex_dists) == 0
+        or not bool(np.all(np.isfinite(query_dists)))
+        or not bool(np.all(np.isfinite(vertex_dists)))
+        or not bool(np.all(np.isfinite(weights)))
+    ):
+        raise BenchmarkError("guide_stl: non-finite or empty surface distance statistics")
     total_w = float(np.sum(weights))
-    mean_mm = float(np.sum(weights * query_dists) / total_w)
-    rms_mm = float(math.sqrt(float(np.sum(weights * (query_dists * query_dists)) / total_w)))
+    if not math.isfinite(total_w) or total_w <= 0.0:
+        raise BenchmarkError("guide_stl: non-positive or non-finite surface weight sum")
+    with np.errstate(over="ignore", invalid="ignore"):
+        sq = query_dists * query_dists
+        mean_mm = float(np.sum(weights * query_dists) / total_w)
+        rms_sq = float(np.sum(weights * sq) / total_w)
+    if not (math.isfinite(mean_mm) and math.isfinite(rms_sq) and rms_sq >= 0.0):
+        raise BenchmarkError("guide_stl: surface distance summary overflow")
+    rms_mm = float(math.sqrt(rms_sq))
     p95_mm, p99_mm = _weighted_quantiles(query_dists, weights, (0.95, 0.99))
     max_mm = float(max(float(np.max(query_dists)), float(np.max(vertex_dists))))
+    if not all(math.isfinite(x) for x in (mean_mm, rms_mm, p95_mm, p99_mm, max_mm)):
+        raise BenchmarkError("guide_stl: non-finite surface distance metric")
     return {
         "mean_mm": mean_mm,
         "rms_mm": rms_mm,
@@ -1113,8 +1360,17 @@ def _directional_stats(
     }
 
 
-def _clean_qc_summary(vertices: np.ndarray, faces: np.ndarray, *, check_self_intersections: bool) -> Dict[str, Any]:
-    raw_qc = summarize_mesh_qc(vertices, faces, check_self_intersections=check_self_intersections)
+def _clean_qc_summary(
+    vertices: np.ndarray,
+    faces: np.ndarray,
+    *,
+    check_self_intersections: bool,
+    role: str = "guide_stl",
+) -> Dict[str, Any]:
+    try:
+        raw_qc = summarize_mesh_qc(vertices, faces, check_self_intersections=check_self_intersections)
+    except (MeshError, ValueError, TypeError):
+        raise BenchmarkError(f"{role}: mesh QC validation failed") from None
     return {
         "n_vertices": int(raw_qc["n_vertices"]),
         "n_faces": int(raw_qc["n_faces"]),
@@ -1162,8 +1418,13 @@ def _extract_bore_cylinder(
     vertices: np.ndarray,
     faces: np.ndarray,
     spec: Mapping[str, Any],
+    *,
+    require_inward: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """Estimate cylindrical sleeve-bore axis, center, and inner radius from guide STL faces."""
+    for req_k in ("center_lps", "axis_lps", "nominal_radius_mm"):
+        if req_k not in spec or spec[req_k] is None:
+            raise BenchmarkError(f"sleeve_spec: missing required field '{req_k}'")
     c0 = _vec3_float(spec["center_lps"], "sleeve_spec.center_lps")
     u_raw = _vec3_float(spec["axis_lps"], "sleeve_spec.axis_lps")
     u_norm = float(np.linalg.norm(u_raw))
@@ -1210,7 +1471,12 @@ def _extract_bore_cylinder(
         & (np.abs(radial_dot) >= 0.80)
     )
     inward = cand & (radial_dot <= -0.80)
-    mask = inward if int(np.count_nonzero(inward)) >= 6 else cand
+    if int(np.count_nonzero(inward)) >= 6:
+        mask = inward
+    elif require_inward:
+        return None
+    else:
+        mask = cand
     if int(np.count_nonzero(mask)) < 6:
         return None
 
@@ -1225,9 +1491,14 @@ def _extract_bore_cylinder(
     fn_b = fn[mask]
     fa_b = fa[mask]
     scatter = (fn_b * fa_b[:, None]).T @ fn_b
-    _eigvals, eigvecs = np.linalg.eigh(scatter)
+    eigvals, eigvecs = np.linalg.eigh(scatter)
+    if float(eigvals[2]) <= 1e-12 or float(eigvals[1]) <= 0.05 * float(eigvals[2]):
+        return None
     axis_est = eigvecs[:, 0].astype(np.float64, copy=True)
-    axis_est /= float(np.linalg.norm(axis_est))
+    ax_est_norm = float(np.linalg.norm(axis_est))
+    if not math.isfinite(ax_est_norm) or ax_est_norm <= 1e-12:
+        return None
+    axis_est /= ax_est_norm
     if float(np.dot(axis_est, u0)) < 0.0:
         axis_est = -axis_est
 
@@ -1277,6 +1548,9 @@ def _compare_sleeve_bores(
     bsr_v: np.ndarray,
     bsr_f: np.ndarray,
     sleeve_specs: Sequence[Mapping[str, Any]],
+    *,
+    dibix_require_inward: bool = False,
+    bsr_require_inward: bool = False,
 ) -> List[Dict[str, Any]]:
     results: List[Dict[str, Any]] = []
     seen_ids: set[str] = set()
@@ -1294,8 +1568,8 @@ def _compare_sleeve_bores(
             raise BenchmarkError(f"sleeve_specs[{idx}]: duplicate sleeve identifier")
         seen_ids.add(sleeve_id)
 
-        d_cyl = _extract_bore_cylinder(dibix_v, dibix_f, spec)
-        b_cyl = _extract_bore_cylinder(bsr_v, bsr_f, spec)
+        d_cyl = _extract_bore_cylinder(dibix_v, dibix_f, spec, require_inward=dibix_require_inward)
+        b_cyl = _extract_bore_cylinder(bsr_v, bsr_f, spec, require_inward=bsr_require_inward)
 
         if d_cyl is None or b_cyl is None:
             results.append(
@@ -1371,8 +1645,12 @@ def compare_guide_meshes(
     dibix_v, dibix_f, _dibix_art = read_stl_mesh(dibix_stl, role="dibix_stl")
     bsr_v, bsr_f, _bsr_art = read_stl_mesh(bsr_stl, role="bsr_stl")
 
-    dibix_qc = _clean_qc_summary(dibix_v, dibix_f, check_self_intersections=check_self_intersections)
-    bsr_qc = _clean_qc_summary(bsr_v, bsr_f, check_self_intersections=check_self_intersections)
+    dibix_qc = _clean_qc_summary(
+        dibix_v, dibix_f, check_self_intersections=check_self_intersections, role="dibix_stl"
+    )
+    bsr_qc = _clean_qc_summary(
+        bsr_v, bsr_f, check_self_intersections=check_self_intersections, role="bsr_stl"
+    )
 
     q_a, w_a, tree_pts_a, tree_fids_a, eff_a = _sample_surface_deterministic(
         dibix_v,
@@ -1389,20 +1667,27 @@ def compare_guide_meshes(
         sampling_mode=sampling_mode,
     )
 
-    tree_a = cKDTree(tree_pts_a)
-    tree_b = cKDTree(tree_pts_b)
+    trees_a = _build_scale_bucket_trees(
+        tree_pts_a, tree_fids_a, dibix_v, dibix_f, sampling_mode=sampling_mode
+    )
+    trees_b = _build_scale_bucket_trees(
+        tree_pts_b, tree_fids_b, bsr_v, bsr_f, sampling_mode=sampling_mode
+    )
+
+    dibix_ref_v = np.unique(dibix_v[np.unique(dibix_f)], axis=0)
+    bsr_ref_v = np.unique(bsr_v[np.unique(bsr_f)], axis=0)
 
     d_a2b_arr = _query_nearest_surface_dist(
         q_a,
-        tree_b,
+        trees_b,
         tree_fids_b,
         bsr_v,
         bsr_f,
         sampling_mode=sampling_mode,
     )
     d_va2b_arr = _query_nearest_surface_dist(
-        dibix_v,
-        tree_b,
+        dibix_ref_v,
+        trees_b,
         tree_fids_b,
         bsr_v,
         bsr_f,
@@ -1410,15 +1695,15 @@ def compare_guide_meshes(
     )
     d_b2a_arr = _query_nearest_surface_dist(
         q_b,
-        tree_a,
+        trees_a,
         tree_fids_a,
         dibix_v,
         dibix_f,
         sampling_mode=sampling_mode,
     )
     d_vb2a_arr = _query_nearest_surface_dist(
-        bsr_v,
-        tree_a,
+        bsr_ref_v,
+        trees_a,
         tree_fids_a,
         dibix_v,
         dibix_f,
@@ -1431,10 +1716,18 @@ def compare_guide_meshes(
     sym_dists = np.concatenate((d_a2b_arr, d_b2a_arr))
     sym_weights = np.concatenate((w_a, w_b))
     sym_total_w = float(np.sum(sym_weights))
-    sym_mean = float(np.sum(sym_weights * sym_dists) / sym_total_w)
-    sym_rms = float(math.sqrt(float(np.sum(sym_weights * (sym_dists * sym_dists)) / sym_total_w)))
+    if not math.isfinite(sym_total_w) or sym_total_w <= 0.0:
+        raise BenchmarkError("guide_stl: non-positive symmetric surface weight sum")
+    with np.errstate(over="ignore", invalid="ignore"):
+        sym_mean = float(np.sum(sym_weights * sym_dists) / sym_total_w)
+        sym_rms_sq = float(np.sum(sym_weights * (sym_dists * sym_dists)) / sym_total_w)
+    if not (math.isfinite(sym_mean) and math.isfinite(sym_rms_sq) and sym_rms_sq >= 0.0):
+        raise BenchmarkError("guide_stl: symmetric surface distance overflow")
+    sym_rms = float(math.sqrt(sym_rms_sq))
     sym_p95, sym_p99 = _weighted_quantiles(sym_dists, sym_weights, (0.95, 0.99))
     sym_hausdorff = float(max(stats_a2b["max_mm"], stats_b2a["max_mm"]))
+    if not all(math.isfinite(x) for x in (sym_mean, sym_rms, sym_p95, sym_p99, sym_hausdorff)):
+        raise BenchmarkError("guide_stl: non-finite symmetric surface distance metric")
 
     vol_a = dibix_qc["signed_volume_mm3"]
     vol_b = bsr_qc["signed_volume_mm3"]
@@ -1451,8 +1744,25 @@ def compare_guide_meshes(
         if sampling_mode == "dense_surface"
         else "cKDTree_vertices_only"
     )
+    disclosure_text = (
+        "ESTIMATED — Dense barycentric surface sampling via scipy.spatial.cKDTree in CBCT_LPS (mm)."
+        if sampling_mode == "dense_surface"
+        else "ESTIMATED — Vertices-only sampling via scipy.spatial.cKDTree in CBCT_LPS (mm)."
+    )
     sleeve_comparisons: Optional[List[Dict[str, Any]]] = (
-        _compare_sleeve_bores(dibix_v, dibix_f, bsr_v, bsr_f, sleeve_specs)
+        _compare_sleeve_bores(
+            dibix_v,
+            dibix_f,
+            bsr_v,
+            bsr_f,
+            sleeve_specs,
+            dibix_require_inward=bool(
+                dibix_qc["is_closed_manifold"] and dibix_qc["positive_signed_volume"] is True
+            ),
+            bsr_require_inward=bool(
+                bsr_qc["is_closed_manifold"] and bsr_qc["positive_signed_volume"] is True
+            ),
+        )
         if sleeve_specs is not None
         else None
     )
@@ -1486,9 +1796,7 @@ def compare_guide_meshes(
             "bsr_query_samples": int(len(q_b)),
             "dibix_kdtree_points": int(len(tree_pts_a)),
             "bsr_kdtree_points": int(len(tree_pts_b)),
-            "disclosure": (
-                "ESTIMATED — Dense barycentric surface sampling via scipy.spatial.cKDTree in CBCT_LPS (mm)."
-            ),
+            "disclosure": disclosure_text,
         },
         "sleeve_bore_comparisons": sleeve_comparisons,
     }
@@ -1510,17 +1818,13 @@ def load_timings(
         ext = path.suffix.lower()
         try:
             text = path.read_text(encoding="utf-8").lstrip("\ufeff")
-        except OSError:
+        except (OSError, UnicodeDecodeError):
             raise BenchmarkError("timings: unable to read timings file") from None
         if ext == ".csv":
-            reader = csv.DictReader(text.splitlines())
-            raw_rows: List[Mapping[str, Any]] = [dict(r) for r in reader]
+            raw_rows: List[Mapping[str, Any]] = _strict_csv_rows(text, "timings")
             return _normalize_timing_rows(raw_rows), artifact
         if ext == ".json":
-            try:
-                parsed = json.loads(text)
-            except json.JSONDecodeError:
-                raise BenchmarkError("timings: invalid JSON syntax") from None
+            parsed = _strict_json_loads(text, "timings")
             return _normalize_timing_container(parsed), artifact
         raise BenchmarkError("timings: unsupported extension (expected .csv or .json)")
 
@@ -1622,6 +1926,8 @@ def compare_timings(
         b_sec = float(row["bsr_seconds"])
         delta_s = float(d_sec - b_sec)
         ratio = float(b_sec / d_sec)
+        if not (math.isfinite(delta_s) and math.isfinite(ratio) and ratio > 0.0):
+            raise BenchmarkError(f"timings[{step}]: non-finite or underflowed speedup ratio")
         tol = 1e-9 * max(1.0, b_sec, d_sec)
         if d_sec > b_sec + tol:
             outcome = "SLOWER"
@@ -1650,7 +1956,16 @@ def compare_timings(
 
     total_dibix = float(math.fsum(s["dibix_seconds"] for s in step_reports))
     total_bsr = float(math.fsum(s["bsr_seconds"] for s in step_reports))
+    total_delta = float(total_dibix - total_bsr)
     overall_ratio = float(total_bsr / total_dibix)
+    if not (
+        math.isfinite(total_dibix)
+        and math.isfinite(total_bsr)
+        and math.isfinite(total_delta)
+        and math.isfinite(overall_ratio)
+        and overall_ratio > 0.0
+    ):
+        raise BenchmarkError("timings: non-finite or underflowed total timing summary")
 
     return {
         "units": "seconds",
@@ -1659,7 +1974,7 @@ def compare_timings(
         "steps": step_reports,
         "total_dibix_seconds": total_dibix,
         "total_bsr_seconds": total_bsr,
-        "total_delta_seconds": float(total_dibix - total_bsr),
+        "total_delta_seconds": total_delta,
         "overall_speedup_ratio": overall_ratio,
         "slower_steps": slower_steps,
         "faster_steps": faster_steps,
@@ -1684,16 +1999,12 @@ def load_physical_fit_log(
         ext = path.suffix.lower()
         try:
             text = path.read_text(encoding="utf-8").lstrip("\ufeff")
-        except OSError:
+        except (OSError, UnicodeDecodeError):
             raise BenchmarkError("physical_log: unable to read physical fit log") from None
         if ext == ".csv":
-            reader = csv.DictReader(text.splitlines())
-            return [dict(r) for r in reader], artifact
+            return _strict_csv_rows(text, "physical_log"), artifact
         if ext == ".json":
-            try:
-                parsed = json.loads(text)
-            except json.JSONDecodeError:
-                raise BenchmarkError("physical_log: invalid JSON syntax") from None
+            parsed = _strict_json_loads(text, "physical_log")
             return _unwrap_physical_container(parsed), artifact
         raise BenchmarkError("physical_log: unsupported extension (expected .csv or .json)")
 
@@ -1724,13 +2035,14 @@ def _parse_pass_fail_token(
     pass_tokens: FrozenSet[str],
     fail_tokens: FrozenSet[str],
     invert_bool: bool = False,
+    allow_bool_tokens: bool = True,
 ) -> Optional[bool]:
     """Parse pass/fail token strictly; returns ``None`` on missing/unrecognized values (fail closed)."""
     if raw_val is None:
         return None
-    if type(raw_val) is bool:
+    if allow_bool_tokens and type(raw_val) is bool:
         return (not raw_val) if invert_bool else raw_val
-    if isinstance(raw_val, np.bool_):
+    if allow_bool_tokens and isinstance(raw_val, np.bool_):
         val_b = bool(raw_val)
         return (not val_b) if invert_bool else val_b
     if type(raw_val) is str:
@@ -1741,10 +2053,11 @@ def _parse_pass_fail_token(
             return True
         if tok in fail_tokens:
             return False
-        if tok in ("TRUE", "YES", "1"):
-            return False if invert_bool else True
-        if tok in ("FALSE", "NO", "0"):
-            return True if invert_bool else False
+        if allow_bool_tokens:
+            if tok in ("TRUE", "YES", "1"):
+                return False if invert_bool else True
+            if tok in ("FALSE", "NO", "0"):
+                return True if invert_bool else False
     return None
 
 
@@ -1808,8 +2121,8 @@ def evaluate_physical_fit_log(
             if row.get(id_k) not in (None, ""):
                 raw_id = row[id_k]
                 break
-        if raw_id is None:
-            raise BenchmarkError(f"{label}: missing sample_id / guide_id")
+        if raw_id is None or isinstance(raw_id, (bool, np.bool_)):
+            raise BenchmarkError(f"{label}: missing or invalid sample_id / guide_id")
         sample_id = _clean_pseudo_id(str(raw_id).strip(), f"{label}.sample_id")
         if sample_id.casefold() in seen_ids:
             raise BenchmarkError(f"{label}: duplicate sample_id")
@@ -1817,7 +2130,9 @@ def evaluate_physical_fit_log(
 
         # Screen any extra string fields in the row against PHI/F06/paths!
         for k, v in row.items():
-            _clean_str(str(k), f"{label}.col", max_len=64)
+            if type(k) is not str:
+                raise BenchmarkError(f"{label}: non-string column key not allowed")
+            _clean_str(k, f"{label}.col", max_len=64)
             if type(v) is str and v.strip():
                 _clean_str(v.strip(), f"{label}.{k}", max_len=128)
 
@@ -1835,25 +2150,44 @@ def evaluate_physical_fit_log(
         elif not seating_ok:
             reasons.append("PASSIVE_SEATING_FAILED")
 
-        # 2. Rocking stability check (required).
+        # 2. Rocking stability check (required; reject ambiguous bool/YES/NO on bare "rocking" key).
+        rocking_vals: List[Optional[bool]] = []
         if "rocking_detected" in row and row["rocking_detected"] not in (None, ""):
-            rocking_ok = _parse_pass_fail_token(
-                row["rocking_detected"],
-                pass_tokens=frozenset({"NONE", "FALSE", "NO", "0"}),
-                fail_tokens=frozenset({"DETECTED", "PRESENT", "TRUE", "YES", "1", "ROCKING"}),
-                invert_bool=True,
+            rocking_vals.append(
+                _parse_pass_fail_token(
+                    row["rocking_detected"],
+                    pass_tokens=frozenset({"NONE", "FALSE", "NO", "0"}),
+                    fail_tokens=frozenset({"DETECTED", "PRESENT", "TRUE", "YES", "1", "ROCKING"}),
+                    invert_bool=True,
+                )
             )
-        else:
-            rocking_raw = row.get("rocking_pass", row.get("no_rocking", row.get("rocking")))
-            rocking_ok = _parse_pass_fail_token(
-                rocking_raw,
-                pass_tokens=rocking_pass_toks,
-                fail_tokens=rocking_fail_toks,
+        for rk in ("rocking_pass", "no_rocking"):
+            if rk in row and row[rk] not in (None, ""):
+                rocking_vals.append(
+                    _parse_pass_fail_token(
+                        row[rk],
+                        pass_tokens=rocking_pass_toks,
+                        fail_tokens=rocking_fail_toks,
+                    )
+                )
+        if "rocking" in row and row["rocking"] not in (None, ""):
+            rocking_vals.append(
+                _parse_pass_fail_token(
+                    row["rocking"],
+                    pass_tokens=rocking_pass_toks,
+                    fail_tokens=rocking_fail_toks,
+                    allow_bool_tokens=False,
+                )
             )
-        if rocking_ok is None:
+        if not rocking_vals or any(v is None for v in rocking_vals):
+            rocking_ok: Optional[bool] = None
             reasons.append("MISSING_REQUIRED_MEASUREMENT")
-        elif not rocking_ok:
-            reasons.append("ROCKING_DETECTED")
+        elif len(set(rocking_vals)) > 1:
+            raise BenchmarkError(f"{label}: contradictory rocking stability columns")
+        else:
+            rocking_ok = rocking_vals[0]
+            if not rocking_ok:
+                reasons.append("ROCKING_DETECTED")
 
         # Optional inspection window check.
         win_raw = row.get("inspection_window", row.get("inspection_window_pass"))
@@ -1916,6 +2250,16 @@ def evaluate_physical_fit_log(
         bore_err_mm: Optional[float] = None
         if not (err_valid and meas_valid and nom_valid):
             reasons.append("MISSING_REQUIRED_MEASUREMENT")
+        elif direct_bore_err is not None and meas_id is not None and nom_id is not None:
+            if meas_id <= 0.0 or nom_id <= 0.0:
+                reasons.append("MISSING_REQUIRED_MEASUREMENT")
+            else:
+                calc_err = float(meas_id - nom_id)
+                if abs(direct_bore_err - calc_err) > 1e-3:
+                    raise BenchmarkError(
+                        f"{label}: bore_id_error_mm conflicts with (measured_bore_id_mm - nominal_bore_id_mm)"
+                    )
+                bore_err_mm = direct_bore_err
         elif direct_bore_err is not None:
             bore_err_mm = direct_bore_err
         elif meas_id is not None and nom_id is not None:
@@ -2034,20 +2378,28 @@ def evaluate_physical_fit_log(
 # =============================================================================
 
 
-def _replace_verified_sha256_tokens(obj: Any) -> Any:
-    """Verify 64-hex SHA-256 fields and substitute a safe placeholder before digit-run check."""
-    if isinstance(obj, dict):
+def _replace_verified_sha256_tokens(obj: Any, *, _depth: int = 0) -> Any:
+    """Verify 64-hex SHA-256 fields and substitute a safe placeholder before digit-run check.
+
+    Preserves non-plain container subclasses (``EvilDict``, ``EvilList``, ``EvilStr``) so
+    ``validate_clean_nested_payload`` still rejects them strictly.
+    """
+    if _depth > 32:
+        raise BenchmarkError("report: maximum nesting depth exceeded")
+    if type(obj) is dict:
         out: Dict[str, Any] = {}
         for k, v in obj.items():
-            if k == "sha256" or (type(k) is str and k.endswith("_sha256")):
+            if type(k) is str and (k == "sha256" or k.endswith("_sha256")):
                 if type(v) is not str or _SHA256_HEX_RE.fullmatch(v) is None:
                     raise BenchmarkError("report: invalid sha256 digest format")
                 out[k] = "verified_sha256_64hex_digest"
             else:
-                out[k] = _replace_verified_sha256_tokens(v)
+                out[k] = _replace_verified_sha256_tokens(v, _depth=_depth + 1)
         return out
-    if isinstance(obj, list):
-        return [_replace_verified_sha256_tokens(x) for x in obj]
+    if type(obj) is list:
+        return [_replace_verified_sha256_tokens(x, _depth=_depth + 1) for x in obj]
+    if type(obj) is tuple:
+        return tuple(_replace_verified_sha256_tokens(x, _depth=_depth + 1) for x in obj)
     return obj
 
 
@@ -2166,7 +2518,12 @@ def render_markdown_report(report: Mapping[str, Any]) -> str:
                 f"| Vertices | {d_m['n_vertices']} | {b_m['n_vertices']} |",
                 f"| Watertight | `{d_m['is_watertight']}` | `{b_m['is_watertight']}` |",
                 f"| Closed Manifold | `{d_m['is_closed_manifold']}` | `{b_m['is_closed_manifold']}` |",
+                f"| Non-Manifold Edges | {d_m['non_manifold_edges']} | {b_m['non_manifold_edges']} |",
+                f"| Non-Manifold Vertices | {d_m['non_manifold_vertices']} | {b_m['non_manifold_vertices']} |",
+                f"| Degenerate Faces | {d_m['degenerate_faces']} | {b_m['degenerate_faces']} |",
                 f"| Self-Intersections | `{d_m['self_intersections']}` | `{b_m['self_intersections']}` |",
+                f"| Geometry Manifold OK | `{d_m['geometry_manifold_ok']}` | `{b_m['geometry_manifold_ok']}` |",
+                f"| Strict CAD OK | `{d_m['strict_cad_ok']}` | `{b_m['strict_cad_ok']}` |",
             ]
         )
         bores = mesh_cmp.get("sleeve_bore_comparisons")
@@ -2204,11 +2561,18 @@ def render_markdown_report(report: Mapping[str, Any]) -> str:
                 f"{_fmt_num(st['bsr_seconds'], 2)} | {_fmt_num(st['delta_seconds'], 2)} | "
                 f"{_fmt_num(st['speedup_ratio'], 3)}x | **{st['outcome']}** |"
             )
+        tot_tol = 1e-9 * max(1.0, tim["total_bsr_seconds"], tim["total_dibix_seconds"])
+        if tim["total_dibix_seconds"] > tim["total_bsr_seconds"] + tot_tol:
+            tot_outcome = "**SLOWER**"
+        elif tim["total_bsr_seconds"] > tim["total_dibix_seconds"] + tot_tol:
+            tot_outcome = "**FASTER**"
+        else:
+            tot_outcome = "**EQUAL**"
         lines.append(
             f"| **TOTAL** | **{_fmt_num(tim['total_dibix_seconds'], 2)}** | "
             f"**{_fmt_num(tim['total_bsr_seconds'], 2)}** | "
             f"**{_fmt_num(tim['total_delta_seconds'], 2)}** | "
-            f"**{_fmt_num(tim['overall_speedup_ratio'], 3)}x** | — |"
+            f"**{_fmt_num(tim['overall_speedup_ratio'], 3)}x** | {tot_outcome} |"
         )
         if tim["slower_steps"]:
             slower_joined = ", ".join(f"`{name}`" for name in tim["slower_steps"])
