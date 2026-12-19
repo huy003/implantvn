@@ -457,6 +457,8 @@ class ImplantVNShellView:
         self.canal_panel: Any = None  # A10-03
         self.reg_panel: Any = None  # A10-05
         self.sinus_panel: Any = None  # A10-08
+        self.ai_studio_panel: Any = None
+        self._ai_studio_bundle_ref: Any = None
         self.pano_box = self.pano_panel = None
         self.tooth_seg_box = self.tooth_seg_panel = None
         self.mesh_io_box = self.mesh_io_panel = None
@@ -681,6 +683,26 @@ class ImplantVNShellView:
         audit_layout.addStretch(1)
         self._tabs.addTab(audit_tab, "Kiểm định / Audit")
         self._tabs.currentChanged.connect(lambda _i: self._refresh_audit_text())
+
+        # Tab 2 (sau Quy trình=0 và Kiểm định / Audit=1 — giữ nguyên tuyệt đối chỉ số 0/1).
+        ai_tab = qt.QWidget()
+        ai_layout = qt.QVBoxLayout(ai_tab)
+        ai_layout.setContentsMargins(0, 4, 0, 0)
+        from .ai_studio_panel import AIStudioPanel
+
+        self.ai_studio_panel = AIStudioPanel(
+            preview_only=self._ai_studio_preview_locked(),
+            patient_consultation=(self.session.layers.mode != "clinician"),
+            on_apply_proposal=self._apply_ai_studio_proposal,
+            on_run_registration=self._run_ai_studio_registration,
+            on_detect_sites=self._run_ai_studio_detect_sites,
+            on_run_bone_profile=self._run_ai_studio_bone_profile,
+            on_run_waxup=self._run_ai_studio_waxup,
+            on_run_proposals=self._run_ai_studio_proposals,
+            qt_module=qt,
+        )
+        ai_layout.addWidget(self.ai_studio_panel.widget)
+        self._tabs.addTab(ai_tab, "AI Đề xuất (Nháp)")
         advanced.addWidget(self._tabs)
         from .chairside_panel import ChairsidePanel
 
@@ -942,9 +964,587 @@ class ImplantVNShellView:
         if self.session_adapter is not None:
             self.session_adapter.bind_case()
 
+    def _ai_studio_preview_locked(self) -> bool:
+        """Fail-closed lock check for applying AI Studio draft preview poses."""
+        session = getattr(self, "session", None)
+        if session is None or getattr(session, "demo_bundle", None) is None:
+            return True
+        layers = getattr(session, "layers", None)
+        if layers is None or getattr(layers, "mode", None) != "clinician":
+            return True
+        gate = getattr(session, "gate", None)
+        if gate is None or getattr(gate, "is_intake_blocked", None) is not False:
+            return True
+        if not bool(getattr(session, "demo_mode", False)):
+            return True
+        is_clinic_fn = getattr(session, "is_clinic_case", None)
+        if callable(is_clinic_fn) and is_clinic_fn():
+            return True
+        return False
+
+    @staticmethod
+    def _ai_studio_mask_array(bundle: Any, key: str) -> Any:
+        import numpy as np
+
+        masks = getattr(bundle, "masks", None) or {}
+        entry = masks.get(key)
+        if entry is None:
+            return None
+        raw = getattr(entry, "data", entry)
+        return np.asarray(raw)
+
+    @staticmethod
+    def _ai_studio_subsample_points(pts: Any, max_points: int) -> Any:
+        import numpy as np
+
+        arr = np.asarray(pts, dtype=np.float64)
+        if arr.ndim != 2 or arr.shape[1] != 3 or len(arr) == 0:
+            return np.zeros((0, 3), dtype=np.float64)
+        finite = np.all(np.isfinite(arr), axis=1)
+        arr = arr[finite]
+        if len(arr) <= max_points:
+            return arr
+        idx = np.linspace(0, len(arr) - 1, int(max_points), dtype=np.int64)
+        return arr[idx]
+
+    @staticmethod
+    def _ai_studio_unit_vec(vec: Any, fallback: Any) -> Any:
+        import numpy as np
+
+        arr = np.asarray(vec, dtype=np.float64).reshape(-1)
+        if arr.shape != (3,) or not np.all(np.isfinite(arr)):
+            arr = np.asarray(fallback, dtype=np.float64).reshape(3)
+        nrm = float(np.linalg.norm(arr))
+        if not math.isfinite(nrm) or nrm <= 1e-9:
+            arr = np.asarray(fallback, dtype=np.float64).reshape(3)
+            nrm = float(np.linalg.norm(arr))
+        return arr / nrm
+
+    def _ai_studio_require_bundle(self) -> Any:
+        session = getattr(self, "session", None)
+        if session is None:
+            raise ValueError("Chưa có phiên làm việc ImplantVN.")
+        layers = getattr(session, "layers", None)
+        if layers is None or getattr(layers, "mode", None) != "clinician":
+            raise ValueError("Chỉ đọc ở chế độ tư vấn bệnh nhân — chuyển về chế độ Bác sĩ để phân tích AI.")
+        bundle = getattr(session, "demo_bundle", None)
+        if bundle is None:
+            raise ValueError("Chưa nạp ca nào — hãy mở ca mẫu hoặc ca CBCT trước.")
+        return bundle
+
+    def _ai_studio_arch_geometry(self, bundle: Any) -> Dict[str, Any]:
+        """Compute canonical CBCT_LPS arch curve and site frame without allocating full float volumes."""
+        import numpy as np
+
+        arch = "lower" if getattr(bundle, "pathway", "mandible") == "mandible" else "upper"
+        bone_key = "mandible" if arch == "lower" else "maxilla_skull"
+        teeth_key = "lower_teeth" if arch == "lower" else "upper_teeth"
+        hazard_key = "mandibular_canal" if arch == "lower" else "maxillary_sinus"
+        aff = np.asarray(getattr(bundle, "volume_affine_lps", np.eye(4)), dtype=np.float64)
+        vol = getattr(bundle, "volume_data", None)
+        if vol is None or np.asarray(vol).ndim != 3 or aff.shape != (4, 4) or not np.all(np.isfinite(aff)):
+            raise ValueError("Ca hiện tại thiếu dữ liệu CBCT 3D hoặc ma trận affine CBCT_LPS hợp lệ.")
+
+        bone_mask = self._ai_studio_mask_array(bundle, bone_key)
+        teeth_mask = self._ai_studio_mask_array(bundle, teeth_key)
+        hazard_mask = self._ai_studio_mask_array(bundle, hazard_key)
+        fdi_sug = getattr(bundle, "fdi_suggestion", None) or {}
+        frame_raw = fdi_sug.get("arch_frame_lps") if isinstance(fdi_sug, dict) else None
+
+        if isinstance(frame_raw, dict) and all(k in frame_raw for k in ("origin", "left", "anterior", "superior")):
+            origin = np.asarray(frame_raw["origin"], dtype=np.float64)
+            e_left = self._ai_studio_unit_vec(frame_raw["left"], (1.0, 0.0, 0.0))
+            e_ant = self._ai_studio_unit_vec(frame_raw["anterior"], (0.0, -1.0, 0.0))
+            e_sup = self._ai_studio_unit_vec(frame_raw["superior"], (0.0, 0.0, 1.0))
+        else:
+            origin = (aff[:3, :3] @ (np.asarray(vol.shape[::-1], dtype=np.float64) * 0.5)) + aff[:3, 3]
+            e_left = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+            e_ant = np.array([0.0, -1.0, 0.0], dtype=np.float64)
+            e_sup = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+        o_hat = e_sup if arch == "lower" else -e_sup
+
+        curve_pts = np.zeros((0, 3), dtype=np.float64)
+        gap_center = None
+        gap_tangent = e_left.copy()
+        gap_width_mm = 8.0
+        gap_fdi = (
+            getattr(self.session, "real_fdi_confirmed", None)
+            or getattr(bundle, "site_fdi", None)
+            or (fdi_sug.get("suggested_fdi") if isinstance(fdi_sug, dict) else None)
+        )
+
+        if teeth_mask is not None and np.asarray(teeth_mask).ndim == 3:
+            stride = max(1, min(6, int(max(teeth_mask.shape) // 128) or 1))
+            sub = np.asarray(teeth_mask[::stride, ::stride, ::stride]) > 0
+            kji = np.argwhere(sub)
+            if len(kji) >= 20:
+                ijk = (kji[:, ::-1] * stride).astype(np.float64)
+                tpts = (aff[:3, :3] @ ijk.T).T + aff[:3, 3]
+                rel = tpts - origin[None, :]
+                u_l = rel @ e_left
+                u_a = rel @ e_ant
+                u_s = rel @ e_sup
+                theta = np.arctan2(u_l, u_a)
+                sel = np.abs(theta) < math.radians(135.0)
+                if int(sel.sum()) >= 20:
+                    th_s = theta[sel]
+                    ul_s, ua_s, us_s = u_l[sel], u_a[sel], u_s[sel]
+                    bin_deg = 4.0
+                    nb = int(round(270.0 / bin_deg))
+                    ib = np.clip(((th_s + math.radians(135.0)) / math.radians(bin_deg)).astype(int), 0, nb - 1)
+                    cnt = np.bincount(ib, minlength=nb)
+                    occ = np.flatnonzero(cnt > 0)
+                    if len(occ) >= 2:
+                        sx = np.bincount(ib, weights=ul_s, minlength=nb)[occ] / cnt[occ]
+                        sy = np.bincount(ib, weights=ua_s, minlength=nb)[occ] / cnt[occ]
+                        sz = np.bincount(ib, weights=us_s, minlength=nb)[occ] / cnt[occ]
+                        curve_pts = (
+                            origin[None, :]
+                            + sx[:, None] * e_left[None, :]
+                            + sy[:, None] * e_ant[None, :]
+                            + sz[:, None] * e_sup[None, :]
+                        )
+                        gap_candidates = []
+                        for n in range(len(occ) - 1):
+                            if occ[n + 1] - occ[n] > 1:
+                                width = float(np.linalg.norm(curve_pts[n + 1] - curve_pts[n]))
+                                gap_candidates.append((width, n))
+                        if gap_candidates:
+                            gap_candidates.sort(key=lambda item: item[0], reverse=True)
+                            gap_width_mm, n_best = gap_candidates[0]
+                            p_lo = curve_pts[n_best]
+                            p_hi = curve_pts[n_best + 1]
+                            gap_center = 0.5 * (p_lo + p_hi)
+                            gap_tangent = self._ai_studio_unit_vec(p_hi - p_lo, e_left)
+                            gap_width_mm = max(gap_width_mm, 5.0)
+                        elif len(curve_pts) >= 3:
+                            mid = len(curve_pts) // 2
+                            gap_center = curve_pts[mid].copy()
+                            gap_tangent = self._ai_studio_unit_vec(
+                                curve_pts[min(len(curve_pts) - 1, mid + 1)] - curve_pts[max(0, mid - 1)],
+                                e_left,
+                            )
+
+        sel_imp = getattr(bundle, "selected_implant", None)
+        if gap_center is None and sel_imp is not None:
+            gap_center = np.asarray(sel_imp.platform_lps, dtype=np.float64)
+            imp_axis = self._ai_studio_unit_vec(sel_imp.axis_lps, -o_hat)
+            o_hat = -imp_axis
+            ref = e_left if abs(float(np.dot(e_left, o_hat))) < 0.9 else e_ant
+            gap_tangent = self._ai_studio_unit_vec(ref - float(np.dot(ref, o_hat)) * o_hat, e_left)
+        if gap_center is None:
+            gap_center = origin.copy()
+
+        # Snap site center onto alveolar bone crest within local 4.5 mm cylinder (read-only ROI slice).
+        if bone_mask is not None and np.asarray(bone_mask).ndim == 3:
+            b_roi_pts = self._ai_studio_sample_roi_mask_points(
+                bone_mask, aff, gap_center, half_extent_mm=10.0, max_points=4000
+            )
+            if len(b_roi_pts) >= 20:
+                rel_b = b_roi_pts - gap_center[None, :]
+                along_o = rel_b @ o_hat
+                perp = rel_b - along_o[:, None] * o_hat[None, :]
+                in_cyl = np.linalg.norm(perp, axis=1) <= 4.5
+                if int(in_cyl.sum()) >= 5:
+                    crest_o = float(np.percentile(along_o[in_cyl], 95.0))
+                    gap_center = gap_center + crest_o * o_hat
+
+        b_hat = self._ai_studio_unit_vec(np.cross(gap_tangent, e_sup), e_ant)
+        t_hat = self._ai_studio_unit_vec(np.cross(e_sup, b_hat), gap_tangent)
+        if gap_fdi is None:
+            gap_fdi = 46 if arch == "lower" else 16
+        return {
+            "arch": arch,
+            "site_fdi": int(gap_fdi),
+            "affine": aff,
+            "volume": vol,
+            "bone_mask": bone_mask,
+            "teeth_mask": teeth_mask,
+            "hazard_mask": hazard_mask,
+            "e_left": e_left,
+            "e_ant": e_ant,
+            "e_sup": e_sup,
+            "o_hat": o_hat,
+            "t_hat": t_hat,
+            "b_hat": b_hat,
+            "center_lps": gap_center,
+            "gap_width_mm": float(gap_width_mm),
+            "curve_pts": curve_pts,
+        }
+
+    def _ai_studio_sample_roi_mask_points(
+        self,
+        mask: Any,
+        aff: Any,
+        center_lps: Any,
+        *,
+        half_extent_mm: float = 18.0,
+        max_points: int = 5000,
+    ) -> Any:
+        import numpy as np
+
+        arr = np.asarray(mask)
+        if arr.ndim != 3:
+            return np.zeros((0, 3), dtype=np.float64)
+        inv_aff = np.linalg.inv(aff)
+        c = np.asarray(center_lps, dtype=np.float64)
+        corners = np.array(
+            [
+                [c[0] + dx, c[1] + dy, c[2] + dz, 1.0]
+                for dx in (-half_extent_mm, half_extent_mm)
+                for dy in (-half_extent_mm, half_extent_mm)
+                for dz in (-half_extent_mm, half_extent_mm)
+            ],
+            dtype=np.float64,
+        )
+        ijk_c = (inv_aff @ corners.T).T[:, :3]
+        ni, nj, nk = arr.shape[2], arr.shape[1], arr.shape[0]
+        i0 = max(0, int(math.floor(float(np.min(ijk_c[:, 0])))))
+        i1 = min(ni, int(math.ceil(float(np.max(ijk_c[:, 0])))) + 1)
+        j0 = max(0, int(math.floor(float(np.min(ijk_c[:, 1])))))
+        j1 = min(nj, int(math.ceil(float(np.max(ijk_c[:, 1])))) + 1)
+        k0 = max(0, int(math.floor(float(np.min(ijk_c[:, 2])))))
+        k1 = min(nk, int(math.ceil(float(np.max(ijk_c[:, 2])))) + 1)
+        if i1 <= i0 or j1 <= j0 or k1 <= k0:
+            return np.zeros((0, 3), dtype=np.float64)
+        roi = arr[k0:k1, j0:j1, i0:i1] > 0
+        stride = max(1, int(round((float(roi.size) / 250000.0) ** (1.0 / 3.0))))
+        if stride > 1:
+            roi = roi[::stride, ::stride, ::stride]
+        kji = np.argwhere(roi)
+        if len(kji) == 0:
+            return np.zeros((0, 3), dtype=np.float64)
+        ijk = np.column_stack(
+            [
+                i0 + kji[:, 2] * stride,
+                j0 + kji[:, 1] * stride,
+                k0 + kji[:, 0] * stride,
+            ]
+        ).astype(np.float64)
+        pts = (aff[:3, :3] @ ijk.T).T + aff[:3, 3]
+        return self._ai_studio_subsample_points(pts, max_points)
+
+    def _ai_studio_crop_volume_roi(
+        self,
+        vol: Any,
+        bone_mask: Any,
+        aff: Any,
+        center_lps: Any,
+        *,
+        half_extent_mm: float = 18.0,
+    ) -> Any:
+        import numpy as np
+
+        inv_aff = np.linalg.inv(aff)
+        c = np.asarray(center_lps, dtype=np.float64)
+        corners = np.array(
+            [
+                [c[0] + dx, c[1] + dy, c[2] + dz, 1.0]
+                for dx in (-half_extent_mm, half_extent_mm)
+                for dy in (-half_extent_mm, half_extent_mm)
+                for dz in (-half_extent_mm, half_extent_mm)
+            ],
+            dtype=np.float64,
+        )
+        ijk_c = (inv_aff @ corners.T).T[:, :3]
+        vol_arr = np.asarray(vol)
+        nk, nj, ni = vol_arr.shape
+        i0 = max(0, int(math.floor(float(np.min(ijk_c[:, 0])))))
+        i1 = min(ni, int(math.ceil(float(np.max(ijk_c[:, 0])))) + 1)
+        j0 = max(0, int(math.floor(float(np.min(ijk_c[:, 1])))))
+        j1 = min(nj, int(math.ceil(float(np.max(ijk_c[:, 1])))) + 1)
+        k0 = max(0, int(math.floor(float(np.min(ijk_c[:, 2])))))
+        k1 = min(nk, int(math.ceil(float(np.max(ijk_c[:, 2])))) + 1)
+        if i1 <= i0 or j1 <= j0 or k1 <= k0:
+            raise ValueError("ROI vùng mất răng nằm ngoài biên thể tích CBCT.")
+        vol_roi = np.asarray(vol_arr[k0:k1, j0:j1, i0:i1], dtype=np.float64)
+        mask_roi = (
+            np.asarray(np.asarray(bone_mask)[k0:k1, j0:j1, i0:i1]) > 0
+            if bone_mask is not None
+            else None
+        )
+        aff_roi = aff.copy()
+        aff_roi[:3, 3] = (aff[:3, :3] @ np.array([i0, j0, k0], dtype=np.float64)) + aff[:3, 3]
+        return vol_roi, mask_roi, aff_roi
+
+    def _run_ai_studio_registration(self) -> Any:
+        import numpy as np
+        from ivn.reg_global_init import global_init_rigid_icp
+
+        bundle = self._ai_studio_require_bundle()
+        ctx = self._ai_studio_arch_geometry(bundle)
+        arch = ctx["arch"]
+        ios_mesh = None
+        meshes = getattr(bundle, "meshes", None) or ()
+        if meshes:
+            want_tokens = ("mandib", "lower", "_l") if arch == "lower" else ("maxil", "upper", "_u")
+            ios_mesh = next(
+                (m for m in meshes if any(tok in str(getattr(m, "name", "")).lower() for tok in want_tokens)),
+                meshes[0],
+            )
+        else:
+            ios_mesh = getattr(bundle, "ios_mesh", None)
+        if ios_mesh is None:
+            raise ValueError("Ca hiện tại không có lưới IOS để chạy đăng ký toàn cục.")
+        src_pts = self._ai_studio_subsample_points(getattr(ios_mesh, "vertices_lps", ()), 1500)
+        target_mask = ctx["teeth_mask"] if ctx["teeth_mask"] is not None else ctx["bone_mask"]
+        if target_mask is None:
+            raise ValueError("Ca hiện tại thiếu mặt nạ răng/xương CBCT để đăng ký toàn cục.")
+        stride = max(1, min(6, int(max(target_mask.shape) // 100) or 1))
+        kji = np.argwhere(np.asarray(target_mask[::stride, ::stride, ::stride]) > 0)
+        ijk = (kji[:, ::-1] * stride).astype(np.float64)
+        aff = ctx["affine"]
+        tgt_pts = self._ai_studio_subsample_points((aff[:3, :3] @ ijk.T).T + aff[:3, 3], 2500)
+        if len(src_pts) < 30 or len(tgt_pts) < 30:
+            raise ValueError("Không đủ điểm bề mặt để chạy đăng ký toàn cục.")
+        return global_init_rigid_icp(
+            src_pts,
+            tgt_pts,
+            occlusal_up_hint_lps=tuple(float(v) for v in ctx["e_sup"]),
+        )
+
+    def _run_ai_studio_detect_sites(self) -> Any:
+        from ivn.ai_bone_site_analyzer import EdentulousSite
+
+        bundle = self._ai_studio_require_bundle()
+        ctx = self._ai_studio_arch_geometry(bundle)
+        site = EdentulousSite(
+            site_id=f"SITE-{ctx['site_fdi']}",
+            arch=ctx["arch"],
+            missing_fdi=(int(ctx["site_fdi"]),),
+            site_kind="single_bounded",
+            center_lps_mm=tuple(float(v) for v in ctx["center_lps"]),
+            arch_tangent_lps=tuple(float(v) for v in ctx["t_hat"]),
+            buccal_normal_lps=tuple(float(v) for v in ctx["b_hat"]),
+            occlusal_normal_lps=tuple(float(v) for v in ctx["o_hat"]),
+            mesial_distal_span_mm=round(float(ctx["gap_width_mm"]), 2),
+            mesial_fdi=None,
+            distal_fdi=None,
+            confidence_0_1=0.6 if getattr(bundle, "is_real", False) else 0.85,
+            warnings_vi=(
+                "Vị trí suy luận từ bản nháp AI (draft_ai) — bác sĩ bắt buộc xác nhận FDI trước khi chốt kế hoạch.",
+            ),
+            draft_ai=True,
+            clinician_approval_required=True,
+        )
+        return (site,)
+
+    def _run_ai_studio_bone_profile(self, site: Any) -> Any:
+        from ivn.ai_bone_site_analyzer import analyze_site_bone_profile
+
+        bundle = self._ai_studio_require_bundle()
+        ctx = self._ai_studio_arch_geometry(bundle)
+        center = site.center_lps_mm if site is not None else ctx["center_lps"]
+        t_hat = site.arch_tangent_lps if site is not None else ctx["t_hat"]
+        b_hat = site.buccal_normal_lps if site is not None else ctx["b_hat"]
+        o_hat = site.occlusal_normal_lps if site is not None else ctx["o_hat"]
+        vol_roi, mask_roi, aff_roi = self._ai_studio_crop_volume_roi(
+            ctx["volume"], ctx["bone_mask"], ctx["affine"], center, half_extent_mm=18.0
+        )
+        hazard_pts = (
+            self._ai_studio_sample_roi_mask_points(
+                ctx["hazard_mask"], ctx["affine"], center, half_extent_mm=20.0, max_points=2500
+            )
+            if ctx["hazard_mask"] is not None
+            else None
+        )
+        if hazard_pts is not None and len(hazard_pts) == 0:
+            hazard_pts = None
+        # Strict F06 fail-closed: CBCT intensity values are never treated as calibrated HU here.
+        return analyze_site_bone_profile(
+            vol_roi,
+            aff_roi,
+            center,
+            t_hat,
+            b_hat,
+            o_hat,
+            bone_mask=mask_roi,
+            hazard_points_lps=hazard_pts,
+            hu_calibrated=False,
+        )
+
+    def _run_ai_studio_waxup(self, mode: str, site: Any) -> Any:
+        from ivn.ai_virtual_waxup import propose_virtual_waxup
+
+        bundle = self._ai_studio_require_bundle()
+        ctx = self._ai_studio_arch_geometry(bundle)
+        if mode == "contralateral_mirror":
+            raise ValueError("Chưa nạp lưới răng đối diện cho chế độ mirror — chọn chế độ parametric.")
+        fdi = int(site.missing_fdi[0]) if (site is not None and site.missing_fdi) else int(ctx["site_fdi"])
+        center = site.center_lps_mm if site is not None else ctx["center_lps"]
+        t_hat = site.arch_tangent_lps if site is not None else ctx["t_hat"]
+        b_hat = site.buccal_normal_lps if site is not None else ctx["b_hat"]
+        o_hat = site.occlusal_normal_lps if site is not None else ctx["o_hat"]
+        return propose_virtual_waxup(
+            fdi,
+            center,
+            t_hat,
+            b_hat,
+            o_hat,
+            mesiodistal_span_mm=float(site.mesial_distal_span_mm) if site is not None else float(ctx["gap_width_mm"]),
+        )
+
+    def _run_ai_studio_proposals(self, proposal_mode: str, site: Any) -> Any:
+        import numpy as np
+        from ivn.ai_allonx_optimizer import AllOnXRequest, propose_allonx_plans
+        from ivn.ai_implant_pipeline import _extract_bone_surface_points_from_mask
+        from ivn.ai_implant_proposer import AIProposerConfig, propose_implant_placements
+
+        bundle = self._ai_studio_require_bundle()
+        ctx = self._ai_studio_arch_geometry(bundle)
+        arch = ctx["arch"]
+
+        if proposal_mode in ("all_on_4", "all_on_6"):
+            curve = ctx["curve_pts"]
+            if len(curve) < 8:
+                raise ValueError("Không đủ điểm cung hàm để tối ưu All-on-X (fail-closed).")
+            idx_sample = np.linspace(0, len(curve) - 1, min(25, len(curve)), dtype=np.int64)
+            cl = curve[idx_sample]
+            heights = np.full(len(cl), 16.0, dtype=np.float64)
+            widths = np.full(len(cl), 8.0, dtype=np.float64)
+            haz_pts = None
+            if ctx["hazard_mask"] is not None:
+                stride = max(1, min(6, int(max(ctx["hazard_mask"].shape) // 100) or 1))
+                kji = np.argwhere(np.asarray(ctx["hazard_mask"][::stride, ::stride, ::stride]) > 0)
+                if len(kji) > 0:
+                    ijk = (kji[:, ::-1] * stride).astype(np.float64)
+                    aff = ctx["affine"]
+                    haz_pts = self._ai_studio_subsample_points((aff[:3, :3] @ ijk.T).T + aff[:3, 3], 2500)
+            req = AllOnXRequest(
+                arch=arch,
+                protocol=proposal_mode,
+                ridge_centerline_lps_mm=cl,
+                occlusal_normal_lps=tuple(float(v) for v in ctx["o_hat"]),
+                ridge_bone_height_mm=heights,
+                ridge_bone_width_mm=widths,
+                hazard_points_lps_mm=haz_pts,
+                posterior_prosthesis_end_lps_mm=(
+                    tuple(float(v) for v in cl[0]),
+                    tuple(float(v) for v in cl[-1]),
+                ),
+                hazard_radius_mm=1.25 if (arch == "lower" and haz_pts is not None) else 0.0,
+            )
+            return propose_allonx_plans(req)
+
+        fdi = int(site.missing_fdi[0]) if (site is not None and site.missing_fdi) else int(ctx["site_fdi"])
+        center = np.asarray(site.center_lps_mm if site is not None else ctx["center_lps"], dtype=np.float64)
+        t_hat = np.asarray(site.arch_tangent_lps if site is not None else ctx["t_hat"], dtype=np.float64)
+        b_hat = np.asarray(site.buccal_normal_lps if site is not None else ctx["b_hat"], dtype=np.float64)
+        o_hat = np.asarray(site.occlusal_normal_lps if site is not None else ctx["o_hat"], dtype=np.float64)
+        if ctx["bone_mask"] is None:
+            raise ValueError("Ca hiện tại thiếu mặt nạ xương CBCT để đề xuất vị trí implant.")
+        bone_pts = _extract_bone_surface_points_from_mask(
+            ctx["bone_mask"],
+            ctx["affine"],
+            center,
+            roi_radius_mm=20.0,
+            max_points=4000,
+        )
+        if bone_pts is None or len(bone_pts) < 50:
+            raise ValueError("Không đủ điểm xương quanh vùng mất răng để chạy đề xuất AI.")
+        haz_pts = (
+            self._ai_studio_sample_roi_mask_points(
+                ctx["hazard_mask"], ctx["affine"], center, half_extent_mm=20.0, max_points=2500
+            )
+            if ctx["hazard_mask"] is not None
+            else None
+        )
+        if haz_pts is not None and len(haz_pts) == 0:
+            haz_pts = None
+        adj_pts = None
+        if ctx["teeth_mask"] is not None:
+            t_roi = _extract_bone_surface_points_from_mask(
+                ctx["teeth_mask"],
+                ctx["affine"],
+                center,
+                roi_radius_mm=14.0,
+                max_points=2000,
+            )
+            if t_roi is not None and len(t_roi) > 0:
+                far = np.abs((t_roi - center[None, :]) @ t_hat) >= 3.5
+                if int(far.sum()) > 0:
+                    adj_pts = t_roi[far]
+
+        # Hazard mask already encloses the segmented canal/sinus wall; keep canal_radius_mm=0.0
+        # to avoid double-subtracting the radius while preserving the full safety margin.
+        cfg = AIProposerConfig()
+        report = propose_implant_placements(
+            site_center_lps=tuple(float(v) for v in center),
+            arch_tangent_lps=tuple(float(v) for v in t_hat),
+            occlusal_up_lps=tuple(float(v) for v in o_hat),
+            jaw=arch,
+            site_fdi=fdi,
+            implant_sizes=((3.5, 8.0), (4.0, 10.0), (4.5, 11.5)),
+            bone_points_lps=bone_pts,
+            canal_points_lps=haz_pts if arch == "lower" else None,
+            sinus_points_lps=haz_pts if arch == "upper" else None,
+            adjacent_roots_lps=adj_pts,
+            buccal_dir_lps=tuple(float(v) for v in b_hat),
+            config=cfg,
+        )
+        panel = getattr(self, "ai_studio_panel", None)
+        if (
+            panel is not None
+            and not getattr(panel, "is_disposed", True)
+            and len(ctx["curve_pts"]) >= 4
+        ):
+            try:
+                panel.load_cross_section_arch(
+                    control_points_lps=ctx["curve_pts"],
+                    occlusal_up_lps=tuple(float(v) for v in ctx["e_sup"]),
+                    step_mm=1.0,
+                    implant=report.candidates[0].plan if report.candidates else None,
+                )
+            except (ValueError, RuntimeError) as exc:
+                _LOGGER.debug("AI Studio cross-section sync skipped (%s)", type(exc).__name__)
+        return report
+
+    def _apply_ai_studio_proposal(self, proposal: Any) -> None:
+        """Apply ONLY a confirmed draft single-implant preview pose; NEVER mutate ReviewGraph."""
+        from .ai_studio_panel import AIStudioDraftProposal
+        from .implant_edit import EditPose
+
+        if self._ai_studio_preview_locked():
+            raise ValueError(
+                "Đã khóa áp dụng đề xuất AI: cần chế độ Trải nghiệm (demo), chế độ Bác sĩ, "
+                "đã mở ca không bị khóa QC và không phải ca phòng khám."
+            )
+        if (
+            not isinstance(proposal, AIStudioDraftProposal)
+            or proposal.draft_ai is not True
+            or proposal.clinician_approval_required is not True
+            or proposal.approval_implied is not False
+        ):
+            raise ValueError("Đề xuất không đạt điều kiện quản trị draft_ai/clinician_approval_required.")
+        if proposal.proposal_kind != "single_implant" or proposal.status != "SAFE_ESTIMATED":
+            raise ValueError(
+                "Chỉ hỗ trợ áp dụng xem trước cho đề xuất implant đơn lẻ SAFE_ESTIMATED "
+                "(All-on-X giữ ở chế độ bản nháp chỉ đọc)."
+            )
+        plan = getattr(getattr(proposal, "payload", None), "plan", None)
+        if plan is None:
+            raise ValueError("Đề xuất AI thiếu đối tượng ImplantPlan hợp lệ.")
+        pose = EditPose(
+            platform_lps=plan.platform_lps,
+            axis_lps=plan.axis_lps,
+            diameter_mm=float(plan.diameter_mm),
+            length_mm=float(plan.length_mm),
+            catalog_ref=getattr(plan, "catalog_ref", None),
+            graft_type=str(getattr(plan, "graft_type", "none")),
+        )
+        # Strictly update preview draft pose ONLY (never real_seed, real_decision_pose, or ReviewGraph).
+        self.session.draft_implant_pose = pose
+        self._set_status(
+            f"Đã cập nhật vị trí implant xem trước (ESTIMATED / DRAFT_AI — chưa duyệt): {pose.summary_vi()}"
+        )
+        self.request_refresh()
+
     def _before_case_change(self, *, opening_clinic: bool = False) -> None:
         self._bone_opacity_user_adjusted = False
         self._case_picker_expanded = False
+        self._ai_studio_bundle_ref = None
+        if self.ai_studio_panel is not None and hasattr(self.ai_studio_panel, "reset_case_state"):
+            self.ai_studio_panel.reset_case_state()
         self._drop_pano()
         self._drop_tooth_seg()
         self._drop_mesh_io()
@@ -1728,6 +2328,9 @@ class ImplantVNShellView:
         self._closing = True
         self._bone_opacity_user_adjusted = False
         self._case_picker_expanded = False
+        self._ai_studio_bundle_ref = None
+        if self.ai_studio_panel is not None and hasattr(self.ai_studio_panel, "reset_case_state"):
+            self.ai_studio_panel.reset_case_state()
         self._drop_pano()
         self._drop_tooth_seg()
         self._drop_mesh_io()
@@ -1763,7 +2366,7 @@ class ImplantVNShellView:
                 self.chairside.dispose()
             else:
                 self.chairside.cancel()
-        for name in ("case_qc_dashboard", "guide_window_panel", "guide_export_panel", "prosthetic_panel", "sinus_panel",
+        for name in ("case_qc_dashboard", "ai_studio_panel", "guide_window_panel", "guide_export_panel", "prosthetic_panel", "sinus_panel",
                      "reslice_measure_panel", "canal_panel", "implant_edit_panel"):
             panel = getattr(self, name, None)
             if panel is not None and hasattr(panel, "dispose"):
@@ -1947,6 +2550,16 @@ class ImplantVNShellView:
 
         self._refresh_audit_text()
         self._refresh_case_qc_dashboard()
+        if self.ai_studio_panel is not None and not getattr(self.ai_studio_panel, "is_disposed", True):
+            cur_bundle = self.session.demo_bundle
+            if cur_bundle is not self._ai_studio_bundle_ref:
+                self._ai_studio_bundle_ref = cur_bundle
+                if hasattr(self.ai_studio_panel, "reset_case_state"):
+                    self.ai_studio_panel.reset_case_state()
+            self.ai_studio_panel.set_mode(
+                preview_only=self._ai_studio_preview_locked(),
+                patient_consultation=is_patient,
+            )
         if self.chairside is not None:
             self.chairside.refresh()
         # Auto-collapse case picker in Full 9-step mode once a case is loaded (1-click expandable).
