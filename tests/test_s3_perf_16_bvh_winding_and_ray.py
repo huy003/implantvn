@@ -23,8 +23,10 @@ import ast
 import ctypes
 import importlib.util
 import math
+import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -59,6 +61,16 @@ def _has_cxx_compiler() -> bool:
 
 @pytest.fixture(scope="module")
 def bvh_lib_path(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    env_val = os.environ.get("IVN_BVH_LIB", "").strip()
+    if env_val and "\x00" not in env_val:
+        candidate = Path(env_val)
+        if candidate.suffix.lower() in (".dylib", ".so", ".dll"):
+            try:
+                st = os.lstat(candidate)
+            except (OSError, ValueError):
+                st = None
+            if st is not None and stat.S_ISREG(st.st_mode) and st.st_size > 0:
+                return candidate
     if not _has_cxx_compiler():
         pytest.skip("No C++17 compiler available on host")
     build_mod = _load_build_module()
