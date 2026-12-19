@@ -34,6 +34,25 @@ Governance:
   ``not_for_clinical_use=True``, and ``phi_free=True``.
 - Zero clinical approval transitions; preset defaults mirror ``config/presets/guide_bsr_observed.json``
   explicitly labeled ``preset_source="bsr_observed"``.
+- Clean-room BSR & OSS reference alignment (no GPL code, no BSR binaries/pseudocode copied):
+  - BSR (``config/presets/guide_bsr_observed.json``, ``R_E``/``R_F``/``R_H``, ``R-11``/``R-14``/``R-16``):
+    ``guide.thickness_mm=3.0``, ``guide.tube_gap_g_mm=0.2`` diameter gap (``0.10 mm`` radial),
+    ``guide.lip_width_mm=0.5``, ``guide.sw_tube_wall_mm=2.7``, ``guide.offset_mm=0.2``,
+    ``drill.defaults.drill_tip_mm=0.7``, ``defaultMaximumAllowedUndercut=0.1``, coronal-hemisphere
+    draw-path validity (``dot(seating_axis, occlusal_normal) > 0``). Note BSR ships magnetic holder
+    STLs (``MagneticHolderLower/Upper``) but does NOT validate fixation pins (``R-11`` p65, ``R-14``),
+    so ``plan_fixation_anchor_pins`` + ``ivn.fixation_pin_qc`` closes that safety gap.
+  - OSS ``Dental-CBCT-Viewer@3251032`` (MIT): ``src/core/guideValidate.ts`` (``MIN_WALL_MM=1.0``,
+    ``MIN_DRILL_MM=1.8``, ``DRILL_OVERSHOOT_MM=2.0``, adjacent bore web error/warning),
+    ``guideGeom.ts`` (stepped sleeve seat), ``guideBuilder.ts`` (``isHousingConnectedToBase``).
+  - OSS ``Slicer-FSP@e016978`` (Apache-2.0): ``Modules/GenericImplCreator/Resources/Libraries/``
+    ``Sleeved.json`` (``2.0/11.5``, ``Ring_OD=8.4, ID=4.8, H=6.0``) & ``Sleeveless.json``
+    (``2.0/11.5``, ``Ring_OD=6.0, ID=2.5, H=6.0``) — never infer pin type from ``Ring_ID`` (``R-10``).
+  - OSS ``dentistry-implant-planner@4934dc0`` (MIT): ``dentistry/plan_safety.py`` (conservative
+    ``3.0 mm`` inter-implant / ``2.0 mm`` nerve clearance ethos).
+  - ImplantVN presets: ``guide_sleeve_fit_qc_ivn.json`` (``export.min_surrounding_wall_mm=1.5``),
+    ``guide_bridge_strength_qc_ivn.json`` (``min_inter_sleeve_bridge_wall_mm=1.2``),
+    ``provisional_pickup_qc_ivn.json``, ``mua_drawpath_qc_ivn.json``.
 - Reuses canonical zero-echo guards from ``ivn.phi_f06_guard`` bound at module load.
 """
 from __future__ import annotations
@@ -137,6 +156,7 @@ STACKABLE_ASSEMBLY_FAILURE_REASONS: Tuple[str, ...] = (
     "INTERLOCK_LAYOUT_INFEASIBLE",
     "SLEEVE_TO_LUG_COLLISION",
     "SLEEVE_TO_PIN_SLEEVE_COLLISION",
+    "SLEEVE_TO_SLEEVE_COLLISION",
     "SOCKET_TO_PIN_SLEEVE_COLLISION",
     "ANTI_ROTATION_KEY_FAILED",
     "STACK_HEIGHT_BUDGET_EXCEEDED",
@@ -1476,6 +1496,7 @@ class ImplantDrillingTierSpec:
     min_sleeve_to_sleeve_clearance_mm: Optional[float]
     tier_height_mm: float
     stack_top_offset_mm: float
+    all_sleeves_connected_to_base: bool = True
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -1494,6 +1515,7 @@ class ImplantDrillingTierSpec:
             "min_sleeve_to_sleeve_clearance_mm": self.min_sleeve_to_sleeve_clearance_mm,
             "tier_height_mm": self.tier_height_mm,
             "stack_top_offset_mm": self.stack_top_offset_mm,
+            "all_sleeves_connected_to_base": self.all_sleeves_connected_to_base,
         }
 
 
@@ -1583,19 +1605,21 @@ class StackableGuideDesignConfig:
     preset_source: str = "bsr_observed"
     support_mode: str = "bone_supported"
     coupling_kind: str = "magnet_socket"
-    # Fixation pins
+    # Fixation pins (pin_sleeve_wall_mm=1.5 aligns with guide_sleeve_fit_qc_ivn.json export wall;
+    # Slicer-FSP Sleeveless.json uses 1.75 mm wall, Ring_OD=6.0, Ring_ID=2.5, Ring_H=6.0;
+    # pin_drill_tip_overextend_mm defaults 0.0 matching fixation_pin_qc.py; BSR uses 0.7 mm, DenCT 2.0 mm).
     pin_diameter_mm: float = 2.0
     pin_length_mm: float = 10.0
     buccal_surface_offset_mm: float = 0.0
     pin_sleeve_to_bone_offset_mm: float = 2.0
-    pin_sleeve_wall_mm: float = 1.0
+    pin_sleeve_wall_mm: float = 1.5
     pin_sleeve_clearance_mm: float = 0.10
     pin_drill_tip_overextend_mm: float = 0.0
     min_pin_implant_clearance_mm: float = 2.0
     min_pin_hazard_clearance_mm: float = 2.0
     min_inter_pin_clearance_mm: float = 3.0
     candidate_apical_offsets_mm: Tuple[float, ...] = (0.0,)
-    # Tier 1 base & interlocks
+    # Tier 1 base & interlocks (interlock_clearance_mm=0.10 radial == BSR GuideTubeDistance 0.20 mm diameter gap)
     base_wall_thickness_mm: float = 3.0
     base_flange_margin_mm: float = 1.5
     interlock_count: int = 3
@@ -1621,7 +1645,7 @@ class StackableGuideDesignConfig:
     reduction_cut_window_margin_mm: float = 4.0
     min_reduction_plane_clearance_mm: float = 0.0
     target_restorative_space_mm: float = 15.0
-    # Tier 3 implant sleeves (guide_bsr_observed defaults: id=4.95, od=6.95, h=4.0, offset=9.0)
+    # Tier 3 implant sleeves (guide_bsr_observed defaults: id=4.95, od=6.95, h=4.0, offset=9.0; lip_width=0.5)
     sleeve_inner_diameter_mm: float = 4.95
     sleeve_outer_diameter_mm: float = 6.95
     sleeve_height_mm: float = 4.0
@@ -1630,6 +1654,11 @@ class StackableGuideDesignConfig:
     sleeve_lip_height_mm: float = 0.0
     min_sleeve_to_lug_clearance_mm: float = 2.0
     min_sleeve_to_pin_sleeve_clearance_mm: float = 1.0
+    # Inter-sleeve bridge web warning threshold (guide_bridge_strength_qc_ivn.json: 1.2 mm; DenCT MIN_WALL_MM: 1.0 mm)
+    min_inter_sleeve_bridge_wall_mm: float = 1.2
+    # Printability warning bounds (Dental-CBCT-Viewer guideValidate.ts: MIN_WALL_MM=1.0, MIN_DRILL_MM=1.8)
+    min_printable_wall_mm: float = 1.0
+    min_guided_drill_diameter_mm: float = 1.8
     # Tier 4 prosthetic pickup
     pickup_port_diameter_mm: float = 6.0
     pickup_port_height_mm: float = 8.0
@@ -1694,6 +1723,9 @@ class StackableGuideDesignConfig:
             "sleeve_lip_height_mm",
             "min_sleeve_to_lug_clearance_mm",
             "min_sleeve_to_pin_sleeve_clearance_mm",
+            "min_inter_sleeve_bridge_wall_mm",
+            "min_printable_wall_mm",
+            "min_guided_drill_diameter_mm",
             "pickup_port_offset_mm",
         ):
             val = _coerce_float(getattr(self, name), name, non_negative=True, max_abs=500.0)
@@ -1767,6 +1799,36 @@ class StackableGuideAssembly:
     requires_doctor_confirmation: bool = True
     not_for_clinical_use: bool = True
     phi_free: bool = True
+    reference_alignment: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
+        (
+            "bsr_observed",
+            (
+                "guide_bsr_observed",
+                "R-02_R-03_bsr_dossier",
+                "R-11_bsr_exhaustion_blueskyplan",
+                "R-14_blueskyplan_deep_l3",
+                "R-16_blueskyplan_l3_part3",
+                "blue_kb_findings_R_E_R_F_R_H",
+            ),
+        ),
+        (
+            "oss_clean_room",
+            (
+                "Dental-CBCT-Viewer@3251032 MIT guideValidate guideGeom guideBuilder",
+                "Slicer-FSP@e016978 Apache-2.0 Sleeved Sleeveless SurgicalGuide",
+                "dentistry-implant-planner@4934dc0 MIT plan_safety",
+            ),
+        ),
+        (
+            "ivn_presets",
+            (
+                "guide_sleeve_fit_qc_ivn",
+                "guide_bridge_strength_qc_ivn",
+                "provisional_pickup_qc_ivn",
+                "mua_drawpath_qc_ivn",
+            ),
+        ),
+    )
 
     def to_dict(self) -> Dict[str, Any]:
         payload: Dict[str, Any] = {
@@ -1817,6 +1879,7 @@ class StackableGuideAssembly:
             "requires_doctor_confirmation": self.requires_doctor_confirmation,
             "not_for_clinical_use": self.not_for_clinical_use,
             "phi_free": self.phi_free,
+            "reference_alignment": {k: list(v) for k, v in self.reference_alignment},
         }
         return _json_clean_payload(payload, "stackable_guide_assembly")
 
@@ -3234,7 +3297,8 @@ def design_stackable_guide_assembly(
     if min_slv_pslv < cfg.min_sleeve_to_pin_sleeve_clearance_mm - _boundary_tol(cfg.min_sleeve_to_pin_sleeve_clearance_mm):
         failure_set.add("SLEEVE_TO_PIN_SLEEVE_COLLISION")
 
-    # Pairwise implant sleeve-to-sleeve clearance telemetry.
+    # Pairwise implant sleeve-to-sleeve clearance & printability checks (Dental-CBCT-Viewer guideValidate.ts
+    # & guide_bridge_strength_qc_ivn.json: error on bore overlap <= 0, warning on thin web < 1.2 mm).
     min_slv_slv: Optional[float] = None
     if len(implant_sleeves) >= 2:
         best_ss = float("inf")
@@ -3248,6 +3312,45 @@ def design_stackable_guide_assembly(
                         if d_ss < best_ss:
                             best_ss = d_ss
         min_slv_slv = _clean_zero(best_ss)
+        if min_slv_slv <= _CONTACT_TOL_MM:
+            failure_set.add("SLEEVE_TO_SLEEVE_COLLISION")
+        elif min_slv_slv < cfg.min_inter_sleeve_bridge_wall_mm - _boundary_tol(cfg.min_inter_sleeve_bridge_wall_mm):
+            warnings.append("INTER_SLEEVE_BRIDGE_THIN")
+
+    # Printability guard warnings (Dental-CBCT-Viewer guideValidate.ts: MIN_WALL_MM=1.0, MIN_DRILL_MM=1.8).
+    if cfg.base_wall_thickness_mm < cfg.min_printable_wall_mm - _boundary_tol(cfg.min_printable_wall_mm):
+        warnings.append("THIN_BASE_WALL")
+    if cfg.pin_sleeve_wall_mm < cfg.min_printable_wall_mm - _boundary_tol(cfg.min_printable_wall_mm):
+        warnings.append("THIN_PIN_SLEEVE_WALL")
+    if pin_sleeve_id < cfg.min_guided_drill_diameter_mm - _boundary_tol(cfg.min_guided_drill_diameter_mm):
+        warnings.append("NARROW_PIN_CHANNEL")
+
+    # Sleeve-to-base connectivity check (clean-room port of guideBuilder.ts isHousingConnectedToBase rule).
+    # Reach covers housing outer radius + Tier 1 base buccal-to-lingual half-span.
+    base_half_reach = max(cfg.base_wall_thickness_mm, chosen_offset + cfg.interlock_socket_wall_mm, 0.5 * foundation_h)
+    all_connected = True
+    for slv in implant_sleeves:
+        slv_r = (slv.lip_diameter_mm if slv.lip_diameter_mm is not None else slv.outer_diameter_mm) / 2.0
+        p_bot = np.asarray(slv.bottom_center_lps, dtype=np.float64)
+        p_top = np.asarray(slv.reference_point_lps, dtype=np.float64)
+        reach_limit = slv_r + base_half_reach
+        min_arch_d = float("inf")
+        for seg_i in range(len(arch.points) - 1):
+            a_pt = arch.points[seg_i]
+            ab_vec = arch.points[seg_i + 1] - a_pt
+            ab_perp = ab_vec - float(ab_vec @ seat_vec) * seat_vec
+            den_ab = float(ab_perp @ ab_perp)
+            for probe in (p_bot, p_top):
+                rel_p = (probe - a_pt) - float((probe - a_pt) @ seat_vec) * seat_vec
+                t_p = 0.0 if den_ab <= 1.0e-18 else min(1.0, max(0.0, float(rel_p @ ab_perp) / den_ab))
+                d_perp = float(np.linalg.norm(rel_p - t_p * ab_perp))
+                if d_perp < min_arch_d:
+                    min_arch_d = d_perp
+        if min_arch_d > reach_limit + _boundary_tol(reach_limit):
+            all_connected = False
+            break
+    if not all_connected:
+        warnings.append("DISCONNECTED_SLEEVE_HOUSING")
 
     # Step 4: Verify asymmetric anti-rotation index key proof.
     anti_rot = verify_anti_rotation_key(
@@ -3338,6 +3441,7 @@ def design_stackable_guide_assembly(
         min_sleeve_to_sleeve_clearance_mm=min_slv_slv,
         tier_height_mm=_clean_zero(t3_height),
         stack_top_offset_mm=t3_stack_h,
+        all_sleeves_connected_to_base=all_connected,
     )
 
     # Tier 4 (optional prosthetic pickup tier).

@@ -892,3 +892,69 @@ class TestFailureModesAndGovernance:
             elif isinstance(node, ast.ExceptHandler):
                 assert node.type is not None, "Bare except forbidden"
                 assert not (len(node.body) == 1 and isinstance(node.body[0], ast.Pass)), "except: pass forbidden"
+
+    def test_bsr_oss_parity_checks_and_references(self) -> None:
+        arch, buccal, occ = _make_u_arch()
+        implants = _make_all_on_4_implants()
+
+        # 1. Default reference_alignment passes zero-PHI nested payload & JSON checks.
+        asm_ok = design_stackable_guide_assembly(arch, buccal, occ, implants, assembly_id="STK-BSR-OSS")
+        assert asm_ok.passed is True
+        assert asm_ok.implant_drilling_tier.all_sleeves_connected_to_base is True
+        payload = asm_ok.to_dict()
+        refs = payload["reference_alignment"]
+        assert "bsr_observed" in refs and "oss_clean_room" in refs and "ivn_presets" in refs
+        validate_clean_nested_payload(payload)
+        assert json.loads(json.dumps(payload, allow_nan=False))["assembly_id"] == "STK-BSR-OSS"
+
+        # 2. Slicer-FSP Sleeveless.json pin sleeve geometry (ID=2.5, OD=6.0, H=6.0) + BSR drill tip 0.7 / DenCT overshoot 2.0.
+        cfg_fsp = StackableGuideDesignConfig(
+            pin_diameter_mm=2.0,
+            pin_sleeve_clearance_mm=0.25,
+            pin_sleeve_wall_mm=1.75,
+            pin_sleeve_to_bone_offset_mm=6.0,
+            pin_drill_tip_overextend_mm=2.0,
+            buccal_surface_offset_mm=5.0,
+        )
+        asm_fsp = design_stackable_guide_assembly(arch, buccal, occ, implants, config=cfg_fsp)
+        assert asm_fsp.passed is True
+        ps0 = asm_fsp.base_foundation_tier.pin_sleeves[0]
+        assert abs(ps0.inner_diameter_mm - 2.5) < 1e-12
+        assert abs(ps0.outer_diameter_mm - 6.0) < 1e-12
+        assert abs(ps0.height_mm - 6.0) < 1e-12
+        assert asm_fsp.base_foundation_tier.fixation_pins[0].drill_tip_overextend_mm == 2.0
+
+        # 3. Dental-CBCT-Viewer guideValidate.ts adjacent bore collision vs guide_bridge_strength_qc thin web warning.
+        imp_collide = [
+            ImplantSolidSpec("IMP-A", (-2.0, 24.0, -1.5), (0.0, 0.0, -1.0), 4.0, 10.0),
+            ImplantSolidSpec("IMP-B", (2.0, 24.0, -1.5), (0.0, 0.0, -1.0), 4.0, 10.0),
+        ]
+        asm_ss_hit = design_stackable_guide_assembly(arch, buccal, occ, imp_collide)
+        assert asm_ss_hit.passed is False
+        assert "SLEEVE_TO_SLEEVE_COLLISION" in asm_ss_hit.failure_reasons
+
+        # Gap = 7.75 - 6.95 = 0.80 mm (< 1.2 mm bridge web warning, > 0 mm non-colliding).
+        imp_thin_web = [
+            ImplantSolidSpec("IMP-A", (-3.875, 24.0, -1.5), (0.0, 0.0, -1.0), 4.0, 10.0),
+            ImplantSolidSpec("IMP-B", (3.875, 24.0, -1.5), (0.0, 0.0, -1.0), 4.0, 10.0),
+        ]
+        asm_thin = design_stackable_guide_assembly(arch, buccal, occ, imp_thin_web)
+        assert "INTER_SLEEVE_BRIDGE_THIN" in asm_thin.warnings
+        assert "SLEEVE_TO_SLEEVE_COLLISION" not in asm_thin.failure_reasons
+
+        # 4. Disconnected off-arch housing (guideBuilder.ts isHousingConnectedToBase) & printability warnings.
+        imp_far = [ImplantSolidSpec("IMP-FAR", (0.0, 60.0, -1.5), (0.0, 0.0, -1.0), 4.0, 10.0)]
+        asm_far = design_stackable_guide_assembly(arch, buccal, occ, imp_far)
+        assert asm_far.implant_drilling_tier.all_sleeves_connected_to_base is False
+        assert "DISCONNECTED_SLEEVE_HOUSING" in asm_far.warnings
+
+        cfg_warn = StackableGuideDesignConfig(
+            pin_diameter_mm=1.4,
+            pin_sleeve_clearance_mm=0.1,
+            pin_sleeve_wall_mm=0.8,
+            base_wall_thickness_mm=0.8,
+        )
+        asm_warn = design_stackable_guide_assembly(arch, buccal, occ, implants, config=cfg_warn)
+        assert "THIN_BASE_WALL" in asm_warn.warnings
+        assert "THIN_PIN_SLEEVE_WALL" in asm_warn.warnings
+        assert "NARROW_PIN_CHANNEL" in asm_warn.warnings
