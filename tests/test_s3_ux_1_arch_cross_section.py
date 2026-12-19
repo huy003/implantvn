@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ast
 import math
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -634,8 +635,234 @@ def test_python39_ast_zero_bare_except_and_zero_gui_imports() -> None:
             ),
         ],
         cwd=str(REPO_ROOT),
+        env={**os.environ, "PYTHONUTF8": "1"},
         capture_output=True,
         text=True,
+        encoding="utf-8",
         check=False,
     )
     assert proc.returncode == 0, proc.stderr or proc.stdout
+
+
+# ---------------------------------------------------------------------------
+# 7. Adversarial Pre-Audit Regression Suite (D1-D10)
+# ---------------------------------------------------------------------------
+
+
+def test_arc_length_knot_consistency_and_large_translation_se3() -> None:
+    # Asymmetric, strongly non-uniform control points that previously drifted knots_s vs spline.x
+    pts_asym = np.array(
+        [
+            [-30.0, 25.0, 0.0],
+            [-29.8, 24.5, 0.0],
+            [-10.0, -20.0, 0.0],
+            [0.0, -25.0, 0.0],
+            [0.2, -24.9, 0.0],
+            [0.4, -24.6, 0.0],
+            [15.0, 5.0, 0.0],
+            [30.0, 25.0, 0.0],
+        ],
+        dtype=np.float64,
+    )
+    arch = fit_dental_arch_curve(pts_asym, min_radius_mm=0.01)
+    assert np.linalg.norm(arch.evaluate_point_at(0.0) - pts_asym[0]) <= 1e-12
+    assert np.linalg.norm(arch.evaluate_point_at(arch.total_arc_length_mm) - pts_asym[-1]) <= 1e-12
+
+    # Every control point must be recovered strictly at its recorded arc-length knot
+    for k in range(len(pts_asym)):
+        err_k = float(np.linalg.norm(arch.evaluate_point_at(float(arch.knots_s_mm[k])) - pts_asym[k]))
+        assert err_k <= 1e-12, f"knot {k} error={err_k:.3e}"
+
+    # Verify reported sample_s_mm matches independent 10,000-segment polyline arc-length closely
+    s_dense = np.linspace(0.0, arch.total_arc_length_mm, 10001)
+    p_dense = np.array([arch.evaluate_point_at(float(sv)) for sv in s_dense], dtype=np.float64)
+    poly_len = float(np.sum(np.linalg.norm(np.diff(p_dense, axis=0), axis=1)))
+    assert abs(arch.total_arc_length_mm - poly_len) <= 1e-4
+
+    # Centroid-centered spline keeps SE(3) equivariance tight even at 1e6 mm translations
+    pts_m = _make_mandibular_arch(n_pts=19, z=0.0)
+    a0 = fit_dental_arch_curve(pts_m, occlusal_up_lps=(0.0, 0.0, 1.0))
+    rigid_far = np.eye(4, dtype=np.float64)
+    rigid_far[:3, :3] = Rotation.random(random_state=np.random.default_rng(77)).as_matrix()
+    rigid_far[:3, 3] = np.array([1e6, -1e6, 5e5], dtype=np.float64)
+    a_far = fit_dental_arch_curve(
+        _apply_rigid(rigid_far, pts_m),
+        occlusal_up_lps=rigid_far[:3, :3] @ np.array([0.0, 0.0, 1.0]),
+    )
+    # Centroid-centered spline keeps SE(3) equivariance near float64 eps(1e6) (~1.16e-10 mm) at 1e6 mm shifts
+    assert np.max(np.abs(a_far.sample_points_lps - _apply_rigid(rigid_far, a0.sample_points_lps))) <= 1e-9
+    assert abs(a_far.total_arc_length_mm - a0.total_arc_length_mm) <= 1e-9
+    assert np.max(np.abs(a_far.sample_curvature_inv_mm - a0.sample_curvature_inv_mm)) <= 1e-10
+
+
+def test_cross_contract_pano_upright_v_axis_and_right_to_left_canonicalization() -> None:
+    pts_rl = _make_mandibular_arch(n_pts=21, z=0.0)
+    pts_lr = pts_rl[::-1].copy()
+
+    # Inferred occlusal_up_lps=None MUST match explicit +Z Superior (never upside-down -Z)
+    arch_no_up = fit_dental_arch_curve(pts_rl, occlusal_up_lps=None)
+    xsec_no_up = generate_cross_section_planes(arch_no_up, step_mm=1.0, width_mm=16.0, height_mm=20.0)
+    mid_no_up = xsec_no_up.planes[len(xsec_no_up.planes) // 2]
+    assert mid_no_up.v_axis_lps[2] > 0.99
+    assert mid_no_up.u_axis_lps[1] < -0.99
+
+    # Reversed Left->Right input with occlusal_up_lps supplied canonicalizes to Right->Left
+    arch_rl = fit_dental_arch_curve(pts_rl, occlusal_up_lps=(0.0, 0.0, 1.0))
+    arch_lr = fit_dental_arch_curve(pts_lr, occlusal_up_lps=(0.0, 0.0, 1.0))
+    assert np.allclose(arch_lr.control_points_lps, arch_rl.control_points_lps, atol=1e-12)
+    assert np.allclose(arch_lr.sample_points_lps, arch_rl.sample_points_lps, atol=1e-12)
+    assert np.allclose(arch_lr.sample_normals_lps, arch_rl.sample_normals_lps, atol=1e-12)
+
+    # Canonicalization remains strictly SE(3)-equivariant across 25 arbitrary rotations + 1000 mm shifts
+    up_base = np.array([0.0, 0.0, 1.0])
+    for seed in range(25):
+        rng = np.random.default_rng(seed + 1000)
+        mat = np.eye(4, dtype=np.float64)
+        mat[:3, :3] = Rotation.random(random_state=rng).as_matrix()
+        mat[:3, 3] = rng.uniform(-1000.0, 1000.0, size=3)
+        a_r = fit_dental_arch_curve(_apply_rigid(mat, pts_rl), occlusal_up_lps=mat[:3, :3] @ up_base)
+        a_l = fit_dental_arch_curve(_apply_rigid(mat, pts_lr), occlusal_up_lps=mat[:3, :3] @ up_base)
+        assert np.allclose(a_r.sample_points_lps, _apply_rigid(mat, arch_rl.sample_points_lps), atol=1e-10)
+        assert np.allclose(a_l.sample_points_lps, _apply_rigid(mat, arch_rl.sample_points_lps), atol=1e-10)
+        assert np.allclose(a_r.sample_normals_lps, arch_rl.sample_normals_lps @ mat[:3, :3].T, atol=1e-10)
+
+    # Slice image orientation matches ivn.pano.extract_cross_sections (row 0=Sup, col 0=Lingual, col W-1=Buccal)
+    nk, nj, ni = 40, 80, 80
+    origin = np.array([-40.0, -40.0, -20.0], dtype=np.float64)
+    aff = np.eye(4, dtype=np.float64)
+    aff[:3, 3] = origin
+    kk, jj, ii = np.meshgrid(np.arange(nk), np.arange(nj), np.arange(ni), indexing="ij")
+    vol_data = (100.0 * (origin[0] + ii) + 10.0 * (origin[1] + jj) + (origin[2] + kk)).astype(np.float32)
+    slc_up = sample_cross_section_volume(
+        generate_cross_section_planes(arch_rl, step_mm=1.0, width_mm=16.0, height_mm=20.0).planes[mid_no_up.index],
+        vol_data,
+        aff,
+        pixel_spacing_mm=1.0,
+    )
+    slc_no = sample_cross_section_volume(mid_no_up, vol_data, aff, pixel_spacing_mm=1.0)
+    assert np.allclose(slc_no.image, slc_up.image, atol=1e-10)
+    assert slc_no.image[0, 8] > slc_no.image[-1, 8]  # top row is Superior (+Z)
+    assert slc_no.image[10, 0] > slc_no.image[10, -1]  # col 0 is Lingual (+Y) > col W-1 Buccal (-Y)
+
+
+def test_teeth_extraction_deep_horseshoe_pca_tie_and_non_arch_rejections() -> None:
+    rng = np.random.default_rng(17)
+
+    # Narrow deep horseshoe (AP=70 > ML=30) where PCA major axis points AP instead of ML
+    th = rng.uniform(-math.radians(100.0), math.radians(100.0), 1500)
+    noise = rng.normal(0.0, 0.5, 1500)
+    deep = np.column_stack(
+        [(15.0 + noise) * np.sin(th), -(35.0 + noise) * np.cos(th), rng.uniform(-4.0, 4.0, 1500)]
+    )
+    cp_deep = extract_arch_control_points_from_teeth(deep, (0.0, 0.0, 1.0))
+    assert cp_deep[0, 0] < -10.0 and cp_deep[-1, 0] > 10.0
+    assert cp_deep[len(cp_deep) // 2, 1] < -30.0
+
+    # Long straight-arm U-arch past PCA eigenvalue crossover (arm=45 mm, slight 0.2 mm asymmetry)
+    t_lin = np.linspace(0.0, 1.0, 500)
+    ang = np.linspace(-math.pi, 0.0, 500)
+    u_arch = np.vstack(
+        [
+            np.column_stack([np.full(500, -22.0), 45.0 * t_lin, np.zeros(500)]),
+            np.column_stack([22.0 * np.cos(ang), 22.0 * np.sin(ang), np.zeros(500)]),
+            np.column_stack([np.full(500, 22.2), 45.0 * t_lin, np.zeros(500)]),
+        ]
+    )
+    cp_u = extract_arch_control_points_from_teeth(u_arch, (0.0, 0.0, 1.0))
+    assert cp_u[0, 0] < -18.0 and cp_u[-1, 0] > 18.0
+    assert cp_u[len(cp_u) // 2, 1] < -18.0
+    for seed in range(20):
+        mat = _make_rigid_matrix(seed + 400)
+        cp_rot = extract_arch_control_points_from_teeth(
+            _apply_rigid(mat, u_arch), mat[:3, :3] @ np.array([0.0, 0.0, 1.0])
+        )
+        assert np.allclose(cp_rot, _apply_rigid(mat, cp_u), atol=1e-10)
+
+    # Non-arch clouds MUST fail closed
+    th359 = np.linspace(0.0, math.radians(359.0), 1000)
+    ring_359 = np.column_stack([25.0 * np.cos(th359), 25.0 * np.sin(th359), rng.uniform(-3.0, 3.0, 1000)])
+    solid_disk = np.column_stack([rng.normal(0.0, 10.0, 1000), rng.normal(0.0, 10.0, 1000), np.zeros(1000)])
+    flat_rect = np.column_stack([rng.uniform(-25.0, 25.0, 1000), rng.uniform(-10.0, 10.0, 1000), np.zeros(1000)])
+    parallel_bars = np.vstack(
+        [
+            np.column_stack([np.full(500, -20.0) + rng.normal(0.0, 0.5, 500), rng.uniform(-20.0, 20.0, 500), np.zeros(500)]),
+            np.column_stack([np.full(500, 20.0) + rng.normal(0.0, 0.5, 500), rng.uniform(-20.0, 20.0, 500), np.zeros(500)]),
+        ]
+    )
+    for bad_cloud in (ring_359, solid_disk, flat_rect, parallel_bars):
+        with pytest.raises(ArchCrossSectionError):
+            extract_arch_control_points_from_teeth(bad_cloud, (0.0, 0.0, 1.0))
+
+
+def test_canal_clipping_grazing_dedup_full_res_loop_and_strict_guards() -> None:
+    pts = _make_mandibular_arch(n_pts=21, z=0.0)
+    arch = fit_dental_arch_curve(pts, occlusal_up_lps=(0.0, 0.0, 1.0))
+    xsec = generate_cross_section_planes(arch, step_mm=1.0, width_mm=20.0, height_mm=24.0)
+    plane = xsec.planes[len(xsec.planes) // 2]
+
+    def _to_lps(arr_loc: list[list[float]]) -> np.ndarray:
+        return np.asarray(arr_loc, dtype=np.float64) @ plane.plane_to_lps[:3, :3].T + plane.plane_to_lps[:3, 3]
+
+    # Coplanar segment crossing entire slice with BOTH endpoints & midpoint outside rectangle -> True
+    pr_span = project_polyline_to_cross_section(_to_lps([[-20.0, -2.0, 0.0], [100.0, -2.0, 0.0]]), plane)
+    assert len(pr_span.hits) == 1 and pr_span.hits[0].in_plane_bounds is True
+
+    # Coplanar segment strictly missing corner outside rectangle -> False
+    pr_miss = project_polyline_to_cross_section(_to_lps([[11.0, 20.0, 0.0], [20.0, 11.0, 0.0]]), plane)
+    assert len(pr_miss.hits) == 1 and pr_miss.hits[0].in_plane_bounds is False
+
+    # Grazing vertex just outside _PLANE_EPS_MM (w=+1.1e-10) must NOT emit a duplicate hit
+    pr_graze = project_polyline_to_cross_section(
+        _to_lps([[1.0, -5.0, -4.0], [1.0, -5.0, 1.1e-10], [1.0, -5.0, -4.0]]), plane
+    )
+    assert len(pr_graze.hits) == 1
+
+    # Grazing vertex separated by a degenerate zero-length segment also emits 1 hit
+    pr_deg_mid = project_polyline_to_cross_section(
+        _to_lps([[1.0, -5.0, -4.0], [1.0, -5.0, -0.5e-10], [1.0, -5.0, 1.1e-10], [1.0, -5.0, -4.0]]), plane
+    )
+    assert len(pr_deg_mid.hits) == 1
+
+    # Genuine 0.5 mm bounce across plane records BOTH crossings
+    pr_bounce = project_polyline_to_cross_section(
+        _to_lps([[1.0, -5.0, -4.0], [1.0, -5.0, 0.5], [1.0, -5.0, -4.0]]), plane
+    )
+    assert len(pr_bounce.hits) == 2
+
+    # String polyline_ids rejected; control chars in polyline_id rejected
+    with pytest.raises(ArchCrossSectionError):
+        project_polylines_to_cross_sections([_to_lps([[0, 0, -5], [0, 0, 5]]), _to_lps([[1, 0, -5], [1, 0, 5]])], xsec, polyline_ids="ab")  # type: ignore[arg-type]
+    with pytest.raises(ArchCrossSectionError):
+        project_polyline_to_cross_section(_to_lps([[0, 0, -5], [0, 0, 5]]), plane, polyline_id="IAN\x00bad")
+
+    # Mismatched s_mm with same plane_index rejected in project_implant_to_cross_section
+    xsec_2mm = generate_cross_section_planes(arch, step_mm=2.0, width_mm=20.0, height_mm=24.0)
+    pl_20 = xsec.planes[20]
+    pl_other = xsec_2mm.planes[20]
+    proj_wrong_s = project_polyline_to_cross_section(
+        np.vstack([np.array(pl_other.origin_lps) - 5.0 * np.array(pl_other.w_axis_lps), np.array(pl_other.origin_lps) + 5.0 * np.array(pl_other.w_axis_lps)]),
+        pl_other,
+    )
+    imp = ImplantPlan("standard", 4.0, 10.0, pl_20.origin_lps, tuple((-np.array(pl_20.v_axis_lps)).tolist()), "none")
+    with pytest.raises(ArchCrossSectionError, match="s_mm"):
+        project_implant_to_cross_section(imp, pl_20, canal_projections=[proj_wrong_s])
+
+    # Full-resolution (> 1024 control points) localized self-intersection loop MUST fail closed
+    t1100 = np.linspace(-1.0, 1.0, 1100)
+    pts1100 = np.column_stack([26.0 * t1100, -24.0 + 42.0 * (t1100 * t1100), np.zeros(1100)])
+    pts1100[550] = pts1100[549] + np.array([0.05, 0.25, 0.0])
+    pts1100[551] = pts1100[549] + np.array([0.25, 0.05, 0.0])
+    pts1100[552] = pts1100[549] + np.array([-0.20, -0.05, 0.0])
+    with pytest.raises(ArchCrossSectionError, match="CPR_DISTORTION_WARNING"):
+        fit_dental_arch_curve(pts1100, occlusal_up_lps=(0.0, 0.0, 1.0), min_radius_mm=0.01)
+
+    # Huge coordinate overflow fails closed cleanly
+    with pytest.raises(ArchCrossSectionError):
+        fit_dental_arch_curve(pts * 1e160)
+
+    # Localized tiny sharp V-kink on non-uniform arch is caught by knot-aware curvature sampling
+    th_k = np.linspace(-1.0, 1.0, 11)
+    pts_k = np.column_stack([26.0 * th_k, -20.0 + 30.0 * (th_k * th_k), np.zeros(11)])
+    pts_kink = np.vstack([pts_k[:5], [[-0.04, -20.0, 0.0], [0.0, -20.08, 0.0], [0.04, -20.0, 0.0]], pts_k[6:]])
+    with pytest.raises(ArchCrossSectionError, match="CPR_DISTORTION_WARNING"):
+        fit_dental_arch_curve(pts_kink, occlusal_up_lps=(0.0, 0.0, 1.0), min_radius_mm=5.0)

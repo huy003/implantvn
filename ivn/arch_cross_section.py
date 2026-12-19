@@ -112,7 +112,7 @@ _DEGENERATE_EPS = 1e-9
 _COLLINEAR_RATIO_MIN = 1e-4
 _MAX_TANGENT_UP_COS = math.cos(math.radians(5.0))
 _FOLDBACK_COS_MIN = -0.9999
-_ARC_PARAM_MAX_ITERS = 6
+_ARC_PARAM_MAX_ITERS = 12
 _ARC_PARAM_CONV_TOL_MM = 1e-12
 _ARC_INV_TOL_MM = 1e-13
 _ARC_INV_MAX_ITERS = 30
@@ -120,8 +120,11 @@ _FRAME_ORTHO_TOL = 1e-12
 _PLANE_EPS_MM = 1e-10
 _FOV_INDEX_EPS = 1e-8
 _DEDUP_HIT_EPS_MM = 1e-9
-_CPR_MAX_POINTS = 257
+_CPR_MAX_POINTS = 1024
+_CPR_SPLINE_MAX_POINTS = 257
 _ULP_GRID_SNAP_TOL = 1e-9
+_TEETH_MIN_POSTERIOR_GAP_RAD = math.radians(20.0)
+_TEETH_MAX_SECOND_GAP_RATIO = 0.85
 
 _GL_NODES_16, _GL_WEIGHTS_16 = np.polynomial.legendre.leggauss(16)
 _EYE3 = np.eye(3, dtype=np.float64)
@@ -317,25 +320,41 @@ class DentalArchCurve:
     status: str = DEFAULT_STATUS
     requires_doctor_confirmation: bool = DEFAULT_REQUIRES_DOCTOR_CONFIRMATION
     f06_intensity_note: str = F06_INTENSITY_NOTE
+    _spline_knots_t: Optional[np.ndarray] = None
+    _spline_origin_lps: Optional[np.ndarray] = None
+
+    def _effective_knots_t(self) -> np.ndarray:
+        if self._spline_knots_t is not None:
+            return self._spline_knots_t
+        return np.asarray(self._spline.x, dtype=np.float64)
+
+    def _effective_origin(self) -> np.ndarray:
+        if self._spline_origin_lps is not None:
+            return self._spline_origin_lps
+        return np.zeros(3, dtype=np.float64)
 
     def evaluate_point_at(self, s_mm: float) -> np.ndarray:
         """Return 3D point ``C(s)`` in ``CBCT_LPS`` (mm) at arc-length ``s_mm``."""
-        t = _invert_arc_length(self._spline, self.knots_s_mm, self._validated_s(s_mm))
-        pt = np.asarray(self._spline(t), dtype=np.float64)
+        t = _invert_arc_length(
+            self._spline, self._effective_knots_t(), self.knots_s_mm, self._validated_s(s_mm)
+        )
+        pt = np.asarray(self._spline(t), dtype=np.float64) + self._effective_origin()
         if pt.shape != (3,) or not np.all(np.isfinite(pt)):
             raise ArchCrossSectionError("evaluate_point_at: non-finite spline point")
         return pt
 
     def evaluate_curvature_at(self, s_mm: float) -> float:
         """Return exact analytic 3D curvature ``kappa(s)`` (1/mm) at arc-length ``s_mm``."""
-        t = _invert_arc_length(self._spline, self.knots_s_mm, self._validated_s(s_mm))
+        t = _invert_arc_length(
+            self._spline, self._effective_knots_t(), self.knots_s_mm, self._validated_s(s_mm)
+        )
         return _eval_spline_curvature(self._spline, t)
 
     def evaluate_frame_at(self, s_mm: float) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """Return ``(point_lps, T, N, B)`` strictly right-handed orthonormal frame at ``s_mm``."""
         s_val = self._validated_s(s_mm)
-        t = _invert_arc_length(self._spline, self.knots_s_mm, s_val)
-        pt = np.asarray(self._spline(t), dtype=np.float64)
+        t = _invert_arc_length(self._spline, self._effective_knots_t(), self.knots_s_mm, s_val)
+        pt = np.asarray(self._spline(t), dtype=np.float64) + self._effective_origin()
         deriv = np.asarray(self._spline(t, 1), dtype=np.float64)
         up_ref = np.asarray(self.arch_plane_normal_lps, dtype=np.float64)
         t_vec, n_vec, b_vec = _compute_frame_from_tangent(deriv, up_ref, self.normal_sign)
@@ -515,18 +534,27 @@ def _gl_segment_arc_length(cs: CubicSpline, a: float, b: float) -> float:
     return float(half * np.sum(_GL_WEIGHTS_16 * speeds))
 
 
-def _invert_arc_length(cs: CubicSpline, knots_s: np.ndarray, target_s: float) -> float:
-    """Invert ``s(t) = target_s`` via safeguarded Newton using 16-pt Gauss-Legendre."""
+def _invert_arc_length(
+    cs: CubicSpline,
+    knots_t: np.ndarray,
+    knots_s: np.ndarray,
+    target_s: float,
+) -> float:
+    """Invert ``s(t) = target_s`` via safeguarded Newton using 16-pt Gauss-Legendre.
+
+    ``knots_t`` must match ``cs.x`` (spline breakpoints) while ``knots_s`` holds the
+    corresponding cumulative arc-length at each breakpoint.
+    """
     total_len = float(knots_s[-1])
     if target_s <= 0.0:
-        return float(knots_s[0])
+        return float(knots_t[0])
     if target_s >= total_len:
-        return float(knots_s[-1])
+        return float(knots_t[-1])
 
     seg_idx = int(np.searchsorted(knots_s, target_s, side="right")) - 1
     seg_idx = max(0, min(seg_idx, len(knots_s) - 2))
-    a = float(knots_s[seg_idx])
-    b = float(knots_s[seg_idx + 1])
+    a = float(knots_t[seg_idx])
+    b = float(knots_t[seg_idx + 1])
     s_a = float(knots_s[seg_idx])
     s_b = float(knots_s[seg_idx + 1])
     seg_len = s_b - s_a
@@ -581,14 +609,21 @@ def _eval_spline_curvature(cs: CubicSpline, t: Union[float, np.ndarray]) -> Any:
 
 
 def _check_no_duplicate_points(pts: np.ndarray, name: str) -> None:
-    seg_lens = np.linalg.norm(np.diff(pts, axis=0), axis=1)
-    if np.any(~np.isfinite(seg_lens)) or np.any(seg_lens <= _DUP_POINT_EPS_MM):
+    with np.errstate(over="ignore", invalid="ignore"):
+        diffs_adj = np.diff(pts, axis=0)
+        seg_lens = np.linalg.norm(diffs_adj, axis=1)
+    if np.any(~np.isfinite(seg_lens)):
+        raise ArchCrossSectionError(f"{name}: coordinate overflow during segment-length check")
+    if np.any(seg_lens <= _DUP_POINT_EPS_MM):
         raise ArchCrossSectionError(f"{name}: contains duplicate or near-zero consecutive points")
     if len(pts) <= 200:
-        diffs = pts[:, None, :] - pts[None, :, :]
-        dist2 = np.sum(diffs * diffs, axis=2)
-        np.fill_diagonal(dist2, np.inf)
-        if float(np.min(dist2)) <= _DUP_POINT_EPS_MM * _DUP_POINT_EPS_MM:
+        with np.errstate(over="ignore", invalid="ignore"):
+            diffs = pts[:, None, :] - pts[None, :, :]
+            dist_mat = np.linalg.norm(diffs, axis=2)
+        if not np.all(np.isfinite(dist_mat)):
+            raise ArchCrossSectionError(f"{name}: coordinate overflow during duplicate-point check")
+        np.fill_diagonal(dist_mat, np.inf)
+        if float(np.min(dist_mat)) <= _DUP_POINT_EPS_MM:
             raise ArchCrossSectionError(f"{name}: contains duplicate points")
     else:
         tree = cKDTree(pts)
@@ -598,9 +633,15 @@ def _check_no_duplicate_points(pts: np.ndarray, name: str) -> None:
 
 
 def _check_not_collinear(pts: np.ndarray, name: str) -> Tuple[np.ndarray, np.ndarray]:
-    centroid = np.mean(pts, axis=0)
-    centered = pts - centroid[None, :]
-    _, s_vals, vt = np.linalg.svd(centered, full_matrices=False)
+    with np.errstate(over="ignore", invalid="ignore"):
+        centroid = np.mean(pts, axis=0)
+        centered = pts - centroid[None, :]
+    if not np.all(np.isfinite(centered)):
+        raise ArchCrossSectionError(f"{name}: coordinate overflow during collinearity check")
+    try:
+        _, s_vals, vt = np.linalg.svd(centered, full_matrices=False)
+    except np.linalg.LinAlgError as exc:
+        raise ArchCrossSectionError(f"{name}: SVD failed during collinearity check: {exc}") from exc
     s0 = float(s_vals[0])
     s1 = float(s_vals[1]) if len(s_vals) > 1 else 0.0
     if not math.isfinite(s0) or s0 <= _DEGENERATE_EPS:
@@ -610,6 +651,26 @@ def _check_not_collinear(pts: np.ndarray, name: str) -> Tuple[np.ndarray, np.nda
             f"{name}: collinear or near-collinear control points (s1/s0={s1 / s0:.3e})"
         )
     return s_vals, vt
+
+
+def _compute_arch_chirality_up(pts: np.ndarray) -> np.ndarray:
+    """Compute SE(3)-equivariant ``chord(P0 -> P_end) x (-bow)`` chirality vector."""
+    chord = pts[-1] - pts[0]
+    chord_len = float(np.linalg.norm(chord))
+    if not math.isfinite(chord_len) or chord_len <= _DEGENERATE_EPS:
+        raise ArchCrossSectionError("control_points_lps: endpoint chord is degenerate (closed loop)")
+    chord_unit = chord / chord_len
+    offsets = pts - 0.5 * (pts[0] + pts[-1])[None, :]
+    perp = offsets - (offsets @ chord_unit)[:, None] * chord_unit[None, :]
+    perp_norms = np.linalg.norm(perp, axis=1)
+    max_idx = int(np.argmax(perp_norms))
+    if not math.isfinite(float(perp_norms[max_idx])) or float(perp_norms[max_idx]) <= _DEGENERATE_EPS:
+        raise ArchCrossSectionError("control_points_lps: collinear relative to endpoint chord")
+    bow = perp[max_idx]
+    chirality_up = np.cross(chord_unit, -bow)
+    if not np.all(np.isfinite(chirality_up)):
+        raise ArchCrossSectionError("control_points_lps: non-finite arch chirality vector")
+    return chirality_up
 
 
 def _resolve_arch_plane_normal(
@@ -628,19 +689,7 @@ def _resolve_arch_plane_normal(
     n_plane /= norm_n
 
     # SE(3)-equivariant chirality orientation: chord(P0 -> P_end) x (-bow)
-    chord = pts[-1] - pts[0]
-    chord_len = float(np.linalg.norm(chord))
-    if chord_len <= _DEGENERATE_EPS:
-        raise ArchCrossSectionError("control_points_lps: endpoint chord is degenerate (closed loop)")
-    chord_unit = chord / chord_len
-    offsets = pts - 0.5 * (pts[0] + pts[-1])[None, :]
-    perp = offsets - (offsets @ chord_unit)[:, None] * chord_unit[None, :]
-    perp_norms = np.linalg.norm(perp, axis=1)
-    max_idx = int(np.argmax(perp_norms))
-    if float(perp_norms[max_idx]) <= _DEGENERATE_EPS:
-        raise ArchCrossSectionError("control_points_lps: collinear relative to endpoint chord")
-    bow = perp[max_idx]
-    chirality_up = np.cross(chord_unit, -bow)
+    chirality_up = _compute_arch_chirality_up(pts)
     ch_norm = float(np.linalg.norm(chirality_up))
     if ch_norm > _DEGENERATE_EPS and float(np.dot(n_plane, chirality_up)) < 0.0:
         n_plane = -n_plane
@@ -680,6 +729,79 @@ def _compute_frame_from_tangent(
     return t_vec, n_vec, b_vec
 
 
+def _orthonormal_plane_basis(u_up: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """Return right-handed orthonormal basis ``(b1, b2)`` orthogonal to unit ``u_up``."""
+    ax, ay, az = abs(float(u_up[0])), abs(float(u_up[1])), abs(float(u_up[2]))
+    if ax <= ay and ax <= az:
+        ref = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+    elif ay <= az:
+        ref = np.array([0.0, 1.0, 0.0], dtype=np.float64)
+    else:
+        ref = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    b1 = np.cross(ref, u_up)
+    b1 /= max(float(np.linalg.norm(b1)), _DEGENERATE_EPS)
+    b2 = np.cross(u_up, b1)
+    b2 /= max(float(np.linalg.norm(b2)), _DEGENERATE_EPS)
+    return b1, b2
+
+
+def _has_self_intersection_2d(points_lps: np.ndarray, up_ref: np.ndarray) -> bool:
+    """Full-resolution O(2)-invariant 2D non-adjacent segment self-intersection test."""
+    n_pts = len(points_lps)
+    if n_pts < 4:
+        return False
+    centered = points_lps - np.mean(points_lps, axis=0, keepdims=True)
+    b1, b2 = _orthonormal_plane_basis(up_ref)
+    qx = centered @ b1
+    qy = centered @ b2
+    x0, y0 = qx[:-1], qy[:-1]
+    x1, y1 = qx[1:], qy[1:]
+    min_x = np.minimum(x0, x1)
+    max_x = np.maximum(x0, x1)
+    min_y = np.minimum(y0, y1)
+    max_y = np.maximum(y0, y1)
+    dx = x1 - x0
+    dy = y1 - y0
+    lens = np.hypot(dx, dy)
+    if np.any(~np.isfinite(lens)) or np.any(lens <= _DEGENERATE_EPS):
+        return True
+    n_segs = n_pts - 1
+    for i in range(n_segs - 2):
+        ax, ay = float(x0[i]), float(y0[i])
+        bx, by = float(x1[i]), float(y1[i])
+        li = float(lens[i])
+        mix, mxx = float(min_x[i]), float(max_x[i])
+        miy, mxy = float(min_y[i]), float(max_y[i])
+        for j in range(i + 2, n_segs):
+            if (
+                float(max_x[j]) < mix
+                or float(min_x[j]) > mxx
+                or float(max_y[j]) < miy
+                or float(min_y[j]) > mxy
+            ):
+                continue
+            cx, cy = float(x0[j]), float(y0[j])
+            dxj, dyj = float(x1[j]), float(y1[j])
+            lj = float(lens[j])
+            o1 = _orient2d(ax, ay, bx, by, cx, cy)
+            o2 = _orient2d(ax, ay, bx, by, dxj, dyj)
+            o3 = _orient2d(cx, cy, dxj, dyj, ax, ay)
+            o4 = _orient2d(cx, cy, dxj, dyj, bx, by)
+            tol = 1e-12 * li * lj
+            if (o1 > tol and o2 < -tol or o1 < -tol and o2 > tol) and (
+                o3 > tol and o4 < -tol or o3 < -tol and o4 > tol
+            ):
+                return True
+            if (
+                (abs(o1) <= tol and _point_to_segment_distance_2d(cx, cy, ax, ay, bx, by) <= 1e-12 * li)
+                or (abs(o2) <= tol and _point_to_segment_distance_2d(dxj, dyj, ax, ay, bx, by) <= 1e-12 * li)
+                or (abs(o3) <= tol and _point_to_segment_distance_2d(ax, ay, cx, cy, dxj, dyj) <= 1e-12 * lj)
+                or (abs(o4) <= tol and _point_to_segment_distance_2d(bx, by, cx, cy, dxj, dyj) <= 1e-12 * lj)
+            ):
+                return True
+    return False
+
+
 def _downsample_indices(n_total: int, max_count: int) -> np.ndarray:
     if n_total <= max_count:
         return np.arange(n_total, dtype=np.intp)
@@ -693,9 +815,13 @@ def _check_cpr_via_canonical_qc(
     slice_thickness_mm: float,
     *,
     curve_id: str,
+    max_qc_points: int = _CPR_MAX_POINTS,
 ) -> Tuple[Tuple[str, ...], Optional[float]]:
     """Delegate non-local self-intersection & caustic fold-over checks to ``ivn.cpr_distortion_qc``."""
-    idxs = _downsample_indices(len(points_lps), _CPR_MAX_POINTS)
+    full_self_intersect = (
+        len(points_lps) > max_qc_points and _has_self_intersection_2d(points_lps, superior_axis_lps)
+    )
+    idxs = _downsample_indices(len(points_lps), max_qc_points)
     sub = points_lps[idxs]
     seg_lens = np.linalg.norm(np.diff(sub, axis=0), axis=1)
     total_len = float(np.sum(seg_lens))
@@ -725,12 +851,14 @@ def _check_cpr_via_canonical_qc(
     except CprDistortionQCError as exc:
         raise ArchCrossSectionError(f"CPR distortion check failed: {exc}") from exc
 
-    relevant = tuple(
+    relevant_list = [
         reason
         for reason in qc.failure_reasons
         if reason in ("ARCH_CURVE_SELF_INTERSECTS", "CAUSTIC_SLICE_FOLDOVER_RISK")
-    )
-    return relevant, qc.min_radius_of_curvature_mm
+    ]
+    if full_self_intersect and "ARCH_CURVE_SELF_INTERSECTS" not in relevant_list:
+        relevant_list.insert(0, "ARCH_CURVE_SELF_INTERSECTS")
+    return tuple(relevant_list), qc.min_radius_of_curvature_mm
 
 
 def _check_input_foldback(pts: np.ndarray, up_ref: np.ndarray) -> None:
@@ -763,39 +891,49 @@ def _build_ruler_ticks(half_span_mm: float, tick_step_mm: float) -> Tuple[Tuple[
     return ticks, major_ticks
 
 
-def _fit_natural_arc_spline(pts: np.ndarray) -> Tuple[CubicSpline, np.ndarray]:
-    """Fit SE(3)-equivariant natural ``CubicSpline`` parameterized by exact arc-length."""
-    chord_steps = np.linalg.norm(np.diff(pts, axis=0), axis=1)
+def _fit_natural_arc_spline(pts: np.ndarray) -> Tuple[CubicSpline, np.ndarray, np.ndarray, np.ndarray]:
+    """Fit SE(3)-equivariant centroid-centered natural ``CubicSpline`` parameterized by arc-length.
+
+    Returns ``(spline, spline_knots_t, knots_s, spline_origin_lps)`` where
+    ``spline.x`` strictly equals ``spline_knots_t`` and ``knots_s`` holds the exact
+    16-point Gauss-Legendre cumulative arc-length at each breakpoint.
+    """
+    origin = np.mean(pts, axis=0)
+    pts_c = pts - origin[None, :]
+    chord_steps = np.linalg.norm(np.diff(pts_c, axis=0), axis=1)
     if np.any(~np.isfinite(chord_steps)) or np.any(chord_steps <= _DUP_POINT_EPS_MM):
         raise ArchCrossSectionError("control_points_lps: zero-length 3D segment")
-    knots = np.concatenate([[0.0], np.cumsum(chord_steps)])
+    knots_t = np.concatenate([[0.0], np.cumsum(chord_steps)])
     cs: Optional[CubicSpline] = None
     for _ in range(_ARC_PARAM_MAX_ITERS):
         try:
-            cs = CubicSpline(knots, pts, axis=0, bc_type="natural")
+            cs = CubicSpline(knots_t, pts_c, axis=0, bc_type="natural")
         except (ValueError, np.linalg.LinAlgError) as exc:
             raise ArchCrossSectionError(f"Natural CubicSpline fit failed: {exc}") from exc
         seg_lens = [
-            _gl_segment_arc_length(cs, float(knots[i]), float(knots[i + 1]))
-            for i in range(len(knots) - 1)
+            _gl_segment_arc_length(cs, float(knots_t[i]), float(knots_t[i + 1]))
+            for i in range(len(knots_t) - 1)
         ]
         if any((not math.isfinite(sl)) or sl <= _DUP_POINT_EPS_MM for sl in seg_lens):
             raise ArchCrossSectionError("Natural CubicSpline produced degenerate segment arc length")
         new_knots = np.concatenate([[0.0], np.cumsum(seg_lens)])
-        max_delta = float(np.max(np.abs(new_knots - knots)))
-        knots = new_knots
+        max_delta = float(np.max(np.abs(new_knots - knots_t)))
+        knots_t = new_knots
         if max_delta <= _ARC_PARAM_CONV_TOL_MM:
             break
-    # Final spline fit directly on converged arc-length knots
-    cs = CubicSpline(knots, pts, axis=0, bc_type="natural")
+    # Final spline fit on converged knot parameters; keep spline_knots_t & knots_s distinct!
+    try:
+        cs = CubicSpline(knots_t, pts_c, axis=0, bc_type="natural")
+    except (ValueError, np.linalg.LinAlgError) as exc:
+        raise ArchCrossSectionError(f"Natural CubicSpline fit failed: {exc}") from exc
     final_seg_lens = [
-        _gl_segment_arc_length(cs, float(knots[i]), float(knots[i + 1]))
-        for i in range(len(knots) - 1)
+        _gl_segment_arc_length(cs, float(knots_t[i]), float(knots_t[i + 1]))
+        for i in range(len(knots_t) - 1)
     ]
     if any((not math.isfinite(sl)) or sl <= _DUP_POINT_EPS_MM for sl in final_seg_lens):
         raise ArchCrossSectionError("Natural CubicSpline produced degenerate final arc length")
-    knots = np.concatenate([[0.0], np.cumsum(final_seg_lens)])
-    return cs, knots
+    knots_s = np.concatenate([[0.0], np.cumsum(final_seg_lens)])
+    return cs, knots_t, knots_s, origin
 
 
 # ---------------------------------------------------------------------------
@@ -813,8 +951,9 @@ def extract_arch_control_points_from_teeth(
     """Extract ordered SE(3)-equivariant dental arch ridge control points from teeth points.
 
     Requires ``teeth_points_lps`` shape ``(N >= 500, 3)`` and non-zero ``occlusal_up_lps``.
-    Orders output control points Right -> Left in ``CBCT_LPS`` using intrinsic
-    ``(e1, e2, u_up)`` PCA axes (zero dependence on world X/Y/Z signs).
+    Orders output control points Right -> Left in ``CBCT_LPS`` using a PCA-free
+    SE(3)-equivariant posterior inter-molar angular opening detector (immune to
+    narrow/deep horseshoe arches and ``s1/s0 == 1.0`` eigenvector ambiguity).
     """
     pts = _as_points_nx3(teeth_points_lps, "teeth_points_lps", min_rows=MIN_TEETH_POINTS)
     u_up = _as_unit_vec3(occlusal_up_lps, "occlusal_up_lps")
@@ -845,36 +984,45 @@ def extract_arch_control_points_from_teeth(
     q_plane = q_band - h_band[:, None] * u_up[None, :]
     q_plane_center = np.mean(q_plane, axis=0)
     q_plane_c = q_plane - q_plane_center[None, :]
-    _, s_vals, vt = np.linalg.svd(q_plane_c, full_matrices=False)
+    _, s_vals, _ = np.linalg.svd(q_plane_c, full_matrices=False)
     if float(s_vals[0]) <= _DEGENERATE_EPS or float(s_vals[1]) / float(s_vals[0]) <= _COLLINEAR_RATIO_MIN:
         raise ArchCrossSectionError("teeth_points_lps: degenerate or collinear projection in occlusal plane")
 
-    e1_raw = vt[0]
-    e1_raw = e1_raw - float(np.dot(e1_raw, u_up)) * u_up
-    e1_norm = float(np.linalg.norm(e1_raw))
-    if e1_norm <= _DEGENERATE_EPS:
-        raise ArchCrossSectionError("teeth_points_lps: cannot resolve major occlusal axis")
-    e1_raw /= e1_norm
-    e2 = np.cross(u_up, e1_raw)
-    e2 /= max(float(np.linalg.norm(e2)), _DEGENERATE_EPS)
+    # SE(3)-equivariant PCA-free posterior opening detector:
+    # Find the unique largest empty angular gap around the occlusal centroid (posterior inter-molar opening).
+    # Immune to narrow/deep horseshoe arches (AP >= ML) and s1/s0 == 1.0 PCA eigenvector ties.
+    b1, b2 = _orthonormal_plane_basis(u_up)
+    c1 = q_plane_c @ b1
+    c2 = q_plane_c @ b2
+    radii = np.hypot(c1, c2)
+    max_r = float(np.max(radii))
+    if not math.isfinite(max_r) or max_r <= _DEGENERATE_EPS:
+        raise ArchCrossSectionError("teeth_points_lps: zero radial span in occlusal plane")
+    keep = radii > 1e-6 * max_r
+    if int(np.count_nonzero(keep)) < 30:
+        raise ArchCrossSectionError("teeth_points_lps: insufficient non-degenerate points in occlusal plane")
 
-    x1_tmp = q_plane_c @ e1_raw
-    y2_tmp = q_plane_c @ e2
-    max_abs_x1 = float(np.max(np.abs(x1_tmp)))
-    if max_abs_x1 <= _DEGENERATE_EPS:
-        raise ArchCrossSectionError("teeth_points_lps: zero span along major arch axis")
-    center_mask = np.abs(x1_tmp) <= 0.35 * max_abs_x1
-    wing_mask = np.abs(x1_tmp) >= 0.55 * max_abs_x1
-    if not np.any(center_mask) or not np.any(wing_mask):
-        raise ArchCrossSectionError("teeth_points_lps: point cloud does not form a recognizable dental arch")
+    angles = np.sort(np.arctan2(c2[keep], c1[keep]))
+    gaps = np.empty_like(angles)
+    gaps[:-1] = angles[1:] - angles[:-1]
+    gaps[-1] = (angles[0] + 2.0 * math.pi) - angles[-1]
+    gap_order = np.argsort(gaps)
+    max_idx = int(gap_order[-1])
+    max_gap = float(gaps[max_idx])
+    second_gap = float(gaps[gap_order[-2]]) if len(gaps) > 1 else 0.0
+    if not math.isfinite(max_gap) or max_gap < _TEETH_MIN_POSTERIOR_GAP_RAD:
+        raise ArchCrossSectionError(
+            "teeth_points_lps: closed/solid cloud has no detectable posterior arch opening"
+        )
+    if second_gap >= _TEETH_MAX_SECOND_GAP_RATIO * max_gap:
+        raise ArchCrossSectionError(
+            "teeth_points_lps: ambiguous symmetric openings; cannot resolve anterior direction"
+        )
 
-    # Orient e2 toward the anterior bow (center region vs posterior wings)
-    bow_diff = float(np.mean(y2_tmp[center_mask]) - np.mean(y2_tmp[wing_mask]))
-    if abs(bow_diff) <= _DEGENERATE_EPS:
-        raise ArchCrossSectionError("teeth_points_lps: symmetric/flat cloud has no detectable anterior bow")
-    if bow_diff < 0.0:
-        e2 = -e2
-
+    th_post = float(angles[max_idx]) + 0.5 * max_gap
+    u_post = math.cos(th_post) * b1 + math.sin(th_post) * b2
+    u_post /= max(float(np.linalg.norm(u_post)), _DEGENERATE_EPS)
+    e2 = -u_post  # anterior bow direction
     # Right -> Left axis in CBCT_LPS (matches ivn.pano when u_up=+Z, e2=-Y anterior -> e1=+X Left)
     e1 = np.cross(u_up, e2)
     e1 /= max(float(np.linalg.norm(e1)), _DEGENERATE_EPS)
@@ -882,8 +1030,10 @@ def extract_arch_control_points_from_teeth(
     x1 = q_plane_c @ e1
     y2 = q_plane_c @ e2
     span_y2 = float(np.max(y2) - np.min(y2))
+    if not math.isfinite(span_y2) or span_y2 <= _DEGENERATE_EPS:
+        raise ArchCrossSectionError("teeth_points_lps: zero anterior-posterior span in occlusal plane")
     pole_x1 = 0.5 * (float(np.min(x1)) + float(np.max(x1)))
-    pole_y2 = float(np.min(y2)) - 0.1 * max(span_y2, 1.0)
+    pole_y2 = float(np.min(y2)) - 0.1 * span_y2
     theta = np.arctan2(y2 - pole_y2, x1 - pole_x1)
 
     th_lo = float(np.percentile(theta, 2.0))
@@ -939,7 +1089,9 @@ def fit_dental_arch_curve(
     """Fit an arc-length-parameterized natural cubic dental arch spline in ``CBCT_LPS`` (mm).
 
     Pass EITHER ordered ``control_points_lps`` ``(K >= 3, 3)`` OR ``teeth_points_lps``
-    ``(N >= 500, 3)`` together with ``occlusal_up_lps``.
+    ``(N >= 500, 3)`` together with ``occlusal_up_lps``. When ``occlusal_up_lps`` is
+    provided, reversed Left -> Right control points are canonicalized to Right -> Left
+    (matching ``ivn.pano.fit_arch_curve``) in a strictly SE(3)-equivariant manner.
     """
     has_ctrl = control_points_lps is not None
     has_teeth = teeth_points_lps is not None
@@ -975,6 +1127,13 @@ def fit_dental_arch_curve(
 
     _check_no_duplicate_points(pts, "control_points_lps")
     _, vt = _check_not_collinear(pts, "control_points_lps")
+    # Canonicalize reversed Left->Right control points to Right->Left when occlusal_up_lps is supplied
+    # (100% SE(3)-equivariant: dot((R*chord) x (R*-bow), R*up) == dot(chord x -bow, up) for all R in SO(3)).
+    if source == "control_points" and up_input is not None:
+        chirality_up = _compute_arch_chirality_up(pts)
+        ch_norm = float(np.linalg.norm(chirality_up))
+        if ch_norm > _DEGENERATE_EPS and float(np.dot(chirality_up, up_input)) / ch_norm < -1e-6:
+            pts = pts[::-1].copy()
     up_ref = _resolve_arch_plane_normal(pts, vt, up_input)
     _check_input_foldback(pts, up_ref)
 
@@ -991,36 +1150,66 @@ def fit_dental_arch_curve(
             "CPR_DISTORTION_WARNING: arch control points self-intersect in the arch plane"
         )
 
-    # Fit SE(3)-equivariant arc-length-parameterized natural cubic spline
-    cs, knots_s = _fit_natural_arc_spline(pts)
+    # Fit SE(3)-equivariant centroid-centered arc-length-parameterized natural cubic spline
+    cs, knots_t, knots_s, spline_origin = _fit_natural_arc_spline(pts)
     total_len = float(knots_s[-1])
     if not math.isfinite(total_len) or total_len <= _DEGENERATE_EPS:
         raise ArchCrossSectionError(f"Invalid fitted arch arc length: {total_len}")
     total_chord = float(np.linalg.norm(pts[-1] - pts[0]))
 
-    # Dense uniform arc-length sampling for frame orientation, curvature, and self-intersection QC
+    # Dense uniform arc-length sampling for unbiased centroid & normal-sign orientation
     dense_count = max(n_samp, 513, 32 * (len(pts) - 1) + 1)
     dense_count = min(dense_count, 4097)
     s_dense = np.linspace(0.0, total_len, dense_count, dtype=np.float64)
-    t_dense = np.array([_invert_arc_length(cs, knots_s, float(sv)) for sv in s_dense], dtype=np.float64)
-    p_dense = np.asarray(cs(t_dense), dtype=np.float64)
+    t_dense = np.array(
+        [_invert_arc_length(cs, knots_t, knots_s, float(sv)) for sv in s_dense], dtype=np.float64
+    )
+    p_dense = np.asarray(cs(t_dense), dtype=np.float64) + spline_origin[None, :]
     d1_dense = np.asarray(cs(t_dense, 1), dtype=np.float64)
-    kappa_dense = _eval_spline_curvature(cs, t_dense)
 
-    # Check spline self-intersection using canonical CPR distortion QC
+    # Knot-aware QC parameter grid guarantees every tiny segment is checked for kinks & loops
+    per_seg_sub = 16 if len(knots_t) <= 128 else (4 if len(knots_t) <= 512 else 2)
+    seg_t_parts = [
+        np.linspace(float(knots_t[i]), float(knots_t[i + 1]), per_seg_sub + 1, dtype=np.float64)
+        for i in range(len(knots_t) - 1)
+    ]
+    t_qc = np.unique(np.concatenate([t_dense, *seg_t_parts]))
+    p_qc_all = np.asarray(cs(t_qc), dtype=np.float64) + spline_origin[None, :]
+    kappa_qc = _eval_spline_curvature(cs, t_qc)
+
+    # Collapse near-coincident consecutive samples (e.g. t_dense landing within ULP of a knot subdivision)
+    # strictly for CprArchCurveSpec validation while evaluating curvature at every t_qc point.
+    keep_cpr = [0]
+    p_qc_rel = p_qc_all - p_qc_all[0:1]
+    p_qc_proj = p_qc_rel - (p_qc_rel @ up_ref)[:, None] * up_ref[None, :]
+    for idx_q in range(1, len(p_qc_all) - 1):
+        prev_i = keep_cpr[-1]
+        if (
+            float(np.linalg.norm(p_qc_all[idx_q] - p_qc_all[prev_i])) > 1e-11
+            and float(np.linalg.norm(p_qc_proj[idx_q] - p_qc_proj[prev_i])) > 1e-11
+            and float(np.linalg.norm(p_qc_all[-1] - p_qc_all[idx_q])) > 1e-11
+            and float(np.linalg.norm(p_qc_proj[-1] - p_qc_proj[idx_q])) > 1e-11
+        ):
+            keep_cpr.append(idx_q)
+    if len(p_qc_all) > 1:
+        keep_cpr.append(len(p_qc_all) - 1)
+    p_qc = p_qc_all[keep_cpr]
+
+    # Check spline self-intersection at full resolution (+ canonical CPR QC on <= 257 pts for speed)
     spline_cpr_reasons, _ = _check_cpr_via_canonical_qc(
-        p_dense,
+        p_qc,
         up_ref,
         half_slab_width_mm=min_r,
         slice_thickness_mm=DEFAULT_STEP_MM,
         curve_id="arch_spline_qc",
+        max_qc_points=_CPR_SPLINE_MAX_POINTS,
     )
     if "ARCH_CURVE_SELF_INTERSECTS" in spline_cpr_reasons:
         raise ArchCrossSectionError(
             "CPR_DISTORTION_WARNING: fitted natural cubic arch spline self-intersects"
         )
 
-    max_kappa = float(np.max(kappa_dense))
+    max_kappa = float(np.max(kappa_qc))
     min_curv_radius = float(1.0 / max_kappa) if max_kappa > 1e-12 else float("inf")
     if min_curv_radius < min_r:
         raise ArchCrossSectionError(
@@ -1061,8 +1250,10 @@ def fit_dental_arch_curve(
 
     # Build requested uniform arc-length samples and strict right-handed orthonormal frames
     sample_s = np.linspace(0.0, total_len, n_samp, dtype=np.float64)
-    sample_t = np.array([_invert_arc_length(cs, knots_s, float(sv)) for sv in sample_s], dtype=np.float64)
-    sample_pts = np.asarray(cs(sample_t), dtype=np.float64)
+    sample_t = np.array(
+        [_invert_arc_length(cs, knots_t, knots_s, float(sv)) for sv in sample_s], dtype=np.float64
+    )
+    sample_pts = np.asarray(cs(sample_t), dtype=np.float64) + spline_origin[None, :]
     sample_d1 = np.asarray(cs(sample_t, 1), dtype=np.float64)
     sample_kappa = _eval_spline_curvature(cs, sample_t)
 
@@ -1103,6 +1294,8 @@ def fit_dental_arch_curve(
         min_radius_threshold_mm=min_r,
         cpr_distortion_warnings=tuple(warnings),
         _spline=cs,
+        _spline_knots_t=_readonly(knots_t),
+        _spline_origin_lps=_readonly(spline_origin),
     )
 
 
@@ -1248,7 +1441,11 @@ def generate_cross_section_planes(
     u_ticks, u_major = _build_ruler_ticks(0.5 * w_mm, tk_mm)
     v_ticks, v_major = _build_ruler_ticks(0.5 * h_mm, tk_mm)
 
-    occlusal_ref = np.asarray(arch.occlusal_up_lps, dtype=np.float64) if arch.occlusal_up_lps is not None else None
+    occlusal_ref = (
+        np.asarray(arch.occlusal_up_lps, dtype=np.float64)
+        if arch.occlusal_up_lps is not None
+        else np.asarray(arch.arch_plane_normal_lps, dtype=np.float64)
+    )
     planes: list[CrossSectionPlane] = []
     start_pt: Optional[np.ndarray] = None
     prev_pt: Optional[np.ndarray] = None
@@ -1274,7 +1471,7 @@ def generate_cross_section_planes(
             chord_to_arc = (seg_chord / seg_curved) if seg_curved > 0.0 else 1.0
 
         u_axis = n_vec
-        if occlusal_ref is not None and float(np.dot(b_vec, occlusal_ref)) < 0.0:
+        if float(np.dot(b_vec, occlusal_ref)) < 0.0:
             v_axis = -b_vec
             v_sign = -1
         else:
@@ -1395,6 +1592,43 @@ def generate_cross_section_planes(
 # ---------------------------------------------------------------------------
 
 
+def _segment_intersects_rect_2d(
+    ax: float,
+    ay: float,
+    bx: float,
+    by: float,
+    half_w: float,
+    half_h: float,
+) -> bool:
+    """Exact Liang-Barsky test between closed segment AB and ``[-half_w, half_w] x [-half_h, half_h]``."""
+    dx = bx - ax
+    dy = by - ay
+    t0 = 0.0
+    t1 = 1.0
+    for p, q in (
+        (-dx, ax + half_w),
+        (dx, half_w - ax),
+        (-dy, ay + half_h),
+        (dy, half_h - ay),
+    ):
+        if p == 0.0:
+            if q < 0.0:
+                return False
+        else:
+            r = q / p
+            if p < 0.0:
+                if r > t1:
+                    return False
+                if r > t0:
+                    t0 = r
+            else:
+                if r < t0:
+                    return False
+                if r < t1:
+                    t1 = r
+    return t0 <= t1
+
+
 def project_polyline_to_cross_section(
     polyline_lps: Any,
     plane: CrossSectionPlane,
@@ -1412,6 +1646,8 @@ def project_polyline_to_cross_section(
         raise ArchCrossSectionError("plane: expected CrossSectionPlane")
     if not isinstance(polyline_id, str) or not polyline_id.strip():
         raise ArchCrossSectionError("polyline_id: must be a non-empty string")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in polyline_id):
+        raise ArchCrossSectionError("polyline_id: control characters are not allowed")
     pts = _as_points_nx3(polyline_lps, "polyline_lps", min_rows=2)
 
     seg_lens = np.linalg.norm(np.diff(pts, axis=0), axis=1)
@@ -1440,6 +1676,9 @@ def project_polyline_to_cross_section(
 
     hits: list[CanalCrossSectionHit] = []
     last_hit_uv: Optional[Tuple[float, float]] = None
+    last_hit_pt_lps: Optional[np.ndarray] = None
+    last_hit_seg_i = -2
+    last_hit_t = -1.0
     last_hit_seg_end_idx = -1
 
     def _in_bounds(u_val: float, v_val: float) -> bool:
@@ -1454,11 +1693,22 @@ def project_polyline_to_cross_section(
         sin_ang: float,
         vertex_idx: int,
     ) -> None:
-        nonlocal last_hit_uv, last_hit_seg_end_idx
+        nonlocal last_hit_uv, last_hit_pt_lps, last_hit_seg_i, last_hit_t, last_hit_seg_end_idx
         if vertex_idx >= 0 and vertex_idx == last_hit_seg_end_idx:
             return
-        if last_hit_uv is not None and math.hypot(u_val - last_hit_uv[0], v_val - last_hit_uv[1]) <= _DEDUP_HIT_EPS_MM and vertex_idx >= 0:
-            return
+        if (
+            last_hit_uv is not None
+            and math.hypot(u_val - last_hit_uv[0], v_val - last_hit_uv[1]) <= _DEDUP_HIT_EPS_MM
+        ):
+            if vertex_idx >= 0:
+                return
+            if (
+                seg_i == last_hit_seg_i + 1
+                and last_hit_pt_lps is not None
+                and float(np.linalg.norm(pt_lps - last_hit_pt_lps)) <= _DEDUP_HIT_EPS_MM
+                and (t_param <= 1e-6 or last_hit_t >= 1.0 - 1e-6)
+            ):
+                return
         s_clamped = float(np.clip(sin_ang, 0.0, 1.0))
         piercing_deg = math.degrees(math.asin(s_clamped))
         from_normal_deg = math.degrees(math.acos(s_clamped))
@@ -1478,6 +1728,9 @@ def project_polyline_to_cross_section(
             )
         )
         last_hit_uv = (u_val, v_val)
+        last_hit_pt_lps = pt_lps
+        last_hit_seg_i = seg_i
+        last_hit_t = t_param
         last_hit_seg_end_idx = vertex_idx
 
     for i in range(len(pts) - 1):
@@ -1486,6 +1739,8 @@ def project_polyline_to_cross_section(
         d_loc = b_loc - a_loc
         seg_len = float(np.linalg.norm(d_loc))
         if seg_len <= _DEGENERATE_EPS:
+            if last_hit_seg_i == i - 1:
+                last_hit_seg_i = i
             continue
         sin_ang = abs(float(d_loc[2])) / seg_len
         w0 = float(a_loc[2])
@@ -1505,10 +1760,13 @@ def project_polyline_to_cross_section(
                     point_lps=_tuple3(mid_lps),
                     piercing_angle_deg=0.0,
                     angle_from_normal_deg=90.0,
-                    in_plane_bounds=(
-                        _in_bounds(float(a_loc[0]), float(a_loc[1]))
-                        or _in_bounds(float(b_loc[0]), float(b_loc[1]))
-                        or _in_bounds(mid_uv[0], mid_uv[1])
+                    in_plane_bounds=_segment_intersects_rect_2d(
+                        float(a_loc[0]),
+                        float(a_loc[1]),
+                        float(b_loc[0]),
+                        float(b_loc[1]),
+                        half_w + bound_tol,
+                        half_h + bound_tol,
                     ),
                     is_coplanar_segment=True,
                     coplanar_start_uv_mm=(_clean_zero(float(a_loc[0])), _clean_zero(float(a_loc[1]))),
@@ -1518,6 +1776,9 @@ def project_polyline_to_cross_section(
                 )
             )
             last_hit_uv = (float(b_loc[0]), float(b_loc[1]))
+            last_hit_pt_lps = pts[i + 1]
+            last_hit_seg_i = i
+            last_hit_t = 1.0
             last_hit_seg_end_idx = i + 1
         elif (w0 < -_PLANE_EPS_MM and w1 > _PLANE_EPS_MM) or (w0 > _PLANE_EPS_MM and w1 < -_PLANE_EPS_MM):
             t_hit = -w0 / (w1 - w0)
@@ -1553,6 +1814,8 @@ def project_polylines_to_cross_sections(
     if not isinstance(polylines_lps, (list, tuple)) or len(polylines_lps) == 0:
         raise ArchCrossSectionError("polylines_lps: expected non-empty sequence of polylines")
     if polyline_ids is not None:
+        if not isinstance(polyline_ids, (list, tuple)):
+            raise ArchCrossSectionError("polyline_ids: expected list or tuple of strings")
         if len(polyline_ids) != len(polylines_lps):
             raise ArchCrossSectionError("polyline_ids length must match polylines_lps length")
         ids = list(polyline_ids)
@@ -1585,10 +1848,12 @@ def _point_to_segment_distance_2d(
 ) -> float:
     dx = bx - ax
     dy = by - ay
-    denom = dx * dx + dy * dy
-    if denom <= _DEGENERATE_EPS * _DEGENERATE_EPS:
+    seg_len = math.hypot(dx, dy)
+    if not math.isfinite(seg_len) or seg_len <= _DEGENERATE_EPS:
         return math.hypot(px - ax, py - ay)
-    t = max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / denom))
+    ux = dx / seg_len
+    uy = dy / seg_len
+    t = max(0.0, min(1.0, ((px - ax) * ux + (py - ay) * uy) / seg_len))
     cx = ax + t * dx
     cy = ay + t * dy
     return math.hypot(px - cx, py - cy)
@@ -1757,6 +2022,11 @@ def project_implant_to_cross_section(
             if proj.plane_index != plane.index:
                 raise ArchCrossSectionError(
                     f"canal_projections plane_index={proj.plane_index} does not match implant plane_index={plane.index}"
+                )
+            s_tol = max(1e-9, 1e-9 * max(abs(plane.s_mm), 1.0))
+            if abs(proj.s_mm - plane.s_mm) > s_tol:
+                raise ArchCrossSectionError(
+                    f"canal_projections s_mm={proj.s_mm} does not match implant plane s_mm={plane.s_mm}"
                 )
             eff_c_rad = c_rad if c_rad is not None else proj.canal_radius_mm
             eff_s_mar = s_mar if s_mar is not None else proj.safety_margin_mm
