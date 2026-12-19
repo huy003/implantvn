@@ -1598,7 +1598,7 @@ class ImplantVNShellView:
                 note = self.session.missing_note(step_idx) if self.session.demo_mode else None
                 self._set_status(
                     f"Đang mở Bước {step_idx}."
-                    + (" (xem tự do — thiếu dữ liệu; xem chi tiết bên dưới)" if note else "")
+                    + (" (xem tự do, còn thiếu dữ liệu; xem chi tiết bên dưới)" if note else "")
                 )
         except Exception as exc:  # noqa: BLE001
             self._set_status(f"BLOCKED: {exc}")

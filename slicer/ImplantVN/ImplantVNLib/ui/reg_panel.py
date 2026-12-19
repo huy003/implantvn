@@ -551,7 +551,8 @@ class RegistrationPanel:
         bundle = self.session.demo_bundle
         if bundle is not self._bundle:
             self.clear_scene()
-            self._auto_done_for = None
+            if self._auto_done_for is not bundle:
+                self._auto_done_for = None
             self._bundle = bundle
             if self.session.is_real_case():  # A11-14: ngưỡng đã duyệt ghi đè preset
                 try:
