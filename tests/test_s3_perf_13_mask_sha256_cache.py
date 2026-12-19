@@ -1,4 +1,4 @@
-"""S3-PERF-13 tests: safe immutable lifetime caching & bijective chunked SHA-256 in ivn.geom.batch."""
+"""S3-PERF-13 tests: zero-cache bijective chunked SHA-256 verification in ivn.geom.batch."""
 from __future__ import annotations
 
 import ctypes
@@ -13,11 +13,7 @@ import pytest
 from ivn.geom import batch as batch_mod
 from ivn.geom.batch import (
     BatchClearanceEvaluator,
-    _IMMUTABLE_RAW_SHA256_CACHE,
-    _IMMUTABLE_STATE_DIGEST_CACHE,
-    _MAX_IMMUTABLE_CACHE_ENTRIES,
     _STATE_HASH_CHUNK_ELEMS,
-    _is_strictly_immutable_array,
     _mask_sha256_digest,
     _mask_state_digest,
 )
@@ -43,13 +39,7 @@ def _bytes_backed_bool(arr: np.ndarray) -> tuple[bytes, np.ndarray]:
     return raw, np.frombuffer(raw, dtype=bool).reshape(arr.shape)
 
 
-def _clear_caches() -> None:
-    _IMMUTABLE_RAW_SHA256_CACHE.clear()
-    _IMMUTABLE_STATE_DIGEST_CACHE.clear()
-
-
 def test_raw_sha256_digest_exact_parity_all_layouts() -> None:
-    _clear_caches()
     rng = np.random.default_rng(1301)
     base = rng.integers(0, 2, size=(10, 12, 14), dtype=np.uint8).astype(bool)
     expected = hashlib.sha256(base.tobytes(order="C")).digest()
@@ -92,10 +82,22 @@ def test_raw_sha256_digest_exact_parity_all_layouts() -> None:
     del raw_b, imm, trunc
 
 
-def test_strict_immutable_bytes_backed_caches_once_per_lifetime(
+def test_bytes_backed_cache_removed_and_always_rehashes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _clear_caches()
+    for removed in (
+        "_IMMUTABLE_RAW_SHA256_CACHE",
+        "_IMMUTABLE_STATE_DIGEST_CACHE",
+        "_MAX_IMMUTABLE_CACHE_ENTRIES",
+        "_CACHE_LOCK",
+        "_is_strictly_immutable_array",
+        "_array_cache_meta",
+        "_immutable_snapshot",
+        "_lookup_immutable_cache",
+        "_store_immutable_cache",
+    ):
+        assert not hasattr(batch_mod, removed), f"stale cache symbol remains: {removed}"
+
     calls = 0
     real_sha256 = hashlib.sha256
 
@@ -114,34 +116,30 @@ def test_strict_immutable_bytes_backed_caches_once_per_lifetime(
     imm_trunc = imm.view(_TruncatedSinusMask)
     imm_bc = np.broadcast_to(np.frombuffer(bytes(16), dtype=bool), (4, 16))
 
-    for arr in (imm, imm_slice, imm_trunc, imm_bc):
-        assert _is_strictly_immutable_array(arr) is True
-
-    # Raw digest: 1 hash per immutable object across 10 calls
+    # Every call re-hashes directly (zero cross-call cache) with identical exact digests.
     calls = 0
-    d_raw = [_mask_sha256_digest(imm) for _ in range(10)]
-    assert calls == 1
+    d_raw = [_mask_sha256_digest(imm) for _ in range(5)]
+    assert calls == 5
     assert len(set(d_raw)) == 1
     assert d_raw[0] == real_sha256(raw_b).digest()
 
-    # State digest: 1 hash per immutable object across 10 calls (separate cache)
     calls = 0
-    d_state = [_mask_state_digest(imm) for _ in range(10)]
-    assert calls == 1
+    d_state = [_mask_state_digest(imm) for _ in range(5)]
+    assert calls == 5
     assert len(set(d_state)) == 1
 
-    # Sub-view slice & _TruncatedSinusMask & broadcast_to also cache cleanly
+    # Sub-view slice, _TruncatedSinusMask, and broadcast_to all match directly.
     calls = 0
     assert _mask_state_digest(imm_slice) == _mask_state_digest(imm_slice)
-    assert calls == 1
+    assert calls == 2
     calls = 0
     assert _mask_state_digest(imm_trunc) == _mask_state_digest(imm_trunc)
-    assert calls == 1
+    assert calls == 2
     calls = 0
     assert _mask_sha256_digest(imm_bc) == _mask_sha256_digest(imm_bc)
-    assert calls == 1
+    assert calls == 2
 
-    # BatchClearanceEvaluator reuses cached immutable digest across is_empty/uses_batch_edt/measure
+    # BatchClearanceEvaluator works identically on bytes-backed immutable masks.
     vol = Volume(
         np.zeros((16, 16, 16), dtype=np.float32),
         np.diag([0.3, 0.3, 0.3, 1.0]),
@@ -151,25 +149,87 @@ def test_strict_immutable_bytes_backed_caches_once_per_lifetime(
     lm = LabelMap(imm, vol.affine)
     calls = 0
     ev = BatchClearanceEvaluator(lm, vol, ((0, 0, 0), (16, 16, 16)), structure_name="canal")
-    assert calls == 0  # already cached from imm above
+    assert calls == 1
     assert ev.is_empty is False
     assert ev.uses_batch_edt is True
     imp = Implant((2.4, 2.4, 1.0), (2.4, 2.4, 3.0), 1.0)
     r1 = ev.measure(imp, error_budget_mm=0.0)
     r2 = ev.measure(imp, error_budget_mm=0.0)
-    assert calls == 0
+    assert calls > 1
     assert r1 == r2
 
-    # Weakref GC evicts entries immediately
-    del ev, lm, imm_trunc, imm_slice, imm_bc, imm, arr
+    # No global reference retained after dropping objects.
+    weak_imm = weakref.ref(imm)
+    del ev, lm, imm_trunc, imm_slice, imm_bc, imm
     gc.collect()
-    assert len(_IMMUTABLE_RAW_SHA256_CACHE) == 0
-    assert len(_IMMUTABLE_STATE_DIGEST_CACHE) == 0
+    assert weak_imm() is None
     del raw_b
 
 
-def test_gc_id_reuse_and_capacity_bound_never_collide() -> None:
-    _clear_caches()
+def test_numpy126_bytes_data_setter_writable_view_cannot_poison_evaluator() -> None:
+    """Regression for Opus P1: on NumPy < 2.0, ``arr.data = <bytes>`` with a prior
+    writable view mutates a supposedly read-only bytes-backed array in place.
+    """
+    vol, init_mask = _make_vol_and_mask()
+    arr = np.empty_like(init_mask)
+    raw_bytes = init_mask.tobytes(order="C")
+    if int(np.__version__.split(".")[0]) >= 2:
+        pytest.skip("ndarray.data setter removed in NumPy >= 2.0")
+    arr.data = raw_bytes
+    w = arr.view()
+    assert w.flags.writeable is True
+    arr.setflags(write=False)
+    assert arr.flags.writeable is False
+    assert arr.base is raw_bytes
+
+    imp_base = Implant((4.8, 4.8, 1.8), (4.8, 4.8, 4.2), 1.2)
+    imp_hit = Implant((4.8, 4.8, 1.8), (4.8, 4.8, 4.4), 1.2)
+    ev = BatchClearanceEvaluator(
+        LabelMap(arr, vol.affine), vol, ((0, 0, 0), (32, 32, 32)), structure_name="canal"
+    )
+    assert ev.uses_batch_edt is True
+    assert ev.measure(imp_base, error_budget_mm=0.0)["collision"] is False
+    d_before = _mask_state_digest(arr)
+    r_before = _mask_sha256_digest(arr)
+
+    # Mutate the backing bytes object through the writable view created before setflags(write=False).
+    w[15, 16, 16] = True
+    assert _mask_state_digest(arr) != d_before
+    assert _mask_sha256_digest(arr) != r_before
+    got = ev.measure(imp_hit, error_budget_mm=0.0)
+    ref = clearance_to_structure(
+        imp_hit, LabelMap(arr, vol.affine), vol, error_budget_mm=0.0, structure_name="canal"
+    )
+    assert got["collision"] is True and got["value_mm"] == 0.0
+    assert got == ref
+
+
+def test_bijective_chunked_digest_faster_than_raw_sha256() -> None:
+    import time
+
+    # Sparse 32 MiB bool mask mirroring real CBCT nerve/sinus labelmaps.
+    mask = np.zeros((128, 512, 512), dtype=bool)
+    mask[60:64, 240:270, 240:270] = True
+    d_before = _mask_state_digest(mask)
+
+    t0 = time.perf_counter()
+    raw_d = _mask_sha256_digest(mask)
+    t_raw = time.perf_counter() - t0
+
+    t1 = time.perf_counter()
+    fast_d = _mask_state_digest(mask)
+    t_fast = time.perf_counter() - t1
+
+    assert raw_d == hashlib.sha256(memoryview(mask).cast("B")).digest()
+    assert fast_d == d_before
+    assert t_fast < t_raw, f"expected chunked digest ({t_fast:.4f}s) < raw ({t_raw:.4f}s)"
+
+    # 1-voxel change sensitivity on the same 32 MiB mask.
+    mask[100, 123, 456] = True
+    assert _mask_state_digest(mask) != d_before
+
+
+def test_gc_id_reuse_never_collides() -> None:
     # Repeatedly allocate and drop bytes-backed arrays to force id() reuse.
     for i in range(256):
         data = bytearray(64)
@@ -182,38 +242,16 @@ def test_gc_id_reuse_and_capacity_bound_never_collide() -> None:
         s1 = _mask_state_digest(arr)
         s2 = _mask_state_digest(arr)
         assert s1 == s2
-        # Compare against a distinct writeable copy (never cached).
         assert s1 == _mask_state_digest(arr.copy())
         del arr, raw_b
         if i % 16 == 0:
             gc.collect()
     gc.collect()
-    assert len(_IMMUTABLE_RAW_SHA256_CACHE) == 0
-    assert len(_IMMUTABLE_STATE_DIGEST_CACHE) == 0
-
-    # Keep more live arrays than _MAX_IMMUTABLE_CACHE_ENTRIES to verify bounded size.
-    keep_bytes: list[bytes] = []
-    keep_arrs: list[np.ndarray] = []
-    for i in range(_MAX_IMMUTABLE_CACHE_ENTRIES + 20):
-        b = bytes([i % 2] * 16)
-        a = np.frombuffer(b, dtype=bool).reshape((2, 2, 4))
-        _mask_sha256_digest(a)
-        _mask_state_digest(a)
-        keep_bytes.append(b)
-        keep_arrs.append(a)
-    assert len(_IMMUTABLE_RAW_SHA256_CACHE) <= _MAX_IMMUTABLE_CACHE_ENTRIES
-    assert len(_IMMUTABLE_STATE_DIGEST_CACHE) <= _MAX_IMMUTABLE_CACHE_ENTRIES
-    del keep_arrs, keep_bytes, a, b
-    gc.collect()
-    assert len(_IMMUTABLE_RAW_SHA256_CACHE) == 0
-    assert len(_IMMUTABLE_STATE_DIGEST_CACHE) == 0
 
 
-def test_shape_stride_dtype_reinterpretation_invalidates_immutable_cache() -> None:
-    _clear_caches()
+def test_shape_stride_dtype_reinterpretation_changes_state_digest() -> None:
     raw_b = bytes([0, 1] * 8)
     arr = np.frombuffer(raw_b, dtype=bool).reshape((2, 2, 4))
-    assert _is_strictly_immutable_array(arr) is True
 
     d_raw_1 = _mask_sha256_digest(arr)
     d_state_1 = _mask_state_digest(arr)
@@ -232,12 +270,9 @@ def test_shape_stride_dtype_reinterpretation_invalidates_immutable_cache() -> No
     gc.collect()
 
 
-def test_rejects_mutable_and_spoofed_immutable_backing() -> None:
-    _clear_caches()
-
+def test_detects_mutations_across_all_backing_types() -> None:
     # 1. Writeable array
     w = np.zeros((4, 4, 4), dtype=bool)
-    assert _is_strictly_immutable_array(w) is False
     d0 = _mask_state_digest(w)
     r0 = _mask_sha256_digest(w)
     w[0, 0, 0] ^= True
@@ -247,7 +282,6 @@ def test_rejects_mutable_and_spoofed_immutable_backing() -> None:
     # 2. owndata=True with setflags(write=False), toggled back to writeable
     owned_ro = np.zeros((4, 4, 4), dtype=bool)
     owned_ro.setflags(write=False)
-    assert _is_strictly_immutable_array(owned_ro) is False
     d_owned = _mask_state_digest(owned_ro)
     r_owned = _mask_sha256_digest(owned_ro)
     owned_ro.setflags(write=True)
@@ -262,8 +296,6 @@ def test_rejects_mutable_and_spoofed_immutable_backing() -> None:
     rv1.setflags(write=False)
     rv2 = rv1[::2, ::2, ::2]
     rv2.setflags(write=False)
-    assert _is_strictly_immutable_array(rv1) is False
-    assert _is_strictly_immutable_array(rv2) is False
     d_rv2 = _mask_state_digest(rv2)
     r_rv2 = _mask_sha256_digest(rv2)
     base[0, 0, 0] = True
@@ -274,7 +306,6 @@ def test_rejects_mutable_and_spoofed_immutable_backing() -> None:
     ba = bytearray(64)
     ba_arr = np.frombuffer(ba, dtype=bool).reshape((4, 4, 4))
     ba_arr.setflags(write=False)
-    assert _is_strictly_immutable_array(ba_arr) is False
     d_ba = _mask_state_digest(ba_arr)
     ba[0] = 1
     assert _mask_state_digest(ba_arr) != d_ba
@@ -282,7 +313,6 @@ def test_rejects_mutable_and_spoofed_immutable_backing() -> None:
     ba2 = bytearray(64)
     mv_arr = np.frombuffer(memoryview(ba2), dtype=bool).reshape((4, 4, 4))
     mv_arr.setflags(write=False)
-    assert _is_strictly_immutable_array(mv_arr) is False
     d_mv = _mask_state_digest(mv_arr)
     ba2[5] = 1
     assert _mask_state_digest(mv_arr) != d_mv
@@ -291,41 +321,12 @@ def test_rejects_mutable_and_spoofed_immutable_backing() -> None:
     c_buf = (ctypes.c_uint8 * 64)()
     c_arr = np.ctypeslib.as_array(c_buf).reshape((4, 4, 4)).view(bool)
     c_arr.setflags(write=False)
-    assert _is_strictly_immutable_array(c_arr) is False
     d_ct = _mask_state_digest(c_arr)
     c_buf[17] = 1
     assert _mask_state_digest(c_arr) != d_ct
 
-    # 6. bytes subclass
-    class _BytesSub(bytes):
-        pass
-
-    sub_b = _BytesSub(bytes(16))
-    sub_b_arr = np.frombuffer(sub_b, dtype=bool).reshape((2, 2, 4))
-    assert _is_strictly_immutable_array(sub_b_arr) is False
-
-    # 7. Custom ndarray subclass spoofing .flags / .base
-    class _SpoofArray(np.ndarray):
-        @property
-        def base(self):
-            return b"fake"
-
-    spoof = np.zeros((4, 4, 4), dtype=bool).view(_SpoofArray)
-    spoof.setflags(write=False)
-    assert _is_strictly_immutable_array(spoof) is False
-
-    # 8. Object dtype read-only array
-    obj_arr = np.empty((2, 2), dtype=object)
-    obj_arr.fill([])
-    obj_arr.setflags(write=False)
-    assert _is_strictly_immutable_array(obj_arr) is False
-
-    assert len(_IMMUTABLE_RAW_SHA256_CACHE) == 0
-    assert len(_IMMUTABLE_STATE_DIGEST_CACHE) == 0
-
 
 def test_state_digest_bijective_boundaries_and_noncanonical_bytes() -> None:
-    _clear_caches()
     c = _STATE_HASH_CHUNK_ELEMS
     lengths = (0, 1, 7, 8, 9, 15, 16, c - 1, c, c + 1, 2 * c, 2 * c + 3)
 
@@ -406,7 +407,6 @@ def test_state_digest_bijective_boundaries_and_noncanonical_bytes() -> None:
 
 
 def test_batch_evaluator_invalidates_on_every_adversarial_mutation() -> None:
-    _clear_caches()
     imp_base = Implant((4.8, 4.8, 1.8), (4.8, 4.8, 4.2), 1.2)
     imp_hit = Implant((4.8, 4.8, 1.8), (4.8, 4.8, 4.4), 1.2)
 
@@ -471,8 +471,7 @@ def test_batch_evaluator_invalidates_on_every_adversarial_mutation() -> None:
             ev.measure(imp_base, error_budget_mm=0.0)
 
 
-def test_multithreaded_digest_and_weakref_eviction_are_race_free() -> None:
-    _clear_caches()
+def test_multithreaded_digest_is_race_free_and_retains_no_refs() -> None:
     errors: list[BaseException] = []
     shared_src = np.zeros((8, 8, 8), dtype=bool)
     shared_src[1, 2, 3] = True
@@ -506,8 +505,6 @@ def test_multithreaded_digest_and_weakref_eviction_are_race_free() -> None:
     del shared_imm, shared_raw
     gc.collect()
     assert weak_shared() is None
-    assert len(_IMMUTABLE_RAW_SHA256_CACHE) == 0
-    assert len(_IMMUTABLE_STATE_DIGEST_CACHE) == 0
 
 
 def test_adversarial_mmap_memmap_array_ctypes_and_numpy_mutation_vectors() -> None:
@@ -518,8 +515,6 @@ def test_adversarial_mmap_memmap_array_ctypes_and_numpy_mutation_vectors() -> No
     import warnings
     from pathlib import Path
 
-    _clear_caches()
-
     # 1. mmap (read-write + setflags(write=False), ACCESS_READ + external fd write) and np.memmap
     with tempfile.TemporaryDirectory() as td:
         fp = Path(td) / "mask.bin"
@@ -528,7 +523,6 @@ def test_adversarial_mmap_memmap_array_ctypes_and_numpy_mutation_vectors() -> No
             mm = mmap.mmap(f.fileno(), 64)
             mm_arr = np.frombuffer(mm, dtype=bool).reshape((4, 4, 4))
             mm_arr.setflags(write=False)
-            assert _is_strictly_immutable_array(mm_arr) is False
             d0 = _mask_state_digest(mm_arr)
             r0 = _mask_sha256_digest(mm_arr)
             mm[0] = 1
@@ -541,7 +535,6 @@ def test_adversarial_mmap_memmap_array_ctypes_and_numpy_mutation_vectors() -> No
         with fp.open("r+b") as fw, fp.open("rb") as fr:
             mm_ro = mmap.mmap(fr.fileno(), 64, access=mmap.ACCESS_READ)
             ro_arr = np.frombuffer(mm_ro, dtype=bool).reshape((4, 4, 4))
-            assert _is_strictly_immutable_array(ro_arr) is False
             d0 = _mask_state_digest(ro_arr)
             fw.seek(7)
             fw.write(b"\x01")
@@ -558,19 +551,17 @@ def test_adversarial_mmap_memmap_array_ctypes_and_numpy_mutation_vectors() -> No
         nmm_view = nmm.view(np.ndarray)
         nmm_view.setflags(write=False)
         nmm_ro = np.memmap(str(fp), dtype=bool, mode="r", shape=(4, 4, 4))
-        assert _is_strictly_immutable_array(nmm_ro) is False
-        assert _is_strictly_immutable_array(nmm_view) is False
         d_nmm = _mask_state_digest(nmm_view)
         nmm[1, 2, 3] = True
         nmm.flush()
         assert _mask_state_digest(nmm_view) != d_nmm
+        assert _mask_state_digest(nmm_ro) == _mask_state_digest(nmm_view)
         del nmm, nmm_ro, nmm_view
 
     # 2. array.array, ctypes.create_string_buffer, ctypes.from_buffer(bytearray)
     aa = array.array("B", [0] * 64)
     aa_arr = np.frombuffer(aa, dtype=bool).reshape((4, 4, 4))
     aa_arr.setflags(write=False)
-    assert _is_strictly_immutable_array(aa_arr) is False
     d_aa = _mask_state_digest(aa_arr)
     aa[11] = 1
     assert _mask_state_digest(aa_arr) != d_aa
@@ -578,7 +569,6 @@ def test_adversarial_mmap_memmap_array_ctypes_and_numpy_mutation_vectors() -> No
     cstr = ctypes.create_string_buffer(64)
     cstr_arr = np.frombuffer(cstr, dtype=bool).reshape((4, 4, 4))
     cstr_arr.setflags(write=False)
-    assert _is_strictly_immutable_array(cstr_arr) is False
     d_cs = _mask_state_digest(cstr_arr)
     cstr[19] = b"\x01"
     assert _mask_state_digest(cstr_arr) != d_cs
@@ -587,7 +577,6 @@ def test_adversarial_mmap_memmap_array_ctypes_and_numpy_mutation_vectors() -> No
     cba = (ctypes.c_uint8 * 64).from_buffer(ba)
     cba_arr = np.ctypeslib.as_array(cba).view(bool).reshape((4, 4, 4))
     cba_arr.setflags(write=False)
-    assert _is_strictly_immutable_array(cba_arr) is False
     d_cba = _mask_state_digest(cba_arr)
     ba[23] = 1
     assert _mask_state_digest(cba_arr) != d_cba
@@ -602,26 +591,19 @@ def test_adversarial_mmap_memmap_array_ctypes_and_numpy_mutation_vectors() -> No
     mh.setflags(write=False)
     mh = mh.view(_TruncatedSinusMask)
     mh.setflags(write=False)
-    assert _is_strictly_immutable_array(mh) is False
     d_mh = _mask_state_digest(mh)
     base[0, 0, 0] = True
     assert _mask_state_digest(mh) != d_mh
 
     w1 = np.zeros((16,), dtype=bool)
     bc_w = np.broadcast_to(w1, (4, 16))
-    assert _is_strictly_immutable_array(bc_w) is False
     d_bc = _mask_state_digest(bc_w)
     w1[5] = True
     assert _mask_state_digest(bc_w) != d_bc
 
-    # None of the mutable/non-bytes-backed probes above may have entered either cache.
-    assert len(_IMMUTABLE_RAW_SHA256_CACHE) == 0
-    assert len(_IMMUTABLE_STATE_DIGEST_CACHE) == 0
-
-    # 4. as_strided(writeable=True) cannot mutate bytes; __setstate__ drops immutability
+    # 4. as_strided(writeable=True) cannot mutate bytes; __setstate__ still produces distinct digest
     rb = bytes(64)
     imm = np.frombuffer(rb, dtype=bool).reshape((4, 4, 4))
-    assert _is_strictly_immutable_array(imm) is True
     strided_ro = np.lib.stride_tricks.as_strided(
         imm, shape=imm.shape, strides=imm.strides, writeable=True
     )
@@ -634,7 +616,6 @@ def test_adversarial_mmap_memmap_array_ctypes_and_numpy_mutation_vectors() -> No
         imm.resize((8, 8))
     assert _mask_state_digest(imm) != d_imm
     imm.__setstate__((1, (4, 4, 4), np.dtype(bool), False, b"\x01" * 64))
-    assert _is_strictly_immutable_array(imm) is False
     assert _mask_state_digest(imm) != d_imm
 
     # 5. Unaligned bytes-backed offsets (0..7)
@@ -703,12 +684,9 @@ def test_adversarial_mmap_memmap_array_ctypes_and_numpy_mutation_vectors() -> No
 
     del imm, strided_ro, rb, ua, raw_unaligned
     gc.collect()
-    assert len(_IMMUTABLE_RAW_SHA256_CACHE) == 0
-    assert len(_IMMUTABLE_STATE_DIGEST_CACHE) == 0
 
 
 def test_structured_subarray_dtype_separation_and_slab_layout_invariance() -> None:
-    _clear_caches()
 
     # Structured & subarray dtypes that share identical dtype.str ('|V1', '|V2', '|V4')
     dt_cases = [
@@ -749,12 +727,11 @@ def test_structured_subarray_dtype_separation_and_slab_layout_invariance() -> No
     assert _mask_state_digest(m_rev) == _mask_state_digest(np.ascontiguousarray(m_rev))
 
 
-def test_concurrent_shape_aba_flip_cannot_poison_immutable_cache(
+def test_concurrent_shape_aba_flip_cannot_poison_digest(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import warnings
 
-    _clear_caches()
     rb = bytes([1 if i < 4 else 0 for i in range(16)])
     aba = np.frombuffer(rb, dtype=bool).reshape((2, 2, 4))
     exp_224 = _mask_state_digest(aba.copy())
@@ -792,32 +769,8 @@ def test_concurrent_shape_aba_flip_cannot_poison_immutable_cache(
     assert _mask_state_digest(aba) == exp_224
 
     flipped[0] = False
-    _clear_caches()
     got_raw = _mask_sha256_digest(aba)
     assert got_raw == exp_raw
     assert aba.shape == (2, 2, 4)
     assert _mask_sha256_digest(aba) == exp_raw
-
-    # Even if flipped during _immutable_snapshot before lookup, digest matches returned snapshot.
-    orig_lookup = batch_mod._lookup_immutable_cache
-    step = [0]
-
-    def _flip_on_lookup(cache, arr, meta):
-        if arr is aba and step[0] == 0:
-            step[0] = 1
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore", DeprecationWarning)
-                aba.shape = (4, 2, 2)
-        return orig_lookup(cache, arr, meta)
-
-    _clear_caches()
-    monkeypatch.setattr(batch_mod.hashlib, "sha256", orig_sha256)
-    monkeypatch.setattr(batch_mod, "_lookup_immutable_cache", _flip_on_lookup)
-    assert _mask_state_digest(aba) == exp_224
-    assert aba.shape == (4, 2, 2)
-    assert _mask_state_digest(aba) == exp_422
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", DeprecationWarning)
-        aba.shape = (2, 2, 4)
-    assert _mask_state_digest(aba) == exp_224
 

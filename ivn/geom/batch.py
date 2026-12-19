@@ -22,8 +22,6 @@ from __future__ import annotations
 
 import hashlib
 import math
-import threading
-import weakref
 
 import numpy as np
 from scipy import ndimage
@@ -64,37 +62,6 @@ _SAMPLE_BIND_ATOL = 1e-4
 _ALL_ONES_U64 = 0x0101010101010101
 _HIGH_BITS_U64 = 0xFEFEFEFEFEFEFEFE
 _STATE_HASH_CHUNK_ELEMS = 65_536
-_MAX_IMMUTABLE_CACHE_ENTRIES = 64
-_CACHE_LOCK = threading.RLock()
-_ArrayCacheMeta = tuple[tuple[int, ...], tuple[int, ...], str, int]
-_DigestCacheEntry = tuple[weakref.ReferenceType[np.ndarray], _ArrayCacheMeta, bytes]
-_IMMUTABLE_RAW_SHA256_CACHE: dict[int, _DigestCacheEntry] = {}
-_IMMUTABLE_STATE_DIGEST_CACHE: dict[int, _DigestCacheEntry] = {}
-
-
-def _is_strictly_immutable_array(arr: object) -> bool:
-    """True only when ``arr`` and its entire ``.base`` chain are un-toggleably read-only ``bytes``-backed."""
-    cur: object = arr
-    seen: set[int] = set()
-    while True:
-        if type(cur) is not np.ndarray and type(cur) is not _TruncatedSinusMask:
-            return False
-        obj_id = id(cur)
-        if obj_id in seen:
-            return False
-        seen.add(obj_id)
-        if cur.dtype.hasobject or cur.flags.writeable or cur.flags.writebackifcopy:
-            return False
-        base = cur.base
-        if base is None:
-            # owndata=True arrays allow setflags(write=True) -> mutate -> setflags(write=False).
-            return False
-        if type(base) is bytes:
-            return True
-        if type(base) is np.ndarray or type(base) is _TruncatedSinusMask:
-            cur = base
-            continue
-        return False
 
 
 def _dtype_signature(dt: np.dtype) -> str:
@@ -102,66 +69,6 @@ def _dtype_signature(dt: np.dtype) -> str:
     if dt.names is not None or dt.subdtype is not None:
         return f"{dt.str}:{repr(dt)}"
     return dt.str
-
-
-def _array_cache_meta(arr: np.ndarray) -> _ArrayCacheMeta:
-    return (arr.shape, arr.strides, _dtype_signature(arr.dtype), int(arr.ctypes.data))
-
-
-def _immutable_snapshot(mask: object) -> tuple[np.ndarray, _ArrayCacheMeta] | None:
-    """Return a thread-local zero-copy ndarray header and metadata for strictly immutable arrays."""
-    if (
-        type(mask) is np.ndarray or type(mask) is _TruncatedSinusMask
-    ) and _is_strictly_immutable_array(mask):
-        snap = mask.view(np.ndarray)
-        if _is_strictly_immutable_array(snap):
-            return snap, _array_cache_meta(snap)
-    return None
-
-
-def _lookup_immutable_cache(
-    cache: dict[int, _DigestCacheEntry],
-    arr: np.ndarray,
-    meta: _ArrayCacheMeta,
-) -> bytes | None:
-    key = id(arr)
-    with _CACHE_LOCK:
-        entry = cache.get(key)
-        if entry is None:
-            return None
-        ref, cached_meta, digest = entry
-        if ref() is arr and cached_meta == meta:
-            return digest
-        return None
-
-
-def _store_immutable_cache(
-    cache: dict[int, _DigestCacheEntry],
-    arr: np.ndarray,
-    meta: _ArrayCacheMeta,
-    digest: bytes,
-) -> None:
-    key = id(arr)
-    lock = _CACHE_LOCK
-
-    def _evict(dead_ref: weakref.ReferenceType[np.ndarray]) -> None:
-        with lock:
-            entry = cache.get(key)
-            if entry is not None and entry[0] is dead_ref:
-                del cache[key]
-
-    try:
-        ref = weakref.ref(arr, _evict)
-    except TypeError:
-        return
-    with _CACHE_LOCK:
-        if len(cache) >= _MAX_IMMUTABLE_CACHE_ENTRIES and key not in cache:
-            dead_keys = [k for k, v in cache.items() if v[0]() is None]
-            for dk in dead_keys:
-                cache.pop(dk, None)
-            if len(cache) >= _MAX_IMMUTABLE_CACHE_ENTRIES:
-                cache.pop(next(iter(cache)), None)
-        cache[key] = (ref, meta, digest)
 
 
 def _flush_state_runs(h: object, runs: list[int]) -> None:
@@ -253,42 +160,36 @@ def _feed_contig_u8_bijective(
 def _mask_state_digest(mask: np.ndarray) -> bytes:
     """Bijective SHA-256 state signature over KJI mask bytes without full-volume copies.
 
-    - Strictly immutable ``bytes``-backed arrays (verified down the entire ``.base`` chain)
-      reuse their cached digest for the object's lifetime, evicted on weakref GC.
-    - Hashing and metadata capture operate on a thread-local zero-copy view snapshot so
-      concurrent ``shape``/``strides``/``dtype`` ABA flips cannot poison the cache.
-    - Writeable (or non-``bytes``-backed) arrays are always re-verified over every byte
-      using 64 KiB L1/L2-friendly run+bitpack SHA-256 chunks (~6-21x faster than raw
-      SHA-256 on 136 MB CBCT masks in Python 3.9 OpenSSL while remaining 1-to-1 invertible
-      over every raw byte including non-canonical ``>= 2`` bytes viewed as ``bool``).
+    Always re-verifies every raw byte directly (no cross-call cache, so there is zero
+    aliasing/ABA/TOCTOU surface including NumPy < 2.0 ``arr.data = <bytes>`` views)
+    using 64 KiB L1/L2-friendly run+bitpack SHA-256 chunks (~6-21x faster than raw
+    SHA-256 on 136 MB CBCT masks in Python 3.9 OpenSSL while remaining 1-to-1 invertible
+    over every raw byte including non-canonical ``>= 2`` bytes viewed as ``bool``).
     """
-    cache_meta: _ArrayCacheMeta | None = None
-    snap_info = _immutable_snapshot(mask)
-    if snap_info is not None:
-        snap, cache_meta = snap_info
-        cached = _lookup_immutable_cache(_IMMUTABLE_STATE_DIGEST_CACHE, mask, cache_meta)
-        if cached is not None:
-            return cached
-        plain = snap
-    else:
-        plain = np.asarray(mask)
+    plain = (
+        mask.view(np.ndarray)
+        if type(mask) is np.ndarray or type(mask) is _TruncatedSinusMask
+        else np.asarray(mask)
+    )
+    shape = plain.shape
+    dtype = plain.dtype
 
-    dtype_bytes = _dtype_signature(plain.dtype).encode("utf-8")
+    dtype_bytes = _dtype_signature(dtype).encode("utf-8")
     h = hashlib.sha256()
     h.update(b"ivn-mask-state-v1:")
-    h.update(len(plain.shape).to_bytes(4, "little"))
-    for dim in plain.shape:
+    h.update(len(shape).to_bytes(4, "little"))
+    for dim in shape:
         h.update(int(dim).to_bytes(8, "little"))
     h.update(len(dtype_bytes).to_bytes(4, "little"))
     h.update(dtype_bytes)
 
     if plain.size > 0:
-        if plain.dtype.itemsize == 1:
+        if dtype.itemsize == 1:
             runs = [0, 0]
             if plain.flags.c_contiguous:
                 _feed_contig_u8_bijective(h, plain.reshape(-1).view(np.uint8), runs, flush=True)
             elif plain.ndim == 3:
-                nk, nj, ni = plain.shape
+                nk, nj, ni = shape
                 step_k = _slab_step(nk, nj, ni)
                 pending: list[np.ndarray] = []
                 for ks in range(0, nk, step_k):
@@ -317,45 +218,32 @@ def _mask_state_digest(mask: np.ndarray) -> bytes:
             else:
                 h.update(memoryview(np.ascontiguousarray(plain)).cast("B"))
 
-    digest = h.digest()
-    if cache_meta is not None and _is_strictly_immutable_array(mask):
-        _store_immutable_cache(_IMMUTABLE_STATE_DIGEST_CACHE, mask, cache_meta, digest)
-    return digest
+    return h.digest()
 
 
 def _mask_sha256_digest(mask: np.ndarray) -> bytes:
     """Tính chữ ký SHA-256 theo thứ tự KJI trên mảng bool không cấp phát toàn volume."""
-    cache_meta: _ArrayCacheMeta | None = None
-    snap_info = _immutable_snapshot(mask)
-    if snap_info is not None:
-        snap, cache_meta = snap_info
-        cached = _lookup_immutable_cache(_IMMUTABLE_RAW_SHA256_CACHE, mask, cache_meta)
-        if cached is not None:
-            return cached
-        plain = snap
-    else:
-        plain = np.asarray(mask)
+    plain = (
+        mask.view(np.ndarray)
+        if type(mask) is np.ndarray or type(mask) is _TruncatedSinusMask
+        else np.asarray(mask)
+    )
 
     h = hashlib.sha256()
     if plain.size == 0:
-        digest = h.digest()
-    elif plain.flags.c_contiguous:
+        return h.digest()
+    if plain.flags.c_contiguous:
         h.update(memoryview(plain).cast("B"))
-        digest = h.digest()
-    elif plain.ndim == 3:
+        return h.digest()
+    if plain.ndim == 3:
         nk, nj, ni = plain.shape
         step_k = _slab_step(nk, nj, ni)
         for ks in range(0, nk, step_k):
             slab = np.ascontiguousarray(plain[ks : min(nk, ks + step_k)])
             h.update(memoryview(slab).cast("B"))
-        digest = h.digest()
-    else:
-        h.update(memoryview(np.ascontiguousarray(plain)).cast("B"))
-        digest = h.digest()
-
-    if cache_meta is not None and _is_strictly_immutable_array(mask):
-        _store_immutable_cache(_IMMUTABLE_RAW_SHA256_CACHE, mask, cache_meta, digest)
-    return digest
+        return h.digest()
+    h.update(memoryview(np.ascontiguousarray(plain)).cast("B"))
+    return h.digest()
 
 
 def _validate_real_points_3d(arr: object, label: str) -> np.ndarray:
