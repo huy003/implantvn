@@ -341,26 +341,32 @@ def _split_convex_by_line_precomp(
     dy: float,
     inv_len: float,
     tol: float,
-) -> Tuple[Optional[List[Tuple[float, float]]], Optional[List[Tuple[float, float]]]]:
+) -> Tuple[Optional[Sequence[Tuple[float, float]]], Optional[Sequence[Tuple[float, float]]]]:
     """Split CCW convex polygon by directed line a -> a + (dx, dy) with precomputed inv_len."""
-    n = len(poly)
-    dists: List[float] = []
     has_pos = False
     has_neg = False
     for px, py in poly:
         s = (dx * (py - ay) - dy * (px - ax)) * inv_len
         if s > tol:
             has_pos = True
-            dists.append(s)
+            if has_neg:
+                break
         elif s < -tol:
             has_neg = True
+            if has_pos:
+                break
+    if not has_neg:
+        return None, poly
+    if not has_pos:
+        return poly, None
+    n = len(poly)
+    dists: List[float] = []
+    for px, py in poly:
+        s = (dx * (py - ay) - dy * (px - ax)) * inv_len
+        if s > tol or s < -tol:
             dists.append(s)
         else:
             dists.append(0.0)
-    if not has_neg:
-        return None, list(poly)
-    if not has_pos:
-        return list(poly), None
     inside: List[Tuple[float, float]] = []
     outside: List[Tuple[float, float]] = []
     for i in range(n):
@@ -606,13 +612,27 @@ def _covered_area_in_convex_tri(
     if tri_area <= 0.0 or not occluders:
         return 0.0
     area_tol = 1e-14 * tri_area
-    uncovered: List[List[Tuple[float, float]]] = [list(tri)]
-    uncovered_boxes: List[Tuple[float, float, float, float]] = [_poly2d_bbox(tri)]
-
+    tx0, tx1, ty0, ty1 = _poly2d_bbox(tri)
+    occ_items: List[Tuple[float, float, float, float, float, Sequence[Tuple[float, float]]]] = []
     for occ in occluders:
         ox0, ox1, oy0, oy1 = _poly2d_bbox(occ)
+        if ox1 < tx0 - tol or tx1 < ox0 - tol or oy1 < ty0 - tol or ty1 < oy0 - tol:
+            continue
+        ov_x = (ox1 if ox1 < tx1 else tx1) - (ox0 if ox0 > tx0 else tx0)
+        ov_y = (oy1 if oy1 < ty1 else ty1) - (oy0 if oy0 > ty0 else ty0)
+        ov_a = (ov_x if ov_x > 0.0 else 0.0) * (ov_y if ov_y > 0.0 else 0.0)
+        occ_items.append((ov_a, ox0, ox1, oy0, oy1, occ))
+    if not occ_items:
+        return 0.0
+    if len(occ_items) > 1:
+        occ_items.sort(key=lambda item: item[0], reverse=True)
+
+    uncovered: List[Sequence[Tuple[float, float]]] = [tri]
+    uncovered_boxes: List[Tuple[float, float, float, float]] = [(tx0, tx1, ty0, ty1)]
+
+    for _, ox0, ox1, oy0, oy1, occ in occ_items:
         occ_edges: Optional[List[Tuple[float, float, float, float, float]]] = None
-        next_unc: List[List[Tuple[float, float]]] = []
+        next_unc: List[Sequence[Tuple[float, float]]] = []
         next_boxes: List[Tuple[float, float, float, float]] = []
         for piece, (px0, px1, py0, py1) in zip(uncovered, uncovered_boxes):
             if px1 < ox0 - tol or ox1 < px0 - tol or py1 < oy0 - tol or oy1 < py0 - tol:
@@ -633,14 +653,14 @@ def _covered_area_in_convex_tri(
             rem_pieces, _ = _subtract_convex_from_convex_edges(piece, occ_edges, tol, area_tol)
             for rp in rem_pieces:
                 next_unc.append(rp)
-                next_boxes.append(_poly2d_bbox(rp))
+                next_boxes.append(_poly2d_bbox(rp) if rp is not piece else (px0, px1, py0, py1))
         uncovered = next_unc
         uncovered_boxes = next_boxes
         if not uncovered:
             return tri_area
         if len(uncovered) > _SHADOW_MAX_UNCOVERED_PIECES:
             clipped: List[List[Tuple[float, float]]] = []
-            for o2 in occluders:
+            for _, _, _, _, _, o2 in occ_items:
                 cp = _clip_convex_by_convex(o2, tri, tol, area_tol)
                 if cp is not None:
                     clipped.append(cp)
@@ -662,11 +682,23 @@ class _Grid2D:
         by1: np.ndarray,
         domain: Optional[Tuple[float, float, float, float]] = None,
         sort_zmax: Optional[np.ndarray] = None,
+        *,
+        _max_dim: int = 256,
+        _build_large_subgrid: bool = True,
     ):
         k = len(bx0)
         self.k = k
         self.large_arr = np.empty(0, dtype=np.int64)
         self.large: List[int] = []
+        self._large_subgrid: Optional[_Grid2D] = None
+        self._large_orig: Optional[np.ndarray] = None
+        self._large_sub_items: Optional[List[int]] = None
+        self._huge_arr = np.empty(0, dtype=np.int64)
+        self._huge_list: List[int] = []
+        self._huge_bx0_l: List[float] = []
+        self._huge_bx1_l: List[float] = []
+        self._huge_by0_l: List[float] = []
+        self._huge_by1_l: List[float] = []
         self.cell_offsets = np.zeros(2, dtype=np.int64)
         self.cell_items = np.empty(0, dtype=np.int64)
         self.cell_zmax = np.full(1, -np.inf, dtype=np.float64)
@@ -718,10 +750,11 @@ class _Grid2D:
             and span_y > 0.0
         ):
             raise InsertionError("lưới 2D: miền lưới không hữu hạn")
-        target_cells = max(16, min(65536, k))
+        max_cells = _max_dim * _max_dim
+        target_cells = max(16, min(max_cells, k))
         aspect = span_x / span_y if span_y > 0.0 else 1.0
-        nx = max(1, min(256, int(round(math.sqrt(target_cells * max(0.05, min(20.0, aspect)))))))
-        ny = max(1, min(256, int(round(target_cells / nx))))
+        nx = max(1, min(_max_dim, int(round(math.sqrt(target_cells * max(0.05, min(20.0, aspect)))))))
+        ny = max(1, min(_max_dim, int(round(target_cells / nx))))
         self.nx = nx
         self.ny = ny
         self.gx0 = gx0
@@ -741,6 +774,40 @@ class _Grid2D:
             large_arr = large_arr[np.argsort(-sort_zmax[large_arr])]
         self.large_arr = large_arr
         self.large = large_arr.tolist()
+        if _build_large_subgrid and large_arr.size > 16 and _max_dim > 24:
+            lg_z = sort_zmax[large_arr] if sort_zmax is not None else None
+            sub = _Grid2D(
+                bx0[large_arr],
+                bx1[large_arr],
+                by0[large_arr],
+                by1[large_arr],
+                domain=(gx0, gx1, gy0, gy1),
+                sort_zmax=lg_z,
+                _max_dim=24,
+                _build_large_subgrid=False,
+            )
+            # Remap subgrid items directly to original indices to avoid indirection at query time.
+            sub.cell_items = large_arr[sub.cell_items]
+            huge_orig = large_arr[sub.large_arr]
+            if huge_orig.size and sort_zmax is not None:
+                huge_orig = huge_orig[np.argsort(-sort_zmax[huge_orig])]
+            sub._cell_items_list = None
+            self._large_subgrid = sub
+            self._huge_arr = huge_orig
+            self._huge_list = huge_orig.tolist()
+            if huge_orig.size:
+                self._huge_bx0_l = bx0[huge_orig].tolist()
+                self._huge_bx1_l = bx1[huge_orig].tolist()
+                self._huge_by0_l = by0[huge_orig].tolist()
+                self._huge_by1_l = by1[huge_orig].tolist()
+        else:
+            self._huge_arr = large_arr
+            self._huge_list = self.large
+            if large_arr.size:
+                self._huge_bx0_l = bx0[large_arr].tolist()
+                self._huge_bx1_l = bx1[large_arr].tolist()
+                self._huge_by0_l = by0[large_arr].tolist()
+                self._huge_by1_l = by1[large_arr].tolist()
 
         cid_parts: List[np.ndarray] = []
         tid_parts: List[np.ndarray] = []
@@ -802,6 +869,108 @@ class _Grid2D:
             self._cell_zmax_list = self.cell_zmax.tolist()
         return self._cell_offsets_list, self._cell_items_list, self._cell_zmax_list  # type: ignore[return-value]
 
+    def _append_large_box(
+        self,
+        x0: float,
+        x1: float,
+        y0: float,
+        y1: float,
+        stamp: np.ndarray,
+        ep: int,
+        out: List[int],
+    ) -> None:
+        sub = self._large_subgrid
+        if sub is not None and sub.cell_items.size:
+            snx, sny = sub.nx, sub.ny
+            sx0 = int(math.floor((x0 - sub.gx0) * sub.inv_cx))
+            sx1 = int(math.floor((x1 - sub.gx0) * sub.inv_cx))
+            sy0 = int(math.floor((y0 - sub.gy0) * sub.inv_cy))
+            sy1 = int(math.floor((y1 - sub.gy0) * sub.inv_cy))
+            if not (sx1 < 0 or sx0 >= snx or sy1 < 0 or sy0 >= sny):
+                if sx0 < 0:
+                    sx0 = 0
+                if sx1 >= snx:
+                    sx1 = snx - 1
+                if sy0 < 0:
+                    sy0 = 0
+                if sy1 >= sny:
+                    sy1 = sny - 1
+                soff, sitems, _ = sub._ensure_py_lists()
+                for cy in range(sy0, sy1 + 1):
+                    row_off = cy * snx
+                    for cx in range(sx0, sx1 + 1):
+                        cid = row_off + cx
+                        for idx_val in sitems[soff[cid]:soff[cid + 1]]:
+                            if stamp[idx_val] != ep:
+                                stamp[idx_val] = ep
+                                out.append(idx_val)
+        hl = self._huge_list
+        if hl:
+            hb0, hb1, hy0, hy1 = self._huge_bx0_l, self._huge_bx1_l, self._huge_by0_l, self._huge_by1_l
+            for hi in range(len(hl)):
+                if hb1[hi] >= x0 and hb0[hi] <= x1 and hy1[hi] >= y0 and hy0[hi] <= y1:
+                    idx_val = hl[hi]
+                    if stamp[idx_val] != ep:
+                        stamp[idx_val] = ep
+                        out.append(idx_val)
+
+    def _append_large_box_above_z(
+        self,
+        x0: float,
+        x1: float,
+        y0: float,
+        y1: float,
+        z_thr: float,
+        zmax_list: List[float],
+        stamp: Optional[np.ndarray],
+        ep: int,
+        out: List[int],
+    ) -> None:
+        sub = self._large_subgrid
+        if sub is not None and sub.cell_items.size:
+            snx, sny = sub.nx, sub.ny
+            sx0 = int(math.floor((x0 - sub.gx0) * sub.inv_cx))
+            sx1 = int(math.floor((x1 - sub.gx0) * sub.inv_cx))
+            sy0 = int(math.floor((y0 - sub.gy0) * sub.inv_cy))
+            sy1 = int(math.floor((y1 - sub.gy0) * sub.inv_cy))
+            if not (sx1 < 0 or sx0 >= snx or sy1 < 0 or sy0 >= sny):
+                if sx0 < 0:
+                    sx0 = 0
+                if sx1 >= snx:
+                    sx1 = snx - 1
+                if sy0 < 0:
+                    sy0 = 0
+                if sy1 >= sny:
+                    sy1 = sny - 1
+                soff, sitems, scz = sub._ensure_py_lists()
+                for cy in range(sy0, sy1 + 1):
+                    row_off = cy * snx
+                    for cx in range(sx0, sx1 + 1):
+                        cid = row_off + cx
+                        if scz[cid] <= z_thr:
+                            continue
+                        for idx_val in sitems[soff[cid]:soff[cid + 1]]:
+                            if zmax_list[idx_val] <= z_thr:
+                                break
+                            if stamp is None:
+                                out.append(idx_val)
+                            elif stamp[idx_val] != ep:
+                                stamp[idx_val] = ep
+                                out.append(idx_val)
+        hl = self._huge_list
+        if hl:
+            hb0, hb1, hy0, hy1 = self._huge_bx0_l, self._huge_bx1_l, self._huge_by0_l, self._huge_by1_l
+            for hi in range(len(hl)):
+                idx_val = hl[hi]
+                if zmax_list[idx_val] <= z_thr:
+                    break
+                if hb1[hi] >= x0 and hb0[hi] <= x1 and hy1[hi] >= y0 and hy0[hi] <= y1:
+                    if stamp is None:
+                        out.append(idx_val)
+                    elif stamp[idx_val] != ep:
+                        stamp[idx_val] = ep
+                        out.append(idx_val)
+
     def query_box(self, x0: float, x1: float, y0: float, y1: float) -> List[int]:
         if self.k == 0:
             return []
@@ -811,7 +980,15 @@ class _Grid2D:
         iy0 = int(math.floor((y0 - self.gy0) * self.inv_cy))
         iy1 = int(math.floor((y1 - self.gy0) * self.inv_cy))
         if ix1 < 0 or ix0 >= nx or iy1 < 0 or iy0 >= ny:
-            return list(self.large)
+            if not self._huge_list:
+                return []
+            out_o: List[int] = []
+            hl = self._huge_list
+            hb0, hb1, hy0, hy1 = self._huge_bx0_l, self._huge_bx1_l, self._huge_by0_l, self._huge_by1_l
+            for hi in range(len(hl)):
+                if hb1[hi] >= x0 and hb0[hi] <= x1 and hy1[hi] >= y0 and hy0[hi] <= y1:
+                    out_o.append(hl[hi])
+            return out_o
         if ix0 < 0:
             ix0 = 0
         if ix1 >= nx:
@@ -821,15 +998,9 @@ class _Grid2D:
         if iy1 >= ny:
             iy1 = ny - 1
         offsets, items, _ = self._ensure_py_lists()
-        if ix0 == ix1 and iy0 == iy1:
+        if ix0 == ix1 and iy0 == iy1 and not self.large:
             cid = iy0 * nx + ix0
-            s = offsets[cid]
-            e = offsets[cid + 1]
-            if not self.large:
-                return items[s:e]
-            if s == e:
-                return self.large
-            return items[s:e] + self.large
+            return items[offsets[cid]:offsets[cid + 1]]
         if self._stamp is None:
             self._stamp = np.zeros(self.k, dtype=np.int32)
         self._epoch += 1
@@ -839,18 +1010,22 @@ class _Grid2D:
         ep = self._epoch
         stamp = self._stamp
         out: List[int] = []
-        for cy in range(iy0, iy1 + 1):
-            row_off = cy * nx
-            for cx in range(ix0, ix1 + 1):
-                cid = row_off + cx
-                for idx_val in items[offsets[cid]:offsets[cid + 1]]:
-                    if stamp[idx_val] != ep:
-                        stamp[idx_val] = ep
-                        out.append(idx_val)
-        for idx_val in self.large:
-            if stamp[idx_val] != ep:
+        if ix0 == ix1 and iy0 == iy1:
+            cid = iy0 * nx + ix0
+            for idx_val in items[offsets[cid]:offsets[cid + 1]]:
                 stamp[idx_val] = ep
                 out.append(idx_val)
+        else:
+            for cy in range(iy0, iy1 + 1):
+                row_off = cy * nx
+                for cx in range(ix0, ix1 + 1):
+                    cid = row_off + cx
+                    for idx_val in items[offsets[cid]:offsets[cid + 1]]:
+                        if stamp[idx_val] != ep:
+                            stamp[idx_val] = ep
+                            out.append(idx_val)
+        if self.large:
+            self._append_large_box(x0, x1, y0, y1, stamp, ep, out)
         return out
 
     def query_box_above_z(
@@ -871,13 +1046,17 @@ class _Grid2D:
         iy0 = int(math.floor((y0 - self.gy0) * self.inv_cy))
         iy1 = int(math.floor((y1 - self.gy0) * self.inv_cy))
         if ix1 < 0 or ix0 >= nx or iy1 < 0 or iy0 >= ny:
-            if not self.large:
+            if not self._huge_list:
                 return []
             out_l: List[int] = []
-            for idx_val in self.large:
+            hl = self._huge_list
+            hb0, hb1, hy0, hy1 = self._huge_bx0_l, self._huge_bx1_l, self._huge_by0_l, self._huge_by1_l
+            for hi in range(len(hl)):
+                idx_val = hl[hi]
                 if zmax_list[idx_val] <= z_thr:
                     break
-                out_l.append(idx_val)
+                if hb1[hi] >= x0 and hb0[hi] <= x1 and hy1[hi] >= y0 and hy0[hi] <= y1:
+                    out_l.append(idx_val)
             return out_l
         if ix0 < 0:
             ix0 = 0
@@ -888,9 +1067,9 @@ class _Grid2D:
         if iy1 >= ny:
             iy1 = ny - 1
         offsets, items, cell_zmax = self._ensure_py_lists()
-        if ix0 == ix1 and iy0 == iy1:
+        if ix0 == ix1 and iy0 == iy1 and self._large_subgrid is None:
             cid = iy0 * nx + ix0
-            if cell_zmax[cid] <= z_thr and not self.large:
+            if cell_zmax[cid] <= z_thr and not self._huge_list:
                 return []
             out_s: List[int] = []
             if cell_zmax[cid] > z_thr:
@@ -898,10 +1077,15 @@ class _Grid2D:
                     if zmax_list[idx_val] <= z_thr:
                         break
                     out_s.append(idx_val)
-            for idx_val in self.large:
-                if zmax_list[idx_val] <= z_thr:
-                    break
-                out_s.append(idx_val)
+            hl = self._huge_list
+            if hl:
+                hb0, hb1, hy0, hy1 = self._huge_bx0_l, self._huge_bx1_l, self._huge_by0_l, self._huge_by1_l
+                for hi in range(len(hl)):
+                    idx_val = hl[hi]
+                    if zmax_list[idx_val] <= z_thr:
+                        break
+                    if hb1[hi] >= x0 and hb0[hi] <= x1 and hy1[hi] >= y0 and hy0[hi] <= y1:
+                        out_s.append(idx_val)
             return out_s
         if self._stamp is None:
             self._stamp = np.zeros(self.k, dtype=np.int32)
@@ -912,24 +1096,29 @@ class _Grid2D:
         ep = self._epoch
         stamp = self._stamp
         out: List[int] = []
-        for cy in range(iy0, iy1 + 1):
-            row_off = cy * nx
-            for cx in range(ix0, ix1 + 1):
-                cid = row_off + cx
-                if cell_zmax[cid] <= z_thr:
-                    continue
+        if ix0 == ix1 and iy0 == iy1:
+            cid = iy0 * nx + ix0
+            if cell_zmax[cid] > z_thr:
                 for idx_val in items[offsets[cid]:offsets[cid + 1]]:
                     if zmax_list[idx_val] <= z_thr:
                         break
-                    if stamp[idx_val] != ep:
-                        stamp[idx_val] = ep
-                        out.append(idx_val)
-        for idx_val in self.large:
-            if zmax_list[idx_val] <= z_thr:
-                break
-            if stamp[idx_val] != ep:
-                stamp[idx_val] = ep
-                out.append(idx_val)
+                    stamp[idx_val] = ep
+                    out.append(idx_val)
+        else:
+            for cy in range(iy0, iy1 + 1):
+                row_off = cy * nx
+                for cx in range(ix0, ix1 + 1):
+                    cid = row_off + cx
+                    if cell_zmax[cid] <= z_thr:
+                        continue
+                    for idx_val in items[offsets[cid]:offsets[cid + 1]]:
+                        if zmax_list[idx_val] <= z_thr:
+                            break
+                        if stamp[idx_val] != ep:
+                            stamp[idx_val] = ep
+                            out.append(idx_val)
+        if self.large:
+            self._append_large_box_above_z(x0, x1, y0, y1, z_thr, zmax_list, stamp, ep, out)
         return out
 
 
@@ -1074,18 +1263,21 @@ class _ShadowMesh2D:
 
         self.occ_fids = occ_fids
         self.K = len(occ_fids)
+        self.n_v = len(V)
 
         du1 = tu[:, 1] - tu[:, 0]
         dv1 = tv[:, 1] - tv[:, 0]
         du2 = tu[:, 2] - tu[:, 0]
         dv2 = tv[:, 2] - tv[:, 0]
         det = du1 * dv2 - dv1 * du2
+        F_ccw = F[occ_fids].copy()
         # Ensure every projected 2D triangle is strictly CCW (det > 0)
         flip = det < 0.0
         if np.any(flip):
             tu[flip, 1], tu[flip, 2] = tu[flip, 2].copy(), tu[flip, 1].copy()
             tv[flip, 1], tv[flip, 2] = tv[flip, 2].copy(), tv[flip, 1].copy()
             tz[flip, 1], tz[flip, 2] = tz[flip, 2].copy(), tz[flip, 1].copy()
+            F_ccw[flip, 1], F_ccw[flip, 2] = F_ccw[flip, 2].copy(), F_ccw[flip, 1].copy()
             du1 = tu[:, 1] - tu[:, 0]
             dv1 = tv[:, 1] - tv[:, 0]
             du2 = tu[:, 2] - tu[:, 0]
@@ -1101,6 +1293,8 @@ class _ShadowMesh2D:
         self.tu = tu
         self.tv = tv
         self.tz = tz
+        self.det = det
+        self.F_ccw = F_ccw
         self.bu0 = bu0
         self.bu1 = bu1
         self.bv0 = bv0
@@ -1113,13 +1307,18 @@ class _ShadowMesh2D:
         self.occ_up = fn_r[occ_fids] > 0.0
         self.grid = _Grid2D(bu0, bu1, bv0, bv1, sort_zmax=zmax)
         self._py_cache: Optional[tuple] = None
+        self._py_geom_cache: Optional[tuple] = None
+        self._twin_list: Optional[List[Tuple[int, int, int]]] = None
 
     def _init_empty(self) -> None:
         self.occ_fids = np.empty(0, dtype=np.int64)
         self.K = 0
+        self.n_v = 0
         self.tu = np.empty((0, 3), dtype=np.float64)
         self.tv = np.empty((0, 3), dtype=np.float64)
         self.tz = np.empty((0, 3), dtype=np.float64)
+        self.det = np.empty(0, dtype=np.float64)
+        self.F_ccw = np.empty((0, 3), dtype=np.int64)
         self.bu0 = np.empty(0, dtype=np.float64)
         self.bu1 = np.empty(0, dtype=np.float64)
         self.bv0 = np.empty(0, dtype=np.float64)
@@ -1132,6 +1331,72 @@ class _ShadowMesh2D:
         self.occ_up = np.empty(0, dtype=bool)
         self.grid = _Grid2D(self.bu0, self.bu1, self.bv0, self.bv1)
         self._py_cache = None
+        self._py_geom_cache = None
+        self._twin_list = None
+
+    def _ensure_halfedge(self) -> Tuple[list, list, list, list, list]:
+        """Lazy flat CCW projected halfedge twin table for exact manifold disk/triangle coverage proofs."""
+        if self._py_geom_cache is None:
+            self._py_geom_cache = (
+                self.tu.ravel().tolist(),
+                self.tv.ravel().tolist(),
+                self.tz.ravel().tolist(),
+                self.det.tolist(),
+            )
+        if self._twin_list is None:
+            k = self.K
+            if k == 0:
+                self._twin_list = []
+            else:
+                fc = self.F_ccw
+                a = np.concatenate((fc[:, 0], fc[:, 1], fc[:, 2]))
+                b = np.concatenate((fc[:, 1], fc[:, 2], fc[:, 0]))
+                lo = np.minimum(a, b)
+                hi = np.maximum(a, b)
+                is_fwd = a < b
+                fids = np.tile(np.arange(k, dtype=np.int64), 3)
+                eids = np.repeat(np.arange(3, dtype=np.int64), k)
+                n_v = self.n_v
+                if n_v <= 2_000_000_000:
+                    keys = lo * np.int64(n_v) + hi
+                    order = np.argsort(keys, kind="mergesort")
+                    sk = keys[order]
+                    diff = np.empty(len(sk), dtype=bool)
+                    diff[0] = True
+                    diff[1:] = sk[1:] != sk[:-1]
+                else:
+                    order = np.lexsort((hi, lo))
+                    slo = lo[order]
+                    shi = hi[order]
+                    diff = np.empty(len(slo), dtype=bool)
+                    diff[0] = True
+                    diff[1:] = (slo[1:] != slo[:-1]) | (shi[1:] != shi[:-1])
+                m = len(order)
+                iso = np.zeros(m - 1, dtype=bool)
+                if m >= 2:
+                    iso[:] = diff[:-1] & (~diff[1:])
+                    if m >= 3:
+                        iso[:-1] &= diff[2:]
+                pair_pos = np.flatnonzero(iso)
+                twins = np.full((k, 3), -1, dtype=np.int64)
+                if pair_pos.size:
+                    p0 = order[pair_pos]
+                    p1 = order[pair_pos + 1]
+                    good_pos = (
+                        (is_fwd[p0] != is_fwd[p1])
+                        & (fids[p0] != fids[p1])
+                        & (lo[p0] != hi[p0])
+                        & (self.det[fids[p0]] > 0.0)
+                        & (self.det[fids[p1]] > 0.0)
+                    )
+                    if np.any(good_pos):
+                        p0 = p0[good_pos]
+                        p1 = p1[good_pos]
+                        twins[fids[p0], eids[p0]] = fids[p1]
+                        twins[fids[p1], eids[p1]] = fids[p0]
+                self._twin_list = twins.ravel().tolist()
+        tu_l, tv_l, tz_l, det_l = self._py_geom_cache
+        return tu_l, tv_l, tz_l, det_l, self._twin_list
 
     def _ensure_py_cache(self) -> tuple:
         if self._py_cache is None:
@@ -1161,6 +1426,7 @@ class _ShadowMesh2D:
         z_thr: np.ndarray,
         tol_box: float,
         out: np.ndarray,
+        out_faces: Optional[np.ndarray] = None,
     ) -> None:
         if pi.size == 0:
             return
@@ -1197,97 +1463,81 @@ class _ShadowMesh2D:
         pi, pj, x, y, zt = pi[inside], pj[inside], x[inside], y[inside], zt[inside]
         hit = (self.pa[pj] * x + self.pb[pj] * y + self.pc[pj]) > zt
         if np.any(hit):
-            out[pi[hit]] = True
+            hp = pi[hit]
+            out[hp] = True
+            if out_faces is not None:
+                out_faces[hp] = pj[hit]
 
-    def point_hit(self, P: np.ndarray, *, first_faces: Optional[np.ndarray] = None) -> np.ndarray:
-        """True where ray from P along +r hits any non-vertical triangle at z > pz + eps."""
-        n = len(P)
-        out = np.zeros(n, dtype=bool)
-        if n == 0 or self.K == 0:
-            return out
-        Pc = P - self.origin
-        pu = Pc @ self.u
-        pv = Pc @ self.v
-        pz = Pc @ self.r
-        if not (np.all(np.isfinite(pu)) and np.all(np.isfinite(pv)) and np.all(np.isfinite(pz))):
-            raise InsertionError("điểm truy vấn tia chứa NaN hoặc Inf")
-        eps = self.eps
-        tol_z = self.tol_z
-        tol_box = 1e-12 * max(self.scale, 1.0)
-        z_thr = pz + eps + tol_z
-        if first_faces is not None:
-            # A BVH exit face is a candidate, never a clearance certificate.
-            # Confirm it with exactly the same projected edge/height tests.
-            idx = np.flatnonzero(first_faces >= 0)
-            self._check_point_pairs(idx, first_faces[idx], pu, pv, z_thr, tol_box, out)
-            if out.all():
-                return out
-
-        g = self.grid
-        nx, ny = g.nx, g.ny
-        gx0, gy0, inv_cx, inv_cy = g.gx0, g.gy0, g.inv_cx, g.inv_cy
+    def _run_grid_point_hits(
+        self,
+        gg: _Grid2D,
+        pu: np.ndarray,
+        pv: np.ndarray,
+        z_thr: np.ndarray,
+        tol_box: float,
+        out: np.ndarray,
+        out_faces: Optional[np.ndarray],
+        *,
+        only_mask: Optional[np.ndarray] = None,
+    ) -> None:
+        if gg.cell_items.size == 0:
+            return
+        nx, ny = gg.nx, gg.ny
+        gx0, gy0, inv_cx, inv_cy = gg.gx0, gg.gy0, gg.inv_cx, gg.inv_cy
         fx0 = np.floor((pu - tol_box - gx0) * inv_cx)
         fx1 = np.floor((pu + tol_box - gx0) * inv_cx)
         fy0 = np.floor((pv - tol_box - gy0) * inv_cy)
         fy1 = np.floor((pv + tol_box - gy0) * inv_cy)
         in_grid = (fx1 >= 0.0) & (fx0 < float(nx)) & (fy1 >= 0.0) & (fy0 < float(ny))
+        if only_mask is not None:
+            in_grid &= only_mask
+        if not np.any(in_grid):
+            return
         ix0 = np.clip(fx0, 0.0, float(nx - 1)).astype(np.int64)
         ix1 = np.clip(fx1, 0.0, float(nx - 1)).astype(np.int64)
         iy0 = np.clip(fy0, 0.0, float(ny - 1)).astype(np.int64)
         iy1 = np.clip(fy1, 0.0, float(ny - 1)).astype(np.int64)
 
-        # Fast vectorized single-cell path (covers ~99.9%+ of queries)
         single = in_grid & (ix0 == ix1) & (iy0 == iy1) & ~out
         if np.any(single):
             s_idx = np.nonzero(single)[0]
             s_cid = iy0[s_idx] * nx + ix0[s_idx]
-            active = g.cell_zmax[s_cid] > z_thr[s_idx]
+            active = gg.cell_zmax[s_cid] > z_thr[s_idx]
             if np.any(active):
                 s_idx = s_idx[active]
                 s_cid = s_cid[active]
-                starts = g.cell_offsets[s_cid]
-                lens = g.cell_offsets[s_cid + 1] - starts
-                chunk_max_pairs = 1_500_000
-                cur_pos = 0
-                ns = len(s_idx)
-                while cur_pos < ns:
-                    acc = 0
-                    end_pos = cur_pos
-                    while end_pos < ns and (acc == 0 or acc + int(lens[end_pos]) <= chunk_max_pairs):
-                        acc += int(lens[end_pos])
-                        end_pos += 1
-                    sub_pi = s_idx[cur_pos:end_pos]
-                    sub_st = starts[cur_pos:end_pos]
-                    sub_ln = lens[cur_pos:end_pos]
-                    if acc > 0:
-                        base_off = np.cumsum(sub_ln) - sub_ln
-                        rep_pos = np.repeat(np.arange(len(sub_pi), dtype=np.int64), sub_ln)
-                        item_pos = sub_st[rep_pos] + (np.arange(acc, dtype=np.int64) - np.repeat(base_off, sub_ln))
-                        self._check_point_pairs(sub_pi[rep_pos], g.cell_items[item_pos], pu, pv, z_thr, tol_box, out)
-                    cur_pos = end_pos
+                starts = gg.cell_offsets[s_cid]
+                lens = gg.cell_offsets[s_cid + 1] - starts
+                pos_l = lens > 0
+                if np.any(pos_l):
+                    s_idx = s_idx[pos_l]
+                    starts = starts[pos_l]
+                    lens = lens[pos_l]
+                    chunk_max_pairs = 1_500_000
+                    cur_pos = 0
+                    ns = len(s_idx)
+                    while cur_pos < ns:
+                        acc = 0
+                        end_pos = cur_pos
+                        while end_pos < ns and (acc == 0 or acc + int(lens[end_pos]) <= chunk_max_pairs):
+                            acc += int(lens[end_pos])
+                            end_pos += 1
+                        sub_pi = s_idx[cur_pos:end_pos]
+                        sub_st = starts[cur_pos:end_pos]
+                        sub_ln = lens[cur_pos:end_pos]
+                        if acc > 0:
+                            base_off = np.cumsum(sub_ln) - sub_ln
+                            rep_pos = np.repeat(np.arange(len(sub_pi), dtype=np.int64), sub_ln)
+                            item_pos = sub_st[rep_pos] + (np.arange(acc, dtype=np.int64) - np.repeat(base_off, sub_ln))
+                            self._check_point_pairs(
+                                sub_pi[rep_pos], gg.cell_items[item_pos], pu, pv, z_thr, tol_box, out, out_faces
+                            )
+                        cur_pos = end_pos
 
-        # Vectorized large-triangle check for remaining unhit points
-        if g.large_arr.size:
-            rem = np.nonzero(~out)[0]
-            if rem.size:
-                lg = g.large_arr
-                lg_zmax0 = float(self.zmax[lg[0]])
-                rem = rem[z_thr[rem] < lg_zmax0]
-                if rem.size:
-                    step = max(1, 1_000_000 // len(lg))
-                    for s0 in range(0, len(rem), step):
-                        sub = rem[s0:s0 + step]
-                        sub = sub[~out[sub]]
-                        if sub.size:
-                            pi_l = np.repeat(sub, len(lg))
-                            pj_l = np.tile(lg, len(sub))
-                            self._check_point_pairs(pi_l, pj_l, pu, pv, z_thr, tol_box, out)
-
-        # Rare multi-cell boundary points (within tol_box of a cell boundary)
         multi = np.nonzero(in_grid & (~single) & (~out))[0]
         if multi.size:
             tu_l, tv_l, _tz_l, bu0_l, bu1_l, bv0_l, bv1_l, zmax_l, pa_l, pb_l, pc_l, _, _ = self._ensure_py_cache()
-            offsets, items, cell_zmax = g._ensure_py_lists()
+            offsets, items, cell_zmax = gg._ensure_py_lists()
             pu_l = pu.tolist()
             pv_l = pv.tolist()
             zt_l = z_thr.tolist()
@@ -1321,16 +1571,549 @@ class _ShadowMesh2D:
                             if c0 >= -ctol and c1 >= -ctol and c2 >= -ctol:
                                 if pa_l[j] * x + pb_l[j] * y + pc_l[j] > zt:
                                     hit_i = True
+                                    out[i_val] = True
+                                    if out_faces is not None:
+                                        out_faces[i_val] = j
                                     break
                         if hit_i:
                             break
                     if hit_i:
                         break
-                if hit_i:
-                    out[i_val] = True
+
+    def point_hit(
+        self,
+        P: np.ndarray,
+        *,
+        first_faces: Optional[np.ndarray] = None,
+        out_faces: Optional[np.ndarray] = None,
+    ) -> np.ndarray:
+        """True where ray from P along +r hits any non-vertical triangle at z > pz + eps."""
+        n = len(P)
+        out = np.zeros(n, dtype=bool)
+        if n == 0 or self.K == 0:
+            return out
+        Pc = P - self.origin
+        pu = Pc @ self.u
+        pv = Pc @ self.v
+        pz = Pc @ self.r
+        if not (np.all(np.isfinite(pu)) and np.all(np.isfinite(pv)) and np.all(np.isfinite(pz))):
+            raise InsertionError("điểm truy vấn tia chứa NaN hoặc Inf")
+        eps = self.eps
+        tol_z = self.tol_z
+        tol_box = 1e-12 * max(self.scale, 1.0)
+        z_thr = pz + eps + tol_z
+        if first_faces is not None:
+            # A BVH exit face is a candidate, never a clearance certificate.
+            # Confirm it with exactly the same projected edge/height tests.
+            idx = np.flatnonzero(first_faces >= 0)
+            self._check_point_pairs(idx, first_faces[idx], pu, pv, z_thr, tol_box, out, out_faces)
+            if out.all():
+                return out
+
+        g = self.grid
+        self._run_grid_point_hits(g, pu, pv, z_thr, tol_box, out, out_faces)
+        if g._large_subgrid is not None and not out.all():
+            self._run_grid_point_hits(g._large_subgrid, pu, pv, z_thr, tol_box, out, out_faces)
+        if g._huge_arr.size:
+            rem = np.nonzero(~out)[0]
+            if rem.size:
+                lg = g._huge_arr
+                lg_zmax0 = float(self.zmax[lg[0]])
+                rem = rem[z_thr[rem] < lg_zmax0]
+                if rem.size:
+                    step = max(1, 1_000_000 // len(lg))
+                    for s0 in range(0, len(rem), step):
+                        sub = rem[s0:s0 + step]
+                        sub = sub[~out[sub]]
+                        if sub.size:
+                            pi_l = np.repeat(sub, len(lg))
+                            pj_l = np.tile(lg, len(sub))
+                            self._check_point_pairs(pi_l, pj_l, pu, pv, z_thr, tol_box, out, out_faces)
         return out
 
-    def disk_covered(self, P: np.ndarray) -> np.ndarray:
+    def _halfedge_disk_covered_one(
+        self,
+        px: float,
+        py: float,
+        z_req_safe: float,
+        r_check2: float,
+        t0: int,
+        tu_l: list,
+        tv_l: list,
+        tz_l: list,
+        det_l: list,
+        twin_l: list,
+        max_tris: int = 48,
+        out_seen: Optional[set] = None,
+    ) -> bool:
+        """Exact sufficient certificate: manifold CCW triangle fan strictly above z_req_safe covers D(p, r_check)."""
+        if t0 < 0 or det_l[t0] <= 0.0:
+            return False
+        t03 = t0 * 3
+        if tz_l[t03] <= z_req_safe or tz_l[t03 + 1] <= z_req_safe or tz_l[t03 + 2] <= z_req_safe:
+            return False
+        u0, u1, u2 = tu_l[t03], tu_l[t03 + 1], tu_l[t03 + 2]
+        v0, v1, v2 = tv_l[t03], tv_l[t03 + 1], tv_l[t03 + 2]
+        if (
+            (u1 - u0) * (py - v0) - (v1 - v0) * (px - u0) < 0.0
+            or (u2 - u1) * (py - v1) - (v2 - v1) * (px - u1) < 0.0
+            or (u0 - u2) * (py - v2) - (v0 - v2) * (px - u2) < 0.0
+        ):
+            return False
+        stack = [t0]
+        seen = [t0]
+        while stack:
+            t3 = stack.pop() * 3
+            x0, x1, x2 = tu_l[t3], tu_l[t3 + 1], tu_l[t3 + 2]
+            y0, y1, y2 = tv_l[t3], tv_l[t3 + 1], tv_l[t3 + 2]
+            for e_i in (0, 1, 2):
+                if e_i == 0:
+                    ax, ay, bx, by = x0, y0, x1, y1
+                elif e_i == 1:
+                    ax, ay, bx, by = x1, y1, x2, y2
+                else:
+                    ax, ay, bx, by = x2, y2, x0, y0
+                dx = bx - ax
+                dy = by - ay
+                l2 = dx * dx + dy * dy
+                if l2 <= 0.0:
+                    if out_seen is not None:
+                        out_seen.update(seen)
+                    return False
+                s = ((px - ax) * dx + (py - ay) * dy) / l2
+                if s < 0.0:
+                    s = 0.0
+                elif s > 1.0:
+                    s = 1.0
+                qx = ax + s * dx - px
+                qy = ay + s * dy - py
+                if qx * qx + qy * qy <= r_check2:
+                    nb = twin_l[t3 + e_i]
+                    if nb < 0:
+                        if out_seen is not None:
+                            out_seen.update(seen)
+                        return False
+                    if nb not in seen:
+                        nb3 = nb * 3
+                        if tz_l[nb3] <= z_req_safe or tz_l[nb3 + 1] <= z_req_safe or tz_l[nb3 + 2] <= z_req_safe:
+                            if out_seen is not None:
+                                out_seen.update(seen)
+                            return False
+                        if len(seen) >= max_tris:
+                            if out_seen is not None:
+                                out_seen.update(seen)
+                            return False
+                        seen.append(nb)
+                        stack.append(nb)
+        return True
+
+    def _halfedge_tri_covered_one(
+        self,
+        u0: float,
+        v0: float,
+        u1: float,
+        v1: float,
+        u2: float,
+        v2: float,
+        ai: float,
+        bi: float,
+        ci_eps: float,
+        tol_z: float,
+        tol_tri: float,
+        self_oi: int,
+        t0: int,
+        tu_l: list,
+        tv_l: list,
+        tz_l: list,
+        det_l: list,
+        twin_l: list,
+        max_tris: int = 48,
+        out_seen: Optional[set] = None,
+    ) -> bool:
+        """Exact sufficient certificate: manifold CCW triangle patch strictly above subject plane+eps covers tri."""
+        if t0 < 0 or t0 == self_oi or det_l[t0] <= 0.0:
+            return False
+        t03 = t0 * 3
+        x0, x1, x2 = tu_l[t03], tu_l[t03 + 1], tu_l[t03 + 2]
+        y0, y1, y2 = tv_l[t03], tv_l[t03 + 1], tv_l[t03 + 2]
+        if (
+            tz_l[t03] - (ai * x0 + bi * y0) - ci_eps <= tol_z
+            or tz_l[t03 + 1] - (ai * x1 + bi * y1) - ci_eps <= tol_z
+            or tz_l[t03 + 2] - (ai * x2 + bi * y2) - ci_eps <= tol_z
+        ):
+            return False
+        mx = (u0 + u1 + u2) / 3.0
+        my = (v0 + v1 + v2) / 3.0
+        if (
+            (x1 - x0) * (my - y0) - (y1 - y0) * (mx - x0) < 0.0
+            or (x2 - x1) * (my - y1) - (y2 - y1) * (mx - x1) < 0.0
+            or (x0 - x2) * (my - y2) - (y0 - y2) * (mx - x2) < 0.0
+        ):
+            return False
+        tu0_i = u0 if u0 < u1 else u1
+        if u2 < tu0_i:
+            tu0_i = u2
+        tu1_i = u0 if u0 > u1 else u1
+        if u2 > tu1_i:
+            tu1_i = u2
+        tv0_i = v0 if v0 < v1 else v1
+        if v2 < tv0_i:
+            tv0_i = v2
+        tv1_i = v0 if v0 > v1 else v1
+        if v2 > tv1_i:
+            tv1_i = v2
+        tx_lo = tu0_i - tol_tri
+        tx_hi = tu1_i + tol_tri
+        ty_lo = tv0_i - tol_tri
+        ty_hi = tv1_i + tol_tri
+
+        # Unnormalized CCW inward normals of subject triangle edges with exact L1-conservative tol.
+        s0x, s0y = u1 - u0, v1 - v0
+        s1x, s1y = u2 - u1, v2 - v1
+        s2x, s2y = u0 - u2, v0 - v2
+        t0_tol = -tol_tri * (abs(s0x) + abs(s0y))
+        t1_tol = -tol_tri * (abs(s1x) + abs(s1y))
+        t2_tol = -tol_tri * (abs(s2x) + abs(s2y))
+
+        stack = [t0]
+        seen = [t0]
+        while stack:
+            t3 = stack.pop() * 3
+            ax0, ax1, ax2 = tu_l[t3], tu_l[t3 + 1], tu_l[t3 + 2]
+            ay0, ay1, ay2 = tv_l[t3], tv_l[t3 + 1], tv_l[t3 + 2]
+            for e_i in (0, 1, 2):
+                if e_i == 0:
+                    px, py, qx, qy = ax0, ay0, ax1, ay1
+                elif e_i == 1:
+                    px, py, qx, qy = ax1, ay1, ax2, ay2
+                else:
+                    px, py, qx, qy = ax2, ay2, ax0, ay0
+                if (px if px > qx else qx) < tx_lo or (px if px < qx else qx) > tx_hi:
+                    continue
+                if (py if py > qy else qy) < ty_lo or (py if py < qy else qy) > ty_hi:
+                    continue
+                if (
+                    s0x * (py - v0) - s0y * (px - u0) < t0_tol
+                    and s0x * (qy - v0) - s0y * (qx - u0) < t0_tol
+                ):
+                    continue
+                if (
+                    s1x * (py - v1) - s1y * (px - u1) < t1_tol
+                    and s1x * (qy - v1) - s1y * (qx - u1) < t1_tol
+                ):
+                    continue
+                if (
+                    s2x * (py - v2) - s2y * (px - u2) < t2_tol
+                    and s2x * (qy - v2) - s2y * (qx - u2) < t2_tol
+                ):
+                    continue
+                ex = qx - px
+                ey = qy - py
+                se_tol = tol_tri * (abs(ex) + abs(ey))
+                cA = ex * (v0 - py) - ey * (u0 - px)
+                cB = ex * (v1 - py) - ey * (u1 - px)
+                cC = ex * (v2 - py) - ey * (u2 - px)
+                if (
+                    (cA > se_tol and cB > se_tol and cC > se_tol)
+                    or (cA < -se_tol and cB < -se_tol and cC < -se_tol)
+                ):
+                    continue
+                nb = twin_l[t3 + e_i]
+                if nb < 0 or nb == self_oi:
+                    if out_seen is not None:
+                        out_seen.update(seen)
+                    return False
+                if nb not in seen:
+                    nb3 = nb * 3
+                    nx0, nx1, nx2 = tu_l[nb3], tu_l[nb3 + 1], tu_l[nb3 + 2]
+                    ny0, ny1, ny2 = tv_l[nb3], tv_l[nb3 + 1], tv_l[nb3 + 2]
+                    if (
+                        tz_l[nb3] - (ai * nx0 + bi * ny0) - ci_eps <= tol_z
+                        or tz_l[nb3 + 1] - (ai * nx1 + bi * ny1) - ci_eps <= tol_z
+                        or tz_l[nb3 + 2] - (ai * nx2 + bi * ny2) - ci_eps <= tol_z
+                    ):
+                        if out_seen is not None:
+                            out_seen.update(seen)
+                        return False
+                    if len(seen) >= max_tris:
+                        if out_seen is not None:
+                            out_seen.update(seen)
+                        return False
+                    seen.append(nb)
+                    stack.append(nb)
+        return True
+
+    def _vectorized_disk_probe_reject(
+        self,
+        rem_arr: np.ndarray,
+        pu_arr: np.ndarray,
+        pv_arr: np.ndarray,
+        pz_arr: np.ndarray,
+        pad: float,
+        probe_offsets: Tuple[Tuple[float, float], ...],
+        probe_gap: float,
+        eps: float,
+        tol_z: float,
+    ) -> np.ndarray:
+        """Exact conservative NumPy 16-angle probe filter: False proves disk is definitely uncovered."""
+        m = len(rem_arr)
+        keep_mask = np.zeros(m, dtype=bool)
+        if m == 0:
+            return keep_mask
+        pu_r = pu_arr[rem_arr]
+        pv_r = pv_arr[rem_arr]
+        pz_r = pz_arr[rem_arr]
+        z_thr = pz_r + eps
+        z_req = z_thr + tol_z
+        px_lo = pu_r - pad
+        px_hi = pu_r + pad
+        py_lo = pv_r - pad
+        py_hi = pv_r + pad
+        neg_pg = -probe_gap
+
+        cov_bits = np.zeros(m, dtype=np.uint32)
+        ox_arr = np.array([o[0] for o in probe_offsets], dtype=np.float64)
+        oy_arr = np.array([o[1] for o in probe_offsets], dtype=np.float64)
+        qx_mat = pu_r[:, None] + ox_arr[None, :]
+        qy_mat = pv_r[:, None] + oy_arr[None, :]
+        tu, tv, tz = self.tu, self.tv, self.tz
+        bu0, bu1, bv0, bv1, zmax = self.bu0, self.bu1, self.bv0, self.bv1, self.zmax
+
+        def _eval_pairs(pi: np.ndarray, pj: np.ndarray) -> None:
+            if pi.size == 0:
+                return
+            act = zmax[pj] > z_req[pi]
+            if not np.any(act):
+                return
+            pi, pj = pi[act], pj[act]
+            act = (
+                (bu0[pj] <= px_hi[pi])
+                & (bu1[pj] >= px_lo[pi])
+                & (bv0[pj] <= py_hi[pi])
+                & (bv1[pj] >= py_lo[pi])
+            )
+            if not np.any(act):
+                return
+            pi, pj = pi[act], pj[act]
+            tz_j = tz[pj]
+            zt_p = z_thr[pi]
+            d0 = tz_j[:, 0] - zt_p
+            d1 = tz_j[:, 1] - zt_p
+            d2 = tz_j[:, 2] - zt_p
+            alive = (d0 > tol_z) | (d1 > tol_z) | (d2 > tol_z)
+            if not np.any(alive):
+                return
+            pi, pj, d0, d1, d2 = pi[alive], pj[alive], d0[alive], d1[alive], d2[alive]
+            unclip = (d0 >= -tol_z) & (d1 >= -tol_z) & (d2 >= -tol_z)
+            if np.any(unclip):
+                pi_u = pi[unclip]
+                pj_u = pj[unclip]
+                # Skip points already having all 16 probes covered.
+                need = cov_bits[pi_u] != np.uint32(0xFFFF)
+                if np.any(need):
+                    pi_u, pj_u = pi_u[need], pj_u[need]
+                    tu_u = tu[pj_u]
+                    tv_u = tv[pj_u]
+                    u0, u1, u2 = tu_u[:, 0], tu_u[:, 1], tu_u[:, 2]
+                    v0, v1, v2 = tv_u[:, 0], tv_u[:, 1], tv_u[:, 2]
+                    e0x, e0y = u1 - u0, v1 - v0
+                    e1x, e1y = u2 - u1, v2 - v1
+                    e2x, e2y = u0 - u2, v0 - v2
+                    l0 = np.abs(e0x) + np.abs(e0y)
+                    l1 = np.abs(e1x) + np.abs(e1y)
+                    l2 = np.abs(e2x) + np.abs(e2y)
+                    t0p = np.where(l0 > 1e-14, neg_pg * l0, -1e30)
+                    t1p = np.where(l1 > 1e-14, neg_pg * l1, -1e30)
+                    t2p = np.where(l2 > 1e-14, neg_pg * l2, -1e30)
+                    bu0_u = bu0[pj_u]
+                    bu1_u = bu1[pj_u]
+                    bv0_u = bv0[pj_u]
+                    bv1_u = bv1[pj_u]
+                    pair_bits = np.zeros(len(pi_u), dtype=np.uint32)
+                    for k in range(16):
+                        qx = qx_mat[pi_u, k]
+                        qy = qy_mat[pi_u, k]
+                        ins_k = (
+                            (bu0_u <= qx + probe_gap)
+                            & (qx <= bu1_u + probe_gap)
+                            & (bv0_u <= qy + probe_gap)
+                            & (qy <= bv1_u + probe_gap)
+                            & (e0x * (qy - v0) - e0y * (qx - u0) >= t0p)
+                            & (e1x * (qy - v1) - e1y * (qx - u1) >= t1p)
+                            & (e2x * (qy - v2) - e2y * (qx - u2) >= t2p)
+                        )
+                        if np.any(ins_k):
+                            pair_bits[ins_k] |= np.uint32(1 << k)
+                    nz = pair_bits != np.uint32(0)
+                    if np.any(nz):
+                        np.bitwise_or.at(cov_bits, pi_u[nz], pair_bits[nz])
+            if not np.all(unclip):
+                cl = ~unclip
+                pi_c = pi[cl]
+                pj_c = pj[cl]
+                need = cov_bits[pi_c] != np.uint32(0xFFFF)
+                if np.any(need):
+                    pi_c, pj_c = pi_c[need], pj_c[need]
+                    tu_cl = tu[pj_c].tolist()
+                    tv_cl = tv[pj_c].tolist()
+                    d0_cl = d0[cl][need].tolist()
+                    d1_cl = d1[cl][need].tolist()
+                    d2_cl = d2[cl][need].tolist()
+                    pi_cl = pi_c.tolist()
+                    q_off = probe_offsets
+                    pu_rl = pu_r.tolist()
+                    pv_rl = pv_r.tolist()
+                    cb_l = cov_bits.tolist()
+                    for idx_c in range(len(pi_cl)):
+                        ri = pi_cl[idx_c]
+                        cur_b = cb_l[ri]
+                        if cur_b == 0xFFFF:
+                            continue
+                        tu_j = tu_cl[idx_c]
+                        tv_j = tv_cl[idx_c]
+                        poly = _clip_tri_linear_ge_zero(
+                            (tu_j[0], tv_j[0]),
+                            (tu_j[1], tv_j[1]),
+                            (tu_j[2], tv_j[2]),
+                            d0_cl[idx_c],
+                            d1_cl[idx_c],
+                            d2_cl[idx_c],
+                            tol_z,
+                        )
+                        if poly is None:
+                            continue
+                        bx0, bx1, by0, by1 = _poly2d_bbox(poly)
+                        px_i = pu_rl[ri]
+                        py_i = pv_rl[ri]
+                        if bx1 < px_i - pad or bx0 > px_i + pad or by1 < py_i - pad or by0 > py_i + pad:
+                            continue
+                        mp = len(poly)
+                        rem_b = (~cur_b) & 0xFFFF
+                        while rem_b:
+                            lsb = rem_b & -rem_b
+                            bit_i = lsb.bit_length() - 1
+                            rem_b ^= lsb
+                            ox_k, oy_k = q_off[bit_i]
+                            qx = px_i + ox_k
+                            qy = py_i + oy_k
+                            if not (
+                                bx0 <= qx + probe_gap
+                                and qx <= bx1 + probe_gap
+                                and by0 <= qy + probe_gap
+                                and qy <= by1 + probe_gap
+                            ):
+                                continue
+                            ok_q = True
+                            for k in range(mp):
+                                ax, ay = poly[k]
+                                bx, by = poly[(k + 1) % mp]
+                                ex, ey = bx - ax, by - ay
+                                el1 = abs(ex) + abs(ey)
+                                if el1 > 1e-14 and ex * (qy - ay) - ey * (qx - ax) < neg_pg * el1:
+                                    ok_q = False
+                                    break
+                            if ok_q:
+                                cur_b |= lsb
+                        cb_l[ri] = cur_b
+                    cov_bits[:] = np.asarray(cb_l, dtype=np.uint32)
+
+        def _gather_grid(gg: _Grid2D) -> None:
+            if gg.cell_items.size == 0:
+                return
+            gnx, gny = gg.nx, gg.ny
+            ggx0, ggy0, ginv_cx, ginv_cy = gg.gx0, gg.gy0, gg.inv_cx, gg.inv_cy
+            fx0 = np.floor((px_lo - ggx0) * ginv_cx)
+            fx1 = np.floor((px_hi - ggx0) * ginv_cx)
+            fy0 = np.floor((py_lo - ggy0) * ginv_cy)
+            fy1 = np.floor((py_hi - ggy0) * ginv_cy)
+            gin = (fx1 >= 0.0) & (fx0 < float(gnx)) & (fy1 >= 0.0) & (fy0 < float(gny))
+            ix0 = np.clip(fx0, 0.0, float(gnx - 1)).astype(np.int64)
+            ix1 = np.clip(fx1, 0.0, float(gnx - 1)).astype(np.int64)
+            iy0 = np.clip(fy0, 0.0, float(gny - 1)).astype(np.int64)
+            iy1 = np.clip(fy1, 0.0, float(gny - 1)).astype(np.int64)
+            cc = (ix1 - ix0 + 1) * (iy1 - iy0 + 1)
+            keep_mask[gin & (cc > 64)] = True
+
+            sc_s: List[np.ndarray] = []
+            sc_c: List[np.ndarray] = []
+            single = gin & (cc == 1) & (~keep_mask)
+            if np.any(single):
+                si = np.nonzero(single)[0]
+                scid = iy0[si] * gnx + ix0[si]
+                act = gg.cell_zmax[scid] > z_req[si]
+                if np.any(act):
+                    sc_s.append(si[act])
+                    sc_c.append(scid[act])
+            multi = gin & (cc > 1) & (cc <= 64) & (~keep_mask)
+            if np.any(multi):
+                mi = np.nonzero(multi)[0]
+                ix0_m = ix0[mi]
+                w_m = ix1[mi] - ix0_m + 1
+                iy0_m = iy0[mi]
+                h_m = iy1[mi] - iy0_m + 1
+                row_total = int(h_m.sum())
+                row_starts = np.cumsum(h_m) - h_m
+                row_rep = np.repeat(np.arange(len(mi), dtype=np.int64), h_m)
+                cy_rows = iy0_m[row_rep] + (np.arange(row_total, dtype=np.int64) - np.repeat(row_starts, h_m))
+                w_rows = w_m[row_rep]
+                ix0_rows = ix0_m[row_rep]
+                si_rows = mi[row_rep]
+                pair_total = int(w_rows.sum())
+                col_starts = np.cumsum(w_rows) - w_rows
+                p_rep = np.repeat(np.arange(row_total, dtype=np.int64), w_rows)
+                cx_all = ix0_rows[p_rep] + (np.arange(pair_total, dtype=np.int64) - np.repeat(col_starts, w_rows))
+                mc_cid = cy_rows[p_rep] * gnx + cx_all
+                mc_si = si_rows[p_rep]
+                act = gg.cell_zmax[mc_cid] > z_req[mc_si]
+                if np.any(act):
+                    sc_s.append(mc_si[act])
+                    sc_c.append(mc_cid[act])
+            if sc_s:
+                all_si = sc_s[0] if len(sc_s) == 1 else np.concatenate(sc_s)
+                all_cid = sc_c[0] if len(sc_c) == 1 else np.concatenate(sc_c)
+                starts = gg.cell_offsets[all_cid]
+                lens = gg.cell_offsets[all_cid + 1] - starts
+                pos_l = lens > 0
+                if np.any(pos_l):
+                    all_si = all_si[pos_l]
+                    starts = starts[pos_l]
+                    lens = lens[pos_l]
+                    chunk_max = 500_000
+                    cur = 0
+                    nt = len(all_si)
+                    while cur < nt:
+                        acc = 0
+                        end = cur
+                        while end < nt and (acc == 0 or acc + int(lens[end]) <= chunk_max):
+                            acc += int(lens[end])
+                            end += 1
+                        sub_si = all_si[cur:end]
+                        sub_st = starts[cur:end]
+                        sub_ln = lens[cur:end]
+                        base_off = np.cumsum(sub_ln) - sub_ln
+                        rep = np.repeat(np.arange(len(sub_si), dtype=np.int64), sub_ln)
+                        item_pos = sub_st[rep] + (np.arange(acc, dtype=np.int64) - np.repeat(base_off, sub_ln))
+                        _eval_pairs(sub_si[rep], gg.cell_items[item_pos])
+                        cur = end
+
+        g = self.grid
+        _gather_grid(g)
+        if g._large_subgrid is not None:
+            _gather_grid(g._large_subgrid)
+        if g._huge_arr.size:
+            lg = g._huge_arr
+            lg_z0 = float(zmax[lg[0]])
+            rem_h = np.nonzero((~keep_mask) & (cov_bits != np.uint32(0xFFFF)) & (z_req < lg_z0))[0]
+            if rem_h.size:
+                step = max(1, 500_000 // len(lg))
+                for s0 in range(0, len(rem_h), step):
+                    sub = rem_h[s0:s0 + step]
+                    _eval_pairs(np.repeat(sub, len(lg)), np.tile(lg, len(sub)))
+
+        keep_mask |= cov_bits == np.uint32(0xFFFF)
+        return keep_mask
+
+    def disk_covered(self, P: np.ndarray, *, first_faces: Optional[np.ndarray] = None) -> np.ndarray:
         """Exact rotationally symmetric (SO(2)-invariant) undercut test: entire open disk D(p, eps)
         in the plane perpendicular to r is covered by triangles strictly above pz + eps."""
         n = len(P)
@@ -1338,9 +2121,12 @@ class _ShadowMesh2D:
         if n == 0 or self.K == 0:
             return out
         Pc = P - self.origin
-        pu = (Pc @ self.u).tolist()
-        pv = (Pc @ self.v).tolist()
-        pz = (Pc @ self.r).tolist()
+        pu_arr = Pc @ self.u
+        pv_arr = Pc @ self.v
+        pz_arr = Pc @ self.r
+        pu = pu_arr.tolist()
+        pv = pv_arr.tolist()
+        pz = pz_arr.tolist()
         eps = self.eps
         tol_z = self.tol_z
         tol_r = 1e-11 * eps
@@ -1348,34 +2134,111 @@ class _ShadowMesh2D:
         eff_r2 = eff_r * eff_r
         tol_pt = max(1e-12 * max(self.scale, 1.0), 1e-11 * eps)
         pad = eps + 1e-11 * max(self.scale, eps, 1.0)
-        tu_l, tv_l, tz_l, bu0_l, bu1_l, bv0_l, bv1_l, zmax_l, _, _, _, _, _ = self._ensure_py_cache()
-        query_box_z = self.grid.query_box_above_z
+        r_check = eps * (1.0 + 1e-9) + 1e-12 * max(self.scale, 1.0)
+        r_check2 = r_check * r_check
+        z_safe_pad = min(1e-12 * max(self.scale, 1.0), 1e-3 * eps) if eps > 0.0 else 0.0
+        he_fn = self._halfedge_disk_covered_one
+        tu_g, tv_g, tz_g, det_g, twin_g = self._ensure_halfedge()
+        rem_indices: Optional[List[int]] = None
+        ff_l: Optional[List[int]] = None
+        if first_faces is not None:
+            ff_l = first_faces.tolist()
+            rem_indices = []
+            for i in range(n):
+                t0 = ff_l[i]
+                if t0 >= 0 and he_fn(
+                    pu[i],
+                    pv[i],
+                    pz[i] + eps + tol_z + z_safe_pad,
+                    r_check2,
+                    t0,
+                    tu_g,
+                    tv_g,
+                    tz_g,
+                    det_g,
+                    twin_g,
+                ):
+                    out[i] = True
+                else:
+                    rem_indices.append(i)
+            if not rem_indices:
+                return out
+
         edge_tol = max(1e-12 * max(self.scale, 1.0), 1e-11 * eps)
         min_seg_eps = 1e-11 * eps
+        probe_gap = max(2.0 * edge_tol, 1e-7 * eps)
+        r_probe = eff_r - 1.5 * probe_gap
+        use_probe = r_probe > 0.1 * eff_r
+        probe_offsets: Tuple[Tuple[float, float], ...] = tuple(
+            (r_probe * math.cos(k * (math.pi / 8.0)), r_probe * math.sin(k * (math.pi / 8.0)))
+            for k in range(16)
+        ) if use_probe else ()
 
-        for i in range(n):
+        # Vectorized NumPy 16-angle probe reject skips Python list cache & fallback entirely for clear silhouettes.
+        did_vec_probe = False
+        if use_probe:
+            rem_arr = np.arange(n, dtype=np.int64) if rem_indices is None else np.asarray(rem_indices, dtype=np.int64)
+            if rem_arr.size >= 16:
+                did_vec_probe = True
+                keep_m = self._vectorized_disk_probe_reject(
+                    rem_arr, pu_arr, pv_arr, pz_arr, pad, probe_offsets, probe_gap, eps, tol_z
+                )
+                rem_indices = rem_arr[keep_m].tolist()
+                if not rem_indices:
+                    return out
+
+        check_py_probe = use_probe and not did_vec_probe
+        tu_l, tv_l, tz_l, bu0_l, bu1_l, bv0_l, bv1_l, zmax_l, _, _, _, _, _ = self._ensure_py_cache()
+        query_box_z = self.grid.query_box_above_z
+        iter_idx = range(n) if rem_indices is None else rem_indices
+        neg_probe_gap = -probe_gap
+        all_probe_bits = (1 << 16) - 1
+
+        for i in iter_idx:
             px = pu[i]
             py = pv[i]
             z_thr = pz[i] + eps
             z_req = z_thr + tol_z
+            z_req_safe = z_req + z_safe_pad
             cands = query_box_z(px - pad, px + pad, py - pad, py + pad, z_req, zmax_l)
             if not cands:
                 continue
 
-            # Collect clipped CCW convex shadow polygons S_k = proj(T_j) ∩ {z_j >= pz + eps}
-            # intersecting the disk AABB, with precomputed edge inward unit normals and c_dot.
-            polys_data: List[Tuple[float, List[Tuple[float, float, float, float, float, float, float, float]]]] = []
+            # Pass 1: collect raw shadow polygons + run secondary-sheet halfedge proof (+ optional 16-angle probe reject).
+            px_lo = px - pad
+            px_hi = px + pad
+            py_lo = py - pad
+            py_hi = py + pad
+            raw_polys: List[Tuple[Sequence[Tuple[float, float]], float, float, float, float]] = []
             u_lo = float("inf")
             u_hi = float("-inf")
             v_lo = float("inf")
             v_hi = float("-inf")
-            center_in = False
-            single_full = False
+            probe_mask = all_probe_bits
+            probes_xy: Optional[List[Tuple[float, float]]] = (
+                [(px + ox, py + oy) for ox, oy in probe_offsets] if check_py_probe else None
+            )
+            bad_sheet: Optional[set] = None
+            first_failed = ff_l[i] if ff_l is not None else -1
+            he_tries = 0
+            proven_true = False
+            center_in_raw = False
+            neg_tol_pt = -tol_pt
 
             for j in cands:
                 if zmax_l[j] <= z_req:
                     continue
-                if bu1_l[j] < px - pad or bu0_l[j] > px + pad or bv1_l[j] < py - pad or bv0_l[j] > py + pad:
+                bx0 = bu0_l[j]
+                if bx0 > px_hi:
+                    continue
+                bx1 = bu1_l[j]
+                if bx1 < px_lo:
+                    continue
+                by0 = bv0_l[j]
+                if by0 > py_hi:
+                    continue
+                by1 = bv1_l[j]
+                if by1 < py_lo:
                     continue
                 tz_j = tz_l[j]
                 d0 = tz_j[0] - z_thr
@@ -1383,23 +2246,148 @@ class _ShadowMesh2D:
                 d2 = tz_j[2] - z_thr
                 tu_j = tu_l[j]
                 tv_j = tv_l[j]
-                poly = _clip_tri_linear_ge_zero(
-                    (tu_j[0], tv_j[0]),
-                    (tu_j[1], tv_j[1]),
-                    (tu_j[2], tv_j[2]),
-                    d0,
-                    d1,
-                    d2,
-                    tol_z,
-                )
-                if poly is None:
-                    continue
-                bx0, bx1, by0, by1 = _poly2d_bbox(poly)
-                if bx1 < px - pad or bx0 > px + pad or by1 < py - pad or by0 > py + pad:
-                    continue
+                if d0 >= -tol_z and d1 >= -tol_z and d2 >= -tol_z:
+                    if d0 <= tol_z and d1 <= tol_z and d2 <= tol_z:
+                        continue
+                    unclipped = True
+                    u0, u1, u2 = tu_j
+                    v0, v1, v2 = tv_j
+                    # Fast secondary-sheet manifold proof (rescues multi-layer points where first_face hit a front fold).
+                    if (
+                        he_tries < 4
+                        and j != first_failed
+                        and tz_j[0] > z_req_safe
+                        and tz_j[1] > z_req_safe
+                        and tz_j[2] > z_req_safe
+                        and (bad_sheet is None or j not in bad_sheet)
+                        and (u1 - u0) * (py - v0) - (v1 - v0) * (px - u0) >= 0.0
+                        and (u2 - u1) * (py - v1) - (v2 - v1) * (px - u1) >= 0.0
+                        and (u0 - u2) * (py - v2) - (v0 - v2) * (px - u2) >= 0.0
+                    ):
+                        if bad_sheet is None:
+                            bad_sheet = set()
+                        he_tries += 1
+                        if he_fn(
+                            px, py, z_req_safe, r_check2, j,
+                            tu_g, tv_g, tz_g, det_g, twin_g, out_seen=bad_sheet,
+                        ):
+                            proven_true = True
+                            break
+                    poly: Sequence[Tuple[float, float]] = ((u0, v0), (u1, v1), (u2, v2))
+                else:
+                    unclipped = False
+                    poly_opt = _clip_tri_linear_ge_zero(
+                        (tu_j[0], tv_j[0]),
+                        (tu_j[1], tv_j[1]),
+                        (tu_j[2], tv_j[2]),
+                        d0,
+                        d1,
+                        d2,
+                        tol_z,
+                    )
+                    if poly_opt is None:
+                        continue
+                    poly = poly_opt
+                    bx0, bx1, by0, by1 = _poly2d_bbox(poly)
+                    if bx1 < px_lo or bx0 > px_hi or by1 < py_lo or by0 > py_hi:
+                        continue
+
+                if bx0 < u_lo:
+                    u_lo = bx0
+                if bx1 > u_hi:
+                    u_hi = bx1
+                if by0 < v_lo:
+                    v_lo = by0
+                if by1 > v_hi:
+                    v_hi = by1
+                raw_polys.append((poly, bx0, bx1, by0, by1))
+
+                if probes_xy is not None and probe_mask:
+                    if unclipped:
+                        e0x, e0y = u1 - u0, v1 - v0
+                        e1x, e1y = u2 - u1, v2 - v1
+                        e2x, e2y = u0 - u2, v0 - v2
+                        l0 = abs(e0x) + abs(e0y)
+                        l1 = abs(e1x) + abs(e1y)
+                        l2 = abs(e2x) + abs(e2y)
+                        t0p = neg_probe_gap * l0 if l0 > 1e-14 else -1e30
+                        t1p = neg_probe_gap * l1 if l1 > 1e-14 else -1e30
+                        t2p = neg_probe_gap * l2 if l2 > 1e-14 else -1e30
+                        if not center_in_raw and l0 > 1e-14 and l1 > 1e-14 and l2 > 1e-14:
+                            if (
+                                e0x * (py - v0) - e0y * (px - u0) >= neg_tol_pt * l0
+                                and e1x * (py - v1) - e1y * (px - u1) >= neg_tol_pt * l1
+                                and e2x * (py - v2) - e2y * (px - u2) >= neg_tol_pt * l2
+                            ):
+                                center_in_raw = True
+                        pm = probe_mask
+                        while pm:
+                            lsb = pm & -pm
+                            bit_i = lsb.bit_length() - 1
+                            pm ^= lsb
+                            qx, qy = probes_xy[bit_i]
+                            if (
+                                bx0 <= qx + probe_gap
+                                and qx <= bx1 + probe_gap
+                                and by0 <= qy + probe_gap
+                                and qy <= by1 + probe_gap
+                                and e0x * (qy - v0) - e0y * (qx - u0) >= t0p
+                                and e1x * (qy - v1) - e1y * (qx - u1) >= t1p
+                                and e2x * (qy - v2) - e2y * (qx - u2) >= t2p
+                            ):
+                                probe_mask ^= lsb
+                    else:
+                        mp = len(poly)
+                        pm = probe_mask
+                        while pm:
+                            lsb = pm & -pm
+                            bit_i = lsb.bit_length() - 1
+                            pm ^= lsb
+                            qx, qy = probes_xy[bit_i]
+                            if not (
+                                bx0 <= qx + probe_gap
+                                and qx <= bx1 + probe_gap
+                                and by0 <= qy + probe_gap
+                                and qy <= by1 + probe_gap
+                            ):
+                                continue
+                            ok_q = True
+                            for k in range(mp):
+                                ax, ay = poly[k]
+                                bx, by = poly[(k + 1) % mp]
+                                ex, ey = bx - ax, by - ay
+                                el1 = abs(ex) + abs(ey)
+                                if el1 > 1e-14 and ex * (qy - ay) - ey * (qx - ax) < neg_probe_gap * el1:
+                                    ok_q = False
+                                    break
+                            if ok_q:
+                                probe_mask ^= lsb
+
+            if proven_true:
+                out[i] = True
+                continue
+            if not raw_polys:
+                continue
+            if check_py_probe and probe_mask:
+                continue
+            if u_lo > px - eff_r or u_hi < px + eff_r or v_lo > py - eff_r or v_hi < py + eff_r:
+                continue
+
+            # Pass 2 (rare residual polygons passing all 16 probes): exact edge-coverage check.
+            polys_data: List[Tuple[float, List[Tuple[float, float, float, float, float, float, float, float]]]] = []
+            u_lo = float("inf")
+            u_hi = float("-inf")
+            v_lo = float("inf")
+            v_hi = float("-inf")
+            center_in = False
+            single_full = False
+            neg_eff_r = -eff_r
+
+            for poly, bx0, bx1, by0, by1 in raw_polys:
                 m = len(poly)
                 edges_k: List[Tuple[float, float, float, float, float, float, float, float]] = []
                 min_inward = float("inf")
+                outside_disk = False
                 for k in range(m):
                     ax, ay = poly[k]
                     bx, by = poly[(k + 1) % m]
@@ -1416,12 +2404,13 @@ class _ShadowMesh2D:
                     iny = tx
                     c_dot = ax * inx + ay * iny
                     sd = px * inx + py * iny - c_dot
+                    if sd <= neg_eff_r:
+                        outside_disk = True
+                        break
                     if sd < min_inward:
                         min_inward = sd
                     edges_k.append((ax, ay, tx, ty, elen, inx, iny, c_dot))
-                if len(edges_k) < 3:
-                    continue
-                if min_inward <= -eff_r:
+                if outside_disk or len(edges_k) < 3:
                     continue
                 if min_inward >= eff_r:
                     single_full = True
@@ -1571,10 +2560,11 @@ class _Occluder:
     def occluded(self, P: np.ndarray) -> np.ndarray:
         """Undercut = toàn bộ đĩa tròn bán kính eps quanh P (vuông góc r) đều bị che ở cao độ > eps."""
         P = np.asarray(P, dtype=np.float64)
-        res = self._hit(P)
+        hit_faces = np.full(len(P), -1, dtype=np.int64)
+        res = self._shadow.point_hit(P, out_faces=hit_faces)
         idx = np.nonzero(res)[0]
         if idx.size:
-            res[idx] = self._shadow.disk_covered(P[idx])
+            res[idx] = self._shadow.disk_covered(P[idx], first_faces=hit_faces[idx])
         return res
 
 
@@ -1674,6 +2664,18 @@ class _NativeBvhOccluder(_Occluder):
         # and misses) go through the exact projected query before disk_covered.
         return self._shadow.point_hit(P, first_faces=first)
 
+    def occluded(self, P: np.ndarray) -> np.ndarray:
+        P = np.asarray(P, dtype=np.float64)
+        if self.locator is None:
+            return super().occluded(P)
+        first = self.locator.first_faces(P - self.origin, self.r, self.eps)
+        hit_faces = np.full(len(P), -1, dtype=np.int64)
+        res = self._shadow.point_hit(P, first_faces=first, out_faces=hit_faces)
+        idx = np.nonzero(res)[0]
+        if idx.size:
+            res[idx] = self._shadow.disk_covered(P[idx], first_faces=hit_faces[idx])
+        return res
+
 
 class _VtkLocator:
     """``vtkStaticCellLocator`` trên lưới (dựng MỘT lần, dùng lại cho mọi hướng/bước)."""
@@ -1719,12 +2721,14 @@ class _VtkOccluder:
         self.u, self.v = _frame(r)
         self._roi_points = roi_points
         self._shadow: Optional[_ShadowMesh2D] = None
+        self._fid_to_occ: Optional[np.ndarray] = None
 
-    def _hit(self, P: np.ndarray) -> np.ndarray:
+    def _hit_with_faces(self, P: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
         loc = self.vloc.loc
         r, eps, L = self.r, self.eps, self.vloc.diag
         n = len(P)
         out = np.zeros(n, bool)
+        hit_cids = np.full(n, -1, dtype=np.int64)
         pc_base = P - self.vloc.origin
         z_start = max(0.0, eps - 1e-9)
         p1 = (pc_base + z_start * r).tolist()
@@ -1738,18 +2742,30 @@ class _VtkOccluder:
         for i in range(n):
             if isect(p1[i], p2[i], tol, t, x, pc, sub, cid):
                 out[i] = True
-        return out
+                hit_cids[i] = int(cid.get())
+        return out, hit_cids
+
+    def _hit(self, P: np.ndarray) -> np.ndarray:
+        return self._hit_with_faces(P)[0]
 
     def occluded(self, P: np.ndarray) -> np.ndarray:
         P = np.asarray(P, dtype=np.float64)
-        res = self._hit(P)
+        res, hit_cids = self._hit_with_faces(P)
         idx = np.nonzero(res)[0]
         if idx.size:
             if self._shadow is None:
                 self._shadow = _ShadowMesh2D(
                     self.vloc.V, self.vloc.F, self.r, self.eps, roi_points=self._roi_points
                 )
-            res[idx] = self._shadow.disk_covered(P[idx])
+                fid_to_occ = np.full(len(self.vloc.F), -1, dtype=np.int64)
+                fid_to_occ[self._shadow.occ_fids] = np.arange(self._shadow.K, dtype=np.int64)
+                self._fid_to_occ = fid_to_occ
+            c_sub = hit_cids[idx]
+            occ_sub = np.full(len(idx), -1, dtype=np.int64)
+            valid_c = (c_sub >= 0) & (c_sub < len(self._fid_to_occ))
+            if np.any(valid_c):
+                occ_sub[valid_c] = self._fid_to_occ[c_sub[valid_c]]
+            res[idx] = self._shadow.disk_covered(P[idx], first_faces=occ_sub)
         return res
 
 
@@ -2156,8 +3172,8 @@ def _mask(V, F, region_faces, footprint) -> np.ndarray:
     return m
 
 
-def _decompose_simple_poly_to_convex(poly_arr: np.ndarray) -> List[List[Tuple[float, float]]]:
-    """Decompose any simple 2D polygon (convex or concave) into pairwise-disjoint CCW convex pieces."""
+def _clean_simple_poly_2d(poly_arr: np.ndarray) -> List[Tuple[float, float]]:
+    """Deduplicate, orient CCW, and strip collinear vertices from a simple 2D polygon."""
     raw = [(float(p[0]), float(p[1])) for p in poly_arr]
     xs = [p[0] for p in raw]
     ys = [p[1] for p in raw]
@@ -2201,11 +3217,20 @@ def _decompose_simple_poly_to_convex(poly_arr: np.ndarray) -> List[List[Tuple[fl
             nxt.append(b)
         pts = nxt
 
+    if len(pts) < 3 or _poly2d_area(pts) <= 0.0:
+        return []
+    return pts
+
+
+def _decompose_simple_poly_to_convex(poly_arr: np.ndarray) -> List[List[Tuple[float, float]]]:
+    """Decompose any simple 2D polygon (convex or concave) into pairwise-disjoint CCW convex pieces."""
+    pts = _clean_simple_poly_2d(poly_arr)
     n = len(pts)
     if n < 3:
         return []
-    if _poly2d_area(pts) <= 0.0:
-        return []
+    xs = [p[0] for p in pts]
+    ys = [p[1] for p in pts]
+    span = max(max(xs) - min(xs), max(ys) - min(ys), 1.0)
 
     # Fast path: already convex -> keep as a single convex polygon.
     is_convex = True
@@ -2393,7 +3418,9 @@ def _clip_region_to_footprint(
     o_fp = np.asarray(footprint.origin_lps, dtype=np.float64)
     w_min = float(footprint.w_min_mm)
     w_max = float(footprint.w_max_mm)
-    pieces = _decompose_simple_poly_to_convex(np.asarray(footprint.polygon_uv_mm, dtype=np.float64))
+    fp_poly_arr = np.asarray(footprint.polygon_uv_mm, dtype=np.float64)
+    outer_poly = _clean_simple_poly_2d(fp_poly_arr)
+    pieces = _decompose_simple_poly_to_convex(fp_poly_arr)
     if not pieces:
         raise InsertionError("footprint polygon_uv_mm rỗng hoặc suy biến")
 
@@ -2487,19 +3514,106 @@ def _clip_region_to_footprint(
     out_items: List[Tuple[int, Optional[List[Tuple[np.ndarray, np.ndarray, np.ndarray]]]]] = []
     fp_query_box = fp_grid.query_box if fp_grid is not None else None
 
+    # Exact vectorized outer-polygon interior certificate: faces strictly inside the simple
+    # outer polygon (and [w_min, w_max]) by > tol_fp skip internal ear-clipping diagonal splits
+    # and the per-piece Python clipper entirely while preserving exact total/undercut area.
+    outer_whole_in = np.zeros(len(cand_fids), dtype=bool)
+    if n_p > 1 and 4 <= len(outer_poly) <= 512:
+        slab_ok = (
+            (area_all[cand_fids] > 0.0)
+            & (fw0[cand_fids] >= w_min - tol_fp)
+            & (fw1[cand_fids] <= w_max + tol_fp)
+        )
+        if np.any(slab_ok):
+            el_pos = np.flatnonzero(slab_ok)
+            f_el = F[cand_fids[el_pos]]
+            u_verts = np.unique(f_el)
+            outer_arr = np.asarray(outer_poly, dtype=np.float64)
+            u_in = _point_in_polygon(Q[u_verts, :2], outer_arr)
+            v_in = np.zeros(len(V), dtype=bool)
+            v_in[u_verts] = u_in
+            tri_in = v_in[f_el[:, 0]] & v_in[f_el[:, 1]] & v_in[f_el[:, 2]]
+            el_pos = el_pos[tri_in]
+            if el_pos.size:
+                ax_e = outer_arr[:, 0]
+                ay_e = outer_arr[:, 1]
+                bx_e = np.roll(ax_e, -1)
+                by_e = np.roll(ay_e, -1)
+                edx = bx_e - ax_e
+                edy = by_e - ay_e
+                elen = np.hypot(edx, edy)
+                ek = elen > 1e-15
+                ax_e, ay_e, bx_e, by_e = ax_e[ek], ay_e[ek], bx_e[ek], by_e[ek]
+                edx, edy, elen = edx[ek], edy[ek], elen[ek]
+                ebx0 = np.minimum(ax_e, bx_e) - tol_fp
+                ebx1 = np.maximum(ax_e, bx_e) + tol_fp
+                eby0 = np.minimum(ay_e, by_e) - tol_fp
+                eby1 = np.maximum(ay_e, by_e) + tol_fp
+                s_tol_e = tol_fp * elen
+                len2_plus = (elen + tol_fp) * elen
+                fu0_all = fu0[cand_fids]
+                fu1_all = fu1[cand_fids]
+                fv0_all = fv0[cand_fids]
+                fv1_all = fv1[cand_fids]
+                qu_all = qu[cand_fids]
+                qv_all = qv[cand_fids]
+                chunk_f = 4096
+                for s0 in range(0, len(el_pos), chunk_f):
+                    sub_pos = el_pos[s0:s0 + chunk_f]
+                    ov = (
+                        (fu1_all[sub_pos, None] >= ebx0[None, :])
+                        & (fu0_all[sub_pos, None] <= ebx1[None, :])
+                        & (fv1_all[sub_pos, None] >= eby0[None, :])
+                        & (fv0_all[sub_pos, None] <= eby1[None, :])
+                    )
+                    blocked = np.zeros(len(sub_pos), dtype=bool)
+                    fi_loc, ei_loc = np.nonzero(ov)
+                    if fi_loc.size:
+                        g_pos = sub_pos[fi_loc]
+                        dx = edx[ei_loc]
+                        dy = edy[ei_loc]
+                        ae_x = ax_e[ei_loc]
+                        ae_y = ay_e[ei_loc]
+                        rx0 = qu_all[g_pos, 0] - ae_x
+                        ry0 = qv_all[g_pos, 0] - ae_y
+                        rx1 = qu_all[g_pos, 1] - ae_x
+                        ry1 = qv_all[g_pos, 1] - ae_y
+                        rx2 = qu_all[g_pos, 2] - ae_x
+                        ry2 = qv_all[g_pos, 2] - ae_y
+                        st = s_tol_e[ei_loc]
+                        lp = len2_plus[ei_loc]
+                        c0 = dx * ry0 - dy * rx0
+                        c1 = dx * ry1 - dy * rx1
+                        c2 = dx * ry2 - dy * rx2
+                        p0 = dx * rx0 + dy * ry0
+                        p1 = dx * rx1 + dy * ry1
+                        p2 = dx * rx2 + dy * ry2
+                        sep = (
+                            ((c0 > st) & (c1 > st) & (c2 > st))
+                            | ((c0 < -st) & (c1 < -st) & (c2 < -st))
+                            | ((p0 < -st) & (p1 < -st) & (p2 < -st))
+                            | ((p0 > lp) & (p1 > lp) & (p2 > lp))
+                        )
+                        if not np.all(sep):
+                            blocked[fi_loc[~sep]] = True
+                    outer_whole_in[sub_pos[~blocked]] = True
+    outer_whole_in_l = outer_whole_in.tolist()
+
     # For concave footprints, many piece boxes overlap even though the
     # triangles are disjoint. Reproduce the first rejecting edge of the
     # scalar clipper in batches, only while earlier edges and the slab
     # have left the three vertices unchanged. Keep the original order.
     possible = None
-    if batch_filter and use_grid and len(cand_fids) * n_p <= 2_000_000:
-        x, y = qu[cand_fids], qv[cand_fids]
+    rem_bf = np.flatnonzero(~outer_whole_in) if (batch_filter and use_grid) else None
+    if rem_bf is not None and rem_bf.size and len(rem_bf) * n_p <= 2_000_000:
+        x, y = qu[cand_fids[rem_bf]], qv[cand_fids[rem_bf]]
         det = ((x[:, 1] - x[:, 0]) * (y[:, 2] - y[:, 0])
                - (x[:, 2] - x[:, 0]) * (y[:, 1] - y[:, 0]))
-        intact = ((fw0[cand_fids] >= w_min - tol_fp) & (fw1[cand_fids] <= w_max + tol_fp)
-                  & (np.abs(det) > _VERTICAL_SIN_TOL * 2.0 * area_all[cand_fids]))
-        keep = ((fu1[cand_fids, None] >= pbx0 - tol_fp) & (fu0[cand_fids, None] <= pbx1 + tol_fp)
-                & (fv1[cand_fids, None] >= pby0 - tol_fp) & (fv0[cand_fids, None] <= pby1 + tol_fp))
+        rf = cand_fids[rem_bf]
+        intact = ((fw0[rf] >= w_min - tol_fp) & (fw1[rf] <= w_max + tol_fp)
+                  & (np.abs(det) > _VERTICAL_SIN_TOL * 2.0 * area_all[rf]))
+        keep = ((fu1[rf, None] >= pbx0 - tol_fp) & (fu0[rf, None] <= pbx1 + tol_fp)
+                & (fv1[rf, None] >= pby0 - tol_fp) & (fv0[rf, None] <= pby1 + tol_fp))
         for pk, edges in enumerate(piece_clip_edges):
             idx = np.flatnonzero(keep[:, pk] & intact)
             if not idx.size:
@@ -2514,13 +3628,20 @@ def _clip_region_to_footprint(
                 reject = same & (dist < -tol_fp).all(axis=1) & (sd < -tol_fp).all(axis=1)
                 keep[idx[reject], pk] = False
                 same &= (dist >= -tol_fp).all(axis=1)
-        possible = keep.tolist()
+        possible_map = {}
+        keep_l = keep.tolist()
+        for ci_val, row_k in zip(rem_bf.tolist(), keep_l):
+            possible_map[ci_val] = row_k
+        possible = possible_map
 
     for ci in range(len(cand_fids_l)):
         area_i = area_c[ci]
         if area_i <= 0.0:
             continue
         fi = cand_fids_l[ci]
+        if outer_whole_in_l[ci]:
+            out_items.append((fi, None))
+            continue
         qu_f = qu_c[ci]
         qv_f = qv_c[ci]
         qw_f = qw_c[ci]
@@ -3079,10 +4200,56 @@ def _face_undercut_area(
                             full_cov[f_si[all_in]] = True
 
                 rem_s = ~full_cov[si_p]
-                if np.any(rem_s):
-                    surv_si_parts.append(si_p[rem_s])
-                    surv_oj_parts.append(oj_p[rem_s])
+                if not np.any(rem_s):
+                    return
+                si_p = si_p[rem_s]
+                oj_p = oj_p[rem_s]
+                jtu = jtu[rem_s]
+                jtv = jtv[rem_s]
 
+                # Exact conservative 2D triangle-triangle SAT (L1 edge-length bound avoids hypot).
+                su0_p, sv0_p = u0[si_p], v0[si_p]
+                su1_p, sv1_p = u1[si_p], v1[si_p]
+                su2_p, sv2_p = u2[si_p], v2[si_p]
+                ju0, ju1, ju2 = jtu[:, 0], jtu[:, 1], jtu[:, 2]
+                jv0, jv1, jv2 = jtv[:, 0], jtv[:, 1], jtv[:, 2]
+                sat_scale = -2.0 * tol_2d
+                disjoint = np.zeros(len(si_p), dtype=bool)
+                for eax, eay, ebx, eby in (
+                    (su0_p, sv0_p, su1_p, sv1_p),
+                    (su1_p, sv1_p, su2_p, sv2_p),
+                    (su2_p, sv2_p, su0_p, sv0_p),
+                ):
+                    eu = ebx - eax
+                    ev = eby - eay
+                    thr = sat_scale * (np.abs(eu) + np.abs(ev))
+                    disjoint |= (
+                        (eu * (jv0 - eay) - ev * (ju0 - eax) < thr)
+                        & (eu * (jv1 - eay) - ev * (ju1 - eax) < thr)
+                        & (eu * (jv2 - eay) - ev * (ju2 - eax) < thr)
+                    )
+                for eax, eay, ebx, eby in (
+                    (ju0, jv0, ju1, jv1),
+                    (ju1, jv1, ju2, jv2),
+                    (ju2, jv2, ju0, jv0),
+                ):
+                    eu = ebx - eax
+                    ev = eby - eay
+                    thr = sat_scale * (np.abs(eu) + np.abs(ev))
+                    disjoint |= (
+                        (eu * (sv0_p - eay) - ev * (su0_p - eax) < thr)
+                        & (eu * (sv1_p - eay) - ev * (su1_p - eax) < thr)
+                        & (eu * (sv2_p - eay) - ev * (su2_p - eax) < thr)
+                    )
+                if np.any(disjoint):
+                    keep_sat = ~disjoint
+                    si_p = si_p[keep_sat]
+                    oj_p = oj_p[keep_sat]
+                if si_p.size:
+                    surv_si_parts.append(si_p)
+                    surv_oj_parts.append(oj_p)
+
+            first_occ_seed: Optional[np.ndarray] = None
             if used == "native_bvh":
                 # Seed the existing exact full-coverage proof with one candidate
                 # per centroid. A miss cannot rule out a partly covered triangle.
@@ -3095,90 +4262,133 @@ def _face_undercut_area(
                     first = _locator.first_faces(centers, r, eps)
                     hit = first >= 0
                     first[hit] = fid_to_occ[first[hit]]
+                first_occ_seed = first
                 hit_idx = np.flatnonzero(first >= 0)
                 _eval_nv_pairs(hit_idx, first[hit_idx])
+                rem_he = np.flatnonzero((~full_cov) & (first >= 0))
+                if rem_he.size:
+                    tu_g, tv_g, tz_g, det_g, twin_g = sh._ensure_halfedge()
+                    he_tri = sh._halfedge_tri_covered_one
+                    tol_tri_he = 2.0 * tol_2d
+                    u0_l, v0_l = u0.tolist(), v0.tolist()
+                    u1_l, v1_l = u1.tolist(), v1.tolist()
+                    u2_l, v2_l = u2.tolist(), v2.tolist()
+                    ai_l, bi_l, ci_l = ai_arr.tolist(), bi_arr.tolist(), ci_arr.tolist()
+                    oi_l = nv_oi.tolist()
+                    ff_l = first.tolist()
+                    for si_h in rem_he.tolist():
+                        if he_tri(
+                            u0_l[si_h], v0_l[si_h], u1_l[si_h], v1_l[si_h], u2_l[si_h], v2_l[si_h],
+                            ai_l[si_h], bi_l[si_h], ci_l[si_h] + eps, tol_z, tol_tri_he,
+                            oi_l[si_h], ff_l[si_h], tu_g, tv_g, tz_g, det_g, twin_g,
+                        ):
+                            full_cov[si_h] = True
+
+            def _run_grid_nv(gg: _Grid2D) -> None:
+                if gg.cell_items.size == 0:
+                    return
+                gnx, gny = gg.nx, gg.ny
+                ggx0, ggy0, ginv_cx, ginv_cy = gg.gx0, gg.gy0, gg.inv_cx, gg.inv_cy
+                gfx0 = np.floor((tu0_b - tol_2d - ggx0) * ginv_cx)
+                gfx1 = np.floor((tu1_b + tol_2d - ggx0) * ginv_cx)
+                gfy0 = np.floor((tv0_b - tol_2d - ggy0) * ginv_cy)
+                gfy1 = np.floor((tv1_b + tol_2d - ggy0) * ginv_cy)
+                gin_grid = (gfx1 >= 0.0) & (gfx0 < float(gnx)) & (gfy1 >= 0.0) & (gfy0 < float(gny))
+                gix0 = np.clip(gfx0, 0.0, float(gnx - 1)).astype(np.int64)
+                gix1 = np.clip(gfx1, 0.0, float(gnx - 1)).astype(np.int64)
+                giy0 = np.clip(gfy0, 0.0, float(gny - 1)).astype(np.int64)
+                giy1 = np.clip(gfy1, 0.0, float(gny - 1)).astype(np.int64)
+                gc_counts = (gix1 - gix0 + 1) * (giy1 - giy0 + 1)
+
+                sc_parts_s: List[np.ndarray] = []
+                sc_parts_c: List[np.ndarray] = []
+
+                single_s = gin_grid & (gc_counts == 1) & ~full_cov
+                if np.any(single_s):
+                    s_idx = np.nonzero(single_s)[0]
+                    s_cid = giy0[s_idx] * gnx + gix0[s_idx]
+                    act = gg.cell_zmax[s_cid] > z_req_arr[s_idx]
+                    if np.any(act):
+                        sc_parts_s.append(s_idx[act])
+                        sc_parts_c.append(s_cid[act])
+
+                multi_s = gin_grid & (gc_counts > 1) & (gc_counts <= 64) & ~full_cov
+                if np.any(multi_s):
+                    m_idx = np.nonzero(multi_s)[0]
+                    ix0_m = gix0[m_idx]
+                    w_m = gix1[m_idx] - ix0_m + 1
+                    iy0_m = giy0[m_idx]
+                    h_m = giy1[m_idx] - iy0_m + 1
+                    row_total = int(h_m.sum())
+                    row_starts = np.cumsum(h_m) - h_m
+                    row_rep = np.repeat(np.arange(len(m_idx), dtype=np.int64), h_m)
+                    cy_rows = iy0_m[row_rep] + (np.arange(row_total, dtype=np.int64) - np.repeat(row_starts, h_m))
+                    w_rows = w_m[row_rep]
+                    ix0_rows = ix0_m[row_rep]
+                    si_rows = m_idx[row_rep]
+                    pair_total = int(w_rows.sum())
+                    col_starts = np.cumsum(w_rows) - w_rows
+                    p_rep = np.repeat(np.arange(row_total, dtype=np.int64), w_rows)
+                    cx_all = ix0_rows[p_rep] + (np.arange(pair_total, dtype=np.int64) - np.repeat(col_starts, w_rows))
+                    mc_cid = cy_rows[p_rep] * gnx + cx_all
+                    mc_si = si_rows[p_rep]
+                    act = gg.cell_zmax[mc_cid] > z_req_arr[mc_si]
+                    if np.any(act):
+                        sc_parts_s.append(mc_si[act])
+                        sc_parts_c.append(mc_cid[act])
+
+                if sc_parts_s:
+                    all_si = sc_parts_s[0] if len(sc_parts_s) == 1 else np.concatenate(sc_parts_s)
+                    all_cid = sc_parts_c[0] if len(sc_parts_c) == 1 else np.concatenate(sc_parts_c)
+                    starts = gg.cell_offsets[all_cid]
+                    lens = gg.cell_offsets[all_cid + 1] - starts
+                    pos_l = lens > 0
+                    if np.any(pos_l):
+                        all_si = all_si[pos_l]
+                        starts = starts[pos_l]
+                        lens = lens[pos_l]
+                        chunk_max_pairs = 1_500_000
+                        cur = 0
+                        nt = len(all_si)
+                        while cur < nt:
+                            acc = 0
+                            end = cur
+                            while end < nt and (acc == 0 or acc + int(lens[end]) <= chunk_max_pairs):
+                                acc += int(lens[end])
+                                end += 1
+                            sub_si = all_si[cur:end]
+                            sub_st = starts[cur:end]
+                            sub_ln = lens[cur:end]
+                            base_off = np.cumsum(sub_ln) - sub_ln
+                            rep = np.repeat(np.arange(len(sub_si), dtype=np.int64), sub_ln)
+                            item_pos = sub_st[rep] + (np.arange(acc, dtype=np.int64) - np.repeat(base_off, sub_ln))
+                            _eval_nv_pairs(sub_si[rep], gg.cell_items[item_pos])
+                            cur = end
+
+                huge_s = gin_grid & (gc_counts > 64) & (~full_cov)
+                if np.any(huge_s):
+                    zmax_l = sh._ensure_py_cache()[7]
+                    for si_h in np.nonzero(huge_s)[0].tolist():
+                        cands_h = gg.query_box_above_z(
+                            float(tu0_b[si_h]) - tol_2d,
+                            float(tu1_b[si_h]) + tol_2d,
+                            float(tv0_b[si_h]) - tol_2d,
+                            float(tv1_b[si_h]) + tol_2d,
+                            float(z_req_arr[si_h]),
+                            zmax_l,
+                        )
+                        if cands_h:
+                            oj_h = np.asarray(cands_h, dtype=np.int64)
+                            si_arr_h = np.full(len(oj_h), si_h, dtype=np.int64)
+                            _eval_nv_pairs(si_arr_h, oj_h)
 
             g = sh.grid
-            nx, ny = g.nx, g.ny
-            gx0, gy0, inv_cx, inv_cy = g.gx0, g.gy0, g.inv_cx, g.inv_cy
-            fx0 = np.floor((tu0_b - tol_2d - gx0) * inv_cx)
-            fx1 = np.floor((tu1_b + tol_2d - gx0) * inv_cx)
-            fy0 = np.floor((tv0_b - tol_2d - gy0) * inv_cy)
-            fy1 = np.floor((tv1_b + tol_2d - gy0) * inv_cy)
-            in_grid = (fx1 >= 0.0) & (fx0 < float(nx)) & (fy1 >= 0.0) & (fy0 < float(ny))
-            ix0 = np.clip(fx0, 0.0, float(nx - 1)).astype(np.int64)
-            ix1 = np.clip(fx1, 0.0, float(nx - 1)).astype(np.int64)
-            iy0 = np.clip(fy0, 0.0, float(ny - 1)).astype(np.int64)
-            iy1 = np.clip(fy1, 0.0, float(ny - 1)).astype(np.int64)
-            c_counts = (ix1 - ix0 + 1) * (iy1 - iy0 + 1)
+            _run_grid_nv(g)
+            if g._large_subgrid is not None:
+                _run_grid_nv(g._large_subgrid)
 
-            sc_parts_s: List[np.ndarray] = []
-            sc_parts_c: List[np.ndarray] = []
-
-            single_s = in_grid & (c_counts == 1) & ~full_cov
-            if np.any(single_s):
-                s_idx = np.nonzero(single_s)[0]
-                s_cid = iy0[s_idx] * nx + ix0[s_idx]
-                act = g.cell_zmax[s_cid] > z_req_arr[s_idx]
-                if np.any(act):
-                    sc_parts_s.append(s_idx[act])
-                    sc_parts_c.append(s_cid[act])
-
-            multi_s = in_grid & (c_counts > 1) & (c_counts <= 64) & ~full_cov
-            if np.any(multi_s):
-                m_idx = np.nonzero(multi_s)[0]
-                ix0_m = ix0[m_idx]
-                w_m = ix1[m_idx] - ix0_m + 1
-                iy0_m = iy0[m_idx]
-                h_m = iy1[m_idx] - iy0_m + 1
-                row_total = int(h_m.sum())
-                row_starts = np.cumsum(h_m) - h_m
-                row_rep = np.repeat(np.arange(len(m_idx), dtype=np.int64), h_m)
-                cy_rows = iy0_m[row_rep] + (np.arange(row_total, dtype=np.int64) - np.repeat(row_starts, h_m))
-                w_rows = w_m[row_rep]
-                ix0_rows = ix0_m[row_rep]
-                si_rows = m_idx[row_rep]
-                pair_total = int(w_rows.sum())
-                col_starts = np.cumsum(w_rows) - w_rows
-                p_rep = np.repeat(np.arange(row_total, dtype=np.int64), w_rows)
-                cx_all = ix0_rows[p_rep] + (np.arange(pair_total, dtype=np.int64) - np.repeat(col_starts, w_rows))
-                mc_cid = cy_rows[p_rep] * nx + cx_all
-                mc_si = si_rows[p_rep]
-                act = g.cell_zmax[mc_cid] > z_req_arr[mc_si]
-                if np.any(act):
-                    sc_parts_s.append(mc_si[act])
-                    sc_parts_c.append(mc_cid[act])
-
-            if sc_parts_s:
-                all_si = sc_parts_s[0] if len(sc_parts_s) == 1 else np.concatenate(sc_parts_s)
-                all_cid = sc_parts_c[0] if len(sc_parts_c) == 1 else np.concatenate(sc_parts_c)
-                starts = g.cell_offsets[all_cid]
-                lens = g.cell_offsets[all_cid + 1] - starts
-                pos_l = lens > 0
-                if np.any(pos_l):
-                    all_si = all_si[pos_l]
-                    starts = starts[pos_l]
-                    lens = lens[pos_l]
-                    chunk_max_pairs = 1_500_000
-                    cur = 0
-                    nt = len(all_si)
-                    while cur < nt:
-                        acc = 0
-                        end = cur
-                        while end < nt and (acc == 0 or acc + int(lens[end]) <= chunk_max_pairs):
-                            acc += int(lens[end])
-                            end += 1
-                        sub_si = all_si[cur:end]
-                        sub_st = starts[cur:end]
-                        sub_ln = lens[cur:end]
-                        base_off = np.cumsum(sub_ln) - sub_ln
-                        rep = np.repeat(np.arange(len(sub_si), dtype=np.int64), sub_ln)
-                        item_pos = sub_st[rep] + (np.arange(acc, dtype=np.int64) - np.repeat(base_off, sub_ln))
-                        _eval_nv_pairs(sub_si[rep], g.cell_items[item_pos])
-                        cur = end
-
-            if g.large_arr.size:
-                lg = g.large_arr
+            if g._huge_arr.size:
+                lg = g._huge_arr
                 lg_zmax0 = float(occ_zmax[lg[0]])
                 rem_s = np.nonzero((~full_cov) & (z_req_arr < lg_zmax0))[0]
                 if rem_s.size:
@@ -3188,23 +4398,6 @@ def _face_undercut_area(
                         sub = sub[~full_cov[sub]]
                         if sub.size:
                             _eval_nv_pairs(np.repeat(sub, len(lg)), np.tile(lg, len(sub)))
-
-            huge_s = in_grid & (c_counts > 64) & (~full_cov)
-            if np.any(huge_s):
-                zmax_l = sh._ensure_py_cache()[7]
-                for si_h in np.nonzero(huge_s)[0].tolist():
-                    cands_h = g.query_box_above_z(
-                        float(tu0_b[si_h]) - tol_2d,
-                        float(tu1_b[si_h]) + tol_2d,
-                        float(tv0_b[si_h]) - tol_2d,
-                        float(tv1_b[si_h]) + tol_2d,
-                        float(z_req_arr[si_h]),
-                        zmax_l,
-                    )
-                    if cands_h:
-                        oj_h = np.asarray(cands_h, dtype=np.int64)
-                        si_arr_h = np.full(len(oj_h), si_h, dtype=np.int64)
-                        _eval_nv_pairs(si_arr_h, oj_h)
 
             if np.any(full_cov):
                 face_uas.extend(nv_area[full_cov].tolist())
@@ -3233,11 +4426,15 @@ def _face_undercut_area(
                     s_si_l = s_si.tolist()
                     s_oj_l = s_oj.tolist()
 
+                    tu_g, tv_g, tz_g, det_g, twin_g = sh._ensure_halfedge()
+                    he_tri = sh._halfedge_tri_covered_one
+                    tol_tri_he = 2.0 * tol_2d
                     tu_l, tv_l, tz_l, _, _, _, _, _, _, _, _, occ_up_l, _ = sh._ensure_py_cache()
                     u0_l, v0_l = u0.tolist(), v0.tolist()
                     u1_l, v1_l = u1.tolist(), v1.tolist()
                     u2_l, v2_l = u2.tolist(), v2.tolist()
                     ai_l, bi_l, ci_l = ai_arr.tolist(), bi_arr.tolist(), ci_arr.tolist()
+                    oi_l = nv_oi.tolist()
                     area2_l = area2_arr.tolist()
                     nv_area_l = nv_area.tolist()
 
@@ -3246,15 +4443,59 @@ def _face_undercut_area(
                         u0_i, v0_i = u0_l[si_v], v0_l[si_v]
                         u1_i, v1_i = u1_l[si_v], v1_l[si_v]
                         u2_i, v2_i = u2_l[si_v], v2_l[si_v]
+                        ai = ai_l[si_v]
+                        bi = bi_l[si_v]
+                        ci_eps = ci_l[si_v] + eps
+                        # Try distinct secondary manifold sheets (handles front-fold first hits & non-BVH backends).
+                        he_ok = False
+                        oi_v = oi_l[si_v]
+                        ff_v = int(first_occ_seed[si_v]) if first_occ_seed is not None else -1
+                        bad_sheet_tri: Optional[set] = None
+                        he_tries = 0
+                        mx_i = (u0_i + u1_i + u2_i) / 3.0
+                        my_i = (v0_i + v1_i + v2_i) / 3.0
+                        for pos_t in range(gs, ge):
+                            jt = s_oj_l[pos_t]
+                            if jt == ff_v or jt == oi_v:
+                                continue
+                            if bad_sheet_tri is not None and jt in bad_sheet_tri:
+                                continue
+                            jt3 = jt * 3
+                            x0t, x1t, x2t = tu_g[jt3], tu_g[jt3 + 1], tu_g[jt3 + 2]
+                            y0t, y1t, y2t = tv_g[jt3], tv_g[jt3 + 1], tv_g[jt3 + 2]
+                            if (
+                                (x1t - x0t) * (my_i - y0t) - (y1t - y0t) * (mx_i - x0t) < 0.0
+                                or (x2t - x1t) * (my_i - y1t) - (y2t - y1t) * (mx_i - x1t) < 0.0
+                                or (x0t - x2t) * (my_i - y2t) - (y0t - y2t) * (mx_i - x2t) < 0.0
+                            ):
+                                continue
+                            if (
+                                tz_g[jt3] - (ai * x0t + bi * y0t) - ci_eps <= tol_z
+                                or tz_g[jt3 + 1] - (ai * x1t + bi * y1t) - ci_eps <= tol_z
+                                or tz_g[jt3 + 2] - (ai * x2t + bi * y2t) - ci_eps <= tol_z
+                            ):
+                                continue
+                            if bad_sheet_tri is None:
+                                bad_sheet_tri = set()
+                            he_tries += 1
+                            if he_tri(
+                                u0_i, v0_i, u1_i, v1_i, u2_i, v2_i,
+                                ai, bi, ci_eps, tol_z, tol_tri_he,
+                                oi_v, jt, tu_g, tv_g, tz_g, det_g, twin_g, out_seen=bad_sheet_tri,
+                            ):
+                                he_ok = True
+                                break
+                            if he_tries >= 4:
+                                break
+                        if he_ok:
+                            face_uas.append(nv_area_l[si_v])
+                            continue
                         tu0_i = min(u0_i, u1_i, u2_i) - tol_2d
                         tu1_i = max(u0_i, u1_i, u2_i) + tol_2d
                         tv0_i = min(v0_i, v1_i, v2_i) - tol_2d
                         tv1_i = max(v0_i, v1_i, v2_i) + tol_2d
                         tri_i = ((u0_i, v0_i), (u1_i, v1_i), (u2_i, v2_i))
                         area2_i = area2_l[si_v]
-                        ai = ai_l[si_v]
-                        bi = bi_l[si_v]
-                        ci_eps = ci_l[si_v] + eps
                         occ_polys_up: List[List[Tuple[float, float]]] = []
                         occ_polys_dn: List[List[Tuple[float, float]]] = []
                         for pos in range(gs, ge):
