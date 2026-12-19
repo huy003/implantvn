@@ -1007,12 +1007,14 @@ import numpy as _np
 from ivn.guide_body import bore_diameter_mm as _bore_diameter_mm
 from ivn.guide_export_package_qc import (
     GuideExportPackageError as _GuideExportPackageError,
+    _evaluate_guide_export_package_qc_impl as _evaluate_guide_export_package_qc_impl,
     evaluate_guide_export_package_qc as _evaluate_guide_export_package_qc,
 )
 
 # Bind core evaluator, JSON parser, and exact classes at module load so post-import
 # monkeypatching on json or core QC modules cannot weaken validation.
 _EVAL_EXPORT_PKG_QC = _evaluate_guide_export_package_qc
+_EVAL_EXPORT_PKG_QC_IMPL = _evaluate_guide_export_package_qc_impl
 _JSON_LOADS = _json.loads
 _BORE_DIAMETER_MM = _bore_diameter_mm
 _LABEL_SPEC_CLS = EmbossedGuideLabelSpec
@@ -1798,15 +1800,34 @@ def evaluate_guide_result_export_package_qc(
         except (_CORE_ERROR_CLS, ValueError, TypeError):
             raise GuideExportPackageStepError("guide_export_package_qc: INVALID_BOM_ENTRY") from None
 
+    skip_bore_indices = frozenset(
+        idx for idx, is_stepped in enumerate(stepped_seat_unsupported_flags) if is_stepped
+    )
     try:
-        qc = _EVAL_EXPORT_PKG_QC(
-            vertices,
-            faces,
-            embossed_label=resolved_label,
-            sleeve_bom=tuple(bom_entries),
-            thresholds=thresholds,
-            case_id=clean_case_tag,
-        )
+        if skip_bore_indices:
+            # Stepped-seat sleeves whose narrower drill channel is incompatible with V2-156's
+            # single-cylinder model already mandate fail-closed UNKNOWN (+ STEPPED_SEAT_ENGINE_UNSUPPORTED)
+            # and record an obstructed raw SleeveBoreMatchResult; skip only those single-cylinder
+            # bore sweeps while still running full topology, self-intersection, float32, volume,
+            # extent, embossed-label, and all non-stepped sleeve checks.
+            qc = _EVAL_EXPORT_PKG_QC_IMPL(
+                vertices,
+                faces,
+                embossed_label=resolved_label,
+                sleeve_bom=tuple(bom_entries),
+                thresholds=thresholds,
+                case_id=clean_case_tag,
+                _skip_bore_indices=skip_bore_indices,
+            )
+        else:
+            qc = _EVAL_EXPORT_PKG_QC(
+                vertices,
+                faces,
+                embossed_label=resolved_label,
+                sleeve_bom=tuple(bom_entries),
+                thresholds=thresholds,
+                case_id=clean_case_tag,
+            )
     except (_CORE_ERROR_CLS, ValueError, TypeError):
         raise GuideExportPackageStepError("guide_export_package_qc: EVALUATION_FAILED") from None
 
