@@ -1433,9 +1433,11 @@ class ImplantVNShellView:
         key = self._demo_case_combo.currentData
         self._loading = True
         self._set_status(f"Đang nạp ca {str(key).upper()} (~10-20 giây)...")
-        self._flush_ui_events()
         loaded = False
         try:
+            self._flush_ui_events()
+            if self._closing:
+                return
             self._before_case_change()
             self.demo_loader(key)
             scene = getattr(self.session, "demo_scene", None)

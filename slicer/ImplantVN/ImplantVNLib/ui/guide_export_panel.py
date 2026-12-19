@@ -283,7 +283,7 @@ class GuideExportPanel:
         note.setWordWrap(True)
         layout.addWidget(note)
         form = qt.QFormLayout()
-        if hasattr(form, "setRowWrapPolicy") and hasattr(qt, "QFormLayout") and hasattr(qt.QFormLayout, "WrapAllRows"):
+        if callable(getattr(form, "setRowWrapPolicy", None)) and hasattr(qt, "QFormLayout") and hasattr(qt.QFormLayout, "WrapAllRows"):
             form.setRowWrapPolicy(qt.QFormLayout.WrapAllRows)
         layout.addLayout(form)
 
@@ -341,7 +341,7 @@ class GuideExportPanel:
         self.insertion_box.text = "Hướng lắp máng && vùng lẹm (Undercut · NHÁP)"
         layout.addWidget(self.insertion_box)
         directions = qt.QFormLayout(self.insertion_box)
-        if hasattr(directions, "setRowWrapPolicy") and hasattr(qt, "QFormLayout") and hasattr(qt.QFormLayout, "WrapAllRows"):
+        if callable(getattr(directions, "setRowWrapPolicy", None)) and hasattr(qt, "QFormLayout") and hasattr(qt.QFormLayout, "WrapAllRows"):
             directions.setRowWrapPolicy(qt.QFormLayout.WrapAllRows)
         self.insertion_mode = qt.QComboBox()
         self.insertion_mode.addItems(["Tự động theo trục implant", "Theo đường tham chiếu", "Tùy chỉnh vector LPS"])

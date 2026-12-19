@@ -599,7 +599,9 @@ def test_guide_export_panel_layout_wrapping_none_display_and_escaped_ampersands(
     ).read_text(encoding="utf-8")
     tree = ast.parse(src)
 
-    # Verify WrapAllRows guard, noneDisplay, full-row draw button, stacked dx/dy/dz, and '&&' escaping.
+    # Verify WrapAllRows callable guard, noneDisplay, full-row draw button, stacked dx/dy/dz, and '&&' escaping.
+    assert 'callable(getattr(form, "setRowWrapPolicy", None))' in src
+    assert 'callable(getattr(directions, "setRowWrapPolicy", None))' in src
     assert 'combo.noneDisplay = "Chưa chọn (không dùng)"' in src
     assert 'form.addRow(draw)' in src
     assert 'form.addRow("", draw)' not in src
@@ -727,3 +729,120 @@ def test_main_shell_select_step_concise_status_and_load_demo_repaints(
     assert "Đang nạp ca REAL_LOWER" in events[0][1]
     assert events[1][0] == "processEvents"
     assert events[2] == ("demo_loader", "real_lower")
+
+
+def test_preaudit_p2_hardening_guards(monkeypatch: pytest.MonkeyPatch) -> None:
+    from ImplantVNLib.ui import chairside_panel as cp
+    from ImplantVNLib.ui import main_shell as ms
+    from ImplantVNLib.ui import multi_implant_panel as multi_ui
+
+    # 1. ChairsidePanel.open_drill_protocol: cyclic parentWidget, missing scroll/_quick_box,
+    #    non-callable setVisible, disposed guide, and can_drill=False stale _quick_box cleanup.
+    class _CyclicWidget:
+        def __init__(self) -> None:
+            self.setVisible = True  # non-callable mock attr
+            self.collapsed = True
+
+        def parentWidget(self) -> Any:
+            return self
+
+        def setFocus(self) -> None:
+            return None
+
+    pending: list[Any] = []
+    monkeypatch.setitem(
+        sys.modules,
+        "qt",
+        NS(QTimer=NS(singleShot=lambda _ms, fn: pending.append(fn))),
+    )
+    cyclic_box = _CyclicWidget()
+    guide = NS(
+        drill_box=cyclic_box,
+        drill_kit=None,
+        drill_panel=None,
+        _disposed=False,
+        _drill_available=lambda: True,
+        _refresh_drill=Mock(),
+    )
+    shell = NS(
+        _loading=False,
+        _closing=False,
+        _set_status=Mock(),
+        _on_select_step=lambda _i: None,
+        guide_export_panel=guide,
+    )
+    chair = object.__new__(cp.ChairsidePanel)
+    chair.session = NS(
+        demo_bundle=object(),
+        current_step=7,
+        layers=NS(mode="clinician"),
+        gate=NS(is_intake_blocked=False),
+    )
+    chair.shell = shell
+    chair.page = 1
+    chair.tool = None
+    chair.advanced = NS(checked=True)
+    chair.show_message = Mock()
+    chair.refresh = Mock()
+    # Missing _quick_box and missing scroll must not crash; cyclic parentWidget must terminate.
+    assert chair.open_drill_protocol() is True
+    for cb in pending:
+        cb()
+    # Disposed guide skips reveal without calling parentWidget/ensureWidgetVisible.
+    pending.clear()
+    chair.scroll = NS(ensureWidgetVisible=Mock())
+    assert chair.open_drill_protocol() is True
+    guide._disposed = True
+    for cb in pending:
+        cb()
+    chair.scroll.ensureWidgetVisible.assert_not_called()
+    # can_drill=False in Full mode clears stale _quick_box referencing drill_box.
+    guide._disposed = False
+    guide._drill_available = lambda: False
+    chair._quick_box = cyclic_box
+    assert chair.open_drill_protocol() is True
+    assert chair._quick_box is None
+
+    # 2. main_shell._on_load_demo: repaint/processEvents error resets _loading; closing aborts loader.
+    shell2 = object.__new__(ms.ImplantVNShellView)
+    shell2._loading = False
+    shell2._closing = False
+    shell2._status_label = _FakeLabel()
+    shell2._status_label.repaint = Mock(side_effect=RuntimeError("widget gone"))
+    shell2.chairside = None
+    shell2.decision_panel = NS(clear=Mock())
+    shell2.session = NS(layers=NS(mode="clinician"), demo_mode=True, is_real_case=lambda: True)
+    shell2._demo_case_combo = NS(currentData="real_lower")
+    shell2.demo_loader = Mock()
+    shell2._before_case_change = Mock()
+    shell2._bind_session_case = Mock()
+    shell2._loaded_disclaimer = lambda: "DEMO"
+    shell2.refresh = Mock()
+    monkeypatch.setattr(ms, "qt", NS(QApplication=NS(processEvents=lambda: None)))
+    shell2._on_load_demo()
+    assert shell2._loading is False
+    shell2.demo_loader.assert_not_called()
+
+    shell2._status_label.repaint = Mock()
+    monkeypatch.setattr(
+        ms,
+        "qt",
+        NS(QApplication=NS(processEvents=lambda: setattr(shell2, "_closing", True))),
+    )
+    shell2._on_load_demo()
+    assert shell2._loading is False
+    shell2.demo_loader.assert_not_called()
+
+    # 3. multi_implant_panel._widget_text handles callable text() and non-callable setText.
+    assert multi_ui._widget_text(NS(text="hello")) == "hello"
+    assert multi_ui._widget_text(NS(text=lambda: "from_fn")) == "from_fn"
+    assert multi_ui._widget_text(NS(text=lambda: None)) == ""
+    panel = _bare_multi_panel()
+    panel.papilla_label = NS(text=lambda: "idle", setText="not_callable")
+    panel._papilla_prev_label_text = "stale"
+    panel._restore_papilla_busy_label()
+    assert panel._papilla_prev_label_text is None
+
+    # 4. doctor_qa_e2e guards preview_disp.GetVisibility.
+    dqa_src = (SCRIPTS_DIR / "doctor_qa_e2e.py").read_text(encoding="utf-8")
+    assert 'callable(getattr(preview_disp, "GetVisibility", None))' in dqa_src

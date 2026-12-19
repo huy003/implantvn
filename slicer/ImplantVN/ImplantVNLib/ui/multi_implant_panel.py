@@ -46,6 +46,11 @@ _BUSY_TEXT_VI = "Đang tính..."
 _QUIET_MARKUPS_KEYS = frozenset({"axis", "samples"})
 
 
+def _widget_text(lbl: Any) -> str:
+    val = getattr(lbl, "text", "")
+    return str((val() if callable(val) else val) or "")
+
+
 def _quiet_markups_display(node: Any, key: str) -> None:
     """Hide overlapping 2D/3D text callouts on auxiliary markups nodes."""
     if key not in _QUIET_MARKUPS_KEYS or node is None:
@@ -937,9 +942,9 @@ class MultiImplantPanel:
                 "step7_multi_implant",
             )
             pap_lbl = getattr(self, "papilla_label", None)
-            if pap_lbl is not None and hasattr(pap_lbl, "setText"):
+            if pap_lbl is not None and callable(getattr(pap_lbl, "setText", None)):
                 if getattr(self, "_papilla_prev_label_text", None) is None:
-                    self._papilla_prev_label_text = str(getattr(pap_lbl, "text", "") or "")
+                    self._papilla_prev_label_text = _widget_text(pap_lbl)
                 pap_lbl.setText(_BUSY_TEXT_VI)
         except Exception:
             self._papilla_future = None
@@ -958,28 +963,28 @@ class MultiImplantPanel:
         prev = getattr(self, "_papilla_prev_label_text", None)
         self._papilla_prev_label_text = None
         lbl = getattr(self, "papilla_label", None)
-        if lbl is None or not hasattr(lbl, "setText"):
+        if lbl is None or not callable(getattr(lbl, "setText", None)):
             return
         if prev is not None:
             lbl.setText(prev)
-        elif str(getattr(lbl, "text", "") or "") == _BUSY_TEXT_VI:
+        elif _widget_text(lbl) == _BUSY_TEXT_VI:
             lbl.setText("")
 
     def _restore_allonx_busy_label(self) -> None:
         prev = getattr(self, "_allonx_prev_label_text", None)
         self._allonx_prev_label_text = None
         lbl = getattr(self, "allonx_label", None)
-        if lbl is None or not hasattr(lbl, "setText"):
+        if lbl is None or not callable(getattr(lbl, "setText", None)):
             return
         if prev is not None:
             lbl.setText(prev)
-        elif str(getattr(lbl, "text", "") or "") == _BUSY_TEXT_VI:
+        elif _widget_text(lbl) == _BUSY_TEXT_VI:
             lbl.setText("")
 
     def _clear_busy_label_only(self, label_attr: str, prev_attr: str) -> None:
         setattr(self, prev_attr, None)
         lbl = getattr(self, label_attr, None)
-        if lbl is not None and hasattr(lbl, "setText") and str(getattr(lbl, "text", "") or "") == _BUSY_TEXT_VI:
+        if lbl is not None and callable(getattr(lbl, "setText", None)) and _widget_text(lbl) == _BUSY_TEXT_VI:
             lbl.setText("")
 
     def _start_allonx_qc(self):
@@ -1004,9 +1009,9 @@ class MultiImplantPanel:
                 cancel_event,
             )
             allonx_lbl = getattr(self, "allonx_label", None)
-            if allonx_lbl is not None and hasattr(allonx_lbl, "setText"):
+            if allonx_lbl is not None and callable(getattr(allonx_lbl, "setText", None)):
                 if getattr(self, "_allonx_prev_label_text", None) is None:
-                    self._allonx_prev_label_text = str(getattr(allonx_lbl, "text", "") or "")
+                    self._allonx_prev_label_text = _widget_text(allonx_lbl)
                 allonx_lbl.setText(_BUSY_TEXT_VI)
         except Exception:
             self._allonx_future = None

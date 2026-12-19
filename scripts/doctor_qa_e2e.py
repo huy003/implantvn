@@ -1848,6 +1848,7 @@ class _InSlicerDoctorQARunner:
         checks["guide_preview_visible"] = bool(
             guide.last_preview is not None
             and preview_disp is not None
+            and callable(getattr(preview_disp, "GetVisibility", None))
             and preview_disp.GetVisibility() == 1
         )
         layout_target = "OneUp3D" if key == "real_lower" else "Conventional"
