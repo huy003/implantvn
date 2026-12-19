@@ -87,18 +87,24 @@ def _case(shell, key, _folder, _manager):
     for index in range(3):
         panel.shape_combo.currentIndex = index
         _click(panel.collision_btn)
+        if hasattr(panel, "wait_collision"):
+            panel.wait_collision()
         assert panel.last_collision is not None, ascii(str(panel.status_label.text))
         _check_collision(panel.last_collision)
         assert not panel._draft_nodes["CrownContact"].GetSaveWithScene()
     panel.gap_spin.value = .02
     panel.proximal_spin.value = -.04
     _click(panel.collision_btn)
+    if hasattr(panel, "wait_collision"):
+        panel.wait_collision()
     assert panel.last_collision is not None, ascii(str(panel.status_label.text))
     _check_collision(panel.last_collision)
     assert 2 in panel.last_collision.qc_reports["collision"]["modes"]
     panel.gap_spin.value = -.02
     panel.proximal_spin.value = .25
     _click(panel.collision_btn)
+    if hasattr(panel, "wait_collision"):
+        panel.wait_collision()
     assert 0 in panel.last_collision.qc_reports["collision"]["modes"]
     _wait_until(lambda: panel._print_future is None, "print QC")
     assert panel.last_print is not None, ascii(str(panel.status_label.text))
@@ -115,6 +121,8 @@ def _case(shell, key, _folder, _manager):
         assert not panel._draft_nodes and all(n.GetScene() is None for n in nodes)
         _step(shell, 6)
         _click(panel.collision_btn)
+        if hasattr(panel, "wait_collision"):
+            panel.wait_collision()
         assert panel.last_collision is not None
     else:
         slicer.mrmlScene.Clear(0)

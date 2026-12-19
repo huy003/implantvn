@@ -491,6 +491,21 @@ class ThicknessProfile:
                                   wall_mm=self.wall_mm, occlusal_mm=self.occlusal_mm, ramp_mm=self.ramp_mm)
 
 
+def _audit_wall_thickness_validated(
+    inner_wall_lps,
+    outer_accel: _MeshQueryAccel,
+    *,
+    config: CrownEvalConfig,
+    profile: ThicknessProfile | None = None,
+) -> WallThicknessAudit:
+    """Internal helper for an already-validated ``_MeshQueryAccel`` outer envelope."""
+    if type(outer_accel) is not _MeshQueryAccel:
+        raise CrownEvalError("outer envelope must be a validated _MeshQueryAccel")
+    _require_config(config)
+    points = _points(inner_wall_lps, "inner wall")
+    return _sample_wall(points, outer_accel, config, profile)
+
+
 def audit_wall_thickness(inner_wall_lps, outer_envelope_mesh, *, config: CrownEvalConfig,
                          profile: ThicknessProfile | None = None) -> WallThicknessAudit:
     """Shortest measured inner-to-exterior separation on the designated wall samples.

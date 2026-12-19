@@ -380,7 +380,7 @@ def _valid_commercial_bundle() -> tuple[dict[str, Any], dict[str, Any]]:
                         "step_index": 2,
                         "id": "DRILL-ID-2",
                         "drill_ref": "FIX-DRL-30",
-                        "role": "cortical",
+                        "role": "twist",
                         "diameter_mm": 3.0,
                         "working_length_mm": 22.0,
                         "collar_height_mm": 1.5,

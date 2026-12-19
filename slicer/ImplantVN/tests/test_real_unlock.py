@@ -154,9 +154,43 @@ def test_rejected_reviewer_is_named_in_the_lock(env):
 def _full_env(env, catalog=True, price=True):
     _write(env.file)
     if catalog:
-        cat = json.loads((_REPO / "config" / "catalogs" / "SYNTHETIC.json").read_text(encoding="utf-8"))
-        cat["catalog_kind"] = "TEST_FIXTURE_OWNER_SUPPLIED"
-        cat.pop("not_real_clinical_products", None)
+        # Clean fictional commercial-format fixture (zero SYNTHETIC/placeholder tokens).
+        cat = {
+            "manufacturer": "TestDentalCorp",
+            "system": "TestSys",
+            "source_note": "Fixture datasheet rev 1",
+            "catalog_version": "2026.12-test",
+            "units": "mm",
+            "items": [
+                {
+                    "manufacturer": "TestDentalCorp",
+                    "model": "TD-Line",
+                    "ref": "TDC-3.5x8.5",
+                    "diameter_mm": 3.5,
+                    "length_mm": 8.5,
+                    "kind": "narrow",
+                    "platform": "TDC-NP-3.5",
+                },
+                {
+                    "manufacturer": "TestDentalCorp",
+                    "model": "TD-Line",
+                    "ref": "TDC-4.0x10.0",
+                    "diameter_mm": 4.0,
+                    "length_mm": 10.0,
+                    "kind": "standard",
+                    "platform": "TDC-RP-4.0",
+                },
+                {
+                    "manufacturer": "TestDentalCorp",
+                    "model": "TD-Line",
+                    "ref": "TDC-4.5x10.0",
+                    "diameter_mm": 4.5,
+                    "length_mm": 10.0,
+                    "kind": "standard",
+                    "platform": "TDC-RP-4.5",
+                },
+            ],
+        }
         p = env.tmp / "cat.json"
         p.write_text(json.dumps(cat), encoding="utf-8")
         env.monkeypatch.setenv(ru.ENV_CATALOG_FILE, str(p))

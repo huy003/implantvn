@@ -12,7 +12,7 @@ import shutil
 from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any, Callable, Dict, List, Optional, Sequence
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from ivn.cost import CostError, load_price_catalog, present_options
 from ivn.report_guard import guard as report_guard_text
@@ -409,6 +409,7 @@ class ShellSession:
         self.real_inputs: Dict[str, Callable[[], Any]] = {}  # panel đăng ký: canal_points / sinus_seed / crest_point
         self.real_seed: Any = None  # mốc L8: ImplantPose do bác sĩ đặt
         self.draft_implant_pose: Any = None
+        self.multi_implant_drafts: Tuple[Any, ...] = ()
         self.guide_export_step: Any = None
         self.real_decision_pose: Any = None
 
@@ -482,6 +483,7 @@ class ShellSession:
         self.layers.clear_safety_margin()
         self.demo_scene = self.demo_bundle = self.last_reslice = None
         self.real_seed = self.draft_implant_pose = self.registration_qc = None
+        self.multi_implant_drafts = ()
         self.site_fdi = self.real_fdi_confirmed = self.real_fdi_confirmed_by = None
         self._approved = self.case_dir = None
         self.case_id = ""
@@ -582,6 +584,7 @@ class ShellSession:
         self._approved = None  # nạp lại file giá trị đã duyệt cho ca mới
         self.real_seed = None
         self.draft_implant_pose = None
+        self.multi_implant_drafts = ()
         self.real_decision_pose = None
 
     def sync_demo_scene(self) -> Dict[str, bool]:

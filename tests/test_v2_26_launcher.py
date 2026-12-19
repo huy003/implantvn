@@ -78,14 +78,17 @@ def test_command_round_trip_and_rejected_arguments(tmp_path, capsys):
     exe = tmp_path / "Slicer App"
     cmd = launcher.build_command(exe, tmp_path, case="real_upper", mode="audit", bundle_dir=folder,
                                  headless_smoke=True)
-    assert cmd[:8] == [str(exe), "--no-splash", "--no-main-window", "--additional-module-paths",
-                       str(tmp_path / "slicer" / "ImplantVN"), "--python-script",
-                       str(tmp_path / "scripts" / "launch_implantvn_chairside.py"), "--"]
-    for options in (cmd[7:], cmd[8:]):
+    assert cmd[:10] == [str(exe), "--no-splash", "--no-main-window",
+                        "--ignore-slicerrc", "--disable-settings",
+                        "--additional-module-paths",
+                        str(tmp_path / "slicer" / "ImplantVN"), "--python-script",
+                        str(tmp_path / "scripts" / "launch_implantvn_chairside.py"), "--"]
+    assert "--ignore-slicerrc" in cmd and "--disable-settings" in cmd
+    for options in (cmd[9:], cmd[10:]):
         args = launcher.parse_args(options)
         assert (args.case, args.mode, args.bundle_dir, args.headless_smoke) == ("real_upper", "audit", folder, True)
     assert launcher.parse_args([]).mode == "demo"
-    assert launcher.build_command(exe, tmp_path) == cmd[:7]
+    assert launcher.build_command(exe, tmp_path) == cmd[:9]
     with pytest.raises(SystemExit):
         launcher.parse_args(["--case", "PRIVATE_CASE"])
     with pytest.raises(ValueError):
@@ -231,3 +234,97 @@ def test_smoke_checks_selected_case_and_closes_scene(requested, loaded):
             window.start(args)
         window.shutdown(1)
     assert events == [requested, ("clear", 0), "cleanup", int(requested != loaded)]
+
+
+def test_clinic_mode_launcher_and_chairside_mapping(tmp_path, capsys):
+    assert launcher.MODES == ("demo", "audit", "clinic")
+    assert launcher.parse_args([]).mode == "demo"
+
+    parsed = launcher.parse_args(["--", "--mode", "clinic", "--headless-smoke"])
+    assert (parsed.mode, parsed.case, parsed.bundle_dir, parsed.headless_smoke) == ("clinic", None, None, True)
+
+    exe = tmp_path / "Slicer"
+    cmd = launcher.build_command(exe, tmp_path, mode="clinic", headless_smoke=True)
+    assert cmd[:10] == [
+        str(exe), "--no-splash", "--no-main-window",
+        "--ignore-slicerrc", "--disable-settings",
+        "--additional-module-paths", str(tmp_path / "slicer" / "ImplantVN"),
+        "--python-script", str(tmp_path / "scripts" / "launch_implantvn_chairside.py"),
+        "--",
+    ]
+    assert cmd[9:] == ["--", "--mode", "clinic", "--headless-smoke"]
+    assert launcher.parse_args(cmd[9:]) == parsed
+
+    for bad_argv in (
+        ["--mode", "clinic", "--case", "real_lower"],
+        ["--", "--mode", "clinic", "--case", "real_lower"],
+        ["--case", "real_upper", "--mode", "clinic"],
+        ["--mode=clinic", "--case=real_lower"],
+    ):
+        with pytest.raises(SystemExit) as exc_info:
+            launcher.parse_args(bad_argv)
+        assert exc_info.value.code == 2
+        err = capsys.readouterr().err
+        assert err == "Invalid options. Use --help.\n"
+        assert "real_lower" not in err and "real_upper" not in err
+
+    with pytest.raises(ValueError, match="Clinic mode"):
+        launcher.build_command(exe, tmp_path, mode="clinic", case="real_lower")
+    with pytest.raises(ValueError, match="Clinic mode"):
+        launcher.build_command(exe, tmp_path, mode="clinic", case="real_upper")
+
+    events = []
+    mode_calls = []
+    session = SimpleNamespace(workflow_mode="demo", demo_bundle=None, demo_scene=None)
+
+    def set_workflow_mode(mode):
+        mode_calls.append(mode)
+        session.workflow_mode = mode
+
+    def open_case(key):
+        events.append(("open_case", key))
+
+    def clear(flag):
+        events.append(("clear", flag))
+        session.demo_bundle = session.demo_scene = None
+
+    window = chairside.ChairsideWindow.__new__(chairside.ChairsideWindow)
+    window.window = SimpleNamespace(show=lambda: events.append("show"), hide=lambda: events.append("hide"))
+    window.manager = SimpleNamespace(threeDWidget=lambda i: i, sliceWidget=lambda name: name)
+    window.slicer = SimpleNamespace(
+        app=SimpleNamespace(processEvents=lambda: None),
+        mrmlScene=SimpleNamespace(Clear=clear),
+        util=SimpleNamespace(exit=lambda code: events.append(("exit", code))),
+    )
+    window.widget = SimpleNamespace(
+        layout=SimpleNamespace(addWidget=lambda w: None),
+        exit=lambda: None,
+        cleanup=lambda: events.append("cleanup"),
+    )
+    window.chrome = SimpleNamespace(
+        sync=lambda: events.append(("sync", session.workflow_mode)),
+        dispose=lambda: events.append("dispose"),
+    )
+    advanced = SimpleNamespace(setChecked=lambda checked: None, checked=False)
+    window.shell = SimpleNamespace(
+        chairside=SimpleNamespace(pages=range(4), advanced=advanced),
+        set_workflow_mode=set_workflow_mode,
+        session=session,
+        open_case=open_case,
+        root_widget=SimpleNamespace(visible=True),
+    )
+
+    with pytest.raises(ValueError, match="Clinic mode"):
+        window.start(SimpleNamespace(mode="clinic", case="real_lower", headless_smoke=True))
+    assert mode_calls == []
+    assert events == []
+
+    window.start(parsed)
+    assert mode_calls == ["audit"]
+    assert session.workflow_mode == "audit"
+    assert session.demo_bundle is None and session.demo_scene is None
+    assert not any(isinstance(e, tuple) and e[0] == "open_case" for e in events)
+    assert events == [("sync", "audit"), "show", ("sync", "audit")]
+
+    window.shutdown()
+    assert events[-5:] == ["dispose", ("clear", 0), "cleanup", "hide", ("exit", 0)]

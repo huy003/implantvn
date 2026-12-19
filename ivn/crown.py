@@ -3555,15 +3555,48 @@ def _resolve_mesiodistal_axis(
     return ortho / float(np.linalg.norm(ortho))
 
 
-def resolve_collisions_bsr(crown_mesh, adjacent_meshes, *, opposing_mesh=None,
-                           settings: CollisionSettings) -> CollisionResult:
-    """R-08 CAD 0x180106b10 on a closed outer envelope, without mutating inputs.
+@dataclass(frozen=True)
+class _ValidatedMesh:
+    """Private immutable token wrapping an already-validated closed outward mesh."""
 
-    One update per iteration. Opposing contact overrides the proximal mode.
-    The fixed intaglio is sampled before and after the proposed adjustment.
-    Failure to converge or to preserve material raises without returning a candidate.
-    """
-    from .crown_eval import _mesh_query, audit_wall_thickness, margin_seal_gap_mm, audit_cervical_join
+    accel: _MeshQueryAccel
+    role: str
+
+
+def _make_validated_mesh(vertices: np.ndarray, faces: np.ndarray, *, role: str) -> _ValidatedMesh:
+    """Copy validated mesh arrays into read-only storage and wrap in ``_ValidatedMesh``."""
+    v = np.array(vertices, dtype=np.float64, copy=True)
+    f = np.array(faces, dtype=np.int64, copy=True)
+    v.setflags(write=False)
+    f.setflags(write=False)
+    return _ValidatedMesh(_MeshQueryAccel(v, f), role)
+
+
+def _unwrap_or_validate_mesh(mesh, role: str, mesh_query_fn) -> _MeshQueryAccel:
+    if (
+        type(mesh) is _ValidatedMesh
+        and type(mesh.accel) is _MeshQueryAccel
+        and not mesh.accel.vertices.flags.writeable
+        and not mesh.accel.faces.flags.writeable
+    ):
+        return mesh.accel
+    return mesh_query_fn(mesh, role)
+
+
+def _resolve_collisions_bsr_impl(
+    crown_mesh,
+    adjacent_meshes,
+    *,
+    opposing_mesh=None,
+    settings: CollisionSettings,
+) -> CollisionResult:
+    from .crown_eval import (
+        _audit_wall_thickness_validated,
+        _mesh_query,
+        audit_cervical_join,
+        audit_wall_thickness,
+        margin_seal_gap_mm,
+    )
     from .crown_bottom import stitch_cervical_band
     from .mesh_ops import _brush_intersection_count
 
@@ -3579,12 +3612,12 @@ def resolve_collisions_bsr(crown_mesh, adjacent_meshes, *, opposing_mesh=None,
     if max_shrink >= 1:
         raise CrownError("max_shrink_fraction must be less than one")
     axis = _unit_direction(settings.direction_lps, "direction_lps")
-    original = _mesh_query(crown_mesh, "crown")
+    original = _unwrap_or_validate_mesh(crown_mesh, "crown", _mesh_query)
     comp_labels = _vertex_components(original.faces, len(original.vertices))
     if len(np.unique(comp_labels[original.faces[:, 0]])) != 1:
         raise CrownError("Crown envelope must be a single connected closed shell")
-    neighbours = [_mesh_query(mesh, "adjacent") for mesh in adjacent_meshes]
-    opposing = _mesh_query(opposing_mesh, "opposing") if opposing_mesh is not None else None
+    neighbours = [_unwrap_or_validate_mesh(mesh, "adjacent", _mesh_query) for mesh in adjacent_meshes]
+    opposing = _unwrap_or_validate_mesh(opposing_mesh, "opposing", _mesh_query) if opposing_mesh is not None else None
     if len(neighbours) > 2 or (not neighbours and opposing is None):
         raise CrownError("Expected one or two neighbours and/or an opposing mesh")
     x = _resolve_mesiodistal_axis(axis, settings.mesiodistal_lps, original, neighbours)
@@ -3615,8 +3648,14 @@ def resolve_collisions_bsr(crown_mesh, adjacent_meshes, *, opposing_mesh=None,
         if not iteration or mode is None:
             if np.any(np.einsum("ij,ij->i", current.n2, original.n2) <= 0):
                 raise CrownError("Collision correction inverted a face")
-            wall = audit_wall_thickness(settings.inner_wall_lps, (vertices, faces),
-                                        config=settings.config, profile=settings.profile)
+            if not iteration:
+                wall = _audit_wall_thickness_validated(
+                    settings.inner_wall_lps, original, config=settings.config, profile=settings.profile
+                )
+            else:
+                wall = audit_wall_thickness(
+                    settings.inner_wall_lps, (vertices, faces), config=settings.config, profile=settings.profile
+                )
             if wall.below_minimum:
                 raise CrownError("Insufficient wall thickness")
             if settings.profile is not None:
@@ -3685,6 +3724,27 @@ def resolve_collisions_bsr(crown_mesh, adjacent_meshes, *, opposing_mesh=None,
             margin_motion = float(motion.max())
             if not np.isfinite(margin_motion) or margin_motion > settings.config.max_margin_gap_mm:
                 raise CrownError("Estimated cervical displacement exceeds the seal limit")
+
+
+def resolve_collisions_bsr(crown_mesh, adjacent_meshes, *, opposing_mesh=None,
+                           settings: CollisionSettings) -> CollisionResult:
+    """R-08 CAD 0x180106b10 on a closed outer envelope, without mutating inputs.
+
+    One update per iteration. Opposing contact overrides the proximal mode.
+    The fixed intaglio is sampled before and after the proposed adjustment.
+    Failure to converge or to preserve material raises without returning a candidate.
+    """
+    if type(crown_mesh) is _ValidatedMesh:
+        raise CrownError("crown_mesh must be a (vertices, faces) pair")
+    adj_list = tuple(adjacent_meshes)
+    if any(type(mesh) is _ValidatedMesh for mesh in adj_list) or type(opposing_mesh) is _ValidatedMesh:
+        raise CrownError("adjacent/opposing meshes must be (vertices, faces) pairs")
+    return _resolve_collisions_bsr_impl(
+        crown_mesh,
+        adj_list,
+        opposing_mesh=opposing_mesh,
+        settings=settings,
+    )
 
 
 def analyze_crown_contacts(
@@ -3763,9 +3823,18 @@ def analyze_crown_contacts(
         distal_mesh = (dist_v, dist_f)
 
     if collision_settings is not None:
-        adjusted = resolve_collisions_bsr(
-            (crown_v, crown_f), [mesh for mesh in (mesial_mesh, distal_mesh) if mesh is not None],
-            opposing_mesh=(opp_v, opp_f), settings=collision_settings,
+        validated_crown = _make_validated_mesh(crown_v, crown_f, role="crown")
+        validated_opp = _make_validated_mesh(opp_v, opp_f, role="opposing")
+        validated_adj = [
+            _make_validated_mesh(mesh[0], mesh[1], role=role)
+            for role, mesh in (("mesial", mesial_mesh), ("distal", distal_mesh))
+            if mesh is not None
+        ]
+        adjusted = _resolve_collisions_bsr_impl(
+            validated_crown,
+            validated_adj,
+            opposing_mesh=validated_opp,
+            settings=collision_settings,
         )
         crown_v, crown_f = adjusted.vertices_lps, adjusted.faces
         _check_mesh_units_invariant(

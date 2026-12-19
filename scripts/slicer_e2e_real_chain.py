@@ -81,6 +81,8 @@ def check_tibase(pro, pose):
     pro.channel_d_spin.setValue(2.0)  # tham so thu nghiem cua runner
     assert pro.tibase_btn.enabled
     pro.tibase_btn.click()
+    if hasattr(pro, "wait_tibase"):
+        pro.wait_tibase()
     res = pro.presenter.state.crown_tibase
     assert res is not None and res.closed and pro._tibase_node.GetScene() is slicer.mrmlScene, str(pro.status_label.text)
     np.testing.assert_allclose(pro.presenter.state.axis_origin_lps, pose.platform_lps)

@@ -1188,6 +1188,21 @@ def _collect_visible_ui_strings(cw: Any, qt_mod: Any, auditor: PhiF06UiAuditor) 
     }
 
 
+def _qt_attr_value(obj: Any, attr: str, default: Any = None) -> Any:
+    """Read a Qt property or zero-arg getter safely across PythonQt and mock/PyQt."""
+    val = getattr(obj, attr, default)
+    if callable(val):
+        return val()
+    return val
+
+
+def _qt_int(obj: Any, attr: str, default: int = 0) -> int:
+    val = _qt_attr_value(obj, attr, default)
+    if val is None:
+        return int(default)
+    return int(val)
+
+
 class _InSlicerDoctorQARunner:
     """Executes Personas A, B, C inside a real 3D Slicer 5.8 Qt session."""
 
@@ -1254,7 +1269,7 @@ class _InSlicerDoctorQARunner:
         log_model = model()
         if log_model is None:
             return
-        rows = int(log_model.rowCount())
+        rows = _qt_int(log_model, "rowCount", 0)
         for r in range(self._error_log_cursor, rows):
             try:
                 level = str(log_model.data(log_model.index(r, 1)) or "")
@@ -1285,18 +1300,26 @@ class _InSlicerDoctorQARunner:
         chair = getattr(shell, "chairside", None)
         if chair is not None:
             cancel_btn = getattr(chair, "cancel_btn", None)
-            if cancel_btn is not None and getattr(cancel_btn, "visible", False):
+            if cancel_btn is not None and bool(_qt_attr_value(cancel_btn, "visible", False)):
                 return True
+        ie_panel = getattr(shell, "implant_edit_panel", None)
+        multi_panel = getattr(ie_panel, "multi_panel", None)
         texts: List[str] = []
         for obj, attr in (
             (shell, "_status_label"),
             (getattr(shell, "guide_export_panel", None), "status"),
             (getattr(shell, "prosthetic_panel", None), "print_label"),
-            (getattr(shell, "implant_edit_panel", None), "autoplan_label"),
+            (getattr(shell, "prosthetic_panel", None), "status_label"),
+            (getattr(shell, "prosthetic_panel", None), "custom_abutment_qc_label"),
+            (getattr(shell, "prosthetic_panel", None), "collision_label"),
+            (ie_panel, "autoplan_label"),
+            (multi_panel, "status"),
+            (multi_panel, "papilla_label"),
+            (multi_panel, "allonx_label"),
         ):
             lbl = getattr(obj, attr, None) if obj is not None else None
             if lbl is not None:
-                texts.append(str(getattr(lbl, "text", "") or ""))
+                texts.append(str(_qt_attr_value(lbl, "text", "") or ""))
         joined = " ".join(texts)
         return any(hint in joined for hint in _PROGRESS_HINTS)
 
@@ -1651,13 +1674,21 @@ class _InSlicerDoctorQARunner:
         pro = shell.prosthetic_panel
         pro.cement_spin.setValue(0.05)
         pro.channel_d_spin.setValue(2.0)
-        self._run_timed(f"persona_a.{key}.tibase_custom_abutment", pro.tibase_btn.click)
+        self._run_timed(
+            f"persona_a.{key}.tibase_custom_abutment",
+            pro.tibase_btn.click,
+            wait_fn=getattr(pro, "wait_tibase", None),
+        )
         _pump(self.slicer, cycles=2)
         abt_txt = str(getattr(pro.custom_abutment_qc_label, "text", "") or "")
         self._record_qc("custom_abutment", key, abt_txt)
         pro.draft_box.collapsed = False
         _pump(self.slicer, cycles=2)
-        self._run_timed(f"persona_a.{key}.crown_ci_ratio", pro.collision_btn.click)
+        self._run_timed(
+            f"persona_a.{key}.crown_ci_ratio",
+            pro.collision_btn.click,
+            wait_fn=getattr(pro, "wait_collision", None),
+        )
         _pump(self.slicer, cycles=2)
         ci_txt = str(getattr(pro.ci_ratio_label, "text", "") or "")
         self._record_qc("crown_implant_ratio", key, ci_txt)
@@ -1768,7 +1799,7 @@ class _InSlicerDoctorQARunner:
         _pump(self.slicer, cycles=2)
         guide = shell.guide_export_panel
         dp = guide.drill_panel
-        if dp is not None and dp.table.rowCount() >= 2:
+        if dp is not None and _qt_int(dp.table, "rowCount", 0) >= 2:
             dp.table.setCurrentCell(1, 0)
             _pump(self.slicer, cycles=2)
         drill_txt = str(getattr(dp.status, "text", "") or "") if dp is not None else "UNKNOWN"
@@ -1809,10 +1840,16 @@ class _InSlicerDoctorQARunner:
         )
         sleeve_txt = str(getattr(guide.sleeve_fit_qc_status, "text", "") or "")
         self._record_qc("guide_sleeve_fit", key, sleeve_txt)
+        preview_disp = (
+            guide.preview_node.GetDisplayNode()
+            if guide.preview_node is not None and callable(getattr(guide.preview_node, "GetDisplayNode", None))
+            else None
+        )
         checks["guide_preview_visible"] = bool(
             guide.last_preview is not None
-            and guide.preview_node is not None
-            and guide.preview_node.GetDisplayNode().GetVisibility() == 1
+            and preview_disp is not None
+            and callable(getattr(preview_disp, "GetVisibility", None))
+            and preview_disp.GetVisibility() == 1
         )
         layout_target = "OneUp3D" if key == "real_lower" else "Conventional"
         if layout_target in chrome.topbar.layout_buttons:
@@ -1848,7 +1885,7 @@ class _InSlicerDoctorQARunner:
             self._run_timed(f"persona_a.{key}.open_qc_dashboard", qc_btn.click)
             qc_btn_clicked = True
             _pump(self.slicer, cycles=2)
-        if hasattr(shell, "_tabs") and shell._tabs is not None and shell._tabs.count >= 2:
+        if hasattr(shell, "_tabs") and shell._tabs is not None and _qt_int(shell._tabs, "count", 0) >= 2:
             qc_dash_obj = getattr(shell, "qc_dashboard", None) or getattr(chrome, "qc_dashboard", None)
             dash_w = getattr(qc_dash_obj, "widget", None)
             is_win_fn = getattr(dash_w, "isWindow", None) if dash_w is not None else None
@@ -1858,7 +1895,7 @@ class _InSlicerDoctorQARunner:
                 and is_win_fn()
                 and getattr(dash_w, "visible", False)
             )
-            if (not qc_btn_clicked or shell._tabs.currentIndex != 1) and not dash_standalone:
+            if (not qc_btn_clicked or _qt_int(shell._tabs, "currentIndex", -1) != 1) and not dash_standalone:
                 shell._tabs.setCurrentIndex(1)
                 _pump(self.slicer, cycles=1)
             if dash_w is None and hasattr(shell.root_widget, "findChild") and hasattr(self.qt, "QFrame"):

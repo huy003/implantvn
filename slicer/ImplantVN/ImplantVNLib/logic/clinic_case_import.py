@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import logging
 import math
 import os
 import re
@@ -17,7 +18,7 @@ from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any, BinaryIO, Optional
+from typing import Any, BinaryIO, Callable, Optional
 from uuid import uuid4
 
 import numpy as np
@@ -40,6 +41,9 @@ _DASHBOARD_SAFE_REASON_MAP: dict[str, str] = {
 _CLEAN_SEG_MODEL_VERSION_RE = re.compile(r"^[A-Za-z0-9._@:+-]{1,128}$")
 _CLEAN_SEG_SHA_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 _ALLOWED_SEG_DEVICES = frozenset({"cpu", "cuda", "mps", "precomputed"})
+_LOGGER = logging.getLogger(__name__)
+_PROGRESS_ENV_KEY = "IVN_SEG_PROGRESS_FILE"
+_PROGRESS_TAIL_READ_BYTES = 4096
 _CANCEL_GRACE_SECONDS = 1.5
 _TMP_CLEANUP_RETRIES = 3
 _TMP_CLEANUP_DELAY_SECONDS = 0.2
@@ -794,28 +798,131 @@ def dicom_geometry_qc_summary(
     return summary
 
 
+_HOST_RAM_OOM_REASON = "Không đủ bộ nhớ RAM hệ thống (OOM)."
+
+
+def _classify_segmentator_diag_line(line: bytes, current_reason: str) -> str:
+    low = line.lower()
+    if (
+        (b"pytorch_cuda_alloc_conf" in low or b"expandable_segments" in low)
+        and not re.search(
+            rb"outofmemoryerror|memoryerror|bad_alloc|tried to allocate|insufficient available cpu ram",
+            low,
+        )
+    ):
+        return current_reason
+    # Never let a later generic OOM / import line downgrade a confirmed host RAM OOM diagnosis.
+    if current_reason == _HOST_RAM_OOM_REASON:
+        return current_reason
+    if re.search(
+        rb"\bmemoryerror\b|arraymemoryerror|cannot allocate memory|bad_alloc|defaultcpuallocator[^\r\n]{0,256}not enough memory|insufficient available cpu ram|segmentationhostoutofmemory",
+        low,
+    ):
+        return _HOST_RAM_OOM_REASON
+    if re.search(rb"\boom\b|out of memory|outofmemory|cublas_status_alloc_failed|cudnn_status_alloc_failed", low):
+        return "Không đủ bộ nhớ (OOM)."
+    if re.search(rb"modulenotfounderror|no module named|importerror|dll load failed", low):
+        return "Thiếu hoặc không nạp được thư viện phụ thuộc."
+    return current_reason
+
+
+def _append_progress_jsonl(progress_path: Path, event: Any) -> None:
+    """Append a strictly sanitized progress JSONL event inside tmp_dir (no paths/PHI)."""
+    from ivn.seg_runner import sanitize_progress_event
+    from .real_segmentation import _has_symlink_in_chain
+
+    clean = sanitize_progress_event(event)
+    if clean is None:
+        return
+    try:
+        if progress_path.is_symlink() or _has_symlink_in_chain(progress_path.parent):
+            return
+        line = (json.dumps(clean, ensure_ascii=True, allow_nan=False) + "\n").encode("ascii")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(os.fspath(progress_path), flags, 0o600)
+        try:
+            os.write(fd, line)
+        finally:
+            os.close(fd)
+    except OSError as exc:
+        _LOGGER.debug("clinic_case_import: progress write skipped (%s)", type(exc).__name__)
+
+
+def _read_latest_progress_jsonl(progress_path: Path) -> Optional[dict[str, Any]]:
+    """Read and validate the latest sanitized event from progress.jsonl in bounded memory."""
+    from ivn.seg_runner import _is_existing_symlink_or_junction, _path_chain_has_symlink, sanitize_progress_event
+
+    try:
+        if _is_existing_symlink_or_junction(progress_path) or _path_chain_has_symlink(progress_path):
+            return None
+        if not progress_path.is_file():
+            return None
+        size = progress_path.stat().st_size
+        if size <= 0:
+            return None
+        with progress_path.open("rb") as fh:
+            if size > _PROGRESS_TAIL_READ_BYTES:
+                fh.seek(size - _PROGRESS_TAIL_READ_BYTES)
+            raw = fh.read(_PROGRESS_TAIL_READ_BYTES)
+        lines = [ln for ln in raw.splitlines() if ln.strip()]
+        if not lines:
+            return None
+        parsed = json.loads(lines[-1].decode("utf-8"))
+        return sanitize_progress_event(parsed)
+    except (OSError, UnicodeDecodeError, ValueError, TypeError):
+        return None
+
+
+def _forward_progress_event(
+    progress_cb: Optional[Callable[[dict[str, Any]], None]],
+    event: Any,
+) -> None:
+    from ivn.seg_runner import sanitize_progress_event
+
+    if progress_cb is None:
+        return
+    clean = sanitize_progress_event(event)
+    if clean is None:
+        return
+    try:
+        progress_cb(clean)
+    except Exception as exc:  # noqa: BLE001 - UI callback must never abort inference
+        _LOGGER.debug("clinic_case_import: progress callback failed (%s)", type(exc).__name__)
+
+
 def _segmentator_diagnostic(stream: Optional[BinaryIO]) -> str:
     """Drain stderr even after a match. Only fixed messages may leave this reader."""
     reason = "Kiểm tra môi trường và bộ nhớ."
     if stream is None:
         return reason
-    overlap = b""
+    pending = b""
     while chunk := stream.read(4096):
-        data = overlap + chunk.lower()
-        if re.search(rb"\boom\b|out of memory|outofmemory|memoryerror|cannot allocate memory|bad_alloc", data):
-            reason = "Không đủ bộ nhớ (OOM)."
-        elif re.search(rb"modulenotfounderror|no module named|importerror|dll load failed", data):
-            reason = "Thiếu hoặc không nạp được thư viện phụ thuộc."
-        overlap = data[-64:]  # A diagnostic may straddle two reads.
+        buf = pending + chunk
+        parts = re.split(rb"[\r\n]+", buf)
+        for completed in parts[:-1]:
+            if completed:
+                reason = _classify_segmentator_diag_line(completed, reason)
+        tail = parts[-1]
+        if len(tail) > 4096:
+            reason = _classify_segmentator_diag_line(tail, reason)
+            pending = tail[-128:]
+        else:
+            pending = tail
+    if pending:
+        reason = _classify_segmentator_diag_line(pending, reason)
     return reason
 
 
-def _run_segmentator(key, seg_home, cancel_requested):
+def _run_segmentator(key, seg_home, cancel_requested, progress_cb=None):
     from ivn.seg_runner import check_cancelled, terminate_process_tree
     from .real_segmentation import _segmentator_paths, run_real_segmentation
 
     home = os.environ.get("SLICER_HOME")
     if not home:
+        if progress_cb is not None:
+            return run_real_segmentation(
+                key, seg_home=seg_home, cancel_requested=cancel_requested, progress_cb=progress_cb
+            )
         return run_real_segmentation(key, seg_home=seg_home, cancel_requested=cancel_requested)
 
     # Slicer sets PYTHONHOME and PYTHONPATH to its own standard library.
@@ -823,13 +930,17 @@ def _run_segmentator(key, seg_home, cancel_requested):
     # runner so no thread ever changes the environment of the Slicer UI.
     check_cancelled(cancel_requested)
     _segmentator_paths(seg_home)
-    python = Path(home) / "bin" / ("python-real.exe" if os.name == "nt" else "python-real")
+    is_win = sys.platform == "win32" or os.name == "nt"
+    python = Path(home) / "bin" / ("python-real.exe" if is_win else "python-real")
     root = _find_repo_root()
     paths = [str(root), str(root / "slicer" / "ImplantVN")]
     paths.extend(p for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p)
     extra_popen = {}
-    if sys.platform == "win32" or os.name == "nt":
-        extra_popen["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+    if is_win:
+        extra_popen["creationflags"] = (
+            getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+            | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        )
     else:
         extra_popen["start_new_session"] = True
     tmp_dir = Path(tempfile.mkdtemp(prefix="ivn_seg_parent_"))
@@ -837,6 +948,8 @@ def _run_segmentator(key, seg_home, cancel_requested):
         seg_tmp = tmp_dir / "seg_tmp"
         seg_tmp.mkdir(parents=True, exist_ok=True)
         stop = tmp_dir / "cancel"
+        progress_file = tmp_dir / "progress.jsonl"
+        # Keep stop_file as cmd[-1] (backwards compatible); pass progress.jsonl inside tmp_dir via env.
         cmd = [str(python), "-m", __name__, key, str(seg_home), str(stop)]
         try:
             child = subprocess.Popen(
@@ -848,6 +961,7 @@ def _run_segmentator(key, seg_home, cancel_requested):
                     "TEMP": str(seg_tmp),
                     "TMPDIR": str(seg_tmp),
                     "IVN_IN_ISOLATED_PGROUP": "1",
+                    _PROGRESS_ENV_KEY: str(progress_file),
                     "PYTHONUTF8": "1",
                 },
                 stdout=subprocess.DEVNULL,
@@ -860,9 +974,22 @@ def _run_segmentator(key, seg_home, cancel_requested):
             # Drain concurrently so a full pipe cannot block cancellation or child exit.
             diagnostic = reader.submit(_segmentator_diagnostic, getattr(proc, "stderr", None))
             cancel_started = None
+            last_progress = None
+            emitted_cancelling = False
+            run_started = time.monotonic()
             try:
                 while proc.poll() is None:
                     if cancel_requested and cancel_requested():
+                        if not emitted_cancelling:
+                            emitted_cancelling = True
+                            _forward_progress_event(
+                                progress_cb,
+                                {
+                                    "stage": "cancelling",
+                                    "pct": None,
+                                    "elapsed_s": max(0.0, time.monotonic() - run_started),
+                                },
+                            )
                         if not stop.exists():
                             # Let the runner clean up temporary volumes and refuse publication.
                             stop.touch()
@@ -870,6 +997,11 @@ def _run_segmentator(key, seg_home, cancel_requested):
                         elif cancel_started is not None and (time.monotonic() - cancel_started) >= _CANCEL_GRACE_SECONDS:
                             terminate_process_tree(proc)
                             break
+                    elif progress_cb is not None:
+                        latest = _read_latest_progress_jsonl(progress_file)
+                        if latest is not None and latest != last_progress:
+                            last_progress = latest
+                            _forward_progress_event(progress_cb, latest)
                     try:
                         proc.wait(timeout=0.1)
                     except subprocess.TimeoutExpired:
@@ -878,6 +1010,10 @@ def _run_segmentator(key, seg_home, cancel_requested):
                 if proc.poll() is None:
                     terminate_process_tree(proc)
                 raise
+            if progress_cb is not None and not emitted_cancelling:
+                latest = _read_latest_progress_jsonl(progress_file)
+                if latest is not None and latest != last_progress:
+                    _forward_progress_event(progress_cb, latest)
         check_cancelled(cancel_requested)
         if proc.returncode:
             raise ClinicImportError(f"DentalSegmentator dừng với mã thoát {proc.returncode}. {diagnostic.result()}")
@@ -1043,12 +1179,21 @@ def attach_precomputed_segmentation(
     return attached
 
 
-def segment_clinic_case(bundle: rs.RealSampleBundle, *, seg_home: Path, cancel_requested=None):
+def segment_clinic_case(
+    bundle: rs.RealSampleBundle,
+    *,
+    seg_home: Path,
+    cancel_requested=None,
+    progress_cb=None,
+):
     """Run off the UI thread. Never mutate the live bundle or reuse a demo mask."""
     from .real_segmentation import load_segmentation
 
     validate_clinic_identity(bundle)
-    _run_segmentator(bundle.case_key, seg_home, cancel_requested)
+    if progress_cb is not None:
+        _run_segmentator(bundle.case_key, seg_home, cancel_requested, progress_cb=progress_cb)
+    else:
+        _run_segmentator(bundle.case_key, seg_home, cancel_requested)
     seg = load_segmentation(bundle.out_dir, cancel_requested=cancel_requested)
     validate_clinic_identity(bundle)
     if seg is None:
@@ -1064,5 +1209,19 @@ if __name__ == "__main__":
 
     for variable in ("PYTHONHOME", "PYTHONPATH", "PYTHONNOUSERSITE"):
         os.environ.pop(variable, None)
-    case_key, model_home, stop_file = sys.argv[1:]
-    run_real_segmentation(case_key, seg_home=Path(model_home), cancel_requested=Path(stop_file).exists)
+    raw_progress_path = os.environ.pop(_PROGRESS_ENV_KEY, None)
+    case_key, model_home, stop_file = sys.argv[1:4]
+    progress_cb = None
+    if raw_progress_path and "\x00" not in raw_progress_path:
+        progress_target = Path(raw_progress_path)
+        if progress_target.is_absolute():
+            progress_cb = lambda ev, _p=progress_target: _append_progress_jsonl(_p, ev)
+    if progress_cb is not None:
+        run_real_segmentation(
+            case_key,
+            seg_home=Path(model_home),
+            cancel_requested=Path(stop_file).exists,
+            progress_cb=progress_cb,
+        )
+    else:
+        run_real_segmentation(case_key, seg_home=Path(model_home), cancel_requested=Path(stop_file).exists)

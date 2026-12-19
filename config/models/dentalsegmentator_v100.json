@@ -1,0 +1,78 @@
+{
+  "schema_version": "implantvn.seg_weights_manifest/1",
+  "dataset_name": "Dataset112_DentalSegmentator_v100",
+  "model_version": "DentalSegmentator@Zenodo10829675-v100",
+  "zenodo_concept_record": "10829674",
+  "zenodo_version_record": "10829675",
+  "zenodo_record": "10829675",
+  "zenodo_concept_doi": "10.5281/zenodo.10829674",
+  "zenodo_version_doi": "10.5281/zenodo.10829675",
+  "license": "CC-BY-4.0",
+  "archive": {
+    "filename": "Dataset112_DentalSegmentator_v100.zip",
+    "third_party_md5_prefix": "b71cd523",
+    "measured_local_copy": {
+      "source_label": "measured_local_copy",
+      "measured_date": "2026-12-19",
+      "zenodo_md5_crosschecked": false,
+      "zenodo_verified_by": null,
+      "zenodo_verified_at": null,
+      "md5": "b71cd5230168d28a4f71b078265b76be",
+      "sha256": "bc5510cc93bc2100ab1faccb63512e09c1ca326c738b0a9939c074d82b38a4ac",
+      "bytes": 229747861
+    }
+  },
+  "trainer_folder": "nnUNetTrainer__nnUNetPlans__3d_fullres",
+  "fold_folder": "nnUNetTrainer__nnUNetPlans__3d_fullres/fold_0",
+  "ignored_optional_files": [
+    "nnUNetTrainer__nnUNetPlans__3d_fullres/dataset_fingerprint.json"
+  ],
+  "ignored_optional_files_note": "Ignored intentionally: dataset_fingerprint.json is training-time metadata not read by nnUNetv2_predict inference.",
+  "hash_pin_status": "MEASURED_LOCAL_COPY_UNVERIFIED_AGAINST_ZENODO",
+  "zenodo_verified_by": null,
+  "zenodo_verified_at": null,
+  "measured_local_copy": {
+    "source_label": "measured_local_copy",
+    "measured_date": "2026-12-19",
+    "files": {
+      "checkpoint_final.pth": {
+        "relpath": "nnUNetTrainer__nnUNetPlans__3d_fullres/fold_0/checkpoint_final.pth",
+        "sha256": "a3a91ae0f8d7ab403d8662e47d2f0bdf7fc51e7783b46632841274dff8266c32",
+        "bytes": 247050939
+      },
+      "plans.json": {
+        "relpath": "nnUNetTrainer__nnUNetPlans__3d_fullres/plans.json",
+        "sha256": "74989aadef6110e9fda8bc4138fe4504eac038da9b2315cc25bfdf9e1f153767",
+        "bytes": 11287
+      },
+      "dataset.json": {
+        "relpath": "nnUNetTrainer__nnUNetPlans__3d_fullres/dataset.json",
+        "sha256": "d2fdf28daef6da66a1ed8af68d27cef7ece76410a958f3827a3097ab6b787aa0",
+        "bytes": 283
+      }
+    }
+  },
+  "files": {
+    "checkpoint_final.pth": {
+      "relpath": "nnUNetTrainer__nnUNetPlans__3d_fullres/fold_0/checkpoint_final.pth",
+      "sha256": null,
+      "bytes": null,
+      "measured_local_sha256": "a3a91ae0f8d7ab403d8662e47d2f0bdf7fc51e7783b46632841274dff8266c32",
+      "measured_local_bytes": 247050939
+    },
+    "plans.json": {
+      "relpath": "nnUNetTrainer__nnUNetPlans__3d_fullres/plans.json",
+      "sha256": null,
+      "bytes": null,
+      "measured_local_sha256": "74989aadef6110e9fda8bc4138fe4504eac038da9b2315cc25bfdf9e1f153767",
+      "measured_local_bytes": 11287
+    },
+    "dataset.json": {
+      "relpath": "nnUNetTrainer__nnUNetPlans__3d_fullres/dataset.json",
+      "sha256": null,
+      "bytes": null,
+      "measured_local_sha256": "d2fdf28daef6da66a1ed8af68d27cef7ece76410a958f3827a3097ab6b787aa0",
+      "measured_local_bytes": 283
+    }
+  }
+}

@@ -347,6 +347,7 @@ def _write_vendor_catalog_and_sequence(
     cat = json.loads((_REPO_ROOT / "config" / "catalogs" / "SYNTHETIC.json").read_text(encoding="utf-8"))
     cat["catalog_kind"] = "VENDOR_FIXTURE_TEST_ONLY"
     cat.pop("not_real_clinical_products", None)
+    cat["note"] = "Vendor test fixture rev 1"
     cat["catalog_version"] = "vendor-v265-2026"
     cat["items"] = [
         {
