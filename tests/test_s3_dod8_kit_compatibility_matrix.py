@@ -891,3 +891,36 @@ def test_dental_diameter_symbol_and_step_code_refs_and_lookup_validation() -> No
     assert exc_info2.value.code == "PHI_DETECTED"
     assert "0912345678" not in str(exc_info2.value)
 
+
+def test_bsr_r20_r31_and_slicer_fsp_pin_separation() -> None:
+    # R-20 / R-31: handpiece short_mm/long_mm are driver settings, never head height.
+    b_hp = _make_verified_bundle()
+    b_hp["drill_kit"].pop("handpiece_head_height_mm")
+    b_hp["drill_kit"]["handpiece"] = {
+        "ref": "ALPHA-HP-1",
+        "kit_ref": "ALPHA-KIT-1",
+        "short_mm": 20.0,
+        "long_mm": 28.0,
+        "source": "TEST-IFU",
+    }
+    combo = _find_combo(build_kit_compatibility_matrix([b_hp]), "ALPHA-IMP-4010", "ALPHA-SLV-50", "ALPHA-KIT-1")
+    assert combo.compatible is False
+    assert "HANDPIECE_HEAD_HEIGHT_MISSING" in combo.reason_codes
+    assert combo.handpiece_head_height_mm is None
+    assert combo.total_vertical_clearance_mm is None
+
+    # Slicer-FSP parity (R-10 §3): fixation_pin must never enter catalog.items as an implant.
+    b_pin = _make_verified_bundle()
+    b_pin["items"].append(
+        {
+            "component": "fixation_pin",
+            "ref": "ALPHA-PIN-2010",
+            "diameter_mm": 2.0,
+            "length_mm": 10.0,
+        }
+    )
+    with pytest.raises(KitCompatibilityError) as exc_pin:
+        build_kit_compatibility_matrix([b_pin])
+    assert exc_pin.value.code == "INVALID_ITEM"
+
+

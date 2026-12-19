@@ -23,9 +23,23 @@ Safety & fail-closed guarantees:
 - Aligns structurally with BSR-observed specs (clean-room, zero BSR defaults or ``-1``
   sentinels hardcoded): ``R-08 §5.3`` ``BSP!0x140973210`` depth stack-up
   (``offset + implant_length + sleeve_height + lip_height + drill_tip_length``),
-  ``R-27 §3`` ``BP 140970a70`` drill-stop wall & seating (``outer >= inner + 2 * min_wall``,
-  ``inner < contact``, ``outer > sleeve_id``), and ``config/presets/guide_bsr_observed.json``
-  (diametral tube gap ``0.2 mm`` = ``0.10 mm`` radial, inside ``0.05..0.30 mm``).
+  ``R-08 §5.4`` (no ``-1`` unknown sentinel), ``R-20 §1`` (driver ``short_mm``/``long_mm``
+  never conflated with ``lip`` or ``handpiece_head_height_mm``), ``R-26 §2.2``
+  ``BSP!0x1407ebe50`` (no 32-slot cap, no silent current-kit fallback), ``R-27 §3``
+  ``BP 140970a70`` drill-stop wall & seating (``outer >= inner + 2 * min_wall``,
+  ``inner < contact``, ``outer > sleeve_id``), ``R-31`` (``BlueSkyPlan4_handpieces.xml``
+  lacks head height -> fail closed), and ``config/presets/guide_bsr_observed.json``
+  (diametral tube gap ``0.2 mm`` = ``0.10 mm`` radial and ``R-02 §3.2`` cylinder-to-stop
+  ``0.1 mm`` radial, both inside ``0.05..0.30 mm``).
+- Cross-checked clean-room against OSS (no GPL/code/vendor figures copied):
+  ``Dental-CBCT-Viewer@3251032`` (MIT) ``src/core/guideValidate.ts`` (diametral
+  ``channelTolMm`` -> radial ``/2``; lacks kit/stop/opening checks),
+  ``Slicer-FSP@e016978`` (Apache-2.0 per README/CFF) ``GenericImplCreator`` JSON
+  schema (per-size variable ``Offset``; fixation pins also carry ring fields, so
+  never infer implant/sleeve compatibility from ring fields alone), and
+  ``dentistry-implant-planner@4934dc0`` (MIT) ``dentistry/implants.py`` (generic
+  size envelope only, no drilling protocol or vendor compatibility). The remaining
+  10 cloned OSS repos contain no kit-compatibility / drill-stop matrix logic.
 - Never auto-approves clinical artifacts (``review_status="draft_ai"``,
   ``requires_doctor_confirmation=True`` always).
 """
