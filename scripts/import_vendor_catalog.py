@@ -1914,6 +1914,39 @@ def _scan_meta_underscore_keys(meta_raw: Dict[str, Any], errors: List[Dict[str, 
         )
 
 
+def _derive_pdf_page_refs(
+    items: Sequence[Dict[str, Any]],
+    sleeves: Sequence[Dict[str, Any]],
+    protocols: Sequence[Dict[str, Any]],
+) -> Optional[Dict[str, int]]:
+    """Synthesize provenance.pdf_page_refs strictly from valid integer CSV pdf_page values."""
+    refs: Dict[str, int] = {}
+    imp_pages = [
+        item["pdf_page"]
+        for item in items
+        if isinstance(item, dict) and type(item.get("pdf_page")) is int and item["pdf_page"] >= 1
+    ]
+    if imp_pages:
+        refs["implants"] = min(imp_pages)
+    slv_pages = [
+        slv["pdf_page"]
+        for slv in sleeves
+        if isinstance(slv, dict) and type(slv.get("pdf_page")) is int and slv["pdf_page"] >= 1
+    ]
+    if slv_pages:
+        refs["sleeves"] = min(slv_pages)
+    drill_pages: List[int] = []
+    for proto in protocols:
+        if not isinstance(proto, dict):
+            continue
+        for step in proto.get("steps", ()):
+            if isinstance(step, dict) and type(step.get("pdf_page")) is int and step["pdf_page"] >= 1:
+                drill_pages.append(step["pdf_page"])
+    if drill_pages:
+        refs["drill_protocol"] = min(drill_pages)
+    return refs if refs else None
+
+
 def _assemble_catalog_from_inputs(
     *,
     meta_raw: Dict[str, Any],
@@ -1985,6 +2018,12 @@ def _assemble_catalog_from_inputs(
                         "Provided provenance.pdf_byte_size does not match exact byte size of --pdf on disk.",
                     )
                 )
+        # Synthesize provenance.pdf_page_refs strictly from verified CSV pdf_page integers
+        # when omitted; preserve any explicitly supplied value verbatim so invalid values fail closed.
+        if "pdf_page_refs" not in prov:
+            derived_page_refs = _derive_pdf_page_refs(items, sleeves, protocols)
+            if derived_page_refs is not None:
+                prov["pdf_page_refs"] = derived_page_refs
         # NEVER auto-set human_verified, verified_by, or verified_at!
         catalog["provenance"] = prov
 
