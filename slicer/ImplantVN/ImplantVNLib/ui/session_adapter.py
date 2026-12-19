@@ -743,12 +743,9 @@ class ShellSessionAdapter:
         if cad.sinus_points_lps == self._sinus_inputs():
             return
         from ..logic import sinus_step
+        from .sinus_panel import create_sinus_point_node, ensure_sinus_point_label_and_font
 
         panel.refresh()
-        names = {
-            "seed": "ImplantVN • Hạt giống xoang",
-            "site": "ImplantVN • Điểm mào xương",
-        }
         desired = dict(cad.sinus_points_lps)
         for kind in ("seed", "site"):
             pt = desired.get(kind)
@@ -759,8 +756,10 @@ class ShellSessionAdapter:
                     panel._points.pop(kind, None)
                 continue
             if node is None or node.GetScene() is None:
-                node = sinus_step.create_point_node(names[kind])
+                node = create_sinus_point_node(kind)
                 panel._points[kind] = node
+            else:
+                ensure_sinus_point_label_and_font(node, kind)
             _replace_points(node, (pt,))
         panel.refresh()
 

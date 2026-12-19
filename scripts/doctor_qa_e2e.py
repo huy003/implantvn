@@ -1309,6 +1309,7 @@ class _InSlicerDoctorQARunner:
         for obj, attr in (
             (shell, "_status_label"),
             (getattr(shell, "reg_panel", None), "_status"),
+            (getattr(shell, "sinus_panel", None), "_status"),
             (getattr(shell, "guide_export_panel", None), "status"),
             (getattr(shell, "guide_export_panel", None), "insertion_status"),
             (getattr(shell, "prosthetic_panel", None), "print_label"),
@@ -1677,7 +1678,11 @@ class _InSlicerDoctorQARunner:
             vol = sinus_step.volume_from_mrml(sinus._volume)
             seeds = _air_seeds(vol, pose, sinus._preset)
             _mark(sinus, "seed", sinus._seed_button, seeds[0])
-            self._run_timed(f"persona_a.{key}.sinus_run", sinus._run.click)
+            self._run_timed(
+                f"persona_a.{key}.sinus_run",
+                sinus._run.click,
+                wait_fn=getattr(sinus, "wait_sinus", None),
+            )
             _pump(self.slicer, cycles=2)
             # DQA-04: assert rbh_status != "PASS" and no numeric clearance shown
             rbh_ok = (
