@@ -1,8 +1,12 @@
 """Bước 4: tư thế IOS → CBCT_LPS và các số đo nháp để bác sĩ xem lại."""
 from __future__ import annotations
 
+from collections import OrderedDict
+import hashlib
 import json
+import logging
 import math
+import threading
 import warnings
 from dataclasses import dataclass, field, fields as dc_fields
 from pathlib import Path
@@ -1259,6 +1263,48 @@ def register_reg_step(session: Any) -> None:
 
 # --- A11-16: đề xuất đăng ký IOS -> CBCT tự động (không landmark) -------------------------------------
 
+_LOGGER = logging.getLogger(__name__)
+_TEETH_TARGET_CACHE_MAX = 4
+_TEETH_TARGET_CACHE_LOCK = threading.Lock()
+_TEETH_TARGET_CACHE: "OrderedDict[tuple, tuple[np.ndarray, np.ndarray, dict]]" = OrderedDict()
+
+
+def clear_teeth_target_cache() -> None:
+    """Release cached CBCT teeth surface clouds (call on bundle switch or scene close)."""
+    with _TEETH_TARGET_CACHE_LOCK:
+        _TEETH_TARGET_CACHE.clear()
+
+
+def _mask_cache_digest(
+    arr: np.ndarray,
+    seg_sha: Any,
+    *,
+    source_writeable: Optional[bool] = None,
+) -> tuple[str, Any]:
+    """Return a cheap mutation-safe fingerprint for a boolean segmentation array."""
+    is_immutable = (not arr.flags.writeable) if source_writeable is None else (not source_writeable)
+    if isinstance(seg_sha, str) and seg_sha and is_immutable:
+        return ("meta_ro", seg_sha)
+    if arr.flags.c_contiguous:
+        digest = hashlib.blake2b(memoryview(arr), digest_size=16).digest()
+    else:
+        digest = hashlib.blake2b(np.ascontiguousarray(arr).tobytes(), digest_size=16).digest()
+    return ("blake2b", digest)
+
+
+def _preset_surface_cache_key(preset: RegistrationPreset, exposed_crowns_only: bool) -> tuple[Any, ...]:
+    surf = json.dumps(preset.auto["surface"], sort_keys=True, separators=(",", ":"))
+    return (surf, float(preset.surface_match_radius_mm) if exposed_crowns_only else None)
+
+
+def _readonly_teeth_result(pts: np.ndarray, nrm: np.ndarray, info: dict) -> tuple[np.ndarray, np.ndarray, dict]:
+    pts_ro = np.array(pts, dtype=np.float64, copy=True)
+    nrm_ro = np.array(nrm, dtype=np.float64, copy=True)
+    pts_ro.setflags(write=False)
+    nrm_ro.setflags(write=False)
+    return pts_ro, nrm_ro, dict(info)
+
+
 def teeth_target_from_bundle(
     bundle: Any,
     preset: RegistrationPreset,
@@ -1269,6 +1315,8 @@ def teeth_target_from_bundle(
     Mặc định ``exposed_crowns_only=False`` giữ nguyên toàn bộ răng + chân răng cho ``occlusal_axis`` và dựng máng.
     Khi ``exposed_crowns_only=True`` (dùng cho ``propose_auto_registration``), loại phần bề mặt chân răng chìm trong
     xương ổ cùng hàm (``mandible`` / ``maxilla_skull``) một cách bất biến ``SE(3)`` và bảo toàn chu vi toàn cung.
+    Kết quả trả về là mảng chỉ-đọc (read-only) được đệm an toàn theo ``(id(bundle), id(mask), shape, preset_key)``
+    kèm dấu kiểm nội dung chống ghi đè tại chỗ; gọi :func:`clear_teeth_target_cache` khi đổi ca hoặc đóng scene.
     """
     if not preset.auto:
         raise reg.RegistrationError("Preset thiếu mục auto (đề xuất tự động)")
@@ -1282,7 +1330,9 @@ def teeth_target_from_bundle(
     mask = masks.get(f"{jaw}_teeth") if masks else None
     if mask is None:
         raise reg.RegistrationError("Chưa có phân đoạn răng của hàm này (chạy DentalSegmentator ở Bước 3)")
-    arr = np.asarray(getattr(mask, "data", mask)).astype(bool)
+    raw_arr = np.asarray(getattr(mask, "data", mask))
+    source_writeable = bool(raw_arr.flags.writeable)
+    arr = raw_arr.astype(bool, copy=False)
     affine = np.asarray(getattr(bundle, "volume_affine_lps", None), dtype=np.float64)
     mask_aff = getattr(mask, "affine", getattr(mask, "affine_ijk_to_lps", None))
     if mask_aff is not None:
@@ -1290,32 +1340,70 @@ def teeth_target_from_bundle(
             assert_affine_matches(np.asarray(mask_aff, dtype=np.float64), affine, f"{jaw}_teeth")
         except GeometryError as exc:
             raise reg.RegistrationError(str(exc)) from exc
-    if not exposed_crowns_only:
-        return reg_auto.teeth_surface_from_mask(arr, affine, **preset.auto["surface"])
+
+    seg_meta = getattr(bundle, "seg_meta", None)
+    seg_sha = seg_meta.get("mask_sha256") if isinstance(seg_meta, Mapping) else None
+    preset_key = _preset_surface_cache_key(preset, exposed_crowns_only)
+    aff_bytes = np.ascontiguousarray(affine, dtype=np.float64).tobytes()
 
     bone_key = "mandible" if jaw == "lower" else "maxilla_skull"
-    bone_layer = masks.get(bone_key) if masks else None
+    bone_layer = masks.get(bone_key) if (exposed_crowns_only and masks) else None
     bone_arr: Optional[np.ndarray] = None
     bone_clearance_mm: Optional[float] = None
-    if bone_layer is not None:
+    bone_cache_token: Any = None
+    if exposed_crowns_only and bone_layer is not None:
         bone_aff = getattr(bone_layer, "affine", getattr(bone_layer, "affine_ijk_to_lps", None))
         if bone_aff is not None:
             try:
                 assert_affine_matches(np.asarray(bone_aff, dtype=np.float64), affine, bone_key)
             except GeometryError as exc:
                 raise reg.RegistrationError(str(exc)) from exc
-        cand = np.asarray(getattr(bone_layer, "data", bone_layer))
-        if cand.shape != arr.shape:
+        raw_bone = np.asarray(getattr(bone_layer, "data", bone_layer))
+        if raw_bone.shape != arr.shape:
             raise reg.RegistrationError(
-                f"Mask xương {bone_key!r} có kích thước {cand.shape} không khớp mask răng {arr.shape}"
+                f"Mask xương {bone_key!r} có kích thước {raw_bone.shape} không khớp mask răng {arr.shape}"
             )
         aff_checked = reg_auto._aff(affine)
         max_sp = float(np.linalg.norm(aff_checked[:3, :3], axis=0).max())
-        bone_arr = cand.astype(bool)
+        bone_writeable = bool(raw_bone.flags.writeable)
+        bone_arr = raw_bone.astype(bool, copy=False)
         bone_clearance_mm = max(float(preset.surface_match_radius_mm), 2.0 * max_sp)
-    return reg_auto.teeth_surface_from_mask(
-        arr, affine, bone_mask=bone_arr, bone_clearance_mm=bone_clearance_mm, **preset.auto["surface"]
+        bone_cache_token = (
+            id(bone_layer),
+            bone_arr.shape,
+            _mask_cache_digest(bone_arr, seg_sha, source_writeable=bone_writeable),
+        )
+
+    cache_key = (
+        id(bundle),
+        id(mask),
+        arr.shape,
+        pathway,
+        exposed_crowns_only,
+        preset_key,
+        aff_bytes,
+        _mask_cache_digest(arr, seg_sha, source_writeable=source_writeable),
+        bone_cache_token,
     )
+    with _TEETH_TARGET_CACHE_LOCK:
+        hit = _TEETH_TARGET_CACHE.get(cache_key)
+        if hit is not None:
+            _TEETH_TARGET_CACHE.move_to_end(cache_key)
+            return hit[0], hit[1], dict(hit[2])
+
+    if not exposed_crowns_only:
+        raw_pts, raw_nrm, raw_info = reg_auto.teeth_surface_from_mask(arr, affine, **preset.auto["surface"])
+    else:
+        raw_pts, raw_nrm, raw_info = reg_auto.teeth_surface_from_mask(
+            arr, affine, bone_mask=bone_arr, bone_clearance_mm=bone_clearance_mm, **preset.auto["surface"]
+        )
+    cached_val = _readonly_teeth_result(raw_pts, raw_nrm, raw_info)
+    with _TEETH_TARGET_CACHE_LOCK:
+        _TEETH_TARGET_CACHE[cache_key] = cached_val
+        _TEETH_TARGET_CACHE.move_to_end(cache_key)
+        while len(_TEETH_TARGET_CACHE) > _TEETH_TARGET_CACHE_MAX:
+            _TEETH_TARGET_CACHE.popitem(last=False)
+    return cached_val[0], cached_val[1], dict(cached_val[2])
 
 
 def propose_auto_registration(
@@ -1334,6 +1422,12 @@ def propose_auto_registration(
     t0 = time.perf_counter()
     pts, nrm, info = teeth_target_from_bundle(bundle, preset, True)
     t_surface = time.perf_counter() - t0
+    # Warm the full-teeth (exposed_crowns_only=False) read-only cache on this background thread
+    # so Step 7 / interactive pose drags never pay a cold extraction on the Qt main thread.
+    try:
+        teeth_target_from_bundle(bundle, preset, False)
+    except Exception as exc:  # noqa: BLE001 - optional cache warm must never break auto-registration
+        _LOGGER.debug("reg_step: full-teeth cache warm skipped (%s)", type(exc).__name__)
     mesh = meshes[idx]
     ios = np.asarray(mesh.vertices_lps, dtype=np.float64), np.asarray(mesh.faces)
     if eval_ios is not None or eval_cbct is not None:

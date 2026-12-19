@@ -906,6 +906,7 @@ class DrillProtocolPanel:
             self.card_status.setText(f"BLOCKED · {reason}")
 
     def _clear_all(self, reason: str, *, clear_bundles: bool) -> None:
+        self._preview_gen = int(getattr(self, "_preview_gen", 0)) + 1
         self._remove_preview()
         self.sequence = None
         self.vendor_sequence = None
@@ -921,7 +922,17 @@ class DrillProtocolPanel:
     def clear(self, reason="Chưa có trình tự khoan"):
         self._clear_all(reason, clear_bundles=True)
 
-    def refresh(self, plan, sleeve, kit, catalog_review, *, opening_direction_lps, qc_preset_path=None):
+    def refresh(
+        self,
+        plan,
+        sleeve,
+        kit,
+        catalog_review,
+        *,
+        opening_direction_lps,
+        qc_preset_path=None,
+        defer_preview: bool = False,
+    ):
         import qt
 
         self._clear_all("Chưa có trình tự khoan", clear_bundles=False)
@@ -963,7 +974,26 @@ class DrillProtocolPanel:
         self.status.setText(f"{compact_title} · Nguồn: {source_vi}\n{qc_line_vi}")
         if hasattr(self.status, "setToolTip") and callable(self.status.setToolTip):
             self.status.setToolTip(f"{title_vi}\nNguồn: {source_vi}\n{qc_line_vi}")
-        self.table.setCurrentCell(0, 0)
+        single_shot = getattr(getattr(qt, "QTimer", None), "singleShot", None)
+        if defer_preview and callable(single_shot):
+            gen = int(getattr(self, "_preview_gen", 0))
+            block = getattr(self.table, "blockSignals", None)
+            if callable(block):
+                block(True)
+            try:
+                self.table.setCurrentCell(0, 0)
+            finally:
+                if callable(block):
+                    block(False)
+
+            def _deferred_preview() -> None:
+                if self.widget is None or int(getattr(self, "_preview_gen", 0)) != gen or self.sequence is not sequence:
+                    return
+                self._preview(0, 0, -1, -1)
+
+            single_shot(0, _deferred_preview)
+        else:
+            self.table.setCurrentCell(0, 0)
 
     def _preview(self, row, _col, previous, _previous_col):
         if self.sequence is None or row == previous:

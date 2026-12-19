@@ -707,6 +707,7 @@ class ImplantVNShellView:
         self._pdf_timer: Any = None
         self._pdf_busy_held: bool = False
         self._busy_depth: int = 0
+        self._editor_pending_busy: bool = False
         self._last_max_main_thread_tick_ms: float = 0.0
         self._text_cache: Dict[int, str] = {}
         self._demo_texts: Dict[int, Any] = {}
@@ -1049,7 +1050,9 @@ class ImplantVNShellView:
         page.setSizePolicy(qt.QSizePolicy.Ignored, qt.QSizePolicy.Preferred)
         layout = qt.QVBoxLayout(page)
         layout.setContentsMargins(0, 2, 0, 0)
-        title = qt.QLabel(f"Bước {step.index}: {step.title_vi} ({', '.join(step.f_codes)})")
+        title = qt.QLabel(f"Bước {step.index}: {step.title_vi}")
+        if getattr(step, "f_codes", None) and hasattr(title, "setToolTip") and callable(title.setToolTip):
+            title.setToolTip(f"Mã kiểm định: {', '.join(step.f_codes)}")
         title.setWordWrap(True)
         title.setObjectName("ivnStepTitle")
         note = qt.QLabel(_format_clinician_gate_note(step.gate_note_vi))
@@ -1092,6 +1095,7 @@ class ImplantVNShellView:
             self.implant_edit_panel = ImplantEditPanel(
                 self.session, self._actor_id, self._on_pose_change, on_commit=self._on_implant_commit
             )
+            self.implant_edit_panel.on_pending_changed = self._sync_editor_pending_busy
             layout.addWidget(self.implant_edit_panel.widget)
             self.guide_window_panel = GuideWindowPanel(on_change=self._on_windows_changed)  # A11-05: cửa sổ máng + hốc bậc thang (nháp)
             layout.addWidget(self.guide_window_panel.widget)
@@ -1114,6 +1118,8 @@ class ImplantVNShellView:
             from .sinus_panel import register_sinus_step
 
             self.sinus_panel = register_sinus_step(self.session, layout)
+            if self.sinus_panel is not None:
+                self.sinus_panel.on_result_applied = lambda _res: self._focus_3d_camera_on_step3_roi()
             self.tooth_seg_box = self._collapsible("Tách từng răng 3D · NHÁP", collapsed=True)
             self.tooth_seg_box.toggled.connect(self._refresh_tooth_seg)
             layout.addWidget(self.tooth_seg_box)
@@ -1869,6 +1875,7 @@ class ImplantVNShellView:
     ) -> None:
         if cancel_async:
             self._cancel_shell_async_jobs(include_open=True)
+        self._sync_editor_pending_busy(False)
         self._bone_opacity_user_adjusted = False
         self._case_picker_expanded = False
         self._restore_unregistered_ios_from_step3()
@@ -2039,14 +2046,24 @@ class ImplantVNShellView:
                         if seg_obj is not None and callable(getattr(seg_obj, "GetSegment", None)) and seg_obj.GetSegment(sid) is None:
                             continue
                         set_vis3d(sid, True)
+            sinus_bounds: List[List[float]] = []
+            if pathway == "maxilla":
+                sinus_panel = getattr(self, "sinus_panel", None)
+                for attr in ("_preview", "_lift_preview", "_graft_preview"):
+                    pnode = getattr(sinus_panel, attr, None) if sinus_panel is not None else None
+                    if pnode is not None and callable(getattr(pnode, "GetRASBounds", None)):
+                        sb = [0.0] * 6
+                        pnode.GetRASBounds(sb)
+                        if all(math.isfinite(x) for x in sb) and sb[1] > sb[0] and sb[3] > sb[2] and sb[5] > sb[4]:
+                            sinus_bounds.append(sb)
             target_ids = (
-                ("ivn_mandible", "ivn_canal", "ivn_lower_teeth")
+                ("ivn_canal", "ivn_lower_teeth")
                 if pathway == "mandible"
                 else ("ivn_sinus", "ivn_upper_teeth")
             )
-            fallback_ids = ("ivn_maxilla",) if pathway == "maxilla" else ()
-            bounds_list: List[List[float]] = []
-            if seg_node is not None and callable(getattr(seg_node, "GetSegmentBounds", None)):
+            fallback_ids = ("ivn_mandible",) if pathway == "mandible" else ("ivn_maxilla",)
+            bounds_list: List[List[float]] = list(sinus_bounds)
+            if not bounds_list and seg_node is not None and callable(getattr(seg_node, "GetSegmentBounds", None)):
                 seg = seg_node.GetSegmentation() if callable(getattr(seg_node, "GetSegmentation", None)) else None
                 for id_group in (target_ids, fallback_ids):
                     for sid in id_group:
@@ -2066,10 +2083,10 @@ class ImplantVNShellView:
                 zmin = min(b[4] for b in bounds_list)
                 zmax = max(b[5] for b in bounds_list)
                 center = np.array([(xmin + xmax) * 0.5, (ymin + ymax) * 0.5, (zmin + zmax) * 0.5], dtype=np.float64)
-                span = max(xmax - xmin, ymax - ymin, zmax - zmin, 36.0)
+                span = max(xmax - xmin, ymax - ymin, zmax - zmin, 32.0 if sinus_bounds else 36.0)
                 az = math.radians(32.0)
                 el = math.radians(20.0 if pathway == "mandible" else -14.0)
-                dist = 1.08 * span
+                dist = (0.85 if sinus_bounds else 0.78) * span
                 cam_dir = np.array([math.cos(el) * math.sin(az), -math.cos(el) * math.cos(az), math.sin(el)], dtype=np.float64)
                 pos = center + dist * cam_dir
                 cam.SetFocalPoint(float(center[0]), float(center[1]), float(center[2]))
@@ -2268,13 +2285,49 @@ class ImplantVNShellView:
             except (RuntimeError, TypeError, ValueError, AttributeError) as exc:
                 _LOGGER.debug("ImplantVNShellView._end_sync_busy: restoreOverrideCursor skipped (%s)", type(exc).__name__)
             self._sync_busy_cursor_set = False
-        if int(getattr(self, "_busy_depth", 0) or 0) == 0:
+        if int(getattr(self, "_busy_depth", 0) or 0) == 0 and not getattr(self, "_editor_pending_busy", False):
             bar = getattr(self, "_busy_progress", None)
             if bar is not None and callable(getattr(bar, "setVisible", None)):
                 try:
                     bar.setVisible(False)
                 except (RuntimeError, ValueError) as exc:
                     _LOGGER.debug("ImplantVNShellView._end_sync_busy: setVisible skipped (%s)", type(exc).__name__)
+
+    def _editor_is_pending(self) -> bool:
+        panel = getattr(self, "implant_edit_panel", None)
+        editor = getattr(panel, "editor", None) if panel is not None else None
+        return getattr(editor, "pending", False) is True
+
+    def _sync_editor_pending_busy(self, pending: bool) -> None:
+        """Keep the shell busy progress bar truthfully visible while pose-drag debounce is pending."""
+        active = bool(pending) and not bool(getattr(self, "_closing", False))
+        bar = getattr(self, "_busy_progress", None)
+        if active:
+            self._editor_pending_busy = True
+            if bar is not None and callable(getattr(bar, "setVisible", None)):
+                try:
+                    bar.setVisible(True)
+                    repaint_bar = getattr(bar, "repaint", None)
+                    if callable(repaint_bar):
+                        repaint_bar()
+                except (RuntimeError, ValueError) as exc:
+                    _LOGGER.debug(
+                        "ImplantVNShellView._sync_editor_pending_busy: setVisible(True) skipped (%s)",
+                        type(exc).__name__,
+                    )
+            return
+        if not getattr(self, "_editor_pending_busy", False):
+            return
+        self._editor_pending_busy = False
+        if int(getattr(self, "_busy_depth", 0) or 0) == 0 and int(getattr(self, "_sync_busy_depth", 0) or 0) == 0:
+            if bar is not None and callable(getattr(bar, "setVisible", None)):
+                try:
+                    bar.setVisible(False)
+                except (RuntimeError, ValueError) as exc:
+                    _LOGGER.debug(
+                        "ImplantVNShellView._sync_editor_pending_busy: setVisible(False) skipped (%s)",
+                        type(exc).__name__,
+                    )
 
     def _on_pose_change(self) -> None:
         self._begin_sync_busy("Đang tính lại vùng an toàn sau khi chỉnh vị trí…")
@@ -2288,6 +2341,7 @@ class ImplantVNShellView:
                 self.decision_panel.clear()
             if self.guide_export_panel is not None:
                 self.guide_export_panel.refresh()
+            self._sync_editor_pending_busy(self._editor_is_pending())
             self.request_refresh()
         finally:
             self._end_sync_busy()
@@ -2301,6 +2355,7 @@ class ImplantVNShellView:
             self.guide_window_panel.refresh()
         if self.implant_edit_panel is not None:
             self.implant_edit_panel.refresh()
+            self._sync_editor_pending_busy(self._editor_is_pending())
 
     def _after_session_install(self) -> None:
         self._drop_pano()
@@ -2905,6 +2960,7 @@ class ImplantVNShellView:
         depth = int(getattr(self, "_busy_depth", 0) or 0)
         if force_reset:
             self._busy_depth = 0
+            self._editor_pending_busy = False
             active = False
         elif active:
             if getattr(self, "_closing", False):
@@ -2925,10 +2981,11 @@ class ImplantVNShellView:
                 self._busy_depth = 0
         bar = getattr(self, "_busy_progress", None)
         if bar is not None and callable(getattr(bar, "setVisible", None)):
-            try:
-                bar.setVisible(bool(active))
-            except (RuntimeError, ValueError) as exc:
-                _LOGGER.debug("ImplantVNShellView._set_busy_indicator: setVisible skipped (%s)", type(exc).__name__)
+            if active or not getattr(self, "_editor_pending_busy", False):
+                try:
+                    bar.setVisible(bool(active))
+                except (RuntimeError, ValueError) as exc:
+                    _LOGGER.debug("ImplantVNShellView._set_busy_indicator: setVisible skipped (%s)", type(exc).__name__)
         app = getattr(qt, "QApplication", None) if qt is not None else None
         qt_ns = getattr(qt, "Qt", None) if qt is not None else None
         if active:
@@ -3847,6 +3904,13 @@ class ImplantVNShellView:
     def dispose_panels(self) -> None:
         """Gỡ node MRML/observer của các panel bước (gọi từ cleanup của module)."""
         self._closing = True
+        self._sync_editor_pending_busy(False)
+        try:
+            from ..logic.reg_step import clear_teeth_target_cache
+
+            clear_teeth_target_cache()
+        except Exception as exc:  # noqa: BLE001 - cache clear must never break teardown
+            _LOGGER.debug("ImplantVNShellView.dispose_panels: clear_teeth_target_cache skipped (%s)", type(exc).__name__)
         self._cancel_shell_async_jobs()
         executor = getattr(self, "_shell_executor", None)
         self._shell_executor = None
@@ -4018,6 +4082,7 @@ class ImplantVNShellView:
 
         if self.implant_edit_panel is not None:
             self.implant_edit_panel.refresh()
+            self._sync_editor_pending_busy(self._editor_is_pending())
         if self.guide_export_panel is not None:
             self.guide_export_panel.refresh()
         if self.guide_window_panel is not None and hasattr(self.guide_window_panel, "refresh"):

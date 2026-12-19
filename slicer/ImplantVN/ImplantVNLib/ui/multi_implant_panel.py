@@ -510,6 +510,8 @@ def _format_papilla_label_vi(text: str) -> str:
             items = [part.strip() for part in body.split(";") if part.strip()]
             for item in items:
                 out.append(f"• {item}")
+        elif ln == "Giả định:" or ln.startswith("• "):
+            out.append(ln)
         elif " · " in ln:
             parts = [part.strip() for part in ln.split(" · ") if part.strip()]
             for part in parts:
@@ -517,6 +519,28 @@ def _format_papilla_label_vi(text: str) -> str:
         else:
             out.append(f"• {ln}")
     return "\n".join(out)
+
+
+def _split_assumptions_vi(text: str) -> Tuple[str, str]:
+    """Split a formatted QC label into ``(headline_and_metrics, assumptions_bullets)``."""
+    raw = str(text or "")
+    for marker in ("\nGiả định:\n", "\nGiả định: "):
+        idx = raw.find(marker)
+        if idx >= 0:
+            head = raw[:idx].strip()
+            tail = raw[idx + len(marker):].strip()
+            return head, tail
+    return raw, ""
+
+
+def _style_collapsible_drawer(box: Any) -> None:
+    """Ensure nested ctkCollapsibleButton headers have >=24 px height and clean vertical padding."""
+    if box is None:
+        return
+    if hasattr(box, "setMinimumHeight") and callable(box.setMinimumHeight):
+        box.setMinimumHeight(24)
+    if hasattr(box, "setStyleSheet") and callable(box.setStyleSheet):
+        box.setStyleSheet("ctkCollapsibleButton { min-height: 24px; padding-top: 3px; padding-bottom: 3px; }")
 
 
 def _to_plain_json_value(value: Any, *, depth: int = 0) -> Any:
@@ -816,8 +840,13 @@ class MultiImplantPanel:
             group = ctk.ctkCollapsibleButton()
             group.text = title
             group.collapsed = True
+            _style_collapsible_drawer(group)
             parent.addWidget(group)
             form = qt.QFormLayout(group)
+            if hasattr(form, "setContentsMargins") and callable(form.setContentsMargins):
+                form.setContentsMargins(8, 8, 8, 8)
+            if hasattr(form, "setVerticalSpacing") and callable(form.setVerticalSpacing):
+                form.setVerticalSpacing(6)
             for key, label, _ in fields:
                 field = qt.QLineEdit()
                 field.setPlaceholderText("Để trống = UNKNOWN")
@@ -908,6 +937,7 @@ class MultiImplantPanel:
         self.bridge_box = ctk.ctkCollapsibleButton()
         self.bridge_box.text = "Cầu ảo và kiểm va chạm"
         self.bridge_box.collapsed = True
+        _style_collapsible_drawer(self.bridge_box)
         layout.addWidget(self.bridge_box)
         cad = qt.QVBoxLayout(self.bridge_box)
         if hasattr(cad, "setContentsMargins") and callable(cad.setContentsMargins):
@@ -932,6 +962,17 @@ class MultiImplantPanel:
         self.status = note(layout, "")
         self.allonx_label = note(layout, "")
         self.papilla_label = note(layout, "")
+        self.papilla_assumptions_box = ctk.ctkCollapsibleButton()
+        self.papilla_assumptions_box.text = "Chi tiết giả định"
+        self.papilla_assumptions_box.collapsed = True
+        _style_collapsible_drawer(self.papilla_assumptions_box)
+        if hasattr(self.papilla_assumptions_box, "setVisible") and callable(self.papilla_assumptions_box.setVisible):
+            self.papilla_assumptions_box.setVisible(False)
+        assump_lay = qt.QVBoxLayout(self.papilla_assumptions_box)
+        if hasattr(assump_lay, "setContentsMargins") and callable(assump_lay.setContentsMargins):
+            assump_lay.setContentsMargins(8, 4, 8, 6)
+        self.papilla_assumptions_label = note(assump_lay, "")
+        layout.addWidget(self.papilla_assumptions_box)
         self.report = qt.QPlainTextEdit()
         self.report.setReadOnly(True)
         if hasattr(qt, "Qt") and hasattr(qt.Qt, "ScrollBarAsNeeded") and hasattr(self.report, "setVerticalScrollBarPolicy"):
@@ -1833,6 +1874,7 @@ class MultiImplantPanel:
         if getattr(self, "papilla_label", None) is not None:
             self.papilla_label.setText("")
             _apply_mi_pill_style(self.papilla_label, "")
+        self._set_papilla_assumptions("")
 
     def _finish(self):
         if not self.active() or self.primary_pose != self.editor.current_pose:
@@ -1969,6 +2011,18 @@ class MultiImplantPanel:
         if prev_color is not None and callable(getattr(disp, "SetColor", None)):
             disp.SetColor(*prev_color)
 
+    def _set_papilla_assumptions(self, text: str) -> None:
+        box = getattr(self, "papilla_assumptions_box", None)
+        lbl = getattr(self, "papilla_assumptions_label", None)
+        clean = str(text or "").strip()
+        if lbl is not None and callable(getattr(lbl, "setText", None)):
+            lbl.setText(clean)
+        if box is not None:
+            if hasattr(box, "setVisible") and callable(box.setVisible):
+                box.setVisible(bool(clean))
+            if not clean and hasattr(box, "collapsed"):
+                box.collapsed = True
+
     def _publish_papilla(self):
         """Collect decoupled papilla QC result on UI thread; safe no-op on bare instances."""
         pf = getattr(self, "_papilla_future", None)
@@ -1979,6 +2033,7 @@ class MultiImplantPanel:
         self._papilla_cancel = None
         if cancel_ev is not None and cancel_ev.is_set():
             self._clear_busy_label_only("papilla_label", "_papilla_prev_label_text")
+            self._set_papilla_assumptions("")
             self._stop_timer_if_idle()
             return
         try:
@@ -2005,9 +2060,11 @@ class MultiImplantPanel:
                 None, error_code="QC_UNAVAILABLE"
             )
         self._papilla_prev_label_text = None
+        pap_summary, pap_assumptions = _split_assumptions_vi(pap_text)
         if getattr(self, "papilla_label", None) is not None:
-            self.papilla_label.setText(pap_text)
-            _apply_mi_pill_style(self.papilla_label, pap_text)
+            self.papilla_label.setText(pap_summary)
+            _apply_mi_pill_style(self.papilla_label, pap_summary)
+        self._set_papilla_assumptions(pap_assumptions)
         if getattr(getattr(self, "step", None), "result", None) is not None:
             self._apply_papilla_to_report_and_preview()
         self._stop_timer_if_idle()

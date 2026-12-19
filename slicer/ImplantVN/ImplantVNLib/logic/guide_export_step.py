@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, fields as dc_fields, replace
 import json
+import logging
 import math
 from pathlib import Path
 from time import perf_counter
@@ -38,6 +39,7 @@ from ivn.mesh_qc import MeshError
 
 from .mrml_bridge import _parent_world_matrix_ras
 
+_LOGGER = logging.getLogger(__name__)
 STEP_INDEX = 7
 STATUS_TEXT = "RESEARCH ONLY · ESTIMATED · Bản nháp cần bác sĩ xác nhận"
 UNDERCUT_HEATMAP_NAME = "ESTIMATED · Bản đồ màu vùng lẹm 3D · RESEARCH ONLY"
@@ -800,6 +802,70 @@ def _offset_vertices_along_outward_normals(
     return out
 
 
+def _apply_per_mapper_polygon_offset(
+    disp: Any,
+    *,
+    factor: float = -1.0,
+    units: float = -1.0,
+) -> int:
+    """Apply VTK 9.2 relative per-mapper polygon offset without mutating global static vtkMapper state."""
+    if disp is None:
+        return 0
+    mappers: list[Any] = []
+    seen_ids: set[int] = set()
+    get_mapper = getattr(disp, "GetMapper", None)
+    if callable(get_mapper):
+        try:
+            m = get_mapper()
+            if m is not None and id(m) not in seen_ids:
+                seen_ids.add(id(m))
+                mappers.append(m)
+        except Exception as exc:  # noqa: BLE001 - optional stub/VTK bridge
+            _LOGGER.debug("publish_undercut_heatmap_node: disp.GetMapper skipped (%s)", type(exc).__name__)
+    get_disp_id = getattr(disp, "GetID", None)
+    disp_id = get_disp_id() if callable(get_disp_id) else None
+    if disp_id:
+        try:
+            import slicer as _slicer
+
+            app = getattr(_slicer, "app", None)
+            lm_fn = getattr(app, "layoutManager", None)
+            lm = lm_fn() if callable(lm_fn) else None
+            count_fn = getattr(lm, "threeDViewCount", None) if lm is not None else None
+            n_views = int(count_fn() if callable(count_fn) else (count_fn or 0)) if count_fn is not None else 0
+            widget_fn = getattr(lm, "threeDWidget", None) if lm is not None else None
+            if callable(widget_fn):
+                for idx in range(max(0, n_views)):
+                    w3 = widget_fn(idx)
+                    view_fn = getattr(w3, "threeDView", None) if w3 is not None else None
+                    view = view_fn() if callable(view_fn) else None
+                    dm_fn = getattr(view, "displayableManagerByClassName", None) if view is not None else None
+                    dm = dm_fn("vtkMRMLModelDisplayableManager") if callable(dm_fn) else None
+                    get_actor = getattr(dm, "GetActorByID", None) if dm is not None else None
+                    actor = get_actor(disp_id) if callable(get_actor) else None
+                    act_mapper = actor.GetMapper() if actor is not None and callable(getattr(actor, "GetMapper", None)) else None
+                    if act_mapper is not None and id(act_mapper) not in seen_ids:
+                        seen_ids.add(id(act_mapper))
+                        mappers.append(act_mapper)
+        except Exception as exc:  # noqa: BLE001 - headless/no-3D-view fallback
+            _LOGGER.debug("publish_undercut_heatmap_node: 3D view mapper lookup skipped (%s)", type(exc).__name__)
+
+    applied = 0
+    for mapper in mappers:
+        set_rel = getattr(mapper, "SetRelativeCoincidentTopologyPolygonOffsetParameters", None)
+        if not callable(set_rel):
+            continue
+        try:
+            set_rel(float(factor), float(units))
+            applied += 1
+        except Exception as exc:  # noqa: BLE001 - non-fatal VTK runtime variation
+            _LOGGER.debug(
+                "publish_undercut_heatmap_node: SetRelativeCoincidentTopologyPolygonOffsetParameters skipped (%s)",
+                type(exc).__name__,
+            )
+    return applied
+
+
 def publish_undercut_heatmap_node(
     vertices_lps: Any,
     faces: Any,
@@ -825,13 +891,6 @@ def publish_undercut_heatmap_node(
         verts_disp, faces, undercut_scalars, scalar_mode=scalar_mode,
     )
     scene = slicer.mrmlScene
-    try:
-        from vtkmodules.vtkRenderingCore import vtkMapper
-
-        if hasattr(vtkMapper, "SetResolveCoincidentTopologyToPolygonOffset"):
-            vtkMapper.SetResolveCoincidentTopologyToPolygonOffset()
-    except Exception:  # noqa: BLE001 - optional in headless stubs
-        pass
     color_node = scene.GetFirstNodeByName(_UNDERCUT_COLOR_NODE_NAME) if hasattr(scene, "GetFirstNodeByName") else None
     if color_node is None and hasattr(scene, "AddNewNodeByClass"):
         try:
@@ -844,7 +903,8 @@ def publish_undercut_heatmap_node(
                     color_node.SetTypeToUser()
                 if hasattr(color_node, "SetNumberOfColors"):
                     color_node.SetNumberOfColors(256)
-        except Exception:  # noqa: BLE001 - fallback to display-node default LUT in minimal MRML stubs
+        except Exception as exc:  # noqa: BLE001 - fallback to display-node default LUT in minimal MRML stubs
+            _LOGGER.debug("publish_undercut_heatmap_node: color table fallback (%s)", type(exc).__name__)
             color_node = None
     if color_node is not None and hasattr(color_node, "GetLookupTable") and color_node.GetLookupTable() is not None:
         target_lut = color_node.GetLookupTable()
@@ -872,6 +932,7 @@ def publish_undercut_heatmap_node(
             disp.SetScalarRange(float(srange[0]), float(srange[1]))
         if hasattr(disp, "SetOpacity"):
             disp.SetOpacity(float(opacity))
+        _apply_per_mapper_polygon_offset(disp, factor=-1.0, units=-1.0)
     return node
 
 
@@ -1230,12 +1291,38 @@ def mesh_from_model_node(node: Any) -> tuple[np.ndarray, np.ndarray]:
     from vtkmodules.util.numpy_support import vtk_to_numpy
     from vtkmodules.vtkFiltersCore import vtkTriangleFilter
 
-    triangles = vtkTriangleFilter()
-    triangles.SetInputData(node.GetPolyData())
-    triangles.PassLinesOff()
-    triangles.PassVertsOff()
-    triangles.Update()
-    mesh = triangles.GetOutput()
+    raw_poly = node.GetPolyData()
+    mesh = None
+    try:
+        n_polys = int(raw_poly.GetNumberOfPolys())
+        if (
+            n_polys > 0
+            and int(raw_poly.GetNumberOfStrips()) == 0
+            and int(raw_poly.GetNumberOfLines()) == 0
+            and int(raw_poly.GetNumberOfVerts()) == 0
+        ):
+            polys = raw_poly.GetPolys()
+            conn = polys.GetConnectivityArray() if polys is not None else None
+            offs = polys.GetOffsetsArray() if polys is not None else None
+            if (
+                conn is not None
+                and offs is not None
+                and int(conn.GetNumberOfTuples()) == 3 * n_polys
+                and int(offs.GetNumberOfTuples()) == n_polys + 1
+            ):
+                off_np = vtk_to_numpy(offs)
+                if np.all(np.diff(off_np) == 3):
+                    mesh = raw_poly
+    except (AttributeError, TypeError, ValueError) as exc:
+        _LOGGER.debug("mesh_from_model_node: direct triangle fast-path skipped (%s)", type(exc).__name__)
+        mesh = None
+    if mesh is None:
+        triangles = vtkTriangleFilter()
+        triangles.SetInputData(raw_poly)
+        triangles.PassLinesOff()
+        triangles.PassVertsOff()
+        triangles.Update()
+        mesh = triangles.GetOutput()
     if mesh.GetNumberOfPolys() == 0:
         raise GuidePipelineError("Model IOS không có mặt tam giác")
     vertices = vtk_to_numpy(mesh.GetPoints().GetData())

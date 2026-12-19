@@ -383,6 +383,7 @@ class ImplantEditPanel:
         self._on_commit = on_commit
         self._actor_provider = actor_provider
         self._shell_refresh = shell_refresh
+        self.on_pending_changed: Optional[Callable[[bool], None]] = None
         self._bundle_ref: Any = None
         self._seed_ref: Any = None
         self._preview_mode_ref: Optional[bool] = None
@@ -1279,6 +1280,14 @@ class ImplantEditPanel:
         if self.info_label is not None:
             self.info_label.setText(text)
 
+    def _notify_pending(self, pending: bool) -> None:
+        cb = getattr(self, "on_pending_changed", None)
+        if callable(cb):
+            try:
+                cb(bool(pending))
+            except Exception as exc:  # noqa: BLE001 - busy indicator callback must never break pose UI
+                _LOGGER.debug("ImplantEditPanel: on_pending_changed skipped (%s)", type(exc).__name__)
+
     # --- đồng bộ UI -----------------------------------------------------
     def refresh(self) -> None:
         if not _HAS_QT or getattr(self, "widget", None) is None:
@@ -1293,6 +1302,7 @@ class ImplantEditPanel:
         self.autoplan_btn.setEnabled(key is not None and self._autoplan_future is None)
         self._sync_primary_stability_ui(editor)
         if editor is None:
+            self._notify_pending(False)
             msg = self._error or (
                 self.session.locked_message(7) if self.session.is_real_case()
                 else "Chưa nạp ca phantom hoặc ca thật chưa đủ dữ liệu: chưa chỉnh tay được."
@@ -1336,7 +1346,7 @@ class ImplantEditPanel:
             info = "BLOCKED: " + safe_last_error
         if editor.preview_only:
             info = (f"{ESTIMATED_POSE_VI} · Kéo/xoay hoặc nhập số để xem thử. "
-                    "Xác nhận vị trí và kích thước ở Bước 5 (L8) để lập kế hoạch."
+                    "Xác nhận vị trí và kích thước ở Bước 5 để lập kế hoạch."
                     + (f" {safe_last_error}" if safe_last_error else ""))
         pose = editor.current_pose
         bone_warn = _check_pose_bone_envelope(self.session, pose)
@@ -1363,7 +1373,9 @@ class ImplantEditPanel:
         rep = editor.last_report
         hist_text = "\n".join(editor.history_lines_vi())
         hist_lbl = getattr(self, "history_label", None)
-        if editor.pending or (not editor.preview_only and not editor.report_is_current):
+        is_pending = bool(getattr(editor, "pending", False))
+        self._notify_pending(is_pending)
+        if is_pending or (not editor.preview_only and not editor.report_is_current):
             self.verdict_label.setText("Đang tính toán kiểm tra an toàn sau chỉnh sửa... (kết quả cũ không còn hiệu lực)")
             self.verdict_label.setStyleSheet(_UNKNOWN_STYLE)
             self.report_text.setPlainText("")
