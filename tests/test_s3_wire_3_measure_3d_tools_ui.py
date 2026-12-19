@@ -148,6 +148,10 @@ class _BaseFakeWidget:
         self._items: List[Tuple[str, Any]] = []
         self._current_index = -1
         self.enabled = True
+        self.visible = True
+        self.checkable = False
+        self.size_adjust_policy: Any = None
+        self.min_contents_length: int | None = None
         self.word_wrap = False
         self.text_format: Any = None
         self.line_wrap_mode: Any = None
@@ -155,13 +159,28 @@ class _BaseFakeWidget:
         self.max_height: int | None = None
         self.min_width: int | None = None
         self.tooltip = ""
+        self.decimals = 3
         self.signals_blocked = False
         self.toggled = _FakeSignal()
         self.valueChanged = _FakeSignal()
         self.clicked = _FakeSignal()
 
-    def blockSignals(self, flag: bool) -> None:
+    def blockSignals(self, flag: bool) -> bool:
+        prev = self.signals_blocked
         self.signals_blocked = bool(flag)
+        return prev
+
+    def setVisible(self, flag: bool) -> None:
+        self.visible = bool(flag)
+
+    def setCheckable(self, flag: bool) -> None:
+        self.checkable = bool(flag)
+
+    def setSizeAdjustPolicy(self, policy: Any) -> None:
+        self.size_adjust_policy = policy
+
+    def setMinimumContentsLength(self, n: int) -> None:
+        self.min_contents_length = int(n)
 
     def setEnabled(self, flag: bool) -> None:
         self.enabled = bool(flag)
@@ -199,8 +218,8 @@ class _BaseFakeWidget:
     def setPlaceholderText(self, _text: str) -> None:
         pass
 
-    def setDecimals(self, _d: int) -> None:
-        pass
+    def setDecimals(self, d: int) -> None:
+        self.decimals = int(d)
 
     def setSingleStep(self, _s: float) -> None:
         pass
@@ -371,6 +390,7 @@ def _build_fake_qt(widget_cls: type, *, clipboard: _FakeClipboard | None = None)
 
     class _FakeFormLayout:
         WrapLongRows = 1
+        WrapAllRows = 2
 
         def __init__(self, *_a: Any) -> None:
             self.wrap_policy: Any = None
@@ -382,6 +402,9 @@ def _build_fake_qt(widget_cls: type, *, clipboard: _FakeClipboard | None = None)
 
         def addRow(self, *args: Any) -> None:
             self.rows.append(args)
+
+    class _FakeComboBox(widget_cls):  # type: ignore[valid-type, misc]
+        AdjustToMinimumContentsLengthWithIcon = 1
 
     class _FakeHBoxLayout:
         def __init__(self, *_a: Any) -> None:
@@ -421,7 +444,7 @@ def _build_fake_qt(widget_cls: type, *, clipboard: _FakeClipboard | None = None)
         QPushButton = widget_cls
         QPlainTextEdit = _FakePlainCls
         QLineEdit = widget_cls
-        QComboBox = widget_cls
+        QComboBox = _FakeComboBox
         QTableWidget = _FakeTable
         QTableWidgetItem = _FakeTableItem
         QApplication = _FakeQApp
@@ -488,10 +511,21 @@ def test_panel_wrap_safe_374px_and_f06_clean_labels(
     ui_env: SimpleNamespace,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setitem(sys.modules, "ctk", None)  # type: ignore[arg-type]
     panel, _sess, fake_qt, _actor, _pose = _make_panel(ui_env, monkeypatch)
     assert len(fake_qt._created_layouts) >= 6
     for lay in fake_qt._created_layouts:
-        assert lay.wrap_policy == fake_qt.QFormLayout.WrapLongRows
+        assert lay.wrap_policy == fake_qt.QFormLayout.WrapAllRows
+
+    # Default-collapsed standalone Qt fallback
+    assert panel._tools_collapsed() is True
+    assert panel._tools_body.visible is False
+    panel._tools_toggle_button.clicked.emit(True)
+    assert panel._tools_collapsed() is False
+    assert panel._tools_body.visible is True
+    panel._tools_toggle_button.clicked.emit(False)
+    assert panel._tools_collapsed() is True
+    assert panel._tools_body.visible is False
 
     # Every label created for the new 3D tools section is wrap-safe, PlainText, <= 342px
     for lbl in (
@@ -512,12 +546,62 @@ def test_panel_wrap_safe_374px_and_f06_clean_labels(
         assert edit.line_wrap_mode == fake_qt.QPlainTextEdit.WidgetWidth
         assert edit.max_width is not None and edit.max_width <= 342
 
+    for line_edit in (panel.measure_label_input, panel.measure_rename_input):
+        assert line_edit.max_width is not None and line_edit.max_width <= 342
+        assert line_edit.min_width == 0
+
+    for combo in (panel.hazard_kind_combo, panel.measure_item_combo):
+        assert combo.size_adjust_policy == fake_qt.QComboBox.AdjustToMinimumContentsLengthWithIcon
+        assert combo.min_contents_length == 12
+        assert combo.max_width is not None and combo.max_width <= 342
+        assert combo.min_width == 0
+
     for spin in (panel.caliper_plate_spin, panel.caliper_apical_spin, panel.hazard_radius_spin, panel.hazard_margin_spin):
         _assert_no_f06(spin.tooltip, ctx="preset tooltip")
     assert _read_val(panel.caliper_plate_spin) == pytest.approx(DEFAULT_MIN_BONE_PLATE_MM)
     assert _read_val(panel.caliper_apical_spin) == pytest.approx(DEFAULT_APICAL_SAFETY_MARGIN_MM)
     assert _read_val(panel.hazard_radius_spin) == pytest.approx(0.0)
     assert _read_val(panel.hazard_margin_spin) == pytest.approx(DEFAULT_SAFETY_MARGIN_MM)
+    assert panel.caliper_up[0].decimals == 4
+    assert panel.ruler3d_p1[0].decimals == 3
+    assert panel.hazard_radius_spin.decimals == 3
+
+
+def test_ctk_collapsible_default_collapsed_and_case_switch_resets_defaults(
+    ui_env: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _FakeCollapsible:
+        def __init__(self) -> None:
+            self.text = ""
+            self.collapsed = False
+
+    monkeypatch.setitem(sys.modules, "ctk", SimpleNamespace(ctkCollapsibleButton=_FakeCollapsible))
+    panel, session, _fake_qt, _actor, _pose = _make_panel(ui_env, monkeypatch)
+    assert isinstance(panel.tools_group, _FakeCollapsible)
+    assert panel.tools_group.collapsed is True
+    assert panel._tools_collapsed() is True
+
+    # Simulate user expanding and changing defaults on Case A
+    panel.tools_group.collapsed = False
+    panel.hazard_radius_spin.setValue(1.85)
+    panel.hazard_margin_spin.setValue(3.5)
+    panel.caliper_plate_spin.setValue(2.2)
+    panel.caliper_apical_spin.setValue(4.0)
+    panel.hazard_kind_combo.setCurrentIndex(2)
+    _set_point(panel.ruler3d_p2, (42.5, 11.2, -3.4))
+    assert panel.add_3d_ruler() is not None
+
+    # Switch case -> collapses again and resets every spinbox/combo to defaults
+    session.demo_bundle = SimpleNamespace(is_real=False, pathway="maxilla", case_key="syn_upper")
+    panel.refresh()
+    assert panel.tools_group.collapsed is True
+    assert _read_val(panel.hazard_radius_spin) == pytest.approx(0.0)
+    assert _read_val(panel.hazard_margin_spin) == pytest.approx(DEFAULT_SAFETY_MARGIN_MM)
+    assert _read_val(panel.caliper_plate_spin) == pytest.approx(DEFAULT_MIN_BONE_PLATE_MM)
+    assert _read_val(panel.caliper_apical_spin) == pytest.approx(DEFAULT_APICAL_SAFETY_MARGIN_MM)
+    assert panel.hazard_kind_combo.currentIndex == 0
+    assert tuple(_read_val(s) for s in panel.ruler3d_p2) == pytest.approx((10.0, 0.0, 0.0))
 
 
 # ---------------------------------------------------------------------------
@@ -622,12 +706,54 @@ def test_all_five_tools_analytical_undo_redo_se3_and_json_roundtrip(
     assert p_caution is not None and p_caution.safety_band == "CAUTION"
     assert "THẬN TRỌNG" in _read_lbl(panel.hazard_result)
 
+    # CAUTION boundary near 2.0 mm must display 3 decimals (not misleading "2.00 mm")
+    _set_point(panel.hazard_point, (10.0, 0.0, 3.249))
+    p_edge = panel.add_hazard_probe()
+    assert p_edge is not None and p_edge.safety_band == "CAUTION"
+    assert "1.999 mm" in _read_lbl(panel.hazard_result)
+
     # DANGER_BREACH + penetration: point at (10, 0, 0.5) -> clearance -0.75
     _set_point(panel.hazard_point, (10.0, 0.0, 0.5))
     p_breach = panel.add_hazard_probe()
     assert p_breach is not None and p_breach.safety_band == "DANGER_BREACH"
     assert p_breach.penetrates_hazard is True
     assert "XUYÊN VÀO VÙNG NGUY HIỂM" in _read_lbl(panel.hazard_result)
+
+    # Corrupt canal radii fail closed without overwriting curve/radius; None resets radius to 0.0
+    prev_curve = panel.hazard_curve_edit.toPlainText()
+    bad_canal = SimpleNamespace(
+        points=np.array([[1.0, 2.0, 3.0], [11.0, 2.0, 3.0]], dtype=np.float64),
+        radii_mm=np.array([99.0, 99.0], dtype=np.float64),
+    )
+    monkeypatch.setattr(ui_env.implant_edit, "clinician_canal_for", lambda _s: (bad_canal, None))
+    assert panel.load_hazard_curve_from_canal() is False
+    assert panel.hazard_curve_edit.toPlainText() == prev_curve
+    assert _read_val(panel.hazard_radius_spin) == pytest.approx(1.25, abs=1e-9)
+
+    bool_canal = SimpleNamespace(
+        points=np.array([[1.0, 2.0, 3.0], [11.0, 2.0, 3.0]], dtype=np.float64),
+        radii_mm=np.array([True, True], dtype=bool),
+    )
+    monkeypatch.setattr(ui_env.implant_edit, "clinician_canal_for", lambda _s: (bool_canal, None))
+    assert panel.load_hazard_curve_from_canal() is False
+    assert panel.hazard_curve_edit.toPlainText() == prev_curve
+
+    no_rad_canal = SimpleNamespace(
+        points=np.array([[0.0, 0.0, 0.0], [20.0, 0.0, 0.0]], dtype=np.float64),
+        radii_mm=None,
+    )
+    monkeypatch.setattr(ui_env.implant_edit, "clinician_canal_for", lambda _s: (no_rad_canal, None))
+    assert panel.load_hazard_curve_from_canal() is True
+    assert _read_val(panel.hazard_radius_spin) == pytest.approx(0.0, abs=1e-9)
+
+    var_rad_canal = CanalPath(
+        points=np.array([[0.0, 0.0, 0.0], [20.0, 0.0, 0.0]], dtype=np.float64),
+        radii_mm=np.array([1.0, 1.5], dtype=np.float64),
+    )
+    monkeypatch.setattr(ui_env.implant_edit, "clinician_canal_for", lambda _s: (var_rad_canal, None))
+    assert panel.load_hazard_curve_from_canal() is True
+    assert _read_val(panel.hazard_radius_spin) == pytest.approx(1.5, abs=1e-9)
+    assert "bảo thủ" in _read_lbl(panel.hazard_result)
 
     # Export JSON and check strict round-trip & clipboard copy
     raw_json = panel.export_measurements_json()
@@ -719,6 +845,57 @@ def test_zero_echo_phi_f06_and_malformed_curve_fail_closed(
     assert panel.add_hazard_probe() is None
     assert bad_curve_secret not in panel.hazard_result.text
     assert bad_curve_secret not in panel.tools_status.text
+
+    # Direct parser check: zero-echo __cause__, rejects underscores and >100k points
+    with pytest.raises(ui_env.panel_mod.ClinicalMeasurementError) as exc_info:
+        ui_env.panel_mod._parse_polyline_text(f"{bad_curve_secret}, 0, 0\n1, 2, 3")
+    assert bad_curve_secret not in str(exc_info.value)
+    assert exc_info.value.__cause__ is None
+
+    with pytest.raises(ui_env.panel_mod.ClinicalMeasurementError):
+        ui_env.panel_mod._parse_polyline_text("1_000, 0, 0\n2, 0, 0")
+
+    # Host paths rejected zero-echo in label & rename inputs
+    for host_path in (
+        "/Users/alice/cbct.nrrd",
+        "C:\\Users\\alice\\case.stl",
+        "\\\\server\\share\\scan.dcm",
+        "file:///tmp/case.json",
+    ):
+        panel.measure_label_input.setText(host_path)
+        assert panel.add_3d_ruler() is None
+        assert host_path not in panel.ruler3d_result.text
+        assert host_path not in panel.tools_status.text
+    panel.measure_label_input.setText("Sach")
+    assert panel.add_3d_ruler() is not None
+    assert panel.rename_selected_measurement("C:\\Users\\alice\\leak.dcm") is False
+    assert "alice" not in panel.tools_status.text
+
+    # Fail-closed Qt value/index/blockSignals helpers
+    bad_spin = SimpleNamespace(value=np.bool_(True))
+    assert math.isnan(ui_env.panel_mod._qt_read_value(bad_spin, default=1.5))
+    bad_spin_str = SimpleNamespace(value="not-a-number")
+    assert math.isnan(ui_env.panel_mod._qt_read_value(bad_spin_str, default=1.5))
+    assert ui_env.panel_mod._qt_read_value(None, default=1.5) == 1.5
+    assert ui_env.panel_mod._qt_combo_index(SimpleNamespace(currentIndex=True)) == -1
+    assert ui_env.panel_mod._qt_combo_index(SimpleNamespace(currentIndex=1.9)) == -1
+    assert ui_env.panel_mod._qt_combo_index(SimpleNamespace(currentIndex="0")) == -1
+    assert ui_env.panel_mod._qt_combo_index(SimpleNamespace(currentIndex=np.int64(2))) == 2
+    chk = _PythonQtWidget()
+    chk.blockSignals(True)
+    ui_env.panel_mod._qt_set_checked(chk, True)
+    assert chk.signals_blocked is True
+
+    # QApplication.instance() is None must skip clipboard() cleanly
+    fake_qt = sys.modules["qt"]
+    monkeypatch.setattr(fake_qt.QApplication, "instance", staticmethod(lambda: None), raising=False)
+    monkeypatch.setattr(
+        fake_qt.QApplication,
+        "clipboard",
+        staticmethod(lambda: (_ for _ in ()).throw(AssertionError("clipboard called without QApp"))),
+        raising=False,
+    )
+    assert panel.export_measurements_json() is not None
 
 
 # ---------------------------------------------------------------------------
@@ -881,10 +1058,10 @@ def test_slicer_markup_picking_ras_to_lps_and_dispose_cleanup(
                 break
 
     scripted = {
-        "Đặt 2 điểm P1→P2": [(-10.0, -20.0, 5.0), (-13.0, -24.0, 5.0)],  # LPS: (10,20,5) -> (13,24,5) = 5 mm
+        "Đặt 2 điểm P1→P2": [(-10.123456, -20.654321, 5.004999), (-13.123456, -24.654321, 5.004999)],  # exact 5 mm
         "Đặt 3 điểm A→Đỉnh B→C": [(-1.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, -1.0, 0.0)],  # 90°
         "Đặt 4 mốc": [(0.0, 0.0, 10.0), (-3.0, 0.0, 8.0), (3.0, 0.0, 8.0), (0.0, 0.0, 0.0)],  # W=6, H=10
-        "Đặt ≥2 điểm": [(0.0, 0.0, 0.0), (-10.0, 0.0, 0.0)],
+        "Đặt ≥2 điểm": [(0.0, 0.0, 0.0), (-10.123456, 0.0, 0.0)],
     }
 
     def _add_node(_cls_name: str, name: str) -> Any:
@@ -895,11 +1072,15 @@ def test_slicer_markup_picking_ras_to_lps_and_dispose_cleanup(
                 return node
         raise AssertionError(f"unexpected node name: {name}")
 
+    start_modes: List[bool] = []
     fake_scene = SimpleNamespace(
         AddNewNodeByClass=_add_node,
         RemoveNode=lambda n: (setattr(n, "_in_scene", False), removed_nodes.append(n.GetID())),
     )
-    fake_logic = SimpleNamespace(SetActiveList=lambda _n: None, StartPlaceMode=lambda _p: True)
+    fake_logic = SimpleNamespace(
+        SetActiveList=lambda _n: None,
+        StartPlaceMode=lambda p: (start_modes.append(bool(p)), True)[1],
+    )
     fake_slicer = SimpleNamespace(
         mrmlScene=fake_scene,
         modules=SimpleNamespace(markups=SimpleNamespace(logic=lambda: fake_logic)),
@@ -914,6 +1095,8 @@ def test_slicer_markup_picking_ras_to_lps_and_dispose_cleanup(
 
     for key in ("ruler3d", "angle3d", "caliper", "hazard_curve"):
         panel._place_tool_markup(key)
+    # Multi-point markups MUST use persistent placement (True); _read_tool_markup stops it.
+    assert start_modes == [True, True, True, True]
 
     # Variable-length curve with 1 undefined point must wait instead of throwing
     curve_node = nodes["Đặt ≥2 điểm"]
@@ -922,9 +1105,14 @@ def test_slicer_markup_picking_ras_to_lps_and_dispose_cleanup(
     assert panel.hazard_curve_edit.toPlainText() == ""
     curve_node._defined = 2
     curve_node.fire_defined()
-    assert "10.000, 0.000, 0.000" in panel.hazard_curve_edit.toPlainText()
+    assert "10.123456, 0.000000, 0.000000" in panel.hazard_curve_edit.toPlainText()
 
+    # Simulate rounding QDoubleSpinBox (real Slicer Qt) and duplicate callback events
+    for spin in (*panel.ruler3d_p1, *panel.ruler3d_p2):
+        orig_set = spin.setValue
+        spin.setValue = lambda v, _fn=orig_set, _d=spin.decimals: _fn(round(float(v), _d))
     nodes["Đặt 2 điểm P1→P2"].fire_defined()
+    nodes["Đặt 2 điểm P1→P2"].fire_defined()  # duplicate event must not double-append
     nodes["Đặt 3 điểm A→Đỉnh B→C"].fire_defined()
     nodes["Đặt 4 mốc"].fire_defined()
     assert len(panel._measurement_set) == 3
@@ -932,9 +1120,19 @@ def test_slicer_markup_picking_ras_to_lps_and_dispose_cleanup(
     m_angle = panel._measurement_set.items[1]
     m_caliper = panel._measurement_set.items[2]
     assert isinstance(m_ruler, LinearRulerMeasurement) and m_ruler.distance_mm == pytest.approx(5.0, abs=1e-12)
-    assert m_ruler.p1_lps == pytest.approx((10.0, 20.0, 5.0), abs=1e-12)
+    assert m_ruler.p1_lps == pytest.approx((10.123456, 20.654321, 5.004999), abs=1e-12)
     assert isinstance(m_angle, AngleProtractorMeasurement) and m_angle.angle_deg == pytest.approx(90.0, abs=1e-12)
     assert isinstance(m_caliper, RidgeCrossSectionCaliper) and m_caliper.ridge_width_mm == pytest.approx(6.0, abs=1e-12)
+
+    # defined_markup_points_lps failure reports to BOTH target label and tools_status
+    def _boom(*_a: Any, **_kw: Any) -> Any:
+        raise ui_env.panel_mod.ResliceMeasureError("bad markup coord")
+
+    monkeypatch.setattr(ui_env.panel_mod, "defined_markup_points_lps", _boom)
+    panel._last_markup_pts.pop("angle3d", None)
+    nodes["Đặt 3 điểm A→Đỉnh B→C"].fire_defined()
+    assert "bad markup coord" in _read_lbl(panel.angle3d_result)
+    assert "bad markup coord" in _read_lbl(panel.tools_status)
 
     panel.dispose()
     assert len(removed_nodes) == 4
@@ -1082,6 +1280,7 @@ def test_legacy_distance_ruler_syncs_into_measurement_set(
     monkeypatch.setitem(sys.modules, "slicer", fake_slicer)
     panel._rulers["distance"] = line_node
     panel._read_ruler("distance")
+    panel._read_ruler("distance")  # duplicate event must not double-append
     assert _read_lbl(panel._ruler_labels["distance"]) == (
         "Khoảng cách thẳng giữa hai điểm đã chọn · 4.000 mm"
     )
