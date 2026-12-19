@@ -17,10 +17,14 @@ Grid & coordinate conventions (aligned with ``ivn.geom.grid``, ``ivn.frames``,
 - All scalar clinical thresholds are exposed as explicit configurable keyword parameters
   with documented defaults (``preset_source="guideline_default"``). Per
   ``docs/research/BSR_OSS_EXHAUSTION_TRACKER.json`` (``BSR-SINUS-GRAFT``) and
-  ``config/presets/sinus_bsr_observed.json``, BSR provides no formula for sinus floor
-  elevation, bone grafting, or alveolar bone reduction planes; defaults align with
-  ``config/presets/socket_engagement_qc_ivn.json`` (``max_ungrafted_jumping_gap_mm=2.0``)
-  and ``config/presets/lateral_sinus_window_qc_ivn.json`` (``2.0 mm`` clearance).
+  ``config/presets/sinus_bsr_observed.json``, BSR provides no formula or threshold for
+  sinus floor elevation, bone grafting, socket jumping gap, or alveolar bone reduction
+  planes; defaults align with ``config/presets/socket_engagement_qc_ivn.json``
+  (``max_ungrafted_jumping_gap_mm=2.0``) and ``config/presets/lateral_sinus_window_qc_ivn.json``
+  (``2.0 mm`` clearance).
+  Note on thickened Schneiderian mucosa (matching ``ivn.sinus_lift``): callers passing
+  ``sinus_mask`` to :func:`estimate_sinus_graft_dome_volume` should supply the full bony
+  sinus cavity mask rather than an air-only lumen mask when mucosal thickening is present.
 """
 from __future__ import annotations
 
@@ -32,6 +36,7 @@ from typing import Any, Dict, FrozenSet, List, Optional, Tuple
 
 import numpy as np
 from scipy import ndimage
+from scipy.spatial import cKDTree
 
 from ivn.bone_reduction_qc import AlveoloplastyPlaneSpec
 from ivn.geom.geometry import CroppedMask
@@ -139,6 +144,25 @@ def _coerce_finite_float(
     return 0.0 if out == 0.0 else out
 
 
+def _take_bounded_list(value: Any, max_items: int, label: str, *, exact_len: Optional[int] = None) -> List[Any]:
+    """Materialize an iterable into a list without draining unbounded generators."""
+    try:
+        it = iter(value)
+    except TypeError:
+        raise BoneGraftReductionError(f"{label}: expected iterable") from None
+    out: List[Any] = []
+    limit = exact_len if exact_len is not None else max_items
+    for item in it:
+        out.append(item)
+        if len(out) > limit:
+            if exact_len is not None:
+                raise BoneGraftReductionError(f"{label}: expected exactly {exact_len} elements")
+            raise BoneGraftReductionError(f"{label}: element count exceeds allowed limit")
+    if exact_len is not None and len(out) != exact_len:
+        raise BoneGraftReductionError(f"{label}: expected exactly {exact_len} elements")
+    return out
+
+
 def _coerce_vec3(value: Any, label: str, *, max_abs: float = _MAX_COORD_MM) -> np.ndarray:
     if value is None or isinstance(value, (bool, np.bool_, str, bytes, bytearray, dict, set, frozenset)):
         raise BoneGraftReductionError(f"{label}: expected 3-element numeric vector")
@@ -157,13 +181,7 @@ def _coerce_vec3(value: Any, label: str, *, max_abs: float = _MAX_COORD_MM) -> n
         else:
             raise BoneGraftReductionError(f"{label}: expected real numeric vector")
     else:
-        try:
-            seq = list(value)
-        except TypeError:
-            raise BoneGraftReductionError(f"{label}: expected iterable 3-vector") from None
-        if len(seq) != 3:
-            raise BoneGraftReductionError(f"{label}: expected exactly 3 elements")
-        items = seq
+        items = _take_bounded_list(value, 3, label, exact_len=3)
     return np.array(
         [
             _coerce_finite_float(items[0], f"{label}[0]", allow_negative=True, max_abs=max_abs),
@@ -195,7 +213,7 @@ def _validate_mask_and_affine(
     *,
     allow_empty: bool = False,
 ) -> Tuple[np.ndarray, np.ndarray, Tuple[float, float, float], float]:
-    if not isinstance(mask, np.ndarray) or mask.ndim != 3:
+    if type(mask) is not np.ndarray or mask.ndim != 3:
         raise BoneGraftReductionError(f"{mask_name}: expected 3D numpy.ndarray [k, j, i]")
     if mask.dtype != np.dtype(bool):
         raise BoneGraftReductionError(f"{mask_name}: expected dtype bool, got {mask.dtype}")
@@ -238,11 +256,8 @@ def _validate_hazard_points(points: Any) -> np.ndarray:
         if not np.all(np.isfinite(arr)) or float(np.max(np.abs(arr))) > _MAX_COORD_MM:
             raise BoneGraftReductionError("hazard_points_lps: non-finite or out-of-range coordinates")
         return arr.copy()
-    try:
-        rows = list(points)
-    except TypeError:
-        raise BoneGraftReductionError("hazard_points_lps: expected iterable of 3D points") from None
-    if len(rows) < 1 or len(rows) > _MAX_HAZARD_POINTS:
+    rows = _take_bounded_list(points, _MAX_HAZARD_POINTS, "hazard_points_lps")
+    if len(rows) < 1:
         raise BoneGraftReductionError("hazard_points_lps: point count out of allowed range")
     return np.vstack([_coerce_vec3(row, f"hazard_points_lps[{r}]") for r, row in enumerate(rows)])
 
@@ -414,7 +429,10 @@ def _compute_plateau_width_profile(
     t_max = float(np.max(t_coords))
     b_min = float(np.min(b_coords))
     b_max = float(np.max(b_coords))
-    bbox_uv = (t_min, t_max, b_min, b_max)
+    # Express plateau bbox in the plane's local frame anchored at p_anchor (origin_lps_mm).
+    u_off = float(np.dot(c_plane, t_hat))
+    v_off = float(np.dot(c_plane, b_hat))
+    bbox_uv = (t_min + u_off, t_max + u_off, b_min + v_off, b_max + v_off)
 
     n_bins = max(1, int(math.floor((t_max - t_min) / bin_step)) + 1)
     bin_indices = np.clip(np.floor((t_coords - t_min) / bin_step).astype(np.int64), 0, n_bins - 1)
@@ -438,7 +456,8 @@ def _compute_plateau_width_profile(
     use_arch_edt = (not explicit_bl) and (centroid_empty or multi_seg_bins >= 3)
 
     if use_arch_edt:
-        ds = min(spacing)
+        # Match in-plane projected voxel extents so anisotropic thick slices never leave empty stripes.
+        ds = max(min(spacing), w_t, w_b)
         pad = 2
         nt = int(math.ceil((t_max - t_min) / ds)) + 1 + 2 * pad
         nb = int(math.ceil((b_max - b_min) / ds)) + 1 + 2 * pad
@@ -539,6 +558,60 @@ def _dome_envelope_bbox_kji(
     if k1 <= k0 or j1 <= j0 or i1 <= i0:
         return None
     return (k0, k1, j0, j1, i0, i1)
+
+
+def _dome_exceeds_fov(
+    floor_base_lps: np.ndarray,
+    apex_lps: np.ndarray,
+    axis_unit: np.ndarray,
+    height_mm: float,
+    radius_mm: float,
+    dome_profile: str,
+    aff: np.ndarray,
+    shape_kji: Tuple[int, int, int],
+) -> bool:
+    """Exact support-function check verifying whether any dome point leaves outer voxel faces."""
+    inv_aff = np.linalg.inv(aff)
+    inv_lin = inv_aff[:3, :3]
+    c_ijk = inv_lin @ floor_base_lps + inv_aff[:3, 3]
+    shape_ijk = (shape_kji[2], shape_kji[1], shape_kji[0])
+    coord_scale = max(
+        1.0,
+        float(np.max(np.abs(floor_base_lps))),
+        float(np.max(np.abs(apex_lps))),
+    )
+    fov_tol = max(1e-6, 1e-11 * coord_scale)
+
+    for a in range(3):
+        r = inv_lin[a, :]
+        r_u = float(np.dot(r, axis_unit))
+        r_perp_vec = r - r_u * axis_unit
+        r_p = math.hypot(float(r_perp_vec[0]), float(r_perp_vec[1]), float(r_perp_vec[2]))
+        if dome_profile == "cylinder":
+            d_min = min(0.0, height_mm * r_u) - radius_mm * r_p
+            d_max = max(0.0, height_mm * r_u) + radius_mm * r_p
+        elif dome_profile == "ellipsoid":
+            diag = math.hypot(height_mm * r_u, radius_mm * r_p)
+            d_max = diag if r_u >= 0.0 else radius_mm * r_p
+            d_min = -diag if r_u <= 0.0 else -radius_mm * r_p
+        else:  # paraboloid: 0 <= w <= H * (1 - t^2), t = ||v|| / R in [0, 1]
+            max_cands = [radius_mm * r_p, height_mm * r_u]
+            if r_u < 0.0:
+                t_star = min(1.0, max(0.0, (radius_mm * r_p) / (-2.0 * height_mm * r_u)))
+                max_cands.append(height_mm * r_u * (1.0 - t_star * t_star) + radius_mm * r_p * t_star)
+            d_max = max(max_cands)
+
+            min_cands = [-radius_mm * r_p, height_mm * r_u]
+            if r_u > 0.0:
+                t_star = min(1.0, max(0.0, (radius_mm * r_p) / (2.0 * height_mm * r_u)))
+                min_cands.append(height_mm * r_u * (1.0 - t_star * t_star) - radius_mm * r_p * t_star)
+            d_min = min(min_cands)
+
+        lo = float(c_ijk[a]) + d_min
+        hi = float(c_ijk[a]) + d_max
+        if lo < -0.5 - fov_tol or hi > (float(shape_ijk[a]) - 0.5) + fov_tol:
+            return True
+    return False
 
 
 # =============================================================================
@@ -920,14 +993,20 @@ def simulate_bone_reduction_plane(
         h_signed = -((hazards - p_anchor[None, :]) @ n_occ)
         min_height_to_hazard = float(np.min(h_signed))
         if plateau_pts.shape[0] > 0:
-            # Exact Euclidean distance from hazard points to plateau voxels (bounded memory chunks).
-            best_d2 = math.inf
-            for h_idx in range(hazards.shape[0]):
-                diff = plateau_pts - hazards[h_idx][None, :]
-                d2 = float(np.min(np.einsum("ij,ij->i", diff, diff)))
-                if d2 < best_d2:
-                    best_d2 = d2
-            min_euclid_to_plateau = math.sqrt(best_d2) if math.isfinite(best_d2) else None
+            # Exact Euclidean distance from hazard points to plateau voxels (cKDTree prevents O(M*N) DoS).
+            if hazards.shape[0] * plateau_pts.shape[0] <= 50_000:
+                best_d2 = math.inf
+                for h_idx in range(hazards.shape[0]):
+                    diff = plateau_pts - hazards[h_idx][None, :]
+                    d2 = float(np.min(np.einsum("ij,ij->i", diff, diff)))
+                    if d2 < best_d2:
+                        best_d2 = d2
+                min_euclid_to_plateau = math.sqrt(best_d2) if math.isfinite(best_d2) else None
+            else:
+                tree = cKDTree(plateau_pts)
+                dists, _ = tree.query(hazards, k=1)
+                min_d = float(np.min(dists))
+                min_euclid_to_plateau = min_d if math.isfinite(min_d) else None
 
     flags: List[str] = []
     has_failure = False
@@ -951,9 +1030,8 @@ def simulate_bone_reduction_plane(
         tol_rbh = _BOUNDARY_TOL_MM * max(1.0, abs(min_rbh_thr))
         if min_height_to_hazard < min_haz_thr - tol_haz:
             flags.append("HAZARD_BREACH")
-            flags.append("INSUFFICIENT_RESIDUAL_BONE")
             has_failure = True
-        elif min_height_to_hazard < min_rbh_thr - tol_rbh:
+        if min_height_to_hazard < min_rbh_thr - tol_rbh:
             flags.append("INSUFFICIENT_RESIDUAL_BONE")
             has_failure = True
 
@@ -1108,12 +1186,23 @@ def estimate_socket_jumping_gap_volume(
         b_hat = None
         buccal_source = "inferred_symmetric_fallback"
         if gap_count > 0:
-            gap_offset = _two_pass_mean(perp[outside_implant])
+            perp_out = perp[outside_implant]
+            gap_offset = _two_pass_mean(perp_out)
             off_norm = math.hypot(float(gap_offset[0]), float(gap_offset[1]), float(gap_offset[2]))
             sock_scale = max(1.0, float(np.sqrt(np.max(r_sq))))
             if off_norm > 1e-3 * sock_scale:
                 b_hat = gap_offset / off_norm
                 buccal_source = "inferred_max_gap_centroid"
+            else:
+                # Centered non-circular sockets (ellipse, square, etc.): follow max radial gap
+                # so the inferred axis stays strictly SE(3)-equivariant and conservative.
+                r_sq_out = r_sq[outside_implant]
+                idx_max = int(np.argmax(r_sq_out))
+                r_max_vec = perp_out[idx_max]
+                r_max_norm = math.hypot(float(r_max_vec[0]), float(r_max_vec[1]), float(r_max_vec[2]))
+                if r_max_norm > _MIN_DIR_NORM:
+                    b_hat = r_max_vec / r_max_norm
+                    buccal_source = "inferred_max_gap_radial"
         if b_hat is None:
             # LPS anterior (-Y) fallback when axis is symmetric and caller omitted buccal_dir_lps.
             fallback_hint = np.array([0.0, -1.0, 0.0], dtype=np.float64)
@@ -1136,13 +1225,17 @@ def estimate_socket_jumping_gap_volume(
     u_t = perp @ t_hat
 
     by_depth: List[Tuple[float, Optional[float]]] = []
+    any_depth_outside_implant = False
     for depth in depths:
         w_d = w_crest + depth
         in_slice = np.abs(w - w_d) <= half_slab
         if not bool(in_slice.any()):
             by_depth.append((depth, None))
             continue
-        r_imp_d = (r_top + (w_d / length) * (r_apex - r_top)) if (-_BOUNDARY_TOL_MM <= w_d <= length + _BOUNDARY_TOL_MM) else 0.0
+        in_implant_span = -_BOUNDARY_TOL_MM <= w_d <= length + _BOUNDARY_TOL_MM
+        if not in_implant_span:
+            any_depth_outside_implant = True
+        r_imp_d = (r_top + (w_d / length) * (r_apex - r_top)) if in_implant_span else 0.0
         in_buccal_corr = in_slice & (np.abs(u_t) <= half_corridor) & (u_b >= 0.0)
         if not bool(in_buccal_corr.any()):
             by_depth.append((depth, 0.0))
@@ -1157,13 +1250,35 @@ def estimate_socket_jumping_gap_volume(
     max_gap = max(measured) if measured else None
 
     flags: List[str] = []
+    if overlap_count == 0:
+        flags.append("NO_IMPLANT_SOCKET_OVERLAP")
+    if any_depth_outside_implant:
+        flags.append("DEPTH_OUTSIDE_IMPLANT_LENGTH")
+
+    depth_labels = ", ".join(f"{d:g} mm" for d in depths)
+    extra_warn_vi = ""
+    if any_depth_outside_implant:
+        extra_warn_vi += " Lưu ý: có mức sâu nằm ngoài chiều dài thân implant (đo từ trục)."
+
     tol_g = _BOUNDARY_TOL_MM * max(1.0, abs(graft_thr))
-    if max_gap is None:
+    if overlap_count == 0:
+        graft_rec = "UNKNOWN"
+        if max_gap is None:
+            flags.append("SUBCRESTAL_SLICE_EMPTY")
+        rec_vi = (
+            "ESTIMATED · CẢNH BÁO implant không giao với mặt nạ ổ nhổ (NO_IMPLANT_SOCKET_OVERLAP) — "
+            f"không thể kết luận khe hở nhảy. Thể tích ổ nhổ ước lượng {gap_vol_cc:.2f} cc ({gap_vol_mm3:.1f} mm3)."
+            + extra_warn_vi
+            + " Cần bác sĩ kiểm tra vị trí implant."
+        )
+    elif max_gap is None:
         graft_rec = "UNKNOWN"
         flags.append("SUBCRESTAL_SLICE_EMPTY")
         rec_vi = (
-            "ESTIMATED · Chưa đủ dữ liệu mặt nạ ổ nhổ tại độ sâu 1 mm và 3 mm dưới mào để đánh giá khe hở ngoài. "
-            f"Thể tích khoảng rỗng ước lượng {gap_vol_cc:.2f} cc ({gap_vol_mm3:.1f} mm3). Cần bác sĩ xác nhận."
+            f"ESTIMATED · Chưa đủ dữ liệu mặt nạ ổ nhổ tại độ sâu {depth_labels} dưới mào để đánh giá khe hở ngoài. "
+            f"Thể tích khoảng rỗng ước lượng {gap_vol_cc:.2f} cc ({gap_vol_mm3:.1f} mm3)."
+            + extra_warn_vi
+            + " Cần bác sĩ xác nhận."
         )
     elif max_gap >= graft_thr - tol_g:
         graft_rec = "GRAFT_RECOMMENDED"
@@ -1171,14 +1286,18 @@ def estimate_socket_jumping_gap_volume(
         rec_vi = (
             f"ESTIMATED · GRAFT_RECOMMENDED — Khe hở ngoài (jumping gap) tối đa {max_gap:.2f} mm "
             f">= ngưỡng {graft_thr:.1f} mm: khuyến nghị ghép xương ổ nhổ "
-            f"(thể tích ~{gap_vol_cc:.2f} cc / {gap_vol_mm3:.1f} mm3). Cần bác sĩ xác nhận."
+            f"(thể tích ~{gap_vol_cc:.2f} cc / {gap_vol_mm3:.1f} mm3)."
+            + extra_warn_vi
+            + " Cần bác sĩ xác nhận."
         )
     else:
         graft_rec = "BELOW_GRAFT_THRESHOLD"
         rec_vi = (
             f"ESTIMATED · Khe hở ngoài tối đa {max_gap:.2f} mm < ngưỡng {graft_thr:.1f} mm "
             f"(thể tích khoảng rỗng ~{gap_vol_cc:.2f} cc / {gap_vol_mm3:.1f} mm3): "
-            "theo dõi bảo tồn hoặc cân nhắc ghép xương mỏng tùy bề dày bản xương ngoài. Cần bác sĩ xác nhận."
+            "theo dõi bảo tồn hoặc cân nhắc ghép xương mỏng tùy bề dày bản xương ngoài."
+            + extra_warn_vi
+            + " Cần bác sĩ xác nhận."
         )
 
     return SocketJumpingGapResult(
@@ -1255,6 +1374,7 @@ def estimate_sinus_graft_dome_volume(
     analytic_cc = analytic_mm3 / _MM3_PER_CC
 
     floor_base = apex - height * axis_u
+    fov_truncated = _dome_exceeds_fov(floor_base, apex, axis_u, height, radius, dome_profile, aff, mask.shape)
     roi = _dome_envelope_bbox_kji(floor_base, axis_u, height, radius, aff, mask.shape)
     cols = aff[:3, :3]
     origin = aff[:3, 3]
@@ -1344,10 +1464,17 @@ def estimate_sinus_graft_dome_volume(
     flags: List[str] = list(vial_flags)
     if clipped and graft_count > 0:
         flags.append("DOME_CLIPPED_BY_SINUS_WALL")
+    if fov_truncated:
+        flags.append("DOME_TRUNCATED_BY_FOV")
     if perf_risk:
         flags.append("MEMBRANE_PERFORATION_RISK")
 
     status = "ESTIMATED_OK" if graft_count > 0 else "NO_SINUS_CAVITY_INTERSECTION"
+    fov_note = (
+        " CẢNH BÁO vòm nâng vượt biên ảnh CBCT (FOV), thể tích có thể bị cắt cụt."
+        if fov_truncated
+        else ""
+    )
     perf_note = (
         f" CẢNH BÁO nguy cơ thủng màng Schneiderian (độ nâng {height:.2f} mm > {perf_thr:.1f} mm)."
         if perf_risk
@@ -1356,6 +1483,7 @@ def estimate_sinus_graft_dome_volume(
     if graft_count == 0:
         note_vi = (
             "ESTIMATED · Vòm nâng không giao với mặt nạ khoang khí xoang hàm trên — không đề xuất lọ vật liệu."
+            + fov_note
             + perf_note
             + " Cần bác sĩ kiểm tra vị trí chóp implant."
         )
@@ -1363,6 +1491,7 @@ def estimate_sinus_graft_dome_volume(
         note_vi = (
             f"ESTIMATED · Thể tích ghép xoang dự kiến {graft_vol_cc:.3f} cc ({graft_vol_mm3:.1f} mm3); "
             f"gợi ý lọ tiêu chuẩn {suggested_vial:g} cc (bản nháp AI, chưa tính độ nén hạt)."
+            + fov_note
             + perf_note
             + " Cần bác sĩ duyệt."
         )
@@ -1371,6 +1500,7 @@ def estimate_sinus_graft_dome_volume(
         note_vi = (
             f"ESTIMATED · Thể tích ghép xoang dự kiến {graft_vol_cc:.3f} cc ({graft_vol_mm3:.1f} mm3), "
             f"vượt một lọ đơn 2 cc; gợi ý tổ hợp {combo_text} (bản nháp AI, chưa tính độ nén hạt)."
+            + fov_note
             + perf_note
             + " Cần bác sĩ duyệt."
         )

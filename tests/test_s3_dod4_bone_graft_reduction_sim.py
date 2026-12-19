@@ -792,3 +792,181 @@ def test_adversarial_inputs_fail_closed() -> None:
         estimate_sinus_graft_dome_volume(mask, aff, (0, 0, 5), (0, 0, 1), 5.0, 4.0, dome_profile="cone")
     with pytest.raises(BoneGraftReductionError):
         estimate_sinus_graft_dome_volume(mask, aff, (0, 0, 5), (0, 0, 1), 5.0, 1000.0)
+
+
+# =============================================================================
+# 7. Adversarial pre-audit regression tests (S3-DOD4 R2)
+# =============================================================================
+
+
+def test_centered_non_circular_socket_se3_invariance() -> None:
+    sp = 0.25
+    aff = _make_affine((sp, sp, sp), (-6.0, -6.0, 0.0))
+    shape = (44, 48, 48)
+    x, y, z = _grid_lps_coords(shape, aff)
+
+    # Centered elliptical socket: major radius 5.0 mm (X), minor 3.0 mm (Y), implant d=4.0 mm.
+    ell = ((x / 5.0) ** 2 + (y / 3.0) ** 2 <= 1.0) & (z <= 10.0)
+    g0 = estimate_socket_jumping_gap_volume(ell, aff, (0.0, 0.0, 0.0), (0.0, 0.0, 1.0), 4.0, 4.0, 10.0)
+    assert g0.buccal_dir_source == "inferred_max_gap_radial"
+    assert g0.graft_recommendation == "GRAFT_RECOMMENDED"
+
+    for axis, deg, trans in (
+        ((0.0, 0.0, 1.0), 90.0, (1000.0, -500.0, 300.0)),
+        ((0.37, -0.51, 0.78), 37.0, (-800.0, 1200.0, -400.0)),
+    ):
+        T = _make_se3(axis=axis, angle_deg=deg, translation=trans)
+        gt = estimate_socket_jumping_gap_volume(
+            ell, T @ aff, _transform_point(T, (0.0, 0.0, 0.0)), _transform_dir(T, (0.0, 0.0, 1.0)), 4.0, 4.0, 10.0
+        )
+        assert gt.buccal_dir_source == "inferred_max_gap_radial"
+        assert gt.graft_recommendation == g0.graft_recommendation
+        assert math.isclose(gt.buccal_gap_1mm_mm or 0.0, g0.buccal_gap_1mm_mm or 0.0, abs_tol=1e-11)
+
+    # Centered square socket rotated 45 deg around Z.
+    sq = (np.abs(x) <= 4.0) & (np.abs(y) <= 4.0) & (z <= 10.0)
+    gs0 = estimate_socket_jumping_gap_volume(sq, aff, (0.0, 0.0, 0.0), (0.0, 0.0, 1.0), 4.0, 4.0, 10.0)
+    T45 = _make_se3(axis=(0.0, 0.0, 1.0), angle_deg=45.0, translation=(500.0, -500.0, 200.0))
+    gs45 = estimate_socket_jumping_gap_volume(
+        sq, T45 @ aff, _transform_point(T45, (0.0, 0.0, 0.0)), _transform_dir(T45, (0.0, 0.0, 1.0)), 4.0, 4.0, 10.0
+    )
+    assert math.isclose(gs45.buccal_gap_1mm_mm or 0.0, gs0.buccal_gap_1mm_mm or 0.0, abs_tol=1e-11)
+
+
+def test_anisotropic_horseshoe_arch_and_plateau_bbox_frame_alignment() -> None:
+    # Thick slice (1.0 mm) lying in the cut plane must not collapse arch_edt_medial_ridge width.
+    aff_a = _make_affine((0.2, 0.2, 1.0), (-30.0, 0.0, -4.0))
+    xa, ya, za = _grid_lps_coords((36, 40, 300), aff_a)
+    r = np.hypot(xa, za)
+    arch_xz = (za >= 0.0) & (r >= 20.0) & (r <= 28.0) & (ya <= 6.0)
+    res_a = simulate_bone_reduction_plane(
+        arch_xz, aff_a, (0.0, 4.0, 24.0), (0.0, 1.0, 0.0), hazard_points_lps=[(24.0, -6.0, 10.0)]
+    )
+    assert res_a.plateau_width_profile is not None
+    assert res_a.plateau_width_profile.method == "arch_edt_medial_ridge"
+    assert abs(res_a.plateau_width_profile.median_mm - 8.0) < 0.75
+    assert abs(res_a.plateau_width_profile.min_mm - 8.0) < 1.0
+
+    # Asymmetric ridge: plateau_bbox_uv_mm must be expressed relative to frozen_cut_plane.origin_lps_mm.
+    aff3 = _make_affine((0.5, 0.5, 0.5), (0.25, 0.25, 0.25))
+    x3, y3, z3 = _grid_lps_coords((40, 24, 60), aff3)
+    bone3 = ((x3 <= 28.0) & (y3 >= 2.0) & (y3 <= 10.0) & (z3 <= 8.0)) | (
+        (x3 >= 18.0) & (x3 <= 28.0) & (y3 >= 2.0) & (y3 <= 10.0) & (z3 <= 16.0)
+    )
+    res3 = simulate_bone_reduction_plane(
+        bone3, aff3, (0.0, 6.0, 12.0), (0.0, 0.0, 1.0),
+        hazard_points_lps=[(23.0, 6.0, 2.0)], buccolingual_dir_lps=(0.0, 1.0, 0.0),
+    )
+    ox = res3.frozen_cut_plane.origin_lps_mm[0]
+    assert res3.frozen_cut_plane.plateau_bbox_uv_mm is not None
+    u0, u1, v0, v1 = res3.frozen_cut_plane.plateau_bbox_uv_mm
+    assert u0 == pytest.approx(18.25 - ox, abs=1e-9)
+    assert u1 == pytest.approx(27.75 - ox, abs=1e-9)
+    assert v0 == pytest.approx(-3.75, abs=1e-9)
+    assert v1 == pytest.approx(3.75, abs=1e-9)
+
+
+def test_sinus_fov_truncation_and_oblique_analytic_profiles() -> None:
+    aff = _make_affine((0.5, 0.5, 0.5), (-10.0, -10.0, 0.0))
+    sinus = np.ones((20, 40, 40), dtype=bool)
+    for prof in ("ellipsoid", "paraboloid", "cylinder"):
+        d_out = estimate_sinus_graft_dome_volume(sinus, aff, (0.0, 0.0, 12.0), (0.0, 0.0, 1.0), 8.0, 5.0, dome_profile=prof)
+        assert "DOME_TRUNCATED_BY_FOV" in d_out.flags
+        assert "FOV" in d_out.note_vi
+        d_in = estimate_sinus_graft_dome_volume(sinus, aff, (0.0, 0.0, 8.0), (0.0, 0.0, 1.0), 6.0, 5.0, dome_profile=prof)
+        assert "DOME_TRUNCATED_BY_FOV" not in d_in.flags
+
+    d_miss = estimate_sinus_graft_dome_volume(sinus, aff, (100.0, 100.0, 100.0), (0.0, 0.0, 1.0), 5.0, 5.0)
+    assert d_miss.status == "NO_SINUS_CAVITY_INTERSECTION"
+    assert "DOME_TRUNCATED_BY_FOV" in d_miss.flags
+    assert "NO_SINUS_CAVITY_INTERSECTION" in d_miss.flags
+
+    # All three dome profiles < 2% error along an oblique axis inside an axis-aligned grid.
+    aff_o = _make_affine((0.25, 0.25, 0.25), (-10.0 + 0.125, -10.0 + 0.125, -10.0 + 0.125))
+    sin_o = np.ones((80, 80, 80), dtype=bool)
+    ax = (1.0, 1.0, 1.0)
+    ax_u = np.asarray(ax) / math.sqrt(3.0)
+    for prof in ("ellipsoid", "paraboloid", "cylinder"):
+        d_obl = estimate_sinus_graft_dome_volume(sin_o, aff_o, tuple(6.0 * ax_u), ax, 6.0, 5.0, dome_profile=prof)
+        rel_err = abs(d_obl.graft_volume_mm3 - d_obl.analytic_unclipped_dome_volume_mm3) / d_obl.analytic_unclipped_dome_volume_mm3
+        assert rel_err < 0.02, f"{prof} oblique err={rel_err:.4%}"
+        assert "DOME_TRUNCATED_BY_FOV" not in d_obl.flags
+
+
+def test_socket_edge_flags_threshold_and_input_hardening() -> None:
+    aff = _make_affine((0.25, 0.25, 0.25), (-6.0, -6.0, 0.0))
+    x, y, z = _grid_lps_coords((44, 48, 48), aff)
+    sock = (x * x + y * y <= 3.0 ** 2) & (z <= 10.0)
+
+    # Displaced implant with zero socket overlap must fail closed to UNKNOWN.
+    g_out = estimate_socket_jumping_gap_volume(
+        sock, aff, (10.0, 0.0, 0.0), (0.0, 0.0, 1.0), 4.0, 4.0, 10.0, buccal_dir_lps=(-1.0, 0.0, 0.0)
+    )
+    assert g_out.implant_overlap_voxel_count == 0
+    assert g_out.graft_recommendation == "UNKNOWN"
+    assert "NO_IMPLANT_SOCKET_OVERLAP" in g_out.flags
+
+    # Subcrestal depth above implant platform warns DEPTH_OUTSIDE_IMPLANT_LENGTH.
+    g_sub = estimate_socket_jumping_gap_volume(
+        sock, aff, (0.0, 0.0, 3.0), (0.0, 0.0, 1.0), 4.0, 4.0, 10.0,
+        crest_origin_lps=(0.0, 0.0, 0.0), buccal_dir_lps=(0.0, -1.0, 0.0),
+    )
+    assert "DEPTH_OUTSIDE_IMPLANT_LENGTH" in g_sub.flags
+
+    # Custom empty depths echo actual depths rather than hardcoded "1 mm và 3 mm".
+    g_custom = estimate_socket_jumping_gap_volume(
+        sock & (z <= 0.5), aff, (0.0, 0.0, 0.0), (0.0, 0.0, 1.0), 4.0, 4.0, 10.0,
+        subcrestal_depths_mm=(2.0, 5.0),
+    )
+    assert "SUBCRESTAL_SLICE_EMPTY" in g_custom.flags
+    assert "2 mm, 5 mm" in g_custom.recommendation_vi
+
+    # Independent HAZARD_BREACH vs INSUFFICIENT_RESIDUAL_BONE when caller overrides min_haz_thr > min_rbh_thr.
+    bone = np.ones((24, 16, 16), dtype=bool)
+    aff_b = _make_affine((0.5, 0.5, 0.5), (0.25, 0.25, 0.25))
+    r_ind = simulate_bone_reduction_plane(
+        bone, aff_b, (4.0, 4.0, 10.0), (0.0, 0.0, 1.0),
+        hazard_points_lps=[(4.0, 4.0, 6.0)], min_hazard_clearance_mm=5.0, min_residual_bone_height_mm=3.0,
+    )
+    assert r_ind.status == "FAIL"
+    assert r_ind.flags == ("HAZARD_BREACH",)
+
+    # Reject ndarray subclass & unbounded generators cleanly; reject PHI/F06 in guide_plane_id.
+    class _SubArr(np.ndarray):
+        pass
+
+    with pytest.raises(BoneGraftReductionError):
+        simulate_bone_reduction_plane(bone.view(_SubArr), aff_b, (4.0, 4.0, 10.0), (0.0, 0.0, 1.0))
+
+    class _CountingGen:
+        def __init__(self, n: int) -> None:
+            self.n = n
+            self.count = 0
+
+        def __iter__(self):
+            return self
+
+        def __next__(self) -> float:
+            self.count += 1
+            if self.count > self.n:
+                raise StopIteration
+            return 1.0
+
+    gen = _CountingGen(10_000)
+    with pytest.raises(BoneGraftReductionError):
+        simulate_bone_reduction_plane(bone, aff_b, gen, (0.0, 0.0, 1.0))
+    assert gen.count == 4
+
+    for bad_id in ("PATIENT_NAME_NGUYEN", "BONE-HU-1200", "D1-ARCH", "PatientID:123"):
+        with pytest.raises(BoneGraftReductionError) as exc_info:
+            simulate_bone_reduction_plane(bone, aff_b, (4.0, 4.0, 10.0), (0.0, 0.0, 1.0), guide_plane_id=bad_id)
+        assert bad_id not in str(exc_info.value)
+
+    # Large hazard set exercises cKDTree fast path and preserves exact Euclidean distance.
+    rng = np.random.default_rng(7)
+    big_bone = np.ones((20, 80, 80), dtype=bool)
+    pts_h = rng.uniform(0.0, 30.0, size=(2000, 3))
+    pts_h[:, 2] = -2.0
+    pts_h[0] = (10.25, 10.25, -2.0)  # directly beneath plateau voxel at z=7.75
+    r_big = simulate_bone_reduction_plane(big_bone, aff_b, (4.0, 4.0, 8.0), (0.0, 0.0, 1.0), hazard_points_lps=pts_h)
+    assert math.isclose(r_big.min_euclidean_hazard_distance_mm or 0.0, 9.75, abs_tol=1e-9)
