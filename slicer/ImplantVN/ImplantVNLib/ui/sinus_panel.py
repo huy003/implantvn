@@ -765,13 +765,18 @@ class SinusPanel:
         ai_graft_form.addRow(self._ai_graft_sim_status)
         form.addRow(self._ai_graft_box)
         title = "Mô phỏng nâng màng xoang & vùng ghép xương · NHÁP"
+        ctk_cls = None
         try:
             import ctk
         except ImportError:  # standalone Qt
+            ctk = None
+        if ctk is not None:
+            ctk_cls = getattr(ctk, "ctkCollapsibleButton", None)
+        if ctk_cls is None:
             self._draft = qt.QGroupBox(title)
             self._set_draft_collapsed(True)
         else:
-            self._draft = ctk.ctkCollapsibleButton()
+            self._draft = ctk_cls()
             self._draft.text = title
             self._draft.collapsed = True
             self._draft.toggled.connect(self._toggle_draft)

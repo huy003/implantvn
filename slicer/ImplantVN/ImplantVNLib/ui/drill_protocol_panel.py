@@ -86,6 +86,25 @@ _COMPAT_TABLE_MIN_HEIGHT_PX = 150
 _DRILL_TABLE_ROW_HEIGHT_PX = 26
 _DRILL_TABLE_MIN_SECTION_PX = 38
 
+_DRILL_DISPLAY_TOKEN_VI: Tuple[Tuple[str, str], ...] = (
+    ("ivn_estimated_no_bsr_formula", "ước lượng nội bộ ImplantVN"),
+    ("bsr_observed", "tham khảo BSR"),
+    ("V2-03 synthetic", "dữ liệu tổng hợp mô phỏng"),
+    ("sim-K", "bộ khoan mô phỏng"),
+    ("sim-I", "implant mô phỏng"),
+    ("sim-S", "ống dẫn mô phỏng"),
+    ("sim-kit", "bộ khoan mô phỏng"),
+)
+
+
+def _localize_drill_display_vi(text: str) -> str:
+    """Replace raw simulation/provenance tokens with clinician-friendly Vietnamese labels."""
+    out = str(text or "")
+    for raw_tok, vi_tok in _DRILL_DISPLAY_TOKEN_VI:
+        if raw_tok in out:
+            out = out.replace(raw_tok, vi_tok)
+    return out
+
 
 def _compact_drill_header(header_text: str) -> Tuple[str, str]:
     """Map verbose table headers to compact sidebar labels plus full Vietnamese tooltips."""
@@ -895,7 +914,12 @@ class DrillProtocolPanel:
             self.sequence_qc_diagnostics = diag
             self.sequence_qc_error = None
             qc_line = format_drill_sequence_qc_status(qc, diag, preset)
-        self.status.setText(f'{data["title"]}\nChọn một bước để xem cữ 3D. Nguồn {data["source"]}\n{qc_line}')
+        title_vi = _localize_drill_display_vi(data["title"])
+        source_vi = _localize_drill_display_vi(data["source"])
+        compact_title = title_vi.replace(" · Chỉ dùng nghiên cứu", "")
+        self.status.setText(f"{compact_title}\nChọn bước xem cữ 3D · Nguồn: {source_vi}\n{qc_line}")
+        if hasattr(self.status, "setToolTip") and callable(self.status.setToolTip):
+            self.status.setToolTip(f"{title_vi}\nNguồn: {source_vi}\n{qc_line}")
         self.table.setCurrentCell(0, 0)
 
     def _preview(self, row, _col, previous, _previous_col):

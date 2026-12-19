@@ -43,6 +43,7 @@ _EDITED_UI_FILES: Tuple[str, ...] = (
     "slicer/ImplantVN/ImplantVNLib/ui/studio_chrome.py",
     "slicer/ImplantVN/ImplantVNLib/ui/prosthetic_panel.py",
     "slicer/ImplantVN/ImplantVNLib/ui/multi_implant_panel.py",
+    "slicer/ImplantVN/ImplantVNLib/ui/chairside_panel.py",
 )
 
 
@@ -467,10 +468,12 @@ def test_p1_3_sinus_window_box_wrapping_and_dynamic_status_height(
     fake_qt.QComboBox = _FakeWidget
     fake_qt.QPushButton = _FakeWidget
     monkeypatch.setitem(sys.modules, "qt", fake_qt)
+    monkeypatch.setitem(sys.modules, "ctk", ModuleType("ctk"))  # headless ctk lacking ctkCollapsibleButton
     monkeypatch.setitem(sys.modules, "slicer", NS(mrmlScene=object()))
     monkeypatch.setattr(sp.SinusPanel, "refresh", lambda self: None)
 
     panel = sp.SinusPanel(lambda: None)
+    assert isinstance(panel._draft, _FakeWidget)
     win_forms = [f for f in forms if f.parent is panel._window_box]
     assert len(win_forms) == 1
     wf = win_forms[0]
@@ -723,12 +726,20 @@ def test_p1_4_multi_implant_reason_localization_and_mrml_display_labels() -> Non
         "draft_ai",
     ):
         assert tok not in vi_pap, tok
-    assert "bệ implant đặt quá nông trên mào xương" in vi_pap
     assert "bệ implant đặt quá sâu dưới mào xương" in vi_pap
     assert "chưa có dữ liệu đánh giá gai nướu" in vi_pap
     assert "bằng chứng gai nướu chưa được xác minh" in vi_pap
     assert "chưa xác minh hướng má ngoài" in vi_pap
     assert "QC_UNAVAILABLE" in mip._format_clinician_vi_text("UNKNOWN (QC_UNAVAILABLE)")
+
+    # P1-4: Exact clinically accurate translations (no overstated position claims)
+    assert mip._format_clinician_vi_text("PLATFORM_SINK_TOO_SHALLOW") == "Độ chìm bệ implant chưa đạt mức tối thiểu"
+    assert "trên mào xương" not in mip._format_clinician_vi_text("PLATFORM_SINK_TOO_SHALLOW")
+    assert (
+        mip._format_clinician_vi_text("TISSUE_LEVEL_COLLAR_SUBMERGED")
+        == "Chiều cao phần cổ trụ trên mào xương chưa đủ"
+    )
+    assert "bị chìm dưới mào xương" not in mip._format_clinician_vi_text("TISSUE_LEVEL_COLLAR_SUBMERGED")
 
     # MRML combo display labels localized without mutating node ID or GetName()
     expected = {
@@ -854,7 +865,301 @@ def test_p2_4_multi_implant_markup_glyph_downscale_and_mpr_ring_suppression() ->
 
 
 # ---------------------------------------------------------------------------
-# 5. Python 3.9 AST syntax cleanliness across all 6 edited UI files
+# 5. Astra R2 audit regression tests (P0-1, P1-1, P1-2, P1-3, P1-5, P2-1)
+# ---------------------------------------------------------------------------
+def test_r2_p0_1_and_p2_1_mrml_phi_f06_html_sanitization_and_rename_observer() -> None:
+    from ImplantVNLib.ui import multi_implant_panel as mip
+
+    # P0-1: Reject PHI, DICOM tags, paths, F06 HU claims, HTML/rich-text, and EvilStr subclasses
+    bad_inputs = (
+        "PatientID=PAT-9988",
+        "PatientName=NGUYEN_VAN_A",
+        "C:\\clinic\\secret_pat.stl",
+        "/Users/clinic/pat.nii.gz",
+        "HU 850",
+        "Độ xám: 850",
+        "<script>alert(1)</script>",
+        "<b>secret_node</b>",
+        "ok&lt;img&gt;",
+        "line1\nline2",
+    )
+    for bad in bad_inputs:
+        out_m = mip.format_mrml_node_label_vi(bad, slot_key="gingiva", safe_index=2)
+        assert out_m == "Lưới mô hình #2", (bad, out_m)
+        out_p = mip.format_mrml_node_label_vi(bad, slot_key="samples", safe_index=3)
+        assert out_p == "Điểm đánh dấu #3", (bad, out_p)
+
+    # Clean non-sensitive identifier remains allowed as plain text
+    assert mip.format_mrml_node_label_vi("Moc_A1", slot_key="samples", safe_index=1) == "Moc_A1"
+
+    # Popup delegate hashes rejected entries without echoing them and assigns deterministic indices
+    class _BaseDel:
+        def displayText(self, value: Any, _locale: Any) -> str:
+            return str(value)
+
+    delegate = mip._make_mrml_vi_delegate(NS(QStyledItemDelegate=_BaseDel), slot_key="gingiva")
+    assert delegate is not None
+    assert delegate.displayText("samples", None) == "Điểm thành trong Ti-base"
+    d1 = delegate.displayText("PatientID=777", None)
+    d2 = delegate.displayText("<b>HU 900</b>", None)
+    d1_repeat = delegate.displayText("PatientID=777", None)
+    assert d1 == "Lưới mô hình #1"
+    assert d2 == "Lưới mô hình #2"
+    assert d1_repeat == "Lưới mô hình #1"
+    assert "PatientID" not in d1 and "HU" not in d2 and "<" not in d2
+
+    # P2-1: Rename observer re-applies safe Vietnamese label, verifies node ID on deferred timer, removes on switch/dispose
+    class _ObservableNode:
+        ModifiedEvent = 42
+
+        def __init__(self, nid: str, name: str) -> None:
+            self._id = nid
+            self._name = name
+            self._next_tag = 1
+            self._obs: Dict[int, Tuple[Any, Callable[..., Any]]] = {}
+
+        def GetID(self) -> str:
+            return self._id
+
+        def GetName(self) -> str:
+            return self._name
+
+        def SetName(self, name: str) -> None:
+            self._name = name
+            for _ev, cb in list(self._obs.values()):
+                cb(self, self.ModifiedEvent)
+
+        def AddObserver(self, event: Any, cb: Callable[..., Any]) -> int:
+            tag = self._next_tag
+            self._next_tag += 1
+            self._obs[tag] = (event, cb)
+            return tag
+
+        def RemoveObserver(self, tag: int) -> None:
+            self._obs.pop(tag, None)
+
+    class _FakeLineEdit:
+        def __init__(self) -> None:
+            self.text = ""
+            self.read_only = False
+
+        def setReadOnly(self, flag: bool) -> None:
+            self.read_only = bool(flag)
+
+        def blockSignals(self, _flag: bool) -> None:
+            pass
+
+        def setText(self, val: str) -> None:
+            self.text = val
+
+    pending_timers: List[Callable[[], Any]] = []
+    le = _FakeLineEdit()
+    inner = NS(editable=False, setEditable=lambda f: setattr(inner, "editable", bool(f)), lineEdit=lambda: le)
+    box = _FakeWidget()
+    box.comboBox = lambda: inner
+    cur_holder: Dict[str, Any] = {"node": None}
+    box.currentNode = lambda: cur_holder["node"]
+
+    mp = object.__new__(mip.MultiImplantPanel)
+    mp._disposed = False
+    mp._qt = NS(QTimer=NS(singleShot=lambda _ms, fn: pending_timers.append(fn)))
+    mp.nodes = {"samples": box}
+    mp._node_display_labels = {}
+    mp._node_combo_delegates = {}
+    mp._node_safe_indices = {}
+    mp._combo_node_observers = {}
+    mp._syncing_combo_display = False
+    mp._configure_mrml_combo_vi(mp._qt, box, "samples")
+
+    n1 = _ObservableNode("vtkMRMLMarkupsFiducialNode_1", "samples")
+    n2 = _ObservableNode("vtkMRMLMarkupsFiducialNode_2", "centers")
+    cur_holder["node"] = n1
+    mp._sync_mrml_combo_display_vi("samples", n1, box)
+    assert le.text == "Điểm thành trong Ti-base"
+    assert len(n1._obs) == 1
+
+    # Rename n1 to PHI/HTML -> observer fires immediately and masks raw string
+    n1.SetName("PatientName=SECRET_XYZ")
+    assert n1.GetName() == "PatientName=SECRET_XYZ"  # MRML node untouched
+    assert le.text == "Điểm đánh dấu #1"
+    assert box.tooltip == "Điểm đánh dấu #1"
+    assert "SECRET_XYZ" not in le.text and "SECRET_XYZ" not in box.tooltip
+
+    # Switch to n2 -> stale timer from n1 must NOT overwrite n2's label, and n1 observer is detached
+    stale_cb = pending_timers[-1]
+    cur_holder["node"] = n2
+    mp._sync_mrml_combo_display_vi("samples", n2, box)
+    assert len(n1._obs) == 0
+    assert len(n2._obs) == 1
+    assert le.text == "Tâm từng đơn vị mão"
+    stale_cb()
+    assert le.text == "Tâm từng đơn vị mão"
+
+    # Dispose removes n2 observer cleanly
+    mp._clear_combo_node_observers()
+    assert len(n2._obs) == 0
+
+
+def test_r2_p1_1_open_drill_protocol_scrolls_table_into_view_and_compacts_status(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ImplantVNLib.ui import chairside_panel as cp_mod
+    from ImplantVNLib.ui import drill_protocol_panel as dpp
+    from ImplantVNLib.ui import studio_chrome as chrome
+
+    # 1) ChairsidePanel.open_drill_protocol reveals dp.table (not only drill_kit)
+    scheduled: List[Callable[[], Any]] = []
+    fake_qt = NS(
+        QTimer=NS(singleShot=lambda _ms, fn: scheduled.append(fn)),
+        QPoint=lambda x, y: NS(x=lambda: x, y=lambda: y),
+        QApplication=NS(processEvents=lambda: None),
+    )
+    monkeypatch.setitem(sys.modules, "qt", fake_qt)
+
+    layout_mock = NS(activate=Mock())
+    inner_w = NS(layout=lambda: layout_mock)
+    scroller = NS(visible=True, ensureWidgetVisible=Mock(), parentWidget=lambda: None, widget=lambda: inner_w)
+    drill_table = NS(parentWidget=lambda: scroller, height=lambda: 192)
+    drill_kit = NS(setFocus=Mock(), parentWidget=lambda: scroller)
+    drill_box = NS(collapsed=True, setVisible=Mock())
+    guide = NS(
+        _disposed=False,
+        _drill_available=lambda: True,
+        drill_box=drill_box,
+        drill_kit=drill_kit,
+        drill_panel=NS(table=drill_table),
+        _refresh_drill=lambda: None,
+    )
+    session = NS(
+        current_step=7,
+        demo_bundle=object(),
+        layers=NS(mode="clinician"),
+        gate=NS(is_intake_blocked=False),
+    )
+    shell = NS(
+        _closing=False,
+        _loading=False,
+        guide_export_panel=guide,
+        _on_select_step=lambda _s: None,
+        _set_status=lambda _t: None,
+    )
+    chair = object.__new__(cp_mod.ChairsidePanel)
+    chair.session = session
+    chair.shell = shell
+    chair.advanced = NS(checked=True)
+    chair.scroll = scroller
+    chair.refresh = lambda: None
+    chair.show_message = lambda _t: None
+    assert chair.open_drill_protocol() is True
+    assert scheduled
+    scheduled[-1]()
+    scroller.ensureWidgetVisible.assert_called_once_with(drill_table, 0, 12)
+    layout_mock.activate.assert_called()
+
+    # 2) StudioChrome.open_drill_protocol also schedules post-sync _reveal_drill_table
+    scroller.ensureWidgetVisible.reset_mock()
+    ctrl_scheduled: List[Callable[[], Any]] = []
+    ctrl = object.__new__(chrome.StudioChrome)
+    ctrl._disposed = False
+    ctrl.active_app_id = "implant"
+    ctrl._qt = NS(QTimer=NS(singleShot=lambda _ms, fn: ctrl_scheduled.append(fn)))
+    shell.open_drill_protocol = lambda: True
+    shell.chairside = chair
+    ctrl.shell = shell
+    ctrl.sync = lambda: None
+    assert ctrl.open_drill_protocol() is True
+    assert ctrl_scheduled
+    ctrl_scheduled[-1]()
+    scroller.ensureWidgetVisible.assert_called_once_with(drill_table, 0, 12)
+
+    # 3) P1-3: DrillProtocolPanel token localization
+    localized = dpp._localize_drill_display_vi(
+        "ESTIMATED · Kit sim-K · Implant sim-I · Ống sim-S · V2-03 synthetic · bsr_observed · ivn_estimated_no_bsr_formula"
+    )
+    for tok in ("sim-K", "sim-I", "sim-S", "V2-03 synthetic", "bsr_observed", "ivn_estimated_no_bsr_formula"):
+        assert tok not in localized, tok
+    assert "ESTIMATED" in localized and "mô phỏng" in localized
+
+
+def test_r2_p1_2_and_p1_5_topbar_window_vietnamese_labels_and_fail_closed_qc_reset() -> None:
+    from ImplantVNLib.ui import studio_chrome as chrome
+
+    fake_qt = NS(
+        Qt=NS(ScrollBarAsNeeded=1, ScrollBarAlwaysOff=2),
+        QSizePolicy=NS(Ignored=0, Fixed=1, Expanding=2, Preferred=3, Minimum=4),
+        QWidget=_FakeWidget,
+        QFrame=_FakeWidget,
+        QScrollArea=_FakeWidget,
+        QLabel=_FakeWidget,
+        QPushButton=_FakeWidget,
+        QHBoxLayout=_FakeLayout,
+        QVBoxLayout=_FakeLayout,
+    )
+    b_lower = NS(case_key="real_lower", case_id="L1", pathway="mandible", is_clinic=False)
+    b_upper = NS(case_key="real_upper", case_id="U1", pathway="maxilla", is_clinic=False)
+    session = NS(demo_bundle=b_lower, is_clinic_case=lambda: False)
+    win = _FakeWidget()
+    shell = NS(
+        session=session,
+        chairside=NS(advanced=NS(checked=False, toggled=_FakeSignal())),
+        add_refresh_listener=lambda _cb: None,
+        remove_refresh_listener=lambda _cb: None,
+    )
+    ctrl = chrome.StudioChrome(win, shell, NS(setLayout=lambda _v: None), None, qt_module=fake_qt)
+    try:
+        state = ctrl.sync()
+        # P1-2: Both topbar label & window title display clean Vietnamese clinician label (no raw real_lower)
+        assert state.case_display_label == "Ca mẫu hàm dưới"
+        assert ctrl.topbar.case_status_label.text == "Ca mẫu hàm dưới"
+        assert win._window_title == "DIBIX Studio — Implant · Ca mẫu hàm dưới"
+        assert "real_lower" not in ctrl.topbar.case_status_label.text
+        assert "real_lower" not in win._window_title
+
+        # Open drawer on real_lower, then simulate QC collection failure on switch to real_upper
+        assert ctrl.toggle_qc_dashboard(True) is True
+        assert ctrl.qc_drawer.widget.visible is True
+        from ImplantVNLib.ui import case_qc_dashboard as qcd
+
+        orig_collect = qcd.collect_live_case_qc_inputs
+        qcd.collect_live_case_qc_inputs = Mock(side_effect=RuntimeError("boom"))
+        try:
+            session.demo_bundle = b_upper
+            ctrl.sync()
+        finally:
+            qcd.collect_live_case_qc_inputs = orig_collect
+        # P1-5: Previous case's drawer MUST immediately hide, uncheck, and reset to empty/unknown state
+        assert ctrl._show_qc_drawer is False
+        assert ctrl.qc_drawer.widget.visible is False
+        assert ctrl.topbar.qc_btn.checked is False
+        assert "0/7" in ctrl.topbar.qc_btn.tooltip
+        assert ctrl.qc_drawer.last_state.case_label == "Chưa mở ca"
+    finally:
+        ctrl.dispose()
+
+
+def test_r2_p1_3_prosthetic_and_bridge_token_localization() -> None:
+    from ImplantVNLib.ui import multi_implant_panel as mip
+    from ImplantVNLib.ui import prosthetic_panel as pp
+
+    raw_p = "ESTIMATED · preset bsr_observed · sdf/flying_edges · vtk_loop · vtk_boolean · ANATOMICAL_CI_RATIO_EXCEEDED"
+    vi_p = pp._localize_prosthetic_qc_text_vi(raw_p)
+    for tok in ("bsr_observed", "sdf/flying_edges", "flying_edges", "vtk_loop", "vtk_boolean", "ANATOMICAL_CI_RATIO_EXCEEDED"):
+        assert tok not in vi_p, tok
+    assert "thông số tham khảo BSR" in vi_p
+    assert "tỷ lệ mão-implant giải phẫu vượt ngưỡng" in vi_p
+
+    raw_m = (
+        "ESTIMATED · BLOCKED · sim-kit · sim-I · sim-S · bsr_observed · "
+        "QC cầu: FAIL · BRIDGE_CONNECTOR_AREA_TOO_SMALL · PONTIC_SOFT_TISSUE_OVERCOMPRESSION"
+    )
+    vi_m = mip._format_clinician_vi_text(raw_m)
+    for tok in ("sim-kit", "sim-I", "sim-S", "bsr_observed", "BRIDGE_CONNECTOR_AREA_TOO_SMALL", "PONTIC_SOFT_TISSUE_OVERCOMPRESSION"):
+        assert tok not in vi_m, tok
+    assert "BLOCKED" in vi_m and "QC cầu: FAIL" in vi_m
+
+
+# ---------------------------------------------------------------------------
+# 6. Python 3.9 AST syntax cleanliness across all 7 edited UI files
 # ---------------------------------------------------------------------------
 @pytest.mark.parametrize("rel_path", _EDITED_UI_FILES)
 def test_edited_ui_files_parse_py39_ast(rel_path: str) -> None:

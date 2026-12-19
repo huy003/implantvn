@@ -878,10 +878,11 @@ def compute_chrome_state(
     else:
         drill_tooltip = "Mở nhanh trình tự mũi khoan & cữ 3D (Bước 7 · Ctrl+D)."
     app_key = "ortho" if str(active_app).strip().lower() == "ortho" else "implant"
+    case_display_label = format_case_clinician_label(session)
     hud_status = format_hud_status(session, layout_key=preset.key, pdf_state=pdf_state)
     shortcut_hint = format_shortcut_hud_hint()
     return ChromeState(
-        window_title=brand.window_title_for(case_status),
+        window_title=brand.window_title_for(case_display_label),
         topbar_title=brand.topbar_title,
         case_status=case_status,
         mode_label=format_mode_button_text(advanced),
@@ -901,7 +902,7 @@ def compute_chrome_state(
         pdf_block_reason=pdf_state.block_reason_vi,
         hud_status=hud_status,
         shortcut_hint=shortcut_hint,
-        case_display_label=format_case_clinician_label(session),
+        case_display_label=case_display_label,
     )
 
 
@@ -1389,8 +1390,9 @@ class StudioTopBar:
         self._syncing = True
         try:
             self.brand_label.setText(state.topbar_title)
-            self.case_status_label.setText(state.case_status)
-            case_tip = state.case_display_label or state.case_status
+            display_label = state.case_display_label or state.case_status
+            self.case_status_label.setText(display_label)
+            case_tip = display_label
             if not case_tip or case_tip == "Chưa mở ca":
                 self.case_status_label.setToolTip(
                     "Chưa mở ca: chọn ca mẫu hoặc mở thư mục ca phòng khám DICOM + IOS."
@@ -2086,6 +2088,37 @@ class StudioChrome:
         self.sync()
         return "ortho_module" if switched else "ortho_placeholder"
 
+    def _reveal_drill_table(self) -> None:
+        if self._disposed:
+            return
+        guide = getattr(self.shell, "guide_export_panel", None)
+        dp = getattr(guide, "drill_panel", None) if guide is not None else None
+        table = getattr(dp, "table", None) if dp is not None else None
+        if table is None:
+            return
+        chairside = getattr(self.shell, "chairside", None)
+        scroll = getattr(chairside, "scroll", None) if chairside is not None else None
+        # Prefer the visible ancestor scroll area in Full mode when available.
+        parent_fn = getattr(table, "parentWidget", None)
+        node = parent_fn() if callable(parent_fn) else None
+        seen = set()
+        for _ in range(64):
+            if node is None or id(node) in seen:
+                break
+            seen.add(id(node))
+            if callable(getattr(node, "ensureWidgetVisible", None)):
+                vis = getattr(node, "visible", True)
+                if bool(vis() if callable(vis) else vis):
+                    scroll = node
+                    break
+            parent_fn = getattr(node, "parentWidget", None)
+            node = parent_fn() if callable(parent_fn) else None
+        if scroll is not None and callable(getattr(scroll, "ensureWidgetVisible", None)):
+            try:
+                scroll.ensureWidgetVisible(table, 0, 12)
+            except TypeError:
+                scroll.ensureWidgetVisible(table)
+
     def open_drill_protocol(self) -> bool:
         """1-click Bảng khoan routed through MainShell / ChairsidePanel without mutating ReviewGraph."""
         if self._disposed:
@@ -2096,12 +2129,32 @@ class StudioChrome:
         if callable(open_fn):
             ok = bool(open_fn())
             self.sync()
+            if ok:
+                qtimer = getattr(self._qt, "QTimer", None)
+                single_shot = getattr(qtimer, "singleShot", None) if qtimer is not None else None
+                if callable(single_shot):
+                    try:
+                        single_shot(0, self._reveal_drill_table)
+                    except (AttributeError, RuntimeError, TypeError, ValueError):
+                        self._reveal_drill_table()
+                else:
+                    self._reveal_drill_table()
             return ok
         chairside = getattr(self.shell, "chairside", None)
         chair_fn = getattr(chairside, "open_drill_protocol", None)
         if callable(chair_fn):
             ok = bool(chair_fn())
             self.sync()
+            if ok:
+                qtimer = getattr(self._qt, "QTimer", None)
+                single_shot = getattr(qtimer, "singleShot", None) if qtimer is not None else None
+                if callable(single_shot):
+                    try:
+                        single_shot(0, self._reveal_drill_table)
+                    except (AttributeError, RuntimeError, TypeError, ValueError):
+                        self._reveal_drill_table()
+                else:
+                    self._reveal_drill_table()
             return ok
         set_status = getattr(self.shell, "_set_status", None)
         if callable(set_status):
@@ -2167,8 +2220,18 @@ class StudioChrome:
     def _sync_qc_dashboard(self, session: Any) -> None:
         from .case_qc_dashboard import build_case_qc_dashboard_state, collect_live_case_qc_inputs
 
-        if self._record_qc_case_token(session) or self._is_audit_tab_active():
+        case_changed = self._record_qc_case_token(session)
+        audit_active = self._is_audit_tab_active()
+        if case_changed or audit_active:
             self._show_qc_drawer = False
+            if self.qc_drawer is not None:
+                self.qc_drawer.widget.setVisible(False)
+            self.topbar.apply_qc_badge("QC: CHƯA ĐỦ DỮ LIỆU (0/7) · ESTIMATED", checked=False)
+        if case_changed and self.qc_drawer is not None:
+            try:
+                self.qc_drawer.apply_state(build_case_qc_dashboard_state(None))
+            except Exception as reset_exc:  # noqa: BLE001 - fail-closed clear must never break chrome refresh
+                _LOGGER.debug("StudioChrome._sync_qc_dashboard reset skipped (%s)", type(reset_exc).__name__)
         try:
             inputs = collect_live_case_qc_inputs(self.shell)
             qc_state = build_case_qc_dashboard_state(session, **inputs)

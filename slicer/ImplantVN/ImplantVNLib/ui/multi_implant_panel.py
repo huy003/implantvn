@@ -4,9 +4,11 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 import logging
 import math
+import re
 from threading import Event
 from typing import Any, Dict, Optional, Sequence, Tuple
 
+from ivn.phi_f06_guard import PhiF06GuardError, validate_clean_identifier
 from ivn.review import ReviewGraph
 
 from ..logic import bar_framework_step as bar_step
@@ -59,35 +61,116 @@ _MRML_NODE_LABELS_VI: Dict[str, str] = {
     "left": "Răng kề đầu",
     "right": "Răng kề cuối",
 }
+_MRML_ROLE_FALLBACK_VI: Dict[str, str] = {
+    "axis": "Điểm đánh dấu",
+    "buccal": "Điểm đánh dấu",
+    "centers": "Điểm đánh dấu",
+    "samples": "Điểm đánh dấu",
+    "gingiva": "Lưới mô hình",
+    "opposing": "Lưới mô hình",
+    "left": "Lưới mô hình",
+    "right": "Lưới mô hình",
+}
+_RICH_TEXT_OR_PATH_RE = re.compile(
+    r"[<>\\/:]|&(?:lt|gt|amp|quot|#\d+|#x[0-9a-fA-F]+);",
+    re.IGNORECASE,
+)
 
 
-def format_mrml_node_label_vi(node_name: Any, *, fallback: str = "") -> str:
-    """Return a clean Vietnamese display label for bare internal MRML node names."""
-    raw = str(node_name or "").strip()
+def _plain_text_str(value: Any) -> str:
+    if isinstance(value, str):
+        return str.__str__(value)
+    return ""
+
+
+def _safe_index_label(role_fallback: str, index: Optional[int]) -> str:
+    base = role_fallback or "Dữ liệu mô hình"
+    if isinstance(index, int) and not isinstance(index, bool) and index > 0:
+        return f"{base} #{index}"
+    return base
+
+
+def _is_safe_mrml_display_name(raw: str) -> bool:
+    if not raw or len(raw) > 64:
+        return False
+    if _RICH_TEXT_OR_PATH_RE.search(raw):
+        return False
+    if any(ch in raw for ch in ("\r", "\n", "\t", "\x00")):
+        return False
+    try:
+        cleaned = validate_clean_identifier(
+            raw,
+            field_name="mrml_node_name",
+            ascii_only=False,
+            max_len=64,
+            allow_iso_utc=False,
+            allow_dicom_geometry_keys=False,
+        )
+    except (PhiF06GuardError, ValueError, TypeError):
+        return False
+    return cleaned == raw
+
+
+def format_mrml_node_label_vi(
+    node_name: Any,
+    *,
+    fallback: str = "",
+    slot_key: Optional[str] = None,
+    safe_index: Optional[int] = None,
+) -> str:
+    """Return a plain-text, PHI/F06-safe Vietnamese display label for a MRML node name.
+
+    Only emits either an allowlisted Vietnamese role label or a plain-text name
+    explicitly validated by ``ivn.phi_f06_guard.validate_clean_identifier``. Any
+    rejected/suspicious string (PHI, DICOM tag, HU claim, path, rich text/HTML)
+    falls back to a safe Vietnamese role label plus optional deterministic index.
+    """
+    raw = _plain_text_str(node_name).strip()
+    role_fallback = _MRML_ROLE_FALLBACK_VI.get(slot_key or "", "") or fallback or "Chưa chọn"
     if not raw:
         return fallback or "Chưa chọn"
     mapped = _MRML_NODE_LABELS_VI.get(raw)
     if mapped is not None:
         return mapped
-    return raw
+    if _is_safe_mrml_display_name(raw):
+        return raw
+    return _safe_index_label(role_fallback, safe_index)
 
 
-def _make_mrml_vi_delegate(qt_mod: Any) -> Any:
-    """Build a read-only ``QStyledItemDelegate`` translating bare MRML names in popups."""
+def _make_mrml_vi_delegate(qt_mod: Any, *, slot_key: Optional[str] = None) -> Any:
+    """Build a read-only ``QStyledItemDelegate`` sanitizing MRML names in popups."""
     base_cls = getattr(qt_mod, "QStyledItemDelegate", None)
     if base_cls is None:
         return None
+    role_fallback = _MRML_ROLE_FALLBACK_VI.get(slot_key or "", "Dữ liệu mô hình")
+    seen_rejected: Dict[str, int] = {}
     try:
+        import hashlib
+
         class _VietnameseNodeDelegate(base_cls):  # type: ignore[misc,valid-type]
             def displayText(self, value: Any, locale: Any) -> str:  # noqa: N802
                 try:
                     base_txt = super().displayText(value, locale)
-                except Exception:
-                    base_txt = str(value or "")
-                return format_mrml_node_label_vi(base_txt, fallback=base_txt)
+                except (AttributeError, RuntimeError, TypeError, ValueError):
+                    base_txt = _plain_text_str(value)
+                raw = _plain_text_str(base_txt).strip()
+                if not raw:
+                    return "Chưa chọn"
+                mapped = _MRML_NODE_LABELS_VI.get(raw)
+                if mapped is not None:
+                    return mapped
+                if _is_safe_mrml_display_name(raw):
+                    return raw
+                digest = hashlib.sha256(raw.encode("utf-8", errors="replace")).hexdigest()[:16]
+                idx = seen_rejected.get(digest)
+                if idx is None:
+                    idx = len(seen_rejected) + 1
+                    seen_rejected[digest] = idx
+                return _safe_index_label(role_fallback, idx)
 
         return _VietnameseNodeDelegate()
-    except (AttributeError, RuntimeError, TypeError, ValueError):
+    except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+        _LOG.debug("MultiImplantPanel._make_mrml_vi_delegate skipped (%s)", type(exc).__name__)
         return None
 
 
@@ -157,9 +240,9 @@ def _quiet_markups_display(node: Any, key: str) -> None:
 
 
 _TOKEN_VI_MAP: Tuple[Tuple[str, str], ...] = (
-    ("PLATFORM_SINK_TOO_SHALLOW", "bệ implant đặt quá nông trên mào xương"),
+    ("PLATFORM_SINK_TOO_SHALLOW", "Độ chìm bệ implant chưa đạt mức tối thiểu"),
     ("PLATFORM_SINK_TOO_DEEP", "bệ implant đặt quá sâu dưới mào xương"),
-    ("TISSUE_LEVEL_COLLAR_SUBMERGED", "cổ trụ ngang nướu bị chìm dưới mào xương"),
+    ("TISSUE_LEVEL_COLLAR_SUBMERGED", "Chiều cao phần cổ trụ trên mào xương chưa đủ"),
     ("PLATFORM_SWITCH_OFFSET_INSUFFICIENT", "độ lùi chuyển bệ chưa đủ"),
     ("INTER_IMPLANT_CRESTAL_SPACING_VIOLATION", "hai cổ trụ đặt quá gần nhau dễ tiêu gai nướu"),
     ("IMPLANT_TO_TOOTH_SPACING_VIOLATION", "cổ trụ quá sát chân răng tự nhiên kề cận"),
@@ -202,11 +285,22 @@ _TOKEN_VI_MAP: Tuple[Tuple[str, str], ...] = (
     ("HINGE_LINE_ASYMMETRY_EXCEEDED", "đường bản lề hàm phủ bị lệch hai bên"),
     ("INSUFFICIENT_HOUSING_VERTICAL_SPACE", "không gian đứng không đủ chứa nắp chụp giữ"),
     ("HOUSING_FLANGE_WALL_TOO_THIN", "thành nền nhựa quanh nắp chụp giữ quá mỏng"),
+    ("BRIDGE_CONNECTOR_AREA_TOO_SMALL", "diện tích cầu nối quá nhỏ"),
+    ("BRIDGE_SECTION_MODULUS_TOO_SMALL", "mô-men kháng uốn cầu nối quá nhỏ"),
+    ("BRIDGE_HEIGHT_TOO_SMALL", "chiều cao cầu nối quá nhỏ"),
+    ("CONNECTOR_AREA_BELOW_MIN", "diện tích cầu nối dưới ngưỡng"),
+    ("CONNECTOR_HEIGHT_BELOW_MIN", "chiều cao cầu nối dưới ngưỡng"),
+    ("SECTION_MODULUS_BELOW_MIN", "mô-men kháng uốn cầu nối dưới ngưỡng"),
+    ("PONTIC_SOFT_TISSUE_OVERCOMPRESSION", "nhịp cầu đè nướu quá mức"),
     ("ivn_estimated_no_bsr_formula", "ước lượng ImplantVN"),
     ("bsr_observed", "tham khảo BSR"),
     ("bone_level", "ngang xương"),
     ("tissue_level", "ngang nướu"),
     ("draft_ai", "bản nháp chưa duyệt"),
+    ("sim-kit", "bộ khoan mô phỏng"),
+    ("sim-K", "bộ khoan mô phỏng"),
+    ("sim-I", "implant mô phỏng"),
+    ("sim-S", "ống dẫn mô phỏng"),
 )
 
 
@@ -452,6 +546,9 @@ class MultiImplantPanel:
         self.nodes = {}
         self._node_display_labels: Dict[str, str] = {}
         self._node_combo_delegates: Dict[str, Any] = {}
+        self._node_safe_indices: Dict[Tuple[str, str], int] = {}
+        self._combo_node_observers: Dict[str, Tuple[Any, int, str]] = {}
+        self._syncing_combo_display: bool = False
         self._qt = qt
         self.widget = qt.QWidget()
         layout = qt.QVBoxLayout(self.widget)
@@ -976,7 +1073,7 @@ class MultiImplantPanel:
         inner = _inner_qcombobox(box, qt_mod)
         if inner is None:
             return
-        delegate = _make_mrml_vi_delegate(qt_mod)
+        delegate = _make_mrml_vi_delegate(qt_mod, slot_key=key)
         if delegate is not None:
             view_fn = getattr(inner, "view", None)
             view = view_fn() if callable(view_fn) else None
@@ -996,49 +1093,180 @@ class MultiImplantPanel:
             except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
                 _LOG.debug("MultiImplantPanel: read-only combo lineEdit skipped (%s)", type(exc).__name__)
 
+    @staticmethod
+    def _mrml_node_id(node: Any) -> str:
+        if node is None:
+            return ""
+        get_id = getattr(node, "GetID", None)
+        if callable(get_id):
+            try:
+                nid = get_id()
+                if isinstance(nid, str):
+                    return str.__str__(nid)
+            except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+                _LOG.debug("MultiImplantPanel._mrml_node_id skipped (%s)", type(exc).__name__)
+        return f"obj:{id(node)}"
+
+    def _safe_index_for_node(self, key: str, node: Any) -> int:
+        idx_map = getattr(self, "_node_safe_indices", None)
+        if not isinstance(idx_map, dict):
+            idx_map = {}
+            self._node_safe_indices = idx_map
+        nid = self._mrml_node_id(node)
+        role_key = _MRML_ROLE_FALLBACK_VI.get(key, "Dữ liệu mô hình")
+        token = (role_key, nid)
+        existing = idx_map.get(token)
+        if existing is not None:
+            return existing
+        count = sum(1 for rk, _ in idx_map if rk == role_key) + 1
+        idx_map[token] = count
+        return count
+
+    def _detach_combo_node_observer(self, key: str) -> None:
+        obs_map = getattr(self, "_combo_node_observers", None)
+        if not isinstance(obs_map, dict):
+            return
+        entry = obs_map.pop(key, None)
+        if entry is None:
+            return
+        old_node, tag, _old_id = entry
+        remove_fn = getattr(old_node, "RemoveObserver", None)
+        if callable(remove_fn):
+            try:
+                remove_fn(tag)
+            except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+                _LOG.debug("MultiImplantPanel: RemoveObserver skipped (%s)", type(exc).__name__)
+
+    def _clear_combo_node_observers(self) -> None:
+        obs_map = getattr(self, "_combo_node_observers", None)
+        if not isinstance(obs_map, dict):
+            return
+        for key in list(obs_map.keys()):
+            self._detach_combo_node_observer(key)
+
+    def _attach_combo_node_observer(self, key: str, node: Any) -> None:
+        obs_map = getattr(self, "_combo_node_observers", None)
+        if not isinstance(obs_map, dict):
+            obs_map = {}
+            self._combo_node_observers = obs_map
+        node_id = self._mrml_node_id(node)
+        existing = obs_map.get(key)
+        if existing is not None and existing[0] is node and existing[2] == node_id:
+            return
+        self._detach_combo_node_observer(key)
+        if node is None:
+            return
+        add_fn = getattr(node, "AddObserver", None)
+        if not callable(add_fn):
+            return
+        event: Any = None
+        try:
+            import vtk  # type: ignore[import-not-found]
+
+            vtk_cmd = getattr(vtk, "vtkCommand", None)
+            event = getattr(vtk_cmd, "ModifiedEvent", None) if vtk_cmd is not None else None
+        except ImportError:
+            event = None
+        if event is None:
+            event = getattr(node, "ModifiedEvent", None)
+        if event is None:
+            event = "ModifiedEvent"
+        try:
+            tag = add_fn(event, lambda *_a, _k=key, _nid=node_id: self._on_selected_node_modified(_k, _nid))
+            obs_map[key] = (node, tag, node_id)
+        except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+            _LOG.debug("MultiImplantPanel: AddObserver ModifiedEvent skipped (%s)", type(exc).__name__)
+
+    def _on_selected_node_modified(self, key: str, expected_node_id: str) -> None:
+        if getattr(self, "_disposed", False) or getattr(self, "_syncing_combo_display", False):
+            return
+        nodes = getattr(self, "nodes", None)
+        box = nodes.get(key) if isinstance(nodes, dict) else None
+        if box is None:
+            return
+        cur_node = box.currentNode() if callable(getattr(box, "currentNode", None)) else None
+        if cur_node is None or self._mrml_node_id(cur_node) != expected_node_id:
+            return
+        self._sync_mrml_combo_display_vi(key, cur_node, box)
+
     def _sync_mrml_combo_display_vi(self, key: str, node: Any, box: Any) -> None:
-        fallback = _MRML_NODE_LABELS_VI.get(key, "Chưa chọn")
-        get_name = getattr(node, "GetName", None) if node is not None else None
-        raw_name = get_name() if callable(get_name) else ""
-        label_vi = format_mrml_node_label_vi(raw_name, fallback="Chưa chọn") if node is not None else "Chưa chọn"
-        labels = getattr(self, "_node_display_labels", None)
-        if isinstance(labels, dict):
-            labels[key] = label_vi
-        if box is not None and hasattr(box, "setToolTip") and callable(box.setToolTip):
-            box.setToolTip(label_vi if node is not None else f"Chưa chọn ({fallback})")
-        qt_mod = getattr(self, "_qt", None)
-        if box is None or qt_mod is None:
+        if getattr(self, "_syncing_combo_display", False):
             return
-        inner = _inner_qcombobox(box, qt_mod)
-        if inner is None or not hasattr(inner, "lineEdit"):
-            return
-
-        def _apply_text() -> None:
-            if getattr(self, "_disposed", False):
-                return
-            try:
-                le = inner.lineEdit()
-                if le is None or not hasattr(le, "setText"):
-                    return
-                block = getattr(le, "blockSignals", None)
-                if callable(block):
-                    block(True)
+        self._syncing_combo_display = True
+        try:
+            fallback = _MRML_NODE_LABELS_VI.get(key, "Chưa chọn")
+            expected_id = self._mrml_node_id(node) if node is not None else ""
+            if node is not None:
+                self._attach_combo_node_observer(key, node)
+                get_name = getattr(node, "GetName", None)
                 try:
-                    le.setText(label_vi)
-                finally:
-                    if callable(block):
-                        block(False)
-            except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
-                _LOG.debug("MultiImplantPanel: combo display text update skipped (%s)", type(exc).__name__)
+                    raw_name = get_name() if callable(get_name) else ""
+                except (AttributeError, RuntimeError, TypeError, ValueError):
+                    raw_name = ""
+                safe_idx = self._safe_index_for_node(key, node)
+                label_vi = format_mrml_node_label_vi(
+                    raw_name,
+                    fallback="Chưa chọn",
+                    slot_key=key,
+                    safe_index=safe_idx,
+                )
+            else:
+                self._detach_combo_node_observer(key)
+                label_vi = "Chưa chọn"
 
-        _apply_text()
-        qtimer = getattr(qt_mod, "QTimer", None)
-        single_shot = getattr(qtimer, "singleShot", None) if qtimer is not None else None
-        if callable(single_shot):
-            try:
-                single_shot(0, _apply_text)
-            except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
-                _LOG.debug("MultiImplantPanel: combo display deferred update skipped (%s)", type(exc).__name__)
+            labels = getattr(self, "_node_display_labels", None)
+            if isinstance(labels, dict):
+                labels[key] = label_vi
+            if box is not None and hasattr(box, "setToolTip") and callable(box.setToolTip):
+                box.setToolTip(label_vi if node is not None else f"Chưa chọn ({fallback})")
+            qt_mod = getattr(self, "_qt", None)
+            if box is None or qt_mod is None:
+                return
+            inner = _inner_qcombobox(box, qt_mod)
+            if inner is None or not hasattr(inner, "lineEdit"):
+                return
+
+            def _apply_text() -> None:
+                if getattr(self, "_disposed", False):
+                    return
+                if expected_id and callable(getattr(box, "currentNode", None)):
+                    try:
+                        live_node = box.currentNode()
+                    except (AttributeError, RuntimeError, TypeError, ValueError):
+                        return
+                    if live_node is None or self._mrml_node_id(live_node) != expected_id:
+                        return
+                elif not expected_id and callable(getattr(box, "currentNode", None)):
+                    try:
+                        if box.currentNode() is not None:
+                            return
+                    except (AttributeError, RuntimeError, TypeError, ValueError):
+                        return
+                try:
+                    le = inner.lineEdit()
+                    if le is None or not hasattr(le, "setText"):
+                        return
+                    block = getattr(le, "blockSignals", None)
+                    if callable(block):
+                        block(True)
+                    try:
+                        le.setText(label_vi)
+                    finally:
+                        if callable(block):
+                            block(False)
+                except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+                    _LOG.debug("MultiImplantPanel: combo display text update skipped (%s)", type(exc).__name__)
+
+            _apply_text()
+            qtimer = getattr(qt_mod, "QTimer", None)
+            single_shot = getattr(qtimer, "singleShot", None) if qtimer is not None else None
+            if callable(single_shot):
+                try:
+                    single_shot(0, _apply_text)
+                except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+                    _LOG.debug("MultiImplantPanel: combo display deferred update skipped (%s)", type(exc).__name__)
+        finally:
+            self._syncing_combo_display = False
 
     def _on_model_node_changed(self, key: str, selected: Any = None, box: Any = None) -> None:
         node = selected if selected is not None else (
@@ -1518,16 +1746,18 @@ class MultiImplantPanel:
                 preset_src = getattr(result, "bridge_qc_preset_source", None)
                 if preset_src is not None:
                     self.preview_node.SetAttribute("ImplantVN.PresetSource", str(preset_src))
-        self.report.setPlainText(multi.describe(result))
+        self.report.setPlainText(_format_clinician_vi_text(multi.describe(result)))
         qc_suffix = ""
         if qc_status == "UNKNOWN":
             qc_suffix = " · QC cầu: UNKNOWN (không chứng nhận được)"
         elif qc_status is not None:
             qc_suffix = f" · QC cầu: {qc_status}"
         self.status.setText(
-            ("BLOCKED · " if result.blocked else "")
-            + "ESTIMATED · Chỉ xem hình học, chưa duyệt."
-            + qc_suffix
+            _format_clinician_vi_text(
+                ("BLOCKED · " if result.blocked else "")
+                + "ESTIMATED · Chỉ xem hình học, chưa duyệt."
+                + qc_suffix
+            )
         )
         if (
             getattr(self, "papilla_qc_bundle", None) is not None
@@ -1569,6 +1799,7 @@ class MultiImplantPanel:
             return
         self._cancel_papilla()
         self._cancel_allonx()
+        self._clear_combo_node_observers()
         self._clear_rows()
         delegates = getattr(self, "_node_combo_delegates", None)
         if isinstance(delegates, dict):

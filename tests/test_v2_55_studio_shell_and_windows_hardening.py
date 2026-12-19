@@ -345,8 +345,8 @@ def test_studio_chrome_wires_topbar_welcome_layout_mode_and_auto_hides_welcome()
     ctrl.welcome.open_lower_btn.click()
     assert ("open_case", "real_lower") in events
     assert ctrl.welcome.widget.visible is False
-    assert ctrl.topbar.case_status_label.text == "real_lower · Hàm dưới"
-    assert win._window_title == "DIBIX Studio — Implant · real_lower · Hàm dưới"
+    assert ctrl.topbar.case_status_label.text == "Ca mẫu hàm dưới"
+    assert win._window_title == "DIBIX Studio — Implant · Ca mẫu hàm dưới"
 
     # Clinic case never leaks PHI into topbar or window title
     ctrl.welcome.open_clinic_btn.click()
