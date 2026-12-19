@@ -259,7 +259,7 @@ class CrownTiBaseParams:
     iso_method: Optional[str] = None    # None = tự động (FlyingEdges khi có VTK)
     max_voxels: int = MAX_VOXELS_DEFAULT
     max_pair_evals: int = MAX_PAIR_EVALS_DEFAULT
-    sdf_backend: Optional[str] = None   # A11-08: None = tự động (vtk_band khi có VTK, ngược lại numpy); xem mesh_offset.SDF_BACKENDS
+    sdf_backend: Optional[str] = None   # A11-08 / S3-PERF-15: None = tự động (native_bvh khi sẵn có, ngược lại vtk_full/vtk_band khi có VTK, ngược lại numpy); xem mesh_offset.SDF_BACKENDS
     emergence_profile: Optional[EmergenceProfileSpec] = None  # V2-72 opt-in: dụng cụ cắt vát 45° BSR CAD!0x1802582e0
 
     def validate(self) -> None:

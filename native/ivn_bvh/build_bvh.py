@@ -5,6 +5,8 @@ Builds a standalone shared library with zero external dependencies:
   - Windows (x64 DLL) using MSVC cl.exe or MinGW g++
   - Linux (.so) using g++/clang++
 
+Compiles with FMA contraction disabled (-ffp-contract=off / /fp:precise) so
+floating-point results stay consistent across arm64, x86_64, Windows, and Python.
 By default, output is placed in the system temp directory so the git working
 tree remains free of compiled binaries.
 """
@@ -97,6 +99,7 @@ def _build_macos(source: Path, output: Path, arch: str) -> Path:
         "-std=c++17",
         "-O3",
         "-DNDEBUG",
+        "-ffp-contract=off",
         "-fPIC",
         "-dynamiclib",
         "-fvisibility=hidden",
@@ -138,6 +141,7 @@ def _build_windows(source: Path, output: Path, arch: str) -> Path:
                 "/std:c++17",
                 "/permissive-",
                 "/O2",
+                "/fp:precise",
                 "/DNDEBUG",
                 "/MT",
                 "/EHsc",
@@ -163,6 +167,7 @@ def _build_windows(source: Path, output: Path, arch: str) -> Path:
                     "-std=c++17",
                     "-O3",
                     "-DNDEBUG",
+                    "-ffp-contract=off",
                     "-shared",
                     "-Wall",
                     "-Wextra",
@@ -179,6 +184,7 @@ def _build_windows(source: Path, output: Path, arch: str) -> Path:
             "-std=c++17",
             "-O3",
             "-DNDEBUG",
+            "-ffp-contract=off",
             "-shared",
             "-pthread",
             "-static",
@@ -213,6 +219,7 @@ def _build_linux(source: Path, output: Path, arch: str) -> Path:
         "-std=c++17",
         "-O3",
         "-DNDEBUG",
+        "-ffp-contract=off",
         "-fPIC",
         "-shared",
         "-fvisibility=hidden",
