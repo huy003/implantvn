@@ -6,15 +6,19 @@ Zero real vendor PDFs, zero vendor names/specs, and zero PHI are stored in this 
 from __future__ import annotations
 
 import ast
+import copy
 import fnmatch
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
-from typing import Dict, List, Optional, Tuple
+from types import SimpleNamespace
+from typing import Any, Dict, List, Optional, Tuple
 import zlib
 
 import pytest
@@ -26,6 +30,7 @@ for _entry in (str(REPO_ROOT), str(SCRIPTS_DIR)):
         sys.path.insert(0, _entry)
 
 import extract_pdf_text_pages as extractor  # noqa: E402
+import import_vendor_catalog as importer  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -382,3 +387,562 @@ def test_python39_ast_zero_bare_except_and_zero_network_imports() -> None:
             elif isinstance(node, ast.ImportFrom) and node.module:
                 top = node.module.split(".", 1)[0]
                 assert top not in forbidden_modules, f"Network import {node.module} in {path.name}"
+
+
+# ---------------------------------------------------------------------------
+# 4. S3-CAT-4B hardening regression tests (Opus #122 P2-01 & P3-01..P3-04)
+# ---------------------------------------------------------------------------
+
+def _build_custom_cmap_pdf(path: Path, cmap: bytes, text_hex: bytes) -> Path:
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 612 792] >>",
+        b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+        b"<< /Type /Font /Subtype /Type0 /BaseFont /SyntheticFont /ToUnicode 6 0 R >>",
+        _stream_obj(b"BT /F1 12 Tf 72 720 Td <" + text_hex + b"> Tj ET", compress=True),
+        _stream_obj(cmap, compress=True),
+    ]
+    path.write_bytes(_assemble_pdf(objects))
+    return path
+
+
+def _build_simple_text_pdf(path: Path, text: str) -> Tuple[Path, str]:
+    escaped = text.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)").encode("latin-1")
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 612 792] >>",
+        b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
+        _stream_obj(b"BT /F1 12 Tf 72 720 Td (" + escaped + b") Tj ET", compress=True),
+    ]
+    payload = _assemble_pdf(objects)
+    path.write_bytes(payload)
+    return path, hashlib.sha256(payload).hexdigest().lower()
+
+
+def test_malformed_overflowing_bfrange_cmap_no_traceback_no_path_leak(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    cases = (
+        (
+            "dst_overflow",
+            (
+                b"begincmap\n"
+                b"1 beginbfrange\n"
+                b"<00> <01> <FFFF>\n"
+                b"endbfrange\n"
+                b"1 beginbfchar\n"
+                b"<02> <0042>\n"
+                b"endbfchar\n"
+                b"endcmap\n"
+            ),
+            b"000102",
+            b"\x00",
+            "\uffff",
+            b"\x01",
+            "B",
+        ),
+        (
+            "src_overflow",
+            (
+                b"begincmap\n"
+                b"1 beginbfrange\n"
+                b"<FF> <0100> <0041>\n"
+                b"endbfrange\n"
+                b"endcmap\n"
+            ),
+            b"FF",
+            b"\xff",
+            "A",
+            b"\x01\x00",
+            "A",
+        ),
+        (
+            "array_src_overflow",
+            (
+                b"begincmap\n"
+                b"1 beginbfrange\n"
+                b"<FF> <0100> [<0041> <0042>]\n"
+                b"endbfrange\n"
+                b"endcmap\n"
+            ),
+            b"FF",
+            b"\xff",
+            "A",
+            b"\x01\x00",
+            "A",
+        ),
+    )
+
+    for name, cmap, text_hex, expected_key, expected_val, skipped_key, expected_substr in cases:
+        parsed = extractor._parse_tounicode_cmap(cmap)
+        assert parsed.get(expected_key) == expected_val
+        assert skipped_key not in parsed
+
+        pdf_path = _build_custom_cmap_pdf(tmp_path / f"{name}.pdf", cmap, text_hex)
+        rc = extractor.main(["--pdf", str(pdf_path), "--backend", "pure"])
+        captured = capsys.readouterr()
+        assert rc == 0
+        assert "Traceback" not in captured.err
+        assert str(tmp_path) not in captured.err
+        assert str(REPO_ROOT) not in captured.err
+        payload = json.loads(captured.out)
+        assert payload["backend"] == "pure-python-zlib"
+        assert expected_substr in payload["pages"][0]["text"]
+        assert str(tmp_path) not in captured.out
+
+    # Also verify ArithmeticError and AttributeError inside backends follow sanitized FAIL [CODE].
+    std_pdf, _sha = _build_simple_text_pdf(tmp_path / "err_guard.pdf", "Guard test")
+
+    def _raise_overflow(_data: bytes) -> Tuple[str, List[str]]:
+        raise OverflowError("simulated bfrange overflow")
+
+    monkeypatch.setattr(extractor, "_extract_with_pure_python", _raise_overflow)
+    assert extractor.main(["--pdf", str(std_pdf), "--backend", "pure"]) == 1
+    err_ovf = capsys.readouterr().err
+    assert "FAIL [NO_PDF_BACKEND_AVAILABLE]" in err_ovf
+    assert "pure:OverflowError" in err_ovf
+    assert "Traceback" not in err_ovf
+    assert str(tmp_path) not in err_ovf
+    assert str(REPO_ROOT) not in err_ovf
+
+    def _raise_attr(_data: bytes) -> Tuple[str, List[str]]:
+        raise AttributeError("simulated non-dict json")
+
+    monkeypatch.setattr(extractor, "_extract_with_pdfkit_swift", _raise_attr)
+    assert extractor.main(["--pdf", str(std_pdf), "--backend", "pdfkit"]) == 1
+    err_attr = capsys.readouterr().err
+    assert "FAIL [NO_PDF_BACKEND_AVAILABLE]" in err_attr
+    assert "pdfkit:AttributeError" in err_attr
+    assert "Traceback" not in err_attr
+    assert str(tmp_path) not in err_attr
+    assert str(REPO_ROOT) not in err_attr
+
+
+def test_decompression_bomb_cap_blocked_with_sanitized_code(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    bomb_raw = b"\x00" * (33 * 1024 * 1024)
+    bomb_compressed = zlib.compress(bomb_raw)
+    with pytest.raises(RuntimeError, match="decompression limit"):
+        extractor._decompress_limited(bomb_compressed)
+
+    header = f"<< /Length {len(bomb_compressed)} /Filter /FlateDecode >>\nstream\n".encode("ascii")
+    bomb_stream_obj = header + bomb_compressed + b"\nendstream"
+    bomb_pdf = tmp_path / "bomb_content.pdf"
+    bomb_pdf.write_bytes(_assemble_pdf([
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 612 792] >>",
+        b"<< /Type /Page /Parent 2 0 R /Resources << >> /Contents 4 0 R >>",
+        bomb_stream_obj,
+    ]))
+
+    rc = extractor.main(["--pdf", str(bomb_pdf), "--backend", "pure"])
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert captured.out == ""
+    assert "FAIL [PDF_DECOMPRESSION_LIMIT]" in captured.err
+    assert "Traceback" not in captured.err
+    assert str(tmp_path) not in captured.err
+    assert str(REPO_ROOT) not in captured.err
+
+    # Also verify bomb placed in a shared ToUnicode stream fails closed cleanly.
+    bomb_cmap_pdf = tmp_path / "bomb_cmap.pdf"
+    bomb_cmap_pdf.write_bytes(_assemble_pdf([
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 612 792] >>",
+        b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 5 0 R >> >> /Contents 6 0 R >>",
+        b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 5 0 R >> >> /Contents 7 0 R >>",
+        b"<< /Type /Font /Subtype /Type0 /BaseFont /SyntheticFont /ToUnicode 8 0 R >>",
+        _stream_obj(b"BT /F1 12 Tf 72 720 Td <0001> Tj ET", compress=True),
+        _stream_obj(b"BT /F1 12 Tf 72 720 Td <0001> Tj ET", compress=True),
+        bomb_stream_obj,
+    ]))
+    rc_cmap = extractor.main(["--pdf", str(bomb_cmap_pdf), "--backend", "pure"])
+    cap_cmap = capsys.readouterr()
+    assert rc_cmap == 1
+    assert cap_cmap.out == ""
+    assert "FAIL [PDF_DECOMPRESSION_LIMIT]" in cap_cmap.err
+    assert "Traceback" not in cap_cmap.err
+    assert str(tmp_path) not in cap_cmap.err
+
+
+def test_tounicode_cmap_cached_by_obj_and_gen_across_pages(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cmap = (
+        b"begincmap\n"
+        b"1 beginbfchar\n"
+        b"<0001> <0041>\n"
+        b"endbfchar\n"
+        b"1 beginbfrange\n"
+        b"<0002> <0005> [<0042> <0034> <002E> <0035>]\n"
+        b"endbfrange\n"
+        b"endcmap\n"
+    )
+    cmap_compressed = zlib.compress(cmap)
+    p_stream = b"BT /F1 12 Tf 72 720 Td <00010002000300040005> Tj ET"
+    pdf_path = tmp_path / "shared_cmap_3pages.pdf"
+    pdf_path.write_bytes(_assemble_pdf([
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 /MediaBox [0 0 612 792] >>",
+        b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 6 0 R >> >> /Contents 7 0 R >>",
+        b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 6 0 R >> >> /Contents 7 0 R >>",
+        b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 6 0 R >> >> /Contents 7 0 R >>",
+        b"<< /Type /Font /Subtype /Type0 /BaseFont /SyntheticFont /ToUnicode 8 0 R >>",
+        _stream_obj(p_stream, compress=True),
+        _stream_obj(cmap, compress=True),
+    ]))
+
+    real_decode = extractor._decode_stream
+    cmap_decode_calls = 0
+
+    def _spy_decode(obj: extractor.PdfObj) -> Optional[bytes]:
+        nonlocal cmap_decode_calls
+        if obj.stream_bytes == cmap_compressed:
+            cmap_decode_calls += 1
+        return real_decode(obj)
+
+    monkeypatch.setattr(extractor, "_decode_stream", _spy_decode)
+    payload = extractor.extract_pdf_pages(pdf_path, backend="pure")
+    assert payload["page_count"] == 3
+    assert [p["text"] for p in payload["pages"]] == ["AB4.5", "AB4.5", "AB4.5"]
+    assert cmap_decode_calls == 1
+
+    # Confirm cache key distinguishes (obj_num, gen_num).
+    cmap_gen0 = b"begincmap\n1 beginbfchar\n<0001> <0041>\nendbfchar\nendcmap\n"
+    cmap_gen1 = b"begincmap\n1 beginbfchar\n<0001> <005A>\nendbfchar\nendcmap\n"
+    page_dict = b"<< /Resources << /Font << /F1 6 0 R >> >> >>"
+    cache: Dict[Tuple[int, int], Optional[Dict[bytes, str]]] = {}
+
+    objs_g0 = {
+        6: extractor.PdfObj(dict_bytes=b"<< /ToUnicode 8 0 R >>", stream_bytes=None, gen_num=0),
+        8: extractor.PdfObj(dict_bytes=b"<< >>", stream_bytes=cmap_gen0, gen_num=0),
+    }
+    objs_g1 = {
+        6: extractor.PdfObj(dict_bytes=b"<< /ToUnicode 8 1 R >>", stream_bytes=None, gen_num=0),
+        8: extractor.PdfObj(dict_bytes=b"<< >>", stream_bytes=cmap_gen1, gen_num=1),
+    }
+    assert extractor._collect_page_font_cmaps(objs_g0, page_dict, cmap_cache=cache)[b"F1"][b"\x00\x01"] == "A"
+    assert extractor._collect_page_font_cmaps(objs_g1, page_dict, cmap_cache=cache)[b"F1"][b"\x00\x01"] == "Z"
+    assert set(cache.keys()) == {(8, 0), (8, 1)}
+
+
+def test_leading_dash_filename_handled_cleanly(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    dash_pdf, dash_sha = _build_simple_text_pdf(tmp_path / "-weird.pdf", "Dash filename OK")
+    monkeypatch.chdir(tmp_path)
+
+    rc_pure = extractor.main(["--pdf=-weird.pdf", "--backend", "pure"])
+    out_pure = capsys.readouterr().out
+    assert rc_pure == 0
+    data_pure = json.loads(out_pure)
+    assert data_pure["pdf_sha256"] == dash_sha
+    assert "Dash filename OK" in data_pure["pages"][0]["text"]
+    assert "-weird.pdf" not in out_pure
+    assert str(tmp_path) not in out_pure
+
+    captured_cmds: List[List[str]] = []
+
+    def _fake_which(name: str) -> Optional[str]:
+        if name == "pdftotext":
+            return "/mock/bin/pdftotext"
+        if name == "swift":
+            return "/mock/bin/swift"
+        return None
+
+    def _fake_run(cmd: List[str], **_kwargs: Any) -> SimpleNamespace:
+        captured_cmds.append(list(cmd))
+        if cmd[0] == "/mock/bin/pdftotext":
+            return SimpleNamespace(returncode=0, stdout=b"From pdftotext\f", stderr=b"")
+        return SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps({"page_count": 1, "pages": [{"page": 1, "text": "From swift"}]}),
+            stderr="",
+        )
+
+    monkeypatch.setattr(extractor.shutil, "which", _fake_which)
+    monkeypatch.setattr(extractor.subprocess, "run", _fake_run)
+    monkeypatch.setattr(extractor.sys, "platform", "darwin")
+
+    rc_pt = extractor.main(["--pdf=-weird.pdf", "--backend", "pdftotext"])
+    out_pt = capsys.readouterr().out
+    assert rc_pt == 0
+    pt_cmd = captured_cmds[0]
+    assert "--" in pt_cmd
+    dd_idx = pt_cmd.index("--")
+    pt_arg = pt_cmd[dd_idx + 1]
+    assert os.path.isabs(pt_arg)
+    assert not pt_arg.startswith("-")
+    assert pt_cmd[dd_idx + 2] == "-"
+    assert "-weird.pdf" not in pt_arg
+    assert json.loads(out_pt)["backend"] == "pdftotext"
+
+    rc_sw = extractor.main(["--pdf=-weird.pdf", "--backend", "pdfkit"])
+    out_sw = capsys.readouterr().out
+    assert rc_sw == 0
+    sw_arg = captured_cmds[1][3]
+    assert os.path.isabs(sw_arg)
+    assert not sw_arg.startswith("-")
+    assert "-weird.pdf" not in sw_arg
+    assert json.loads(out_sw)["backend"] == "pdfkit-swift"
+
+    # Non-dict JSON from Swift backend must fail cleanly without AttributeError traceback.
+    def _fake_run_nondict(_cmd: List[str], **_kwargs: Any) -> SimpleNamespace:
+        return SimpleNamespace(returncode=0, stdout="[]", stderr="")
+
+    monkeypatch.setattr(extractor.subprocess, "run", _fake_run_nondict)
+    assert extractor.main(["--pdf", str(dash_pdf), "--backend", "pdfkit"]) == 1
+    err_nd = capsys.readouterr().err
+    assert "FAIL [NO_PDF_BACKEND_AVAILABLE]" in err_nd
+    assert "pdfkit:RuntimeError" in err_nd
+    assert "Traceback" not in err_nd
+    assert str(tmp_path) not in err_nd
+
+
+def test_verified_bytes_toctou_isolation_across_backends(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pdf_a, sha_a = _build_simple_text_pdf(tmp_path / "target.pdf", "Original Alpha")
+    bytes_a = pdf_a.read_bytes()
+    pdf_b, _sha_b = _build_simple_text_pdf(tmp_path / "evil.pdf", "Swapped Evil")
+    bytes_b = pdf_b.read_bytes()
+    assert bytes_a != bytes_b
+
+    # 1. pypdf receives io.BytesIO(verified_bytes) even if disk file changes during extraction.
+    seen_streams: List[Any] = []
+
+    class _FakePage:
+        def __init__(self, text: str) -> None:
+            self._text = text
+
+        def extract_text(self) -> str:
+            return self._text
+
+    class _FakeReader:
+        def __init__(self, stream: Any) -> None:
+            seen_streams.append(stream)
+            assert isinstance(stream, io.BytesIO)
+            raw = stream.getvalue()
+            assert raw == bytes_a
+            # Simulate attacker swapping the source file after audit_and_read_pdf.
+            pdf_a.write_bytes(bytes_b)
+            self.pages = [_FakePage("Original Alpha")]
+
+    monkeypatch.setitem(sys.modules, "pypdf", SimpleNamespace(PdfReader=_FakeReader))
+    monkeypatch.setitem(sys.modules, "PyPDF2", None)
+    res_pypdf = extractor.extract_pdf_pages(pdf_a, backend="pypdf")
+    assert len(seen_streams) == 1
+    assert res_pypdf["backend"] == "pypdf"
+    assert res_pypdf["pdf_sha256"] == sha_a
+    assert res_pypdf["pages"][0]["text"] == "Original Alpha"
+
+    # 2. pdftotext & swift receive private 0o600 temp copies of verified bytes and clean them up.
+    for backend_name, bin_name, arg_index in (("pdftotext", "pdftotext", 4), ("pdfkit", "swift", 3)):
+        pdf_a.write_bytes(bytes_a)
+        seen_paths: List[Path] = []
+
+        monkeypatch.setattr(extractor.sys, "platform", "darwin")
+        monkeypatch.setattr(
+            extractor.shutil,
+            "which",
+            lambda name, _b=bin_name: f"/mock/bin/{name}" if name == _b else None,
+        )
+
+        def _fake_cli_run(cmd: List[str], _idx: int = arg_index, _b: str = bin_name, **_kw: Any) -> SimpleNamespace:
+            tmp_pdf_path = Path(cmd[_idx])
+            seen_paths.append(tmp_pdf_path)
+            assert tmp_pdf_path != pdf_a
+            assert tmp_pdf_path.is_file()
+            assert tmp_pdf_path.read_bytes() == bytes_a
+            if os.name != "nt":
+                assert stat.S_IMODE(tmp_pdf_path.stat().st_mode) == 0o600
+            pdf_a.write_bytes(bytes_b)
+            if _b == "pdftotext":
+                return SimpleNamespace(returncode=0, stdout=b"Original Alpha\f", stderr=b"")
+            return SimpleNamespace(
+                returncode=0,
+                stdout=json.dumps({"page_count": 1, "pages": [{"page": 1, "text": "Original Alpha"}]}),
+                stderr="",
+            )
+
+        monkeypatch.setattr(extractor.subprocess, "run", _fake_cli_run)
+        res = extractor.extract_pdf_pages(pdf_a, backend=backend_name)
+        assert len(seen_paths) == 1
+        assert not seen_paths[0].exists()
+        assert not seen_paths[0].parent.exists()
+        assert res["pdf_sha256"] == sha_a
+        assert res["pages"][0]["text"] == "Original Alpha"
+        assert str(seen_paths[0]) not in json.dumps(res)
+
+
+def test_mocked_swift_and_pdftotext_failure_fallback_to_pure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    pdf_path, sha256 = _build_simple_text_pdf(tmp_path / "fallback.pdf", "Fallback Pure OK")
+    monkeypatch.setitem(sys.modules, "pypdf", None)
+    monkeypatch.setitem(sys.modules, "PyPDF2", None)
+    monkeypatch.setattr(extractor.sys, "platform", "darwin")
+    monkeypatch.setattr(
+        extractor.shutil,
+        "which",
+        lambda name: f"/mock/bin/{name}" if name in ("swift", "pdftotext") else None,
+    )
+
+    attempted: List[str] = []
+
+    def _failing_run(cmd: List[str], **_kwargs: Any) -> SimpleNamespace:
+        attempted.append(Path(cmd[0]).name)
+        if Path(cmd[0]).name == "swift":
+            return SimpleNamespace(returncode=3, stdout="", stderr="PDFKIT_OPEN_FAILED\n")
+        return SimpleNamespace(returncode=1, stdout=b"", stderr=b"pdftotext failed\n")
+
+    monkeypatch.setattr(extractor.subprocess, "run", _failing_run)
+    rc = extractor.main(["--pdf", str(pdf_path), "--backend", "auto"])
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert attempted == ["swift", "pdftotext"]
+    data = json.loads(captured.out)
+    assert data["backend"] == "pure-python-zlib"
+    assert data["pdf_sha256"] == sha256
+    assert "Fallback Pure OK" in data["pages"][0]["text"]
+    assert str(tmp_path) not in captured.out
+    assert str(tmp_path) not in captured.err
+
+
+@pytest.mark.parametrize(
+    "bad_refs",
+    [
+        {},
+        None,
+        {"implants": 0},
+        {"implants": "3"},
+        {"implants": True},
+    ],
+    ids=["empty_dict", "none", "zero_page", "string_page", "bool_page"],
+)
+def test_importer_preserves_and_rejects_explicit_invalid_pdf_page_refs(bad_refs: Any) -> None:
+    pdf_sha = hashlib.sha256(b"%PDF-1.4\nsynthetic\n%%EOF\n").hexdigest()
+    audit = importer.PdfAuditResult(sha256=pdf_sha, byte_size=26)
+    meta_raw: Dict[str, Any] = {
+        "is_template": False,
+        "not_real_clinical_products": False,
+        "units": "mm",
+        "manufacturer": "SyntheticFixture",
+        "system": "FixtureOne",
+        "catalog_version": "2026.12-fix1",
+        "source_note": "Synthetic fixture manual",
+        "provenance": {
+            "manufacturer_pdf_url": "https://docs.fixture.example/ifu.pdf",
+            "document_code": "IFU-FIX-01",
+            "revision": "Rev 1",
+            "publication_date": "2026-05-01",
+            "pdf_sha256": pdf_sha,
+            "pdf_byte_size": 26,
+            "transcribed_by": "BAC-SI-TAI-MAY",
+            "human_verified": False,
+            "verified_by": None,
+            "verified_at": None,
+            "pdf_page_refs": copy.deepcopy(bad_refs),
+        },
+        "drill_kit": {
+            "kit_ref": "FIX-KIT-01",
+            "drill_tip_length_mm": 0.5,
+            "available_drill_lengths_mm": [20.0],
+            "handpiece": {
+                "ref": "FIX-HP-01",
+                "kit_ref": "FIX-KIT-01",
+                "short_mm": 12.0,
+                "long_mm": 20.0,
+                "source": "Synthetic fixture manual p.7",
+            },
+        },
+    }
+    meta_snapshot = copy.deepcopy(meta_raw)
+    items = [
+        {
+            "manufacturer": "SyntheticFixture",
+            "system": "FixtureOne",
+            "model": "Fixture Standard",
+            "ref": "FIX-IMP-01",
+            "kind": "standard",
+            "platform": "RP",
+            "diameter_mm": 4.0,
+            "apex_diameter_mm": 3.5,
+            "length_mm": 10.0,
+            "pdf_page": 3,
+        }
+    ]
+    sleeves = [
+        {
+            "component": "sleeve",
+            "ref": "FIX-SLV-01",
+            "inner_diameter_mm": 4.2,
+            "outer_diameter_mm": 5.2,
+            "height_mm": 4.0,
+            "offset_mm": 4.0,
+            "pdf_page": 5,
+        }
+    ]
+    protocols = [
+        {
+            "protocol_id": "FIX-PROT-01",
+            "compatible_implant_refs": ["FIX-IMP-01"],
+            "steps": [{"step_order": 1, "drill_ref": "FIX-D1", "diameter_mm": 2.0, "pdf_page": 7}],
+        }
+    ]
+    errors: List[Dict[str, str]] = []
+    assembled = importer._assemble_catalog_from_inputs(
+        meta_raw=meta_raw,
+        items=items,
+        sleeves=sleeves,
+        protocols=protocols,
+        pdf_audit=audit,
+        errors=errors,
+    )
+    assert meta_raw == meta_snapshot
+    assert assembled["provenance"]["human_verified"] is False
+    assert "pdf_page_refs" in assembled["provenance"]
+    got_refs = assembled["provenance"]["pdf_page_refs"]
+    assert type(got_refs) is type(bad_refs)
+    assert got_refs == bad_refs
+    if isinstance(bad_refs, dict) and "implants" in bad_refs:
+        assert type(got_refs["implants"]) is type(bad_refs["implants"])
+
+    report = importer._validate_commercial_dicts(
+        assembled,
+        None,
+        bundle_mode="combined",
+        catalog_provided=True,
+        kit_provided=False,
+    )
+    assert report["valid"] is False
+    assert "INVALID_PROVENANCE_PAGE_REFS" in report["summary"]["error_codes"]
+
+    # Control: when pdf_page_refs is omitted, derive strictly from CSV integer pdf_page values.
+    meta_omitted = copy.deepcopy(meta_raw)
+    del meta_omitted["provenance"]["pdf_page_refs"]
+    assembled_derived = importer._assemble_catalog_from_inputs(
+        meta_raw=meta_omitted,
+        items=items,
+        sleeves=sleeves,
+        protocols=protocols,
+        pdf_audit=audit,
+        errors=[],
+    )
+    assert assembled_derived["provenance"]["pdf_page_refs"] == {
+        "implants": 3,
+        "sleeves": 5,
+        "drill_protocol": 7,
+    }
+    assert assembled_derived["provenance"]["human_verified"] is False

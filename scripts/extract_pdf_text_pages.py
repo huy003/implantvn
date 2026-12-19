@@ -17,11 +17,12 @@ Backend chain (``--backend auto``):
 from __future__ import annotations
 
 import argparse
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 import errno
 import hashlib
 import importlib
+import io
 import json
 import os
 from pathlib import Path
@@ -31,7 +32,7 @@ import stat
 import subprocess
 import sys
 import tempfile
-from typing import Any, BinaryIO, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, BinaryIO, Dict, Iterator, List, Optional, Sequence, Set, Tuple
 import zlib
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -83,7 +84,7 @@ _RESOURCES_REF_RE = re.compile(rb"/Resources\s+(\d+)\s+\d+\s+R\b")
 _FONT_REF_RE = re.compile(rb"/Font\s+(\d+)\s+\d+\s+R\b")
 _FONT_DICT_RE = re.compile(rb"/Font\s*<<(.*?)>>", re.DOTALL)
 _FONT_ENTRY_RE = re.compile(rb"/([A-Za-z0-9_.+-]+)\s+(\d+)\s+\d+\s+R\b")
-_TOUNICODE_REF_RE = re.compile(rb"/ToUnicode\s+(\d+)\s+\d+\s+R\b")
+_TOUNICODE_REF_RE = re.compile(rb"/ToUnicode\s+(\d+)\s+(\d+)\s+R\b")
 _BT_ET_RE = re.compile(rb"\bBT\b(.*?)\bET\b", re.DOTALL)
 _BFCHAR_BLOCK_RE = re.compile(rb"beginbfchar(.*?)endbfchar", re.DOTALL)
 _BFCHAR_PAIR_RE = re.compile(rb"<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>")
@@ -140,6 +141,7 @@ class PdfAudit:
 class PdfObj:
     dict_bytes: bytes
     stream_bytes: Optional[bytes]
+    gen_num: int = 0
 
 
 def _configure_utf8_streams() -> None:
@@ -382,7 +384,36 @@ def audit_and_read_pdf(pdf_path: Path) -> Tuple[PdfAudit, bytes]:
     return PdfAudit(sha256=hasher.hexdigest().lower(), byte_size=byte_size), data
 
 
-def _extract_with_pypdf(pdf_path: Path) -> Tuple[str, List[str]]:
+@contextmanager
+def _write_verified_temp_pdf(pdf_bytes: bytes) -> Iterator[Path]:
+    """Write already-hashed PDF bytes to a private 0o600 temp file and remove it on exit."""
+    with tempfile.TemporaryDirectory(prefix="ivn-pdf-") as tmp_dir:
+        with suppress(OSError):
+            os.chmod(tmp_dir, 0o700)
+        tmp_path = Path(tmp_dir) / "input.pdf"
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+        fd = os.open(os.fspath(tmp_path), flags, 0o600)
+        try:
+            fchmod = getattr(os, "fchmod", None)
+            if callable(fchmod):
+                with suppress(OSError):
+                    fchmod(fd, 0o600)
+            with os.fdopen(fd, "wb") as fh:
+                fd = -1
+                fh.write(pdf_bytes)
+                fh.flush()
+        finally:
+            if fd >= 0:
+                with suppress(OSError):
+                    os.close(fd)
+        try:
+            yield tmp_path
+        finally:
+            with suppress(OSError):
+                tmp_path.unlink(missing_ok=True)
+
+
+def _extract_with_pypdf(pdf_bytes: bytes) -> Tuple[str, List[str]]:
     last_err: Optional[str] = None
     for mod_name in ("pypdf", "PyPDF2"):
         try:
@@ -393,8 +424,8 @@ def _extract_with_pypdf(pdf_path: Path) -> Tuple[str, List[str]]:
         if reader_cls is None:
             continue
         try:
-            with _open_regular_nofollow_binary(pdf_path) as fh:
-                reader = reader_cls(fh)
+            with io.BytesIO(pdf_bytes) as bio:
+                reader = reader_cls(bio)
                 texts: List[str] = []
                 for page in reader.pages:
                     extracted = page.extract_text() or ""
@@ -407,25 +438,29 @@ def _extract_with_pypdf(pdf_path: Path) -> Tuple[str, List[str]]:
     raise LookupError("pypdf/PyPDF2 not installed")
 
 
-def _extract_with_pdfkit_swift(pdf_path: Path) -> Tuple[str, List[str]]:
+def _extract_with_pdfkit_swift(pdf_bytes: bytes) -> Tuple[str, List[str]]:
     if sys.platform != "darwin":
         raise LookupError("PDFKit backend is available on macOS (darwin) only")
     swift_bin = shutil.which("swift")
     if not swift_bin:
         raise LookupError("swift binary not found on PATH")
-    proc = subprocess.run(
-        [swift_bin, "-e", _PDFKIT_SWIFT_SCRIPT, os.fspath(pdf_path)],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=120,
-        env={**os.environ, "PYTHONUTF8": "1"},
-        check=False,
-    )
+    with _write_verified_temp_pdf(pdf_bytes) as tmp_pdf:
+        abs_pdf = os.path.abspath(os.fspath(tmp_pdf))
+        proc = subprocess.run(
+            [swift_bin, "-e", _PDFKIT_SWIFT_SCRIPT, abs_pdf],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=120,
+            env={**os.environ, "PYTHONUTF8": "1"},
+            check=False,
+        )
     if proc.returncode != 0:
         raise RuntimeError(f"swift-pdfkit exit={proc.returncode}")
     data = json.loads(proc.stdout)
+    if not isinstance(data, dict):
+        raise RuntimeError("swift-pdfkit invalid JSON payload")
     raw_pages = data.get("pages")
     if not isinstance(raw_pages, list):
         raise RuntimeError("swift-pdfkit invalid JSON pages payload")
@@ -437,17 +472,19 @@ def _extract_with_pdfkit_swift(pdf_path: Path) -> Tuple[str, List[str]]:
     return "pdfkit-swift", texts
 
 
-def _extract_with_pdftotext(pdf_path: Path) -> Tuple[str, List[str]]:
+def _extract_with_pdftotext(pdf_bytes: bytes) -> Tuple[str, List[str]]:
     bin_path = shutil.which("pdftotext")
     if not bin_path:
         raise LookupError("pdftotext not found on PATH")
-    proc = subprocess.run(
-        [bin_path, "-enc", "UTF-8", os.fspath(pdf_path), "-"],
-        capture_output=True,
-        timeout=120,
-        env={**os.environ, "PYTHONUTF8": "1"},
-        check=False,
-    )
+    with _write_verified_temp_pdf(pdf_bytes) as tmp_pdf:
+        abs_pdf = os.path.abspath(os.fspath(tmp_pdf))
+        proc = subprocess.run(
+            [bin_path, "-enc", "UTF-8", "--", abs_pdf, "-"],
+            capture_output=True,
+            timeout=120,
+            env={**os.environ, "PYTHONUTF8": "1"},
+            check=False,
+        )
     if proc.returncode != 0:
         raise RuntimeError(f"pdftotext exit={proc.returncode}")
     text = proc.stdout.decode("utf-8", errors="replace")
@@ -476,6 +513,7 @@ def _parse_pdf_objects(data: bytes) -> Dict[int, PdfObj]:
     objs: Dict[int, PdfObj] = {}
     for m in _OBJ_RE.finditer(data):
         obj_num = int(m.group(1))
+        gen_num = int(m.group(2))
         body_start = m.end()
         # Locate stream or endobj boundary.
         endobj_pos = data.find(b"endobj", body_start)
@@ -483,7 +521,7 @@ def _parse_pdf_objects(data: bytes) -> Dict[int, PdfObj]:
             continue
         stream_match = _STREAM_KW_RE.search(data, body_start, endobj_pos)
         if stream_match is None:
-            objs[obj_num] = PdfObj(dict_bytes=data[body_start:endobj_pos], stream_bytes=None)
+            objs[obj_num] = PdfObj(dict_bytes=data[body_start:endobj_pos], stream_bytes=None, gen_num=gen_num)
             continue
         dict_bytes = data[body_start:stream_match.start()]
         stream_start = stream_match.end()
@@ -505,7 +543,7 @@ def _parse_pdf_objects(data: bytes) -> Dict[int, PdfObj]:
             elif raw_slice.endswith((b"\n", b"\r")):
                 raw_slice = raw_slice[:-1]
             stream_raw = raw_slice
-        objs[obj_num] = PdfObj(dict_bytes=dict_bytes, stream_bytes=stream_raw)
+        objs[obj_num] = PdfObj(dict_bytes=dict_bytes, stream_bytes=stream_raw, gen_num=gen_num)
     return objs
 
 
@@ -515,8 +553,13 @@ def _decode_stream(obj: PdfObj) -> Optional[bytes]:
     if _FILTER_RE.search(obj.dict_bytes):
         try:
             return _decompress_limited(obj.stream_bytes)
-        except (zlib.error, RuntimeError):
+        except zlib.error:
             return None
+        except RuntimeError:
+            raise PdfExtractError(
+                "PDF_DECOMPRESSION_LIMIT",
+                "PDF stream exceeds safe decompression limit.",
+            ) from None
     if b"/Filter" in obj.dict_bytes:
         return None
     return obj.stream_bytes
@@ -543,6 +586,7 @@ def _parse_tounicode_cmap(cmap_bytes: bytes) -> Dict[bytes, str]:
             if len(hi_hex) % 2 == 1:
                 hi_hex = b"0" + hi_hex
             width = len(lo_hex) // 2
+            src_limit = 1 << (8 * width)
             lo_val = int(lo_hex, 16)
             hi_val = int(hi_hex, 16)
             if hi_val < lo_val or (hi_val - lo_val) > 4096:
@@ -552,25 +596,35 @@ def _parse_tounicode_cmap(cmap_bytes: bytes) -> Dict[bytes, str]:
                 if len(dst_hex) % 2 == 1:
                     dst_hex = b"0" + dst_hex
                 dst_width = len(dst_hex) // 2
+                dst_limit = 1 << (8 * dst_width)
                 dst_start = int(dst_hex, 16)
                 for offset in range(hi_val - lo_val + 1):
-                    src_b = (lo_val + offset).to_bytes(width, "big")
-                    dst_b = (dst_start + offset).to_bytes(dst_width, "big")
+                    src_val = lo_val + offset
+                    dst_val = dst_start + offset
+                    if src_val >= src_limit or dst_val >= dst_limit:
+                        break
+                    src_b = src_val.to_bytes(width, "big")
+                    dst_b = dst_val.to_bytes(dst_width, "big")
                     mapping[src_b] = dst_b.decode("utf-16-be", errors="replace")
             elif rng.group(4) is not None:
                 arr_items = _HEX_TOKEN_RE.findall(rng.group(4))
                 for offset, dst_hex in enumerate(arr_items):
-                    if lo_val + offset > hi_val:
+                    src_val = lo_val + offset
+                    if src_val > hi_val or src_val >= src_limit:
                         break
                     if len(dst_hex) % 2 == 1:
                         dst_hex = b"0" + dst_hex
-                    src_b = (lo_val + offset).to_bytes(width, "big")
+                    src_b = src_val.to_bytes(width, "big")
                     dst_b = bytes.fromhex(dst_hex.decode("ascii"))
                     mapping[src_b] = dst_b.decode("utf-16-be", errors="replace")
     return mapping
 
 
-def _collect_page_font_cmaps(objs: Dict[int, PdfObj], page_dict: bytes) -> Dict[bytes, Dict[bytes, str]]:
+def _collect_page_font_cmaps(
+    objs: Dict[int, PdfObj],
+    page_dict: bytes,
+    cmap_cache: Optional[Dict[Tuple[int, int], Optional[Dict[bytes, str]]]] = None,
+) -> Dict[bytes, Dict[bytes, str]]:
     res_bytes = page_dict
     res_ref = _RESOURCES_REF_RE.search(page_dict)
     if res_ref is not None and int(res_ref.group(1)) in objs:
@@ -597,14 +651,21 @@ def _collect_page_font_cmaps(objs: Dict[int, PdfObj], page_dict: bytes) -> Dict[
         tu_ref = _TOUNICODE_REF_RE.search(font_obj.dict_bytes)
         if tu_ref is None:
             continue
-        tu_obj = objs.get(int(tu_ref.group(1)))
+        tu_obj_num = int(tu_ref.group(1))
+        tu_obj = objs.get(tu_obj_num)
         if tu_obj is None:
             continue
-        decoded = _decode_stream(tu_obj)
-        if decoded:
-            cmap = _parse_tounicode_cmap(decoded)
-            if cmap:
-                cmaps[font_name] = cmap
+        cache_key = (tu_obj_num, tu_obj.gen_num)
+        if cmap_cache is not None and cache_key in cmap_cache:
+            cached = cmap_cache[cache_key]
+        else:
+            decoded = _decode_stream(tu_obj)
+            parsed = _parse_tounicode_cmap(decoded) if decoded else None
+            cached = parsed if parsed else None
+            if cmap_cache is not None:
+                cmap_cache[cache_key] = cached
+        if cached:
+            cmaps[font_name] = cached
     return cmaps
 
 
@@ -886,6 +947,7 @@ def _extract_with_pure_python(data: bytes) -> Tuple[str, List[str]]:
     if not page_ids:
         raise RuntimeError("No PDF /Page objects found")
 
+    cmap_cache: Dict[Tuple[int, int], Optional[Dict[bytes, str]]] = {}
     texts: List[str] = []
     for page_id in page_ids:
         page_obj = objs[page_id]
@@ -898,7 +960,7 @@ def _extract_with_pure_python(data: bytes) -> Tuple[str, List[str]]:
             if single_m is not None:
                 content_refs = [int(single_m.group(1))]
 
-        cmaps = _collect_page_font_cmaps(objs, page_obj.dict_bytes)
+        cmaps = _collect_page_font_cmaps(objs, page_obj.dict_bytes, cmap_cache=cmap_cache)
         chunks: List[str] = []
         for cref in content_refs:
             cobj = objs.get(cref)
@@ -935,15 +997,25 @@ def extract_pdf_pages(
     for candidate in order:
         try:
             if candidate == "pypdf":
-                used_backend, page_texts = _extract_with_pypdf(pdf_path)
+                used_backend, page_texts = _extract_with_pypdf(pdf_bytes)
             elif candidate == "pdfkit":
-                used_backend, page_texts = _extract_with_pdfkit_swift(pdf_path)
+                used_backend, page_texts = _extract_with_pdfkit_swift(pdf_bytes)
             elif candidate == "pdftotext":
-                used_backend, page_texts = _extract_with_pdftotext(pdf_path)
+                used_backend, page_texts = _extract_with_pdftotext(pdf_bytes)
             elif candidate == "pure":
                 used_backend, page_texts = _extract_with_pure_python(pdf_bytes)
             break
-        except (LookupError, RuntimeError, OSError, subprocess.SubprocessError, ValueError) as exc:
+        except PdfExtractError:
+            raise
+        except (
+            LookupError,
+            RuntimeError,
+            OSError,
+            subprocess.SubprocessError,
+            ValueError,
+            ArithmeticError,
+            AttributeError,
+        ) as exc:
             failures.append(f"{candidate}:{type(exc).__name__}")
 
     if used_backend is None or page_texts is None:
