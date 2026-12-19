@@ -2861,8 +2861,85 @@ class AIStudioPanel:
         return text
 
     # ------------------------------------------------------------------
-    # Safe teardown
+    # Safe teardown & case-switch reset
     # ------------------------------------------------------------------
+    def reset_case_state(self) -> None:
+        """Clear all cached case diagnostics, proposals, and cross-sections without disposing the widget."""
+        if self._disposed:
+            return
+        self._bg_cancel.set()
+        if self._bg_future is not None:
+            self._bg_future.cancel()
+            self._bg_future = None
+        self._bg_on_result = None
+
+        self.last_registration_proposal = None
+        _set_badge(self.reg_status_badge, "UNKNOWN · CHƯA CHẠY", "NEUTRAL")
+        self.reg_metrics_label.setText("RMSE: N/A · Độ phủ (overlap): N/A · Tỷ lệ mơ hồ: N/A")
+        self.reg_warning_label.setText("")
+        self.reg_reasons_label.setText("Chưa có kết quả đăng ký tự động.")
+
+        self.detected_sites = ()
+        if hasattr(self.site_combo, "clear"):
+            self.site_combo.clear()
+        self.site_summary_label.setText("Chưa phát hiện vùng mất răng.")
+        self._hopeless_fdi_to_label.clear()
+        self._selected_extraction_fdi.clear()
+        self.extraction_checkboxes.clear()
+        _disconnect_connections(self._extraction_signal_connections)
+        _clear_layout_widgets(self.extraction_layout, self._extraction_widgets)
+        self.last_virtual_extraction = None
+        self.extraction_status_label.setText("Nhổ ảo: chưa chọn răng tiên lượng xấu.")
+        self.last_bone_profile = None
+        _set_badge(self.bone_status_badge, "UNKNOWN · CHƯA CHẠY", "NEUTRAL")
+        self.ridge_widths_label.setText("Bề rộng ngoài–trong: 1 mm: N/A · 3 mm: N/A · 5 mm: N/A")
+        self.bone_height_label.setText("Chiều cao xương khả dụng tới cấu trúc nguy hiểm: N/A")
+        self.misch_label.setText(f"Phân loại xương: {UNCALIBRATED_CBCT_LABEL_VI} (chưa phân tích).")
+        self.bone_warnings_label.setText("")
+
+        self.last_waxup_proposal = None
+        _set_badge(self.waxup_status_badge, "UNKNOWN · CHƯA CHẠY", "NEUTRAL")
+        self.waxup_source_label.setText("Nguồn mẫu mão: chưa tạo")
+        self.waxup_dims_label.setText("Kích thước (MD / BL / Cao): N/A")
+        self.waxup_mode_label.setText("Chế độ phục hình & góc lệch trục: N/A")
+        self.waxup_clearance_label.setText("Khoảng hở khớp cắn: N/A")
+        self.waxup_warnings_label.setText("")
+
+        self.last_single_report = None
+        self.last_allonx_result = None
+        self._clear_proposals(
+            badge_text="UNKNOWN · CHƯA CHẠY",
+            tone="NEUTRAL",
+            explanation="Chưa chạy đề xuất AI.",
+        )
+        self.apply_status_label.setText("Chưa áp dụng đề xuất nào.")
+
+        self.cross_sections = None
+        self._canal_projections = ()
+        self._station_implant = None
+        self._station_canal_radius_mm = None
+        self._station_safety_margin_mm = None
+        self.last_station_event = None
+        self._syncing_slider = True
+        try:
+            if hasattr(self.station_slider, "setRange"):
+                self.station_slider.setRange(0, 0)
+            if hasattr(self.station_slider, "setValue"):
+                self.station_slider.setValue(0)
+        finally:
+            self._syncing_slider = False
+        _set_badge(self.xsec_status_badge, "UNKNOWN · CHƯA CHẠY", "NEUTRAL")
+        _set_enabled(self.station_slider, False)
+        self.station_value_label.setText("Trạm s = N/A mm")
+        self.orientation_label.setText("Tiếp tuyến (T): N/A · Hướng má (B): N/A · Đứng (V): N/A")
+        self.cpr_warning_label.setText("")
+        self.ian_readout_label.setText(
+            f"Khoảng cách ống thần kinh IAN: Chưa nạp đường cong cung hàm · {F06_INTENSITY_NOTE}"
+        )
+
+        self._last_copied_text = ""
+        self.copy_status_label.setText("")
+
     def dispose(self) -> None:
         """Tear down signals, callbacks, cached proposals, and background executor safely."""
         if self._disposed:

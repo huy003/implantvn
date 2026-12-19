@@ -1222,3 +1222,612 @@ def test_cluster_f_bsr_preset_and_dossier_parity() -> None:
     assert any("canal_radius_mm=0.0" in w for w in pipe_res.warnings_vi)
     assert pipe_res.copilot_brief.redaction_count == 0
     _assert_clean_json_and_governance(pipe_res.to_dict())
+
+
+# ---------------------------------------------------------------------------
+# 7. Connected Slicer Shell Wiring Tests (Codex P1-1 Closure)
+# ---------------------------------------------------------------------------
+
+
+def _make_shell_fake_qt_and_ctk():
+    """Minimal duck-typed PythonQt/CTK test double with Q_PROPERTY parity."""
+    from types import SimpleNamespace as NS
+
+    class _Sig:
+        def __init__(self) -> None:
+            self._cbs: List[object] = []
+
+        def connect(self, fn) -> None:
+            self._cbs.append(fn)
+
+        def disconnect(self, fn) -> None:
+            if fn in self._cbs:
+                self._cbs.remove(fn)
+
+        def emit(self, *args) -> None:
+            for fn in list(self._cbs):
+                fn(*args)
+
+    class _W:
+        def __init__(self, *args, **kwargs) -> None:
+            self.text = str(args[0]) if args and isinstance(args[0], str) else ""
+            self.objectName = ""
+            self.toolTip = ""
+            self.styleSheet = ""
+            self.wordWrap = False
+            self.visible = True
+            self.enabled = True
+            self.collapsed = False
+            self.clicked = _Sig()
+            self.toggled = _Sig()
+            self.currentIndexChanged = _Sig()
+            self.valueChanged = _Sig()
+            self.timeout = _Sig()
+            self._lay = None
+            self._checked = False
+            self._val = 0
+            self._lo = 0
+            self._hi = 0
+            self._items: List[Tuple[str, object]] = []
+            self._idx = -1
+            self._blocked = False
+            self._widget = None
+            self.parent = None
+            self.deleted = False
+
+        def setObjectName(self, n: str) -> None:
+            self.objectName = str(n)
+
+        def setStyleSheet(self, s: str) -> None:
+            self.styleSheet = str(s)
+
+        def setText(self, s: str) -> None:
+            self.text = str(s)
+
+        def setToolTip(self, s: str) -> None:
+            self.toolTip = str(s)
+
+        def setWordWrap(self, flag: bool) -> None:
+            self.wordWrap = bool(flag)
+
+        def setVisible(self, flag: bool) -> None:
+            self.visible = bool(flag)
+
+        def setEnabled(self, flag: bool) -> None:
+            self.enabled = bool(flag)
+
+        def setMinimumWidth(self, _w: int) -> None:
+            pass
+
+        def setMinimumHeight(self, _h: int) -> None:
+            pass
+
+        def setMaximumHeight(self, _h: int) -> None:
+            pass
+
+        def setMaximumWidth(self, _w: int) -> None:
+            pass
+
+        def setSizePolicy(self, *_a) -> None:
+            pass
+
+        def setSizeAdjustPolicy(self, *_a) -> None:
+            pass
+
+        def setAlignment(self, *_a) -> None:
+            pass
+
+        def setCheckable(self, _f: bool) -> None:
+            pass
+
+        def setReadOnly(self, _f: bool) -> None:
+            pass
+
+        def setPlainText(self, s: str) -> None:
+            self.text = str(s)
+
+        def setWidgetResizable(self, _f: bool) -> None:
+            pass
+
+        def setWidget(self, w) -> None:
+            self._widget = w
+
+        def setParent(self, p) -> None:
+            self.parent = p
+
+        def deleteLater(self) -> None:
+            self.deleted = True
+
+        def blockSignals(self, flag: bool) -> None:
+            self._blocked = bool(flag)
+
+        def layout(self):
+            return self._lay
+
+        def isChecked(self) -> bool:
+            return self._checked
+
+        @property
+        def checked(self) -> bool:
+            return self._checked
+
+        def setChecked(self, flag: bool) -> None:
+            nf = bool(flag)
+            if nf != self._checked:
+                self._checked = nf
+                if not self._blocked:
+                    self.toggled.emit(nf)
+
+        def click(self) -> None:
+            if self.enabled:
+                self.clicked.emit(False)
+
+        def clear(self) -> None:
+            self._items.clear()
+            self._idx = -1
+            if not self._blocked:
+                self.currentIndexChanged.emit(-1)
+
+        def addItem(self, label: str, data=None) -> None:
+            self._items.append((str(label), data))
+            if self._idx == -1:
+                self._idx = 0
+                if not self._blocked:
+                    self.currentIndexChanged.emit(0)
+
+        def findData(self, val) -> int:
+            for i, (_lbl, data) in enumerate(self._items):
+                if data == val:
+                    return i
+            return -1
+
+        def itemData(self, idx: int):
+            if 0 <= idx < len(self._items):
+                return self._items[idx][1]
+            return None
+
+        @property
+        def count(self) -> int:
+            return len(self._items)
+
+        @property
+        def currentIndex(self) -> int:
+            return self._idx
+
+        @property
+        def currentData(self):
+            return self.itemData(self._idx)
+
+        @property
+        def currentText(self) -> str:
+            if 0 <= self._idx < len(self._items):
+                return self._items[self._idx][0]
+            return ""
+
+        def setCurrentIndex(self, idx: int) -> None:
+            if 0 <= idx < len(self._items):
+                changed = idx != self._idx
+                self._idx = idx
+                if changed and not self._blocked:
+                    self.currentIndexChanged.emit(idx)
+
+        def setRange(self, lo: int, hi: int) -> None:
+            self._lo = int(lo)
+            self._hi = int(hi)
+            self._val = max(self._lo, min(self._hi, self._val))
+
+        def setSingleStep(self, _s: int) -> None:
+            pass
+
+        def setPageStep(self, _s: int) -> None:
+            pass
+
+        def setValue(self, val: int) -> None:
+            clamped = max(self._lo, min(self._hi, int(val)))
+            if clamped != self._val:
+                self._val = clamped
+                if not self._blocked:
+                    self.valueChanged.emit(clamped)
+
+        @property
+        def value(self) -> int:
+            return self._val
+
+        def setSingleShot(self, _f: bool) -> None:
+            pass
+
+        def isActive(self) -> bool:
+            return False
+
+        def start(self, _ms: int = 0) -> None:
+            pass
+
+        def stop(self) -> None:
+            pass
+
+    class _TabWidget(_W):
+        def __init__(self, *args, **kwargs) -> None:
+            super().__init__(*args, **kwargs)
+            self._tabs: List[Tuple[_W, str]] = []
+            self._cur = -1
+            self.currentChanged = _Sig()
+
+        def addTab(self, widget, label: str) -> int:
+            self._tabs.append((widget, str(label)))
+            idx = len(self._tabs) - 1
+            if self._cur == -1:
+                self._cur = 0
+            return idx
+
+        def tabText(self, idx: int) -> str:
+            return self._tabs[idx][1]
+
+        def widget(self, idx: int):
+            return self._tabs[idx][0]
+
+        @property
+        def count(self) -> int:
+            return len(self._tabs)
+
+        @property
+        def currentIndex(self) -> int:
+            return self._cur
+
+        def setCurrentIndex(self, idx: int) -> None:
+            if 0 <= idx < len(self._tabs) and idx != self._cur:
+                self._cur = idx
+                self.currentChanged.emit(idx)
+
+    class _StackedWidget(_W):
+        def __init__(self, *args, **kwargs) -> None:
+            super().__init__(*args, **kwargs)
+            self._pages: List[_W] = []
+            self._cur = 0
+
+        def addWidget(self, w) -> int:
+            self._pages.append(w)
+            return len(self._pages) - 1
+
+        def widget(self, idx: int):
+            return self._pages[idx]
+
+        def setCurrentIndex(self, idx: int) -> None:
+            if 0 <= idx < len(self._pages):
+                self._cur = idx
+
+    class _LayItem:
+        def __init__(self, w) -> None:
+            self._w = w
+
+        def widget(self):
+            return self._w
+
+    class _Lay:
+        def __init__(self, parent=None) -> None:
+            self.items: List[object] = []
+            if parent is not None:
+                parent._lay = self
+
+        def setContentsMargins(self, *_a) -> None:
+            pass
+
+        def setSpacing(self, *_a) -> None:
+            pass
+
+        def addWidget(self, w, *_a) -> None:
+            self.items.append(_LayItem(w))
+
+        def addLayout(self, lay, *_a) -> None:
+            self.items.append(lay)
+
+        def addStretch(self, *_a) -> None:
+            pass
+
+        def removeWidget(self, w) -> None:
+            self.items = [it for it in self.items if getattr(it, "_w", None) is not w]
+
+        def takeAt(self, idx: int):
+            if 0 <= idx < len(self.items):
+                return self.items.pop(idx)
+            return None
+
+    fake_qt = NS(
+        QWidget=_W,
+        QFrame=_W,
+        QLabel=_W,
+        QPushButton=_W,
+        QCheckBox=_W,
+        QComboBox=_W,
+        QSlider=_W,
+        QScrollArea=_W,
+        QPlainTextEdit=_W,
+        QTabWidget=_TabWidget,
+        QStackedWidget=_StackedWidget,
+        QTimer=_W,
+        QVBoxLayout=_Lay,
+        QHBoxLayout=_Lay,
+        QGridLayout=_Lay,
+        QSizePolicy=NS(Ignored=0, Preferred=1, Fixed=2),
+        Qt=NS(Horizontal=1, AlignTop=1, AlignLeft=2),
+    )
+    fake_ctk = NS(ctkCollapsibleButton=_W)
+    return fake_qt, fake_ctk
+
+
+def test_ui_package_exports_ai_studio_panel(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+
+    ext_dir = str(REPO_ROOT / "slicer" / "ImplantVN")
+    if ext_dir not in sys.path:
+        monkeypatch.syspath_prepend(ext_dir)
+
+    import ImplantVNLib.ui as ui_pkg
+    from ImplantVNLib.ui.ai_studio_panel import AIStudioPanel
+
+    assert "AIStudioPanel" in ui_pkg.__all__
+    assert "ImplantVNShellView" in ui_pkg.__all__
+    assert ui_pkg.AIStudioPanel is AIStudioPanel
+
+
+def test_main_shell_wires_ai_studio_panel_tab_indices_and_guarded_flow(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from copy import deepcopy
+    import sys
+    from types import SimpleNamespace as NS
+
+    ext_dir = str(REPO_ROOT / "slicer" / "ImplantVN")
+    if ext_dir not in sys.path:
+        monkeypatch.syspath_prepend(ext_dir)
+
+    import ImplantVNLib.ui.case_qc_dashboard as qc_mod
+    import ImplantVNLib.ui.chairside_panel as chair_mod
+    import ImplantVNLib.ui.canal_panel as canal_mod
+    import ImplantVNLib.ui.guide_export_panel as guide_mod
+    import ImplantVNLib.ui.main_shell as ms
+    import ImplantVNLib.ui.prosthetic_panel as pro_mod
+    import ImplantVNLib.ui.real_seed_panel as seed_mod
+    import ImplantVNLib.ui.reg_panel as reg_mod
+    import ImplantVNLib.ui.reslice_measure_panel as reslice_mod
+    import ImplantVNLib.ui.session_adapter as sad_mod
+    import ImplantVNLib.ui.session_panel as span_mod
+    import ImplantVNLib.ui.sinus_panel as sinus_mod
+    from ImplantVNLib.logic.implant_edit import EditPose
+    from ImplantVNLib.logic.real_sample import REAL_BANNER_VI, REAL_DATA_KIND, RealSampleBundle
+    from ImplantVNLib.logic.shell_logic import ShellSession
+    from ImplantVNLib.ui import AIStudioPanel
+
+    fake_qt, fake_ctk = _make_shell_fake_qt_and_ctk()
+    monkeypatch.setattr(ms, "qt", fake_qt)
+    monkeypatch.setattr(ms, "ctk", fake_ctk)
+    monkeypatch.setattr(ms, "_HAS_QT", True)
+
+    # Stub unrelated sibling panels so real ImplantVNShellView._build_ui() & real AIStudioPanel execute.
+    class _StubPanel:
+        def __init__(self, *_a, **_kw) -> None:
+            self.widget = fake_qt.QWidget()
+            self.advanced = fake_qt.QCheckBox()
+            self.on_change = None
+            self._buttons = {"save": fake_qt.QPushButton()}
+            self.panel = self
+
+        def refresh(self, *_a, **_kw) -> None:
+            pass
+
+        def apply_state(self, *_a, **_kw) -> None:
+            pass
+
+        def bind_case(self, *_a, **_kw) -> None:
+            pass
+
+        def unbind(self, *_a, **_kw) -> None:
+            pass
+
+        def clear_scene(self, *_a, **_kw) -> None:
+            pass
+
+        def dispose(self, *_a, **_kw) -> None:
+            pass
+
+        def cancel(self, *_a, **_kw) -> None:
+            pass
+
+        def show_message(self, *_a, **_kw) -> None:
+            pass
+
+        def technical_step(self, *_a, **_kw) -> None:
+            pass
+
+    monkeypatch.setattr(ms, "ImplantEditPanel", _StubPanel)
+    monkeypatch.setattr(ms, "GuideWindowPanel", _StubPanel)
+    monkeypatch.setattr(ms, "IOSClosePanel", _StubPanel)
+    monkeypatch.setattr(qc_mod, "StudioCaseQcDashboard", _StubPanel)
+    monkeypatch.setattr(qc_mod, "collect_live_case_qc_inputs", lambda _s: {})
+    monkeypatch.setattr(qc_mod, "build_case_qc_dashboard_state", lambda _s, **_kw: None)
+    monkeypatch.setattr(chair_mod, "ChairsidePanel", _StubPanel)
+    monkeypatch.setattr(canal_mod, "attach_canal_panel", lambda *_a, **_kw: _StubPanel())
+    monkeypatch.setattr(guide_mod, "attach_guide_export_panel", lambda *_a, **_kw: _StubPanel())
+    monkeypatch.setattr(pro_mod, "ProstheticPanel", _StubPanel)
+    monkeypatch.setattr(seed_mod, "RealSeedPanel", _StubPanel)
+    monkeypatch.setattr(reg_mod, "attach_reg_panel", lambda *_a, **_kw: _StubPanel())
+    monkeypatch.setattr(reslice_mod, "attach_reslice_measure_panel", lambda *_a, **_kw: _StubPanel())
+    monkeypatch.setattr(sinus_mod, "register_sinus_step", lambda *_a, **_kw: _StubPanel())
+    monkeypatch.setattr(sad_mod, "ShellSessionAdapter", _StubPanel)
+    monkeypatch.setattr(span_mod, "attach_session_panel", lambda *_a, **_kw: _StubPanel())
+
+    session = ShellSession(pathway="mandible", workflow_mode="demo")
+    shell = ms.ImplantVNShellView(session)
+
+    # 1. Existing tab indices 0 and 1 MUST be unchanged; AI Studio sits at tab 2.
+    assert shell._tabs.count == 3
+    assert shell._tabs.tabText(0) == "Quy trình"
+    assert shell._tabs.tabText(1) == "Kiểm định / Audit"
+    assert shell._tabs.tabText(2) == "AI Đề xuất (Nháp)"
+    shell._tabs.setCurrentIndex(1)
+    assert shell._tabs.currentIndex == 1
+    shell._tabs.setCurrentIndex(2)
+    assert shell._tabs.currentIndex == 2
+    shell._tabs.setCurrentIndex(0)
+    assert shell._tabs.currentIndex == 0
+    assert isinstance(shell.ai_studio_panel, AIStudioPanel)
+    assert shell.ai_studio_panel.preview_only is True  # locked when no case loaded
+
+    # 2. Load synthetic mandibular real-like bundle with teeth, bone, canal & IOS cloud.
+    teeth_full, curve = _make_horseshoe_teeth_and_curve("lower", z_mm=0.0)
+    site_pt = np.asarray(teeth_full[46]["centroid_lps_mm"], dtype=np.float64)
+    t_hat, b_hat, o_hat = _site_frame_from_curve(curve, site_pt, "lower")
+    geom = _make_local_site_volume_and_geometry(
+        site_center_lps=site_pt,
+        t_hat=t_hat,
+        b_hat=b_hat,
+        o_hat=o_hat,
+        ridge_half_md_mm=14.0,
+        ridge_half_bl_mm=5.5,
+        ridge_height_mm=18.0,
+        canal_depth_below_crest_mm=15.0,
+        trab_hu=950.0,
+    )
+    aff = geom["affine_lps"]
+    inv_aff = np.linalg.inv(aff)
+    nk, nj, ni = geom["bone_mask"].shape
+    canal_mask = np.zeros((nk, nj, ni), dtype=bool)
+    for p in geom["canal_poly"]:
+        ijk = np.rint((inv_aff @ np.r_[p, 1.0])[:3]).astype(int)
+        for dk in (-1, 0, 1):
+            for dj in (-1, 0, 1):
+                kk, jj, ii = ijk[2] + dk, ijk[1] + dj, ijk[0]
+                if 0 <= kk < nk and 0 <= jj < nj and 0 <= ii < ni:
+                    canal_mask[kk, jj, ii] = True
+
+    teeth_mask = np.zeros((nk, nj, ni), dtype=bool)
+    for sgn in (-1.0, 1.0):
+        c_pt = site_pt + (sgn * 7.0) * t_hat
+        ijk = np.rint((inv_aff @ np.r_[c_pt, 1.0])[:3]).astype(int)
+        for dk in range(-2, 3):
+            for dj in range(-2, 3):
+                for di in range(-2, 3):
+                    kk, jj, ii = ijk[2] + dk, ijk[1] + dj, ijk[0] + di
+                    if 0 <= kk < nk and 0 <= jj < nj and 0 <= ii < ni:
+                        teeth_mask[kk, jj, ii] = True
+
+    ios_pts = _make_asymmetric_teeth_cloud(seed=3)
+    bundle = RealSampleBundle(
+        case_key="real_lower",
+        case_id="SYNTH-REAL-LOWER-CHECK",
+        pathway="mandible",
+        data_kind=REAL_DATA_KIND,
+        disclaimer_vi=REAL_BANNER_VI,
+        volume_data=geom["hu_volume"].astype(np.int16),
+        volume_affine_lps=aff,
+        meshes=[NS(name="Mandibular_Jaw_Scan", vertices_lps=ios_pts, faces=np.zeros((0, 3), dtype=np.int64))],
+        meta={
+            "dims_kji": [nk, nj, ni],
+            "spacing_mm": [0.5, 0.5, 0.5],
+            "source_kind": "SYNTHETIC_PHANTOM",
+            "gray_min": float(geom["hu_volume"].min()),
+            "gray_max": float(geom["hu_volume"].max()),
+            "intensity_unit": "unknown",
+            "meshes": [],
+        },
+        locks={},
+        site_fdi=46,
+        is_real=True,
+        masks={
+            "mandible": geom["bone_mask"],
+            "lower_teeth": teeth_mask,
+            "mandibular_canal": canal_mask,
+        },
+        fdi_suggestion={
+            "ok": True,
+            "suggested_fdi": 46,
+            "arch_frame_lps": {
+                "origin": site_pt.tolist(),
+                "left": t_hat.tolist(),
+                "anterior": b_hat.tolist(),
+                "superior": o_hat.tolist(),
+            },
+        },
+    )
+    session.load_real_bundle(bundle)
+    shell.refresh()
+
+    panel = shell.ai_studio_panel
+    assert panel.preview_only is False
+    assert panel.patient_consultation is False
+
+    graph_before = deepcopy(vars(session.gate.graph))
+    log_before = deepcopy(session.gate.graph.log)
+
+    # 3. Execute connected read-only AI Studio callbacks through the shell panel UI.
+    panel.reg_run_btn.click()
+    assert panel.last_registration_proposal is not None
+
+    panel.site_detect_btn.click()
+    assert len(panel.detected_sites) == 1
+    assert panel.detected_sites[0].missing_fdi == (46,)
+    assert panel.detected_sites[0].draft_ai is True
+    assert panel.detected_sites[0].clinician_approval_required is True
+
+    panel.bone_profile_btn.click()
+    assert panel.last_bone_profile is not None
+    assert panel.last_bone_profile.hu_calibrated is False
+    assert panel.last_bone_profile.misch_class == NON_CALIBRATED_MISCH_CLASS
+    assert "Chưa hiệu chuẩn HU CBCT" in panel.misch_label.text
+
+    panel.waxup_run_btn.click()
+    assert panel.last_waxup_proposal is not None
+    assert panel.last_waxup_proposal.signed_volume_mm3 > 0.0
+
+    panel.propose_run_btn.click()
+    assert len(panel.draft_proposals) >= 1
+    top = panel.draft_proposals[0]
+    assert top.draft_ai is True
+    assert top.clinician_approval_required is True
+    assert top.approval_implied is False
+    assert top.status == "SAFE_ESTIMATED"
+
+    # 4. Guarded apply: blocked without explicit clinician confirmation checkbox.
+    assert panel.apply_btn.enabled is False
+    assert panel.apply_proposal() is False
+    assert session.draft_implant_pose is None
+
+    # 5. Explicit confirmation enables apply -> updates ONLY session.draft_implant_pose.
+    assert panel.set_confirmation_checked(True) is True
+    assert panel.apply_btn.enabled is True
+    panel.apply_btn.click()
+    assert panel.apply_count == 1
+    assert isinstance(session.draft_implant_pose, EditPose)
+    assert session.draft_implant_pose.diameter_mm == pytest.approx(top.payload.plan.diameter_mm)
+    assert session.draft_implant_pose.length_mm == pytest.approx(top.payload.plan.length_mm)
+    assert session.real_seed is None
+    assert session.real_decision_pose is None
+    # ReviewGraph MUST remain completely untouched (zero auto-approval!).
+    assert vars(session.gate.graph) == graph_before
+    assert session.gate.graph.log == log_before
+
+    # 6. Audit mode / intake block / patient consultation MUST lock apply fail-closed.
+    session.gate.set_intake_blocked(["QC"])
+    shell.refresh()
+    assert panel.preview_only is True
+    assert panel.apply_btn.enabled is False
+    with pytest.raises(ValueError):
+        shell._apply_ai_studio_proposal(top)
+    session.gate.clear_intake_blocked()
+
+    session.set_workflow_mode("audit")
+    shell.refresh()
+    assert panel.preview_only is True
+    assert session.draft_implant_pose is None
+
+    # 7. Closing case clears stale proposals; dispose_panels disposes AIStudioPanel cleanly.
+    session.set_workflow_mode("demo")
+    shell.refresh()
+    panel.propose_run_btn.click()
+    assert len(panel.draft_proposals) >= 1
+    shell.scene_closing()
+    assert panel.draft_proposals == ()
+    assert panel.selected_proposal is None
+    assert panel.last_bone_profile is None
+    assert panel.last_registration_proposal is None
+    shell.dispose_panels()
+    assert panel.is_disposed is True
