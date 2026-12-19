@@ -122,6 +122,9 @@ class _FakeSignal:
 
 
 def _read_lbl(widget: Any) -> str:
+    to_plain = getattr(widget, "toPlainText", None)
+    if callable(to_plain):
+        return str(to_plain())
     raw = getattr(widget, "text", "")
     return str(raw()) if callable(raw) else str(raw)
 
@@ -159,6 +162,7 @@ class _BaseFakeWidget:
         self.max_height: int | None = None
         self.min_width: int | None = None
         self.tooltip = ""
+        self.placeholder_text = ""
         self.decimals = 3
         self.signals_blocked = False
         self.toggled = _FakeSignal()
@@ -215,8 +219,8 @@ class _BaseFakeWidget:
     def setReadOnly(self, _flag: bool) -> None:
         pass
 
-    def setPlaceholderText(self, _text: str) -> None:
-        pass
+    def setPlaceholderText(self, text: str) -> None:
+        self.placeholder_text = str(text)
 
     def setDecimals(self, d: int) -> None:
         self.decimals = int(d)
@@ -479,9 +483,13 @@ def _make_panel(
     return panel, session, fake_qt, actor_box, pose_box
 
 
-def _set_point(spins: Tuple[Any, Any, Any], pt: Tuple[float, float, float]) -> None:
-    for spin, val in zip(spins, pt):
-        spin.setValue(val)
+def _set_point(edits: Tuple[Any, Any, Any], pt: Tuple[float, float, float]) -> None:
+    for edit, val in zip(edits, pt):
+        text = str(float(val))
+        if hasattr(edit, "setPlainText"):
+            edit.setPlainText(text)
+        else:
+            edit.setText(text)
 
 
 # ---------------------------------------------------------------------------
@@ -562,9 +570,28 @@ def test_panel_wrap_safe_374px_and_f06_clean_labels(
     assert _read_val(panel.caliper_apical_spin) == pytest.approx(DEFAULT_APICAL_SAFETY_MARGIN_MM)
     assert _read_val(panel.hazard_radius_spin) == pytest.approx(0.0)
     assert _read_val(panel.hazard_margin_spin) == pytest.approx(DEFAULT_SAFETY_MARGIN_MM)
-    assert panel.caliper_up[0].decimals == 4
-    assert panel.ruler3d_p1[0].decimals == 3
+    assert panel.ruler3d_p1[0].max_width is not None and panel.ruler3d_p1[0].max_width <= 342
+    assert panel.ruler3d_p1[0].min_width == 0
     assert panel.hazard_radius_spin.decimals == 3
+
+    # Every coordinate input must start EMPTY with placeholder hints only (zero pre-filled values)
+    for attr in (
+        "ruler3d_p1",
+        "ruler3d_p2",
+        "angle3d_pa",
+        "angle3d_vertex",
+        "angle3d_pc",
+        "caliper_crest",
+        "caliper_buccal",
+        "caliper_lingual",
+        "caliper_floor",
+        "caliper_up",
+        "hazard_point",
+    ):
+        for edit in getattr(panel, attr):
+            assert _read_lbl(edit) == "", f"{attr} must start empty"
+            assert edit.placeholder_text != "", f"{attr} must expose a placeholder hint"
+    assert panel.export_json_button.enabled is False
 
 
 def test_ctk_collapsible_default_collapsed_and_case_switch_resets_defaults(
@@ -589,7 +616,10 @@ def test_ctk_collapsible_default_collapsed_and_case_switch_resets_defaults(
     panel.caliper_plate_spin.setValue(2.2)
     panel.caliper_apical_spin.setValue(4.0)
     panel.hazard_kind_combo.setCurrentIndex(2)
+    _set_point(panel.ruler3d_p1, (1.0, 2.0, 3.0))
     _set_point(panel.ruler3d_p2, (42.5, 11.2, -3.4))
+    _set_point(panel.caliper_up, (0.0, 0.0, 1.0))
+    _set_point(panel.hazard_point, (5.0, 6.0, 7.0))
     assert panel.add_3d_ruler() is not None
 
     # Switch case -> collapses again and resets every spinbox/combo to defaults
@@ -601,7 +631,76 @@ def test_ctk_collapsible_default_collapsed_and_case_switch_resets_defaults(
     assert _read_val(panel.caliper_plate_spin) == pytest.approx(DEFAULT_MIN_BONE_PLATE_MM)
     assert _read_val(panel.caliper_apical_spin) == pytest.approx(DEFAULT_APICAL_SAFETY_MARGIN_MM)
     assert panel.hazard_kind_combo.currentIndex == 0
-    assert tuple(_read_val(s) for s in panel.ruler3d_p2) == pytest.approx((10.0, 0.0, 0.0))
+    assert tuple(_read_lbl(e) for e in panel.ruler3d_p1) == ("", "", "")
+    assert tuple(_read_lbl(e) for e in panel.ruler3d_p2) == ("", "", "")
+    assert tuple(_read_lbl(e) for e in panel.caliper_up) == ("", "", "")
+    assert tuple(_read_lbl(e) for e in panel.hazard_point) == ("", "", "")
+    assert panel.export_json_button.enabled is False
+
+
+# ---------------------------------------------------------------------------
+# 2b. R2 Regression: untouched defaults CANNOT create, append, or export
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("widget_cls", [_PythonQtWidget, _PyQtMethodWidget])
+def test_untouched_defaults_cannot_create_append_or_export_measurements(
+    ui_env: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    widget_cls: type,
+) -> None:
+    clip = _FakeClipboard()
+    panel, _session, _fake_qt, _actor, _pose = _make_panel(
+        ui_env, monkeypatch, widget_cls=widget_cls, clipboard=clip
+    )
+    assert panel.export_json_button.enabled is False
+
+    # Clicking every tool button / invoking every add_* method on untouched defaults fails closed
+    panel.ruler3d_button.clicked.emit(False)
+    assert panel.add_3d_ruler() is None
+    assert "chưa có tọa độ" in _read_lbl(panel.ruler3d_result)
+
+    panel.angle3d_button.clicked.emit(False)
+    assert panel.add_3point_angle() is None
+    assert "chưa có tọa độ" in _read_lbl(panel.angle3d_result)
+
+    panel.caliper_button.clicked.emit(False)
+    assert panel.add_ridge_caliper() is None
+    assert "chưa có tọa độ" in _read_lbl(panel.caliper_result)
+
+    panel.hazard_button.clicked.emit(False)
+    assert panel.add_hazard_probe() is None
+    assert "chưa có tọa độ" in _read_lbl(panel.hazard_result)
+
+    # Partial input (e.g. only X filled) and non-numeric / underscore / non-finite input fail closed zero-echo
+    panel.ruler3d_p1[0].setText("1.0")
+    assert panel.add_3d_ruler() is None
+    panel.ruler3d_p1[1].setText("0.0")
+    panel.ruler3d_p1[2].setText("0.0")
+    secret = "PATIENT_XYZ_0909"
+    panel.ruler3d_p2[0].setText(secret)
+    panel.ruler3d_p2[1].setText("0.0")
+    panel.ruler3d_p2[2].setText("0.0")
+    assert panel.add_3d_ruler() is None
+    assert secret not in _read_lbl(panel.ruler3d_result)
+    assert secret not in _read_lbl(panel.tools_status)
+
+    panel.ruler3d_p2[0].setText("1_000")
+    assert panel.add_3d_ruler() is None
+    panel.ruler3d_p2[0].setText("nan")
+    assert panel.add_3d_ruler() is None
+
+    # Hazard curve entered without hazard_point still fails closed
+    panel.hazard_curve_edit.setPlainText("0, 0, 0\n10, 0, 0")
+    assert panel.add_hazard_probe() is None
+    assert "chưa có tọa độ" in _read_lbl(panel.hazard_result)
+
+    # Export on untouched/empty store fails closed without writing clipboard or JSON preview
+    assert panel.export_measurements_json() is None
+    assert panel.measure_json_view.toPlainText() == ""
+    assert clip.text == ""
+    assert "Chưa có phép đo nào để xuất JSON" in _read_lbl(panel.tools_status)
+    assert len(panel._measurement_set) == 0
+    assert panel._measurement_set.can_undo is False
+    assert "Chưa có phép đo" in panel.measure_summary_view.toPlainText()
 
 
 # ---------------------------------------------------------------------------
@@ -681,7 +780,7 @@ def test_all_five_tools_analytical_undo_redo_se3_and_json_roundtrip(
 
     # (d) Hazard Proximity Probe: SAFE / CAUTION / DANGER_BREACH + CanalPath + pose apex
     assert panel.fill_hazard_point_from_pose() is True
-    assert _read_val(panel.hazard_point[2]) == pytest.approx(5.0, abs=1e-9)
+    assert float(_read_lbl(panel.hazard_point[2])) == pytest.approx(5.0, abs=1e-6)
 
     canal = CanalPath(
         points=np.array([[0.0, 0.0, 0.0], [20.0, 0.0, 0.0]], dtype=np.float64),
@@ -1107,13 +1206,17 @@ def test_slicer_markup_picking_ras_to_lps_and_dispose_cleanup(
     curve_node.fire_defined()
     assert "10.123456, 0.000000, 0.000000" in panel.hazard_curve_edit.toPlainText()
 
-    # Simulate rounding QDoubleSpinBox (real Slicer Qt) and duplicate callback events
-    for spin in (*panel.ruler3d_p1, *panel.ruler3d_p2):
-        orig_set = spin.setValue
-        spin.setValue = lambda v, _fn=orig_set, _d=spin.decimals: _fn(round(float(v), _d))
+    # Simulate rounding/formatting text fields and duplicate callback events
     nodes["Đặt 2 điểm P1→P2"].fire_defined()
     nodes["Đặt 2 điểm P1→P2"].fire_defined()  # duplicate event must not double-append
     nodes["Đặt 3 điểm A→Đỉnh B→C"].fire_defined()
+    # Caliper markup pick MUST fail closed while occlusal-up axis (caliper_up) is unset
+    nodes["Đặt 4 mốc"].fire_defined()
+    assert len(panel._measurement_set) == 2
+    assert "Trục lên" in _read_lbl(panel.caliper_result)
+    assert "caliper" not in panel._last_markup_pts
+    # Once clinician explicitly supplies caliper_up, the caliper pick succeeds cleanly
+    _set_point(panel.caliper_up, (0.0, 0.0, 1.0))
     nodes["Đặt 4 mốc"].fire_defined()
     assert len(panel._measurement_set) == 3
     m_ruler = panel._measurement_set.items[0]
@@ -1243,8 +1346,11 @@ def test_minimal_fake_qt_subset_constructs_and_computes(
     session.demo_scene = SimpleNamespace(volume_node=object())
     step = ui_env.reslice_measure_step.register_reslice_measure_step(session)
     panel = ui_env.panel_mod.ResliceMeasurePanel(step, lambda: _DOCTOR)
-    panel.ruler3d_p1[0].setValue(0.0)
-    panel.ruler3d_p2[0].setValue(7.0)
+    # Untouched defaults fail closed even on minimal fake Qt subset (QPlainTextEdit fallback)
+    assert panel.add_3d_ruler() is None
+    assert panel.export_measurements_json() is None
+    _set_point(panel.ruler3d_p1, (0.0, 0.0, 0.0))
+    _set_point(panel.ruler3d_p2, (7.0, 0.0, 0.0))
     res = panel.add_3d_ruler()
     assert isinstance(res, LinearRulerMeasurement)
     assert res.distance_mm == pytest.approx(7.0, abs=1e-12)
