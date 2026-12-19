@@ -12,6 +12,10 @@
 #       -SlicerSha256 <64-char-sha256> `
 #       -MatplotlibWheelDir C:\BuildInputs\matplotlib_py39_wheels
 #
+#   # Optional explicit overrides (disabled by default; recorded in BUILD_MANIFEST.json):
+#   #   -AllowNoMatplotlib            Allow non-DryRun build without matplotlib (Step 9 PDF disabled)
+#   #   -AllowUnverifiedSlicerVersion Allow non-5.8.1 or unprobed Slicer runtime version
+#
 #   # Alternative using portable Slicer ZIP (-SlicerZip is mutually exclusive with -SlicerInstaller):
 #   powershell -ExecutionPolicy Bypass -File packaging\windows\build_installer.ps1 `
 #       -Version 0.1.0-beta `
@@ -35,6 +39,8 @@ param(
     [switch]$Signed,
     [switch]$SkipIscc,
     [switch]$IncludeSyntheticReviewer,
+    [switch]$AllowNoMatplotlib,
+    [switch]$AllowUnverifiedSlicerVersion,
     [string]$CertThumbprint = "",
     [string]$TimestampUrl = "http://timestamp.digicert.com"
 )
@@ -102,6 +108,7 @@ $IssPath = Join-Path $ScriptDir "dibix_studio.iss"
 $SetupExeName = "DIBIX-Studio-Setup-$Version-win64.exe"
 $SetupExePath = Join-Path $OutDir $SetupExeName
 $SetupShaPath = "$SetupExePath.sha256"
+$ExpectedSlicerVersion = "5.8.1"
 
 # Explicit allowlist and blocklist definitions (R-PKG2-6 fail-closed PHI/artifact hygiene).
 $AllowedTopDirs = @("ivn", "slicer\ImplantVN", "config", "scripts")
@@ -569,6 +576,92 @@ function Get-PipFreezeMap {
     return $map
 }
 
+function Get-SlicerRuntimeVersion {
+    param(
+        [string]$SlicerRuntimeDir,
+        [string]$WorkDir
+    )
+    $SlicerExe = Join-Path $SlicerRuntimeDir "Slicer.exe"
+    $ProbeScript = Join-Path $WorkDir "_slicer_ver_probe.py"
+    $ProbeOut = Join-Path $WorkDir "_slicer_ver_probe.json"
+    # Literal here-string with ZERO double quotes (PowerShell 5.1 safe, Py 3.9 AST valid).
+    $SlicerProbeCode = @'
+import json
+import os
+import slicer
+out_path = os.environ['DIBIX_SLICER_VER_OUT']
+payload = {
+    'version': str(getattr(slicer.app, 'applicationVersion', '')),
+    'revision': str(getattr(slicer.app, 'repositoryRevision', '')),
+}
+with open(out_path, 'w', encoding='utf-8') as fh:
+    fh.write(json.dumps(payload))
+slicer.util.exit(0)
+'@
+    if (Test-Path -LiteralPath $SlicerExe -PathType Leaf) {
+        $PrevVerOut = $env:DIBIX_SLICER_VER_OUT
+        try {
+            $env:DIBIX_SLICER_VER_OUT = $ProbeOut
+            [System.IO.File]::WriteAllText(
+                $ProbeScript,
+                $SlicerProbeCode.Replace([string][char]13, '') + "`n",
+                [System.Text.UTF8Encoding]::new($false)
+            )
+            $ArgStr = "--no-splash --no-main-window --ignore-slicerrc --disable-settings --python-script `"$ProbeScript`""
+            $Proc = Start-Process -FilePath $SlicerExe -ArgumentList $ArgStr -PassThru
+            if ($null -ne $Proc) {
+                $Exited = $Proc.WaitForExit(90000)
+                if (-not $Exited) {
+                    try { $Proc.Kill() } catch { Write-Host "[DIBIX Build] WARNING: Timed out waiting for Slicer version probe." }
+                }
+            }
+            if (Test-Path -LiteralPath $ProbeOut -PathType Leaf) {
+                $ProbeObj = ([System.IO.File]::ReadAllText($ProbeOut, [System.Text.UTF8Encoding]::new($false))) | ConvertFrom-Json
+                $VerStr = ([string]$ProbeObj.version).Trim()
+                if (-not [string]::IsNullOrWhiteSpace($VerStr)) {
+                    return [ordered]@{ version = $VerStr; source = "slicer.app.applicationVersion" }
+                }
+            }
+        } catch {
+            Write-Host "[DIBIX Build] WARNING: Slicer runtime version probe threw an error; checking metadata files."
+        } finally {
+            if ($null -eq $PrevVerOut) {
+                Remove-Item Env:DIBIX_SLICER_VER_OUT -ErrorAction SilentlyContinue
+            } else {
+                $env:DIBIX_SLICER_VER_OUT = $PrevVerOut
+            }
+            Remove-Item -LiteralPath $ProbeScript -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $ProbeOut -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    $IniPath = Join-Path $SlicerRuntimeDir "bin\SlicerLauncherSettings.ini"
+    if (Test-Path -LiteralPath $IniPath -PathType Leaf) {
+        $IniLines = Get-Content -LiteralPath $IniPath -Encoding UTF8 -ErrorAction SilentlyContinue
+        foreach ($line in $IniLines) {
+            if ($line -match '^\s*applicationVersion\s*=\s*([0-9]+\.[0-9]+\.[0-9]+(?:[-A-Za-z0-9._]*)?)\s*$') {
+                return [ordered]@{ version = $Matches[1].Trim(); source = "SlicerLauncherSettings.ini" }
+            }
+        }
+    }
+
+    $RealExe = Join-Path $SlicerRuntimeDir "bin\SlicerApp-real.exe"
+    if (Test-Path -LiteralPath $RealExe -PathType Leaf) {
+        try {
+            $Vi = (Get-Item -LiteralPath $RealExe).VersionInfo
+            foreach ($cand in @([string]$Vi.ProductVersion, [string]$Vi.FileVersion)) {
+                if ($cand -match '^([0-9]+\.[0-9]+\.[0-9]+)') {
+                    return [ordered]@{ version = $Matches[1]; source = "SlicerApp-real.exe:VersionInfo" }
+                }
+            }
+        } catch {
+            Write-Host "[DIBIX Build] WARNING: Could not read SlicerApp-real.exe VersionInfo."
+        }
+    }
+
+    return [ordered]@{ version = ""; source = "unknown" }
+}
+
 Write-Host "[DIBIX Build] DIBIX Studio Path A Windows Installer Builder"
 Write-Host "[DIBIX Build] Version=$Version | DryRun=$DryRun | Signed=$Signed | SkipIscc=$SkipIscc"
 if (-not $Signed) {
@@ -673,6 +766,9 @@ Write-Host "[DIBIX Build] Staged $StagedCount clean files (allowlist verified, 0
 # ---------------------------------------------------------------------------
 $VerifiedSlicerSha = ""
 $SlicerSourceKind = "none"
+$DetectedSlicerVersion = ""
+$SlicerVersionSource = "none"
+$MatplotlibInstalled = $false
 $SlicerTreeManifest = [ordered]@{
     sha256 = ""
     file_count = 0
@@ -686,6 +782,12 @@ $RuntimeVersions = [ordered]@{
 }
 
 if (-not $DryRun) {
+    # P3-2: Fail closed unless -MatplotlibWheelDir is supplied or -AllowNoMatplotlib is explicit.
+    if ([string]::IsNullOrWhiteSpace($MatplotlibWheelDir) -and -not $AllowNoMatplotlib) {
+        Write-Error "[DIBIX Build] FAIL-CLOSED: -MatplotlibWheelDir is required for non-DryRun builds (needed for Step 9 PDF export). Pass -AllowNoMatplotlib to explicitly opt out."
+        exit 1
+    }
+
     $UseInstaller = -not [string]::IsNullOrWhiteSpace($SlicerInstaller)
     $SlicerInputPath = if ($UseInstaller) { $SlicerInstaller } else { $SlicerZip }
     $SlicerSourceKind = if ($UseInstaller) { "installer_exe" } else { "portable_zip" }
@@ -793,6 +895,34 @@ print(json.dumps({
     $RuntimeVersions.pydicom = [string]$PreInfo.pydicom
     Write-Host "[DIBIX Build] Slicer runtime pre-check: Python=$($PreInfo.python) numpy=$($PreInfo.numpy) pydicom=$($PreInfo.pydicom)"
 
+    # P2-1: Fail closed on drifted Python/numpy/pydicom versions (never silently adopt drifted pins).
+    if ([string]$PreInfo.python -notlike "3.9.*") {
+        Write-Error "[DIBIX Build] FAIL-CLOSED: Expected Python 3.9.x in Slicer $ExpectedSlicerVersion runtime, got '$($PreInfo.python)'."
+        exit 1
+    }
+    if ([string]$PreInfo.numpy -ne "1.26.4") {
+        Write-Error "[DIBIX Build] FAIL-CLOSED: Expected numpy==1.26.4 in Slicer $ExpectedSlicerVersion runtime, got '$($PreInfo.numpy)'."
+        exit 1
+    }
+    if ([string]$PreInfo.pydicom -ne "2.4.4") {
+        Write-Error "[DIBIX Build] FAIL-CLOSED: Expected pydicom==2.4.4 in Slicer $ExpectedSlicerVersion runtime, got '$($PreInfo.pydicom)'."
+        exit 1
+    }
+
+    # P2-1: Verify actual Slicer runtime version string == 5.8.1 unless explicit override flag is passed.
+    $SlicerVerInfo = Get-SlicerRuntimeVersion -SlicerRuntimeDir $SlicerRuntimeDest -WorkDir $OutDir
+    $DetectedSlicerVersion = [string]$SlicerVerInfo.version
+    $SlicerVersionSource = [string]$SlicerVerInfo.source
+    if ($DetectedSlicerVersion -ne $ExpectedSlicerVersion) {
+        if (-not $AllowUnverifiedSlicerVersion) {
+            Write-Error "[DIBIX Build] FAIL-CLOSED: Expected Slicer runtime version '$ExpectedSlicerVersion', detected '$DetectedSlicerVersion' (source=$SlicerVersionSource). Pass -AllowUnverifiedSlicerVersion to override."
+            exit 1
+        }
+        Write-Host "[DIBIX Build] WARNING: -AllowUnverifiedSlicerVersion set; accepting detected Slicer version '$DetectedSlicerVersion' (source=$SlicerVersionSource)."
+    } else {
+        Write-Host "[DIBIX Build] Verified Slicer runtime version $DetectedSlicerVersion (source=$SlicerVersionSource)."
+    }
+
     # -----------------------------------------------------------------------
     # Step 3: Offline pinned matplotlib<3.10 install (R-PKG2-7)
     # -----------------------------------------------------------------------
@@ -839,9 +969,9 @@ print(json.dumps({
             }
         }
 
-        # R-PKG2-7: Pin numpy==1.26.4 and pydicom==2.4.4 (or verify exact match to pre-install Slicer pins).
-        $PinNumpy = if ($PreInfo.numpy -eq "1.26.4") { "1.26.4" } else { [string]$PreInfo.numpy }
-        $PinPydicom = if ($PreInfo.pydicom -eq "2.4.4") { "2.4.4" } else { [string]$PreInfo.pydicom }
+        # R-PKG2-7 / P2-1: Hard-pin Slicer 5.8.1 numpy==1.26.4 and pydicom==2.4.4 (no silent fallback).
+        $PinNumpy = "1.26.4"
+        $PinPydicom = "2.4.4"
         $ConstraintsFile = Join-Path $OutDir "_slicer_pip_constraints.txt"
         $ConstraintsLines = @(
             "numpy==$PinNumpy",
@@ -908,9 +1038,14 @@ print(json.dumps({
             }
         }
         $RuntimeVersions.matplotlib = [string]$PostInfo.matplotlib
+        $MatplotlibInstalled = $true
         Write-Host "[DIBIX Build] Verified matplotlib=$($PostInfo.matplotlib) (<3.10) with numpy=$($PostInfo.numpy) and pydicom=$($PostInfo.pydicom) intact ($($MatplotlibWheelRecords.Count) wheels hashed)."
     } else {
-        Write-Host "[DIBIX Build] Step 3: Skipping offline matplotlib install (-MatplotlibWheelDir not provided)."
+        if (-not $AllowNoMatplotlib) {
+            Write-Error "[DIBIX Build] FAIL-CLOSED: -MatplotlibWheelDir is required for non-DryRun builds unless -AllowNoMatplotlib is passed."
+            exit 1
+        }
+        Write-Host "[DIBIX Build] WARNING: Step 3 skipped because -AllowNoMatplotlib was explicitly passed; Step 9 PDF export will be unavailable."
     }
 
     # R-PKG2-11: Preserve Slicer/Qt/VTK/ITK/DCMTK/PSF & matplotlib/DejaVu license notices verbatim.
@@ -1018,9 +1153,14 @@ $Manifest = [ordered]@{
     built_utc = [DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ")
     slicer_source_kind = $SlicerSourceKind
     slicer_sha256 = $VerifiedSlicerSha
+    slicer_runtime_version = $DetectedSlicerVersion
+    slicer_version_source = $SlicerVersionSource
+    allow_unverified_slicer_version = [bool]$AllowUnverifiedSlicerVersion
     slicer_tree_manifest_sha256 = $SlicerTreeManifest.sha256
     slicer_tree_file_count = $SlicerTreeManifest.file_count
     runtime_versions = $RuntimeVersions
+    allow_no_matplotlib = [bool]$AllowNoMatplotlib
+    matplotlib_installed = [bool]$MatplotlibInstalled
     matplotlib_wheels = $MatplotlibWheelRecords
     synthetic_reviewer_included = [bool]$IncludeSyntheticReviewer
     signed = [bool]$Signed

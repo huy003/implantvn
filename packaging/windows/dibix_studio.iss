@@ -55,10 +55,11 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [InstallDelete]
-; R-PKG2-5: Clear stale Python/Slicer modules and __pycache__ before copying an upgrade.
+; R-PKG2-5 / P3-3: Clear stale Python/Slicer modules, presets/catalogs, and __pycache__ before copying an upgrade.
 Type: filesandordirs; Name: "{app}\ivn"
 Type: filesandordirs; Name: "{app}\slicer\ImplantVN"
 Type: filesandordirs; Name: "{app}\scripts"
+Type: filesandordirs; Name: "{app}\config"
 
 [Files]
 ; R-PKG2-6/11: Strict exclusions; Slicer/Qt/VTK/ITK/DCMTK/PSF notices stay verbatim in slicer-runtime & licenses\.
@@ -97,6 +98,15 @@ Type: filesandordirs; Name: "{app}\licenses"
 Type: dirifempty; Name: "{app}"
 
 [Code]
+const
+  SHARED_DATA_ROOT = 'C:\DIBIXData';
+  WIN_INVALID_FILE_ATTRIBUTES = $FFFFFFFF;
+  WIN_FILE_ATTRIBUTE_DIRECTORY = $00000010;
+  WIN_FILE_ATTRIBUTE_REPARSE_POINT = $00000400;
+
+function WinGetFileAttributes(lpFileName: String): DWORD;
+  external 'GetFileAttributesW@kernel32.dll stdcall';
+
 function IsAsciiPath(const Value: String): Boolean;
 var
   I, Code: Integer;
@@ -208,6 +218,54 @@ begin
         );
       end;
       Result := False;
+    end;
+  end;
+end;
+
+function EnsureHardenedSharedDataRoot(): Boolean;
+var
+  Attrs: DWORD;
+  ResultCode: Integer;
+  IcaclsExe: String;
+  IcaclsParams: String;
+begin
+  Result := False;
+  Attrs := WinGetFileAttributes(SHARED_DATA_ROOT);
+  if Attrs = WIN_INVALID_FILE_ATTRIBUTES then
+  begin
+    if not CreateDir(SHARED_DATA_ROOT) then
+      Exit;
+    Attrs := WinGetFileAttributes(SHARED_DATA_ROOT);
+  end;
+  if (Attrs = WIN_INVALID_FILE_ATTRIBUTES) or
+     ((Attrs and WIN_FILE_ATTRIBUTE_DIRECTORY) = 0) or
+     ((Attrs and WIN_FILE_ATTRIBUTE_REPARSE_POINT) <> 0) then
+    Exit;
+
+  { Protected DACL: SYSTEM/Admins full (OI)(CI)F; Builtin Users RX+AD on this folder only (no inheritance, no Authenticated Users Modify). }
+  IcaclsExe := ExpandConstant('{sys}\icacls.exe');
+  IcaclsParams := '"' + SHARED_DATA_ROOT + '" /inheritance:r /grant:r ' +
+    '"*S-1-5-18":(OI)(CI)F "*S-1-5-32-544":(OI)(CI)F "*S-1-5-32-545":(RX,AD)';
+  if not Exec(IcaclsExe, IcaclsParams, ExpandConstant('{sys}'), SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+    Exit;
+  Result := (ResultCode = 0);
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Attrs: DWORD;
+begin
+  Result := '';
+  if IsAdminInstallMode then
+  begin
+    if not EnsureHardenedSharedDataRoot() then
+    begin
+      Attrs := WinGetFileAttributes(SHARED_DATA_ROOT);
+      if ((Attrs <> WIN_INVALID_FILE_ATTRIBUTES) and ((Attrs and WIN_FILE_ATTRIBUTE_REPARSE_POINT) <> 0)) or
+         (not PerUserPathsAreAscii()) then
+        Result := 'Failed to create or harden C:\DIBIXData (reparse point or ACL failure).'
+      else
+        Log('WARNING: Could not pre-create hardened C:\DIBIXData during per-machine install.');
     end;
   end;
 end;

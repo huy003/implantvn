@@ -9,11 +9,17 @@
  *   4. Resolves per-user data root:
  *        - ASCII %LOCALAPPDATA%: <LOCALAPPDATA>\DIBIXStudio
  *        - Non-ASCII %LOCALAPPDATA%: C:\DIBIXData\u_<12hex_sha256_user_SID>
- *          created per user with explicit icacls /inheritance:r ACLs granting only
- *          the current user SID, SYSTEM (S-1-5-18), and Administrators (S-1-5-32-544),
- *          and verified via GetNamedSecurityInfoW (refuses start if ACL check fails).
- *   5. Redirects TMP/TEMP/TMPDIR to <data_root>\tmp (cleaned on start and exit),
- *      exports DIBIX_DATA_ROOT, strips inherited Python env vars, enforces UTF-8 & offline locks.
+ *          where C:\DIBIXData uses a protected DACL (SYSTEM/Admins full, Users
+ *          RX+AD non-inheriting, no Authenticated Users Modify), and u_<12hex>
+ *          plus every data subdir (logs, cases, config, reports, seg, tmp, cache)
+ *          are created atomically via SDDL SECURITY_ATTRIBUTES with icacls and
+ *          GetNamedSecurityInfoW owner + SE_DACL_PROTECTED verification as
+ *          defense-in-depth (refuses start if ACL check fails).
+ *   5. Redirects TMP/TEMP/TMPDIR to per-instance <data_root>\tmp\p_<pid>_<ticks>
+ *      (reaps only dead-PID p_<pid>_* dirs on start, removes only this instance on
+ *      exit), exports DIBIX_DATA_ROOT, overrides PHI/data env vars unconditionally
+ *      in shared-machine mode, strips inherited Python env vars, and enforces
+ *      UTF-8 & offline locks (including PIP_NO_INDEX/PIP_DISABLE_PIP_VERSION_CHECK).
  *   6. Redirects child stdout/stderr to rotating launch_YYYYMMDD_HHMMSS.log files using
  *      STARTUPINFOEXW with an explicit PROC_THREAD_ATTRIBUTE_HANDLE_LIST.
  *   7. Spawns bundled portable Slicer.exe using absolute lpApplicationName,
@@ -80,7 +86,20 @@
 #define DIBIX_MAX_LOG_FILES    20
 #define DIBIX_MAX_SCAN_LOGS    4096
 #define DIBIX_MAX_TMP_DEPTH    16
+#define DIBIX_MAX_TMP_TRIES    16
 #define DIBIX_ICACLS_TIMEOUT   15000
+
+/*
+ * Protected DACL for C:\DIBIXData (shared root on non-ASCII profiles):
+ *   - SYSTEM (SY) and Builtin Administrators (BA): Full Control, OI+CI.
+ *   - Builtin Users (BU): 0x001200ad = RX (0x001200a9) | FILE_ADD_SUBDIRECTORY (0x0004),
+ *     applied to this folder only (no OI/CI inheritance, no FILE_ADD_FILE, no
+ *     FILE_DELETE_CHILD, no DELETE/WRITE_DAC/WRITE_OWNER). Required so standard
+ *     users can traverse/list and create their own atomic SDDL-locked u_<12hex>
+ *     bucket on first launch without granting Authenticated Users Modify.
+ */
+static const wchar_t kSharedDataRootSddl[] =
+    L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x001200ad;;;BU)";
 
 /* Shell metacharacters rejected in forwarded CLI arguments and install paths. */
 static const wchar_t kForbiddenMetaChars[] = L"&|<>^%!\"\r\n";
@@ -377,16 +396,73 @@ static BOOL get_local_appdata_dir(wchar_t *out, size_t cap) {
     return (len > 0 && len < (DWORD)cap);
 }
 
-static BOOL ensure_dir_no_reparse(const wchar_t *path, BOOL *created_out) {
+static BOOL create_security_attrs_from_sddl(
+    const wchar_t *sddl,
+    SECURITY_ATTRIBUTES *sa_out,
+    PSECURITY_DESCRIPTOR *sd_out
+) {
+    PSECURITY_DESCRIPTOR pSD = NULL;
+    if (sddl == NULL || sa_out == NULL || sd_out == NULL) {
+        return FALSE;
+    }
+    ZeroMemory(sa_out, sizeof(*sa_out));
+    *sd_out = NULL;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl, SDDL_REVISION_1, &pSD, NULL) || pSD == NULL) {
+        return FALSE;
+    }
+    sa_out->nLength = sizeof(*sa_out);
+    sa_out->lpSecurityDescriptor = pSD;
+    sa_out->bInheritHandle = FALSE;
+    *sd_out = pSD;
+    return TRUE;
+}
+
+static BOOL build_user_sddl(const wchar_t *sid_str, wchar_t *out, size_t cap) {
+    int n;
+    if (!is_valid_sid_string(sid_str) || out == NULL || cap < 64) {
+        return FALSE;
+    }
+    n = _snwprintf(
+        out,
+        cap,
+        L"D:P(A;OICI;FA;;;%ls)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)",
+        sid_str
+    );
+    out[cap - 1] = L'\0';
+    return (n > 0 && (size_t)n < cap);
+}
+
+static BOOL ensure_dir_no_reparse_with_sddl(
+    const wchar_t *path,
+    const wchar_t *sddl,
+    BOOL *created_out
+) {
+    SECURITY_ATTRIBUTES sa;
+    PSECURITY_DESCRIPTOR pSD = NULL;
+    BOOL dir_ok = FALSE;
+    DWORD last_err = 0;
     DWORD attr;
+
     if (created_out != NULL) {
         *created_out = FALSE;
     }
-    if (CreateDirectoryW(path, NULL)) {
+    if (sddl != NULL) {
+        if (!create_security_attrs_from_sddl(sddl, &sa, &pSD)) {
+            return FALSE;
+        }
+        dir_ok = CreateDirectoryW(path, &sa);
+        last_err = dir_ok ? 0 : GetLastError();
+        LocalFree(pSD);
+    } else {
+        dir_ok = CreateDirectoryW(path, NULL);
+        last_err = dir_ok ? 0 : GetLastError();
+    }
+    if (dir_ok) {
         if (created_out != NULL) {
             *created_out = TRUE;
         }
-    } else if (GetLastError() != ERROR_ALREADY_EXISTS) {
+    } else if (last_err != ERROR_ALREADY_EXISTS) {
         return FALSE;
     }
     attr = GetFileAttributesW(path);
@@ -400,6 +476,10 @@ static BOOL ensure_dir_no_reparse(const wchar_t *path, BOOL *created_out) {
         return FALSE;
     }
     return TRUE;
+}
+
+static BOOL ensure_dir_no_reparse(const wchar_t *path, BOOL *created_out) {
+    return ensure_dir_no_reparse_with_sddl(path, NULL, created_out);
 }
 
 static BOOL file_exists_no_reparse(const wchar_t *path) {
@@ -664,7 +744,110 @@ cleanup:
     return ok;
 }
 
-static BOOL apply_private_dacl_with_icacls(const wchar_t *path, const wchar_t *sid_str) {
+static BOOL verify_shared_data_root_dacl(const wchar_t *path, PSID user_sid) {
+    PSID pOwner = NULL;
+    PACL pDacl = NULL;
+    PSECURITY_DESCRIPTOR pSD = NULL;
+    BYTE sys_sid[SECURITY_MAX_SID_SIZE];
+    BYTE adm_sid[SECURITY_MAX_SID_SIZE];
+    BYTE bu_sid[SECURITY_MAX_SID_SIZE];
+    DWORD cb_sys = sizeof(sys_sid);
+    DWORD cb_adm = sizeof(adm_sid);
+    DWORD cb_bu = sizeof(bu_sid);
+    SECURITY_DESCRIPTOR_CONTROL ctrl = 0;
+    DWORD rev = 0;
+    ACL_SIZE_INFORMATION acl_info;
+    DWORD idx;
+    const DWORD forbidden_bu_mask =
+        FILE_ADD_FILE |
+        FILE_DELETE_CHILD |
+        FILE_WRITE_EA |
+        FILE_WRITE_ATTRIBUTES |
+        DELETE |
+        WRITE_DAC |
+        WRITE_OWNER |
+        GENERIC_WRITE |
+        GENERIC_ALL;
+    BOOL ok = FALSE;
+
+    if (is_reparse_point(path)) {
+        return FALSE;
+    }
+    if (!CreateWellKnownSid(WinLocalSystemSid, NULL, (PSID)sys_sid, &cb_sys) ||
+        !CreateWellKnownSid(WinBuiltinAdministratorsSid, NULL, (PSID)adm_sid, &cb_adm) ||
+        !CreateWellKnownSid(WinBuiltinUsersSid, NULL, (PSID)bu_sid, &cb_bu)) {
+        return FALSE;
+    }
+    if (GetNamedSecurityInfoW(
+            path,
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &pOwner,
+            NULL,
+            &pDacl,
+            NULL,
+            &pSD) != ERROR_SUCCESS) {
+        return FALSE;
+    }
+    if (pOwner == NULL || pDacl == NULL) {
+        goto cleanup;
+    }
+    if (!EqualSid(pOwner, user_sid) &&
+        !EqualSid(pOwner, (PSID)sys_sid) &&
+        !EqualSid(pOwner, (PSID)adm_sid)) {
+        goto cleanup;
+    }
+    if (!GetSecurityDescriptorControl(pSD, &ctrl, &rev) ||
+        (ctrl & SE_DACL_PROTECTED) == 0) {
+        goto cleanup;
+    }
+    if (!GetAclInformation(pDacl, &acl_info, sizeof(acl_info), AclSizeInformation) ||
+        acl_info.AceCount == 0) {
+        goto cleanup;
+    }
+    for (idx = 0; idx < acl_info.AceCount; ++idx) {
+        LPVOID pAce = NULL;
+        PACE_HEADER hdr;
+        PACCESS_ALLOWED_ACE allow;
+        PSID trustee;
+
+        if (!GetAce(pDacl, idx, &pAce) || pAce == NULL) {
+            goto cleanup;
+        }
+        hdr = (PACE_HEADER)pAce;
+        if (hdr->AceType != ACCESS_ALLOWED_ACE_TYPE ||
+            hdr->AceSize < sizeof(ACCESS_ALLOWED_ACE)) {
+            goto cleanup;
+        }
+        allow = (PACCESS_ALLOWED_ACE)pAce;
+        trustee = (PSID)(&allow->SidStart);
+        if (!IsValidSid(trustee)) {
+            goto cleanup;
+        }
+        if (EqualSid(trustee, (PSID)sys_sid) || EqualSid(trustee, (PSID)adm_sid)) {
+            continue;
+        }
+        if (EqualSid(trustee, (PSID)bu_sid)) {
+            if ((hdr->AceFlags & (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE | INHERIT_ONLY_ACE)) != 0) {
+                goto cleanup;
+            }
+            if ((allow->Mask & forbidden_bu_mask) != 0) {
+                goto cleanup;
+            }
+            continue;
+        }
+        goto cleanup;
+    }
+    ok = TRUE;
+
+cleanup:
+    if (pSD != NULL) {
+        LocalFree(pSD);
+    }
+    return ok;
+}
+
+static BOOL run_icacls_command(const wchar_t *path, const wchar_t *grant_args) {
     wchar_t sys_dir[DIBIX_MAX_PATH_BUF];
     wchar_t icacls_exe[DIBIX_MAX_PATH_BUF];
     wchar_t cmd_line[DIBIX_MAX_PATH_BUF + 512];
@@ -675,7 +858,7 @@ static BOOL apply_private_dacl_with_icacls(const wchar_t *path, const wchar_t *s
     DWORD wait_rc;
     DWORD exit_code = 1;
 
-    if (!is_valid_sid_string(sid_str) || !is_ascii_safe_path(path)) {
+    if (!is_ascii_safe_path(path) || grant_args == NULL) {
         return FALSE;
     }
     sys_len = GetSystemDirectoryW(sys_dir, DIBIX_MAX_PATH_BUF);
@@ -692,10 +875,8 @@ static BOOL apply_private_dacl_with_icacls(const wchar_t *path, const wchar_t *s
     if (!append_quoted_arg(cmd_line, sizeof(cmd_line) / sizeof(cmd_line[0]), &pos, icacls_exe) ||
         !append_raw(cmd_line, sizeof(cmd_line) / sizeof(cmd_line[0]), &pos, L" ") ||
         !append_quoted_arg(cmd_line, sizeof(cmd_line) / sizeof(cmd_line[0]), &pos, path) ||
-        !append_raw(cmd_line, sizeof(cmd_line) / sizeof(cmd_line[0]), &pos, L" /inheritance:r /grant:r \"*") ||
-        !append_raw(cmd_line, sizeof(cmd_line) / sizeof(cmd_line[0]), &pos, sid_str) ||
-        !append_raw(cmd_line, sizeof(cmd_line) / sizeof(cmd_line[0]), &pos,
-                    L"\":(OI)(CI)F \"*S-1-5-18\":(OI)(CI)F \"*S-1-5-32-544\":(OI)(CI)F")) {
+        !append_raw(cmd_line, sizeof(cmd_line) / sizeof(cmd_line[0]), &pos, L" /inheritance:r /grant:r ") ||
+        !append_raw(cmd_line, sizeof(cmd_line) / sizeof(cmd_line[0]), &pos, grant_args)) {
         return FALSE;
     }
 
@@ -733,25 +914,83 @@ static BOOL apply_private_dacl_with_icacls(const wchar_t *path, const wchar_t *s
     return exit_code == 0;
 }
 
-static BOOL ensure_non_ascii_data_root(wchar_t *out, size_t cap) {
-    BYTE user_sid[SECURITY_MAX_SID_SIZE];
-    wchar_t sid_str[200];
+static BOOL apply_private_dacl_with_icacls(const wchar_t *path, const wchar_t *sid_str) {
+    wchar_t grant_args[320];
+    int n;
+
+    if (!is_valid_sid_string(sid_str)) {
+        return FALSE;
+    }
+    n = _snwprintf(
+        grant_args,
+        sizeof(grant_args) / sizeof(grant_args[0]),
+        L"\"*%ls\":(OI)(CI)F \"*S-1-5-18\":(OI)(CI)F \"*S-1-5-32-544\":(OI)(CI)F",
+        sid_str
+    );
+    grant_args[(sizeof(grant_args) / sizeof(grant_args[0])) - 1] = L'\0';
+    if (n <= 0 || (size_t)n >= (sizeof(grant_args) / sizeof(grant_args[0]))) {
+        return FALSE;
+    }
+    return run_icacls_command(path, grant_args);
+}
+
+static BOOL apply_shared_data_root_dacl_with_icacls(const wchar_t *path) {
+    return run_icacls_command(
+        path,
+        L"\"*S-1-5-18\":(OI)(CI)F \"*S-1-5-32-544\":(OI)(CI)F \"*S-1-5-32-545\":(RX,AD)"
+    );
+}
+
+static BOOL ensure_private_subdir(
+    const wchar_t *path,
+    PSID user_sid,
+    const wchar_t *sid_str,
+    const wchar_t *user_sddl
+) {
+    BOOL created = FALSE;
+    if (!ensure_dir_no_reparse_with_sddl(path, user_sddl, &created)) {
+        return FALSE;
+    }
+    if (created || !verify_private_dacl(path, user_sid)) {
+        if (!apply_private_dacl_with_icacls(path, sid_str)) {
+            return FALSE;
+        }
+        if (!verify_private_dacl(path, user_sid)) {
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
+
+static BOOL ensure_non_ascii_data_root(
+    wchar_t *out,
+    size_t cap,
+    BYTE user_sid_out[SECURITY_MAX_SID_SIZE],
+    wchar_t *sid_str_out,
+    size_t sid_str_cap,
+    wchar_t *user_sddl_out,
+    size_t user_sddl_cap
+) {
     char sid_ascii[200];
     uint8_t digest[32];
     wchar_t user_bucket[32];
     size_t i;
     size_t slen;
-    BOOL created = FALSE;
+    BOOL root_created = FALSE;
+    BOOL user_created = FALSE;
 
-    if (!get_current_user_sid(user_sid, sid_str, sizeof(sid_str) / sizeof(sid_str[0]))) {
+    if (!get_current_user_sid(user_sid_out, sid_str_out, sid_str_cap)) {
         return FALSE;
     }
-    slen = wcslen(sid_str);
+    if (!build_user_sddl(sid_str_out, user_sddl_out, user_sddl_cap)) {
+        return FALSE;
+    }
+    slen = wcslen(sid_str_out);
     if (slen == 0 || slen >= sizeof(sid_ascii)) {
         return FALSE;
     }
     for (i = 0; i < slen; ++i) {
-        sid_ascii[i] = (char)sid_str[i];
+        sid_ascii[i] = (char)sid_str_out[i];
     }
     sid_ascii[slen] = '\0';
 
@@ -764,20 +1003,33 @@ static BOOL ensure_non_ascii_data_root(wchar_t *out, size_t cap) {
     }
     user_bucket[(sizeof(user_bucket) / sizeof(user_bucket[0])) - 1] = L'\0';
 
-    if (!ensure_dir_no_reparse(DIBIX_SHARED_DATA_ROOT, NULL)) {
+    /* Create C:\DIBIXData atomically with protected DACL (no Authenticated Users Modify). */
+    if (!ensure_dir_no_reparse_with_sddl(DIBIX_SHARED_DATA_ROOT, kSharedDataRootSddl, &root_created)) {
         return FALSE;
     }
+    if (!verify_shared_data_root_dacl(DIBIX_SHARED_DATA_ROOT, (PSID)user_sid_out)) {
+        if (!apply_shared_data_root_dacl_with_icacls(DIBIX_SHARED_DATA_ROOT)) {
+            return FALSE;
+        }
+        if (!verify_shared_data_root_dacl(DIBIX_SHARED_DATA_ROOT, (PSID)user_sid_out)) {
+            return FALSE;
+        }
+    }
+    (void)root_created;
+
     if (!path_join(out, cap, DIBIX_SHARED_DATA_ROOT, user_bucket)) {
         return FALSE;
     }
-    if (!is_ascii_safe_path(out) || !ensure_dir_no_reparse(out, &created)) {
+    if (!is_ascii_safe_path(out) ||
+        !ensure_dir_no_reparse_with_sddl(out, user_sddl_out, &user_created)) {
         return FALSE;
     }
-    if (created || !verify_private_dacl(out, (PSID)user_sid)) {
-        if (!apply_private_dacl_with_icacls(out, sid_str)) {
+    /* Keep icacls + GetNamedSecurityInfoW verification as defense-in-depth after atomic SDDL create. */
+    if (user_created || !verify_private_dacl(out, (PSID)user_sid_out)) {
+        if (!apply_private_dacl_with_icacls(out, sid_str_out)) {
             return FALSE;
         }
-        if (!verify_private_dacl(out, (PSID)user_sid)) {
+        if (!verify_private_dacl(out, (PSID)user_sid_out)) {
             return FALSE;
         }
     }
@@ -822,6 +1074,185 @@ static void clear_dir_contents(const wchar_t *dir, int depth) {
         }
     } while (FindNextFileW(hFind, &fd));
     FindClose(hFind);
+}
+
+/* Parse per-instance temp folder name "p_<pid>_<ticks>" strictly. */
+static BOOL parse_tmp_instance_pid(const wchar_t *name, DWORD *pid_out) {
+    size_t i = 2;
+    size_t digits = 0;
+    uint64_t val = 0;
+    size_t tail = 0;
+
+    if (name == NULL || pid_out == NULL || name[0] != L'p' || name[1] != L'_') {
+        return FALSE;
+    }
+    while (name[i] >= L'0' && name[i] <= L'9') {
+        val = (val * 10u) + (uint64_t)(name[i] - L'0');
+        digits++;
+        if (digits > 10 || val > 0xFFFFFFFFULL) {
+            return FALSE;
+        }
+        i++;
+    }
+    if (digits == 0 || val == 0 || name[i] != L'_') {
+        return FALSE;
+    }
+    i++;
+    while (name[i] != L'\0') {
+        wchar_t ch = name[i];
+        BOOL is_alnum = (ch >= L'0' && ch <= L'9') ||
+                        (ch >= L'a' && ch <= L'f') ||
+                        (ch >= L'A' && ch <= L'F');
+        if (!is_alnum || tail >= 32) {
+            return FALSE;
+        }
+        tail++;
+        i++;
+    }
+    if (tail == 0) {
+        return FALSE;
+    }
+    *pid_out = (DWORD)val;
+    return TRUE;
+}
+
+/* Fail safe: return TRUE (alive/unknown) whenever process existence cannot be disproved. */
+static BOOL is_process_pid_alive(DWORD pid) {
+    HANDLE hProc;
+    DWORD exit_code = 0;
+    DWORD err;
+    BOOL ok;
+
+    if (pid == 0 || pid == GetCurrentProcessId()) {
+        return TRUE;
+    }
+    hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (hProc == NULL) {
+        err = GetLastError();
+        if (err == ERROR_INVALID_PARAMETER) {
+            return FALSE;
+        }
+        return TRUE;
+    }
+    ok = GetExitCodeProcess(hProc, &exit_code);
+    CloseHandle(hProc);
+    if (!ok) {
+        return TRUE;
+    }
+    return exit_code == STILL_ACTIVE;
+}
+
+static void reap_stale_instance_tmp_dirs(const wchar_t *tmp_root, DWORD self_pid) {
+    wchar_t pattern[DIBIX_MAX_PATH_BUF];
+    WIN32_FIND_DATAW fd;
+    HANDLE hFind;
+
+    if (!dir_exists_no_reparse(tmp_root) ||
+        !path_join(pattern, DIBIX_MAX_PATH_BUF, tmp_root, L"p_*")) {
+        return;
+    }
+    hFind = FindFirstFileW(pattern, &fd);
+    if (hFind == INVALID_HANDLE_VALUE) {
+        return;
+    }
+    do {
+        DWORD pid = 0;
+        wchar_t child[DIBIX_MAX_PATH_BUF];
+        if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) {
+            continue;
+        }
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 ||
+            (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+            continue;
+        }
+        if (!parse_tmp_instance_pid(fd.cFileName, &pid) || pid == self_pid) {
+            continue;
+        }
+        if (is_process_pid_alive(pid)) {
+            continue;
+        }
+        if (!path_join(child, DIBIX_MAX_PATH_BUF, tmp_root, fd.cFileName) ||
+            is_reparse_point(child)) {
+            continue;
+        }
+        clear_dir_contents(child, 0);
+        (void)RemoveDirectoryW(child);
+    } while (FindNextFileW(hFind, &fd));
+    FindClose(hFind);
+}
+
+static BOOL create_instance_tmp_dir(
+    const wchar_t *tmp_root,
+    BOOL is_shared_data_root,
+    PSID user_sid,
+    const wchar_t *sid_str,
+    const wchar_t *user_sddl,
+    wchar_t *out,
+    size_t cap
+) {
+    DWORD self_pid = GetCurrentProcessId();
+    ULONGLONG base_ticks = GetTickCount64();
+    int attempt;
+
+    if (!dir_exists_no_reparse(tmp_root) || out == NULL || cap < 32) {
+        return FALSE;
+    }
+    for (attempt = 0; attempt < DIBIX_MAX_TMP_TRIES; ++attempt) {
+        ULONGLONG ticks = base_ticks + (ULONGLONG)attempt;
+        unsigned long hi = (unsigned long)(ticks >> 32);
+        unsigned long lo = (unsigned long)(ticks & 0xFFFFFFFFUL);
+        wchar_t name[96];
+        int n;
+        BOOL created = FALSE;
+        SECURITY_ATTRIBUTES sa;
+        PSECURITY_DESCRIPTOR pSD = NULL;
+        DWORD last_err = 0;
+
+        n = _snwprintf(name, sizeof(name) / sizeof(name[0]), L"p_%lu_%08lx%08lx", (unsigned long)self_pid, hi, lo);
+        name[(sizeof(name) / sizeof(name[0])) - 1] = L'\0';
+        if (n <= 0 || (size_t)n >= (sizeof(name) / sizeof(name[0]))) {
+            return FALSE;
+        }
+        if (!path_join(out, cap, tmp_root, name)) {
+            return FALSE;
+        }
+        if (is_shared_data_root) {
+            if (!create_security_attrs_from_sddl(user_sddl, &sa, &pSD)) {
+                return FALSE;
+            }
+            created = CreateDirectoryW(out, &sa);
+            last_err = created ? 0 : GetLastError();
+            LocalFree(pSD);
+        } else {
+            created = CreateDirectoryW(out, NULL);
+            last_err = created ? 0 : GetLastError();
+        }
+        if (!created) {
+            if (last_err == ERROR_ALREADY_EXISTS) {
+                continue;
+            }
+            return FALSE;
+        }
+        if (!dir_exists_no_reparse(out)) {
+            return FALSE;
+        }
+        if (is_shared_data_root && !verify_private_dacl(out, user_sid)) {
+            if (!apply_private_dacl_with_icacls(out, sid_str) ||
+                !verify_private_dacl(out, user_sid)) {
+                (void)RemoveDirectoryW(out);
+                return FALSE;
+            }
+        }
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static void cleanup_instance_tmp(BOOL created, const wchar_t *instance_tmp_dir) {
+    if (created && instance_tmp_dir != NULL && dir_exists_no_reparse(instance_tmp_dir)) {
+        clear_dir_contents(instance_tmp_dir, 0);
+        (void)RemoveDirectoryW(instance_tmp_dir);
+    }
 }
 
 static int compare_wstr_names(const void *a, const void *b) {
@@ -1038,6 +1469,13 @@ int WINAPI wWinMain(
     wchar_t reports_dir[DIBIX_MAX_PATH_BUF];
     wchar_t seg_dir[DIBIX_MAX_PATH_BUF];
     wchar_t tmp_dir[DIBIX_MAX_PATH_BUF];
+    wchar_t cache_dir[DIBIX_MAX_PATH_BUF];
+    wchar_t instance_tmp_dir[DIBIX_MAX_PATH_BUF];
+    BOOL is_shared_data_root = FALSE;
+    BOOL instance_tmp_created = FALSE;
+    BYTE user_sid[SECURITY_MAX_SID_SIZE];
+    wchar_t sid_str[200];
+    wchar_t user_sddl[256];
     wchar_t catalog_file[DIBIX_MAX_PATH_BUF];
     wchar_t unlock_file[DIBIX_MAX_PATH_BUF];
     wchar_t price_file[DIBIX_MAX_PATH_BUF];
@@ -1104,6 +1542,11 @@ int WINAPI wWinMain(
         return 5;
     }
 
+    ZeroMemory(user_sid, sizeof(user_sid));
+    sid_str[0] = L'\0';
+    user_sddl[0] = L'\0';
+    instance_tmp_dir[0] = L'\0';
+
     /* R-PKG2-1/2/3: ASCII %LOCALAPPDATA%\DIBIXStudio OR ACL-locked C:\DIBIXData\u_<12hex>. */
     if (is_ascii_safe_path(local_appdata)) {
         if (!path_join(data_root, DIBIX_MAX_PATH_BUF, local_appdata, DIBIX_DATA_DIR_NAME) ||
@@ -1114,7 +1557,15 @@ int WINAPI wWinMain(
             return 5;
         }
     } else {
-        if (!ensure_non_ascii_data_root(data_root, DIBIX_MAX_PATH_BUF)) {
+        is_shared_data_root = TRUE;
+        if (!ensure_non_ascii_data_root(
+                data_root,
+                DIBIX_MAX_PATH_BUF,
+                user_sid,
+                sid_str,
+                sizeof(sid_str) / sizeof(sid_str[0]),
+                user_sddl,
+                sizeof(user_sddl) / sizeof(user_sddl[0]))) {
             LocalFree(argv);
             show_error_box(suppress_ui, kErrDataAcl);
             return 5;
@@ -1127,22 +1578,58 @@ int WINAPI wWinMain(
         !path_join(reports_dir, DIBIX_MAX_PATH_BUF, data_root, L"reports") ||
         !path_join(seg_dir, DIBIX_MAX_PATH_BUF, data_root, L"seg") ||
         !path_join(tmp_dir, DIBIX_MAX_PATH_BUF, data_root, L"tmp") ||
+        !path_join(cache_dir, DIBIX_MAX_PATH_BUF, data_root, L"cache") ||
         !path_join(catalog_file, DIBIX_MAX_PATH_BUF, config_dir, L"real_catalog.local.json") ||
         !path_join(unlock_file, DIBIX_MAX_PATH_BUF, config_dir, L"real_case_unlock.local.json") ||
-        !path_join(price_file, DIBIX_MAX_PATH_BUF, config_dir, L"real_price_list.local.json") ||
-        !ensure_dir_no_reparse(logs_dir, NULL) ||
-        !ensure_dir_no_reparse(cases_dir, NULL) ||
-        !ensure_dir_no_reparse(config_dir, NULL) ||
-        !ensure_dir_no_reparse(reports_dir, NULL) ||
-        !ensure_dir_no_reparse(seg_dir, NULL) ||
-        !ensure_dir_no_reparse(tmp_dir, NULL)) {
+        !path_join(price_file, DIBIX_MAX_PATH_BUF, config_dir, L"real_price_list.local.json")) {
         LocalFree(argv);
         show_error_box(suppress_ui, kErrDataAcl);
         return 5;
     }
 
-    /* R-PKG2-4: Clean <data_root>\tmp on startup (never follows reparse points). */
-    clear_dir_contents(tmp_dir, 0);
+    if (is_shared_data_root) {
+        /* P2-2: Create and verify owner + SE_DACL_PROTECTED on every data subdir. */
+        if (!ensure_private_subdir(logs_dir, (PSID)user_sid, sid_str, user_sddl) ||
+            !ensure_private_subdir(cases_dir, (PSID)user_sid, sid_str, user_sddl) ||
+            !ensure_private_subdir(config_dir, (PSID)user_sid, sid_str, user_sddl) ||
+            !ensure_private_subdir(reports_dir, (PSID)user_sid, sid_str, user_sddl) ||
+            !ensure_private_subdir(seg_dir, (PSID)user_sid, sid_str, user_sddl) ||
+            !ensure_private_subdir(tmp_dir, (PSID)user_sid, sid_str, user_sddl) ||
+            !ensure_private_subdir(cache_dir, (PSID)user_sid, sid_str, user_sddl)) {
+            LocalFree(argv);
+            show_error_box(suppress_ui, kErrDataAcl);
+            return 5;
+        }
+    } else {
+        if (!ensure_dir_no_reparse(logs_dir, NULL) ||
+            !ensure_dir_no_reparse(cases_dir, NULL) ||
+            !ensure_dir_no_reparse(config_dir, NULL) ||
+            !ensure_dir_no_reparse(reports_dir, NULL) ||
+            !ensure_dir_no_reparse(seg_dir, NULL) ||
+            !ensure_dir_no_reparse(tmp_dir, NULL) ||
+            !ensure_dir_no_reparse(cache_dir, NULL)) {
+            LocalFree(argv);
+            show_error_box(suppress_ui, kErrDataAcl);
+            return 5;
+        }
+    }
+
+    /* R-PKG2-4 / P2-3: Reap only dead-PID p_<pid>_* subdirs and isolate TMP per instance. */
+    reap_stale_instance_tmp_dirs(tmp_dir, GetCurrentProcessId());
+    instance_tmp_dir[0] = L'\0';
+    if (!create_instance_tmp_dir(
+            tmp_dir,
+            is_shared_data_root,
+            (PSID)user_sid,
+            sid_str,
+            user_sddl,
+            instance_tmp_dir,
+            DIBIX_MAX_PATH_BUF)) {
+        LocalFree(argv);
+        show_error_box(suppress_ui, kErrDataAcl);
+        return 5;
+    }
+    instance_tmp_created = TRUE;
 
     rotate_launch_logs(logs_dir);
     log_file[0] = L'\0';
@@ -1154,6 +1641,7 @@ int WINAPI wWinMain(
         if (hLog != INVALID_HANDLE_VALUE) {
             CloseHandle(hLog);
         }
+        cleanup_instance_tmp(instance_tmp_created, instance_tmp_dir);
         LocalFree(argv);
         show_error_box(suppress_ui, kErrInvalidArgs);
         return 2;
@@ -1170,6 +1658,7 @@ int WINAPI wWinMain(
         if (hLog != INVALID_HANDLE_VALUE) {
             CloseHandle(hLog);
         }
+        cleanup_instance_tmp(instance_tmp_created, instance_tmp_dir);
         LocalFree(argv);
         show_error_box(suppress_ui, kErrBadInstallPath);
         return 3;
@@ -1185,6 +1674,7 @@ int WINAPI wWinMain(
         if (hLog != INVALID_HANDLE_VALUE) {
             CloseHandle(hLog);
         }
+        cleanup_instance_tmp(instance_tmp_created, instance_tmp_dir);
         LocalFree(argv);
         show_error_box(suppress_ui, kErrMissingRuntime);
         return 3;
@@ -1195,15 +1685,17 @@ int WINAPI wWinMain(
         (void)SetEnvironmentVariableW(kStripPythonVars[i], NULL);
     }
 
-    /* Set mandatory runtime, temp redirection, and offline-clinic environment locks. */
+    /* Set mandatory runtime, per-instance temp redirection, and offline-clinic locks (P3-1). */
     if (!set_env_required(L"PYTHONUTF8", L"1") ||
         !set_env_required(L"IMPLANTVN_NO_AUTOLOAD", L"1") ||
         !set_env_required(L"IMPLANTVN_ROOT", app_dir) ||
         !set_env_required(L"IMPLANTVN_SLICER_EXE", slicer_exe) ||
         !set_env_required(L"DIBIX_DATA_ROOT", data_root) ||
-        !set_env_required(L"TMP", tmp_dir) ||
-        !set_env_required(L"TEMP", tmp_dir) ||
-        !set_env_required(L"TMPDIR", tmp_dir) ||
+        !set_env_required(L"TMP", instance_tmp_dir) ||
+        !set_env_required(L"TEMP", instance_tmp_dir) ||
+        !set_env_required(L"TMPDIR", instance_tmp_dir) ||
+        !set_env_required(L"PIP_NO_INDEX", L"1") ||
+        !set_env_required(L"PIP_DISABLE_PIP_VERSION_CHECK", L"1") ||
         !set_env_required(L"HF_HUB_OFFLINE", L"1") ||
         !set_env_required(L"TRANSFORMERS_OFFLINE", L"1") ||
         !set_env_required(L"NO_ALBUMENTATIONS_UPDATE", L"1")) {
@@ -1211,19 +1703,42 @@ int WINAPI wWinMain(
         if (hLog != INVALID_HANDLE_VALUE) {
             CloseHandle(hLog);
         }
+        cleanup_instance_tmp(instance_tmp_created, instance_tmp_dir);
         LocalFree(argv);
         show_error_box(suppress_ui, kErrSecurity);
         return 4;
     }
 
-    /* Compatibility env vars (honored by both pre-app_paths modules and app_paths.py). */
-    set_env_if_unset(L"DIBIX_LOG_DIR", logs_dir);
-    set_env_if_unset(L"DIBIX_REPORTS_DIR", reports_dir);
-    set_env_if_unset(L"IVN_CLINIC_CASE_DIR", cases_dir);
-    set_env_if_unset(L"IVN_REAL_CATALOG_FILE", catalog_file);
-    set_env_if_unset(L"IVN_REAL_UNLOCK_FILE", unlock_file);
-    set_env_if_unset(L"IVN_REAL_PRICE_FILE", price_file);
-    set_env_if_unset(L"IVN_SEG_HOME", seg_dir);
+    /*
+     * P3-6: In the non-ASCII shared-machine branch, unconditionally override all
+     * data/PHI env vars so inherited env cannot redirect PHI outside C:\DIBIXData\u_<hash>.
+     */
+    if (is_shared_data_root) {
+        if (!set_env_required(L"DIBIX_LOG_DIR", logs_dir) ||
+            !set_env_required(L"DIBIX_REPORTS_DIR", reports_dir) ||
+            !set_env_required(L"IVN_CLINIC_CASE_DIR", cases_dir) ||
+            !set_env_required(L"IVN_REAL_CATALOG_FILE", catalog_file) ||
+            !set_env_required(L"IVN_REAL_UNLOCK_FILE", unlock_file) ||
+            !set_env_required(L"IVN_REAL_PRICE_FILE", price_file) ||
+            !set_env_required(L"IVN_SEG_HOME", seg_dir)) {
+            write_log_ascii(hLog, "[DIBIX Studio] ERROR: Failed to lock shared-machine data env vars (exit=4).\r\n");
+            if (hLog != INVALID_HANDLE_VALUE) {
+                CloseHandle(hLog);
+            }
+            cleanup_instance_tmp(instance_tmp_created, instance_tmp_dir);
+            LocalFree(argv);
+            show_error_box(suppress_ui, kErrSecurity);
+            return 4;
+        }
+    } else {
+        set_env_if_unset(L"DIBIX_LOG_DIR", logs_dir);
+        set_env_if_unset(L"DIBIX_REPORTS_DIR", reports_dir);
+        set_env_if_unset(L"IVN_CLINIC_CASE_DIR", cases_dir);
+        set_env_if_unset(L"IVN_REAL_CATALOG_FILE", catalog_file);
+        set_env_if_unset(L"IVN_REAL_UNLOCK_FILE", unlock_file);
+        set_env_if_unset(L"IVN_REAL_PRICE_FILE", price_file);
+        set_env_if_unset(L"IVN_SEG_HOME", seg_dir);
+    }
 
     cmd_line = (wchar_t *)calloc(DIBIX_MAX_CMD_BUF, sizeof(wchar_t));
     if (cmd_line == NULL) {
@@ -1231,6 +1746,7 @@ int WINAPI wWinMain(
         if (hLog != INVALID_HANDLE_VALUE) {
             CloseHandle(hLog);
         }
+        cleanup_instance_tmp(instance_tmp_created, instance_tmp_dir);
         LocalFree(argv);
         show_error_box(suppress_ui, kErrLaunchFailed);
         return 4;
@@ -1250,6 +1766,7 @@ int WINAPI wWinMain(
         if (hLog != INVALID_HANDLE_VALUE) {
             CloseHandle(hLog);
         }
+        cleanup_instance_tmp(instance_tmp_created, instance_tmp_dir);
         LocalFree(argv);
         show_error_box(suppress_ui, kErrLaunchFailed);
         return 4;
@@ -1307,6 +1824,7 @@ int WINAPI wWinMain(
                 CloseHandle(hNullIn);
             }
             CloseHandle(hLog);
+            cleanup_instance_tmp(instance_tmp_created, instance_tmp_dir);
             show_error_box(suppress_ui, kErrSecurity);
             return 4;
         }
@@ -1344,6 +1862,7 @@ int WINAPI wWinMain(
         if (hLog != INVALID_HANDLE_VALUE) {
             CloseHandle(hLog);
         }
+        cleanup_instance_tmp(instance_tmp_created, instance_tmp_dir);
         show_error_box(suppress_ui, kErrLaunchFailed);
         return 4;
     }
@@ -1365,8 +1884,8 @@ int WINAPI wWinMain(
         CloseHandle(hNullIn);
     }
 
-    /* R-PKG2-4: Clean <data_root>\tmp on exit (never follows reparse points). */
-    clear_dir_contents(tmp_dir, 0);
+    /* R-PKG2-4 / P2-3: Remove ONLY this instance's temp subdir on exit (reparse-safe). */
+    cleanup_instance_tmp(instance_tmp_created, instance_tmp_dir);
 
     _snprintf(log_buf, sizeof(log_buf),
               "[DIBIX Studio] Process exited with code %lu.\r\n",
