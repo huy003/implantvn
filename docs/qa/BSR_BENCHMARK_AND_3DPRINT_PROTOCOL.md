@@ -29,7 +29,7 @@ Không bao giờ tuyên bố tương đương hay vượt trội so với Blue S
    - Công cụ `scripts/benchmark_vs_bsr.py` tự động chạy `ivn.phi_f06_guard` trên toàn bộ chuỗi ký tự và chỉ ghi mã băm `SHA-256` của tệp đầu vào (xóa sạch đường dẫn hệ thống tệp của máy chủ).
 
 ### 2.2 Kiểm chứng hệ tọa độ mù `CBCT_LPS` vs `RAS` trước khi so sánh (Blinded Coordinate Frame Check)
-- **Khung tọa độ chuẩn của DIBIX Implant:** `CBCT_LPS` (đơn vị `mm`, hệ tay phải `det(R) = +1`). Trong khi đó, 3D Slicer dùng `RAS` bên trong (`x_LPS = -x_RAS`, `y_LPS = -y_RAS`, `z_LPS = +z_RAS` qua `ivn.frames`), và Blue Sky Plan chỉ xuất STL khớp khung CT khi bật tùy chọn xuất theo hệ tọa độ CT (`Transform STL to CT` / cùng khung DICOM `LPS`).
+- **Khung tọa độ chuẩn của DIBIX Implant:** `CBCT_LPS` (đơn vị `mm`, hệ tay phải `det(R) = +1`). Trong khi đó, 3D Slicer dùng `RAS` bên trong (`x_LPS = -x_RAS`, `y_LPS = -y_RAS`, `z_LPS = +z_RAS` qua `ivn.frames`), và Blue Sky Plan chỉ xuất STL khớp khung CT khi xuất theo hệ tọa độ CT gốc (cùng khung DICOM `LPS`; cần xác nhận lại tùy chọn xuất cụ thể trên phiên bản Blue Sky Plan đang chạy).
 - **3 bước kiểm tra bắt buộc trước khi chạy đối chiếu:**
   1. **3 điểm mốc giải phẫu bất đối xứng (3 Asymmetric Fiducials):** Chọn 3 đỉnh múi răng không đối xứng qua đường giữa (ví dụ: đỉnh múi ngoài gần răng cối lớn phải, rìa cắn răng cửa giữa, đỉnh múi răng nanh trái). Kiểm tra khoảng cách từng điểm giữa khung xuất DIBIX và khung xuất BSR `< 0.05 mm`. Nếu lệch dấu trục `X, Y` (xoay `180°` quanh `Z`), dữ liệu đang lệch `LPS ↔ RAS` — phải khai báo rõ `"coordinate_frame": "RAS"` trong JSON kế hoạch (để chuyển đổi chuẩn qua `ivn.frames.ras_to_lps_points`) hoặc xuất lại đúng khung `CBCT_LPS`.
   2. **Chống lật gương trái/phải (`det(R) = +1`):** Kiểm tra ma trận biến đổi cứng bằng `ivn.frames.assert_rigid`; tuyệt đối từ chối mọi phép biến đổi phản chiếu `det(R) = -1`.
@@ -86,7 +86,7 @@ python scripts/benchmark_vs_bsr.py \
    - Dùng nhựa in máng phẫu thuật tương hợp sinh học (SLA / DLP / MSLA Class I/IIa theo IFU hãng nhựa).
    - Chiều dày lớp in tiêu chuẩn: **`50 µm` (`0.05 mm`)** (cho phép `25–50 µm` khi kiểm định độ chính xác cao; ghi rõ mã máy in, lô nhựa và `layer_height_um` vào sổ labo).
 2. **Góc nghiêng đặt máng & Chân chống (`Support Placement Rules`):**
-   - Đặt nghiêng máng **`30°–45°`**, hướng **mặt lòng máng (`intaglio` tựa răng/niêm mạc) quay LÊN TRÊN** để tránh đọng nhựa thừa và tuyệt đối **CẤM đặt chân chống (`support`) bên trong mặt lòng máng, lòng lỗ ống dẫn (`sleeve bore`) hoặc mép cửa sổ kiểm tra (`inspection window`)**.
+   - Đặt nghiêng máng **`30°–45°`**, hướng **mặt lòng máng (`intaglio` tựa răng/niêm mạc) quay ra xa bàn in / ngược hướng gắn chân chống** (tránh đọng nhựa thừa trên mặt tựa; xác minh chiều trục `+Z` trong phần mềm cắt lớp máy in đang dùng) và tuyệt đối **CẤM đặt chân chống (`support`) bên trong mặt lòng máng, lòng lỗ ống dẫn (`sleeve bore`) hoặc mép cửa sổ kiểm tra (`inspection window`)**.
    - Không xếp máng chồng lên rãnh xước FEP/vat cũ; giữ khoảng cách tối thiểu `>= 5 mm` từ mép bàn in.
 
 ### 4.2 Rửa cồn, Chiếu đèn UV Hậu xử lý & Kiểm soát Co ngót (Wash, Post-Cure & Shrinkage Control)
@@ -98,10 +98,10 @@ python scripts/benchmark_vs_bsr.py \
 1. **Đo đường kính trong lỗ in (`Printed Bore Inner Diameter — ID`) TRƯỚC khi gắn sleeve kim loại:**
    - Dùng thước kẹp điện tử độ chia `0.01 mm` đã hiệu chuẩn (hoặc bộ dưỡng trụ chuẩn `pin gauge` bước `0.02 mm`) đo đường kính lòng lỗ theo **2 phương vuông góc `ID_X` và `ID_Y`** tại vùng giữa chiều cao cổ máng:
      - Đường kính đo trung bình: `measured_bore_id_mm = 0.5 * (ID_X + ID_Y)`.
-     - Sai số đường kính lỗ in: `bore_id_error_mm = measured_bore_id_mm - nominal_bore_id_mm` (ngưỡng kiểm định kỹ thuật `ESTIMATED`: **`|bore_id_error_mm| <= 0.10 mm`**).
-     - Độ méo bầu dục (`bore_ovality_mm = |ID_X - ID_Y|`): ngưỡng kiểm định kỹ thuật **`<= 0.05 mm`**.
+     - Sai số đường kính lỗ in: `bore_id_error_mm = measured_bore_id_mm - nominal_bore_id_mm` (ngưỡng kiểm định kỹ thuật tạm thời `ESTIMATED`, chưa xác minh lâm sàng/IFU: **`|bore_id_error_mm| <= 0.10 mm`** theo đường kính, tức `±0.05 mm` theo bán kính — chặt hơn `max_sleeve_bore_radial_error_mm = 0.06 mm` trong `config/presets/guide_shrinkage_qc_ivn.json`).
+     - Độ méo bầu dục (`bore_ovality_mm = |ID_X - ID_Y|`): ngưỡng kiểm định kỹ thuật tạm thời `ESTIMATED` **`<= 0.05 mm`** (khớp `config/presets/guide_shrinkage_qc_ivn.json`).
 2. **Thử lắp ống dẫn kim loại (`Metal Sleeve Press-Fit & Retention`):**
-   - Ấn ống sleeve kim loại chính hãng vào lỗ cổ máng: ống phải xuống hết gờ chặn (`lip`) êm, **không nứt trắng thành cổ nhựa**, **không rơ dọc trục**, và **không xoay trơn tự do** khi tác dụng lực xoắn ngón tay / chìa dẫn khoan (`sleeve_press_fit: PASS`, hoặc mô-men giữ `sleeve_torque_ncm >= 5.0 N·cm` nếu đo bằng cờ-lê lực nhỏ).
+   - Ấn ống sleeve kim loại chính hãng vào lỗ cổ máng: ống phải xuống hết gờ chặn (`lip`) êm, **không nứt trắng thành cổ nhựa**, **không rơ dọc trục**, và **không xoay trơn tự do** khi tác dụng lực xoắn ngón tay / chìa dẫn khoan (`sleeve_press_fit: PASS`, hoặc mô-men giữ `sleeve_torque_ncm >= 5.0 N·cm` — ngưỡng QA tạm thời `ESTIMATED`, không phải chuẩn BSR/lâm sàng).
 
 ### 4.4 Thử Khít Thụ động, Cửa sổ Kiểm tra & Độ Bập bênh trên Mẫu Hàm (`Cast Seating, Window & Rocking Check`)
 1. **Độ lắp thụ động (`Passive Seating`):** Đặt máng lên mẫu hàm thạch cao chuẩn (hoặc mẫu hàm in đã hiệu chuẩn kích thước) chỉ bằng lực ấn nhẹ đầu ngón tay — **cấm mài chỉnh lòng máng** trước khi chấm điểm nghiệm thu (`passive_seating: PASS / FAIL`).
@@ -115,16 +115,16 @@ Mỗi tổ hợp `(Máy in 3D, Lô nhựa Guide Resin, Chiều dày lớp in)` t
 
 | Hiện tượng đo được trên mẫu thử (Observed Physical Symptom) | Tham số Preset cần tinh chỉnh (`config/presets/`) | Giá trị gốc quan sát từ BSR (`bsr_observed` Baseline) | Hướng điều chỉnh mỗi bước lặp (`Step Adjustment`) | Điều kiện khóa hồ sơ Labo (`Lock-In Gate`) |
 |---|---|---|---|---|
-| Lỗ gắn sleeve quá chật / nứt cổ nhựa (`bore_id_error_mm < -0.05 mm`) | `guide.tube_gap_g_mm` (khe hở đường kính lỗ sleeve) | `0.20 mm` | Tăng `+0.02` đến `+0.04 mm` | In thanh coupon 3 lỗ (`-0.04`, `0.00`, `+0.04 mm` quanh mốc hiện tại); chọn mức có `|bore_id_error_mm| <= 0.04 mm` & sleeve giữ chặt không nứt. |
-| Lỗ gắn sleeve lỏng / sleeve xoay trơn (`bore_id_error_mm > +0.05 mm`) | `guide.tube_gap_g_mm` | `0.20 mm` | Giảm `-0.02` đến `-0.04 mm` | Như trên; xác nhận lại trên `3` máng in liên tiếp đạt `PASS`. |
-| Máng kích cứng, không xuống hết đỉnh múi ở cửa sổ kiểm tra (`passive_seating = FAIL`) | `guide.offset_mm` (khe hở lòng máng tựa răng) | `0.20 mm` | Tăng `+0.02` đến `+0.05 mm` (miền thường gặp `0.18–0.28 mm`) | Thử trên cả mẫu hàm dưới (`real_lower`) và hàm trên (`real_upper`): xuống khít thụ động `100%` cửa sổ, `0` bập bênh. |
-| Máng xuống dễ nhưng bập bênh nhẹ / rơ ngang (`rocking = FAIL` dù cửa sổ sát) | `guide.offset_mm` + kiểm tra vùng lẹm `guide.hug.undercut_weight` | `0.20 mm` | Giảm `-0.02` đến `-0.04 mm` (và kiểm tra độ vênh sấy UV) | Đạt `3` lần in liên tiếp `passive_seating = PASS` và `rocking = PASS`. |
+| Lỗ gắn sleeve quá chật / nứt cổ nhựa (`bore_id_error_mm < -0.05 mm`) | `guide.tube_gap_g_mm` (khe hở đường kính lỗ sleeve) | `0.20 mm` (`GuideTubeDistance`, L3 giá trị / `+0x578` `[S]`) | Tăng `+0.02` đến `+0.04 mm` (`ESTIMATED`) | In thanh coupon 3 lỗ (`-0.04`, `0.00`, `+0.04 mm` quanh mốc hiện tại); chọn mức có `|bore_id_error_mm| <= 0.04 mm` & sleeve giữ chặt không nứt. |
+| Lỗ gắn sleeve lỏng / sleeve xoay trơn (`bore_id_error_mm > +0.05 mm`) | `guide.tube_gap_g_mm` | `0.20 mm` (`GuideTubeDistance`, L3 giá trị / `+0x578` `[S]`) | Giảm `-0.02` đến `-0.04 mm` (`ESTIMATED`) | Như trên; xác nhận lại trên `3` máng in liên tiếp đạt `PASS`. |
+| Máng kích cứng, không xuống hết đỉnh múi ở cửa sổ kiểm tra (`passive_seating = FAIL`) | `guide.offset_mm` (khe hở lòng máng tựa răng) | `0.20 mm` (`SurgicalGuideOffset`, L3, chế độ máng implant `+0x199 == 0`) | Tăng `+0.02` đến `+0.05 mm` (miền thử gợi ý `ESTIMATED`: `0.18–0.28 mm`) | Thử trên cả mẫu hàm dưới (`real_lower`) và hàm trên (`real_upper`): xuống khít thụ động `100%` cửa sổ, `0` bập bênh. |
+| Máng xuống dễ nhưng bập bênh nhẹ / rơ ngang (`rocking = FAIL` dù cửa sổ sát) | `guide.offset_mm` + kiểm tra vùng lẹm `guide.hug.undercut_weight` (L3 tham số, công thức L2) | `0.20 mm` (`SurgicalGuideOffset`, L3) | Giảm `-0.02` đến `-0.04 mm` (`ESTIMATED`, kèm kiểm tra độ vênh sấy UV) | Đạt `3` lần in liên tiếp `passive_seating = PASS` và `rocking = PASS`. |
 
 ---
 
 ## 5. Mẫu Tệp CSV Đầu vào cho `scripts/benchmark_vs_bsr.py` (Ready-to-Use CSV Templates)
 
-### 5.1 Mẫu `timings.csv` (DoD #11 — Không bao giờ ẩn bước chậm hơn)
+### 5.1 Mẫu `timings.csv` (DoD #11 — Số liệu minh họa định dạng, KHÔNG phải kết quả đo thực tế; không bao giờ ẩn bước chậm hơn)
 
 ```csv
 step,dibix_seconds,bsr_seconds,notes
@@ -134,7 +134,7 @@ surgical_guide_cad,24.8,19.0,boolean_window_and_bore
 chairside_pdf_export,3.1,8.4,vietnamese_drill_sheet
 ```
 
-### 5.2 Mẫu `physical_fit_log.csv` (DoD #12 — Fail-Closed Verification)
+### 5.2 Mẫu `physical_fit_log.csv` (DoD #12 — Số liệu minh họa định dạng, KHÔNG phải kết quả đo thực tế; Fail-Closed Verification)
 
 ```csv
 sample_id,passive_seating,rocking,inspection_window,sleeve_press_fit,sleeve_torque_ncm,nominal_bore_id_mm,measured_bore_id_mm,bore_ovality_mm,optical_scan_rms_mm,optical_scan_p95_mm

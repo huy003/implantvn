@@ -928,3 +928,123 @@ def test_strict_json_csv_rocking_polarity_bore_conflict_and_evildict_guards(tmp_
         bench.compare_guide_meshes(
             (v_box, f_box), (v_box, f_box), sleeve_specs=[{"fdi": 46}]
         )
+
+
+def test_logarithmic_multiscale_kdtree_distant_sliver_no_blind_spot() -> None:
+    """Distant 100 mm sliver must not push a 3 mm face into the tiny-triangle bucket."""
+    v_far = np.array([[500.0, 0.0, 0.0], [600.0, 0.0, 0.0], [550.0, 10.0, 0.0]], dtype=np.float64)
+    f_far = np.array([[0, 1, 2]], dtype=np.int64)
+    v_mid = np.array([[0.0, 0.0, 0.0], [3.0, 0.0, 0.0], [3.0, 3.0, 0.0], [0.0, 3.0, 0.0]], dtype=np.float64)
+    f_mid = np.array([[3, 4, 5], [3, 5, 6]], dtype=np.int64)
+    qx, qy = 2.1, 0.7
+    tiny_v: List[List[float]] = []
+    tiny_f: List[List[int]] = []
+    base = 7
+    for i in range(20):
+        ang = 2.0 * math.pi * i / 20.0
+        cx = qx + 0.005 * math.cos(ang)
+        cy = qy + 0.005 * math.sin(ang)
+        tiny_v.extend([[cx, cy, 0.04], [cx + 0.001, cy, 0.04], [cx, cy + 0.001, 0.04]])
+        tiny_f.append([base, base + 1, base + 2])
+        base += 3
+    v_all = np.vstack((v_far, v_mid, np.asarray(tiny_v, dtype=np.float64)))
+    f_all = np.vstack((f_far, f_mid, np.asarray(tiny_f, dtype=np.int64)))
+
+    _, _, t_pts, t_fids, _eff = bench._sample_surface_deterministic(
+        v_all,
+        f_all,
+        target_spacing_mm=2.0,
+        max_subtriangles=120_000,
+        sampling_mode="dense_surface",
+    )
+    trees = bench._build_scale_bucket_trees(
+        t_pts, t_fids, v_all, f_all, sampling_mode="dense_surface"
+    )
+    d = bench._query_nearest_surface_dist(
+        np.array([[qx, qy, 0.005]], dtype=np.float64),
+        trees,
+        t_fids,
+        v_all,
+        f_all,
+        sampling_mode="dense_surface",
+    )
+    assert d[0] == pytest.approx(0.005, abs=1e-12)
+
+
+def test_sha256_path_scoping_deepcopy_evildict_alias_conflicts_and_atomic_out_pair(
+    tmp_path: Path,
+) -> None:
+    # 1. Arbitrary *_sha256 keys and unknown inputs roles must not bypass digit-run PHI checks.
+    rep = bench.run_benchmark(timings=[{"step": "cad", "dibix_seconds": 10.0, "bsr_seconds": 12.0}])
+    rep_smug = dict(rep)
+    rep_smug["smuggled_sha256"] = "0901234567" + ("0" * 54)
+    with pytest.raises(bench.BenchmarkError):
+        bench.assert_zero_phi_and_paths(rep_smug)
+
+    rep_bad_role = dict(rep)
+    rep_bad_role["inputs"] = {"evil_role": {"role": "evil_role", "sha256": "0901234567" + ("0" * 54), "size_bytes": 1}}
+    with pytest.raises(bench.BenchmarkError):
+        bench.assert_zero_phi_and_paths(rep_bad_role)
+
+    # 2. Custom __deepcopy__ EvilDict must fail closed with BenchmarkError (never run __deepcopy__).
+    class _EvilCopyDict(dict):
+        def __deepcopy__(self, memo: object) -> object:
+            raise RuntimeError("deepcopy_must_not_run")
+
+    rep_evil = dict(rep)
+    rep_evil["extra"] = _EvilCopyDict({"k": "v"})
+    with pytest.raises(bench.BenchmarkError):
+        bench.assert_zero_phi_and_paths(rep_evil)
+
+    # 3. render_markdown_report rejects non-plain dict subclass and incomplete schema cleanly.
+    with pytest.raises(bench.BenchmarkError):
+        bench.render_markdown_report(_EvilCopyDict(rep))
+    with pytest.raises(bench.BenchmarkError):
+        bench.render_markdown_report({"disclaimer": bench.BENCHMARK_DISCLAIMER_STAMP})
+
+    # 4. Contradictory alias columns fail closed across plan, timings, and physical fit logs.
+    with pytest.raises(bench.BenchmarkError):
+        bench.load_implant_plan([{"fdi": 46, "entry_lps": [0, 0, 0], "apex_lps": [0, 0, -10], "apex": [0, 0, -15]}])
+    with pytest.raises(bench.BenchmarkError):
+        bench.load_implant_plan([{"fdi": 46, "entry_lps": [0, 0, 0], "axis_lps": [0, 0, -1], "axis": [1, 0, 0], "length_mm": 10.0}])
+    with pytest.raises(bench.BenchmarkError):
+        bench.compare_timings([{"step": "cad", "dibix_seconds": 10.0, "dibix_s": 99.0, "bsr_seconds": 12.0}])
+    with pytest.raises(bench.BenchmarkError):
+        bench.compare_timings([{"step": "cad", "stage": "other", "dibix_seconds": 10.0, "bsr_seconds": 12.0}])
+
+    base_phys = {
+        "sample_id": "GUIDE-ALIAS-01",
+        "passive_seating": "PASS",
+        "rocking": "PASS",
+        "sleeve_press_fit": "PASS",
+        "bore_id_error_mm": 0.02,
+    }
+    for conflict in (
+        {"passive_seating_pass": "FAIL"},
+        {"inspection_window": "PASS", "inspection_window_pass": "FAIL"},
+        {"sleeve_retention": "FAIL"},
+        {"sleeve_torque_ncm": 6.0, "press_fit_torque_ncm": 1.0},
+        {"measured_bore_id_mm": 5.02, "printed_bore_id_mm": 5.50, "nominal_bore_id_mm": 5.00},
+        {"bore_ovality_mm": 0.02, "printed_bore_ovality_mm": 0.99},
+    ):
+        row = dict(base_phys)
+        row.update(conflict)
+        with pytest.raises(bench.BenchmarkError):
+            bench.evaluate_physical_fit_log([row])
+
+    # 5. Atomic output-pair pre-validation: symlink out_md leaves no leaked out_json; identical paths rejected.
+    t_csv = tmp_path / "t.csv"
+    t_csv.write_text("step,dibix_seconds,bsr_seconds\ncad,10,12\n", encoding="utf-8")
+    out_json = tmp_path / "report_pair.json"
+    real_md = tmp_path / "real.md"
+    real_md.write_text("keep", encoding="utf-8")
+    link_md = tmp_path / "link.md"
+    link_md.symlink_to(real_md)
+
+    assert bench.main(["--timings", str(t_csv), "--out-json", str(out_json), "--out-md", str(link_md)]) == 2
+    assert not out_json.exists()
+    assert real_md.read_text(encoding="utf-8") == "keep"
+
+    same_out = tmp_path / "same.out"
+    assert bench.main(["--timings", str(t_csv), "--out-json", str(same_out), "--out-md", str(same_out)]) == 2
+    assert not same_out.exists()
