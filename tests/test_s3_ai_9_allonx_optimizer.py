@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ast
+import dataclasses
 import json
 import math
 from pathlib import Path
@@ -282,12 +283,10 @@ def test_all_on_4_mandible_top3_anatomical_sign_and_qc_parity() -> None:
     assert res.proposals[0].score >= res.proposals[1].score >= res.proposals[2].score
 
     by_strat = {p.strategy: p for p in res.proposals}
-    # Strategy clinical differentiation
-    assert by_strat["max_ap_spread"].ap_spread_mm >= by_strat["conservative_clearance"].ap_spread_mm - 1e-6
-    assert (
-        by_strat["conservative_clearance"].min_hazard_clearance_mm
-        >= by_strat["max_ap_spread"].min_hazard_clearance_mm - 1e-6
-    )
+    # Strategy clinical differentiation: specialist strategies hold their global optima.
+    for p in res.proposals:
+        assert by_strat["max_ap_spread"].ap_spread_mm >= p.ap_spread_mm - 1e-6
+        assert by_strat["conservative_clearance"].min_hazard_clearance_mm >= p.min_hazard_clearance_mm - 1e-6
 
     for prop in res.proposals:
         assert len(prop.implants) == 4
@@ -386,6 +385,7 @@ def test_all_on_4_mandible_top3_anatomical_sign_and_qc_parity() -> None:
         )
         assert mua_qc.passed is True
         assert mua_qc.max_site_divergence_deg == pytest.approx(prop.max_mua_divergence_deg, abs=1e-7)
+        assert mua_qc.max_pairwise_divergence_deg == pytest.approx(prop.max_pairwise_mua_divergence_deg, abs=1e-7)
 
         pair_qc = check_implant_pairs(
             [
@@ -764,14 +764,254 @@ def test_infeasible_scenarios_fail_closed_never_return_unsafe() -> None:
 # ---------------------------------------------------------------------------
 def test_module_python39_ast_and_zero_bare_except() -> None:
     repo_root = Path(__file__).resolve().parents[1]
-    mod_path = repo_root / "ivn" / "ai_allonx_optimizer.py"
-    source = mod_path.read_text(encoding="utf-8")
-    tree = ast.parse(source, filename=str(mod_path), feature_version=(3, 9))
+    forbidden_import_roots = {"PyQt5", "PyQt6", "PySide2", "PySide6", "qt", "vtk", "slicer", "SimpleITK", "subprocess", "socket", "urllib", "requests"}
+    for rel in (
+        Path("ivn") / "ai_allonx_optimizer.py",
+        Path("tests") / "test_s3_ai_9_allonx_optimizer.py",
+    ):
+        mod_path = repo_root / rel
+        source = mod_path.read_text(encoding="utf-8")
+        tree = ast.parse(source, filename=str(mod_path), feature_version=(3, 9))
 
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ExceptHandler):
-            assert node.type is not None, f"Bare except found at line {node.lineno}"
-            is_broad_exc = isinstance(node.type, ast.Name) and node.type.id in ("Exception", "BaseException")
-            if is_broad_exc:
-                is_pass_only = len(node.body) == 1 and isinstance(node.body[0], ast.Pass)
-                assert not is_pass_only, f"Broad except Exception: pass found at line {node.lineno}"
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ExceptHandler):
+                assert node.type is not None, f"Bare except found in {rel} at line {node.lineno}"
+                is_broad_exc = isinstance(node.type, ast.Name) and node.type.id in ("Exception", "BaseException")
+                if is_broad_exc:
+                    is_pass_only = len(node.body) == 1 and isinstance(node.body[0], ast.Pass)
+                    assert not is_pass_only, f"Broad except Exception: pass found in {rel} at line {node.lineno}"
+            if rel.parts[0] == "ivn":
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        root = alias.name.split(".", 1)[0]
+                        assert root not in forbidden_import_roots, f"Forbidden import {alias.name} in {rel}"
+                elif isinstance(node, ast.ImportFrom) and node.module is not None:
+                    root = node.module.split(".", 1)[0]
+                    assert root not in forbidden_import_roots, f"Forbidden import {node.module} in {rel}"
+
+
+# ---------------------------------------------------------------------------
+# 8. Adversarial Regression Tests (Bone Edge, Crest Drop, Public API, Tampering)
+# ---------------------------------------------------------------------------
+def test_bone_points_asymmetric_one_sided_fails_closed() -> None:
+    cl, occ = _make_horseshoe_arch(arch="lower", n_pts=25)
+    bone_pts = []
+    for i in range(cl.shape[0]):
+        p = cl[i]
+        t_vec = cl[min(i + 1, len(cl) - 1), :2] - cl[max(i - 1, 0), :2]
+        t_hat = t_vec / np.linalg.norm(t_vec)
+        bl_hat = np.array([-t_hat[1], t_hat[0]])
+        # Bone lies strictly on [0.0, +6.0] on one side of centerline (0 mm contralateral wall!).
+        for bl in (0.0, 2.0, 4.0, 6.0):
+            for z in (0.0, -7.0, -14.0):
+                bone_pts.append([p[0] + bl * bl_hat[0], p[1] + bl * bl_hat[1], p[2] + z])
+    req = AllOnXRequest(
+        arch="lower",
+        protocol="all_on_4",
+        ridge_centerline_lps_mm=cl,
+        occlusal_normal_lps=occ,
+        bone_points_lps_mm=np.asarray(bone_pts, dtype=np.float64),
+    )
+    res = propose_allonx_plans(req)
+    assert res.status == "INFEASIBLE"
+    assert res.proposals == ()
+
+
+def test_steep_mesial_crest_drop_prevents_exposed_shaft() -> None:
+    cl, occ = _make_horseshoe_arch(arch="lower", n_pts=33)
+    cl_drop = cl.copy()
+    cl_drop[:, 2] = np.where(cl_drop[:, 1] < 14.0, -8.0, 0.0)
+    req = AllOnXRequest(
+        arch="lower",
+        protocol="all_on_4",
+        ridge_centerline_lps_mm=cl_drop,
+        occlusal_normal_lps=occ,
+        ridge_bone_height_mm=np.full(cl_drop.shape[0], 18.0),
+        ridge_bone_width_mm=np.full(cl_drop.shape[0], 7.0),
+        min_posterior_tilt_deg=35.0,
+        max_posterior_tilt_deg=45.0,
+    )
+    res = propose_allonx_plans(req)
+    seg_a, seg_b = cl_drop[:-1, :2], cl_drop[1:, :2]
+    ab = seg_b - seg_a
+    ab_sq = np.sum(ab * ab, axis=1)
+    for prop in res.proposals:
+        for imp in prop.implants:
+            taus = np.linspace(0.0, imp.length_mm, 17)
+            pts = np.asarray(imp.platform_lps_mm) + taus[:, None] * np.asarray(imp.axis_lps)[None, :]
+            for pt in pts:
+                aq = pt[:2] - seg_a
+                t = np.clip(np.sum(aq * ab, axis=1) / ab_sq, 0.0, 1.0)
+                proj = seg_a + t[:, None] * ab
+                j = int(np.argmin(np.sum((proj - pt[:2]) ** 2, axis=1)))
+                crest_z = (1.0 - float(t[j])) * float(cl_drop[j, 2]) + float(t[j]) * float(cl_drop[j + 1, 2])
+                assert pt[2] <= crest_z + 1e-6
+
+
+def test_mua_cardinal_clock_angles_and_public_api_validation() -> None:
+    occ = np.array([0.0, 0.0, 1.0])
+    ant = np.array([0.0, -1.0, 0.0])
+    left = np.array([1.0, 0.0, 0.0])
+    s30, c30 = math.sin(math.radians(30.0)), math.cos(math.radians(30.0))
+    for cor, exp_clk in (
+        (np.array([0.0, s30, c30]), 0.0),     # tilted post -> corrects ant (0 deg)
+        (np.array([-s30, 0.0, c30]), 90.0),   # tilted right -> corrects left (90 deg)
+        (np.array([0.0, -s30, c30]), 180.0),  # tilted ant -> corrects post (180 deg)
+        (np.array([s30, 0.0, c30]), 270.0),   # tilted left -> corrects right (270 deg)
+    ):
+        ang, az, mua_ax, div, clk = solve_optimal_mua(cor, occ, (0.0, 17.0, 30.0, 45.0), ant, left)
+        assert ang == 30.0
+        assert az is not None
+        assert div == pytest.approx(0.0, abs=1e-10)
+        assert clk == pytest.approx(exp_clk, abs=1e-9)
+        np.testing.assert_allclose(mua_ax, occ, atol=1e-12)
+
+    # Strict validation on point_to_cylinder_distance_mm
+    p0 = np.array([0.0, 0.0, 0.0])
+    ax = np.array([0.0, 0.0, -1.0])
+    with pytest.raises(AllOnXOptimizerError):
+        point_to_cylinder_distance_mm([[0.0, 0.0, 0.0]], p0, np.array([0.0, 0.0, -2.0]), 10.0, 2.0)
+    with pytest.raises(AllOnXOptimizerError):
+        point_to_cylinder_distance_mm([[0.0, 0.0, 0.0]], p0, np.array([0.0, 0.0, 0.0]), 10.0, 2.0)
+    with pytest.raises(AllOnXOptimizerError):
+        point_to_cylinder_distance_mm([[0.0, 0.0, 0.0]], p0, ax, -10.0, 2.0)
+    with pytest.raises(AllOnXOptimizerError):
+        point_to_cylinder_distance_mm([[0.0, 0.0, 0.0]], p0, ax, 10.0, -2.0)
+    with pytest.raises(AllOnXOptimizerError):
+        point_to_cylinder_distance_mm([[np.nan, 0.0, 0.0]], p0, ax, 10.0, 2.0)
+    with pytest.raises(AllOnXOptimizerError):
+        point_to_cylinder_distance_mm([[1.0 + 2.0j, 0.0, 0.0]], p0, ax, 10.0, 2.0)  # type: ignore[list-item]
+
+    # Strict validation on solve_optimal_mua
+    with pytest.raises(AllOnXOptimizerError):
+        solve_optimal_mua(np.array([0.0, 0.0, 2.0]), occ, (0.0, 17.0), ant, left)
+    with pytest.raises(AllOnXOptimizerError):
+        solve_optimal_mua(occ, occ, (float("nan"), 17.0), ant, left)
+    with pytest.raises(AllOnXOptimizerError):
+        solve_optimal_mua(occ, occ, (-17.0, 0.0), ant, left)
+    with pytest.raises(AllOnXOptimizerError):
+        solve_optimal_mua(occ, occ, (True, 17.0), ant, left)  # type: ignore[arg-type]
+    with pytest.raises(AllOnXOptimizerError):
+        solve_optimal_mua(occ, occ, (90.0,), ant, left)
+
+
+def test_exact_hazard_1999mm_boundary_and_converging_apices() -> None:
+    cl, occ = _make_horseshoe_arch(arch="lower", n_pts=33)
+    h = np.full(33, 16.0)
+    w = np.full(33, 7.0)
+    res_free = propose_allonx_plans(
+        AllOnXRequest(
+            "lower",
+            "all_on_4",
+            cl,
+            occ,
+            h,
+            w,
+            candidate_lengths_mm=(13.0,),
+            candidate_diameters_mm=(4.0,),
+            min_posterior_tilt_deg=30.0,
+            max_posterior_tilt_deg=30.0,
+        )
+    )
+    assert res_free.status == "FEASIBLE"
+    rp = next(i for i in res_free.proposals[0].implants if i.site_id == "R_POST")
+    plat = np.asarray(rp.platform_lps_mm)
+    ax = np.asarray(rp.axis_lps)
+    perp = np.cross(ax, np.array([0.0, 1.0, 0.0]))
+    perp /= np.linalg.norm(perp)
+    haz_1999 = (plat + 6.5 * ax + (2.0 + 1.999) * perp).reshape(1, 3)
+
+    res_blocked = propose_allonx_plans(
+        AllOnXRequest(
+            "lower",
+            "all_on_4",
+            cl,
+            occ,
+            h,
+            w,
+            hazard_points_lps_mm=haz_1999,
+            candidate_lengths_mm=(13.0,),
+            candidate_diameters_mm=(4.0,),
+            min_posterior_tilt_deg=30.0,
+            max_posterior_tilt_deg=30.0,
+        )
+    )
+    for prop in res_blocked.proposals:
+        for imp in prop.implants:
+            d = float(
+                np.min(
+                    point_to_cylinder_distance_mm(
+                        haz_1999,
+                        np.asarray(imp.platform_lps_mm),
+                        np.asarray(imp.axis_lps),
+                        imp.length_mm,
+                        0.5 * imp.diameter_mm,
+                    )
+                )
+            )
+            assert d >= 2.0 - 1e-9
+        solids = [
+            ImplantSolid.cylinder(i.site_id, i.platform_lps_mm, i.axis_lps, i.length_mm, i.diameter_mm)
+            for i in prop.implants
+        ]
+        pairs = check_implant_pairs(solids, min_surface_distance_mm=3.0, max_axis_angle_deg=180.0)
+        assert all(p.passed and p.surface_distance_mm >= 3.0 - 1e-9 for p in pairs)
+
+
+def test_strict_types_complex_readonly_and_safety_flag_tampering() -> None:
+    cl, occ = _make_horseshoe_arch(arch="lower", n_pts=20)
+    h = np.full(20, 15.0)
+    w = np.full(20, 7.0)
+
+    class EvilFloat(float):
+        pass
+
+    class EvilStr(str):
+        pass
+
+    with pytest.raises(AllOnXOptimizerError):
+        AllOnXRequest("lower", "all_on_4", cl, occ, h, w, min_hazard_clearance_mm=EvilFloat(2.0))
+    with pytest.raises(AllOnXOptimizerError):
+        AllOnXRequest("lower", "all_on_4", cl, occ, h, w, case_tag=EvilStr("ok_tag"))
+    with pytest.raises(AllOnXOptimizerError):
+        AllOnXRequest("lower", "all_on_4", cl, occ, ridge_bone_height_mm=np.full(20, 1 + 2j), ridge_bone_width_mm=w)
+    with pytest.raises(AllOnXOptimizerError):
+        AllOnXRequest("lower", "all_on_4", cl, occ, h, w, bone_points_lps_mm=np.zeros((10, 3), dtype=np.complex128))
+    with pytest.raises(AllOnXOptimizerError):
+        AllOnXRequest("lower", "all_on_4", cl, occ, h, w, candidate_lengths_mm=(x for x in range(1, 500)))
+    with pytest.raises(AllOnXOptimizerError):
+        AllOnXRequest("lower", "all_on_4", cl, occ, h, w, hazard_points_lps_mm=np.array([[1, 2, "3"]], dtype=object))
+
+    # Arrays inside validated request are immutable (read-only).
+    req = AllOnXRequest("lower", "all_on_4", cl, occ, h, w)
+    with pytest.raises(ValueError):
+        req.ridge_centerline_lps_mm[0, 0] = 999.0
+
+    # Tampered safety flags & inconsistent verdicts fail closed.
+    res = propose_allonx_plans(req)
+    assert res.status == "FEASIBLE"
+    prop = res.proposals[0]
+    with pytest.raises(AllOnXOptimizerError):
+        dataclasses.replace(prop, draft_ai=False)
+    with pytest.raises(AllOnXOptimizerError):
+        dataclasses.replace(prop, clinician_approval_required=False)
+    with pytest.raises(AllOnXOptimizerError):
+        dataclasses.replace(prop, ap_spread_qc_status="FAIL")
+    with pytest.raises(AllOnXOptimizerError):
+        dataclasses.replace(res, draft_ai=False)
+    with pytest.raises(AllOnXOptimizerError):
+        dataclasses.replace(res, clinician_approval_required=False)
+    with pytest.raises(AllOnXOptimizerError):
+        AllOnXResult(
+            "INFEASIBLE",
+            "lower",
+            "all_on_4",
+            (prop,),
+            "bad",
+            res.arch_frame_origin_lps_mm,
+            res.arch_frame_right_lps,
+            res.arch_frame_anterior_lps,
+            res.arch_frame_occlusal_lps,
+            1,
+            0,
+        )

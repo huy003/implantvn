@@ -80,8 +80,24 @@ _MIN_ARC_LENGTH_MM = 25.0
 _MIN_AP_DEPTH_MM = 3.0
 _MAX_COORD_MM = 1.0e5
 _MAX_SIZE_MM = 1.0e3
+_MAX_CANDIDATE_VALUES = 256
+_UNIT_TOL = 1.0e-6
 _BOUNDARY_TOL_MM = 1.0e-9
 _BOUNDARY_TOL_DEG = 1.0e-7
+
+# Concrete built-in & NumPy real scalar types (excludes bool, complex, timedelta64, and custom subclasses).
+_REAL_SCALAR_TYPES = frozenset(
+    [int, float]
+    + [
+        obj
+        for obj in vars(np).values()
+        if isinstance(obj, type)
+        and issubclass(obj, (np.integer, np.floating))
+        and not issubclass(obj, np.timedelta64)
+        and obj not in (np.integer, np.floating, np.signedinteger, np.unsignedinteger)
+        and obj.__module__ == "numpy"
+    ]
+)
 
 
 class AllOnXOptimizerError(ValueError):
@@ -95,7 +111,20 @@ def _is_bool(val: Any) -> bool:
     return isinstance(val, (bool, np.bool_))
 
 
-def _reject_bools_recursive(obj: Any, name: str, *, depth: int = 0) -> None:
+def _is_real_scalar(val: Any) -> bool:
+    """Accept exact built-in int/float and concrete NumPy real scalars; reject bool/complex/timedelta64/subclasses."""
+    t = type(val)
+    if t in _REAL_SCALAR_TYPES:
+        return True
+    return (
+        isinstance(val, (np.integer, np.floating))
+        and not isinstance(val, np.timedelta64)
+        and t.__module__ == "numpy"
+        and getattr(np, t.__name__, None) is t
+    )
+
+
+def _reject_non_real_recursive(obj: Any, name: str, *, depth: int = 0) -> None:
     if depth > 6:
         raise AllOnXOptimizerError(f"{name}: nesting depth exceeded")
     if _is_bool(obj):
@@ -103,13 +132,25 @@ def _reject_bools_recursive(obj: Any, name: str, *, depth: int = 0) -> None:
     if isinstance(obj, np.ndarray):
         if obj.dtype == bool or obj.dtype.kind == "b":
             raise AllOnXOptimizerError(f"{name}: boolean ndarray is forbidden")
-        if obj.dtype == object:
+        if obj.dtype.kind == "O":
             for item in obj.flat:
-                _reject_bools_recursive(item, name, depth=depth + 1)
+                _reject_non_real_recursive(item, name, depth=depth + 1)
+            return
+        if obj.dtype.kind not in ("i", "u", "f"):
+            raise AllOnXOptimizerError(f"{name}: expected real numeric ndarray, got dtype {obj.dtype}")
         return
     if isinstance(obj, (list, tuple)):
         for item in obj:
-            _reject_bools_recursive(item, name, depth=depth + 1)
+            _reject_non_real_recursive(item, name, depth=depth + 1)
+        return
+    if not _is_real_scalar(obj):
+        raise AllOnXOptimizerError(f"{name}: expected exact real numeric scalar (not bool/complex/subclass)")
+
+
+def _make_readonly(arr: Optional[np.ndarray]) -> Optional[np.ndarray]:
+    if arr is not None:
+        arr.setflags(write=False)
+    return arr
 
 
 def _strict_float(
@@ -122,19 +163,21 @@ def _strict_float(
 ) -> float:
     if val is None or _is_bool(val):
         raise AllOnXOptimizerError(f"{name}: expected finite real number (not bool/None)")
-    if isinstance(val, np.ndarray):
+    if type(val) is np.ndarray:
         if val.ndim != 0 or val.dtype == bool or val.dtype.kind == "b":
             raise AllOnXOptimizerError(f"{name}: expected scalar finite real number")
+        if val.dtype.kind not in ("i", "u", "f", "O"):
+            raise AllOnXOptimizerError(f"{name}: expected real numeric scalar ndarray")
         val = val.item()
         if _is_bool(val):
             raise AllOnXOptimizerError(f"{name}: boolean scalar is forbidden")
-    if not isinstance(val, (int, float, np.integer, np.floating)):
-        raise AllOnXOptimizerError(f"{name}: expected numeric scalar")
+    if not _is_real_scalar(val):
+        raise AllOnXOptimizerError(f"{name}: expected exact real numeric scalar (not bool/complex/subclass)")
     try:
         out = float(val)
     except (TypeError, ValueError, OverflowError):
         raise AllOnXOptimizerError(f"{name}: numeric conversion failed") from None
-    if not math.isfinite(out) or abs(out) > _MAX_COORD_MM:
+    if type(out) is not float or not math.isfinite(out) or abs(out) > _MAX_COORD_MM:
         raise AllOnXOptimizerError(f"{name}: must be finite and within bounds")
     if not allow_negative and out < 0.0:
         raise AllOnXOptimizerError(f"{name}: must be non-negative")
@@ -154,7 +197,7 @@ def _as_points_nx3(
 ) -> np.ndarray:
     if raw is None or isinstance(raw, (str, bytes, bytearray, dict, set, frozenset)):
         raise AllOnXOptimizerError(f"{name}: expected numeric (N, 3) array")
-    _reject_bools_recursive(raw, name)
+    _reject_non_real_recursive(raw, name)
     try:
         arr = np.asarray(raw, dtype=np.float64)
     except (TypeError, ValueError, OverflowError):
@@ -177,7 +220,7 @@ def _as_points_nx3(
 def _as_vec3(raw: Any, name: str) -> np.ndarray:
     if raw is None or isinstance(raw, (str, bytes, bytearray, dict, set, frozenset)):
         raise AllOnXOptimizerError(f"{name}: expected 3D numeric vector")
-    _reject_bools_recursive(raw, name)
+    _reject_non_real_recursive(raw, name)
     try:
         arr = np.asarray(raw, dtype=np.float64)
     except (TypeError, ValueError, OverflowError):
@@ -206,10 +249,18 @@ def _as_unit_vec3(raw: Any, name: str) -> np.ndarray:
     return out
 
 
+def _require_unit_vec3(raw: Any, name: str) -> np.ndarray:
+    vec = _as_vec3(raw, name)
+    nrm = math.hypot(float(vec[0]), float(vec[1]), float(vec[2]))
+    if not math.isfinite(nrm) or abs(nrm - 1.0) > _UNIT_TOL:
+        raise AllOnXOptimizerError(f"{name}: expected unit vector (norm={nrm:.3e})")
+    return vec / nrm
+
+
 def _as_station_1d(raw: Any, name: str, expected_len: int) -> np.ndarray:
     if raw is None or isinstance(raw, (str, bytes, bytearray, dict, set, frozenset)):
         raise AllOnXOptimizerError(f"{name}: expected 1D numeric array of length {expected_len}")
-    _reject_bools_recursive(raw, name)
+    _reject_non_real_recursive(raw, name)
     try:
         arr = np.asarray(raw, dtype=np.float64)
     except (TypeError, ValueError, OverflowError):
@@ -235,10 +286,20 @@ def _as_float_tuple(
         raise AllOnXOptimizerError(f"{name}: expected non-empty sequence of finite numbers")
     if _is_bool(raw):
         raise AllOnXOptimizerError(f"{name}: boolean is forbidden")
+    if isinstance(raw, np.ndarray):
+        if raw.ndim != 1 or raw.dtype == bool or raw.dtype.kind == "b":
+            raise AllOnXOptimizerError(f"{name}: expected 1D real numeric array")
+        if raw.dtype.kind not in ("i", "u", "f", "O"):
+            raise AllOnXOptimizerError(f"{name}: expected real numeric array, got dtype {raw.dtype}")
     try:
-        items = list(raw)
+        it = iter(raw)
     except TypeError:
         raise AllOnXOptimizerError(f"{name}: expected iterable of finite numbers") from None
+    items: List[Any] = []
+    for idx, item in enumerate(it):
+        if idx >= _MAX_CANDIDATE_VALUES:
+            raise AllOnXOptimizerError(f"{name}: sequence exceeds maximum allowed length ({_MAX_CANDIDATE_VALUES})")
+        items.append(item)
     if not items:
         raise AllOnXOptimizerError(f"{name}: sequence must not be empty")
     vals: List[float] = []
@@ -469,6 +530,24 @@ def build_intrinsic_arch_frame(
     )
 
 
+def _point_to_cylinder_distance_core(
+    pts: np.ndarray,
+    platform: np.ndarray,
+    axis_p2a: np.ndarray,
+    length_mm: float,
+    radius_mm: float,
+) -> np.ndarray:
+    if pts.size == 0:
+        return np.zeros((0,), dtype=np.float64)
+    rel = pts - platform[None, :]
+    axial = rel @ axis_p2a
+    radial_vec = rel - np.outer(axial, axis_p2a)
+    rho = np.linalg.norm(radial_vec, axis=1)
+    d_ax = np.maximum(0.0, np.maximum(-axial, axial - length_mm))
+    d_rad = np.maximum(0.0, rho - radius_mm)
+    return np.hypot(d_ax, d_rad)
+
+
 def point_to_cylinder_distance_mm(
     points: np.ndarray,
     platform: np.ndarray,
@@ -481,35 +560,32 @@ def point_to_cylinder_distance_mm(
     Cylinder extends from ``platform`` along unit ``axis_p2a`` for ``length_mm`` with radius ``radius_mm``.
     Returns ``0.0`` for points on or inside the cylinder. Strictly ``SE(3)``-invariant.
     """
-    pts = np.asarray(points, dtype=np.float64)
-    if pts.size == 0:
-        return np.zeros((0,), dtype=np.float64)
-    if pts.ndim == 1:
-        pts = pts.reshape(1, 3)
-    rel = pts - platform[None, :]
-    axial = rel @ axis_p2a
-    radial_vec = rel - np.outer(axial, axis_p2a)
-    rho = np.linalg.norm(radial_vec, axis=1)
-    d_ax = np.maximum(0.0, np.maximum(-axial, axial - length_mm))
-    d_rad = np.maximum(0.0, rho - radius_mm)
-    return np.hypot(d_ax, d_rad)
+    plat = _as_vec3(platform, "platform")
+    axis = _require_unit_vec3(axis_p2a, "axis_p2a")
+    length_f = _strict_float(length_mm, "length_mm", allow_negative=False, allow_zero=True, max_val=_MAX_SIZE_MM)
+    radius_f = _strict_float(radius_mm, "radius_mm", allow_negative=False, allow_zero=True, max_val=_MAX_SIZE_MM)
+
+    if points is None or isinstance(points, (str, bytes, bytearray, dict, set, frozenset)):
+        raise AllOnXOptimizerError("points: expected numeric (N, 3) or (3,) array")
+    _reject_non_real_recursive(points, "points")
+    try:
+        pts_raw = np.asarray(points, dtype=np.float64)
+    except (TypeError, ValueError, OverflowError):
+        raise AllOnXOptimizerError("points: cannot convert to float64 array") from None
+    if pts_raw.ndim == 1 and pts_raw.shape == (3,):
+        pts = _as_vec3(pts_raw, "points").reshape(1, 3)
+    else:
+        pts = _as_points_nx3(pts_raw, "points", min_points=0)
+    return _point_to_cylinder_distance_core(pts, plat, axis, length_f, radius_f)
 
 
-def solve_optimal_mua(
+def _solve_optimal_mua_core(
     coronal_axis: np.ndarray,
     draw_axis: np.ndarray,
     allowed_angles_deg: Sequence[float],
     arch_ant_hat: np.ndarray,
     arch_left_hat: np.ndarray,
 ) -> Tuple[float, Optional[np.ndarray], np.ndarray, float, float]:
-    """Select optimal MUA angle and azimuth so corrected screw axis converges to ``draw_axis``.
-
-    Returns ``(mua_angle_deg, azimuth_dir_unit_or_None, mua_axis_unit, divergence_deg, mua_clock_deg)``.
-    Clock angle is defined in ``[0, 360)`` within the intrinsic occlusal plane:
-    ``0 deg = anterior``, ``90 deg = left``, ``180 deg = posterior``, ``270 deg = right``.
-    """
-    tilt_deg = _unit_angle_deg(coronal_axis, draw_axis)
-
     t_perp = draw_axis - float(np.dot(draw_axis, coronal_axis)) * coronal_axis
     t_nrm = math.hypot(float(t_perp[0]), float(t_perp[1]), float(t_perp[2]))
     if t_nrm > 1.0e-7:
@@ -521,6 +597,8 @@ def solve_optimal_mua(
         if alt_n <= 1.0e-7:
             alt = arch_left_hat - float(np.dot(arch_left_hat, coronal_axis)) * coronal_axis
             alt_n = math.hypot(float(alt[0]), float(alt[1]), float(alt[2]))
+        if alt_n <= 1.0e-7:
+            raise AllOnXOptimizerError("arch_ant_hat and arch_left_hat are collinear with coronal_axis")
         t_hat = alt / alt_n
 
     best_key: Optional[Tuple[float, float]] = None
@@ -556,6 +634,33 @@ def solve_optimal_mua(
     if best_out is None:
         raise AllOnXOptimizerError("allowed_mua_angles_deg produced no valid MUA configuration")
     return best_out
+
+
+def solve_optimal_mua(
+    coronal_axis: np.ndarray,
+    draw_axis: np.ndarray,
+    allowed_angles_deg: Sequence[float],
+    arch_ant_hat: np.ndarray,
+    arch_left_hat: np.ndarray,
+) -> Tuple[float, Optional[np.ndarray], np.ndarray, float, float]:
+    """Select optimal MUA angle and azimuth so corrected screw axis converges to ``draw_axis``.
+
+    Returns ``(mua_angle_deg, azimuth_dir_unit_or_None, mua_axis_unit, divergence_deg, mua_clock_deg)``.
+    Clock angle is defined in ``[0, 360)`` within the intrinsic occlusal plane:
+    ``0 deg = anterior``, ``90 deg = left``, ``180 deg = posterior``, ``270 deg = right``.
+    """
+    cor_u = _require_unit_vec3(coronal_axis, "coronal_axis")
+    draw_u = _require_unit_vec3(draw_axis, "draw_axis")
+    ant_u = _require_unit_vec3(arch_ant_hat, "arch_ant_hat")
+    left_u = _require_unit_vec3(arch_left_hat, "arch_left_hat")
+    angles = _as_float_tuple(
+        allowed_angles_deg,
+        "allowed_angles_deg",
+        allow_zero=True,
+        max_val=90.0,
+        strict_less_than_max=True,
+    )
+    return _solve_optimal_mua_core(cor_u, draw_u, angles, ant_u, left_u)
 
 
 # ---------------------------------------------------------------------------
@@ -595,6 +700,8 @@ class AllOnXRequest:
     case_tag: str = "allonx_case"
 
     def __post_init__(self) -> None:
+        if type(self) is not AllOnXRequest:
+            raise AllOnXOptimizerError("AllOnXRequest subclasses are forbidden")
         if type(self.arch) is not str or self.arch not in _VALID_ARCHES:
             raise AllOnXOptimizerError(f"arch must be one of {_VALID_ARCHES}")
         if type(self.protocol) is not str or self.protocol not in _VALID_PROTOCOLS:
@@ -698,12 +805,18 @@ class AllOnXRequest:
         )
         drv_len = _strict_float(self.driver_access_length_mm, "driver_access_length_mm", allow_zero=False, max_val=100.0)
 
-        object.__setattr__(self, "ridge_centerline_lps_mm", centerline)
-        object.__setattr__(self, "occlusal_normal_lps", occ_hat)
-        object.__setattr__(self, "ridge_bone_height_mm", heights)
-        object.__setattr__(self, "ridge_bone_width_mm", widths)
-        object.__setattr__(self, "bone_points_lps_mm", bone_pts)
-        object.__setattr__(self, "hazard_points_lps_mm", hazards)
+        if prosthesis_ends is not None:
+            prosthesis_ends = (
+                _make_readonly(prosthesis_ends[0]),
+                _make_readonly(prosthesis_ends[1]),
+            )
+
+        object.__setattr__(self, "ridge_centerline_lps_mm", _make_readonly(centerline))
+        object.__setattr__(self, "occlusal_normal_lps", _make_readonly(occ_hat))
+        object.__setattr__(self, "ridge_bone_height_mm", _make_readonly(heights))
+        object.__setattr__(self, "ridge_bone_width_mm", _make_readonly(widths))
+        object.__setattr__(self, "bone_points_lps_mm", _make_readonly(bone_pts))
+        object.__setattr__(self, "hazard_points_lps_mm", _make_readonly(hazards))
         object.__setattr__(self, "posterior_prosthesis_end_lps_mm", prosthesis_ends)
         object.__setattr__(self, "candidate_lengths_mm", lengths)
         object.__setattr__(self, "candidate_diameters_mm", diameters)
@@ -814,6 +927,24 @@ class AllOnXPlanProposal:
     evidence_tier: str = "ESTIMATED"
     phi_free: bool = True
 
+    def __post_init__(self) -> None:
+        if type(self) is not AllOnXPlanProposal:
+            raise AllOnXOptimizerError("AllOnXPlanProposal subclasses are forbidden")
+        if type(self.draft_ai) is not bool or self.draft_ai is not True:
+            raise AllOnXOptimizerError("AllOnXPlanProposal.draft_ai must be True")
+        if type(self.clinician_approval_required) is not bool or self.clinician_approval_required is not True:
+            raise AllOnXOptimizerError("AllOnXPlanProposal.clinician_approval_required must be True")
+        if type(self.evidence_tier) is not str or self.evidence_tier != "ESTIMATED":
+            raise AllOnXOptimizerError("AllOnXPlanProposal.evidence_tier must be 'ESTIMATED'")
+        if type(self.phi_free) is not bool or self.phi_free is not True:
+            raise AllOnXOptimizerError("AllOnXPlanProposal.phi_free must be True")
+        if type(self.ap_spread_qc_status) is not str or self.ap_spread_qc_status != "PASS":
+            raise AllOnXOptimizerError("AllOnXPlanProposal.ap_spread_qc_status must be 'PASS'")
+        if type(self.mua_drawpath_qc_status) is not str or self.mua_drawpath_qc_status != "PASS":
+            raise AllOnXOptimizerError("AllOnXPlanProposal.mua_drawpath_qc_status must be 'PASS'")
+        if type(self.multi_implant_qc_passed) is not bool or self.multi_implant_qc_passed is not True:
+            raise AllOnXOptimizerError("AllOnXPlanProposal.multi_implant_qc_passed must be True")
+
     def to_dict(self) -> Dict[str, Any]:
         return {
             "rank": int(self.rank),
@@ -870,6 +1001,26 @@ class AllOnXResult:
     evidence_tier: str = "ESTIMATED"
     phi_free: bool = True
 
+    def __post_init__(self) -> None:
+        if type(self) is not AllOnXResult:
+            raise AllOnXOptimizerError("AllOnXResult subclasses are forbidden")
+        if type(self.status) is not str or self.status not in ("FEASIBLE", "INFEASIBLE"):
+            raise AllOnXOptimizerError("AllOnXResult.status must be 'FEASIBLE' or 'INFEASIBLE'")
+        if type(self.draft_ai) is not bool or self.draft_ai is not True:
+            raise AllOnXOptimizerError("AllOnXResult.draft_ai must be True")
+        if type(self.clinician_approval_required) is not bool or self.clinician_approval_required is not True:
+            raise AllOnXOptimizerError("AllOnXResult.clinician_approval_required must be True")
+        if type(self.evidence_tier) is not str or self.evidence_tier != "ESTIMATED":
+            raise AllOnXOptimizerError("AllOnXResult.evidence_tier must be 'ESTIMATED'")
+        if type(self.phi_free) is not bool or self.phi_free is not True:
+            raise AllOnXOptimizerError("AllOnXResult.phi_free must be True")
+        if type(self.proposals) is not tuple or not all(type(p) is AllOnXPlanProposal for p in self.proposals):
+            raise AllOnXOptimizerError("AllOnXResult.proposals must be a tuple of AllOnXPlanProposal")
+        if self.status == "INFEASIBLE" and len(self.proposals) != 0:
+            raise AllOnXOptimizerError("INFEASIBLE result must have empty proposals")
+        if self.status == "FEASIBLE" and len(self.proposals) == 0:
+            raise AllOnXOptimizerError("FEASIBLE result must contain at least one proposal")
+
     def to_dict(self) -> Dict[str, Any]:
         return {
             "status": self.status,
@@ -925,10 +1076,10 @@ class _LocalRidgeModel:
         """
         step = max(2.0, min(reach_mm, 14.0))
         if side == "right":
-            s_target = min(self.arc_length, s_val + step)
+            s_target = min(self.apex_s, s_val + step) if s_val < self.apex_s else min(self.arc_length, s_val + step)
             s_back = max(0.0, s_val - 2.0)
         else:
-            s_target = max(0.0, s_val - step)
+            s_target = max(self.apex_s, s_val - step) if s_val > self.apex_s else max(0.0, s_val - step)
             s_back = min(self.arc_length, s_val + 2.0)
         p0, _, _ = self.sample_at_s(s_val)
         p1, _, _ = self.sample_at_s(s_target)
@@ -1005,7 +1156,11 @@ def _derive_bone_profile_from_cloud(
             sel_z = p[2] - bone_local[mask, 2]  # depth below crest along -occ_hat
             heights[i] = max(0.0, float(np.max(sel_z)))
             sel_bl = across[mask]
-            widths[i] = max(0.0, float(np.max(sel_bl) - np.min(sel_bl)))
+            # Symmetric usable half-width around the centerline so one-sided bone never false-passes.
+            min_bl = float(np.min(sel_bl))
+            max_bl = float(np.max(sel_bl))
+            usable_half_w = min(max(0.0, max_bl), max(0.0, -min_bl))
+            widths[i] = 2.0 * usable_half_w
     return heights, widths
 
 
@@ -1054,7 +1209,7 @@ def _evaluate_single_implant(
     reject_counts: Dict[str, int],
 ) -> Optional[_LocalImplantCand]:
     """Evaluate bone containment, hazard clearance, and optimal MUA for one candidate implant."""
-    pos, h_plat, w_plat = ridge.sample_at_s(s_arc)
+    pos, _, _ = ridge.sample_at_s(s_arc)
     radius_mm = 0.5 * diameter_mm
 
     # Local intrinsic frame axes: right=(1,0,0), ant=(0,1,0), occ=(0,0,1).
@@ -1068,6 +1223,9 @@ def _evaluate_single_implant(
     else:
         horiz_reach = length_mm * math.sin(tilt_rad)
         mesial_xy = ridge.mesial_direction_xy(s_arc, side, horiz_reach) * tilt_sign
+        if is_distal_tilted and float(np.dot(mesial_xy, ant_local)) <= 1.0e-6:
+            reject_counts["bone_height"] += 1
+            return None
         axis_p2a = math.cos(tilt_rad) * (-occ_local) + math.sin(tilt_rad) * mesial_xy
         axis_p2a = axis_p2a / float(np.linalg.norm(axis_p2a))
 
@@ -1075,13 +1233,17 @@ def _evaluate_single_implant(
     apex = pos + length_mm * axis_p2a
 
     # 1. Exact bone height & width containment sampled along the entire implant shaft.
-    taus = np.linspace(0.0, length_mm, 9, dtype=np.float64)
+    taus = np.linspace(0.0, length_mm, 17, dtype=np.float64)
     shaft_pts = pos[None, :] + taus[:, None] * axis_p2a[None, :]
     crest_z, h_along, w_along, lat_along = ridge.nearest_station_metrics_xy(shaft_pts[:, :2])
 
-    # Vertical depth below local alveolar crest (+ apical rim overhang for tilted cylinder).
+    # Reject shafts emerging coronally above the alveolar crest (e.g. steep mesial drop)
+    # as well as shafts/apical rims perforating vertically past available bone height.
     rim_drop = radius_mm * math.sin(tilt_rad)
     depths = crest_z - shaft_pts[:, 2]
+    if np.any(depths < -_BOUNDARY_TOL_MM):
+        reject_counts["bone_height"] += 1
+        return None
     eff_depths = depths.copy()
     eff_depths[-1] += rim_drop
     if np.any(eff_depths > h_along + _BOUNDARY_TOL_MM):
@@ -1100,14 +1262,14 @@ def _evaluate_single_implant(
     # 2. Exact analytical point-to-cylinder hazard clearance.
     haz_clear: Optional[float] = None
     if hazards_local is not None and hazards_local.shape[0] > 0:
-        dists = point_to_cylinder_distance_mm(hazards_local, pos, axis_p2a, length_mm, radius_mm)
+        dists = _point_to_cylinder_distance_core(hazards_local, pos, axis_p2a, length_mm, radius_mm)
         haz_clear = float(np.min(dists))
         if haz_clear < req.min_hazard_clearance_mm - _BOUNDARY_TOL_MM:
             reject_counts["hazard_clearance"] += 1
             return None
 
     # 3. Solve exact optimal MUA angle & orientation toward occlusal_normal_lps.
-    mua_ang, mua_az, mua_ax, mua_div, mua_clock = solve_optimal_mua(
+    mua_ang, mua_az, mua_ax, mua_div, mua_clock = _solve_optimal_mua_core(
         coronal_axis=coronal_axis,
         draw_axis=occ_local,
         allowed_angles_deg=req.allowed_mua_angles_deg,
@@ -1626,11 +1788,11 @@ def _cross_check_layout_with_ivn_qc(
     ridge_z_span: float,
     req: AllOnXRequest,
     reject_counts: Dict[str, int],
-) -> Optional[Tuple[float, float, float, float, float, str, str]]:
+) -> Optional[Tuple[float, float, float, float, float, float, float, str, str]]:
     """Cross-verify candidate layout directly against DIBIX's mathematical QC core.
 
-    Returns ``(ap_spread_mm, support_area_mm2, max_cantilever_mm, ratio, min_inter_gjk_mm, ap_status, mua_status)``
-    or ``None`` if any QC gate fails.
+    Returns ``(ap_spread_mm, support_area_mm2, max_cantilever_mm, ratio, min_inter_gjk_mm,
+    max_site_div_deg, max_pair_div_deg, ap_status, mua_status)`` or ``None`` if any QC gate fails.
     """
     # 1. Exact GJK 3D cylinder-to-cylinder clearance via ivn.multi_implant.check_implant_pairs
     solids = [
@@ -1721,7 +1883,7 @@ def _cross_check_layout_with_ivn_qc(
         max_pairwise_mua_divergence_deg=req.max_mua_divergence_deg,
         min_inter_mua_edge_clearance_mm=0.0,
         min_screw_driver_clearance_mm=0.0,
-        max_platform_plane_step_mm=max(12.0, ridge_z_span + 6.0),
+        max_platform_plane_step_mm=max(12.0, ridge_z_span + max(6.0, req.mua_collar_height_mm)),
         min_arch_span_mm=10.0,
     )
     try:
@@ -1734,7 +1896,11 @@ def _cross_check_layout_with_ivn_qc(
     except MuaDrawPathError:
         reject_counts["mua_drawpath_qc"] += 1
         return None
-    if not mua_qc.passed:
+    if (
+        not mua_qc.passed
+        or mua_qc.max_site_divergence_deg is None
+        or mua_qc.max_pairwise_divergence_deg is None
+    ):
         reject_counts["mua_drawpath_qc"] += 1
         return None
 
@@ -1744,6 +1910,8 @@ def _cross_check_layout_with_ivn_qc(
         float(ap_qc.max_cantilever_mm),
         float(ap_qc.cantilever_to_ap_ratio),
         float(min_inter_gjk),
+        float(mua_qc.max_site_divergence_deg),
+        float(mua_qc.max_pairwise_divergence_deg),
         str(ap_qc.status),
         str(mua_qc.status),
     )
@@ -2028,7 +2196,17 @@ def propose_allonx_plans(request: AllOnXRequest) -> AllOnXResult:
         if qc_out is None:
             qc_cache[pre.tie_key] = None
             return None
-        ap_qc_mm, poly_area, max_cant_qc, ratio_qc, min_inter_gjk, ap_status, mua_status = qc_out
+        (
+            ap_qc_mm,
+            poly_area,
+            max_cant_qc,
+            ratio_qc,
+            min_inter_gjk,
+            max_site_div_qc,
+            max_pair_div_qc,
+            ap_status,
+            mua_status,
+        ) = qc_out
         bal_s, cons_s, map_s = _compute_strategy_scores(
             ordered_local=pre.implants_local,
             ap_mm=ap_qc_mm,
@@ -2036,8 +2214,8 @@ def propose_allonx_plans(request: AllOnXRequest) -> AllOnXResult:
             has_ends=has_ends,
             min_haz=pre.min_hazard_clearance_mm,
             min_inter_mm=min_inter_gjk,
-            max_site_div=pre.max_site_div_deg,
-            max_pair_div=pre.max_pair_div_deg,
+            max_site_div=max_site_div_qc,
+            max_pair_div=max_pair_div_qc,
             max_ptilt=pre.max_posterior_tilt_deg,
             min_wall=pre.min_wall_margin_mm,
             frame=frame,
@@ -2054,8 +2232,8 @@ def propose_allonx_plans(request: AllOnXRequest) -> AllOnXResult:
             cantilever_ap_ratio=ratio_qc,
             min_hazard_clearance_mm=pre.min_hazard_clearance_mm,
             min_inter_implant_mm=min_inter_gjk,
-            max_mua_divergence_deg=pre.max_site_div_deg,
-            max_pairwise_mua_divergence_deg=pre.max_pair_div_deg,
+            max_mua_divergence_deg=max_site_div_qc,
+            max_pairwise_mua_divergence_deg=max_pair_div_qc,
             max_posterior_tilt_deg=pre.max_posterior_tilt_deg,
             min_wall_margin_mm=pre.min_wall_margin_mm,
             ap_qc_status=ap_status,
@@ -2085,8 +2263,15 @@ def propose_allonx_plans(request: AllOnXRequest) -> AllOnXResult:
         "max_ap_spread": lambda x: (round(x.max_ap_score, 9), round(x.ap_spread_mm, 6)),
     }
 
+    # Select specialist extremes first so max_ap_spread & conservative_clearance keep their
+    # true clinical optima rather than being displaced by balanced_biomechanics deduplication.
+    selection_order = (
+        "max_ap_spread",
+        "conservative_clearance",
+        "balanced_biomechanics",
+    )
     selected: List[Tuple[str, _EvaluatedLayout]] = []
-    for strat in _STRATEGIES:
+    for strat in selection_order:
         pre_ext = pre_extractors[strat]
         ranked_pre = sorted(
             prescored,
