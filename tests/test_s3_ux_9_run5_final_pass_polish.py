@@ -556,8 +556,10 @@ def test_p1_3a_primary_stability_banner_padding_minheight_and_scroll(
     assert lbl.minimumHeight >= 80
     assert lbl.update_geom_count >= 1
     assert "padding: 6px 8px" in lbl.styleSheet
-    # Draft AI PASS keeps amber _UNKNOWN_STYLE (never falsely turns approved green)
-    assert lbl.styleSheet == ie._UNKNOWN_STYLE
+    # Draft AI PASS uses muted teal-slate _DRAFT_PASS_STYLE (distinct from amber UNKNOWN and approved green)
+    assert lbl.styleSheet == ie._DRAFT_PASS_STYLE
+    assert lbl.styleSheet != ie._UNKNOWN_STYLE
+    assert lbl.styleSheet != ie._VERDICT_STYLE[ie.PASS]
     assert inner_scroll.ensure_calls
     assert outer_scroll.ensure_calls
     # Scroll target = 980 + min_h + 16 - 400 (computed via PythonQt int .height/.y/.value/.maximum)
@@ -1025,14 +1027,14 @@ def test_r3_p1_1_ci_ratio_label_width_aware_height_and_wall_form_spacing(
     panel._set_draft_label_text(lbl, ci_text)
     assert _FakeFontMetrics.calls
     measured_w, _h, wrap_flag, _txt = _FakeFontMetrics.calls[-1]
-    assert measured_w == 185
+    assert measured_w == 280
     assert wrap_flag == 0x1000
     expected_lines = sum(
         max(1, (len(p) + max(12, measured_w // 9) - 1) // max(12, measured_w // 9))
         for p in ci_text.splitlines()
     )
-    fb_lines = sum(max(1, (len(p) + 21) // 22) for p in ci_text.splitlines())
-    assert lbl.minimumHeight >= max(28, expected_lines * 18 + 28, fb_lines * 22 + 24)
+    fb_lines = sum(max(1, (len(p) + 33) // 34) for p in ci_text.splitlines())
+    assert lbl.minimumHeight >= max(26, expected_lines * 18 + 16, fb_lines * 19 + 16)
     assert lbl.max_height == 16777215
     assert lbl.size_policy == (fake_qt.QSizePolicy.Preferred, fake_qt.QSizePolicy.Minimum)
     assert align_calls and align_calls[-1] == (0x0001 | 0x0020)
@@ -1043,26 +1045,26 @@ def test_r3_p1_1_ci_ratio_label_width_aware_height_and_wall_form_spacing(
     assert box_lay.activated >= 1
     assert ancestor.update_geom_count >= 1
 
-    # Shown wide widget clamps avail_w <= 195 px; narrow clamps >= 155 px
+    # Shown wide widget clamps avail_w <= 310 px; narrow clamps >= 210 px
     _FakeFontMetrics.calls.clear()
     lbl.width = 420
     panel._set_draft_label_text(lbl, ci_text)
-    assert _FakeFontMetrics.calls[-1][0] == 195
+    assert _FakeFontMetrics.calls[-1][0] == 310
     _FakeFontMetrics.calls.clear()
     lbl.width = 120
     panel._set_draft_label_text(lbl, ci_text)
-    assert _FakeFontMetrics.calls[-1][0] == 155
+    assert _FakeFontMetrics.calls[-1][0] == 210
 
     # Native heightForWidth wins when larger than QFontMetrics & fallback estimates
     lbl.heightForWidth = lambda _w: 420  # type: ignore[attr-defined]
     panel._set_draft_label_text(lbl, ci_text)
-    assert lbl.minimumHeight == 440
+    assert lbl.minimumHeight == 434
     delattr(lbl, "heightForWidth")
 
-    # Headless fallback (no QFontMetrics): conservative 22 chars/line * 22 px + 24 px
+    # Headless fallback (no QFontMetrics): 34 chars/line * 19 px + 16 px
     monkeypatch.setattr(pp, "qt", NS(QSizePolicy=fake_qt.QSizePolicy))
     panel._set_draft_label_text(lbl, ci_text)
-    assert lbl.minimumHeight == fb_lines * 22 + 24
+    assert lbl.minimumHeight == fb_lines * 19 + 16
 
     # Wall form container spacing & fixed height guard
     src = (_EXT / "ImplantVNLib" / "ui" / "prosthetic_panel.py").read_text(encoding="utf-8")
@@ -1690,3 +1692,362 @@ def test_r4_p2_4_sync_busy_repaints_bar_and_restores_status_honestly(
     assert ("bar_repaint", True) in events
     assert status_lbl.text == "Trình tự sẵn sàng"
     assert ("bar_vis", False) in events
+
+
+# ---------------------------------------------------------------------------
+# R6 (Doctor-QA Run #10 closure: all 3 P1 + 3 P2 tickets)
+# ---------------------------------------------------------------------------
+def test_r6_p1_1_multitooth_guide_span_retry_and_hide_step6_drafts(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from ImplantVNLib.ui import guide_export_panel as gep
+
+    base_before = gep.default_arch_site_params()
+    cands = gep._candidate_arch_site_params()
+    assert [(c.arch_margin_mm, c.band_half_width_mm) for c in cands] == [
+        (16.0, 8.5),
+        (14.0, 7.0),
+        (13.0, 8.0),
+        (base_before.arch_margin_mm, base_before.band_half_width_mm),
+    ]
+    assert gep.default_arch_site_params() == base_before
+
+    calls: List[Tuple[float, float, Path]] = []
+    monkeypatch.setattr(gep.GuideExportPanel, "_teeth_and_jaw", staticmethod(lambda _b, _p: (np.zeros((10, 3)), "lower")))
+
+    def fake_run_guide(_v, _f, *, site_params, output_dir, **_kw):
+        calls.append((site_params.arch_margin_mm, site_params.band_half_width_mm, Path(output_dir)))
+        if len(calls) < 4:
+            Path(output_dir).mkdir(parents=True, exist_ok=True)
+            raise gep.GuidePipelineError("simulated span failure")
+        return NS(stl_path=None, metadata_path=None, ok=True)
+
+    monkeypatch.setattr(gep, "run_guide_from_pose", fake_run_guide)
+    plan = NS(platform_lps=(0.0, 0.0, 0.0), axis_lps=(0.0, 0.0, -1.0), diameter_mm=4.0, length_mm=10.0)
+    res = gep.GuideExportPanel._run_from_pose(
+        NS(pathway="mandible"),
+        plan,
+        (np.zeros((3, 3)), np.array([[0, 1, 2]])),
+        tmp_path / "preview_out",
+        0.5,
+        0.001,
+        gep.PREVIEW_SPACING_MM,
+    )
+    assert res.ok is True
+    assert [(m, hw) for m, hw, _ in calls] == [(16.0, 8.5), (14.0, 7.0), (13.0, 8.0), (9.0, 7.0)]
+    # Every retry attempt gets a distinct fresh directory
+    assert len({str(p) for _, _, p in calls}) == 4
+    assert gep.default_arch_site_params() == base_before
+
+    # Non-guide exception must NOT silently fall back
+    def boom_value(*_a, **_kw):
+        raise ValueError("hard defect")
+
+    monkeypatch.setattr(gep, "run_guide_from_pose", boom_value)
+    with pytest.raises(ValueError, match="hard defect"):
+        gep.GuideExportPanel._run_from_pose(
+            NS(pathway="mandible"),
+            plan,
+            (np.zeros((3, 3)), np.array([[0, 1, 2]])),
+            tmp_path / "preview_boom",
+            0.5,
+            0.001,
+            gep.PREVIEW_SPACING_MM,
+        )
+
+    # Auto-hide Step 6 draft crown/print MRML nodes during guide preview and restore on _clear_preview
+    class _FakeModelNode:
+        def __init__(self, name: str, vis: bool = True) -> None:
+            self._name = name
+            self._vis = vis
+            self._scene = object()
+
+        def GetName(self) -> str:
+            return self._name
+
+        def GetDisplayVisibility(self) -> bool:
+            return self._vis
+
+        def SetDisplayVisibility(self, flag: bool) -> None:
+            self._vis = bool(flag)
+
+        def GetScene(self) -> Any:
+            return self._scene
+
+    crown_node = _FakeModelNode("ImplantVN_CrownContact_DRAFT", vis=True)
+    print_node = _FakeModelNode("ImplantVN_PrintModel_DRAFT", vis=True)
+    already_hidden = _FakeModelNode("ImplantVN_crown_DRAFT", vis=False)
+    removed_later = _FakeModelNode("ImplantVN_print_DRAFT", vis=True)
+    nodes_map = {n._name: n for n in (crown_node, print_node, already_hidden, removed_later)}
+    fake_scene = NS(GetFirstNodeByName=lambda name: nodes_map.get(name), GetNodesByClass=lambda _c: None)
+    monkeypatch.setitem(sys.modules, "slicer", NS(mrmlScene=fake_scene))
+
+    panel = object.__new__(gep.GuideExportPanel)
+    panel._preview_timer = NS(stop=lambda: None)
+    panel._clear_sleeve_fit_qc = lambda **_kw: None
+    panel._clear_print_support_qc = lambda **_kw: None
+    panel._clear_extended_qc = lambda **_kw: None
+    panel._preview_future = None
+    panel.preview_node = None
+    panel.last_preview = None
+    panel._hide_step6_drafts_for_preview()
+    assert crown_node._vis is False
+    assert print_node._vis is False
+    assert already_hidden._vis is False
+    assert removed_later._vis is False
+    removed_later._scene = None
+    panel._clear_preview()
+    assert crown_node._vis is True
+    assert print_node._vis is True
+    assert already_hidden._vis is False
+    assert removed_later._vis is False  # removed node untouched
+
+
+def test_r6_p1_2_zfighting_print_ios_undercut_lift_and_multi_bridge_ghost(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ImplantVNLib.logic import guide_export_step as ges
+    from ImplantVNLib.ui import multi_implant_panel as mip
+    from ImplantVNLib.ui import prosthetic_panel as pp
+
+    # 1) ProstheticPanel hides ONLY base IOS 3D surface for PrintModel & restores cleanly
+    class _FakeDisp:
+        def __init__(self) -> None:
+            self.vis3d = True
+            self.vis2d = True
+
+        def GetVisibility3D(self) -> bool:
+            return self.vis3d
+
+        def SetVisibility3D(self, flag: bool) -> None:
+            self.vis3d = bool(flag)
+
+        def SetSaveWithScene(self, _flag: bool) -> None:
+            pass
+
+    ios_disp = _FakeDisp()
+    ios_node = NS(GetDisplayNode=lambda: ios_disp, GetScene=lambda: object())
+    pan = object.__new__(pp.ProstheticPanel)
+    pan._ios_provider = lambda: ios_node
+    pan._draft_nodes = {}
+    pan._hide_ios_3d_for_print()
+    assert ios_disp.vis3d is False
+    assert ios_disp.vis2d is True
+    pan._restore_ios_3d_for_print()
+    assert ios_disp.vis3d is True
+
+    # Safe fallback on mock node without SetVisibility3D
+    pan._ios_provider = lambda: NS(GetDisplayNode=lambda: NS(), GetScene=lambda: object())
+    pan._hide_ios_3d_for_print()
+    assert getattr(pan, "_ios_3d_hidden_by_print", None) is None
+
+    # 2) Undercut heatmap lifts closed unit cube strictly outward by +0.06 mm
+    v = np.array(
+        [
+            [-1, -1, -1], [1, -1, -1], [1, 1, -1], [-1, 1, -1],
+            [-1, -1, 1], [1, -1, 1], [1, 1, 1], [-1, 1, 1],
+        ],
+        dtype=np.float64,
+    )
+    f = np.array(
+        [
+            [0, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7],
+            [0, 1, 5], [0, 5, 4], [2, 3, 7], [2, 7, 6],
+            [1, 2, 6], [1, 6, 5], [3, 0, 4], [3, 4, 7],
+        ],
+        dtype=np.int64,
+    )
+    v_lifted = ges._offset_vertices_along_outward_normals(v, f, 0.06)
+    disp_vecs = v_lifted - v
+    assert np.allclose(np.linalg.norm(disp_vecs, axis=1), 0.06, atol=1e-9)
+    assert np.all(np.einsum("ij,ij->i", disp_vecs, v) > 0.0)
+    # Inward-wound cube still offsets outward!
+    v_lifted_rev = ges._offset_vertices_along_outward_normals(v, f[:, ::-1], 0.06)
+    assert np.allclose(v_lifted_rev, v_lifted, atol=1e-9)
+
+    # 3) MultiImplantPanel ghosts opposing model node & restores on _reset_result, coral-red blocked bridge
+    class _OppDisp:
+        def __init__(self) -> None:
+            self.opacity = 1.0
+            self.color = (1.0, 1.0, 1.0)
+
+        def GetOpacity(self) -> float:
+            return self.opacity
+
+        def SetOpacity(self, val: float) -> None:
+            self.opacity = float(val)
+
+        def GetColor(self) -> Tuple[float, float, float]:
+            return self.color
+
+        def SetColor(self, r: float, g: float, b: float) -> None:
+            self.color = (float(r), float(g), float(b))
+
+    opp_disp = _OppDisp()
+    opp_node = NS(GetDisplayNode=lambda: opp_disp, GetScene=lambda: object())
+    mp = object.__new__(mip.MultiImplantPanel)
+    mp.nodes = {"opposing": NS(currentNode=lambda: opp_node)}
+    mp._ghost_opposing_node()
+    assert opp_disp.opacity == pytest.approx(0.16)
+    assert opp_disp.color == pytest.approx((0.74, 0.78, 0.84))
+    mp._restore_opposing_node()
+    assert opp_disp.opacity == pytest.approx(1.0)
+    assert opp_disp.color == pytest.approx((1.0, 1.0, 1.0))
+
+    published_colors: List[Tuple[float, float, float]] = []
+    monkeypatch.setattr(
+        mip,
+        "model_node_from_mesh_lps",
+        lambda _v, _f, *, name, color_rgb, opacity: (
+            published_colors.append(tuple(color_rgb))
+            or NS(SetSaveWithScene=lambda _b: None, SetAttribute=lambda _k, _v2: None, GetScene=lambda: None)
+        ),
+    )
+    monkeypatch.setattr(mip.multi, "describe", lambda _r: "Mô tả cầu ảo")
+    mp.kit = NS(currentData="simulation")
+    mp.catalog = {}
+    mp.report = _FakeWidget()
+    mp.status = _FakeWidget()
+    mp._stop_timer_if_idle = lambda: None
+    mp._sync = lambda: None
+    mp.step = NS(
+        collect=lambda: NS(
+            blocked=True,
+            bridge=NS(vertices_lps=v, faces=f, status="ESTIMATED", requires_doctor_confirmation=True),
+            bridge_qc=None,
+            bridge_qc_error=None,
+            path=NS(compatible=True),
+        )
+    )
+    mp._publish()
+    assert published_colors[-1] == mip._BRIDGE_BLOCKED_COLOR
+    assert "#7f1d1d" in mp.status.styleSheet
+
+
+def test_r6_p1_3_semantic_pills_and_plain_vietnamese() -> None:
+    from ImplantVNLib.ui import guide_export_panel as gep
+    from ImplantVNLib.ui import implant_edit as ie
+    from ImplantVNLib.ui import multi_implant_panel as mip
+    from ImplantVNLib.ui import prosthetic_panel as pp
+    from ImplantVNLib.ui import sinus_panel as sp
+
+    for pass_s, fail_s, unk_s in (
+        (ie._DRAFT_PASS_STYLE, ie._VERDICT_STYLE[ie.FAIL], ie._UNKNOWN_STYLE),
+        (pp._DRAFT_PASS_STYLE, pp._ERR_STYLE, pp._WARN_STYLE),
+        (mip._MI_DRAFT_PASS_STYLE, mip._MI_FAIL_STYLE, mip._MI_UNKNOWN_STYLE),
+        (gep._GUIDE_DRAFT_PASS_STYLE, gep._GUIDE_FAIL_STYLE, gep._GUIDE_UNKNOWN_STYLE),
+        (sp._SINUS_DRAFT_PASS_STYLE, sp._SINUS_FAIL_STYLE, sp._SINUS_UNKNOWN_STYLE),
+    ):
+        assert "#115e59" in pass_s and "#2dd4bf" in pass_s
+        assert "#7f1d1d" in fail_s and "#f87171" in fail_s
+        assert "#78350f" in unk_s and "#f59e0b" in unk_s
+
+    g_txt = gep._humanize_guide_ui_text(
+        "ivn_estimated_no_bsr_formula · bsr_observed · tự động BSR · cữ tham khảo BSR · (CLEAR) · UNVERIFIED"
+    )
+    assert "BSR" not in g_txt and "bsr_observed" not in g_txt and "UNVERIFIED" not in g_txt
+    assert "An toàn" in g_txt and "Chưa kiểm chứng" in g_txt
+    assert "BSR" not in ie._humanize_primary_stability_text("ivn_estimated_no_bsr_formula bsr_observed")
+    assert "BSR" not in pp._localize_prosthetic_qc_text_vi("nguồn bsr_observed")
+    assert "ngưỡng tham khảo kỹ thuật" in pp._localize_prosthetic_qc_text_vi("preset bsr_observed")
+    assert "BSR" not in pp._localize_prosthetic_qc_text_vi("preset bsr_observed")
+    assert "BSR" not in mip._format_clinician_vi_text("nguồn bsr_observed")
+
+
+def test_r6_p2_1_2_3_heights_word_boundary_step3_and_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+    from ImplantVNLib.ui import chairside_panel as cp
+    from ImplantVNLib.ui import guide_export_panel as gep
+    from ImplantVNLib.ui import main_shell as ms
+    from ImplantVNLib.ui import multi_implant_panel as mip
+    from ImplantVNLib.ui import prosthetic_panel as pp
+    from ImplantVNLib.ui import reslice_measure_panel as rmp
+    from ImplantVNLib.logic.workflow_gate import STEPS
+
+    # P2-1: Tighter wrapped label heuristic (no 60-90 px dead bottom space) & autofit QPlainTextEdit
+    sample = "A" * 100
+    h = pp.ProstheticPanel._measure_draft_label_height(NS(width=lambda: 340, font=lambda: None), sample)
+    assert h < 100  # 3 lines * 19 + 16 = 73 px (old heuristic was >= 134 px)
+
+    prof = _FakeWidget()
+    prof.setMaximumHeight = lambda val: setattr(prof, "max_h", val)  # type: ignore[attr-defined]
+    rmp_pan = object.__new__(rmp.ResliceMeasurePanel)
+    rmp_pan.profile = prof
+    rmp_pan._autofit_profile_height("\n".join(f"line {i}" for i in range(12)))
+    assert 200 <= prof.minimumHeight <= 420
+    assert prof.max_h == 420
+
+    rep = _FakeWidget()
+    rep.setMaximumHeight = lambda val: setattr(rep, "max_h", val)  # type: ignore[attr-defined]
+    mip._autofit_report_height(rep, "\n".join(f"row {i}" for i in range(14)))
+    assert 200 <= rep.minimumHeight <= 420
+    assert rep.max_h == 420
+
+    # P2-2: Word-boundary truncation never cuts Vietnamese syllables mid-word
+    for step in STEPS:
+        st = NS(index=step.index, title_vi=step.title_vi, state_label_vi="Bị khóa", provenance_badge="draft_ai")
+        btn_txt, _tip = ms._format_audit_step_button_text(st, available=(step.index == 1))
+        assert len(btn_txt) <= 42
+        if "…" in btn_txt:
+            prefix = btn_txt.split(". ", 1)[1].split("…", 1)[0].replace("&&", "&")
+            assert step.title_vi.startswith(prefix)
+            assert step.title_vi[len(prefix)] == " " or prefix.endswith(" ")
+
+    # Step 3 hides unregistered raw IOS node and restores cleanly when leaving Step 3
+    class _IOSNode:
+        def __init__(self, parent: Any = None) -> None:
+            self._parent = parent
+            self._scene = object()
+            self.disp = NS(
+                vis=True,
+                GetVisibility3D=lambda: self.disp.vis,
+                SetVisibility3D=lambda flag: setattr(self.disp, "vis", bool(flag)),
+            )
+
+        def GetParentTransformNode(self) -> Any:
+            return self._parent
+
+        def GetDisplayNode(self) -> Any:
+            return self.disp
+
+        def GetScene(self) -> Any:
+            return self._scene
+
+    raw_ios = _IOSNode(parent=None)
+    shell = object.__new__(ms.ImplantVNShellView)
+    shell.reg_panel = NS(_model=raw_ios)
+    shell.session = NS(demo_scene=NS(mesh_nodes=[raw_ios]))
+    shell._hide_unregistered_ios_for_step3()
+    assert raw_ios.disp.vis is False
+    shell._restore_unregistered_ios_from_step3()
+    assert raw_ios.disp.vis is True
+
+    # P2-3: GuideExportPanel caches CBCT teeth cloud across repeat _cached_teeth_and_jaw calls
+    g = object.__new__(gep.GuideExportPanel)
+    extract_calls = [0]
+    mask = np.zeros((4, 4, 4), dtype=np.uint8)
+    bundle = NS(pathway="mandible", masks={"lower_teeth": mask}, volume_affine_lps=np.eye(4), seg_meta={"mask_sha256": "abc123"})
+
+    def fake_tej(_b, _p):
+        extract_calls[0] += 1
+        return (np.zeros((5, 3)), "lower")
+
+    monkeypatch.setattr(g, "_teeth_and_jaw", fake_tej)
+    assert g._cached_teeth_and_jaw(bundle, NS(catalog_ref=None))[1] == "lower"
+    assert g._cached_teeth_and_jaw(bundle, NS(catalog_ref=None))[1] == "lower"
+    assert extract_calls[0] == 1
+
+    # ChairsidePanel.open_drill_protocol wraps body in shell._begin_sync_busy / _end_sync_busy
+    busy_events: List[str] = []
+    chair = object.__new__(cp.ChairsidePanel)
+    chair.session = None
+    chair.shell = NS(
+        _loading=False,
+        _closing=False,
+        _begin_sync_busy=lambda _m=None: busy_events.append("begin"),
+        _end_sync_busy=lambda: busy_events.append("end"),
+        _set_status=lambda _m: None,
+    )
+    chair.show_message = lambda _m: None
+    assert chair.open_drill_protocol() is False
+    assert busy_events == ["begin", "end"]

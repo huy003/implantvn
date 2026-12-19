@@ -626,8 +626,8 @@ def test_guide_export_panel_layout_wrapping_none_display_and_escaped_ampersands(
     assert 'combo.noneDisplay = "Chưa chọn (không dùng)"' in src
     assert 'form.addRow(draw)' in src
     assert 'form.addRow("", draw)' not in src
-    assert "directions.addRow(spin)" in src
-    assert "spin.setDecimals(6)" in src
+    assert "target_form.addRow(axis_label, spin)" in src
+    assert "spin.setDecimals(3)" in src
     assert src.count("setRowWrapPolicy(qt.QFormLayout.WrapAllRows)") >= 3
 
     expected_escaped = (

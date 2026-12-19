@@ -810,8 +810,10 @@ class ResliceMeasurePanel:
         self.profile = qt.QPlainTextEdit()
         self.profile.setReadOnly(True)
         self.profile.setPlaceholderText(GRAY_VALUE_LABEL)
-        self.profile.setMinimumHeight(110)
-        self.profile.setMaximumHeight(180)
+        if hasattr(qt, "Qt") and hasattr(qt.Qt, "ScrollBarAsNeeded") and hasattr(self.profile, "setVerticalScrollBarPolicy"):
+            self.profile.setVerticalScrollBarPolicy(qt.Qt.ScrollBarAsNeeded)
+        self.profile.setMinimumHeight(96)
+        self.profile.setMaximumHeight(420)
         layout.addRow(self.profile)
 
         self.gv_profile_summary = qt.QLabel(_EMPTY_CONCENTRIC_SUMMARY_VI)
@@ -1247,6 +1249,7 @@ class ResliceMeasurePanel:
             key = None
         if key != self._profile_key:
             self.profile.clear()
+            self._autofit_profile_height("")
             self._clear_concentric_profile()
             self._profile_key = key
         self._sync_mpr()
@@ -1462,6 +1465,34 @@ class ResliceMeasurePanel:
             return
         self._drop_rulers_internal()
 
+    def _autofit_profile_height(self, text: str) -> None:
+        profile = getattr(self, "profile", None)
+        if profile is None:
+            return
+        clean = str(text or "")
+        doc_lines = 0
+        if clean:
+            for para in clean.splitlines():
+                doc_lines += max(1, (len(para) + 41) // 42)
+        else:
+            doc_lines = 3
+        doc_fn = getattr(profile, "document", None)
+        if callable(doc_fn):
+            try:
+                doc = doc_fn()
+                bc = doc.blockCount() if doc is not None and callable(getattr(doc, "blockCount", None)) else 0
+                if bc > 0 and clean:
+                    doc_lines = max(doc_lines, int(bc))
+            except (AttributeError, RuntimeError, TypeError, ValueError):
+                pass
+        target_h = min(420, max(96, doc_lines * 18 + 20))
+        if hasattr(profile, "setMinimumHeight") and callable(profile.setMinimumHeight):
+            profile.setMinimumHeight(target_h)
+        if hasattr(profile, "setMaximumHeight") and callable(profile.setMaximumHeight):
+            profile.setMaximumHeight(420)
+        if hasattr(profile, "updateGeometry") and callable(profile.updateGeometry):
+            profile.updateGeometry()
+
     def _clear_concentric_profile(self, message: str = "") -> None:
         self._last_concentric_profile = None
         table = getattr(self, "gv_profile_table", None)
@@ -1516,9 +1547,9 @@ class ResliceMeasurePanel:
             for depth, center, ring in zip(report.depths_mm, report.axis_gv, report.ring_mean_gv):
                 lines.append(f"{depth:.2f} | {center:g} | {ring:g}")
             lines[-1] += "  (chóp)"
-            self.profile.setPlainText("\n".join(lines))
-            if hasattr(self.profile, "setMinimumHeight") and callable(self.profile.setMinimumHeight):
-                self.profile.setMinimumHeight(110)
+            joined_profile = "\n".join(lines)
+            self.profile.setPlainText(joined_profile)
+            self._autofit_profile_height(joined_profile)
             if hasattr(self.profile, "updateGeometry") and callable(self.profile.updateGeometry):
                 self.profile.updateGeometry()
         except ResliceMeasureError as exc:
@@ -1526,11 +1557,14 @@ class ResliceMeasurePanel:
             if self._profile_key is None:
                 message += ". Đặt trục implant ở Bước 7 rồi quay lại lấy mẫu."
             self.profile.setPlainText(message)
+            self._autofit_profile_height(message)
             self._clear_concentric_profile(f"{UNCALIBRATED_GV_UNIT} · {message}")
             self._reveal_profile_readout()
             return
         except (*_GEOMETRY_ERRORS, BoneQualityError) as exc:
-            self.profile.setPlainText(str(exc))
+            exc_msg = str(exc)
+            self.profile.setPlainText(exc_msg)
+            self._autofit_profile_height(exc_msg)
             self._clear_concentric_profile(f"{UNCALIBRATED_GV_UNIT} · {exc}")
             self._reveal_profile_readout()
             return

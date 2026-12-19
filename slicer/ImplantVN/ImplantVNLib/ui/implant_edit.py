@@ -51,9 +51,10 @@ from ..logic.primary_stability_loading_step import (
 
 _VERDICT_STYLE = {
     PASS: "background-color: #166534; color: #ffffff; font-weight: bold; padding: 6px 8px; margin-top: 2px; margin-bottom: 2px;",
-    FAIL: "background-color: #b91c1c; color: #ffffff; font-weight: bold; padding: 6px 8px; margin-top: 2px; margin-bottom: 2px;",
+    FAIL: "background-color: #7f1d1d; color: #fef2f2; border-left: 4px solid #f87171; padding: 6px 8px; border-radius: 3px; font-weight: 600;",
 }
-_UNKNOWN_STYLE = "background-color: #92400e; color: #ffffff; font-weight: bold; padding: 6px 8px; margin-top: 2px; margin-bottom: 2px;"
+_DRAFT_PASS_STYLE = "background-color: #115e59; color: #f0fdfa; border-left: 4px solid #2dd4bf; padding: 6px 8px; border-radius: 3px; font-weight: 600;"
+_UNKNOWN_STYLE = "background-color: #78350f; color: #fffbeb; border-left: 4px solid #f59e0b; padding: 6px 8px; border-radius: 3px; font-weight: 600;"
 
 
 def _qt_int_prop(obj: Any, name: str, default: int = 0) -> int:
@@ -254,8 +255,8 @@ def _humanize_primary_stability_text(text: str) -> str:
         str(text or "")
         .replace(" (single_unsplinted)", "")
         .replace("single_unsplinted", "một trụ đơn lẻ không nẹp")
-        .replace("ivn_estimated_no_bsr_formula", "ước tính nội bộ (chưa có công thức BSR)")
-        .replace("bsr_observed", "tham số quan sát từ BSR")
+        .replace("ivn_estimated_no_bsr_formula", "ngưỡng ước tính nội bộ")
+        .replace("bsr_observed", "ngưỡng tham khảo kỹ thuật")
     )
 
 
@@ -1069,15 +1070,18 @@ class ImplantEditPanel:
         if hasattr(label, "setStyleSheet"):
             if not clean:
                 label.setStyleSheet("")
+            elif status == FAIL:
+                label.setStyleSheet(_VERDICT_STYLE[FAIL])
+            elif status == PASS:
+                label.setStyleSheet(_DRAFT_PASS_STYLE)
             else:
-                style = _VERDICT_STYLE[FAIL] if status == FAIL else _UNKNOWN_STYLE
-                label.setStyleSheet(style)
+                label.setStyleSheet(_UNKNOWN_STYLE)
         if hasattr(label, "setMinimumHeight") and callable(label.setMinimumHeight):
             if clean.strip():
                 est_lines = 0
                 for para in clean.splitlines() or [""]:
-                    est_lines += max(1, (len(para) + 35) // 36)
-                label.setMinimumHeight(max(48, est_lines * 22 + 16))
+                    est_lines += max(1, (len(para) + 43) // 44)
+                label.setMinimumHeight(max(36, est_lines * 19 + 14))
             else:
                 label.setMinimumHeight(0)
         if hasattr(label, "updateGeometry") and callable(label.updateGeometry):
@@ -1262,7 +1266,8 @@ class ImplantEditPanel:
             panel.invalidate()
         try:
             self._shell_refresh()
-            self.refresh()
+            if not getattr(self.session, "_shell_refreshing", False):
+                self.refresh()
         except (GuidePipelineError, WorkflowGateError) as exc:
             self._set_info(self._format_blocked_status(exc))
 
@@ -1389,7 +1394,7 @@ class ImplantEditPanel:
             source = "[MỐC L8] " if real else "[ĐỀ XUẤT AI] "
             self.verdict_label.setText(("[ĐÃ CHỈNH TAY] " if editor.is_edited else source) + "KẾT LUẬN: " + rep.verdict_vi)
             estimated = rep.verdict == PASS and (real or self.session.demo_mode)
-            self.verdict_label.setStyleSheet(_UNKNOWN_STYLE if estimated else _VERDICT_STYLE.get(rep.verdict, _UNKNOWN_STYLE))
+            self.verdict_label.setStyleSheet(_DRAFT_PASS_STYLE if estimated else _VERDICT_STYLE.get(rep.verdict, _UNKNOWN_STYLE))
             self.report_text.setPlainText("\n".join(rep.lines_vi()))
             if hasattr(self.report_text, "setVisible"):
                 self.report_text.setVisible(True)

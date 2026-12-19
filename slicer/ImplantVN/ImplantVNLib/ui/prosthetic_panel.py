@@ -57,9 +57,23 @@ _BUSY_TIBASE_TEXT = "Đang tính... tạo mão trên Ti-base và kiểm QC trụ
 _BUSY_COLLISION_TEXT = "Đang tính... kiểm & giải va chạm mão đơn."
 _STALE_INPUTS_TEXT = "Đầu vào đã thay đổi — vui lòng chạy lại."
 
-_ERR_STYLE = "background-color: #b91c1c; color: #ffffff; font-weight: bold; padding: 4px;"
-_WARN_STYLE = "background-color: #92400e; color: #ffffff; font-weight: bold; padding: 4px;"
+_ERR_STYLE = "background-color: #7f1d1d; color: #fef2f2; border-left: 4px solid #f87171; padding: 6px 8px; border-radius: 3px; font-weight: 600;"
+_WARN_STYLE = "background-color: #78350f; color: #fffbeb; border-left: 4px solid #f59e0b; padding: 6px 8px; border-radius: 3px; font-weight: 600;"
+_DRAFT_PASS_STYLE = "background-color: #115e59; color: #f0fdfa; border-left: 4px solid #2dd4bf; padding: 6px 8px; border-radius: 3px; font-weight: 600;"
 _OK_STYLE = "background-color: #1e3a8a; color: #ffffff; padding: 4px;"
+
+
+def _semantic_qc_pill_style(status_or_text: str) -> str:
+    s = str(status_or_text or "").upper()
+    if not s.strip():
+        return ""
+    if "FAIL" in s or "BLOCKED" in s or "KHÔNG ĐẠT" in s or "LỖI" in s:
+        return _ERR_STYLE
+    if "UNKNOWN" in s or "QC_UNAVAILABLE" in s or "WARNING" in s or "CẢNH BÁO" in s:
+        return _WARN_STYLE
+    if "PASS" in s or "ĐẠT" in s:
+        return _DRAFT_PASS_STYLE
+    return _WARN_STYLE
 _COLOR_MARGIN = (1.0, 0.2, 0.2)
 _COLOR_BOTTOM = (0.2, 0.7, 1.0)
 _COLOR_CROWN = (0.95, 0.9, 0.4)
@@ -81,9 +95,9 @@ _PROSTHETIC_QC_TOKEN_VI: tuple = (
     ("OFF_AXIS_LOAD_ANGLE_EXCEEDED", "góc lực lệch trục vượt ngưỡng"),
     ("BENDING_LEVER_INDEX_EXCEEDED", "chỉ số đòn bẩy uốn vượt ngưỡng"),
     ("CLINICAL_CI_RATIO_EXCEEDED", "tỷ lệ mão-implant lâm sàng vượt ngưỡng"),
-    ("preset bsr_observed", "thông số tham khảo BSR"),
+    ("preset bsr_observed", "ngưỡng tham khảo kỹ thuật"),
     ("ivn_estimated_no_bsr_formula", "ước lượng nội bộ ImplantVN"),
-    ("bsr_observed", "tham khảo BSR"),
+    ("bsr_observed", "tham khảo kỹ thuật"),
     ("sdf/flying_edges", "tạo khối trường khoảng cách (SDF)"),
     ("flying_edges", "lưới đẳng trị"),
     ("vtk_loop", "cắt lưới Loop"),
@@ -483,15 +497,15 @@ class ProstheticPanel:
         grid.addWidget(qt.QLabel("Khe xi măng (bắt buộc, > 0)"), 5, 0)
         grid.addWidget(self.cement_spin, 5, 1)
         self.min_thk_spin = self._spin(0.05, 2.5, 0.005, 0.5, 3)
-        grid.addWidget(qt.QLabel("Min thickness (BSR quan sát 0.5; miền 0.05–2.5)"), 6, 0)
+        grid.addWidget(qt.QLabel("Min thickness (tham khảo kỹ thuật 0.5; miền 0.05–2.5)"), 6, 0)
         grid.addWidget(self.min_thk_spin, 6, 1)
-        self.channel_check = qt.QCheckBox("Tạo kênh vít (mặc định bật theo BSR)")
+        self.channel_check = qt.QCheckBox("Tạo kênh vít (mặc định bật theo chuẩn)")
         self.channel_check.setChecked(True)
         grid.addWidget(self.channel_check, 7, 0)
         self.channel_d_spin = self._spin(0.0, 10.0, 0.1, 0.0, 2)
         grid.addWidget(qt.QLabel("Đường kính kênh vít D (bắt buộc khi bật)"), 8, 0)
         grid.addWidget(self.channel_d_spin, 8, 1)
-        self.emergence_check = qt.QCheckBox("Vát thoát cổ 45° Ti-base (BSR CAD!0x1802582e0)")
+        self.emergence_check = qt.QCheckBox("Vát thoát cổ 45° Ti-base (tự động)")
         self.emergence_check.setChecked(False)
         grid.addWidget(self.emergence_check, 9, 0, 1, 2)
         self.reach_combo = qt.QComboBox()
@@ -574,7 +588,7 @@ class ProstheticPanel:
             w_int = int(w_val) if w_val is not None and not isinstance(w_val, bool) else 0
         except (RuntimeError, TypeError, ValueError):
             w_int = 0
-        avail_w = min(195, max(155, w_int - 16)) if w_int > 20 else 185
+        avail_w = min(310, max(210, w_int - 16)) if w_int > 20 else 280
         fm_h = 0
         fm_cls = getattr(qt, "QFontMetrics", None)
         qt_ns = getattr(qt, "Qt", None)
@@ -591,7 +605,7 @@ class ProstheticPanel:
                     h_val = raw_h() if callable(raw_h) else raw_h
                     h_int = int(h_val) if h_val is not None and not isinstance(h_val, bool) else 0
                     if h_int > 0:
-                        fm_h = h_int + 28
+                        fm_h = h_int + 16
             except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
                 _LOGGER.debug("ProstheticPanel: QFontMetrics height fallback (%s)", type(exc).__name__)
         hfw_h = 0
@@ -601,13 +615,13 @@ class ProstheticPanel:
                 raw_hfw = hfw_fn(int(avail_w))
                 hfw_int = int(raw_hfw) if raw_hfw is not None and not isinstance(raw_hfw, bool) else 0
                 if hfw_int > 0:
-                    hfw_h = hfw_int + 20
+                    hfw_h = hfw_int + 14
             except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
                 _LOGGER.debug("ProstheticPanel: heightForWidth fallback (%s)", type(exc).__name__)
-        fallback_h = sum(max(1, (len(p) + 21) // 22) for p in (clean.splitlines() or [""])) * 22 + 24
-        return max(28, fm_h, hfw_h, fallback_h)
+        fallback_h = sum(max(1, (len(p) + 33) // 34) for p in (clean.splitlines() or [""])) * 19 + 16
+        return max(26, fm_h, hfw_h, fallback_h)
 
-    def _set_draft_label_text(self, label: Any, text: str) -> None:
+    def _set_draft_label_text(self, label: Any, text: str, *, style: Optional[str] = None) -> None:
         if label is None:
             return
         clean = str(text or "")
@@ -616,6 +630,11 @@ class ProstheticPanel:
         elif hasattr(label, "clear") and callable(label.clear) and not clean:
             label.clear()
         self._configure_draft_label(label)
+        if hasattr(label, "setStyleSheet") and callable(label.setStyleSheet):
+            if not clean.strip():
+                label.setStyleSheet("")
+            elif style is not None:
+                label.setStyleSheet(style)
         if hasattr(label, "setMinimumHeight") and callable(label.setMinimumHeight):
             if clean.strip():
                 label.setMinimumHeight(self._measure_draft_label_height(label, clean))
@@ -749,6 +768,45 @@ class ProstheticPanel:
         self._watch_ios()
         return mesh_from_model_node(model)
 
+    def _hide_ios_3d_for_print(self) -> None:
+        """Hide only the base registered IOS 3D surface while keeping 2D MPR slice contour ON."""
+        if getattr(self, "_ios_3d_hidden_by_print", None) is not None:
+            return
+        provider = getattr(self, "_ios_provider", None)
+        model = provider() if callable(provider) else None
+        if model is None:
+            return
+        get_disp = getattr(model, "GetDisplayNode", None)
+        disp = get_disp() if callable(get_disp) else None
+        if disp is None or not callable(getattr(disp, "SetVisibility3D", None)):
+            return
+        prev_vis = True
+        get_vis = getattr(disp, "GetVisibility3D", None)
+        if callable(get_vis):
+            try:
+                prev_vis = bool(get_vis())
+            except Exception:  # noqa: BLE001
+                prev_vis = True
+        if prev_vis:
+            disp.SetVisibility3D(False)
+            self._ios_3d_hidden_by_print = (model, prev_vis)
+
+    def _restore_ios_3d_for_print(self) -> None:
+        saved = getattr(self, "_ios_3d_hidden_by_print", None)
+        self._ios_3d_hidden_by_print = None
+        if saved is None:
+            return
+        model, prev_vis = saved
+        if model is None:
+            return
+        get_scene = getattr(model, "GetScene", None)
+        if callable(get_scene) and get_scene() is None:
+            return
+        get_disp = getattr(model, "GetDisplayNode", None)
+        disp = get_disp() if callable(get_disp) else None
+        if disp is not None and callable(getattr(disp, "SetVisibility3D", None)):
+            disp.SetVisibility3D(bool(prev_vis))
+
     def _publish_draft(self, key, v, f, color):
         from ivn.frames import lps_to_ras_points
         from vtkmodules.util.numpy_support import numpy_to_vtk
@@ -765,6 +823,8 @@ class ProstheticPanel:
             display = node.GetDisplayNode()
             if display is not None:
                 display.SetSaveWithScene(False)
+            if str(key).lower() in ("print", "printmodel"):
+                self._hide_ios_3d_for_print()
         except Exception:
             self._remove_draft(key)
             raise
@@ -1013,6 +1073,7 @@ class ProstheticPanel:
                 f"{result.mesial_contact.min_signed_distance_mm:.3f} / "
                 f"{result.distal_contact.min_signed_distance_mm:.3f} / "
                 f"{result.occlusal_contact.min_signed_distance_mm:.3f} mm.",
+                style=_DRAFT_PASS_STYLE,
             )
         if ci_bundle is not None and ci_error is None:
             ci_txt = format_crown_implant_ratio_qc_status(ci_bundle)
@@ -1036,12 +1097,13 @@ class ProstheticPanel:
             except Exception:  # noqa: BLE001 - MRML metadata failure must not abort Step 6 draft or lose QC state
                 _LOGGER.debug("ProstheticPanel._publish_collision: SetAttribute skipped")
         if self.ci_ratio_label is not None:
-            self._set_draft_label_text(self.ci_ratio_label, _localize_prosthetic_qc_text_vi(ci_txt))
+            ci_style = _DRAFT_PASS_STYLE if ci_status == "PASS" else (_ERR_STYLE if ci_status == "FAIL" else _WARN_STYLE)
+            self._set_draft_label_text(self.ci_ratio_label, _localize_prosthetic_qc_text_vi(ci_txt), style=ci_style)
         if ci_status == "PASS":
             ci_src_vi = _localize_prosthetic_qc_text_vi(str(ci_src))
             self._show(
                 f"Mão minh họa · QC C-I PASS · nguồn {ci_src_vi} · ESTIMATED · không đánh giá khớp cắn thật, cần bác sĩ xác nhận.",
-                _WARN_STYLE,
+                _DRAFT_PASS_STYLE,
             )
         else:
             self._show(
@@ -1170,13 +1232,20 @@ class ProstheticPanel:
             f"nguồn {preset_source} · cần bác sĩ xác nhận={bool(model.requires_doctor_confirmation)}."
         )
         if self.print_label is not None:
+            topo_txt = (
+                f"lưới kín hợp lệ (Euler {t.euler_characteristic})"
+                if t.euler_characteristic == 2
+                else f"Euler {t.euler_characteristic}"
+            )
+            print_style = _DRAFT_PASS_STYLE if qc_status == "PASS" else (_ERR_STYLE if qc_status == "FAIL" else _WARN_STYLE)
             self._set_draft_label_text(
                 self.print_label,
-                f"ESTIMATED · Euler {t.euler_characteristic} · {t.n_components} mảnh · "
+                f"ESTIMATED · {topo_txt} · {t.n_components} mảnh · "
                 f"{model.self_intersections} tự giao · {t.surface_area:.1f} mm² · {t.signed_volume:.1f} mm³. "
                 f"Thành yêu cầu {model.wall_mm:.2f} mm, nhỏ nhất lấy mẫu {model.min_wall_mm:.3f} mm. "
                 f"Lỗ thoát Ø{2*model.drain_radius_mm:.2f} mm. Đã bỏ {model.removed_scan_faces} mặt IOS, "
                 "chiếu mặt nhai và lấp vùng lẹm. Chỉ xem nháp." + qc_summary,
+                style=print_style,
             )
         preset_src_vi = _localize_prosthetic_qc_text_vi(str(preset_source))
         qc_detail_vi = _localize_prosthetic_qc_text_vi(qc_detail)
@@ -1199,6 +1268,8 @@ class ProstheticPanel:
             scene.RemoveNode(node)
             if display is not None and display.GetScene() is not None:
                 scene.RemoveNode(display)
+        if str(key).lower() in ("print", "printmodel"):
+            self._restore_ios_3d_for_print()
 
     def _drop_crown(self, *_args):
         self._invalidate_collision_job()
@@ -1221,6 +1292,7 @@ class ProstheticPanel:
             self._print_future.cancel()
             self._print_future = None
         self._remove_draft("PrintModel")
+        self._restore_ios_3d_for_print()
         self.last_print = None
 
     def _drop_custom_abutment_qc(self, *_args) -> None:
@@ -1230,6 +1302,8 @@ class ProstheticPanel:
         self.custom_abutment_qc_error = None
         if self.custom_abutment_qc_label is not None:
             self.custom_abutment_qc_label.clear()
+            if hasattr(self.custom_abutment_qc_label, "setStyleSheet"):
+                self.custom_abutment_qc_label.setStyleSheet("")
 
     def _registered_ios_gingival_mesh(self) -> Optional[tuple]:
         from ..logic.guide_export_step import mesh_from_model_node
@@ -1723,6 +1797,9 @@ class ProstheticPanel:
                 _LOGGER.debug("ProstheticPanel._publish_tibase: SetAttribute skipped")
         if self.custom_abutment_qc_label is not None:
             self.custom_abutment_qc_label.setText(_localize_prosthetic_qc_text_vi(abt_txt))
+            if hasattr(self.custom_abutment_qc_label, "setStyleSheet"):
+                abt_style = _DRAFT_PASS_STYLE if abt_status == "PASS" else (_ERR_STYLE if abt_status == "FAIL" else _WARN_STYLE)
+                self.custom_abutment_qc_label.setStyleSheet(abt_style)
         qc_note = f" QC trụ Ti-base: {abt_status}."
         if res.warnings:
             self._show("Đã tạo mão trên Ti-base (nháp). CÓ CẢNH BÁO — xem bên dưới." + qc_note, _WARN_STYLE)
@@ -1872,6 +1949,7 @@ class ProstheticPanel:
         self._invalidate_collision_job()
         self._drop_crown()
         self._drop_print()
+        self._restore_ios_3d_for_print()
         self._drop_custom_abutment_qc()
         self._drop_margin_preview(remove_owned_control=True)
         if self._fast_worker is not None:

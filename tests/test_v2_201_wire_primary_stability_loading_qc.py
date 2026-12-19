@@ -931,7 +931,8 @@ def test_panel_evaluate_preop_pass_comma_fail_invalid_and_spoofed_review_graph(m
     assert panel.last_primary_stability_qc.min_torque_ncm == pytest.approx(38.5)
     assert panel.last_primary_stability_qc.min_isq == pytest.approx(74.5)
     assert "PASS" in panel.primary_stability_label.text
-    assert panel.primary_stability_label.style == edit_ui_mod._UNKNOWN_STYLE
+    assert panel.primary_stability_label.style == edit_ui_mod._DRAFT_PASS_STYLE
+    assert panel.primary_stability_label.style != edit_ui_mod._UNKNOWN_STYLE
     assert panel.primary_stability_label.style != edit_ui_mod._VERDICT_STYLE[edit_ui_mod.PASS]
 
     # 3) Invalid non-empty input -> UNKNOWN (INPUT_INVALID), NEVER coerced to None! (201-2)

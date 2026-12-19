@@ -986,6 +986,19 @@ class ChairsidePanel:
 
     def open_drill_protocol(self) -> bool:
         """1-click Bảng khoan entry point: open/focus Step 7 drill protocol safely."""
+        shell = self.shell
+        begin_busy = getattr(shell, "_begin_sync_busy", None)
+        end_busy = getattr(shell, "_end_sync_busy", None)
+        if callable(begin_busy):
+            begin_busy("Đang mở bảng khoan & trình tự mũi khoan…")
+        try:
+            return self._open_drill_protocol_impl()
+        finally:
+            if callable(end_busy):
+                end_busy()
+
+    def _open_drill_protocol_impl(self) -> bool:
+        """Inner body of open_drill_protocol guarded by refcounted sync busy feedback."""
         s, shell = self.session, self.shell
         if getattr(shell, "_loading", False) or getattr(shell, "_closing", False):
             return False
@@ -1005,7 +1018,8 @@ class ChairsidePanel:
         adv_checked = getattr(advanced, "checked", False)
         is_advanced = bool(adv_checked() if callable(adv_checked) else adv_checked)
         if is_advanced:
-            shell._on_select_step(7)
+            if s.current_step != 7:
+                shell._on_select_step(7)
             if s.current_step != 7:
                 return False
         else:

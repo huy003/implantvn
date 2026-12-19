@@ -368,7 +368,7 @@ _TOKEN_VI_MAP: Tuple[Tuple[str, str], ...] = (
     ("SECTION_MODULUS_BELOW_MIN", "mô-men kháng uốn cầu nối dưới ngưỡng"),
     ("PONTIC_SOFT_TISSUE_OVERCOMPRESSION", "nhịp cầu đè nướu quá mức"),
     ("ivn_estimated_no_bsr_formula", "ước lượng ImplantVN"),
-    ("bsr_observed", "tham khảo BSR"),
+    ("bsr_observed", "tham khảo kỹ thuật"),
     ("bone_level", "ngang xương"),
     ("tissue_level", "ngang nướu"),
     ("draft_ai", "bản nháp chưa duyệt"),
@@ -409,6 +409,68 @@ def _replace_prefixed_violation(match: Any, prefix_vi: str) -> str:
     code = match.group(2)
     desc = _BRIDGE_TIBASE_VIOLATION_VI.get(code, code)
     return f"{prefix_vi} {item_id}: {desc}"
+
+
+_MI_DRAFT_PASS_STYLE = "background-color: #115e59; color: #f0fdfa; border-left: 4px solid #2dd4bf; padding: 6px 8px; border-radius: 3px; font-weight: 600;"
+_MI_FAIL_STYLE = "background-color: #7f1d1d; color: #fef2f2; border-left: 4px solid #f87171; padding: 6px 8px; border-radius: 3px; font-weight: 600;"
+_MI_UNKNOWN_STYLE = "background-color: #78350f; color: #fffbeb; border-left: 4px solid #f59e0b; padding: 6px 8px; border-radius: 3px; font-weight: 600;"
+_OPPOSING_GHOST_OPACITY = 0.16
+_OPPOSING_GHOST_COLOR = (0.74, 0.78, 0.84)
+_BRIDGE_BLOCKED_COLOR = (0.92, 0.34, 0.28)
+_BRIDGE_OK_COLOR = (1.0, 0.83, 0.48)
+
+
+def _mi_qc_pill_style(status_or_text: str) -> str:
+    s = str(status_or_text or "").upper()
+    if not s.strip():
+        return ""
+    if "FAIL" in s or "BLOCKED" in s or "KHÔNG ĐẠT" in s or "CHẶN" in s:
+        return _MI_FAIL_STYLE
+    if "UNKNOWN" in s or "QC_UNAVAILABLE" in s or "CHƯA" in s:
+        return _MI_UNKNOWN_STYLE
+    if "PASS" in s or "ĐẠT" in s:
+        return _MI_DRAFT_PASS_STYLE
+    return _MI_UNKNOWN_STYLE
+
+
+def _apply_mi_pill_style(label: Any, text: str, *, explicit_status: Optional[str] = None) -> None:
+    if label is None or not callable(getattr(label, "setStyleSheet", None)):
+        return
+    clean = str(text or "").strip()
+    if not clean:
+        label.setStyleSheet("")
+        return
+    if clean == _BUSY_TEXT_VI or clean.startswith("Đang "):
+        label.setStyleSheet(_MI_UNKNOWN_STYLE)
+        return
+    label.setStyleSheet(_mi_qc_pill_style(explicit_status if explicit_status is not None else clean))
+
+
+def _autofit_report_height(report_widget: Any, text: str) -> None:
+    if report_widget is None:
+        return
+    clean = str(text or "")
+    if not clean.strip():
+        if hasattr(report_widget, "setMinimumHeight") and callable(report_widget.setMinimumHeight):
+            report_widget.setMinimumHeight(72)
+        return
+    doc_lines = sum(max(1, (len(p) + 41) // 42) for p in clean.splitlines())
+    doc_fn = getattr(report_widget, "document", None)
+    if callable(doc_fn):
+        try:
+            doc = doc_fn()
+            bc = doc.blockCount() if doc is not None and callable(getattr(doc, "blockCount", None)) else 0
+            if bc > 0:
+                doc_lines = max(doc_lines, int(bc))
+        except (AttributeError, RuntimeError, TypeError, ValueError):
+            pass
+    target_h = min(420, max(72, doc_lines * 18 + 20))
+    if hasattr(report_widget, "setMinimumHeight") and callable(report_widget.setMinimumHeight):
+        report_widget.setMinimumHeight(target_h)
+    if hasattr(report_widget, "setMaximumHeight") and callable(report_widget.setMaximumHeight):
+        report_widget.setMaximumHeight(420)
+    if hasattr(report_widget, "updateGeometry") and callable(report_widget.updateGeometry):
+        report_widget.updateGeometry()
 
 
 def _format_clinician_vi_text(text: str) -> str:
@@ -756,8 +818,13 @@ class MultiImplantPanel:
                 form.addRow(label, field)
                 self.fields[key] = field
 
-        note(layout, "Nháp ESTIMATED · CBCT_LPS (mm) · Không dùng điều trị. "
-             f"Hỗ trợ tối đa {MAX_MULTI_SITES} trụ. Danh sách trụ được giữ lại khi chuyển bước trong cùng ca.")
+        coord_note = note(
+            layout,
+            "Nháp ESTIMATED · tọa độ 3D (mm) · Không dùng điều trị. "
+            f"Hỗ trợ tối đa {MAX_MULTI_SITES} trụ. Danh sách trụ được giữ lại khi chuyển bước trong cùng ca.",
+        )
+        if coord_note is not None and callable(getattr(coord_note, "setToolTip", None)):
+            coord_note.setToolTip("Hệ tọa độ chuẩn CBCT_LPS (mm)")
         self.kit = combo(layout)
         self.kit.addItem("Chọn kit…", "")
         self.kit.addItem("Catalog tại máy", "local")
@@ -859,7 +926,10 @@ class MultiImplantPanel:
         self.papilla_label = note(layout, "")
         self.report = qt.QPlainTextEdit()
         self.report.setReadOnly(True)
-        self.report.setMaximumHeight(180)
+        if hasattr(qt, "Qt") and hasattr(qt.Qt, "ScrollBarAsNeeded") and hasattr(self.report, "setVerticalScrollBarPolicy"):
+            self.report.setVerticalScrollBarPolicy(qt.Qt.ScrollBarAsNeeded)
+        self.report.setMinimumHeight(72)
+        self.report.setMaximumHeight(420)
         layout.addWidget(self.report)
 
         self._prefill_limits_from_preset()
@@ -1648,6 +1718,7 @@ class MultiImplantPanel:
         self._allonx_raw_bundles = {}
         if getattr(self, "allonx_label", None) is not None:
             self.allonx_label.setText("")
+            _apply_mi_pill_style(self.allonx_label, "")
 
     def _stop_timer_if_idle(self):
         step_future = getattr(getattr(self, "step", None), "future", None)
@@ -1679,7 +1750,9 @@ class MultiImplantPanel:
             if cur is None:
                 cur = ""
             if pap_text not in cur:
-                report.setPlainText((cur + "\n" + pap_text) if cur else pap_text)
+                new_txt = (cur + "\n" + pap_text) if cur else pap_text
+                report.setPlainText(new_txt)
+                _autofit_report_height(report, new_txt)
         preview_node = getattr(self, "preview_node", None)
         if preview_node is not None:
             try:
@@ -1721,6 +1794,7 @@ class MultiImplantPanel:
         badge, detail = self._format_allonx_summary(raw_results)
         if getattr(self, "allonx_label", None) is not None:
             self.allonx_label.setText(badge)
+            _apply_mi_pill_style(self.allonx_label, badge)
         report = getattr(self, "report", None)
         if report is not None and detail:
             to_plain = getattr(report, "toPlainText", None)
@@ -1728,7 +1802,9 @@ class MultiImplantPanel:
             if cur is None:
                 cur = ""
             if detail not in cur:
-                report.setPlainText((cur + "\n" + detail) if cur else detail)
+                new_txt = (cur + "\n" + detail) if cur else detail
+                report.setPlainText(new_txt)
+                _autofit_report_height(report, new_txt)
 
     def _cancel_papilla(self):
         cancel_ev = getattr(self, "_papilla_cancel", None)
@@ -1744,6 +1820,7 @@ class MultiImplantPanel:
         self.papilla_qc_error = None
         if getattr(self, "papilla_label", None) is not None:
             self.papilla_label.setText("")
+            _apply_mi_pill_style(self.papilla_label, "")
 
     def _finish(self):
         if not self.active() or self.primary_pose != self.editor.current_pose:
@@ -1818,6 +1895,68 @@ class MultiImplantPanel:
         if hasattr(self, "editors") and hasattr(self, "add_button"):
             self._sync()
 
+    def _set_report_text(self, text: str) -> None:
+        report = getattr(self, "report", None)
+        if report is None:
+            return
+        report.setPlainText(text)
+        _autofit_report_height(report, text)
+
+    def _ghost_opposing_node(self) -> None:
+        """Render the bound opposing arch model subtly as a translucent ghost during bridge preview."""
+        nodes = getattr(self, "nodes", None)
+        opp_box = nodes.get("opposing") if isinstance(nodes, dict) else None
+        opp_node = opp_box.currentNode() if opp_box is not None and callable(getattr(opp_box, "currentNode", None)) else None
+        if opp_node is None:
+            return
+        saved = getattr(self, "_ghosted_opposing", None)
+        if saved is not None and saved[0] is opp_node:
+            return
+        self._restore_opposing_node()
+        get_disp = getattr(opp_node, "GetDisplayNode", None)
+        disp = get_disp() if callable(get_disp) else None
+        if disp is None:
+            return
+        prev_opacity = None
+        if callable(getattr(disp, "GetOpacity", None)):
+            try:
+                prev_opacity = float(disp.GetOpacity())
+            except (TypeError, ValueError):
+                prev_opacity = None
+        prev_color = None
+        if callable(getattr(disp, "GetColor", None)):
+            try:
+                c = disp.GetColor()
+                if c is not None and len(c) == 3:
+                    prev_color = (float(c[0]), float(c[1]), float(c[2]))
+            except (TypeError, ValueError):
+                prev_color = None
+        if callable(getattr(disp, "SetOpacity", None)):
+            disp.SetOpacity(_OPPOSING_GHOST_OPACITY)
+        if callable(getattr(disp, "SetColor", None)):
+            disp.SetColor(*_OPPOSING_GHOST_COLOR)
+        self._ghosted_opposing = (opp_node, prev_opacity, prev_color)
+
+    def _restore_opposing_node(self) -> None:
+        saved = getattr(self, "_ghosted_opposing", None)
+        self._ghosted_opposing = None
+        if saved is None:
+            return
+        opp_node, prev_opacity, prev_color = saved
+        if opp_node is None:
+            return
+        get_scene = getattr(opp_node, "GetScene", None)
+        if callable(get_scene) and get_scene() is None:
+            return
+        get_disp = getattr(opp_node, "GetDisplayNode", None)
+        disp = get_disp() if callable(get_disp) else None
+        if disp is None:
+            return
+        if prev_opacity is not None and callable(getattr(disp, "SetOpacity", None)):
+            disp.SetOpacity(prev_opacity)
+        if prev_color is not None and callable(getattr(disp, "SetColor", None)):
+            disp.SetColor(*prev_color)
+
     def _publish_papilla(self):
         """Collect decoupled papilla QC result on UI thread; safe no-op on bare instances."""
         pf = getattr(self, "_papilla_future", None)
@@ -1856,6 +1995,7 @@ class MultiImplantPanel:
         self._papilla_prev_label_text = None
         if getattr(self, "papilla_label", None) is not None:
             self.papilla_label.setText(pap_text)
+            _apply_mi_pill_style(self.papilla_label, pap_text)
         if getattr(getattr(self, "step", None), "result", None) is not None:
             self._apply_papilla_to_report_and_preview()
         self._stop_timer_if_idle()
@@ -1890,8 +2030,10 @@ class MultiImplantPanel:
         if bridge is not None:
             if not result.path.compatible or bridge.status != "ESTIMATED" or not bridge.requires_doctor_confirmation:
                 raise ValueError("Cầu thiếu nhãn nghiên cứu hoặc hướng lắp không hợp lệ")
+            is_blocked_or_fail = bool(result.blocked) or qc_status in ("FAIL", "BLOCKED")
+            bridge_color = _BRIDGE_BLOCKED_COLOR if is_blocked_or_fail else _BRIDGE_OK_COLOR
             self.preview_node = model_node_from_mesh_lps(
-                bridge.vertices_lps, bridge.faces, name="Cầu ảo · ESTIMATED", color_rgb=(1., .83, .48), opacity=.85)
+                bridge.vertices_lps, bridge.faces, name="Cầu ảo · ESTIMATED", color_rgb=bridge_color, opacity=.85)
             self.preview_node.SetSaveWithScene(False)
             self.preview_node.SetAttribute("ImplantVN.Status", "ESTIMATED")
             self.preview_node.SetAttribute("ImplantVN.Blocked", str(result.blocked))
@@ -1900,19 +2042,22 @@ class MultiImplantPanel:
                 preset_src = getattr(result, "bridge_qc_preset_source", None)
                 if preset_src is not None:
                     self.preview_node.SetAttribute("ImplantVN.PresetSource", str(preset_src))
-        self.report.setPlainText(_format_clinician_vi_text(multi.describe(result)))
+            self._ghost_opposing_node()
+        report_txt = _format_clinician_vi_text(multi.describe(result))
+        self._set_report_text(report_txt)
         qc_suffix = ""
         if qc_status == "UNKNOWN":
             qc_suffix = " · QC cầu: UNKNOWN (không chứng nhận được)"
         elif qc_status is not None:
             qc_suffix = f" · QC cầu: {qc_status}"
-        self.status.setText(
-            _format_clinician_vi_text(
-                ("BLOCKED · " if result.blocked else "")
-                + "ESTIMATED · Chỉ xem hình học, chưa duyệt."
-                + qc_suffix
-            )
+        status_txt = _format_clinician_vi_text(
+            ("BLOCKED · " if result.blocked else "")
+            + "ESTIMATED · Chỉ xem hình học, chưa duyệt."
+            + qc_suffix
         )
+        self.status.setText(status_txt)
+        status_code = "BLOCKED" if result.blocked else (qc_status or "UNKNOWN")
+        _apply_mi_pill_style(self.status, status_txt, explicit_status=status_code)
         if (
             getattr(self, "papilla_qc_bundle", None) is not None
             or getattr(self, "papilla_qc_error", None) is not None
@@ -1928,6 +2073,7 @@ class MultiImplantPanel:
         self._cancel_allonx()
         self.last_limits_status = None
         self.step.invalidate()
+        self._restore_opposing_node()
         for node, tag in self._observers:
             node.RemoveObserver(tag)
         self._observers.clear()
@@ -1936,8 +2082,10 @@ class MultiImplantPanel:
             SlicerImplantScene._remove_owned_node(old)
         if getattr(self, "report", None) is not None:
             self.report.clear()
+            _autofit_report_height(self.report, "")
         if getattr(self, "status", None) is not None:
             self.status.clear()
+            _apply_mi_pill_style(self.status, "")
 
     def invalidate(self, *_):
         if self._disposed:
@@ -1953,6 +2101,7 @@ class MultiImplantPanel:
             return
         self._cancel_papilla()
         self._cancel_allonx()
+        self._restore_opposing_node()
         self._clear_combo_node_observers()
         self._clear_rows()
         delegates = getattr(self, "_node_combo_delegates", None)

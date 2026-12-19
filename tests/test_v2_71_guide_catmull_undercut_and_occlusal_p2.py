@@ -603,7 +603,7 @@ def test_v271_panel_heatmap_lifecycle_and_zero_cs2_v261_v268_gate_bypass(monkeyp
     assert panel.undercut_heatmap_node is created_nodes[0]
     assert panel.last_sleeve_check is diag
     assert "Góc lẹm đỉnh tối đa" in panel.insertion_status.setText.call_args.args[0]
-    assert "sleeve_clearance_mm" in panel.sleeve_check_status.setText.call_args.args[0]
+    assert "Khe hở ống dẫn" in panel.sleeve_check_status.setText.call_args.args[0]
 
     # Toggling checkbox off removes heatmap node from MRML scene without clearing last_insertion
     panel.undercut_heatmap_check.checked = False

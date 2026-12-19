@@ -138,6 +138,24 @@ def _compute_sinus_job(job: dict[str, Any]) -> sinus_step.SinusStepResult:
     )
 
 
+_SINUS_DRAFT_PASS_STYLE = "background-color: #115e59; color: #f0fdfa; border-left: 4px solid #2dd4bf; padding: 6px 8px; border-radius: 3px; font-weight: 600;"
+_SINUS_FAIL_STYLE = "background-color: #7f1d1d; color: #fef2f2; border-left: 4px solid #f87171; padding: 6px 8px; border-radius: 3px; font-weight: 600;"
+_SINUS_UNKNOWN_STYLE = "background-color: #78350f; color: #fffbeb; border-left: 4px solid #f59e0b; padding: 6px 8px; border-radius: 3px; font-weight: 600;"
+
+
+def _sinus_qc_pill_style(status_or_text: str) -> str:
+    s = str(status_or_text or "").upper()
+    if not s.strip():
+        return ""
+    if "FAIL" in s or "BLOCKED" in s or "NON_MAXILLA" in s:
+        return _SINUS_FAIL_STYLE
+    if "UNKNOWN" in s or "MISSING" in s or "INVALID" in s or "UNAVAILABLE" in s:
+        return _SINUS_UNKNOWN_STYLE
+    if "PASS" in s:
+        return _SINUS_DRAFT_PASS_STYLE
+    return _SINUS_UNKNOWN_STYLE
+
+
 def _candidate_vietnamese_font_paths() -> list[Path]:
     """Return portable OS candidate TrueType fonts with Vietnamese glyph coverage."""
     if sys.platform == "darwin":
@@ -1204,7 +1222,10 @@ class SinusPanel:
         self.last_lateral_window_qc = None
         self.last_lateral_window_diagnostics = None
         self.lateral_window_qc_error = None
-        _qt_set_wrapped_status_text(getattr(self, "_window_status", None), text)
+        status_label = getattr(self, "_window_status", None)
+        _qt_set_wrapped_status_text(status_label, text)
+        if status_label is not None and callable(getattr(status_label, "setStyleSheet", None)):
+            status_label.setStyleSheet(_sinus_qc_pill_style(text) if text.strip() else "")
 
     def _clear_ai_sinus_rbh(self, *_args: Any, text: str = "") -> None:
         self.last_ai_sinus_rbh_profile = None
@@ -1851,7 +1872,10 @@ class SinusPanel:
         self.last_lateral_window_diagnostics = None
         self.lateral_window_qc_error = error_code
         text = lateral_sinus_window_step.format_lateral_sinus_window_qc_status(None, error_code=error_code)
-        _qt_set_wrapped_status_text(getattr(self, "_window_status", None), text)
+        status_label = getattr(self, "_window_status", None)
+        _qt_set_wrapped_status_text(status_label, text)
+        if status_label is not None and callable(getattr(status_label, "setStyleSheet", None)):
+            status_label.setStyleSheet(_sinus_qc_pill_style(text))
         self._reveal_window_status()
 
     def _reveal_window_status(self) -> None:
@@ -1958,7 +1982,11 @@ class SinusPanel:
         self.last_lateral_window_qc = bundle["qc"]
         self.last_lateral_window_diagnostics = bundle["diagnostics"]
         self.lateral_window_qc_error = None
-        _qt_set_wrapped_status_text(getattr(self, "_window_status", None), status_text)
+        status_label = getattr(self, "_window_status", None)
+        _qt_set_wrapped_status_text(status_label, status_text)
+        if status_label is not None and callable(getattr(status_label, "setStyleSheet", None)):
+            st_code = str(bundle["diagnostics"].get("status", "UNKNOWN"))
+            status_label.setStyleSheet(_sinus_qc_pill_style(st_code))
         self._reveal_window_status()
 
     def _current_pathway(self) -> str | None:
@@ -2051,7 +2079,7 @@ class SinusPanel:
             combined_warnings.extend(st.warnings)
         lines.append(
             f"Sai số tham khảo: {profile.sinus_error_budget_ref_mm:.2f} mm "
-            "(ivn_synthetic_check, KHÔNG phải ngưỡng BSR)."
+            "(kiểm tra nội bộ, KHÔNG phải ngưỡng đã duyệt)."
         )
         dedup_warnings = list(dict.fromkeys(w for w in combined_warnings if str(w).strip()))
         if dedup_warnings:
