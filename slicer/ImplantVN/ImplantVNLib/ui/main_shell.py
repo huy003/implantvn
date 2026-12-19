@@ -785,7 +785,16 @@ class ImplantVNShellView:
         self._debug_layout = audit_layout
         audit_layout.addStretch(1)
         self._tabs.addTab(audit_tab, "Kiểm định / Audit")
-        self._tabs.currentChanged.connect(lambda _i: self._refresh_audit_text())
+
+        def _on_tab_changed(_i: int) -> None:
+            self._refresh_audit_text()
+            if getattr(self, "_closing", False):
+                return
+            cs = getattr(self, "chairside", None)
+            if cs is not None and callable(getattr(cs, "reset_scroll", None)):
+                cs.reset_scroll()
+
+        self._tabs.currentChanged.connect(_on_tab_changed)
 
         # Tab 2 (sau Quy trình=0 và Kiểm định / Audit=1 — giữ nguyên tuyệt đối chỉ số 0/1).
         ai_tab = qt.QWidget()
@@ -2301,7 +2310,7 @@ class ImplantVNShellView:
                 note = self.session.missing_note(step_idx) if self.session.demo_mode else None
                 self._set_status(
                     f"Đang mở Bước {step_idx}."
-                    + (" (xem tự do — thiếu dữ liệu; xem chi tiết bên dưới)" if note else "")
+                    + (" (xem tự do, còn thiếu dữ liệu; xem chi tiết bên dưới)" if note else "")
                 )
         except Exception as exc:  # noqa: BLE001
             self._set_status(f"BLOCKED: {exc}")

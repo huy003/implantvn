@@ -91,6 +91,7 @@ EXPORT_BUTTON_TEXT = "Xuất máng (RESEARCH ONLY)"
 # Qt 5 clamps NaN and infinities to a spin box endpoint. Reserve both
 # endpoints as invalid. LPS directions can be rescaled without changing tilt.
 _COMPONENT_BOUND = 1000.
+_INSERTION_BUSY_STATUS = "Đang tính hướng lắp và đo vùng lẹm trên vùng phủ máng nháp…"
 PREVIEW_LABEL = f"XEM TRƯỚC NHÁP ({PREVIEW_SPACING_MM:g}mm) — KHÔNG DÙNG IN STL"
 AUTO_NOTE = ("Không chọn đường viền/model: dùng vị trí implant bác sĩ đặt/kéo ở Bước 7 (ESTIMATED) + ghép IOS-CBCT tự động; "
              "footprint, sleeve, crop IOS lấy từ preset ivn_default (ESTIMATED, cần bác sĩ xác nhận). Không ngụ ý duyệt.")
@@ -315,6 +316,26 @@ class GuideExportPanel:
         self.implant_axis = picker("Trục implant thủ công (platform đến chóp)", "vtkMRMLMarkupsLineNode")
         self.window = picker("Cửa sổ (đường qua tâm, kích thước preset BSR)", "vtkMRMLMarkupsLineNode")
 
+        site_defaults = default_arch_site_params()
+        preset_defaults = load_guide_preset()
+        outer_default = (
+            site_defaults.sleeve_seat_mm
+            + float(preset_defaults.value("guide.tube_gap_g_mm"))
+            + 2.0 * float(preset_defaults.value("guide.lip_width_mm"))
+            + 2.0 * float(preset_defaults.value("guide.sw_tube_wall_mm"))
+        )
+        field_placeholders = {
+            "implant_diameter": f"Mặc định nháp: {site_defaults.implant_diameter_mm:.1f} mm",
+            "seat": f"Mặc định nháp: {site_defaults.sleeve_seat_mm:.1f} mm",
+            "channel": f"Mặc định nháp: {site_defaults.sleeve_channel_mm:.1f} mm",
+            "outer": f"Mặc định nháp: {outer_default:.1f} mm",
+            "height": f"Mặc định nháp: {site_defaults.sleeve_height_mm:.1f} mm",
+            "offset": f"Tự động (mô mềm + {site_defaults.sleeve_occlusal_gap_mm:.1f} mm)",
+            "shoulder": f"Mặc định nháp: {site_defaults.seat_shoulder_mm:.1f} mm",
+            "undercut": "Mặc định nháp: 0.5",
+            "eps": "Gợi ý BSR: 0.001 mm (trống: 0.05 mm)",
+            "spacing": f"Mặc định nháp: 0.23 mm (xem trước {PREVIEW_SPACING_MM:g} mm)",
+        }
         self.fields = {}
         for key, label in (
             ("implant_diameter", "Đường kính implant khi dùng trục thủ công (mm)"),
@@ -329,6 +350,8 @@ class GuideExportPanel:
             ("spacing", "Bước lưới CAD (mm)"),
         ):
             field = qt.QLineEdit()
+            if hasattr(field, "setPlaceholderText") and callable(field.setPlaceholderText):
+                field.setPlaceholderText(field_placeholders[key])
             form.addRow(label, field)
             self.fields[key] = (field, label)
         # Splint CUndercutsRemovedModel, R-H §1.4: avoid ray self-hits.
@@ -728,11 +751,21 @@ class GuideExportPanel:
                 self.sleeve_check_status.setText(_sanitize_status(f"BLOCKED · {exc}"))
             return None
 
+    def _clear_insertion_busy_status(self) -> None:
+        status_lbl = getattr(self, "status", None)
+        if status_lbl is None or not hasattr(status_lbl, "setText"):
+            return
+        raw = getattr(status_lbl, "text", "")
+        cur = raw() if callable(raw) else raw
+        if str(cur or "") == _INSERTION_BUSY_STATUS:
+            status_lbl.setText("")
+
     def _cancel_insertion(self):
         if self._insertion_job is not None:
             self._insertion_timer.stop()
             self._insertion_job[0].cancel()
             self._insertion_job = None
+        self._clear_insertion_busy_status()
         self._clear_undercut_heatmap()
         self.last_insertion = self._insertion_error = None
         self.last_sleeve_check = None
@@ -795,6 +828,8 @@ class GuideExportPanel:
                                            self._opt("undercut", .5), self._opt("eps", .05), offset_override)
             self._insertion_job = future, self._revision, self._export_key()
             self.insertion_status.setText("Đang đo vùng lẹm trên vùng phủ máng nháp…")
+            if hasattr(self, "status") and hasattr(self.status, "setText"):
+                self.status.setText(_INSERTION_BUSY_STATUS)
             self._insertion_timer.start()
         except Exception as exc:
             self._block_insertion(str(exc))
@@ -815,6 +850,7 @@ class GuideExportPanel:
             return
         self._insertion_job = None
         self._insertion_timer.stop()
+        self._clear_insertion_busy_status()
         try:
             if job[1:] != (self._revision, self._export_key()):
                 return

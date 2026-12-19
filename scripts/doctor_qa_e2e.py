@@ -78,6 +78,7 @@ _BENIGN_STATIC_UI_EXACT_STRINGS = frozenset(
 
 _PROGRESS_HINTS: Tuple[str, ...] = (
     "Đang nạp ca",
+    "Đang ghép tự động",
     "Đang dựng máng",
     "Đang đo vùng lẹm",
     "Đang làm rỗng IOS",
@@ -1307,7 +1308,9 @@ class _InSlicerDoctorQARunner:
         texts: List[str] = []
         for obj, attr in (
             (shell, "_status_label"),
+            (getattr(shell, "reg_panel", None), "_status"),
             (getattr(shell, "guide_export_panel", None), "status"),
+            (getattr(shell, "guide_export_panel", None), "insertion_status"),
             (getattr(shell, "prosthetic_panel", None), "print_label"),
             (getattr(shell, "prosthetic_panel", None), "status_label"),
             (getattr(shell, "prosthetic_panel", None), "custom_abutment_qc_label"),
@@ -1518,13 +1521,14 @@ class _InSlicerDoctorQARunner:
         _pump(self.slicer, cycles=3)
 
         reg = shell.reg_panel
+        reg_wait_timeout = max(180.0, float(self.args.step_timeout))
         if getattr(reg, "auto_busy", False) and hasattr(reg, "wait_auto"):
-            reg.wait_auto()
+            reg.wait_auto(timeout_s=reg_wait_timeout)
             _pump(self.slicer, cycles=2)
         if reg.last_proposal is None and reg._auto_btn.enabled:
             self._run_timed(f"persona_a.{key}.auto_reg", reg._auto_btn.click)
             if getattr(reg, "auto_busy", False) and hasattr(reg, "wait_auto"):
-                reg.wait_auto()
+                reg.wait_auto(timeout_s=reg_wait_timeout)
             _pump(self.slicer, cycles=2)
         checks["loaded_and_registered"] = bool(
             getattr(shell.session.demo_bundle, "case_key", None) == key
@@ -1561,12 +1565,12 @@ class _InSlicerDoctorQARunner:
         # Step 4 reg -> Step 7 drag pose -> Step 5 L8 seed confirm (DQA-03: BEFORE real_upper sinus QC!)
         self._click_step(4)
         if getattr(reg, "auto_busy", False) and hasattr(reg, "wait_auto"):
-            reg.wait_auto()
+            reg.wait_auto(timeout_s=reg_wait_timeout)
             _pump(self.slicer, cycles=2)
         if reg.last_proposal is None and reg._auto_btn.enabled:
             self._run_timed(f"persona_a.{key}.auto_reg_step4", reg._auto_btn.click)
             if getattr(reg, "auto_busy", False) and hasattr(reg, "wait_auto"):
-                reg.wait_auto()
+                reg.wait_auto(timeout_s=reg_wait_timeout)
             _pump(self.slicer, cycles=2)
             checks["loaded_and_registered"] = bool(
                 getattr(shell.session.demo_bundle, "case_key", None) == key
@@ -1574,6 +1578,24 @@ class _InSlicerDoctorQARunner:
                 and reg.last_proposal.status == "ESTIMATED"
                 and reg._model is not None
                 and reg._model.GetParentTransformNode() is not None
+            )
+        if getattr(reg, "auto_busy", False):
+            raise TimeoutError(f"{key}: auto-registration still busy before _drag_pose")
+        checks["loaded_and_registered"] = bool(
+            getattr(shell.session.demo_bundle, "case_key", None) == key
+            and reg.last_proposal is not None
+            and reg.last_proposal.status == "ESTIMATED"
+            and reg._model is not None
+            and reg._model.GetParentTransformNode() is not None
+        )
+        if not checks["loaded_and_registered"]:
+            reg_status_txt = self.auditor.sanitize_text(str(_qt_attr_value(getattr(reg, "_status", None), "text", "") or "")[:180])
+            raise AssertionError(
+                f"{key}: registration missing/unapplied before _drag_pose "
+                f"(status={getattr(reg.last_proposal, 'status', None)}, "
+                f"has_model={reg._model is not None}, "
+                f"has_tf={reg._model is not None and reg._model.GetParentTransformNode() is not None}, "
+                f"msg={reg_status_txt})"
             )
         self._click_step(7)
         editor = shell.implant_edit_panel.editor
@@ -1783,9 +1805,16 @@ class _InSlicerDoctorQARunner:
                 self._capture("07_persona_a_real_lower_step7_multi_papilla_bridge_qc.png")
             finally:
                 scene = self.slicer.mrmlScene
-                for node in temp_nodes:
-                    if scene.IsNodePresent(node):
-                        scene.RemoveNode(node)
+                try:
+                    clear_rows = getattr(mp, "_clear_rows", None)
+                    if callable(clear_rows):
+                        clear_rows()
+                finally:
+                    if getattr(shell.session, "multi_implant_drafts", ()):
+                        shell.session.multi_implant_drafts = ()
+                    for node in temp_nodes:
+                        if scene.IsNodePresent(node):
+                            scene.RemoveNode(node)
                 ie.multi_box.collapsed = True
                 _pump(self.slicer, cycles=2)
                 ie.editor.set_platform(saved_pose.platform_lps)
@@ -1851,6 +1880,12 @@ class _InSlicerDoctorQARunner:
             and callable(getattr(preview_disp, "GetVisibility", None))
             and preview_disp.GetVisibility() == 1
         )
+        if not checks["guide_preview_visible"]:
+            g_status_txt = self.auditor.sanitize_text(str(_qt_attr_value(getattr(guide, "status", None), "text", "") or "")[:180])
+            ins_status_txt = self.auditor.sanitize_text(str(_qt_attr_value(getattr(guide, "insertion_status", None), "text", "") or "")[:180])
+            detail = g_status_txt or ins_status_txt
+            if len(self.error_counters["sanitized_error_samples"]) < 12:
+                self.error_counters["sanitized_error_samples"].append(f"{key}:guide_preview_hidden:{detail}")
         layout_target = "OneUp3D" if key == "real_lower" else "Conventional"
         if layout_target in chrome.topbar.layout_buttons:
             chrome.topbar.layout_buttons[layout_target].click()
@@ -1957,7 +1992,7 @@ class _InSlicerDoctorQARunner:
                 _pump(self.slicer, cycles=3)
                 reg_after = shell.reg_panel
                 if getattr(reg_after, "auto_busy", False) and hasattr(reg_after, "wait_auto"):
-                    reg_after.wait_auto()
+                    reg_after.wait_auto(timeout_s=reg_wait_timeout)
                     _pump(self.slicer, cycles=2)
 
                 reopened_case_ok = bool(
