@@ -5,12 +5,33 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import math
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
+import numpy as np
+
+from ivn import clinic_intake_hardening as cih
 from ivn import real_setup as setup
 from ..logic import real_unlock
 from ..logic.real_unlock_editor import RealUnlockEditor
 from .chairside_panel import _sanitize_ui_status_text
+from .mesh_io_panel import (
+    IMPORT_FILTER,
+    PREFLIGHT_SECTION_TITLE,
+    _PREFLIGHT_CARD_STYLE,
+    _PREFLIGHT_VERDICT_STYLES,
+    IntakePreflightVerdict,
+    _qt_call_or_prop,
+    _qt_connect_signal,
+    _qt_set_collapsed,
+    _safe_candidate_line_vi,
+    format_intake_block_verdict,
+    format_ios_preflight_verdict,
+    idle_preflight_verdict,
+    load_ios_mesh_for_preflight,
+    preflight_dicom_folder,
+    preflight_dicom_headers,
+    preflight_ios_mesh_arrays,
+)
 
 _DEMO_MARKER_TOKENS: Tuple[str, ...] = ("synthetic", "demo", "template", "placeholder")
 _DEMO_STRICT_KEYS = frozenset(
@@ -678,6 +699,8 @@ class RealSetupDialog:
         self.status.setTextFormat(qt.Qt.PlainText)
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
+        self._init_preflight_state()
+        self._build_preflight_section(layout, qt)
         footer = qt.QHBoxLayout()
         templates = qt.QPushButton("Tạo hai file mẫu…")
         templates.clicked.connect(self._templates)
@@ -691,6 +714,415 @@ class RealSetupDialog:
         footer.addWidget(close)
         layout.addLayout(footer)
         self.refresh()
+
+    def _init_preflight_state(self) -> None:
+        self.preflight_dicom_provider: Optional[Callable[[], Optional[str]]] = None
+        self.preflight_ios_provider: Optional[Callable[[], Optional[str]]] = None
+        self.preflight_expanded: bool = False
+        self.last_preflight_verdict: Optional[IntakePreflightVerdict] = idle_preflight_verdict()
+        self.last_cbct_preflight: Optional[cih.CbctSeriesPreflightReport] = None
+        self.last_ios_preflight: Optional[cih.IosPreflightReport] = None
+        self.last_repaired_mesh: Optional[Tuple[np.ndarray, np.ndarray]] = None
+        self._preflight_preview: Optional[Tuple[cih.IosPreflightReport, np.ndarray, np.ndarray]] = None
+        self._preflight_series_headers: Optional[List[cih.DicomSliceHeader]] = None
+        self._preflight_series_candidates: Tuple[Any, ...] = ()
+        self._preflight_selected_series_hash: Optional[str] = None
+        self._preflight_repaired_applied: bool = False
+        self.preflight_box: Any = None
+        self.preflight_toggle_button: Any = None
+        self.preflight_body: Any = None
+        self.preflight_badge_label: Any = None
+        self.preflight_summary_label: Any = None
+        self.preflight_dicom_button: Any = None
+        self.preflight_series_combo: Any = None
+        self.preflight_ios_button: Any = None
+        self.preflight_apply_repair_button: Any = None
+        self.preflight_revert_repair_button: Any = None
+
+    def _build_preflight_section(self, layout: Any, qt: Any) -> None:
+        """Build default-collapsed, 374px wrap-safe CBCT/IOS preflight card without relaxing gates."""
+        try:
+            import ctk  # type: ignore
+        except ImportError:
+            ctk = None  # type: ignore
+
+        body_widgets: List[Any] = []
+        if ctk is not None and hasattr(ctk, "ctkCollapsibleButton"):
+            pf_box = ctk.ctkCollapsibleButton()
+            pf_box.text = PREFLIGHT_SECTION_TITLE
+            _qt_set_collapsed(pf_box, True)
+            _qt_connect_signal(pf_box, "toggled", lambda checked=False: self.set_preflight_expanded(bool(checked)))
+            body_lay = qt.QVBoxLayout(pf_box)
+            self.preflight_box = pf_box
+            self.preflight_body = pf_box
+            layout.addWidget(pf_box)
+        elif hasattr(qt, "QGroupBox"):
+            pf_box = qt.QGroupBox(PREFLIGHT_SECTION_TITLE)
+            if callable(getattr(pf_box, "setCheckable", None)):
+                pf_box.setCheckable(True)
+            _qt_set_collapsed(pf_box, True)
+            _qt_connect_signal(pf_box, "toggled", lambda checked=False: self.set_preflight_expanded(bool(checked)))
+            outer_lay = qt.QVBoxLayout(pf_box)
+            body = qt.QWidget(pf_box) if hasattr(qt, "QWidget") else None
+            if body is not None:
+                body.setVisible(False)
+                outer_lay.addWidget(body)
+                body_lay = qt.QVBoxLayout(body)
+                self.preflight_body = body
+            else:
+                body_lay = outer_lay
+                self.preflight_body = pf_box
+            self.preflight_box = pf_box
+            layout.addWidget(pf_box)
+        else:
+            toggle = qt.QPushButton(f"▸ {PREFLIGHT_SECTION_TITLE}")
+            if callable(getattr(toggle, "setObjectName", None)):
+                toggle.setObjectName("ivnPreflightToggleButton")
+            _qt_connect_signal(
+                toggle,
+                "clicked",
+                lambda _c=False: self.set_preflight_expanded(not bool(getattr(self, "preflight_expanded", False))),
+            )
+            layout.addWidget(toggle)
+            self.preflight_toggle_button = toggle
+            self.preflight_box = toggle
+            body_lay = layout
+            self.preflight_body = None
+
+        self.preflight_badge_label = qt.QLabel()
+        self.preflight_badge_label.setObjectName("ivnPreflightVerdictBadge")
+        self.preflight_badge_label.setTextFormat(qt.Qt.PlainText)
+        self.preflight_badge_label.setWordWrap(True)
+        body_lay.addWidget(self.preflight_badge_label)
+        body_widgets.append(self.preflight_badge_label)
+
+        self.preflight_dicom_button = qt.QPushButton("Kiểm tra DICOM (CBCT)…")
+        self.preflight_dicom_button.setObjectName("ivnPreflightDicomBtn")
+        _qt_connect_signal(self.preflight_dicom_button, "clicked", lambda _c=False: self.run_dicom_preflight())
+        body_lay.addWidget(self.preflight_dicom_button)
+        body_widgets.append(self.preflight_dicom_button)
+
+        combo_cls = getattr(qt, "QComboBox", None)
+        if combo_cls is not None:
+            self.preflight_series_combo = combo_cls()
+            self.preflight_series_combo.setObjectName("ivnPreflightSeriesCombo")
+            self.preflight_series_combo.setVisible(False)
+            _qt_connect_signal(self.preflight_series_combo, "currentIndexChanged", self._on_preflight_series_changed)
+            body_lay.addWidget(self.preflight_series_combo)
+            body_widgets.append(self.preflight_series_combo)
+
+        self.preflight_ios_button = qt.QPushButton("Kiểm tra và xem trước sửa IOS…")
+        self.preflight_ios_button.setObjectName("ivnPreflightIosBtn")
+        _qt_connect_signal(self.preflight_ios_button, "clicked", lambda _c=False: self.run_ios_preflight_file())
+        body_lay.addWidget(self.preflight_ios_button)
+        body_widgets.append(self.preflight_ios_button)
+
+        self.preflight_apply_repair_button = qt.QPushButton("Áp dụng bản sửa (không phá hủy)")
+        self.preflight_apply_repair_button.setObjectName("ivnPreflightApplyBtn")
+        self.preflight_apply_repair_button.setEnabled(False)
+        _qt_connect_signal(
+            self.preflight_apply_repair_button,
+            "clicked",
+            lambda _c=False: self.apply_ios_repair_preview(),
+        )
+        body_lay.addWidget(self.preflight_apply_repair_button)
+        body_widgets.append(self.preflight_apply_repair_button)
+
+        self.preflight_revert_repair_button = qt.QPushButton("Xóa bản xem trước")
+        self.preflight_revert_repair_button.setObjectName("ivnPreflightRevertBtn")
+        self.preflight_revert_repair_button.setEnabled(False)
+        _qt_connect_signal(
+            self.preflight_revert_repair_button,
+            "clicked",
+            lambda _c=False: self.clear_preflight(),
+        )
+        body_lay.addWidget(self.preflight_revert_repair_button)
+        body_widgets.append(self.preflight_revert_repair_button)
+
+        self.preflight_summary_label = qt.QLabel()
+        self.preflight_summary_label.setObjectName("ivnPreflightSummary")
+        self.preflight_summary_label.setTextFormat(qt.Qt.PlainText)
+        self.preflight_summary_label.setWordWrap(True)
+        self.preflight_summary_label.setStyleSheet(_PREFLIGHT_CARD_STYLE)
+        body_lay.addWidget(self.preflight_summary_label)
+        body_widgets.append(self.preflight_summary_label)
+
+        self._preflight_inline_widgets = tuple(body_widgets) if self.preflight_body is None else ()
+        if self._preflight_inline_widgets:
+            for w in self._preflight_inline_widgets:
+                if callable(getattr(w, "setVisible", None)):
+                    w.setVisible(False)
+        self._sync_preflight_view()
+
+    def set_preflight_expanded(self, expanded: bool) -> None:
+        self.preflight_expanded = bool(expanded)
+        pf_box = getattr(self, "preflight_box", None)
+        toggle = getattr(self, "preflight_toggle_button", None)
+        body = getattr(self, "preflight_body", None)
+        if toggle is not None and callable(getattr(toggle, "setText", None)):
+            glyph = "▾" if self.preflight_expanded else "▸"
+            toggle.setText(f"{glyph} {PREFLIGHT_SECTION_TITLE}")
+        elif pf_box is not None:
+            _qt_set_collapsed(pf_box, not self.preflight_expanded)
+        if body is not None and body is not pf_box and callable(getattr(body, "setVisible", None)):
+            body.setVisible(self.preflight_expanded)
+        inline_ws = getattr(self, "_preflight_inline_widgets", ())
+        for w in inline_ws:
+            if w is getattr(self, "preflight_series_combo", None):
+                show_combo = self.preflight_expanded and len(getattr(self, "_preflight_series_candidates", ())) >= 2
+                if callable(getattr(w, "setVisible", None)):
+                    w.setVisible(show_combo)
+            elif callable(getattr(w, "setVisible", None)):
+                w.setVisible(self.preflight_expanded)
+
+    def _sync_preflight_view(self) -> None:
+        badge = getattr(self, "preflight_badge_label", None)
+        summary = getattr(self, "preflight_summary_label", None)
+        if badge is None and summary is None:
+            return
+        verdict = getattr(self, "last_preflight_verdict", None) or idle_preflight_verdict()
+        if badge is not None:
+            if callable(getattr(badge, "setText", None)):
+                badge.setText(verdict.format_badge_text())
+            if callable(getattr(badge, "setStyleSheet", None)):
+                badge.setStyleSheet(_PREFLIGHT_VERDICT_STYLES.get(verdict.verdict, _PREFLIGHT_VERDICT_STYLES["IDLE"]))
+        if summary is not None and callable(getattr(summary, "setText", None)):
+            summary.setText(verdict.format_card_text())
+
+        cands = tuple(getattr(self, "_preflight_series_candidates", ()) or ())
+        selected_hash = getattr(self, "_preflight_selected_series_hash", None)
+        combo = getattr(self, "preflight_series_combo", None)
+        if combo is not None:
+            show_combo = len(cands) >= 2 and (
+                getattr(self, "preflight_body", None) is not None or bool(getattr(self, "preflight_expanded", False))
+            )
+            block_fn = getattr(combo, "blockSignals", None)
+            if callable(block_fn):
+                block_fn(True)
+            try:
+                if callable(getattr(combo, "clear", None)):
+                    combo.clear()
+                active_idx = -1
+                if len(cands) >= 2:
+                    for idx, cand in enumerate(cands):
+                        uh = getattr(cand, "series_uid_hash", None)
+                        label = _safe_candidate_line_vi(cand, selected_hash=selected_hash)
+                        if callable(getattr(combo, "addItem", None)):
+                            combo.addItem(label, uh)
+                        if uh and uh == selected_hash:
+                            active_idx = idx
+                if callable(getattr(combo, "setCurrentIndex", None)):
+                    combo.setCurrentIndex(active_idx)
+                if callable(getattr(combo, "setVisible", None)):
+                    combo.setVisible(show_combo)
+            finally:
+                if callable(block_fn):
+                    block_fn(False)
+
+        apply_btn = getattr(self, "preflight_apply_repair_button", None)
+        if apply_btn is not None and callable(getattr(apply_btn, "setEnabled", None)):
+            apply_btn.setEnabled(getattr(self, "_preflight_preview", None) is not None)
+        revert_btn = getattr(self, "preflight_revert_repair_button", None)
+        if revert_btn is not None and callable(getattr(revert_btn, "setEnabled", None)):
+            has_any = (
+                getattr(self, "_preflight_preview", None) is not None
+                or getattr(self, "last_repaired_mesh", None) is not None
+                or verdict.verdict != "IDLE"
+            )
+            revert_btn.setEnabled(has_any)
+
+    def _on_preflight_series_changed(self, _index: int = -1) -> None:
+        combo = getattr(self, "preflight_series_combo", None)
+        if combo is None:
+            return
+        uh = _qt_call_or_prop(combo, "currentData", None)
+        if isinstance(uh, str) and uh and uh != getattr(self, "_preflight_selected_series_hash", None):
+            self.select_preflight_series(uh)
+
+    def select_preflight_series(self, series_uid_hash: str) -> Optional[IntakePreflightVerdict]:
+        """Explicitly select a DICOM series candidate hash and re-audit (never auto-unlocks)."""
+        headers = getattr(self, "_preflight_series_headers", None)
+        cands = getattr(self, "_preflight_series_candidates", ())
+        if not headers:
+            return None
+        valid_hashes = {getattr(c, "series_uid_hash", None) for c in cands}
+        if not isinstance(series_uid_hash, str) or series_uid_hash not in valid_hashes:
+            return None
+        self._preflight_selected_series_hash = series_uid_hash
+        verdict, report = preflight_dicom_headers(headers, selected_series_uid_hash=series_uid_hash)
+        self.last_preflight_verdict = verdict
+        self.last_cbct_preflight = report
+        self.last_ios_preflight = None
+        self._sync_preflight_view()
+        return verdict
+
+    def run_dicom_headers_preflight(
+        self,
+        headers: Any,
+        *,
+        selected_series_uid_hash: Optional[str] = None,
+    ) -> IntakePreflightVerdict:
+        """Audit pre-extracted zero-PHI DICOM slice headers inside Step 1 setup dialog."""
+        self._preflight_preview = None
+        self.last_repaired_mesh = None
+        self._preflight_repaired_applied = False
+        verdict, report = preflight_dicom_headers(
+            headers,
+            selected_series_uid_hash=selected_series_uid_hash,
+        )
+        if verdict.verdict == "BLOCK":
+            self._preflight_series_headers = None
+            self._preflight_series_candidates = ()
+            self._preflight_selected_series_hash = None
+        else:
+            self._preflight_series_headers = (
+                list(headers)
+                if isinstance(headers, Sequence) and not isinstance(headers, (str, bytes, bytearray))
+                else None
+            )
+            self._preflight_series_candidates = verdict.series_candidates
+            self._preflight_selected_series_hash = (
+                report.series_uid_hash if report is not None else selected_series_uid_hash
+            )
+        self.last_preflight_verdict = verdict
+        self.last_cbct_preflight = report
+        self.last_ios_preflight = None
+        self._sync_preflight_view()
+        return verdict
+
+    def run_dicom_preflight(
+        self,
+        folder_path: Optional[Any] = None,
+        *,
+        selected_series_uid_hash: Optional[str] = None,
+    ) -> Optional[IntakePreflightVerdict]:
+        """Inspect a DICOM folder safely (zero symlink/path/PHI echo; never unlocks clinic gate)."""
+        chosen = folder_path
+        if chosen is None:
+            provider = getattr(self, "preflight_dicom_provider", None)
+            if callable(provider):
+                chosen = provider()
+            else:
+                import qt
+
+                chosen = qt.QFileDialog.getExistingDirectory(self.widget, "Chọn thư mục DICOM (CBCT)")
+        if not chosen:
+            return None
+        self._preflight_preview = None
+        self.last_repaired_mesh = None
+        self._preflight_repaired_applied = False
+        verdict, report, headers = preflight_dicom_folder(
+            chosen,
+            selected_series_uid_hash=selected_series_uid_hash,
+        )
+        if verdict.verdict == "BLOCK":
+            self._preflight_series_headers = None
+            self._preflight_series_candidates = ()
+            self._preflight_selected_series_hash = None
+        else:
+            self._preflight_series_headers = headers if headers else None
+            self._preflight_series_candidates = verdict.series_candidates
+            self._preflight_selected_series_hash = (
+                report.series_uid_hash if report is not None else selected_series_uid_hash
+            )
+        self.last_preflight_verdict = verdict
+        self.last_cbct_preflight = report
+        self.last_ios_preflight = None
+        self._sync_preflight_view()
+        return verdict
+
+    def run_ios_preflight_arrays(
+        self,
+        vertices: Any,
+        faces: Any,
+        *,
+        check_self_intersections: bool = True,
+    ) -> IntakePreflightVerdict:
+        """Preview non-destructive IOS preflight/repair on in-memory arrays."""
+        self._preflight_series_headers = None
+        self._preflight_series_candidates = ()
+        self._preflight_selected_series_hash = None
+        self.last_cbct_preflight = None
+        self.last_repaired_mesh = None
+        self._preflight_repaired_applied = False
+        verdict, report, rep_v, rep_f = preflight_ios_mesh_arrays(
+            vertices,
+            faces,
+            check_self_intersections=check_self_intersections,
+            is_preview=True,
+        )
+        self.last_preflight_verdict = verdict
+        self.last_ios_preflight = report
+        if report is not None and rep_v is not None and rep_f is not None:
+            self._preflight_preview = (report, rep_v, rep_f)
+        else:
+            self._preflight_preview = None
+        self._sync_preflight_view()
+        return verdict
+
+    def run_ios_preflight_file(self, path: Optional[Any] = None) -> Optional[IntakePreflightVerdict]:
+        """Load an IOS mesh file non-strictly and preview safe non-destructive repair."""
+        chosen = path
+        if chosen is None:
+            provider = getattr(self, "preflight_ios_provider", None)
+            if callable(provider):
+                chosen = provider()
+            else:
+                import qt
+
+                chosen = qt.QFileDialog.getOpenFileName(
+                    self.widget,
+                    "Chọn tệp lưới IOS để kiểm preflight",
+                    "",
+                    IMPORT_FILTER,
+                )
+        if not chosen:
+            return None
+        try:
+            verts, faces = load_ios_mesh_for_preflight(chosen)
+        except Exception as exc:
+            self._preflight_series_headers = None
+            self._preflight_series_candidates = ()
+            self._preflight_selected_series_hash = None
+            self._preflight_preview = None
+            self.last_repaired_mesh = None
+            self._preflight_repaired_applied = False
+            self.last_cbct_preflight = None
+            self.last_ios_preflight = None
+            verdict = format_intake_block_verdict(exc, kind="ios")
+            self.last_preflight_verdict = verdict
+            self._sync_preflight_view()
+            return verdict
+        return self.run_ios_preflight_arrays(verts, faces, check_self_intersections=True)
+
+    def apply_ios_repair_preview(self) -> bool:
+        """Keep a separate repaired copy without mutating source files, inputs, or unlock gates."""
+        preview = getattr(self, "_preflight_preview", None)
+        if preview is None:
+            return False
+        report, rep_v, rep_f = preview
+        self.last_repaired_mesh = (
+            np.array(rep_v, dtype=np.float64, copy=True),
+            np.array(rep_f, dtype=np.int64, copy=True),
+        )
+        self._preflight_repaired_applied = True
+        self.last_ios_preflight = report
+        self.last_preflight_verdict = format_ios_preflight_verdict(report, applied=True, is_preview=False)
+        self._sync_preflight_view()
+        return True
+
+    def clear_preflight(self) -> None:
+        """Reset all preflight diagnostics and previewed/applied repaired mesh buffers."""
+        self.last_preflight_verdict = idle_preflight_verdict()
+        self.last_cbct_preflight = None
+        self.last_ios_preflight = None
+        self.last_repaired_mesh = None
+        self._preflight_preview = None
+        self._preflight_series_headers = None
+        self._preflight_series_candidates = ()
+        self._preflight_selected_series_hash = None
+        self._preflight_repaired_applied = False
+        self._sync_preflight_view()
 
     def _refresh_registry_view(self) -> Optional[setup.CatalogRegistry]:
         selected = getattr(self, "selected_registry_kit_ref", None)
@@ -836,6 +1268,7 @@ class RealSetupDialog:
         self.status.setText(
             f"Còn {errors} mục thiếu hoặc lỗi. Cần đủ hai file hợp lệ để lưu." if errors else
             "Hai file hợp lệ về cấu trúc. Việc lưu không phê duyệt kế hoạch hoặc các bước của ca.")
+        self._sync_preflight_view()
 
     def _choose(self, name: str) -> None:
         import qt
