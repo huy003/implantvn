@@ -767,10 +767,23 @@ class TestStackableGuideAssembly:
         implants = _make_all_on_4_implants(platform_z_mm=-1.5)
         tilt_rad = math.radians(10.0)
         seat = (math.sin(tilt_rad), 0.0, math.cos(tilt_rad))
-        asm = design_stackable_guide_assembly(
+
+        # z=0.0 slices through the 10-deg tilted Tier 1 datum/sockets -> must fail closed.
+        asm_cut_t1 = design_stackable_guide_assembly(
             arch, buccal, occ, implants,
             seating_axis_lps=seat,
             reduction_plane_origin_lps=(0.0, 24.0, 0.0),
+            assembly_id="STK-TILT-CUT-T1",
+        )
+        assert asm_cut_t1.passed is False
+        assert "BONE_REDUCTION_CLEARANCE_VIOLATION" in asm_cut_t1.failure_reasons
+        assert "REDUCTION_PLANE_BELOW_TIER1_DATUM" in asm_cut_t1.warnings
+
+        # Reduction plane placed coronally above the tilted Tier 1 datum passes with strict coplanarity.
+        asm = design_stackable_guide_assembly(
+            arch, buccal, occ, implants,
+            seating_axis_lps=seat,
+            reduction_plane_origin_lps=(0.0, 24.0, 4.0),
             assembly_id="STK-TILT-SEAT",
         )
         assert asm.passed is True
@@ -780,6 +793,10 @@ class TestStackableGuideAssembly:
         for sock in t1.interlock_sockets:
             off = abs(float((np.asarray(sock.socket_center_lps) - datum) @ s_vec))
             assert off < 1e-12
+        band_in = np.asarray(t1.arch_band_inner_lps)
+        band_out = np.asarray(t1.arch_band_outer_lps)
+        assert float(np.ptp((band_in - band_in[0]) @ s_vec)) < 1e-12
+        assert float(np.ptp((band_out - band_out[0]) @ s_vec)) < 1e-12
         t2 = asm.bone_reduction_tier
         p_orig = np.asarray(t2.reduction_plane_origin_lps)
         o_vec = np.asarray(occ)
@@ -958,3 +975,172 @@ class TestFailureModesAndGovernance:
         assert "THIN_BASE_WALL" in asm_warn.warnings
         assert "THIN_PIN_SLEEVE_WALL" in asm_warn.warnings
         assert "NARROW_PIN_CHANNEL" in asm_warn.warnings
+
+    def test_adversarial_preaudit_regressions(self) -> None:
+        from ivn.stackable_guide_cad import (
+            FixationPinPlanResult,
+            PlannedFixationPin,
+            _cylinder_support_local,
+        )
+
+        # 1. Anti-rotation catches 72-deg pentagon & 45-deg octagon; passes when keyed.
+        pent = [(20.0 * math.cos(math.radians(72 * i)), 20.0 * math.sin(math.radians(72 * i)), 0.0) for i in range(5)]
+        p_pent = verify_anti_rotation_key(pent, [4.2] * 5, [4.0] * 5, (0.0, 0.0, 1.0), tolerance_mm=0.10)
+        assert p_pent.anti_rotation_verified is False
+        assert any(abs(a - 72.0) < 1e-3 for a in p_pent.unblocked_rotation_angles_deg)
+        p_kpent = verify_anti_rotation_key(
+            pent, [5.2, 4.2, 4.2, 4.2, 4.2], [5.0, 4.0, 4.0, 4.0, 4.0], (0.0, 0.0, 1.0), tolerance_mm=0.10
+        )
+        assert p_kpent.anti_rotation_verified is True
+        octa = [(20.0 * math.cos(math.radians(45 * i)), 20.0 * math.sin(math.radians(45 * i)), 0.0) for i in range(8)]
+        p_octa = verify_anti_rotation_key(octa, [4.2] * 8, [4.0] * 8, (0.0, 0.0, 1.0), tolerance_mm=0.10)
+        assert p_octa.anti_rotation_verified is False
+        assert any(abs(a - 45.0) < 1e-3 for a in p_octa.unblocked_rotation_angles_deg)
+
+        # 2. SE(3)-invariant exact mirror check (rotated rectangle stays mirror-unblocked at 7.5 deg & 3D SE(3)).
+        rect = [(20.0, 10.0, 0.0), (-20.0, 10.0, 0.0), (-20.0, -10.0, 0.0), (20.0, -10.0, 0.0)]
+        mat = _make_rigid_transform_1000mm(777)
+        rect_se3 = [_transform_pt(mat, p) for p in rect]
+        p_rect_se3 = verify_anti_rotation_key(rect_se3, [4.2] * 4, [4.0] * 4, _transform_dir(mat, (0, 0, 1)), tolerance_mm=0.10)
+        assert p_rect_se3.mirror_reflection_blocked is False
+        assert p_rect_se3.mirror_min_max_mismatch_mm < 1e-9
+
+        # 3. Fake size key (4.15 <= 4.20) is NOT reported as a size index key; undersized socket & generator rejected.
+        pts3 = [(28.0, 0.0, 0.0), (-8.0, 29.0, 0.0), (-28.0, 0.0, 0.0)]
+        p_fake = verify_anti_rotation_key(pts3, [4.2, 4.35, 4.2], [4.0, 4.15, 4.0], (0, 0, 1), tolerance_mm=0.10)
+        assert p_fake.has_size_index_key is False
+        assert p_fake.size_key_blocks_180 is False
+        with pytest.raises(StackableGuideCADError):
+            verify_anti_rotation_key(pts3, [3.8, 4.2, 4.2], [4.0, 4.0, 4.0], (0, 0, 1), tolerance_mm=0.10)
+        with pytest.raises(StackableGuideCADError):
+            verify_anti_rotation_key(pts3, (d for d in [4.2, 5.2, 4.2]), [4.0, 5.0, 4.0], (0, 0, 1), tolerance_mm=0.10)
+
+        # 4. Optimal 2D shift-seating caught at 180 deg.
+        pts_shift = [(20.0, 0.0, 0.0), (-20.0, 0.0, 0.0), (0.0, 0.10, 0.0)]
+        p_shift = verify_anti_rotation_key(pts_shift, [4.2] * 3, [4.0] * 3, (0, 0, 1), tolerance_mm=0.10)
+        assert abs(p_shift.rotation_180_min_max_mismatch_mm - 0.10) < 1e-9
+        assert p_shift.rotation_180_blocked is False
+
+        # 5. Caller-supplied pin plan re-verified against hazards, IAN polylines, inter-pin spacing, and PHI.
+        arch, buccal, occ = _make_u_arch()
+        implants = _make_all_on_4_implants()
+        clean_plan = plan_fixation_anchor_pins(arch, buccal, occ, implants, requested_pin_count=3)
+        p0 = clean_plan.pins[0]
+        assert design_stackable_guide_assembly(
+            arch, buccal, occ, implants,
+            hazard_points_lps=[p0.bone_entry_lps], hazard_radii_mm=1.0, fixation_pin_plan=clean_plan,
+        ).passed is False
+        poly_hit = VitalPolylineObstacleSpec("IAN-HIT", "ian_canal", (p0.bone_entry_lps, p0.tip_point_lps), 1.0)
+        assert design_stackable_guide_assembly(
+            arch, buccal, occ, implants, hazard_polylines=(poly_hit,), fixation_pin_plan=clean_plan,
+        ).passed is False
+        bad_phi = PlannedFixationPin(
+            "PatientName", p0.station_label, p0.station_u, 0.0,
+            p0.bone_entry_lps, p0.entry_point_lps, p0.tip_point_lps, p0.axis_entry_to_tip_lps,
+            p0.pin_diameter_mm, p0.pin_length_mm, p0.sleeve_to_bone_offset_mm, p0.drill_tip_overextend_mm,
+            p0.min_implant_clearance_mm, None,
+        )
+        forged_plan = FixationPinPlanResult(
+            "FORGED", "FEASIBLE", True, 3, 3, (bad_phi, clean_plan.pins[1], clean_plan.pins[2]),
+            5.0, None, 5.0, 35.0, 200.0, 2.0, 2.0, 3.0, 3, 3, (), (),
+        )
+        with pytest.raises(StackableGuideCADError) as exc_info:
+            design_stackable_guide_assembly(arch, buccal, occ, implants, fixation_pin_plan=forged_plan)
+        assert "PatientName" not in str(exc_info.value)
+
+        # 6. Pin-sleeve overlap, interlock socket overlap, Tier 2 below datum, lingual disconnect, bone mesh fail-closed.
+        tp1 = PlannedFixationPin("PIN-1", "anterior_midline", 0.4, 0.0, (-2.5, 24.0, -5.0), (-2.5, 26.0, -5.0), (-2.5, 14.0, -5.0), (0.0, -1.0, 0.0), 2.0, 10.0, 2.0, 0.0, 5.0, None)
+        tp2 = PlannedFixationPin("PIN-2", "anterior_midline", 0.5, 0.0, (2.5, 24.0, -5.0), (2.5, 26.0, -5.0), (2.5, 14.0, -5.0), (0.0, -1.0, 0.0), 2.0, 10.0, 2.0, 0.0, 5.0, None)
+        tp3 = PlannedFixationPin("PIN-3", "left_posterior_premolar", 0.9, 0.0, (24.0, 0.0, -5.0), (26.0, 0.0, -5.0), (14.0, 0.0, -5.0), (-1.0, 0.0, 0.0), 2.0, 10.0, 2.0, 0.0, 5.0, None)
+        t_plan = FixationPinPlanResult("TIGHT", "FEASIBLE", True, 3, 3, (tp1, tp2, tp3), 5.0, None, 3.0, 36.0, 200.0, 2.0, 2.0, 3.0, 3, 3, (), ())
+        asm_ps = design_stackable_guide_assembly(
+            arch, buccal, occ, [ImplantSolidSpec("IMP-1", (0.0, 24.0, 6.0), (0, 0, -1), 4.0, 6.0)], fixation_pin_plan=t_plan
+        )
+        assert asm_ps.passed is False and "PIN_SLEEVE_OVERLAP" in asm_ps.warnings
+
+        asm_sock = design_stackable_guide_assembly(
+            arch, buccal, occ, [ImplantSolidSpec("IMP-1", (0.0, 24.0, -1.5), (0, 0, -1), 4.0, 10.0)],
+            config=StackableGuideDesignConfig(
+                interlock_count=8, interlock_buccal_offset_mm=12.0, interlock_max_buccal_offset_mm=20.0,
+                interlock_lug_diameter_mm=12.0,
+            ),
+        )
+        assert asm_sock.passed is False and "INTERLOCK_SOCKET_OVERLAP" in asm_sock.warnings
+
+        asm_ling = design_stackable_guide_assembly(
+            arch, buccal, occ, [ImplantSolidSpec("IMP-LING", (0.0, 12.0, -1.5), (0, 0, -1), 4.0, 10.0)]
+        )
+        assert asm_ling.implant_drilling_tier.all_sleeves_connected_to_base is False
+        assert "DISCONNECTED_SLEEVE_HOUSING" in asm_ling.warnings
+
+        asm_ext = design_stackable_guide_assembly(
+            arch, buccal, occ, implants,
+            config=StackableGuideDesignConfig(pin_sleeve_to_bone_offset_mm=0.5, interlock_socket_wall_mm=0.5),
+        )
+        assert "PIN_SLEEVE_EXTENDS_PAST_ENTRY" in asm_ext.warnings
+        assert "THIN_SOCKET_WALL" in asm_ext.warnings
+
+        # Bone mesh topology fail-closed (open & inverted volume) + lingual overpenetration.
+        bone_v, bone_f = _make_closed_arch_bone_mesh()
+        asm_open = design_stackable_guide_assembly(
+            arch, buccal, occ, implants,
+            config=StackableGuideDesignConfig(buccal_surface_offset_mm=5.0),
+            bone_vertices_lps=bone_v, bone_faces=bone_f[:-1],
+        )
+        assert asm_open.passed is False and "FIXATION_PIN_QC_FAILED" in asm_open.failure_reasons
+        asm_inv = design_stackable_guide_assembly(
+            arch, buccal, occ, implants,
+            config=StackableGuideDesignConfig(buccal_surface_offset_mm=5.0),
+            bone_vertices_lps=bone_v, bone_faces=bone_f[:, ::-1].copy(),
+        )
+        assert asm_inv.passed is False and "MESH_TOPOLOGY_INVALID" in asm_inv.fixation_pin_qc_reasons
+        asm_over = design_stackable_guide_assembly(
+            arch, buccal, occ, implants,
+            config=StackableGuideDesignConfig(buccal_surface_offset_mm=5.0, pin_length_mm=15.0),
+            bone_vertices_lps=bone_v, bone_faces=bone_f,
+        )
+        assert asm_over.passed is False and "LINGUAL_CORTEX_OVERPENETRATION" in asm_over.fixation_pin_qc_reasons
+
+        # 7. Sweep DoS bound, subclass rejection, and near-parallel _cylinder_support_local accuracy.
+        with pytest.raises(StackableGuideCADError):
+            StackableGuideDesignConfig(interlock_buccal_step_mm=1e-4)
+
+        class EvilImplant(ImplantSolidSpec):
+            pass
+
+        with pytest.raises(StackableGuideCADError):
+            EvilImplant("IMP-E", (0, 24, 0), (0, 0, -1), 4.0, 10.0)
+
+        u = np.array([0.72411104, 0.33380388, 0.60352147], dtype=np.float64)
+        u /= np.linalg.norm(u)
+        d_near = -u + np.array([3.0e-13, -4.0e-13, 1.0e-13], dtype=np.float64)
+        d_near /= np.linalg.norm(d_near)
+        sup = _cylinder_support_local(d_near, u, 19.8, 3.1)
+        assert abs(float(sup @ u)) < 1e-12
+
+        # 8. Test skew pair regression (disjoint cylinders; upstream fixation_pin_qc false-collides on this case).
+        d_skew = cylinder_pair_distance_mm(
+            (-3.81262553, 7.88852626, -2.11841014), (-0.62995642, -0.07852618, -0.77265034), 0.7945677336809849, 1.2241485860072279,
+            (0.10323474, 7.54430539, 3.45521797), (0.34269, -0.66917604, -0.65936863), 3.6472586710522847, 0.6146756983334463,
+        )
+        assert abs(d_skew - 5.42633233321016) < 1e-10
+
+        # 9. Verify mirror_min_max_mismatch_mm is strictly SE(3) invariant on full assembly.
+        asm_base = design_stackable_guide_assembly(arch, buccal, occ, implants)
+        asm_se3 = design_stackable_guide_assembly(
+            frames_apply(mat, arch),
+            np.asarray([_transform_dir(mat, tuple(b)) for b in buccal], dtype=np.float64),
+            _transform_dir(mat, occ),
+            [ImplantSolidSpec(i.site_id, _transform_pt(mat, i.platform_lps), _transform_dir(mat, i.axis_lps), i.diameter_mm, i.length_mm) for i in implants],
+        )
+        assert abs(
+            asm_base.anti_rotation_proof.mirror_min_max_mismatch_mm
+            - asm_se3.anti_rotation_proof.mirror_min_max_mismatch_mm
+        ) < 1e-9
+
+        # 10. Py3.9 AST & zero bare-except/except:pass check on the test file itself.
+        test_tree = ast.parse(Path(__file__).read_text(encoding="utf-8"), filename=str(Path(__file__)), feature_version=(3, 9))
+        for node in ast.walk(test_tree):
+            if isinstance(node, ast.ExceptHandler):
+                assert node.type is not None
+                assert not (len(node.body) == 1 and isinstance(node.body[0], ast.Pass))
