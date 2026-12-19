@@ -1,0 +1,1729 @@
+"""S3-DOD1: Real-world clinic CBCT DICOM & IOS mesh preflight / auto-repair engine.
+
+Pure Python + NumPy + SciPy implementation (optional lazy ``pydicom`` helper only).
+Zero Qt, VTK, or network imports. Python 3.9+ AST clean.
+
+Design invariants:
+- Standard coordinate frame: ``CBCT_LPS`` (mm), right-handed orthogonal basis verified
+  via ``ivn.frames.assert_rigid``.
+- Zero-PHI guarantee: ``DicomSliceHeader``, ``CbctSeriesPreflightReport``,
+  ``IosPreflightReport``, and all raised ``ClinicIntakeError`` messages never store or
+  echo patient identifiers, raw DICOM UIDs, or host filesystem paths.
+- F06 bone-density safety: dental CBCT manufacturers (including NFKD/homoglyph-folded
+  names and supplemental ``HDX``/``PointNix`` signatures) and non-CT modalities are
+  strictly locked to ``UNVERIFIED_CBCT_GRAYSCALE`` (``hu_calibrated=False``,
+  ``f06_block_quantitative_hu=True``). Even conventional medical CT series are only
+  flagged as ``CALIBRATED_MEDICAL_CT_CANDIDATE`` and still require explicit phantom
+  verification before any clinical HU / Misch D1–D4 claim.
+- Non-destructive IOS repair: caller arrays are never mutated. Closed meshes with
+  negative signed volume are auto-flipped (recorded via ``winding_flipped=True``).
+  Open scans are never flipped blindly. Split arches exceeding ``max_removed_area_ratio``
+  and extreme unit-scale errors fail closed.
+"""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import math
+import os
+import re
+import stat
+import sys
+import unicodedata
+from dataclasses import dataclass
+from decimal import Decimal
+from typing import Any, Dict, FrozenSet, List, Mapping, Optional, Sequence, Tuple, Union
+from pathlib import Path
+
+import numpy as np
+from scipy import sparse
+from scipy.sparse.csgraph import connected_components
+
+from ivn import bone_quality, frames, phi_f06_guard
+from ivn.mesh_ops import MeshOpsError, mesh_topology_report
+from ivn.mesh_selfint import self_intersections as _self_intersections
+
+__all__ = [
+    "ClinicIntakeError",
+    "DicomSliceHeader",
+    "CbctSeriesPreflightReport",
+    "IosPreflightReport",
+    "DENTAL_CBCT_MANUFACTURER_TOKENS",
+    "hash_series_uid",
+    "slice_header_from_pydicom",
+    "read_dicom_bytes_safe",
+    "audit_cbct_dicom_series",
+    "preflight_and_repair_ios_mesh",
+]
+
+# Default thresholds matching DoD #1 specification (configurable via keyword args).
+DEFAULT_MAX_GANTRY_TILT_DEG: float = 1.0
+DEFAULT_MAX_ORTHONORMALITY_TOL: float = 1e-3
+DEFAULT_MAX_SHEAR_COS: float = 1e-2
+DEFAULT_DUPLICATE_DZ_MM: float = 1e-3
+DEFAULT_MAX_GAP_RATIO: float = 1.25
+DEFAULT_MIN_STEP_RATIO: float = 0.75
+DEFAULT_ANISOTROPY_WARNING_RATIO: float = 2.5
+DEFAULT_MAX_DICOM_READ_BYTES: int = 256 * 1024 * 1024
+DEFAULT_AREA_TOL_MM2: float = 1e-12
+DEFAULT_MAX_REMOVED_AREA_RATIO: float = 0.25
+DEFAULT_MIN_IOS_BBOX_MM: float = 10.0
+DEFAULT_MAX_IOS_BBOX_MM: float = 300.0
+_MAX_SAFE_ABS_COORD: float = 1e100
+_MIN_CT_CANDIDATE_INTERCEPT: float = -500.0
+
+# Dental CBCT signatures covering all DoD #1 manufacturers plus generic cone-beam tokens.
+# Combined with ivn.bone_quality.detect_cbct_vendor_family() (which also covers homoglyphs).
+DENTAL_CBCT_MANUFACTURER_TOKENS: Tuple[str, ...] = (
+    "vatech",
+    "planmeca",
+    "carestream",
+    "morita",
+    "newtom",
+    "sirona",
+    "kavo",
+    "acteon",
+    "myray",
+    "hdx",
+    "pointnix",
+    "genoray",
+    "cbct",
+    "conebeam",
+    "dental",
+    "galileos",
+    "orthophos",
+    "promax",
+    "accuitomo",
+    "veraview",
+    "rayscan",
+    "papaya",
+    "dentri",
+    "dentsply",
+    "dexis",
+    "gendex",
+    "cefla",
+    "owandy",
+    "prexion",
+    "largev",
+    "woodpecker",
+    "eighteeth",
+)
+
+# Extra homoglyph map used alongside bone_quality.detect_cbct_vendor_family for supplemental tokens.
+_VENDOR_HOMOGLYPH_MAP = str.maketrans(
+    {
+        "\u0130": "i", "\u0131": "i", "\u0141": "l", "\u0142": "l",
+        "\u00d8": "o", "\u00f8": "o", "\u0110": "d", "\u0111": "d",
+        "\u0410": "a", "\u0430": "a", "\u0412": "b", "\u0432": "b",
+        "\u0421": "c", "\u0441": "c", "\u0415": "e", "\u0435": "e",
+        "\u041d": "h", "\u043d": "h", "\u04ba": "h", "\u04bb": "h",
+        "\u0406": "i", "\u0456": "i", "\u041a": "k", "\u043a": "k",
+        "\u041c": "m", "\u043c": "m", "\u041e": "o", "\u043e": "o",
+        "\u0420": "p", "\u0440": "p", "\u0405": "s", "\u0455": "s",
+        "\u0422": "t", "\u0442": "t", "\u0423": "y", "\u0443": "y",
+        "\u0425": "x", "\u0445": "x", "\u04cf": "l", "\u04c0": "i",
+        "\u0391": "a", "\u03b1": "a", "\u0392": "b", "\u03b2": "b",
+        "\u0395": "e", "\u03b5": "e", "\u0397": "h", "\u03b7": "h",
+        "\u0399": "i", "\u03b9": "i", "\u039a": "k", "\u03ba": "k",
+        "\u039c": "m", "\u03bc": "m", "\u039d": "n", "\u03bd": "n",
+        "\u039f": "o", "\u03bf": "o", "\u03a1": "p", "\u03c1": "p",
+        "\u03a4": "t", "\u03c4": "t", "\u03a5": "u", "\u03c5": "u",
+        "\u03a7": "x", "\u03c7": "x",
+    }
+)
+_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
+_HEX64_RE = re.compile(r"\A[0-9a-fA-F]{64}\Z")
+_DOTTED_UID_RE = re.compile(r"\A\d+(?:\.\d+){3,}\Z")
+_FORBIDDEN_UNICODE_CATS: FrozenSet[str] = frozenset(
+    {"Cc", "Cf", "Zl", "Zp", "Cs", "Co", "Cn", "Mc", "Me"}
+)
+_EXPLICIT_PATH_VALUE_RE = re.compile(
+    r"(?:"
+    r"[/](?:Users|home|Volumes|var|tmp|private|mnt|media|srv|opt|etc)[/]"
+    r"|(?<!\w)[~][/\\]"
+    r"|(?<!\w)[A-Za-z]:[/\\]"
+    r"|\\\\[A-Za-z0-9._-]+\\"
+    r"|file:[/]{2,}"
+    r")",
+    re.IGNORECASE,
+)
+
+# Forbidden key hints (zero-echo classification of disallowed dict keys).
+_DICOM_FORBIDDEN_KEYS_FOLDED: FrozenSet[str] = frozenset(
+    _NON_ALNUM_RE.sub("", tag.lower()) for tag in phi_f06_guard.DICOM_FORBIDDEN_IDENTIFIER_TAGS
+)
+_EXTRA_PHI_KEY_TOKENS: Tuple[str, ...] = (
+    "patient",
+    "dob",
+    "birthdate",
+    "birth",
+    "accession",
+    "studydate",
+    "seriesdate",
+    "acquisitiondate",
+    "contentdate",
+    "filepath",
+    "filename",
+    "hostpath",
+    "localpath",
+    "sourcefile",
+    "sourcepath",
+    "folder",
+    "directory",
+    "dir",
+    "path",
+    "phone",
+    "email",
+    "address",
+    "cccd",
+    "cmnd",
+    "bhyt",
+    "mrn",
+    "ssn",
+    "hoten",
+    "benhnhan",
+    "ngaysinh",
+    "uid",
+)
+
+_SLICE_HEADER_FIELDS: FrozenSet[str] = frozenset(
+    {
+        "instance_number",
+        "image_position_patient_mm",
+        "image_orientation_patient",
+        "pixel_spacing_mm",
+        "slice_thickness_mm",
+        "rows",
+        "cols",
+        "modality",
+        "manufacturer",
+        "rescale_slope",
+        "rescale_intercept",
+        "gantry_tilt_deg",
+        "series_uid_hash",
+    }
+)
+_REQUIRED_SLICE_HEADER_KEYS: FrozenSet[str] = frozenset(
+    {
+        "image_position_patient_mm",
+        "image_orientation_patient",
+        "pixel_spacing_mm",
+        "rows",
+        "cols",
+        "modality",
+        "manufacturer",
+    }
+)
+
+_ALLOWED_CALIBRATION_STATUSES: FrozenSet[str] = frozenset(
+    {
+        "UNVERIFIED_CBCT_GRAYSCALE",
+        "CALIBRATED_MEDICAL_CT_CANDIDATE",
+    }
+)
+_ALLOWED_IOS_STATUSES: FrozenSet[str] = frozenset({"PASS", "WARN"})
+_REPARSE_ATTR = int(getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400))
+
+
+class ClinicIntakeError(ValueError):
+    """Fail-closed clinic intake error with closed ``reason_code`` and zero PHI/path echo."""
+
+    def __init__(self, reason_code: str, message: str) -> None:
+        safe_code = reason_code if (type(reason_code) is str and reason_code) else "INTAKE_ERROR"
+        safe_msg = message if (type(message) is str and message) else safe_code
+        self.reason_code: str = safe_code
+        super().__init__(f"{safe_code}: {safe_msg}")
+
+
+def _has_forbidden_unicode(text: str) -> bool:
+    return any(
+        ord(ch) < 32 or ord(ch) == 127 or unicodedata.category(ch) in _FORBIDDEN_UNICODE_CATS
+        for ch in text
+    )
+
+
+def _strict_int(
+    value: Any,
+    label: str,
+    *,
+    allow_none: bool = False,
+    min_value: Optional[int] = None,
+    reason_code: str = "INVALID_SLICE_HEADER",
+) -> Optional[int]:
+    if value is None:
+        if allow_none:
+            return None
+        raise ClinicIntakeError(reason_code, f"{label} thiếu giá trị số nguyên bắt buộc")
+    if isinstance(value, (bool, np.bool_)):
+        raise ClinicIntakeError(reason_code, f"{label} không chấp nhận kiểu bool")
+    if type(value) is not int and not isinstance(value, np.integer):
+        raise ClinicIntakeError(reason_code, f"{label} phải là số nguyên")
+    ival = int(value)
+    if min_value is not None and ival < min_value:
+        raise ClinicIntakeError(reason_code, f"{label} phải >= {min_value}")
+    return ival
+
+
+def _strict_float(
+    value: Any,
+    label: str,
+    *,
+    allow_none: bool = False,
+    strictly_positive: bool = False,
+    non_negative: bool = False,
+    reason_code: str = "INVALID_SLICE_HEADER",
+) -> Optional[float]:
+    if value is None:
+        if allow_none:
+            return None
+        raise ClinicIntakeError(reason_code, f"{label} thiếu giá trị số thực bắt buộc")
+    if isinstance(value, (bool, np.bool_)):
+        raise ClinicIntakeError(reason_code, f"{label} không chấp nhận kiểu bool")
+    if isinstance(value, (complex, np.complexfloating)):
+        raise ClinicIntakeError(reason_code, f"{label} không chấp nhận số phức")
+    if not isinstance(value, (int, float, Decimal, np.integer, np.floating)):
+        raise ClinicIntakeError(reason_code, f"{label} phải là số thực hữu hạn")
+    try:
+        fval = float(value)
+    except (TypeError, ValueError, OverflowError):
+        raise ClinicIntakeError(reason_code, f"{label} không chuyển đổi được sang float64") from None
+    if not math.isfinite(fval):
+        raise ClinicIntakeError("NON_FINITE_GEOMETRY", f"{label} chứa NaN hoặc vô cực")
+    if strictly_positive and fval <= 0.0:
+        raise ClinicIntakeError(reason_code, f"{label} phải > 0")
+    if non_negative and fval < 0.0:
+        raise ClinicIntakeError(reason_code, f"{label} phải >= 0")
+    return fval
+
+
+def _strict_float_tuple(
+    value: Any,
+    expected_len: int,
+    label: str,
+    *,
+    strictly_positive: bool = False,
+    reason_code: str = "INVALID_SLICE_HEADER",
+) -> Tuple[float, ...]:
+    if value is None or isinstance(value, (str, bytes, bytearray, dict, set, frozenset, bool, np.bool_)):
+        raise ClinicIntakeError(reason_code, f"{label} phải là dãy gồm đúng {expected_len} số thực")
+    if isinstance(value, np.ndarray):
+        if value.ndim != 1 or value.shape[0] != expected_len or value.dtype == bool or value.dtype.kind not in "fiu":
+            raise ClinicIntakeError(reason_code, f"{label} phải là vector 1D gồm đúng {expected_len} số thực")
+        items: List[Any] = list(value.tolist())
+    elif isinstance(value, (list, tuple)):
+        if len(value) != expected_len:
+            raise ClinicIntakeError(reason_code, f"{label} phải gồm đúng {expected_len} số thực")
+        items = list(value)
+    else:
+        raise ClinicIntakeError(reason_code, f"{label} phải là tuple/list/ndarray gồm {expected_len} số thực")
+    out: List[float] = []
+    for idx, item in enumerate(items):
+        fval = _strict_float(
+            item,
+            f"{label}[{idx}]",
+            allow_none=False,
+            strictly_positive=strictly_positive,
+            reason_code=reason_code,
+        )
+        assert fval is not None
+        out.append(fval)
+    return tuple(out)
+
+
+def _reject_path_or_phi_text(text: str, label: str, *, allow_slash_separator: bool = False) -> None:
+    if _has_forbidden_unicode(text) or _has_forbidden_unicode(unicodedata.normalize("NFKC", text)):
+        raise ClinicIntakeError("PHI_FIELD_REJECTED", f"{label} chứa ký tự điều khiển hoặc Unicode bị cấm")
+    if _EXPLICIT_PATH_VALUE_RE.search(text):
+        raise ClinicIntakeError("PHI_FIELD_REJECTED", f"{label} chứa đường dẫn tệp bị cấm")
+    if not allow_slash_separator and ("/" in text or "\\" in text):
+        raise ClinicIntakeError("PHI_FIELD_REJECTED", f"{label} chứa dấu phân tách đường dẫn bị cấm")
+    if phi_f06_guard.has_explicit_phi_text(text) or phi_f06_guard.has_dicom_numeric_tag(text):
+        raise ClinicIntakeError("PHI_FIELD_REJECTED", f"{label} chứa thông tin định danh PHI bị cấm")
+
+
+def _validate_modality(value: Any) -> str:
+    if type(value) is not str:
+        raise ClinicIntakeError("INVALID_SLICE_HEADER", "modality phải là chuỗi str thuần")
+    stripped = value.strip()
+    if not stripped or len(stripped) > 32:
+        raise ClinicIntakeError("INVALID_SLICE_HEADER", "modality rỗng hoặc vượt giới hạn độ dài")
+    _reject_path_or_phi_text(stripped, "modality", allow_slash_separator=False)
+    return stripped
+
+
+def _validate_manufacturer(value: Any) -> str:
+    if value is None:
+        return ""
+    if type(value) is not str:
+        raise ClinicIntakeError("INVALID_SLICE_HEADER", "manufacturer phải là chuỗi str thuần")
+    if len(value) > 128:
+        raise ClinicIntakeError("INVALID_SLICE_HEADER", "manufacturer vượt giới hạn độ dài")
+    stripped = value.strip()
+    if not stripped:
+        return ""
+    _reject_path_or_phi_text(stripped, "manufacturer", allow_slash_separator=True)
+    return stripped
+
+
+def _validate_series_uid_hash(value: Any) -> Optional[str]:
+    if value is None:
+        return None
+    if type(value) is not str:
+        raise ClinicIntakeError("PHI_FIELD_REJECTED", "series_uid_hash phải là chuỗi str thuần hoặc None")
+    stripped = value.strip()
+    if not stripped or stripped != value or len(stripped) > 128:
+        raise ClinicIntakeError("PHI_FIELD_REJECTED", "series_uid_hash không hợp lệ")
+    if _has_forbidden_unicode(stripped):
+        raise ClinicIntakeError("PHI_FIELD_REJECTED", "series_uid_hash chứa ký tự Unicode bị cấm")
+    if _DOTTED_UID_RE.fullmatch(stripped):
+        raise ClinicIntakeError("PHI_FIELD_REJECTED", "từ chối DICOM UID thô; chỉ nhận mã băm series_uid_hash")
+    if _EXPLICIT_PATH_VALUE_RE.search(stripped) or "/" in stripped or "\\" in stripped or "." in stripped:
+        raise ClinicIntakeError("PHI_FIELD_REJECTED", "series_uid_hash chứa ký tự đường dẫn hoặc UID thô")
+    if _HEX64_RE.fullmatch(stripped):
+        return stripped.lower()
+    try:
+        return phi_f06_guard.validate_pseudonymous_id(
+            stripped, field_name="series_uid_hash", max_len=128, allow_dot=False
+        )
+    except phi_f06_guard.PhiF06GuardError:
+        raise ClinicIntakeError("PHI_FIELD_REJECTED", "series_uid_hash không đạt chuẩn ẩn danh") from None
+
+
+def _is_forbidden_phi_key(key: str) -> bool:
+    compact = _NON_ALNUM_RE.sub("", key.lower())
+    if compact in _DICOM_FORBIDDEN_KEYS_FOLDED:
+        return True
+    if any(tok in compact for tok in _EXTRA_PHI_KEY_TOKENS):
+        return True
+    if phi_f06_guard.has_explicit_phi_text(key) or phi_f06_guard.has_dicom_numeric_tag(key):
+        return True
+    return False
+
+
+def _fold_vendor_compact(text: str) -> str:
+    no_cf = "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
+    nfkd = unicodedata.normalize("NFKD", no_cf)
+    stripped_mn = "".join(ch for ch in nfkd if unicodedata.category(ch) != "Mn")
+    mapped = stripped_mn.translate(_VENDOR_HOMOGLYPH_MAP).lower()
+    cleaned = "".join(ch for ch in unicodedata.normalize("NFKD", mapped) if unicodedata.category(ch) != "Mn")
+    return _NON_ALNUM_RE.sub("", cleaned)
+
+
+def _is_dental_cbct_manufacturer(manufacturer: str) -> Tuple[bool, str]:
+    """Return ``(is_cbct, vendor_family_enum)`` combining ``bone_quality`` + DoD #1 tokens."""
+    if not manufacturer:
+        return False, "unknown"
+    try:
+        vfam = bone_quality.detect_cbct_vendor_family(manufacturer)
+    except bone_quality.BoneQualityError:
+        return True, "cbct_other"
+    if vfam != "unknown":
+        return True, vfam
+    compact = _fold_vendor_compact(manufacturer)
+    for tok in DENTAL_CBCT_MANUFACTURER_TOKENS:
+        if tok in compact:
+            return True, "cbct_other"
+    return False, "unknown"
+
+
+@dataclass(frozen=True)
+class DicomSliceHeader:
+    """Zero-PHI metadata for a single DICOM CT/CBCT slice in ``CBCT_LPS``."""
+
+    instance_number: Optional[int]
+    image_position_patient_mm: Tuple[float, float, float]
+    image_orientation_patient: Tuple[float, float, float, float, float, float]
+    pixel_spacing_mm: Tuple[float, float]
+    slice_thickness_mm: Optional[float]
+    rows: int
+    cols: int
+    modality: str
+    manufacturer: str
+    rescale_slope: Optional[float]
+    rescale_intercept: Optional[float]
+    gantry_tilt_deg: Optional[float] = 0.0
+    series_uid_hash: Optional[str] = None
+
+    def __post_init__(self) -> None:
+        try:
+            phi_f06_guard.validate_strict_dataclass_dict(
+                self, _SLICE_HEADER_FIELDS, label="slice_header", expected_type=DicomSliceHeader
+            )
+        except phi_f06_guard.PhiF06GuardError:
+            raise ClinicIntakeError("PHI_FIELD_REJECTED", "DicomSliceHeader chứa trường lạ hoặc sai cấu trúc") from None
+
+        inst = _strict_int(self.instance_number, "instance_number", allow_none=True)
+        ipp = _strict_float_tuple(self.image_position_patient_mm, 3, "image_position_patient_mm")
+        iop = _strict_float_tuple(self.image_orientation_patient, 6, "image_orientation_patient")
+        ps = _strict_float_tuple(
+            self.pixel_spacing_mm,
+            2,
+            "pixel_spacing_mm",
+            strictly_positive=True,
+            reason_code="INVALID_PIXEL_SPACING",
+        )
+        thick = _strict_float(
+            self.slice_thickness_mm, "slice_thickness_mm", allow_none=True, strictly_positive=True
+        )
+        rows = _strict_int(self.rows, "rows", allow_none=False, min_value=1)
+        cols = _strict_int(self.cols, "cols", allow_none=False, min_value=1)
+        mod = _validate_modality(self.modality)
+        mfr = _validate_manufacturer(self.manufacturer)
+        slope = _strict_float(
+            self.rescale_slope,
+            "rescale_slope",
+            allow_none=True,
+            strictly_positive=True,
+            reason_code="INVALID_RESCALE",
+        )
+        icpt = _strict_float(
+            self.rescale_intercept,
+            "rescale_intercept",
+            allow_none=True,
+            reason_code="INVALID_RESCALE",
+        )
+        tilt = _strict_float(
+            self.gantry_tilt_deg,
+            "gantry_tilt_deg",
+            allow_none=True,
+            reason_code="GANTRY_TILT_UNSUPPORTED",
+        )
+        if tilt is not None and abs(tilt) >= 90.0:
+            raise ClinicIntakeError("GANTRY_TILT_UNSUPPORTED", "gantry_tilt_deg ngoài miền (-90, 90)")
+        uid_hash = _validate_series_uid_hash(self.series_uid_hash)
+
+        object.__setattr__(self, "instance_number", inst)
+        object.__setattr__(self, "image_position_patient_mm", (ipp[0], ipp[1], ipp[2]))
+        object.__setattr__(
+            self, "image_orientation_patient", (iop[0], iop[1], iop[2], iop[3], iop[4], iop[5])
+        )
+        object.__setattr__(self, "pixel_spacing_mm", (ps[0], ps[1]))
+        object.__setattr__(self, "slice_thickness_mm", thick)
+        object.__setattr__(self, "rows", rows)
+        object.__setattr__(self, "cols", cols)
+        object.__setattr__(self, "modality", mod)
+        object.__setattr__(self, "manufacturer", mfr)
+        object.__setattr__(self, "rescale_slope", slope)
+        object.__setattr__(self, "rescale_intercept", icpt)
+        object.__setattr__(self, "gantry_tilt_deg", 0.0 if tilt is None else tilt)
+        object.__setattr__(self, "series_uid_hash", uid_hash)
+
+
+def _coerce_slice_header(record: Any) -> DicomSliceHeader:
+    if type(record) is DicomSliceHeader:
+        try:
+            phi_f06_guard.validate_strict_dataclass_dict(
+                record, _SLICE_HEADER_FIELDS, label="slice_header", expected_type=DicomSliceHeader
+            )
+        except phi_f06_guard.PhiF06GuardError:
+            raise ClinicIntakeError("PHI_FIELD_REJECTED", "DicomSliceHeader bị sửa đổi hoặc chứa trường lạ") from None
+        # Re-construct to guarantee invariants even if caller bypassed __init__ / used object.__setattr__.
+        return DicomSliceHeader(
+            instance_number=record.instance_number,
+            image_position_patient_mm=record.image_position_patient_mm,
+            image_orientation_patient=record.image_orientation_patient,
+            pixel_spacing_mm=record.pixel_spacing_mm,
+            slice_thickness_mm=record.slice_thickness_mm,
+            rows=record.rows,
+            cols=record.cols,
+            modality=record.modality,
+            manufacturer=record.manufacturer,
+            rescale_slope=record.rescale_slope,
+            rescale_intercept=record.rescale_intercept,
+            gantry_tilt_deg=record.gantry_tilt_deg,
+            series_uid_hash=record.series_uid_hash,
+        )
+
+    if type(record) is not dict:
+        raise ClinicIntakeError("INVALID_SLICE_HEADER", "Mỗi header lát cắt phải là DicomSliceHeader hoặc dict thuần")
+
+    for k in record.keys():
+        if type(k) is not str:
+            raise ClinicIntakeError("INVALID_SLICE_HEADER", "Khóa header lát cắt phải là str thuần")
+        if k not in _SLICE_HEADER_FIELDS:
+            if _is_forbidden_phi_key(k):
+                raise ClinicIntakeError(
+                    "PHI_FIELD_REJECTED",
+                    "Phát hiện trường định danh PHI hoặc đường dẫn bị cấm trong header DICOM",
+                )
+            raise ClinicIntakeError("UNKNOWN_HEADER_FIELD", "Header lát cắt chứa trường không thuộc danh mục cho phép")
+
+    missing = _REQUIRED_SLICE_HEADER_KEYS - set(record.keys())
+    if missing:
+        raise ClinicIntakeError(
+            "INVALID_SLICE_HEADER",
+            "Thiếu trường hình học bắt buộc trong header DICOM: " + ", ".join(sorted(missing)),
+        )
+
+    return DicomSliceHeader(
+        instance_number=record.get("instance_number"),
+        image_position_patient_mm=record["image_position_patient_mm"],
+        image_orientation_patient=record["image_orientation_patient"],
+        pixel_spacing_mm=record["pixel_spacing_mm"],
+        slice_thickness_mm=record.get("slice_thickness_mm"),
+        rows=record["rows"],
+        cols=record["cols"],
+        modality=record["modality"],
+        manufacturer=record["manufacturer"],
+        rescale_slope=record.get("rescale_slope"),
+        rescale_intercept=record.get("rescale_intercept"),
+        gantry_tilt_deg=record.get("gantry_tilt_deg", 0.0),
+        series_uid_hash=record.get("series_uid_hash"),
+    )
+
+
+def hash_series_uid(raw_series_uid: str, *, salt: Optional[bytes] = None) -> str:
+    """Compute a deterministic zero-PHI SHA-256 / HMAC-SHA256 digest of a DICOM SeriesInstanceUID."""
+    if type(raw_series_uid) is not str or not raw_series_uid.strip():
+        raise ClinicIntakeError("INVALID_SLICE_HEADER", "SeriesInstanceUID đầu vào rỗng hoặc sai kiểu")
+    payload = raw_series_uid.strip().encode("utf-8")
+    if salt is not None:
+        if type(salt) is not bytes or not salt:
+            raise ClinicIntakeError("INVALID_SLICE_HEADER", "salt phải là bytes không rỗng hoặc None")
+        return hmac.new(salt, payload, hashlib.sha256).hexdigest()
+    return hashlib.sha256(payload).hexdigest()
+
+
+def slice_header_from_pydicom(ds: Any, *, series_uid_salt: Optional[bytes] = None) -> DicomSliceHeader:
+    """Extract a strictly zero-PHI ``DicomSliceHeader`` from a pydicom Dataset (optional dependency)."""
+    if ds is None or not hasattr(ds, "get"):
+        raise ClinicIntakeError("INVALID_SLICE_HEADER", "Đối tượng DICOM dataset không hợp lệ")
+
+    raw_uid = ds.get("SeriesInstanceUID", None)
+    uid_hash = hash_series_uid(str(raw_uid), salt=series_uid_salt) if raw_uid not in (None, "") else None
+    raw_inst = ds.get("InstanceNumber", None)
+    raw_thick = ds.get("SliceThickness", None)
+    raw_slope = ds.get("RescaleSlope", None)
+    raw_icpt = ds.get("RescaleIntercept", None)
+    raw_tilt = ds.get("GantryDetectorTilt", None)
+    raw_mod = ds.get("Modality", "")
+    raw_mfr = ds.get("Manufacturer", "")
+    raw_ipp = ds.get("ImagePositionPatient", None)
+    raw_iop = ds.get("ImageOrientationPatient", None)
+    raw_ps = ds.get("PixelSpacing", None)
+    raw_rows = ds.get("Rows", None)
+    raw_cols = ds.get("Columns", None)
+
+    def _to_seq_floats(val: Any, count: int, label: str) -> Tuple[float, ...]:
+        if val is None:
+            raise ClinicIntakeError("INVALID_SLICE_HEADER", f"Thiếu tag DICOM bắt buộc {label}")
+        try:
+            seq = list(val)
+        except TypeError:
+            raise ClinicIntakeError("INVALID_SLICE_HEADER", f"Tag DICOM {label} không phải dãy số") from None
+        if len(seq) != count:
+            raise ClinicIntakeError("INVALID_SLICE_HEADER", f"Tag DICOM {label} phải có {count} phần tử")
+        vals: List[float] = []
+        for idx, elem in enumerate(seq):
+            if isinstance(elem, (bool, np.bool_)):
+                raise ClinicIntakeError("INVALID_SLICE_HEADER", f"Tag DICOM {label}[{idx}] không nhận bool")
+            try:
+                f = float(elem)
+            except (TypeError, ValueError, OverflowError):
+                raise ClinicIntakeError("INVALID_SLICE_HEADER", f"Tag DICOM {label}[{idx}] không phải số") from None
+            vals.append(f)
+        return tuple(vals)
+
+    def _to_opt_float(val: Any, label: str) -> Optional[float]:
+        if val is None or val == "":
+            return None
+        if isinstance(val, (bool, np.bool_)):
+            raise ClinicIntakeError("INVALID_SLICE_HEADER", f"Tag DICOM {label} không nhận bool")
+        try:
+            return float(val)
+        except (TypeError, ValueError, OverflowError):
+            raise ClinicIntakeError("INVALID_SLICE_HEADER", f"Tag DICOM {label} không phải số") from None
+
+    def _to_opt_int(val: Any, label: str) -> Optional[int]:
+        if val is None or val == "":
+            return None
+        if isinstance(val, (bool, np.bool_)):
+            raise ClinicIntakeError("INVALID_SLICE_HEADER", f"Tag DICOM {label} không nhận bool")
+        try:
+            return int(val)
+        except (TypeError, ValueError, OverflowError):
+            raise ClinicIntakeError("INVALID_SLICE_HEADER", f"Tag DICOM {label} không phải số nguyên") from None
+
+    ipp = _to_seq_floats(raw_ipp, 3, "ImagePositionPatient")
+    iop = _to_seq_floats(raw_iop, 6, "ImageOrientationPatient")
+    ps = _to_seq_floats(raw_ps, 2, "PixelSpacing")
+    rows = _to_opt_int(raw_rows, "Rows")
+    cols = _to_opt_int(raw_cols, "Columns")
+    if rows is None or cols is None:
+        raise ClinicIntakeError("INVALID_SLICE_HEADER", "Thiếu Rows hoặc Columns trong DICOM dataset")
+
+    return DicomSliceHeader(
+        instance_number=_to_opt_int(raw_inst, "InstanceNumber"),
+        image_position_patient_mm=(ipp[0], ipp[1], ipp[2]),
+        image_orientation_patient=(iop[0], iop[1], iop[2], iop[3], iop[4], iop[5]),
+        pixel_spacing_mm=(ps[0], ps[1]),
+        slice_thickness_mm=_to_opt_float(raw_thick, "SliceThickness"),
+        rows=rows,
+        cols=cols,
+        modality=str(raw_mod) if raw_mod is not None else "",
+        manufacturer=str(raw_mfr) if raw_mfr is not None else "",
+        rescale_slope=_to_opt_float(raw_slope, "RescaleSlope"),
+        rescale_intercept=_to_opt_float(raw_icpt, "RescaleIntercept"),
+        gantry_tilt_deg=_to_opt_float(raw_tilt, "GantryDetectorTilt"),
+        series_uid_hash=uid_hash,
+    )
+
+
+def _is_macos_root_alias(parent: Path) -> bool:
+    """Allow macOS system root symlinks (/var, /tmp, /etc -> /private/*) only."""
+    return sys.platform == "darwin" and parent.is_absolute() and str(parent) in ("/var", "/tmp", "/etc")
+
+
+def _is_symlink_or_reparse(path: Path) -> bool:
+    """Detect symlinks, NTFS junctions, and Windows reparse points without following links."""
+    try:
+        if path.is_symlink():
+            return True
+    except OSError:
+        return True
+    is_junction_fn = getattr(path, "is_junction", None)
+    if callable(is_junction_fn):
+        try:
+            if bool(is_junction_fn()):
+                return True
+        except OSError:
+            return True
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    attrs = int(getattr(st, "st_file_attributes", 0) or 0)
+    if attrs & _REPARSE_ATTR:
+        return True
+    return stat.S_ISLNK(st.st_mode)
+
+
+def _assert_no_symlink_or_reparse_in_chain(target: Path) -> None:
+    if _is_symlink_or_reparse(target):
+        raise ClinicIntakeError(
+            "SYMLINK_OR_REPARSE_POINT_REJECTED",
+            "Từ chối đọc tệp qua symlink hoặc reparse point",
+        )
+    for parent in target.parents:
+        if parent == Path(".") or parent == Path(".."):
+            continue
+        if _is_macos_root_alias(parent):
+            continue
+        if _is_symlink_or_reparse(parent):
+            raise ClinicIntakeError(
+                "SYMLINK_OR_REPARSE_POINT_REJECTED",
+                "Từ chối đọc tệp có thư mục cha là symlink hoặc reparse point",
+            )
+
+
+def read_dicom_bytes_safe(
+    path: Union[str, os.PathLike],
+    *,
+    max_bytes: int = DEFAULT_MAX_DICOM_READ_BYTES,
+) -> bytes:
+    """Safely read raw DICOM bytes via ``Path.open("rb")`` with zero path echoing.
+
+    Handles non-ASCII / Vietnamese folder names on Windows and macOS cleanly while
+    rejecting symlinks, NTFS junctions / reparse points, non-regular files, and
+    oversized inputs without ever echoing any part of the path in error messages.
+    """
+    max_b = _strict_int(
+        max_bytes, "max_bytes", allow_none=False, min_value=1, reason_code="UNSAFE_PATH_REJECTED"
+    )
+    assert max_b is not None
+
+    try:
+        raw = os.fspath(path)
+    except TypeError:
+        raise ClinicIntakeError("UNSAFE_PATH_REJECTED", "Kiểu đường dẫn không hợp lệ") from None
+    if isinstance(raw, bytes):
+        raise ClinicIntakeError("UNSAFE_PATH_REJECTED", "Đường dẫn phải là chuỗi Unicode str hoặc PathLike[str]")
+    if type(raw) is not str:
+        raise ClinicIntakeError("UNSAFE_PATH_REJECTED", "Đường dẫn phải là str thuần hoặc PathLike[str]")
+    if not raw or not raw.strip() or "\x00" in raw:
+        raise ClinicIntakeError("UNSAFE_PATH_REJECTED", "Đường dẫn rỗng hoặc chứa ký tự NUL")
+
+    candidate = Path(raw)
+    _assert_no_symlink_or_reparse_in_chain(candidate)
+    if not candidate.is_absolute():
+        _assert_no_symlink_or_reparse_in_chain(Path.cwd() / candidate)
+
+    try:
+        st_before = os.lstat(candidate)
+    except FileNotFoundError:
+        raise ClinicIntakeError("FILE_NOT_FOUND", "Không tìm thấy tệp DICOM") from None
+    except PermissionError:
+        raise ClinicIntakeError("FILE_ACCESS_DENIED", "Không có quyền truy cập tệp DICOM") from None
+    except OSError:
+        raise ClinicIntakeError("UNSAFE_PATH_REJECTED", "Không thể truy cập metadata tệp DICOM") from None
+
+    attrs = int(getattr(st_before, "st_file_attributes", 0) or 0)
+    if stat.S_ISLNK(st_before.st_mode) or (attrs & _REPARSE_ATTR):
+        raise ClinicIntakeError(
+            "SYMLINK_OR_REPARSE_POINT_REJECTED",
+            "Từ chối đọc tệp qua symlink hoặc reparse point",
+        )
+    if not stat.S_ISREG(st_before.st_mode):
+        raise ClinicIntakeError("UNSAFE_PATH_REJECTED", "Đường dẫn không phải tệp thường")
+    if st_before.st_size > max_b:
+        raise ClinicIntakeError("FILE_TOO_LARGE", "Kích thước tệp vượt giới hạn an toàn cho phép")
+
+    try:
+        with candidate.open("rb") as fh:
+            st_open = os.fstat(fh.fileno())
+            if not stat.S_ISREG(st_open.st_mode):
+                raise ClinicIntakeError("UNSAFE_PATH_REJECTED", "Tệp mở không phải tệp thường")
+            if (st_open.st_dev, st_open.st_ino) != (st_before.st_dev, st_before.st_ino):
+                raise ClinicIntakeError(
+                    "SYMLINK_OR_REPARSE_POINT_REJECTED",
+                    "Tệp bị thay đổi trong khi mở (TOCTOU)",
+                )
+            if st_open.st_size > max_b:
+                raise ClinicIntakeError("FILE_TOO_LARGE", "Kích thước tệp vượt giới hạn an toàn cho phép")
+            data = fh.read(max_b + 1)
+    except ClinicIntakeError:
+        raise
+    except FileNotFoundError:
+        raise ClinicIntakeError("FILE_NOT_FOUND", "Không tìm thấy tệp DICOM") from None
+    except PermissionError:
+        raise ClinicIntakeError("FILE_ACCESS_DENIED", "Không có quyền đọc tệp DICOM") from None
+    except OSError:
+        raise ClinicIntakeError("FILE_READ_FAILED", "Lỗi hệ thống tệp khi đọc dữ liệu nhị phân") from None
+
+    if len(data) > max_b:
+        raise ClinicIntakeError("FILE_TOO_LARGE", "Kích thước tệp vượt giới hạn an toàn cho phép")
+    return data
+
+
+@dataclass(frozen=True)
+class CbctSeriesPreflightReport:
+    """Frozen JSON-serializable, strictly zero-PHI CBCT/CT series preflight report."""
+
+    n_slices: int
+    rows: int
+    cols: int
+    sorted_indices: Tuple[int, ...]
+    was_reordered: bool
+    was_reversed: bool
+    spacing_mm: Tuple[float, float, float]
+    min_dz_mm: float
+    max_dz_mm: float
+    median_dz_mm: float
+    max_gap_ratio: float
+    spacing_rel_jitter: float
+    anisotropy_ratio: float
+    max_orthonormality_error: float
+    gantry_tilt_deg: float
+    max_shear_cos: float
+    origin_lps_mm: Tuple[float, float, float]
+    row_dir_lps: Tuple[float, float, float]
+    col_dir_lps: Tuple[float, float, float]
+    slice_normal_lps: Tuple[float, float, float]
+    affine_ijk_to_lps: Tuple[Tuple[float, float, float, float], ...]
+    modality: str
+    vendor_family: str
+    rescale_present_all_slices: bool
+    rescale_slope_range: Optional[Tuple[float, float]]
+    rescale_intercept_range: Optional[Tuple[float, float]]
+    intensity_calibration_status: str
+    intensity_unit: str
+    hu_calibrated: bool
+    f06_block_quantitative_hu: bool
+    requires_phantom_verification: bool
+    series_uid_hash: Optional[str]
+    warnings: Tuple[str, ...]
+    warnings_vi: Tuple[str, ...]
+    phi_free: bool = True
+    frame: str = "CBCT_LPS"
+    review_status: str = "draft_ai"
+    requires_doctor_confirmation: bool = True
+
+    def __post_init__(self) -> None:
+        if self.phi_free is not True or self.frame != "CBCT_LPS":
+            raise ClinicIntakeError("INVARIANT_VIOLATION", "CbctSeriesPreflightReport bắt buộc phi_free=True, frame=CBCT_LPS")
+        if self.review_status != "draft_ai" or self.requires_doctor_confirmation is not True:
+            raise ClinicIntakeError("INVARIANT_VIOLATION", "Báo cáo preflight bắt buộc draft_ai và cần bác sĩ xác nhận")
+        if self.intensity_calibration_status not in _ALLOWED_CALIBRATION_STATUSES:
+            raise ClinicIntakeError("INVARIANT_VIOLATION", "intensity_calibration_status không hợp lệ")
+        if self.hu_calibrated is not False or self.f06_block_quantitative_hu is not True:
+            raise ClinicIntakeError("F06_VIOLATION", "Không được mở khóa HU định lượng khi chưa xác minh phantom")
+        if self.requires_phantom_verification is not True:
+            raise ClinicIntakeError("F06_VIOLATION", "requires_phantom_verification bắt buộc phải True")
+
+    def to_dict(self) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {
+            "frame": self.frame,
+            "phi_free": self.phi_free,
+            "review_status": self.review_status,
+            "requires_doctor_confirmation": self.requires_doctor_confirmation,
+            "n_slices": int(self.n_slices),
+            "rows": int(self.rows),
+            "cols": int(self.cols),
+            "sorted_indices": list(self.sorted_indices),
+            "was_reordered": bool(self.was_reordered),
+            "was_reversed": bool(self.was_reversed),
+            "spacing_mm": list(self.spacing_mm),
+            "min_dz_mm": float(self.min_dz_mm),
+            "max_dz_mm": float(self.max_dz_mm),
+            "median_dz_mm": float(self.median_dz_mm),
+            "max_gap_ratio": float(self.max_gap_ratio),
+            "spacing_rel_jitter": float(self.spacing_rel_jitter),
+            "anisotropy_ratio": float(self.anisotropy_ratio),
+            "max_orthonormality_error": float(self.max_orthonormality_error),
+            "gantry_tilt_deg": float(self.gantry_tilt_deg),
+            "max_shear_cos": float(self.max_shear_cos),
+            "origin_lps_mm": list(self.origin_lps_mm),
+            "row_dir_lps": list(self.row_dir_lps),
+            "col_dir_lps": list(self.col_dir_lps),
+            "slice_normal_lps": list(self.slice_normal_lps),
+            "affine_ijk_to_lps": [list(row) for row in self.affine_ijk_to_lps],
+            "modality": self.modality,
+            "vendor_family": self.vendor_family,
+            "rescale_present_all_slices": bool(self.rescale_present_all_slices),
+            "rescale_slope_range": None if self.rescale_slope_range is None else list(self.rescale_slope_range),
+            "rescale_intercept_range": (
+                None if self.rescale_intercept_range is None else list(self.rescale_intercept_range)
+            ),
+            "intensity_calibration_status": self.intensity_calibration_status,
+            "intensity_unit": self.intensity_unit,
+            "hu_calibrated": bool(self.hu_calibrated),
+            "f06_block_quantitative_hu": bool(self.f06_block_quantitative_hu),
+            "requires_phantom_verification": bool(self.requires_phantom_verification),
+            "series_uid_hash": self.series_uid_hash,
+            "warnings": list(self.warnings),
+            "warnings_vi": list(self.warnings_vi),
+        }
+        json.dumps(payload, allow_nan=False, ensure_ascii=False)
+        return payload
+
+
+def audit_cbct_dicom_series(
+    headers: Sequence[Union[DicomSliceHeader, Mapping[str, Any]]],
+    *,
+    max_gantry_tilt_deg: float = DEFAULT_MAX_GANTRY_TILT_DEG,
+    max_orthonormality_tol: float = DEFAULT_MAX_ORTHONORMALITY_TOL,
+    max_shear_cos: float = DEFAULT_MAX_SHEAR_COS,
+    duplicate_dz_mm: float = DEFAULT_DUPLICATE_DZ_MM,
+    max_gap_ratio: float = DEFAULT_MAX_GAP_RATIO,
+    min_step_ratio: float = DEFAULT_MIN_STEP_RATIO,
+    anisotropy_warning_ratio: float = DEFAULT_ANISOTROPY_WARNING_RATIO,
+) -> CbctSeriesPreflightReport:
+    """Audit CBCT/CT DICOM slice headers for geometry, ordering, zero-PHI, and F06 calibration.
+
+    Sorts slices strictly by projection of ``image_position_patient_mm`` onto the exact
+    right-handed slice normal ``row x col`` (never trusts ``instance_number`` alone).
+    Fails closed via ``ClinicIntakeError`` on PHI leaks, inconsistent matrix/spacing/IOP,
+    gantry tilt, non-orthonormal IOP, duplicate slices, missing slice gaps, or shear.
+    """
+    tilt_tol = _strict_float(max_gantry_tilt_deg, "max_gantry_tilt_deg", non_negative=True)
+    ortho_tol = _strict_float(max_orthonormality_tol, "max_orthonormality_tol", non_negative=True)
+    shear_tol = _strict_float(max_shear_cos, "max_shear_cos", non_negative=True)
+    dup_tol = _strict_float(duplicate_dz_mm, "duplicate_dz_mm", strictly_positive=True)
+    gap_tol = _strict_float(max_gap_ratio, "max_gap_ratio", strictly_positive=True)
+    min_step_tol = _strict_float(min_step_ratio, "min_step_ratio", strictly_positive=True)
+    aniso_tol = _strict_float(anisotropy_warning_ratio, "anisotropy_warning_ratio", strictly_positive=True)
+    assert tilt_tol is not None and ortho_tol is not None and shear_tol is not None
+    assert dup_tol is not None and gap_tol is not None and min_step_tol is not None and aniso_tol is not None
+    if tilt_tol >= 90.0 or ortho_tol >= 0.5 or shear_tol >= 1.0 or gap_tol <= 1.0 or min_step_tol >= 1.0:
+        raise ClinicIntakeError("INVALID_PARAMETER", "Tham số ngưỡng kiểm định DICOM ngoài miền hợp lệ")
+
+    if isinstance(headers, (str, bytes, bytearray, dict)) or not isinstance(headers, Sequence):
+        raise ClinicIntakeError("INVALID_SLICE_HEADER", "headers phải là dãy các DicomSliceHeader hoặc dict")
+    if len(headers) < 2:
+        raise ClinicIntakeError("INSUFFICIENT_SLICES", "Cần ít nhất 2 lát cắt DICOM để kiểm định hình học 3D")
+
+    parsed: List[DicomSliceHeader] = [_coerce_slice_header(rec) for rec in headers]
+    n_slices = len(parsed)
+
+    warnings: List[str] = []
+    warnings_vi: List[str] = []
+
+    # 1. Check consistent matrix size, PixelSpacing, IOP, gantry tilt, modality, and series hash.
+    rows0, cols0 = parsed[0].rows, parsed[0].cols
+    if any(h.rows != rows0 or h.cols != cols0 for h in parsed[1:]):
+        raise ClinicIntakeError(
+            "INCONSISTENT_SLICE_GEOMETRY",
+            "Kích thước ma trận ảnh (rows/cols) không đồng nhất giữa các lát cắt",
+        )
+
+    present_uid_hashes = {h.series_uid_hash for h in parsed if h.series_uid_hash is not None}
+    if len(present_uid_hashes) > 1:
+        raise ClinicIntakeError(
+            "INCONSISTENT_SLICE_GEOMETRY",
+            "Phát hiện trộn lẫn nhiều series (series_uid_hash không đồng nhất)",
+        )
+    series_uid_hash: Optional[str] = next(iter(present_uid_hashes)) if present_uid_hashes else None
+
+    iop_arr = np.asarray([h.image_orientation_patient for h in parsed], dtype=np.float64)
+    ps_arr = np.asarray([h.pixel_spacing_mm for h in parsed], dtype=np.float64)
+    ipp_arr = np.asarray([h.image_position_patient_mm for h in parsed], dtype=np.float64)
+    tilts = [float(h.gantry_tilt_deg or 0.0) for h in parsed]
+
+    # Per-slice IOP orthonormality & gantry tilt checks (fail closed).
+    max_ortho_err = 0.0
+    for idx, (iop, tilt) in enumerate(zip(iop_arr, tilts)):
+        row_v, col_v = iop[:3], iop[3:]
+        row_norm = float(np.linalg.norm(row_v))
+        col_norm = float(np.linalg.norm(col_v))
+        dot_rc = float(np.dot(row_v, col_v))
+        ortho_err = max(abs(row_norm - 1.0), abs(col_norm - 1.0), abs(dot_rc))
+        if not math.isfinite(ortho_err) or ortho_err > ortho_tol:
+            raise ClinicIntakeError(
+                "INVALID_IOP",
+                f"Lát #{idx}: ImageOrientationPatient không trực chuẩn (sai số={ortho_err:.4g} > {ortho_tol:.4g})",
+            )
+        max_ortho_err = max(max_ortho_err, ortho_err)
+        if abs(tilt) > tilt_tol:
+            raise ClinicIntakeError(
+                "GANTRY_TILT_UNSUPPORTED",
+                f"Lát #{idx}: góc gantry tilt |{tilt:.3f}°| vượt ngưỡng {tilt_tol:.3f}°",
+            )
+
+    iop_spread = float(np.max(np.max(iop_arr, axis=0) - np.min(iop_arr, axis=0)))
+    if not math.isfinite(iop_spread) or iop_spread > ortho_tol:
+        raise ClinicIntakeError(
+            "INCONSISTENT_SLICE_GEOMETRY",
+            f"Hướng lát ImageOrientationPatient không đồng nhất giữa các lát (lệch={iop_spread:.4g})",
+        )
+
+    ps_min = np.min(ps_arr, axis=0)
+    ps_max = np.max(ps_arr, axis=0)
+    if not np.all(ps_max - ps_min <= 1e-8 + 1e-5 * ps_min):
+        raise ClinicIntakeError(
+            "INCONSISTENT_SLICE_GEOMETRY",
+            "Khoảng cách điểm ảnh PixelSpacing không đồng nhất giữa các lát",
+        )
+
+    if max(tilts) - min(tilts) > 1e-3:
+        raise ClinicIntakeError(
+            "INCONSISTENT_SLICE_GEOMETRY",
+            "Góc gantry tilt không đồng nhất giữa các lát cắt",
+        )
+    gantry_tilt_deg = float(max(tilts, key=lambda t: (abs(t), t)))
+
+    norm_modalities = {h.modality.upper() for h in parsed}
+    if len(norm_modalities) > 1:
+        raise ClinicIntakeError(
+            "INCONSISTENT_SLICE_GEOMETRY",
+            "Modality không đồng nhất giữa các lát cắt trong cùng series",
+        )
+    effective_modality = parsed[0].modality.upper() if parsed[0].modality.isascii() else parsed[0].modality
+
+    # 2. Construct exact permutation-invariant right-handed CBCT_LPS basis (row x col).
+    iop_ref = np.median(iop_arr, axis=0)
+    ps_ref = np.median(ps_arr, axis=0)
+
+    r_u = iop_ref[:3] / float(np.linalg.norm(iop_ref[:3]))
+    c_proj = iop_ref[3:] - float(np.dot(iop_ref[3:], r_u)) * r_u
+    c_norm = float(np.linalg.norm(c_proj))
+    if not math.isfinite(c_norm) or c_norm <= 1e-6:
+        raise ClinicIntakeError("INVALID_IOP", "Vector hàng/cột trong ImageOrientationPatient suy biến")
+    c_u = c_proj / c_norm
+    n_u = np.cross(r_u, c_u)
+    n_norm = float(np.linalg.norm(n_u))
+    if not math.isfinite(n_norm) or n_norm <= 1e-6:
+        raise ClinicIntakeError("INVALID_IOP", "Không tính được pháp tuyến lát hợp lệ từ row x col")
+    n_u = n_u / n_norm
+
+    rot4 = np.eye(4, dtype=np.float64)
+    rot4[:3, 0] = r_u
+    rot4[:3, 1] = c_u
+    rot4[:3, 2] = n_u
+    try:
+        frames.assert_rigid(rot4, name="cbct_orientation_lps")
+    except frames.FrameError:
+        raise ClinicIntakeError("INVALID_IOP", "Ma trận hướng lát không thuận tay phải hoặc không trực chuẩn") from None
+
+    # 3. Project IPP onto exact slice normal n_u and sort strictly by physical position.
+    pos_ref = np.median(ipp_arr, axis=0)
+    rel_proj = (ipp_arr - pos_ref) @ n_u
+    if not np.all(np.isfinite(rel_proj)):
+        raise ClinicIntakeError("NON_FINITE_GEOMETRY", "Phép chiếu ImagePositionPatient lên pháp tuyến không hữu hạn")
+
+    order_arr = np.argsort(rel_proj, kind="stable")
+    sorted_indices = tuple(int(i) for i in order_arr)
+    identity_order = tuple(range(n_slices))
+    reversed_order = tuple(range(n_slices - 1, -1, -1))
+    was_reordered = sorted_indices != identity_order
+    was_reversed = sorted_indices == reversed_order
+
+    if was_reordered:
+        warnings.append("SLICES_REORDERED_BY_PROJECTED_Z")
+        warnings_vi.append("Đã sắp xếp lại thứ tự lát cắt theo vị trí vật lý chiếu lên pháp tuyến row×col.")
+
+    inst_nums = [parsed[i].instance_number for i in sorted_indices]
+    if all(v is not None for v in inst_nums) and len(set(inst_nums)) == n_slices:
+        inst_ints = [int(v) for v in inst_nums if v is not None]
+        is_monotonic_asc = all(inst_ints[i] < inst_ints[i + 1] for i in range(n_slices - 1))
+        is_monotonic_desc = all(inst_ints[i] > inst_ints[i + 1] for i in range(n_slices - 1))
+        if not (is_monotonic_asc or is_monotonic_desc):
+            warnings.append("INSTANCE_NUMBER_ORDER_MISMATCH")
+            warnings_vi.append(
+                "InstanceNumber không khớp thứ tự Z vật lý; đã bỏ qua InstanceNumber và sắp theo tọa độ IPP."
+            )
+    else:
+        warnings.append("INSTANCE_NUMBER_NON_UNIQUE_OR_MISSING")
+        warnings_vi.append("InstanceNumber bị thiếu hoặc trùng; đã sắp lát thuần theo tọa độ IPP.")
+
+    pos_sorted = ipp_arr[order_arr]
+    step_vecs = np.diff(pos_sorted, axis=0)
+    dz_steps = step_vecs @ n_u
+    if not np.all(np.isfinite(dz_steps)):
+        raise ClinicIntakeError("NON_FINITE_GEOMETRY", "Khoảng cách giữa các lát cắt không hữu hạn")
+    if bool(np.any(dz_steps < dup_tol)):
+        raise ClinicIntakeError(
+            "DUPLICATE_SLICE_POSITION",
+            f"Phát hiện lát cắt trùng vị trí hoặc dz < {dup_tol:.4g} mm",
+        )
+
+    min_dz = float(np.min(dz_steps))
+    max_dz = float(np.max(dz_steps))
+    median_dz = float(np.median(dz_steps))
+    if not math.isfinite(median_dz) or median_dz <= 0.0:
+        raise ClinicIntakeError("DUPLICATE_SLICE_POSITION", "Khoảng cách lát trung vị không hợp lệ")
+
+    max_gap = max_dz / median_dz
+    min_ratio = min_dz / median_dz
+    spacing_rel_jitter = float(np.max(np.abs(dz_steps - median_dz) / median_dz))
+    if not math.isfinite(max_gap) or max_gap > gap_tol:
+        raise ClinicIntakeError(
+            "MISSING_SLICE_GAP",
+            f"Phát hiện thiếu lát cắt / hở bước lát (max_dz/median_dz={max_gap:.3f} > {gap_tol:.3f})",
+        )
+    if not math.isfinite(min_ratio) or min_ratio < min_step_tol:
+        raise ClinicIntakeError(
+            "NON_UNIFORM_SLICE_SPACING",
+            f"Bước lát cắt không đồng đều (min_dz/median_dz={min_ratio:.3f} < {min_step_tol:.3f})",
+        )
+    if spacing_rel_jitter > 0.05:
+        warnings.append("MINOR_SPACING_JITTER_WARNING")
+        warnings_vi.append(
+            f"Khoảng cách lát có dao động nhỏ (jitter={spacing_rel_jitter * 100.0:.1f}%); cần kiểm tra khi đo."
+        )
+
+    # Shear / lateral drift relative to slice normal row x col.
+    transverse = step_vecs - np.outer(dz_steps, n_u)
+    shear_ratios = np.linalg.norm(transverse, axis=1) / dz_steps
+    observed_shear = float(np.max(shear_ratios))
+    if not math.isfinite(observed_shear) or observed_shear > shear_tol:
+        raise ClinicIntakeError(
+            "GANTRY_TILT_UNSUPPORTED",
+            f"Phát hiện nghiêng/trượt (shear) giữa các lát vượt ngưỡng ({observed_shear:.4g} > {shear_tol:.4g})",
+        )
+
+    # PixelSpacing DICOM convention: [row_spacing (sy), col_spacing (sx)].
+    sy, sx, sz = float(ps_ref[0]), float(ps_ref[1]), median_dz
+    anisotropy_ratio = max(sx, sy, sz) / min(sx, sy, sz)
+    if anisotropy_ratio > aniso_tol:
+        warnings.append("ANISOTROPIC_SPACING_WARNING")
+        warnings_vi.append(
+            f"Voxel bất đẳng hướng cao (tỷ số {anisotropy_ratio:.2f} > {aniso_tol:.2f}); "
+            "cần lưu ý sai số tái tạo đa mặt phẳng."
+        )
+
+    thicknesses = [h.slice_thickness_mm for h in parsed if h.slice_thickness_mm is not None]
+    if thicknesses:
+        med_thick = float(np.median(thicknesses))
+        if abs(med_thick - sz) / sz > 0.25:
+            warnings.append("SLICE_THICKNESS_SPACING_MISMATCH")
+            warnings_vi.append("SliceThickness khác biệt >25% so với bước lát vật lý đo được từ IPP.")
+
+    affine = np.eye(4, dtype=np.float64)
+    affine[:3, 0] = r_u * sx
+    affine[:3, 1] = c_u * sy
+    affine[:3, 2] = n_u * sz
+    affine[:3, 3] = pos_sorted[0]
+    if float(np.linalg.det(affine[:3, :3])) <= 0.0:
+        raise ClinicIntakeError("INVALID_IOP", "Affine voxel->LPS không thuận tay phải")
+
+    # 4. Strict F06 CBCT vs Medical CT Candidate classification across ALL slices.
+    rescale_present_all = all(h.rescale_slope is not None and h.rescale_intercept is not None for h in parsed)
+    slopes = [float(h.rescale_slope) for h in parsed if h.rescale_slope is not None]
+    icpts = [float(h.rescale_intercept) for h in parsed if h.rescale_intercept is not None]
+    slope_range: Optional[Tuple[float, float]] = (min(slopes), max(slopes)) if slopes else None
+    icpt_range: Optional[Tuple[float, float]] = (min(icpts), max(icpts)) if icpts else None
+
+    if not rescale_present_all:
+        warnings.append("MISSING_RESCALE_TAGS")
+        warnings_vi.append("Thiếu RescaleSlope hoặc RescaleIntercept trên ít nhất một lát cắt.")
+    rescale_uniform = (
+        rescale_present_all
+        and slope_range is not None
+        and icpt_range is not None
+        and math.isclose(slope_range[0], slope_range[1], rel_tol=1e-6, abs_tol=1e-9)
+        and math.isclose(icpt_range[0], icpt_range[1], rel_tol=1e-6, abs_tol=1e-9)
+    )
+    if rescale_present_all and not rescale_uniform:
+        warnings.append("VARIABLE_RESCALE_TAGS")
+        warnings_vi.append("RescaleSlope/RescaleIntercept thay đổi giữa các lát cắt trong series.")
+
+    any_cbct_vendor = False
+    any_non_ascii_mfr = False
+    any_empty_mfr = False
+    vendor_family = "unknown"
+    non_empty_mfrs: List[str] = []
+    for h in parsed:
+        mfr = h.manufacturer
+        if not mfr:
+            any_empty_mfr = True
+            continue
+        non_empty_mfrs.append(mfr)
+        if not mfr.isascii():
+            any_non_ascii_mfr = True
+        is_cbct_mfr, vfam = _is_dental_cbct_manufacturer(mfr)
+        if is_cbct_mfr:
+            any_cbct_vendor = True
+            vendor_family = vfam
+
+    if any_non_ascii_mfr:
+        warnings.append("NON_ASCII_MANUFACTURER_UNVERIFIED")
+        warnings_vi.append("Tên nhà sản xuất chứa ký tự non-ASCII chưa xác minh — khóa về GV chưa hiệu chuẩn.")
+
+    unique_non_empty_mfrs = {m.upper() for m in non_empty_mfrs}
+    if not any_cbct_vendor and len(unique_non_empty_mfrs) > 1:
+        raise ClinicIntakeError(
+            "INCONSISTENT_SLICE_GEOMETRY",
+            "Phát hiện trộn lẫn nhiều nhà sản xuất máy quét khác nhau trong cùng series",
+        )
+
+    is_exact_ct_modality = effective_modality.isascii() and effective_modality == "CT"
+    is_verified_medical_ct_vendor = False
+    if (
+        is_exact_ct_modality
+        and not any_cbct_vendor
+        and not any_non_ascii_mfr
+        and not any_empty_mfr
+        and rescale_uniform
+        and slope_range is not None
+        and icpt_range is not None
+        and slope_range[0] > 0.0
+        and icpt_range[1] <= _MIN_CT_CANDIDATE_INTERCEPT
+    ):
+        probe_mfr = non_empty_mfrs[0]
+        # Probe ivn.bone_quality public API without modifying it or claiming HU calibration.
+        probe = bone_quality.classify_intensity_calibration(
+            modality="CT",
+            rescale_type="HU",
+            phantom_calibrated=False,
+            manufacturer=probe_mfr,
+            rescale_slope=slope_range[0],
+            rescale_intercept=icpt_range[0],
+        )
+        is_verified_medical_ct_vendor = probe.reason_code == "CT_HU_TAG_CONFIRMED"
+
+    if is_verified_medical_ct_vendor:
+        intensity_calibration_status = "CALIBRATED_MEDICAL_CT_CANDIDATE"
+        warnings.append("PHANTOM_VERIFICATION_REQUIRED")
+        warnings_vi.append(
+            "Ứng viên CT y khoa (cần xác minh phantom và RescaleType='HU' trước khi khẳng định HU / Misch D1–D4)."
+        )
+    else:
+        intensity_calibration_status = "UNVERIFIED_CBCT_GRAYSCALE"
+        warnings.append("F06_CBCT_GRAYSCALE_UNCALIBRATED")
+        warnings_vi.append(bone_quality.GRAY_VALUE_LABEL)
+
+    affine_tuple = tuple(tuple(float(v) for v in row) for row in affine.tolist())
+    return CbctSeriesPreflightReport(
+        n_slices=n_slices,
+        rows=rows0,
+        cols=cols0,
+        sorted_indices=sorted_indices,
+        was_reordered=was_reordered,
+        was_reversed=was_reversed,
+        spacing_mm=(sx, sy, sz),
+        min_dz_mm=min_dz,
+        max_dz_mm=max_dz,
+        median_dz_mm=median_dz,
+        max_gap_ratio=max_gap,
+        spacing_rel_jitter=spacing_rel_jitter,
+        anisotropy_ratio=anisotropy_ratio,
+        max_orthonormality_error=max_ortho_err,
+        gantry_tilt_deg=gantry_tilt_deg,
+        max_shear_cos=observed_shear,
+        origin_lps_mm=(float(pos_sorted[0, 0]), float(pos_sorted[0, 1]), float(pos_sorted[0, 2])),
+        row_dir_lps=(float(r_u[0]), float(r_u[1]), float(r_u[2])),
+        col_dir_lps=(float(c_u[0]), float(c_u[1]), float(c_u[2])),
+        slice_normal_lps=(float(n_u[0]), float(n_u[1]), float(n_u[2])),
+        affine_ijk_to_lps=affine_tuple,
+        modality=effective_modality,
+        vendor_family=vendor_family,
+        rescale_present_all_slices=rescale_present_all,
+        rescale_slope_range=slope_range,
+        rescale_intercept_range=icpt_range,
+        intensity_calibration_status=intensity_calibration_status,
+        intensity_unit=bone_quality.INTENSITY_UNIT_GV_UNCALIBRATED,
+        hu_calibrated=False,
+        f06_block_quantitative_hu=True,
+        requires_phantom_verification=True,
+        series_uid_hash=series_uid_hash,
+        warnings=tuple(warnings),
+        warnings_vi=tuple(warnings_vi),
+        phi_free=True,
+        frame="CBCT_LPS",
+        review_status="draft_ai",
+        requires_doctor_confirmation=True,
+    )
+
+
+def _reject_nested_bools(obj: Any, *, _depth: int = 0) -> None:
+    if _depth > 8:
+        raise ClinicIntakeError("INVALID_MESH_INPUT", "Cấu trúc mảng lưới lồng quá sâu")
+    if isinstance(obj, (bool, np.bool_)):
+        raise ClinicIntakeError("INVALID_MESH_INPUT", "vertices/faces không chấp nhận giá trị bool")
+    if isinstance(obj, np.ndarray):
+        if obj.dtype == bool or obj.dtype.kind == "b":
+            raise ClinicIntakeError("INVALID_MESH_INPUT", "vertices/faces không chấp nhận dtype bool")
+        if obj.dtype == object:
+            for item in obj.flat:
+                _reject_nested_bools(item, _depth=_depth + 1)
+        return
+    if isinstance(obj, (list, tuple)):
+        for item in obj:
+            _reject_nested_bools(item, _depth=_depth + 1)
+
+
+def _copy_and_validate_mesh_inputs(vertices: Any, faces: Any) -> Tuple[np.ndarray, np.ndarray]:
+    if isinstance(vertices, (str, bytes, bytearray, dict)) or isinstance(faces, (str, bytes, bytearray, dict)):
+        raise ClinicIntakeError("INVALID_MESH_INPUT", "vertices/faces không nhận chuỗi hoặc dict")
+    _reject_nested_bools(vertices)
+    _reject_nested_bools(faces)
+    try:
+        raw_v = np.asarray(vertices)
+        raw_f = np.asarray(faces)
+    except (TypeError, ValueError, OverflowError):
+        raise ClinicIntakeError("INVALID_MESH_INPUT", "Không chuyển đổi được vertices/faces sang mảng NumPy") from None
+
+    if raw_v.dtype == bool or raw_v.dtype.kind not in "fiu":
+        raise ClinicIntakeError("INVALID_MESH_INPUT", "vertices phải là mảng số thực/nguyên (không nhận bool)")
+    if raw_f.dtype == bool or raw_f.dtype.kind not in "iu":
+        raise ClinicIntakeError("INVALID_MESH_INPUT", "faces phải là mảng số nguyên (không nhận bool)")
+    if raw_v.ndim != 2 or raw_v.shape[1] != 3 or len(raw_v) == 0:
+        raise ClinicIntakeError("INVALID_MESH_INPUT", "vertices phải có shape (N, 3) với N >= 1")
+    if raw_f.ndim != 2 or raw_f.shape[1] != 3 or len(raw_f) == 0:
+        raise ClinicIntakeError("INVALID_MESH_INPUT", "faces phải có shape (M, 3) với M >= 1")
+
+    # Always allocate fresh contiguous copies so caller arrays are NEVER mutated.
+    v_copy = np.array(raw_v, dtype=np.float64, copy=True, order="C")
+    f_copy = np.array(raw_f, dtype=np.int64, copy=True, order="C")
+
+    if int(f_copy.min()) < 0 or int(f_copy.max()) >= len(v_copy):
+        raise ClinicIntakeError("INVALID_FACE_INDEX", "Chỉ số đỉnh trong faces nằm ngoài phạm vi [0, N-1]")
+    return v_copy, f_copy
+
+
+def _scale_safe_triangle_areas(v: np.ndarray, f: np.ndarray) -> np.ndarray:
+    with np.errstate(over="ignore", invalid="ignore"):
+        e1 = v[f[:, 1]] - v[f[:, 0]]
+        e2 = v[f[:, 2]] - v[f[:, 0]]
+        if not (bool(np.all(np.isfinite(e1))) and bool(np.all(np.isfinite(e2)))):
+            raise ClinicIntakeError("NON_FINITE_GEOMETRY", "Cạnh tam giác tràn giới hạn float64")
+        edge_scale = np.maximum(np.max(np.abs(e1), axis=1), np.max(np.abs(e2), axis=1))
+        safe_scale = np.where(edge_scale > 0.0, edge_scale, 1.0)
+        u1 = e1 / safe_scale[:, None]
+        u2 = e2 / safe_scale[:, None]
+        areas = 0.5 * np.linalg.norm(np.cross(u1, u2), axis=1) * (edge_scale * edge_scale)
+    if not bool(np.all(np.isfinite(areas))):
+        raise ClinicIntakeError("NON_FINITE_GEOMETRY", "Diện tích tam giác tràn giới hạn float64")
+    return areas
+
+
+def _edge_connected_components(faces: np.ndarray, n_vertices: int) -> Tuple[int, np.ndarray]:
+    """Group faces into connected components via shared undirected edges (handles non-manifold edges)."""
+    n_faces = len(faces)
+    if n_faces <= 1:
+        return n_faces, np.zeros(n_faces, dtype=np.int64)
+    a = faces.reshape(-1)
+    b = np.roll(faces, -1, axis=1).reshape(-1)
+    nv = np.int64(n_vertices)
+    keys = np.minimum(a, b) * nv + np.maximum(a, b)
+    order = np.argsort(keys, kind="stable")
+    ks = keys[order]
+    same = ks[1:] == ks[:-1]
+    if not bool(np.any(same)):
+        return n_faces, np.arange(n_faces, dtype=np.int64)
+    f1 = order[:-1][same] // 3
+    f2 = order[1:][same] // 3
+    adj = sparse.coo_matrix((np.ones(len(f1), dtype=np.int8), (f1, f2)), shape=(n_faces, n_faces))
+    n_comp, labels = connected_components(adj, directed=False)
+    return int(n_comp), labels.astype(np.int64, copy=False)
+
+
+def _compact_mesh(v: np.ndarray, f: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    used = np.unique(f)
+    remap = np.full(len(v), -1, dtype=np.int64)
+    remap[used] = np.arange(len(used), dtype=np.int64)
+    v_out = np.ascontiguousarray(v[used], dtype=np.float64)
+    f_out = np.ascontiguousarray(remap[f], dtype=np.int64)
+    return v_out, f_out
+
+
+@dataclass(frozen=True)
+class IosPreflightReport:
+    """Frozen JSON-serializable, strictly zero-PHI IOS mesh preflight & repair report."""
+
+    status: str
+    status_vi: str
+    input_vertices: int
+    input_faces: int
+    output_vertices: int
+    output_faces: int
+    removed_nonfinite_vertices: int
+    removed_nonfinite_faces: int
+    removed_degenerate_faces: int
+    removed_repeated_vertex_faces: int
+    removed_zero_area_faces: int
+    n_components_initial: int
+    removed_fragments_count: int
+    removed_area_ratio: float
+    non_manifold_edges: int
+    inconsistent_edges: int
+    n_boundary_edges: int
+    n_boundary_loops: int
+    is_watertight: bool
+    is_oriented: bool
+    winding_flipped: bool
+    signed_volume_mm3: Optional[float]
+    surface_area_mm2: float
+    self_intersection_count: Optional[int]
+    bbox_min_mm: Tuple[float, float, float]
+    bbox_max_mm: Tuple[float, float, float]
+    bbox_size_mm: Tuple[float, float, float]
+    warnings: Tuple[str, ...]
+    warnings_vi: Tuple[str, ...]
+    phi_free: bool = True
+    frame: str = "CBCT_LPS"
+    review_status: str = "draft_ai"
+    requires_doctor_confirmation: bool = True
+
+    def __post_init__(self) -> None:
+        if self.status not in _ALLOWED_IOS_STATUSES:
+            raise ClinicIntakeError("INVARIANT_VIOLATION", "status của IosPreflightReport không hợp lệ")
+        if self.phi_free is not True or self.frame != "CBCT_LPS":
+            raise ClinicIntakeError("INVARIANT_VIOLATION", "IosPreflightReport bắt buộc phi_free=True, frame=CBCT_LPS")
+        if self.review_status != "draft_ai" or self.requires_doctor_confirmation is not True:
+            raise ClinicIntakeError("INVARIANT_VIOLATION", "Báo cáo preflight bắt buộc draft_ai và cần bác sĩ xác nhận")
+        if not (0.0 <= self.removed_area_ratio <= 1.0) or not math.isfinite(self.removed_area_ratio):
+            raise ClinicIntakeError("INVARIANT_VIOLATION", "removed_area_ratio ngoài miền [0, 1]")
+
+    def to_dict(self) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {
+            "status": self.status,
+            "status_vi": self.status_vi,
+            "frame": self.frame,
+            "phi_free": self.phi_free,
+            "review_status": self.review_status,
+            "requires_doctor_confirmation": self.requires_doctor_confirmation,
+            "input_vertices": int(self.input_vertices),
+            "input_faces": int(self.input_faces),
+            "output_vertices": int(self.output_vertices),
+            "output_faces": int(self.output_faces),
+            "removed_nonfinite_vertices": int(self.removed_nonfinite_vertices),
+            "removed_nonfinite_faces": int(self.removed_nonfinite_faces),
+            "removed_degenerate_faces": int(self.removed_degenerate_faces),
+            "removed_repeated_vertex_faces": int(self.removed_repeated_vertex_faces),
+            "removed_zero_area_faces": int(self.removed_zero_area_faces),
+            "n_components_initial": int(self.n_components_initial),
+            "removed_fragments_count": int(self.removed_fragments_count),
+            "removed_area_ratio": float(self.removed_area_ratio),
+            "non_manifold_edges": int(self.non_manifold_edges),
+            "inconsistent_edges": int(self.inconsistent_edges),
+            "n_boundary_edges": int(self.n_boundary_edges),
+            "n_boundary_loops": int(self.n_boundary_loops),
+            "is_watertight": bool(self.is_watertight),
+            "is_oriented": bool(self.is_oriented),
+            "winding_flipped": bool(self.winding_flipped),
+            "signed_volume_mm3": None if self.signed_volume_mm3 is None else float(self.signed_volume_mm3),
+            "surface_area_mm2": float(self.surface_area_mm2),
+            "self_intersection_count": (
+                None if self.self_intersection_count is None else int(self.self_intersection_count)
+            ),
+            "bbox_min_mm": list(self.bbox_min_mm),
+            "bbox_max_mm": list(self.bbox_max_mm),
+            "bbox_size_mm": list(self.bbox_size_mm),
+            "warnings": list(self.warnings),
+            "warnings_vi": list(self.warnings_vi),
+        }
+        json.dumps(payload, allow_nan=False, ensure_ascii=False)
+        return payload
+
+
+def preflight_and_repair_ios_mesh(
+    vertices: Any,
+    faces: Any,
+    *,
+    area_tol_mm2: float = DEFAULT_AREA_TOL_MM2,
+    max_removed_area_ratio: float = DEFAULT_MAX_REMOVED_AREA_RATIO,
+    min_bbox_extent_mm: float = DEFAULT_MIN_IOS_BBOX_MM,
+    max_bbox_extent_mm: float = DEFAULT_MAX_IOS_BBOX_MM,
+    check_self_intersections: bool = True,
+) -> Tuple[IosPreflightReport, np.ndarray, np.ndarray]:
+    """Preflight and non-destructively repair an intraoral scan (IOS) triangle mesh.
+
+    Returns ``(report, repaired_vertices_mm, repaired_faces)`` without mutating caller arrays.
+    Steps:
+    1. Drop NaN/Inf vertices and faces referencing them.
+    2. Drop repeated-vertex and zero-area degenerate triangles.
+    3. Keep the largest edge-connected component by surface area; fail closed
+       (``REMOVED_AREA_RATIO_EXCEEDED``) if removed area exceeds ``max_removed_area_ratio``.
+    4. Check bounding-box scale in mm; fail closed (``SUSPECT_UNIT_SCALE_NOT_MM``) if
+       ``max_extent < min_bbox_extent_mm`` or ``max_extent > max_bbox_extent_mm``.
+    5. Diagnose non-manifold edges, inconsistent winding, boundary loops, and signed volume;
+       auto-flip winding ONLY for closed manifold meshes with negative signed volume.
+    6. Detect self-intersections using pure-NumPy ``self_intersections(..., backend="numpy")``.
+    """
+    tol_area = _strict_float(area_tol_mm2, "area_tol_mm2", non_negative=True, reason_code="INVALID_PARAMETER")
+    max_rm_ratio = _strict_float(
+        max_removed_area_ratio, "max_removed_area_ratio", non_negative=True, reason_code="INVALID_PARAMETER"
+    )
+    min_ext = _strict_float(
+        min_bbox_extent_mm, "min_bbox_extent_mm", strictly_positive=True, reason_code="INVALID_PARAMETER"
+    )
+    max_ext = _strict_float(
+        max_bbox_extent_mm, "max_bbox_extent_mm", strictly_positive=True, reason_code="INVALID_PARAMETER"
+    )
+    if type(check_self_intersections) is not bool:
+        raise ClinicIntakeError("INVALID_PARAMETER", "check_self_intersections phải là bool thuần")
+    assert tol_area is not None and max_rm_ratio is not None and min_ext is not None and max_ext is not None
+    if max_rm_ratio >= 1.0 or not (min_ext < max_ext):
+        raise ClinicIntakeError("INVALID_PARAMETER", "Tham số biên repair IOS không hợp lệ")
+
+    v_in, f_in = _copy_and_validate_mesh_inputs(vertices, faces)
+    input_vertices = int(len(v_in))
+    input_faces = int(len(f_in))
+
+    warnings: List[str] = []
+    warnings_vi: List[str] = []
+
+    # 1. Remove NaN/Inf vertices & faces referencing them.
+    finite_v_mask = np.all(np.isfinite(v_in), axis=1)
+    removed_nonfinite_vertices = int(np.sum(~finite_v_mask))
+    valid_f_finite = np.all(finite_v_mask[f_in], axis=1)
+    removed_nonfinite_faces = int(np.sum(~valid_f_finite))
+    f_cur = f_in[valid_f_finite]
+    if len(f_cur) == 0:
+        raise ClinicIntakeError("EMPTY_REPAIRED_MESH", "Không còn tam giác hợp lệ sau khi loại đỉnh NaN/Inf")
+
+    # Guard against extreme coordinate overflow on surviving vertices.
+    surv_v_idx = np.unique(f_cur)
+    surv_max_abs = float(np.max(np.abs(v_in[surv_v_idx])))
+    if not math.isfinite(surv_max_abs) or surv_max_abs > _MAX_SAFE_ABS_COORD:
+        raise ClinicIntakeError("NON_FINITE_GEOMETRY", "Tọa độ lưới vượt giới hạn số học an toàn (|x| <= 1e100)")
+
+    pre_deg_size = v_in[surv_v_idx].max(axis=0) - v_in[surv_v_idx].min(axis=0)
+    pre_deg_max_ext = float(np.max(pre_deg_size))
+
+    if removed_nonfinite_vertices > 0 or removed_nonfinite_faces > 0:
+        warnings.append("NONFINITE_ELEMENTS_REMOVED")
+        warnings_vi.append(
+            f"Đã loại bỏ {removed_nonfinite_vertices} đỉnh và {removed_nonfinite_faces} mặt chứa NaN/Inf."
+        )
+
+    # 2. Remove repeated-vertex and zero-area degenerate triangles.
+    dup_idx = (f_cur[:, 0] == f_cur[:, 1]) | (f_cur[:, 1] == f_cur[:, 2]) | (f_cur[:, 0] == f_cur[:, 2])
+    areas_all = _scale_safe_triangle_areas(v_in, f_cur)
+    zero_area = areas_all <= tol_area
+    deg_mask = dup_idx | zero_area
+    removed_repeated_vertex_faces = int(np.sum(dup_idx))
+    removed_zero_area_faces = int(np.sum(~dup_idx & zero_area))
+    removed_degenerate_faces = int(np.sum(deg_mask))
+
+    f_clean = f_cur[~deg_mask]
+    areas_clean = areas_all[~deg_mask]
+    if len(f_clean) == 0:
+        # Distinguish a meter/sub-mm scaled mesh whose tiny triangles fell below area_tol_mm2.
+        if math.isfinite(pre_deg_max_ext) and 0.0 < pre_deg_max_ext < min_ext:
+            raise ClinicIntakeError(
+                "SUSPECT_UNIT_SCALE_NOT_MM",
+                f"Kích thước hộp bao {pre_deg_max_ext:.4g} < {min_ext:g} mm — nghi sai đơn vị (mét/cm/inch)",
+            )
+        raise ClinicIntakeError("EMPTY_REPAIRED_MESH", "Không còn tam giác hợp lệ sau khi loại mặt suy biến")
+
+    if removed_degenerate_faces > 0:
+        warnings.append("DEGENERATE_FACES_REMOVED")
+        warnings_vi.append(
+            f"Đã loại bỏ {removed_degenerate_faces} mặt suy biến "
+            f"(trùng đỉnh: {removed_repeated_vertex_faces}, diện tích=0: {removed_zero_area_faces})."
+        )
+
+    # Compact to referenced finite vertices before component & topology analysis.
+    v_comp, f_comp = _compact_mesh(v_in, f_clean)
+
+    # 3. Connected components: keep largest edge-connected arch component by surface area.
+    n_components_initial, labels = _edge_connected_components(f_comp, len(v_comp))
+    comp_areas = [
+        math.fsum(float(a) for a in areas_clean[labels == cid])
+        for cid in range(n_components_initial)
+    ]
+    total_area = math.fsum(comp_areas)
+    if not math.isfinite(total_area) or total_area <= 0.0:
+        raise ClinicIntakeError("EMPTY_REPAIRED_MESH", "Tổng diện tích lưới không hợp lệ hoặc bằng 0")
+
+    best_cid = int(max(range(n_components_initial), key=lambda cid: (comp_areas[cid], -cid)))
+    best_area = comp_areas[best_cid]
+    removed_area = max(0.0, total_area - best_area)
+    removed_area_ratio = float(removed_area / total_area)
+    removed_fragments_count = n_components_initial - 1
+
+    if removed_area_ratio > max_rm_ratio:
+        raise ClinicIntakeError(
+            "REMOVED_AREA_RATIO_EXCEEDED",
+            f"Mảnh rời bị loại chiếm {removed_area_ratio * 100.0:.1f}% diện tích "
+            f"(> {max_rm_ratio * 100.0:.1f}%) — nghi cung răng bị tách đôi",
+        )
+
+    if removed_fragments_count > 0:
+        keep_mask = labels == best_cid
+        f_kept = f_comp[keep_mask]
+        v_rep, f_rep = _compact_mesh(v_comp, f_kept)
+        warnings.append("STRAY_FRAGMENTS_REMOVED")
+        warnings_vi.append(
+            f"Đã tách {removed_fragments_count} mảnh rời nhỏ ({removed_area_ratio * 100.0:.2f}% diện tích) "
+            "và giữ lại cung răng chính."
+        )
+    else:
+        v_rep, f_rep = v_comp, f_comp
+
+    # 4. Bounding-box scale check (fail closed if units do not look like mm).
+    bbox_min = v_rep.min(axis=0)
+    bbox_max = v_rep.max(axis=0)
+    bbox_size = bbox_max - bbox_min
+    max_extent = float(np.max(bbox_size))
+    if not math.isfinite(max_extent) or max_extent <= 0.0:
+        raise ClinicIntakeError("SUSPECT_UNIT_SCALE_NOT_MM", "Kích thước hộp bao lưới suy biến về 0")
+    if max_extent < min_ext:
+        raise ClinicIntakeError(
+            "SUSPECT_UNIT_SCALE_NOT_MM",
+            f"Kích thước hộp bao tối đa {max_extent:.4g} < {min_ext:g} mm — nghi xuất nhầm đơn vị (mét/cm/inch)",
+        )
+    if max_extent > max_ext:
+        raise ClinicIntakeError(
+            "SUSPECT_UNIT_SCALE_NOT_MM",
+            f"Kích thước hộp bao tối đa {max_extent:.4g} > {max_ext:g} mm — nghi xuất nhầm đơn vị (micromet)",
+        )
+
+    # 5. Topology inspection & safe inward-winding auto-flip on closed manifold meshes only.
+    try:
+        topo = mesh_topology_report(v_rep, f_rep, area_tol_mm2=tol_area)
+    except MeshOpsError:
+        raise ClinicIntakeError("TOPOLOGY_CHECK_FAILED", "Không thể phân tích tô-pô lưới IOS") from None
+
+    non_manifold_edges = int(topo.n_nonmanifold_edges)
+    inconsistent_edges = int(topo.n_inconsistent_edges)
+    n_boundary_edges = int(topo.n_boundary_edges)
+    n_boundary_loops = int(len(topo.boundary_loops))
+    is_watertight = bool(topo.is_watertight)
+    is_oriented = bool(topo.is_oriented and non_manifold_edges == 0)
+    surface_area_mm2 = float(topo.surface_area)
+    signed_volume_mm3: Optional[float] = None if topo.signed_volume is None else float(topo.signed_volume)
+    winding_flipped = False
+
+    if (
+        topo.is_closed_manifold
+        and non_manifold_edges == 0
+        and signed_volume_mm3 is not None
+        and signed_volume_mm3 < 0.0
+    ):
+        f_rep = np.ascontiguousarray(f_rep[:, [0, 2, 1]], dtype=np.int64)
+        winding_flipped = True
+        try:
+            topo_after = mesh_topology_report(v_rep, f_rep, area_tol_mm2=tol_area)
+        except MeshOpsError:
+            raise ClinicIntakeError("TOPOLOGY_CHECK_FAILED", "Lỗi kiểm chứng tô-pô sau khi đảo hướng mặt") from None
+        signed_volume_mm3 = None if topo_after.signed_volume is None else float(topo_after.signed_volume)
+        warnings.append("CLOSED_MESH_WINDING_FLIPPED")
+        warnings_vi.append("Lưới kín có thể tích âm — đã tự động đảo chiều pháp tuyến hướng ra ngoài.")
+
+    if non_manifold_edges > 0:
+        warnings.append("NON_MANIFOLD_EDGES_DETECTED")
+        warnings_vi.append(f"Phát hiện {non_manifold_edges} cạnh non-manifold (>2 mặt dùng chung cạnh).")
+    if inconsistent_edges > 0:
+        warnings.append("INCONSISTENT_WINDING_DETECTED")
+        warnings_vi.append(f"Phát hiện {inconsistent_edges} cạnh có hướng mặt mâu thuẫn.")
+    if n_boundary_loops > 0:
+        warnings.append("OPEN_MESH_BOUNDARY_LOOPS")
+        warnings_vi.append(
+            f"Lưới IOS đang hở với {n_boundary_loops} vòng biên ({n_boundary_edges} cạnh biên); "
+            "cần đóng đế trước khi xuất máng."
+        )
+
+    # 6. Pure-NumPy self-intersection check (never fabricate 0 if uncomputed or failed).
+    si_count: Optional[int]
+    if not check_self_intersections:
+        si_count = None
+        warnings.append("SELF_INTERSECTION_CHECK_SKIPPED")
+        warnings_vi.append("Chưa kiểm tra tự giao lưới (si=None).")
+    else:
+        try:
+            si_res = _self_intersections(
+                v_rep,
+                f_rep,
+                check_patch=True,
+                backend="numpy",
+                return_pairs=False,
+            )
+            si_count = int(si_res[0])
+        except Exception:  # noqa: BLE001 - fail closed to None rather than fabricating 0
+            si_count = None
+            warnings.append("SELF_INTERSECTION_CHECK_FAILED")
+            warnings_vi.append("Không kiểm tra được tự giao lưới (fail closed: si=None).")
+
+    if si_count is not None and si_count > 0:
+        warnings.append("SELF_INTERSECTIONS_DETECTED")
+        warnings_vi.append(f"Phát hiện {si_count} cặp tam giác tự giao cắt.")
+
+    is_clean_pass = (
+        not warnings
+        and is_watertight
+        and is_oriented
+        and non_manifold_edges == 0
+        and inconsistent_edges == 0
+        and si_count == 0
+    )
+    if is_clean_pass:
+        status = "PASS"
+        status_vi = "Lưới IOS sạch, kín, hướng ra ngoài, không tự giao — sẵn sàng kiểm tra bác sĩ."
+    else:
+        status = "WARN"
+        status_vi = "Lưới IOS đã qua tiền xử lý/kiểm tra nhưng còn cảnh báo hình học — cần bác sĩ xác nhận."
+
+    v_out = np.ascontiguousarray(v_rep, dtype=np.float64)
+    f_out = np.ascontiguousarray(f_rep, dtype=np.int64)
+    report = IosPreflightReport(
+        status=status,
+        status_vi=status_vi,
+        input_vertices=input_vertices,
+        input_faces=input_faces,
+        output_vertices=int(len(v_out)),
+        output_faces=int(len(f_out)),
+        removed_nonfinite_vertices=removed_nonfinite_vertices,
+        removed_nonfinite_faces=removed_nonfinite_faces,
+        removed_degenerate_faces=removed_degenerate_faces,
+        removed_repeated_vertex_faces=removed_repeated_vertex_faces,
+        removed_zero_area_faces=removed_zero_area_faces,
+        n_components_initial=n_components_initial,
+        removed_fragments_count=removed_fragments_count,
+        removed_area_ratio=removed_area_ratio,
+        non_manifold_edges=non_manifold_edges,
+        inconsistent_edges=inconsistent_edges,
+        n_boundary_edges=n_boundary_edges,
+        n_boundary_loops=n_boundary_loops,
+        is_watertight=is_watertight,
+        is_oriented=is_oriented,
+        winding_flipped=winding_flipped,
+        signed_volume_mm3=signed_volume_mm3,
+        surface_area_mm2=surface_area_mm2,
+        self_intersection_count=si_count,
+        bbox_min_mm=(float(bbox_min[0]), float(bbox_min[1]), float(bbox_min[2])),
+        bbox_max_mm=(float(bbox_max[0]), float(bbox_max[1]), float(bbox_max[2])),
+        bbox_size_mm=(float(bbox_size[0]), float(bbox_size[1]), float(bbox_size[2])),
+        warnings=tuple(warnings),
+        warnings_vi=tuple(warnings_vi),
+        phi_free=True,
+        frame="CBCT_LPS",
+        review_status="draft_ai",
+        requires_doctor_confirmation=True,
+    )
+    return report, v_out, f_out
