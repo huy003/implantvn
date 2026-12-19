@@ -34,6 +34,10 @@ param(
     [string]$SlicerSha256 = "",
     [string]$MatplotlibWheelDir = "",
     [string]$MatplotlibVersion = "",
+    [string]$NativeDllDir = "",
+    [switch]$BuildNativeDlls,
+    [string]$NativeToolchain = "auto",
+    [switch]$RequireNativeDlls,
     [string]$OutDir = "",
     [switch]$DryRun,
     [switch]$Signed,
@@ -81,6 +85,16 @@ if (-not [string]::IsNullOrWhiteSpace($SlicerInstaller) -and -not [string]::IsNu
     exit 1
 }
 
+if (-not [string]::IsNullOrWhiteSpace($NativeDllDir) -and $BuildNativeDlls) {
+    Write-Error "[DIBIX Build] Specify either -NativeDllDir or -BuildNativeDlls, not both."
+    exit 1
+}
+
+if ($NativeToolchain -notmatch '^(auto|msvc|clang-cl|mingw)$') {
+    Write-Error "[DIBIX Build] Invalid -NativeToolchain '$NativeToolchain'. Expected auto, msvc, clang-cl, or mingw."
+    exit 1
+}
+
 if ($TimestampUrl -notmatch '^https?://[^\s]+$') {
     Write-Error "[DIBIX Build] Invalid -TimestampUrl. Expected http:// or https:// URL."
     exit 1
@@ -112,6 +126,17 @@ $ExpectedSlicerVersion = "5.8.1"
 
 # Explicit allowlist and blocklist definitions (R-PKG2-6 fail-closed PHI/artifact hygiene).
 $AllowedTopDirs = @("ivn", "slicer\ImplantVN", "config", "scripts")
+$AllowedNativeFiles = @(
+    "native\ivn_bvh\ivn_bvh.dll",
+    "native\ivn_selfint\ivn_selfint.dll",
+    "native\ivn_guide_vox\ivn_guide_vox.dll",
+    "native\NATIVE_DLL_MANIFEST.json"
+)
+$AllowedNativeDllFiles = @(
+    "native\ivn_bvh\ivn_bvh.dll",
+    "native\ivn_selfint\ivn_selfint.dll",
+    "native\ivn_guide_vox\ivn_guide_vox.dll"
+)
 $BlockedDirNames = @("cases", "outputs", ".venv", "venv", ".git", "__pycache__", ".pytest_cache", "pdfs", "seg_tmp")
 $BlockedConfigSubdirs = @("config\catalogs\pdfs", "config\catalogs\local", "config\catalogs\staging")
 $BlockedFileGlobs = @("*.local.json", "*.dcm", "*.stl", "*.npz", "*.pyc", "*.pyo")
@@ -288,6 +313,28 @@ function Assert-StagingClean {
         if (Test-IsBlockedRelativePath $rel) {
             Write-Error "[DIBIX Build] FAIL-CLOSED: Blocked artifact detected in staging: $rel"
             exit 1
+        }
+        if (-not $item.PSIsContainer) {
+            $relNorm = $rel.Replace('/', '\').ToLowerInvariant()
+            if ($relNorm.StartsWith("native\")) {
+                $okNative = $false
+                foreach ($allowedRel in $AllowedNativeFiles) {
+                    if ($relNorm -eq $allowedRel.ToLowerInvariant()) {
+                        $okNative = $true
+                        break
+                    }
+                }
+                if (-not $okNative) {
+                    Write-Error "[DIBIX Build] FAIL-CLOSED: Unexpected file detected in staging\native: $rel"
+                    exit 1
+                }
+            }
+            if ($relNorm.StartsWith("docs\")) {
+                if (-not ($relNorm -match '^docs\\manual\\[^\\]+\.md$')) {
+                    Write-Error "[DIBIX Build] FAIL-CLOSED: Unexpected file detected in staging\docs: $rel"
+                    exit 1
+                }
+            }
         }
     }
     if (-not $AllowSynthetic) {
@@ -718,6 +765,48 @@ foreach ($relDir in $AllowedTopDirs) {
 # R-PKG2-6: Strip SYNTHETIC test reviewer from staged config/reviewers.json by default.
 Sanitize-StagedReviewersJson -ReviewersFile (Join-Path $StagingDir "config\reviewers.json") -AllowSynthetic ([bool]$IncludeSyntheticReviewer)
 
+# S3-PKG-3: Stage Vietnamese clinician manual and Windows deployment guide (docs\manual\*.md only).
+$ManualFiles = @()
+$ManualsBundled = $false
+$DocsDir = Join-Path $RepoRoot "docs"
+$ManualSrcDir = Join-Path $DocsDir "manual"
+if (Test-IsReparsePoint $DocsDir) {
+    Write-Error "[DIBIX Build] FAIL-CLOSED: Symlink/reparse point blocked at docs directory."
+    exit 1
+}
+if (-not (Test-Path -LiteralPath $ManualSrcDir -PathType Container) -or (Test-IsReparsePoint $ManualSrcDir)) {
+    Write-Error "[DIBIX Build] FAIL-CLOSED: Missing or symlinked docs\manual directory."
+    exit 1
+}
+$ManualDestDir = Join-Path $StagingDir "docs\manual"
+New-Item -ItemType Directory -Force -Path $ManualDestDir | Out-Null
+$ManualEntries = @(Get-ChildItem -LiteralPath $ManualSrcDir -Filter "*.md" -Force | Sort-Object Name)
+if ($ManualEntries.Count -eq 0) {
+    Write-Error "[DIBIX Build] FAIL-CLOSED: No clinician manual *.md files found in docs\manual."
+    exit 1
+}
+foreach ($mf in $ManualEntries) {
+    if (Test-IsReparsePoint $mf.FullName) {
+        Write-Error "[DIBIX Build] FAIL-CLOSED: Symlink/reparse point blocked in docs\manual: $($mf.Name)"
+        exit 1
+    }
+    if ($mf.PSIsContainer) {
+        Write-Error "[DIBIX Build] FAIL-CLOSED: Unexpected directory matching *.md in docs\manual: $($mf.Name)"
+        exit 1
+    }
+    $dstMf = Join-Path $ManualDestDir $mf.Name
+    Copy-Item -LiteralPath $mf.FullName -Destination $dstMf -Force
+    $mfSha = (Get-FileHash -LiteralPath $dstMf -Algorithm SHA256).Hash.ToLowerInvariant()
+    $ManualFiles += [ordered]@{
+        relpath = "docs/manual/$($mf.Name)"
+        sha256 = $mfSha
+        bytes = [int64]$mf.Length
+    }
+    $StagedCount++
+}
+$ManualsBundled = ($ManualFiles.Count -gt 0)
+Write-Host "[DIBIX Build] Staged $($ManualFiles.Count) Vietnamese manual files into staging\docs\manual\."
+
 $ThirdPartySrc = Join-Path $RepoRoot "THIRD_PARTY.md"
 if (-not (Test-Path -LiteralPath $ThirdPartySrc -PathType Leaf) -or (Test-IsReparsePoint $ThirdPartySrc)) {
     Write-Error "[DIBIX Build] Missing or symlinked THIRD_PARTY.md."
@@ -769,6 +858,10 @@ $SlicerSourceKind = "none"
 $DetectedSlicerVersion = ""
 $SlicerVersionSource = "none"
 $MatplotlibInstalled = $false
+$NativeDllsBundled = $false
+$NativeDllToolchainUsed = ""
+$NativeDllManifestSha = ""
+$NativeDllFiles = @()
 $SlicerTreeManifest = [ordered]@{
     sha256 = ""
     file_count = 0
@@ -785,6 +878,10 @@ if (-not $DryRun) {
     # P3-2: Fail closed unless -MatplotlibWheelDir is supplied or -AllowNoMatplotlib is explicit.
     if ([string]::IsNullOrWhiteSpace($MatplotlibWheelDir) -and -not $AllowNoMatplotlib) {
         Write-Error "[DIBIX Build] FAIL-CLOSED: -MatplotlibWheelDir is required for non-DryRun builds (needed for Step 9 PDF export). Pass -AllowNoMatplotlib to explicitly opt out."
+        exit 1
+    }
+    if ($RequireNativeDlls -and -not $BuildNativeDlls -and [string]::IsNullOrWhiteSpace($NativeDllDir)) {
+        Write-Error "[DIBIX Build] FAIL-CLOSED: -RequireNativeDlls is set; provide either -BuildNativeDlls or -NativeDllDir."
         exit 1
     }
 
@@ -1048,6 +1145,87 @@ print(json.dumps({
         Write-Host "[DIBIX Build] WARNING: Step 3 skipped because -AllowNoMatplotlib was explicitly passed; Step 9 PDF export will be unavailable."
     }
 
+    # -----------------------------------------------------------------------
+    # Step 3b: Native C++17 x64 DLL kernels (optional-clean or -RequireNativeDlls)
+    # -----------------------------------------------------------------------
+    $NativeBuilderScript = Join-Path $RepoRoot "scripts\build_windows_native_dlls.py"
+    if ($BuildNativeDlls) {
+        Write-Host "[DIBIX Build] Step 3b: Building native C++17 x64 DLLs (toolchain=$NativeToolchain)..."
+        if (-not (Test-Path -LiteralPath $NativeBuilderScript -PathType Leaf) -or (Test-IsReparsePoint $NativeBuilderScript)) {
+            Write-Error "[DIBIX Build] FAIL-CLOSED: Missing or symlinked scripts\build_windows_native_dlls.py."
+            exit 1
+        }
+        & $PythonSlicerExe -X utf8 $NativeBuilderScript --build --toolchain $NativeToolchain --out-dir $StagingDir --arch x86_64
+        if ($LASTEXITCODE -ne 0) {
+            Write-Error "[DIBIX Build] FAIL-CLOSED: Native DLL build failed (exit code $LASTEXITCODE)."
+            exit $LASTEXITCODE
+        }
+    } elseif (-not [string]::IsNullOrWhiteSpace($NativeDllDir)) {
+        Write-Host "[DIBIX Build] Step 3b: Verifying and staging prebuilt native C++17 x64 DLLs..."
+        if (-not (Test-Path -LiteralPath $NativeBuilderScript -PathType Leaf) -or (Test-IsReparsePoint $NativeBuilderScript)) {
+            Write-Error "[DIBIX Build] FAIL-CLOSED: Missing or symlinked scripts\build_windows_native_dlls.py."
+            exit 1
+        }
+        if (-not (Test-Path -LiteralPath $NativeDllDir -PathType Container) -or (Test-ReparseInChain $NativeDllDir)) {
+            Write-Error "[DIBIX Build] FAIL-CLOSED: -NativeDllDir is missing or contains a symlink/reparse point."
+            exit 1
+        }
+        & $PythonSlicerExe -X utf8 $NativeBuilderScript --verify-dir $NativeDllDir --require-manifest
+        if ($LASTEXITCODE -ne 0) {
+            Write-Error "[DIBIX Build] FAIL-CLOSED: Prebuilt native DLL verification failed (exit code $LASTEXITCODE)."
+            exit $LASTEXITCODE
+        }
+        foreach ($relNative in $AllowedNativeFiles) {
+            $srcNative = Join-Path $NativeDllDir $relNative
+            $dstNative = Join-Path $StagingDir $relNative
+            if (-not (Test-Path -LiteralPath $srcNative -PathType Leaf) -or (Test-IsReparsePoint $srcNative)) {
+                Write-Error "[DIBIX Build] FAIL-CLOSED: Missing or symlinked native artifact: $relNative"
+                exit 1
+            }
+            $dstParent = Split-Path -Parent $dstNative
+            if (-not (Test-Path -LiteralPath $dstParent)) {
+                New-Item -ItemType Directory -Force -Path $dstParent | Out-Null
+            }
+            Copy-Item -LiteralPath $srcNative -Destination $dstNative -Force
+        }
+        & $PythonSlicerExe -X utf8 $NativeBuilderScript --verify-dir $StagingDir --require-manifest
+        if ($LASTEXITCODE -ne 0) {
+            Write-Error "[DIBIX Build] FAIL-CLOSED: Staged native DLL re-verification failed (exit code $LASTEXITCODE)."
+            exit $LASTEXITCODE
+        }
+    } elseif ($RequireNativeDlls) {
+        Write-Error "[DIBIX Build] FAIL-CLOSED: -RequireNativeDlls was set, but neither -BuildNativeDlls nor -NativeDllDir was provided."
+        exit 1
+    } else {
+        Write-Host "[DIBIX Build] WARNING: Step 3b skipped (-BuildNativeDlls / -NativeDllDir not provided); Windows runtime will fall back to slower pure-Python kernels."
+    }
+
+    $StagedNativeManifestPath = Join-Path $StagingDir "native\NATIVE_DLL_MANIFEST.json"
+    if ($BuildNativeDlls -or -not [string]::IsNullOrWhiteSpace($NativeDllDir)) {
+        if (-not (Test-Path -LiteralPath $StagedNativeManifestPath -PathType Leaf)) {
+            Write-Error "[DIBIX Build] FAIL-CLOSED: Missing staged native\NATIVE_DLL_MANIFEST.json."
+            exit 1
+        }
+        $NativeManifestRaw = [System.IO.File]::ReadAllText($StagedNativeManifestPath, [System.Text.UTF8Encoding]::new($false))
+        $NativeManifestObj = $NativeManifestRaw | ConvertFrom-Json
+        $NativeDllManifestSha = (Get-FileHash -LiteralPath $StagedNativeManifestPath -Algorithm SHA256).Hash.ToLowerInvariant()
+        $NativeDllToolchainUsed = [string]$NativeManifestObj.toolchain
+        foreach ($relDll in $AllowedNativeDllFiles) {
+            $fullDll = Join-Path $StagingDir $relDll
+            $dllSha = (Get-FileHash -LiteralPath $fullDll -Algorithm SHA256).Hash.ToLowerInvariant()
+            $dllInfo = Get-Item -LiteralPath $fullDll -Force
+            $NativeDllFiles += [ordered]@{
+                relpath = $relDll.Replace('\', '/')
+                sha256 = $dllSha
+                bytes = [int64]$dllInfo.Length
+            }
+            $StagedCount++
+        }
+        $StagedCount++
+        $NativeDllsBundled = $true
+        Write-Host "[DIBIX Build] Staged $($NativeDllFiles.Count) verified native x64 DLL kernels (toolchain=$NativeDllToolchainUsed, manifest=$NativeDllManifestSha)."
+    }
+
     # R-PKG2-11: Preserve Slicer/Qt/VTK/ITK/DCMTK/PSF & matplotlib/DejaVu license notices verbatim.
     $LicensesCopied = Copy-BundledLicenses -SlicerRuntimeDir $SlicerRuntimeDest -LicensesOutDir (Join-Path $StagingDir "licenses")
     Write-Host "[DIBIX Build] Copied $LicensesCopied third-party license/notice files into staging\licenses\."
@@ -1057,7 +1235,7 @@ print(json.dumps({
     $SlicerTreeManifest = Get-TreeManifestHash -RootDir $SlicerRuntimeDest
     Write-Host "[DIBIX Build] Staged slicer-runtime manifest: $($SlicerTreeManifest.file_count) files, sha256=$($SlicerTreeManifest.sha256)"
 } else {
-    Write-Host "[DIBIX Build] Step 2-3: [DRY-RUN] Skipping Slicer staging and matplotlib wheel install."
+    Write-Host "[DIBIX Build] Step 2-3b: [DRY-RUN] Skipping Slicer staging, matplotlib wheel install, and native DLL build/copy."
 }
 
 # ---------------------------------------------------------------------------
@@ -1162,6 +1340,13 @@ $Manifest = [ordered]@{
     allow_no_matplotlib = [bool]$AllowNoMatplotlib
     matplotlib_installed = [bool]$MatplotlibInstalled
     matplotlib_wheels = $MatplotlibWheelRecords
+    native_dlls_bundled = [bool]$NativeDllsBundled
+    native_dll_required = [bool]$RequireNativeDlls
+    native_dll_toolchain = $NativeDllToolchainUsed
+    native_dll_manifest_sha256 = $NativeDllManifestSha
+    native_dll_files = $NativeDllFiles
+    manuals_bundled = [bool]$ManualsBundled
+    manual_files = $ManualFiles
     synthetic_reviewer_included = [bool]$IncludeSyntheticReviewer
     signed = [bool]$Signed
     dry_run = [bool]$DryRun

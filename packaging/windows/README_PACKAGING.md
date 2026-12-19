@@ -12,8 +12,8 @@
 |---|---|
 | `launcher/dibix_launcher.c` | Hardened Win32 Unicode GUI-subsystem launcher (`wWinMain`, `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)`, `CREATE_NO_WINDOW`, `STARTUPINFOEXW` explicit handle list). Accepts ONLY `--mode demo|clinic` (default `clinic`) and `--headless-smoke`. Uses `DIBIXStudio` (ASCII `%LOCALAPPDATA%`) or ACL-locked `C:\DIBIXData\u_<12hex_sha256_user_SID>` (non-ASCII `%LOCALAPPDATA%`, created atomically with `ConvertStringSecurityDescriptorToSecurityDescriptorW` SDDL plus `icacls` and `GetNamedSecurityInfoW` owner + `SE_DACL_PROTECTED` checks on `u_<12hex>` and every data subdir), redirects `TMP`/`TEMP`/`TMPDIR` to per-instance `<data_root>\tmp\p_<pid>_<ticks>` (reaping only dead-PID dirs on start and cleaning only its own dir on exit), unconditionally overrides PHI/data env vars in the shared-machine branch, sets `PIP_NO_INDEX=1` and `PIP_DISABLE_PIP_VERSION_CHECK=1`, passes `--ignore-slicerrc --disable-settings`, rotates `launch_YYYYMMDD_HHMMSS.log`, and displays fixed path-free Vietnamese `MessageBoxW` dialogs on failure. |
 | `launcher/dibix_launcher.rc` | Win32 resource script embedding `VERSIONINFO` (`CompanyName=DITHABI`, `ProductName=DIBIX Studio`, `FileDescription=DIBIX Studio - Implant`) and optional `assets\dibix_studio.ico`. |
-| `dibix_studio.iss` | Inno Setup 6 installer script (fixed `AppId`, `DIBIXStudio` folder with no space, `PrivilegesRequired=lowest` with `PrivilegesRequiredOverridesAllowed=dialog commandline`, Pascal `IsAsciiPath` checking both `{localappdata}` and `{tmp}` with per-machine `{autopf}\DIBIXStudio` fallback for non-ASCII usernames, pre-creates hardened `C:\DIBIXData` during elevated per-machine installs, `[InstallDelete]` clearing stale `ivn`, `slicer\ImplantVN`, `scripts`, and `config` on upgrade, `[UninstallDelete]` on `{app}` only, `"DIBIX Studio"` clinic default + `"DIBIX Studio (Demo)"` shortcuts, `runasoriginaluser` postinstall actions, and `INSTALL_NOTICE.txt`). |
-| `build_installer.ps1` | Reproducible offline staging & build script (ASCII-only, CRLF, PowerShell 5.1 compatible). Verifies Slicer 5.8.1 NSIS installer (`-SlicerInstaller`) or ZIP (`-SlicerZip`) SHA-256 (fail-closed), enforces Python `3.9.*`, `numpy==1.26.4`, `pydicom==2.4.4`, and Slicer runtime version `5.8.1` (unless `-AllowUnverifiedSlicerVersion`), computes `slicer_tree_manifest_sha256`, strips `SYNTHETIC-REVIEWER-1` from staged `config/reviewers.json` by default, requires `-MatplotlibWheelDir` in non-`-DryRun` builds unless `-AllowNoMatplotlib`, installs pinned `matplotlib<3.10` offline (`--no-index --no-deps -c constraints.txt`) with hard pins, pre/post `pip freeze` verification, and wheel SHA-256 recording, copies Slicer/Qt/VTK/ITK/DCMTK/PSF and matplotlib/DejaVu licenses verbatim into `licenses\`, compiles `DIBIXStudio.exe`, writes `BUILD_MANIFEST.json`, invokes `ISCC.exe`, emits `.sha256`, and optionally runs `signtool verify /pa`. |
+| `dibix_studio.iss` | Inno Setup 6 installer script (fixed `AppId`, `DIBIXStudio` folder with no space, `PrivilegesRequired=lowest` with `PrivilegesRequiredOverridesAllowed=dialog commandline`, Pascal `IsAsciiPath` checking both `{localappdata}` and `{tmp}` with per-machine `{autopf}\DIBIXStudio` fallback for non-ASCII usernames, pre-creates hardened `C:\DIBIXData` during elevated per-machine installs, `[InstallDelete]` clearing stale `ivn`, `slicer\ImplantVN`, `scripts`, `config`, `native`, and `docs\manual` on upgrade, `[UninstallDelete]` on `{app}` only, `"DIBIX Studio"` clinic default + `"DIBIX Studio (Demo)"` + Vietnamese manual shortcuts, `runasoriginaluser` postinstall actions, and `INSTALL_NOTICE.txt`). |
+| `build_installer.ps1` | Reproducible offline staging & build script (ASCII-only, CRLF, PowerShell 5.1 compatible). Verifies Slicer 5.8.1 NSIS installer (`-SlicerInstaller`) or ZIP (`-SlicerZip`) SHA-256 (fail-closed), enforces Python `3.9.*`, `numpy==1.26.4`, `pydicom==2.4.4`, and Slicer runtime version `5.8.1` (unless `-AllowUnverifiedSlicerVersion`), computes `slicer_tree_manifest_sha256`, strips `SYNTHETIC-REVIEWER-1` from staged `config/reviewers.json` by default, requires `-MatplotlibWheelDir` in non-`-DryRun` builds unless `-AllowNoMatplotlib`, installs pinned `matplotlib<3.10` offline (`--no-index --no-deps -c constraints.txt`) with hard pins, pre/post `pip freeze` verification, and wheel SHA-256 recording, stages Vietnamese manuals (`docs\manual\*.md`), optionally builds/verifies the 3 zero-dep C++17 native x64 DLL kernels (`ivn_bvh.dll`, `ivn_selfint.dll`, `ivn_guide_vox.dll` + `NATIVE_DLL_MANIFEST.json` via `scripts\build_windows_native_dlls.py`, strict fail-closed with `-RequireNativeDlls`), copies Slicer/Qt/VTK/ITK/DCMTK/PSF and matplotlib/DejaVu licenses verbatim into `licenses\`, compiles `DIBIXStudio.exe`, writes `BUILD_MANIFEST.json`, invokes `ISCC.exe`, emits `.sha256`, and optionally runs `signtool verify /pa`. |
 
 ---
 
@@ -46,14 +46,38 @@ powershell -ExecutionPolicy Bypass -File packaging\windows\build_installer.ps1 `
     -Version 0.1.0-beta `
     -SlicerInstaller C:\BuildInputs\Slicer-5.8.1-win-amd64.exe `
     -SlicerSha256 <64-char-lowercase-sha256> `
-    -MatplotlibWheelDir C:\BuildInputs\matplotlib_py39_wheels
+    -MatplotlibWheelDir C:\BuildInputs\matplotlib_py39_wheels `
+    -BuildNativeDlls `
+    -NativeToolchain msvc `
+    -RequireNativeDlls
 ```
-*(Alternatively pass `-SlicerZip <zip>` instead of `-SlicerInstaller <exe>`.)*
+*(Alternatively pass `-SlicerZip <zip>` instead of `-SlicerInstaller <exe>`, and `-NativeDllDir C:\BuildInputs\ivn_native_x64` instead of `-BuildNativeDlls` to bundle prebuilt verified DLLs.)*
 
 Outputs under `outputs\installer\`:
 - `DIBIX-Studio-Setup-0.1.0-beta-win64.exe`
 - `DIBIX-Studio-Setup-0.1.0-beta-win64.exe.sha256`
-- `staging\BUILD_MANIFEST.json` (schema `dibix.windows_build_manifest/2`: includes `slicer_source_kind`, `slicer_sha256`, `slicer_runtime_version`, `slicer_version_source`, `allow_unverified_slicer_version`, `slicer_tree_manifest_sha256`, `slicer_tree_file_count`, `allow_no_matplotlib`, `matplotlib_installed`, `matplotlib_wheels` SHA-256 list, and `synthetic_reviewer_included`)
+- `staging\native\ivn_{bvh,selfint,guide_vox}\ivn_{bvh,selfint,guide_vox}.dll` + `staging\native\NATIVE_DLL_MANIFEST.json` *(when `-BuildNativeDlls` or `-NativeDllDir` is supplied)*
+- `staging\docs\manual\*.md` *(Vietnamese clinician manual, demo script, and Windows deployment guide)*
+- `staging\BUILD_MANIFEST.json` (schema `dibix.windows_build_manifest/2`: includes `slicer_source_kind`, `slicer_sha256`, `slicer_runtime_version`, `slicer_version_source`, `allow_unverified_slicer_version`, `slicer_tree_manifest_sha256`, `slicer_tree_file_count`, `allow_no_matplotlib`, `matplotlib_installed`, `matplotlib_wheels` SHA-256 list, `native_dlls_bundled`, `native_dll_required`, `native_dll_toolchain`, `native_dll_manifest_sha256`, `native_dll_files`, `manuals_bundled`, `manual_files`, and `synthetic_reviewer_included`)
+
+### B2. Native C++17 x64 DLL Kernels & Vietnamese Manuals (`S3-PKG-3`)
+
+Zero compiled `.dll`/`.dylib`/`.so` binaries are committed to git. On a Windows x64 build workstation, build or verify the three zero-dependency C++17 kernels (`ivn_bvh.dll`, `ivn_selfint.dll`, `ivn_guide_vox.dll` — exact `/fp:precise` or `-ffp-contract=off` arithmetic, static CRT `/MT` or `-static`) using `scripts\build_windows_native_dlls.py`:
+
+```powershell
+# Inspect deterministic commands for MSVC cl.exe, clang-cl, and MinGW g++
+python -X utf8 scripts\build_windows_native_dlls.py --plan --json
+
+# Build all 3 Windows x64 DLLs and emit native\NATIVE_DLL_MANIFEST.json
+python -X utf8 scripts\build_windows_native_dlls.py --build --toolchain auto --out-dir C:\BuildInputs\ivn_native_x64 --json
+
+# Verify prebuilt DLLs (PE32+ 0x8664 arch, exact exported C ABI symbols, SHA-256, no symlinks)
+python -X utf8 scripts\build_windows_native_dlls.py --verify-dir C:\BuildInputs\ivn_native_x64 --require-manifest --json
+```
+
+On macOS/Linux dev hosts, `--host-verify --strict-warnings --json` compiles all 3 exact sources into a temp directory and verifies exported symbols and `ivn_guide_vox` ABI struct sizes (`112` and `128` bytes).
+
+If neither `-BuildNativeDlls` nor `-NativeDllDir` is passed (and `-RequireNativeDlls` is omitted), `build_installer.ps1` completes cleanly with `native_dlls_bundled: false` and warns that the runtime will fall back to slower pure-Python geometry kernels. Pass `-RequireNativeDlls` for release builds to fail closed without verified x64 DLLs. All `docs\manual\*.md` files are staged automatically into `{app}\docs\manual\`.
 
 ### C. Signed Clinic Release Build (`signtool` + `verify /pa`)
 ```powershell
