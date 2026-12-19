@@ -9,6 +9,9 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import partial
+import logging
+import sys
+import time
 from typing import Any, Callable, List, Optional
 
 try:
@@ -22,10 +25,12 @@ except ImportError:
 from ivn.review import ReviewGraph as _REVIEW_GRAPH_CLS
 
 from ..logic.crown_implant_ratio_step import (
+    crown_implant_ratio_diagnostics,
     evaluate_draft_crown_implant_ratio_qc,
     format_crown_implant_ratio_qc_status,
 )
 from ..logic.custom_abutment_step import (
+    custom_abutment_diagnostics,
     evaluate_draft_custom_abutment_qc,
     format_custom_abutment_qc_status,
 )
@@ -36,6 +41,7 @@ from ..logic.prosthetic_step import (
     ProstheticStepError,
     ProstheticStepPresenter,
     axis_from_points,
+    compute_crown_tibase,
     draft_tibase_inputs,
     draft_print_model,
     solve_draft_crown,
@@ -44,6 +50,12 @@ from ..logic.prosthetic_step import (
     publish_closed_curve,
     publish_mesh,
 )
+
+_LOGGER = logging.getLogger(__name__)
+_FAST_POLL_MS = 80
+_BUSY_TIBASE_TEXT = "Đang tính... tạo mão trên Ti-base và kiểm QC trụ."
+_BUSY_COLLISION_TEXT = "Đang tính... kiểm & giải va chạm mão đơn."
+_STALE_INPUTS_TEXT = "Đầu vào đã thay đổi — vui lòng chạy lại."
 
 _ERR_STYLE = "background-color: #b91c1c; color: #ffffff; font-weight: bold; padding: 4px;"
 _WARN_STYLE = "background-color: #92400e; color: #ffffff; font-weight: bold; padding: 4px;"
@@ -82,9 +94,197 @@ class _Identity:
     __hash__ = None  # type: ignore[assignment]
 
 
+@dataclass(frozen=True)
+class _PoseSnapshot:
+    """Immutable plain-tuple snapshot of an implant pose handed to worker threads."""
+
+    platform_lps: tuple
+    axis_lps: tuple
+    diameter_mm: Optional[float] = None
+    length_mm: Optional[float] = None
+
+
+def _snapshot_pose(pose: Any) -> _PoseSnapshot:
+    platform = tuple(float(v) for v in pose.platform_lps)
+    axis = tuple(float(v) for v in pose.axis_lps)
+    diam_raw = getattr(pose, "diameter_mm", None)
+    len_raw = getattr(pose, "length_mm", None)
+    diam = float(diam_raw) if diam_raw is not None else None
+    length = float(len_raw) if len_raw is not None else None
+    return _PoseSnapshot(platform_lps=platform, axis_lps=axis, diameter_mm=diam, length_mm=length)
+
+
+def _node_key(node: Any) -> tuple:
+    if node is None:
+        return (None, None, None)
+    get_id = getattr(node, "GetID", None)
+    node_id = get_id() if callable(get_id) else None
+    poly_mtime = None
+    get_poly = getattr(node, "GetPolyData", None)
+    if callable(get_poly):
+        poly = get_poly()
+        if poly is not None:
+            get_mtime = getattr(poly, "GetMTime", None)
+            if callable(get_mtime):
+                poly_mtime = get_mtime()
+    node_mtime = None
+    get_node_mtime = getattr(node, "GetMTime", None)
+    if callable(get_node_mtime):
+        node_mtime = get_node_mtime()
+    return (_Identity(node) if node_id is None else node_id, poly_mtime, node_mtime)
+
+
+def _set_btn_enabled(btn: Any, enabled: bool) -> None:
+    if btn is None:
+        return
+    setter = getattr(btn, "setEnabled", None)
+    if callable(setter):
+        setter(bool(enabled))
+    else:
+        try:
+            btn.enabled = bool(enabled)
+        except (AttributeError, TypeError) as exc:
+            _LOGGER.debug("ProstheticPanel._set_btn_enabled skipped (%s)", type(exc).__name__)
+
+
+def _resolve_tibase_meshes(job: dict) -> tuple:
+    import numpy as np
+
+    cv, cf = job["cv"], job["cf"]
+    tv, tf = job["tv"], job["tf"]
+    if job["auto"] and (cv is None or tv is None):
+        draft_crown, draft_base = draft_tibase_inputs(job["ios_v"], job["pose_snap"], site_fdi=job["site"])
+        if cv is None:
+            cv, cf = draft_crown
+        if tv is None:
+            tv, tf = draft_base
+    tibase_diam = job["tibase_diam"]
+    if job["use_emergence"] and tibase_diam is None:
+        # Ước lượng đường kính từ mesh Ti-base quanh trục cục bộ khi người dùng bật vát 45° thủ công
+        ax_l = job["axis_lps"]
+        org_l = job["axis_origin_lps"]
+        rel_tb = tv - org_l
+        rad_tb = np.linalg.norm(rel_tb - np.outer(rel_tb @ ax_l, ax_l), axis=1)
+        tibase_diam = float(2.0 * np.max(rad_tb))
+    return cv, cf, tv, tf, tibase_diam
+
+
+def _eval_tibase_qc_payload(job: dict, tv: Any, axis_coronal: Any, axis_origin: Any, *, review_graph: Any) -> tuple:
+    gingival_mesh = job["gingival_mesh"]
+    if gingival_mesh is None and not job["gingival_extract_failed"]:
+        return None, "MISSING_REGISTERED_IOS"
+    if gingival_mesh is None or axis_coronal is None or axis_origin is None:
+        return None, "QC_UNAVAILABLE"
+    try:
+        abt_bundle = evaluate_draft_custom_abutment_qc(
+            platform_center_lps=axis_origin,
+            axis_apical_to_coronal_lps=axis_coronal,
+            tibase_vertices_lps=tv,
+            gingival_vertices_lps=gingival_mesh[0],
+            gingival_faces=gingival_mesh[1],
+            platform_diameter_mm=job["qc_platform_diameter"],
+            screw_channel_enabled=job["screw_enabled"],
+            screw_channel_diameter_mm=job["qc_screw_diam"],
+            site_fdi=job["qc_site_fdi"],
+            fdi_confirmed=job["qc_fdi_confirmed"],
+            manual_axis_origin=job["manual_axis_origin"],
+            preset_path=job["custom_abutment_qc_preset_path"],
+            review_graph=review_graph,
+        )
+        return abt_bundle, None
+    except Exception:  # noqa: BLE001 - fail-closed QC must never discard _tibase_node or echo raw exception
+        return None, "QC_UNAVAILABLE"
+
+
+def _compute_tibase_job(job: dict) -> dict:
+    """Pure worker entry point for Step 6 Ti-base build + QC (zero MRML/Qt/presenter/ReviewGraph)."""
+    cv, cf, tv, tf, tibase_diam = _resolve_tibase_meshes(job)
+    res, messages = compute_crown_tibase(
+        cv,
+        cf,
+        tv,
+        tf,
+        axis_lps=job["axis_lps"],
+        axis_origin_lps=job["axis_origin_lps"],
+        cement_spacer_mm=job["cement_spacer_mm"],
+        screw_channel_enabled=job["screw_enabled"],
+        screw_channel_diameter_mm=job["screw_channel_diameter_mm"],
+        min_thickness_mm=job["min_thickness_mm"],
+        chimney_reach=job["chimney_reach"],
+        backend=job["backend"],
+        tibase_diameter_mm=tibase_diam,
+        tibase_preset_path=job["tibase_preset_path"],
+    )
+    abt_bundle, abt_error = _eval_tibase_qc_payload(
+        job,
+        tv,
+        job["axis_lps"],
+        job["axis_origin_lps"],
+        review_graph=None,
+    )
+    return {
+        "res": res,
+        "messages": messages,
+        "tv": tv,
+        "abt_bundle": abt_bundle,
+        "abt_error": abt_error,
+    }
+
+
+def _eval_collision_qc_payload(job: dict, result: Any, *, review_graph: Any) -> tuple:
+    try:
+        ci_bundle = evaluate_draft_crown_implant_ratio_qc(
+            job["pose_snap"],
+            result,
+            site_fdi=job["site"],
+            fdi_confirmed=job["fdi_confirmed"],
+            preset_path=job["preset_path"],
+            review_graph=review_graph,
+        )
+        return ci_bundle, None
+    except Exception:  # noqa: BLE001 - fail-closed QC must never discard CrownContact or echo raw exception
+        return None, "QC_UNAVAILABLE"
+
+
+def _compute_collision_job(job: dict) -> dict:
+    """Pure worker entry point for Step 6 collision solve + C-I QC (zero MRML/Qt/presenter/ReviewGraph)."""
+    result = solve_draft_crown(
+        job["pose_snap"],
+        job["ios_v"],
+        site_fdi=job["site"],
+        shape=job["shape"],
+        md_mm=job["md_mm"],
+        bl_mm=job["bl_mm"],
+        height_mm=job["height_mm"],
+        opposing_gap_mm=job["opposing_gap_mm"],
+        proximal_gap_mm=job["proximal_gap_mm"],
+        min_wall_mm=job["min_wall_mm"],
+    )
+    ci_bundle, ci_error = _eval_collision_qc_payload(job, result, review_graph=None)
+    return {
+        "result": result,
+        "ci_bundle": ci_bundle,
+        "ci_error": ci_error,
+    }
+
+
 class ProstheticPanel:
     """Widget phục hình; ``presenter`` giữ trạng thái, panel chỉ đọc node MRML, gọi presenter và hiển thị nhãn."""
 
+    _fast_worker: Any = None
+    _tibase_future: Any = None
+    _collision_future: Any = None
+    _tibase_timer: Any = None
+    _collision_timer: Any = None
+    _tibase_gen: int = 0
+    _collision_gen: int = 0
+    tibase_busy: bool = False
+    collision_busy: bool = False
+    _tibase_job: Any = None
+    _collision_job: Any = None
+    tibase_btn: Any = None
+    collision_btn: Any = None
+    collision_label: Any = None
     last_ci_ratio_qc: Any = None
     last_ci_ratio_diagnostics: Any = None
     ci_ratio_qc_error: Optional[str] = None
@@ -128,6 +328,20 @@ class ProstheticPanel:
         self._print_future = None
         self._print_timer = None
         self._worker = None
+        self._fast_worker = None
+        self._tibase_future = None
+        self._collision_future = None
+        self._tibase_timer = None
+        self._collision_timer = None
+        self._tibase_gen = 0
+        self._collision_gen = 0
+        self.tibase_busy = False
+        self.collision_busy = False
+        self._tibase_job = None
+        self._collision_job = None
+        self.tibase_btn = None
+        self.collision_btn = None
+        self.collision_label = None
         self.last_print = self.last_collision = None
         self.last_ci_ratio_qc: Any = None
         self.last_ci_ratio_diagnostics: Any = None
@@ -247,7 +461,7 @@ class ProstheticPanel:
         self.margin_preview_btn.clicked.connect(lambda _c=False: self._run(self._on_margin_preview))
         self.margin_btn.clicked.connect(lambda _c=False: self._run(self._on_margin))
         self.bottom_btn.clicked.connect(lambda _c=False: self._run(self._on_bottom))
-        self.tibase_btn.clicked.connect(lambda _c=False: self._run(self._on_tibase))
+        self.tibase_btn.clicked.connect(lambda _c=False: self._run(self._start_tibase))
         for b in (self.margin_preview_btn, self.margin_btn, self.bottom_btn, self.tibase_btn):
             row.addWidget(b)
         lay.addLayout(row)
@@ -299,7 +513,7 @@ class ProstheticPanel:
         form.addRow("Khe hai bên minh họa", self.proximal_spin)
         form.addRow("Khe đối khớp minh họa", self.gap_spin)
         self.collision_btn = qt.QPushButton("Kiểm & giải va chạm mão đơn")
-        self.collision_btn.clicked.connect(lambda _c=False: self._run(self._on_collision))
+        self.collision_btn.clicked.connect(lambda _c=False: self._run(self._start_collision))
         form.addRow(self.collision_btn)
         self.collision_label = qt.QLabel("")
         self.collision_label.setWordWrap(True)
@@ -355,50 +569,257 @@ class ProstheticPanel:
             self._remove_draft(key)
             raise
 
-    def _on_collision(self):
-        self._drop_crown()
+    def _ensure_fast_worker(self) -> ThreadPoolExecutor:
+        worker = getattr(self, "_fast_worker", None)
+        if worker is None:
+            worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ivn-prosthetic-fast")
+            self._fast_worker = worker
+        return worker
+
+    def _start_fast_timer(self, kind: str) -> None:
+        if not (_HAS_QT and hasattr(qt, "QTimer")):
+            return
+        attr = f"_{kind}_timer"
+        timer = getattr(self, attr, None)
+        if timer is None:
+            parent = self.widget if getattr(self, "widget", None) is not None else None
+            timer = qt.QTimer(parent) if parent is not None else qt.QTimer()
+            timer.setInterval(_FAST_POLL_MS)
+            cb = self._poll_tibase if kind == "tibase" else self._poll_collision
+            timer.timeout.connect(cb)
+            setattr(self, attr, timer)
+        timer.start()
+
+    def _restore_tibase_busy_label(self) -> None:
+        prev = getattr(self, "_tibase_prev_qc_text", None)
+        self._tibase_prev_qc_text = None
+        if prev is not None:
+            qc_label = getattr(self, "custom_abutment_qc_label", None)
+            if qc_label is not None and hasattr(qc_label, "setText"):
+                qc_label.setText(prev)
+
+    def _restore_collision_busy_label(self) -> None:
+        prev = getattr(self, "_collision_prev_label_text", None)
+        self._collision_prev_label_text = None
+        if prev is not None:
+            collision_label = getattr(self, "collision_label", None)
+            if collision_label is not None and hasattr(collision_label, "setText"):
+                collision_label.setText(prev)
+
+    def _invalidate_tibase_job(self) -> bool:
+        was_busy = bool(getattr(self, "tibase_busy", False)) or getattr(self, "_tibase_future", None) is not None
+        self._tibase_gen = int(getattr(self, "_tibase_gen", 0)) + 1
+        fut = getattr(self, "_tibase_future", None)
+        self._tibase_future = None
+        self._tibase_job = None
+        self.tibase_busy = False
+        timer = getattr(self, "_tibase_timer", None)
+        if timer is not None and hasattr(timer, "stop"):
+            timer.stop()
+        if fut is not None:
+            try:
+                fut.cancel()
+            except Exception as exc:  # noqa: BLE001
+                _LOGGER.debug("ProstheticPanel._invalidate_tibase_job: cancel skipped (%s)", type(exc).__name__)
+        _set_btn_enabled(getattr(self, "tibase_btn", None), True)
+        self._restore_tibase_busy_label()
+        return was_busy
+
+    def _invalidate_collision_job(self) -> bool:
+        was_busy = bool(getattr(self, "collision_busy", False)) or getattr(self, "_collision_future", None) is not None
+        self._collision_gen = int(getattr(self, "_collision_gen", 0)) + 1
+        fut = getattr(self, "_collision_future", None)
+        self._collision_future = None
+        self._collision_job = None
+        self.collision_busy = False
+        timer = getattr(self, "_collision_timer", None)
+        if timer is not None and hasattr(timer, "stop"):
+            timer.stop()
+        if fut is not None:
+            try:
+                fut.cancel()
+            except Exception as exc:  # noqa: BLE001
+                _LOGGER.debug("ProstheticPanel._invalidate_collision_job: cancel skipped (%s)", type(exc).__name__)
+        _set_btn_enabled(getattr(self, "collision_btn", None), True)
+        self._restore_collision_busy_label()
+        return was_busy
+
+    def cancel_tibase(self, *_args: Any) -> None:
+        """Hủy tác vụ tạo mão trên Ti-base đang chạy; giữ nguyên _tibase_node và ReviewGraph."""
+        was_busy = self._invalidate_tibase_job()
+        if was_busy:
+            self._show("Đã hủy tạo mão trên Ti-base.", _WARN_STYLE)
+            shell_refresh = getattr(self, "_shell_refresh", None)
+            if callable(shell_refresh):
+                shell_refresh()
+
+    def cancel_collision(self, *_args: Any) -> None:
+        """Hủy tác vụ kiểm & giải va chạm đang chạy; giữ nguyên CrownContact và ReviewGraph."""
+        was_busy = self._invalidate_collision_job()
+        if was_busy:
+            self._show("Đã hủy kiểm & giải va chạm mão đơn.", _WARN_STYLE)
+            shell_refresh = getattr(self, "_shell_refresh", None)
+            if callable(shell_refresh):
+                shell_refresh()
+
+    def wait_tibase(self, timeout_s: float = 60.0) -> Any:
+        """Chờ tác vụ tạo mão trên Ti-base hoàn tất (bơm Qt processEvents)."""
+        deadline = time.monotonic() + max(0.0, float(timeout_s))
+        while self.tibase_busy or getattr(self, "_tibase_future", None) is not None:
+            slicer_mod = sys.modules.get("slicer")
+            app = getattr(slicer_mod, "app", None) if slicer_mod is not None else None
+            if app is not None and hasattr(app, "processEvents"):
+                app.processEvents()
+            self._poll_tibase()
+            if not (self.tibase_busy or getattr(self, "_tibase_future", None) is not None) or time.monotonic() >= deadline:
+                break
+            time.sleep(0.02)
+        presenter = getattr(self, "presenter", None)
+        state = getattr(presenter, "state", None) if presenter is not None else None
+        return getattr(state, "crown_tibase", None) if state is not None else None
+
+    def wait_collision(self, timeout_s: float = 60.0) -> Any:
+        """Chờ tác vụ kiểm & giải va chạm mão đơn hoàn tất (bơm Qt processEvents)."""
+        deadline = time.monotonic() + max(0.0, float(timeout_s))
+        while self.collision_busy or getattr(self, "_collision_future", None) is not None:
+            slicer_mod = sys.modules.get("slicer")
+            app = getattr(slicer_mod, "app", None) if slicer_mod is not None else None
+            if app is not None and hasattr(app, "processEvents"):
+                app.processEvents()
+            self._poll_collision()
+            if not (self.collision_busy or getattr(self, "_collision_future", None) is not None) or time.monotonic() >= deadline:
+                break
+            time.sleep(0.02)
+        return self.last_collision
+
+    def _collision_job_key(self) -> tuple:
+        shape_combo = getattr(self, "shape_combo", None)
+        shape_data = getattr(shape_combo, "currentData", None) if shape_combo is not None else None
+        def _spin_val(name: str) -> Any:
+            sp = getattr(self, name, None)
+            return float(sp.value) if sp is not None else None
+        return (
+            self._input_key(),
+            shape_data,
+            _spin_val("md_spin"),
+            _spin_val("bl_spin"),
+            _spin_val("height_spin"),
+            _spin_val("gap_spin"),
+            _spin_val("proximal_spin"),
+            _spin_val("min_thk_spin"),
+        )
+
+    def _tibase_job_key(self) -> tuple:
+        combos = getattr(self, "combos", None) or {}
+        def _combo_node(label: str) -> Any:
+            cb = combos.get(label)
+            return cb.currentNode() if cb is not None and hasattr(cb, "currentNode") else None
+        def _spin_val(name: str) -> Any:
+            sp = getattr(self, name, None)
+            return float(sp.value) if sp is not None else None
+        def _check_val(name: str) -> bool:
+            ck = getattr(self, name, None)
+            return bool(ck.isChecked()) if ck is not None and hasattr(ck, "isChecked") else False
+        reach_cb = getattr(self, "reach_combo", None)
+        backend_cb = getattr(self, "backend_combo", None)
+        return (
+            self._input_key(),
+            _node_key(_combo_node("Mão ngoài (model kín)")),
+            _node_key(_combo_node("Ti-base (model kín)")),
+            _node_key(_combo_node("Trục (đường 2 điểm: gốc → hướng +)")),
+            _spin_val("cement_spin"),
+            _spin_val("min_thk_spin"),
+            _check_val("channel_check"),
+            _spin_val("channel_d_spin"),
+            _check_val("emergence_check"),
+            getattr(reach_cb, "currentData", None) if reach_cb is not None else None,
+            getattr(backend_cb, "currentData", None) if backend_cb is not None else None,
+        )
+
+    def _prep_collision(self, *, for_async: bool) -> dict:
+        import numpy as np
+
         v, _ = self._registered_mesh()
         pose = self.session.current_real_pose()
         if pose is None:
             raise ProstheticStepError("Đặt vị trí implant ở Bước 7 trước khi tạo mão")
         raw_fdi_confirmed = getattr(self.session, "real_fdi_confirmed", None)
         fdi_confirmed = raw_fdi_confirmed is not None
-        site = raw_fdi_confirmed or (46 if self.session.demo_bundle.pathway == "mandible" else 16)
-        result = solve_draft_crown(
-            pose, v, site_fdi=site, shape=self.shape_combo.currentData,
-            md_mm=self.md_spin.value, bl_mm=self.bl_spin.value, height_mm=self.height_spin.value,
-            opposing_gap_mm=self.gap_spin.value, proximal_gap_mm=self.proximal_spin.value,
-            min_wall_mm=self.min_thk_spin.value)
+        site = int(raw_fdi_confirmed or (46 if self.session.demo_bundle.pathway == "mandible" else 16))
+        rg = getattr(getattr(self.session, "gate", None), "graph", None)
+        live_rg = rg if type(rg) is _REVIEW_GRAPH_CLS else None
+        return {
+            "ios_v": np.array(v, dtype=np.float64, copy=True),
+            "pose_snap": _snapshot_pose(pose),
+            "raw_pose": None if for_async else pose,
+            "site": site,
+            "fdi_confirmed": fdi_confirmed,
+            "shape": self.shape_combo.currentData,
+            "shape_text": str(self.shape_combo.currentText),
+            "md_mm": float(self.md_spin.value),
+            "bl_mm": float(self.bl_spin.value),
+            "height_mm": float(self.height_spin.value),
+            "opposing_gap_mm": float(self.gap_spin.value),
+            "proximal_gap_mm": float(self.proximal_spin.value),
+            "min_wall_mm": float(self.min_thk_spin.value),
+            "preset_path": self._ci_ratio_qc_preset_path,
+            "live_rg": live_rg,
+            "job_key": self._collision_job_key() if for_async else None,
+            "gen": int(getattr(self, "_collision_gen", 0)),
+        }
+
+    def _publish_collision(self, job: dict, payload: dict, *, is_async: bool) -> None:
+        if is_async:
+            if (
+                job["gen"] != int(getattr(self, "_collision_gen", 0))
+                or getattr(self.session, "current_step", None) != 6
+                or getattr(getattr(self.session, "gate", None), "graph", None) is not job["live_rg"]
+                or self._collision_job_key() != job["job_key"]
+            ):
+                self._show(_STALE_INPUTS_TEXT, _WARN_STYLE)
+                return
+        result = payload["result"]
+        ci_bundle = payload["ci_bundle"]
+        ci_error = payload["ci_error"]
+        if is_async and ci_bundle is not None and job["live_rg"] is not None:
+            try:
+                ci_bundle = dict(ci_bundle)
+                ci_bundle["diagnostics"] = crown_implant_ratio_diagnostics(
+                    ci_bundle["qc"],
+                    case_tag=ci_bundle["diagnostics"]["case_tag"],
+                    review_graph=job["live_rg"],
+                )
+            except Exception:  # noqa: BLE001 - fail-closed QC must never discard CrownContact or echo raw exception
+                ci_bundle = None
+                ci_error = "QC_UNAVAILABLE"
+        old_crown = self._draft_nodes.get("CrownContact") if is_async else None
         self._publish_draft("CrownContact", result.crown_vertices, result.crown_faces, _COLOR_CROWN)
+        if old_crown is not None and old_crown is not self._draft_nodes.get("CrownContact"):
+            old_scene = old_crown.GetScene() if getattr(old_crown, "GetScene", None) is not None else None
+            if old_scene is not None:
+                old_display = old_crown.GetDisplayNode() if getattr(old_crown, "GetDisplayNode", None) is not None else None
+                old_scene.RemoveNode(old_crown)
+                if old_display is not None and old_display.GetScene() is not None:
+                    old_scene.RemoveNode(old_display)
         self.last_collision = result
         qc = result.qc_reports["collision"]
         collision_label = getattr(self, "collision_label", None)
         if collision_label is not None:
             collision_label.setText(
-                f"ESTIMATED · {self.shape_combo.currentText} · {len(qc['modes'])} bước · "
+                f"ESTIMATED · {job['shape_text']} · {len(qc['modes'])} bước · "
                 f"dịch {qc['translation_mm']:.3f} mm · co M-D {100 * qc['shrink_fraction']:.2f}%. "
                 "Khe minh họa gần / xa / đối khớp "
                 f"{result.mesial_contact.min_signed_distance_mm:.3f} / "
                 f"{result.distal_contact.min_signed_distance_mm:.3f} / "
                 f"{result.occlusal_contact.min_signed_distance_mm:.3f} mm.")
-        rg = getattr(getattr(self.session, "gate", None), "graph", None)
-        live_rg = rg if type(rg) is _REVIEW_GRAPH_CLS else None
-        try:
-            ci_bundle = evaluate_draft_crown_implant_ratio_qc(
-                pose,
-                result,
-                site_fdi=site,
-                fdi_confirmed=fdi_confirmed,
-                preset_path=self._ci_ratio_qc_preset_path,
-                review_graph=live_rg,
-            )
+        if ci_bundle is not None and ci_error is None:
             ci_txt = format_crown_implant_ratio_qc_status(ci_bundle)
             ci_status = ci_bundle["diagnostics"]["status"]
             ci_src = ci_bundle["preset_source"]
             self.last_ci_ratio_qc = ci_bundle["qc"]
             self.last_ci_ratio_diagnostics = ci_bundle["diagnostics"]
             self.ci_ratio_qc_error = None
-        except Exception:  # noqa: BLE001 - fail-closed QC must never discard CrownContact or echo raw exception
+        else:
             self.last_ci_ratio_qc = None
             self.last_ci_ratio_diagnostics = None
             self.ci_ratio_qc_error = "QC_UNAVAILABLE"
@@ -411,7 +832,7 @@ class ProstheticPanel:
                 node.SetAttribute("ImplantVN.CrownImplantRatioStatus", str(ci_status))
                 node.SetAttribute("ImplantVN.CrownImplantPresetSource", str(ci_src))
             except Exception:  # noqa: BLE001 - MRML metadata failure must not abort Step 6 draft or lose QC state
-                pass
+                _LOGGER.debug("ProstheticPanel._publish_collision: SetAttribute skipped")
         if self.ci_ratio_label is not None:
             self.ci_ratio_label.setText(ci_txt)
         if ci_status == "PASS":
@@ -424,6 +845,84 @@ class ProstheticPanel:
                 f"Mão minh họa · QC C-I {ci_status} · ESTIMATED · không đánh giá khớp cắn thật, cần bác sĩ xác nhận.",
                 _ERR_STYLE,
             )
+
+    def _on_collision(self):
+        self._drop_crown()
+        job = self._prep_collision(for_async=False)
+        result = solve_draft_crown(
+            job["raw_pose"], job["ios_v"], site_fdi=job["site"], shape=job["shape"],
+            md_mm=job["md_mm"], bl_mm=job["bl_mm"], height_mm=job["height_mm"],
+            opposing_gap_mm=job["opposing_gap_mm"], proximal_gap_mm=job["proximal_gap_mm"],
+            min_wall_mm=job["min_wall_mm"])
+        ci_bundle, ci_error = _eval_collision_qc_payload(job, result, review_graph=job["live_rg"])
+        self._publish_collision(job, {"result": result, "ci_bundle": ci_bundle, "ci_error": ci_error}, is_async=False)
+
+    def _start_collision(self) -> None:
+        self._invalidate_collision_job()
+        job = self._prep_collision(for_async=True)
+        self._collision_gen = int(getattr(self, "_collision_gen", 0)) + 1
+        job["gen"] = self._collision_gen
+        worker_job = {
+            k: v
+            for k, v in job.items()
+            if k not in ("raw_pose", "live_rg", "job_key", "gen")
+        }
+        worker = self._ensure_fast_worker()
+        self._collision_future = worker.submit(_compute_collision_job, worker_job)
+        self._collision_job = job
+        self.collision_busy = True
+        _set_btn_enabled(getattr(self, "collision_btn", None), False)
+        collision_label = getattr(self, "collision_label", None)
+        if collision_label is not None and hasattr(collision_label, "setText"):
+            self._collision_prev_label_text = str(getattr(collision_label, "text", "") or "")
+            collision_label.setText(_BUSY_COLLISION_TEXT)
+        self._show(_BUSY_COLLISION_TEXT, _WARN_STYLE)
+        self._start_fast_timer("collision")
+
+    def _poll_collision(self) -> None:
+        future = getattr(self, "_collision_future", None)
+        job = getattr(self, "_collision_job", None)
+        if future is None or job is None:
+            self.collision_busy = False
+            timer = getattr(self, "_collision_timer", None)
+            if timer is not None and hasattr(timer, "stop"):
+                timer.stop()
+            _set_btn_enabled(getattr(self, "collision_btn", None), True)
+            self._restore_collision_busy_label()
+            return
+        if not future.done():
+            return
+        self._collision_future = None
+        self._collision_job = None
+        self.collision_busy = False
+        timer = getattr(self, "_collision_timer", None)
+        if timer is not None and hasattr(timer, "stop"):
+            timer.stop()
+        _set_btn_enabled(getattr(self, "collision_btn", None), True)
+        if (
+            job["gen"] != int(getattr(self, "_collision_gen", 0))
+            or getattr(self.session, "current_step", None) != 6
+            or getattr(getattr(self.session, "gate", None), "graph", None) is not job["live_rg"]
+            or self._collision_job_key() != job["job_key"]
+        ):
+            self._restore_collision_busy_label()
+            self._show(_STALE_INPUTS_TEXT, _WARN_STYLE)
+            return
+        try:
+            payload = future.result()
+        except ProstheticStepError as exc:
+            self._restore_collision_busy_label()
+            self._show(f"Lỗi (fail closed): {exc}", _ERR_STYLE)
+            return
+        except Exception as exc:  # noqa: BLE001 - UI không được sập; lỗi bất ngờ vẫn chặn kết quả
+            self._restore_collision_busy_label()
+            self._show(f"Lỗi không mong đợi (kết quả bị từ chối): {type(exc).__name__}: {exc}", _ERR_STYLE)
+            return
+        self._collision_prev_label_text = None
+        self._publish_collision(job, payload, is_async=True)
+        shell_refresh = getattr(self, "_shell_refresh", None)
+        if callable(shell_refresh):
+            shell_refresh()
 
     def _on_print(self):
         self._drop_print()
@@ -496,6 +995,7 @@ class ProstheticPanel:
                 scene.RemoveNode(display)
 
     def _drop_crown(self, *_args):
+        self._invalidate_collision_job()
         self._remove_draft("CrownContact")
         self.last_collision = None
         self.last_ci_ratio_qc = None
@@ -518,6 +1018,7 @@ class ProstheticPanel:
         self.last_print = None
 
     def _drop_custom_abutment_qc(self, *_args) -> None:
+        self._invalidate_tibase_job()
         self.last_custom_abutment_qc = None
         self.last_custom_abutment_diagnostics = None
         self.custom_abutment_qc_error = None
@@ -788,17 +1289,28 @@ class ProstheticPanel:
         self._nodes.append(publish_mesh(res.vertices, res.faces, name="ImplantVN_CrownBottom_DRAFT", color_rgb=_COLOR_BOTTOM, opacity=0.8))
         self._show("Đã tạo đáy mão (nháp).", _OK_STYLE)
 
-    def _on_tibase(self) -> None:
-        self._drop_custom_abutment_qc()
+    def _prep_tibase(self, *, for_async: bool) -> dict:
+        import numpy as np
+
         self.refresh()
+        if for_async and getattr(self.session, "current_step", None) != 6:
+            raise ProstheticStepError("Chỉ tạo mão trên Ti-base ở Bước 6")
         crown = self._selected("Mão ngoài (model kín)")
         tibase = self._selected("Ti-base (model kín)")
         manual_axis = self._selected("Trục (đường 2 điểm: gốc → hướng +)")
-        auto = self.session.demo_mode and self.session.is_real_case() and any(
-            node is None for node in (crown, tibase, manual_axis)
+        auto = bool(
+            self.session.demo_mode and self.session.is_real_case() and any(
+                node is None for node in (crown, tibase, manual_axis)
+            )
         )
         pose = None
+        pose_snap = None
+        ios_v = None
+        site = None
+        cv = cf = tv = tf = None
         cached_gingival_mesh = None
+        axis_lps = None
+        axis_origin_lps = None
         if auto:
             from ..logic.guide_export_step import mesh_from_model_node
 
@@ -806,61 +1318,77 @@ class ProstheticPanel:
             if pose is None:
                 raise ProstheticStepError("Mở Bước 7 để đặt vị trí implant trước khi tạo mão")
             if manual_axis is not None:
-                self._load_common()
-                state = self.presenter.state
-                pose = pose.replaced(platform_lps=state.axis_origin_lps, axis_lps=-state.axis_lps)
+                pts = extract_points_from_markups(manual_axis, min_points=2)
+                ax, org = axis_from_points(pts[0], pts[1])
+                axis_lps = np.array(ax, dtype=np.float64, copy=True)
+                axis_norm = float(np.linalg.norm(axis_lps))
+                if not np.all(np.isfinite(axis_lps)) or axis_norm < 1e-9:
+                    raise ProstheticStepError("trục: cần vectơ khác 0 và gốc 3D hữu hạn")
+                axis_lps = axis_lps / axis_norm
+                axis_origin_lps = np.array(org, dtype=np.float64, copy=True)
+                if not for_async:
+                    self.presenter.set_axis(axis_lps, axis_origin_lps)
+                    state = self.presenter.state
+                    pose = pose.replaced(platform_lps=state.axis_origin_lps, axis_lps=-state.axis_lps)
+                pose_snap = _PoseSnapshot(
+                    platform_lps=tuple(float(v) for v in axis_origin_lps),
+                    axis_lps=tuple(float(v) for v in (-axis_lps)),
+                    diameter_mm=float(pose.diameter_mm) if getattr(pose, "diameter_mm", None) is not None else None,
+                    length_mm=float(pose.length_mm) if getattr(pose, "length_mm", None) is not None else None,
+                )
             else:
                 # Implant hướng về chóp, trục abutment hướng về phía mặt nhai.
-                self.presenter.set_axis(tuple(-v for v in pose.axis_lps), pose.platform_lps)
+                axis_lps = np.array([-v for v in pose.axis_lps], dtype=np.float64, copy=True)
+                axis_norm = float(np.linalg.norm(axis_lps))
+                if not np.all(np.isfinite(axis_lps)) or axis_norm < 1e-9:
+                    raise ProstheticStepError("trục: cần vectơ khác 0 và gốc 3D hữu hạn")
+                axis_lps = axis_lps / axis_norm
+                axis_origin_lps = np.array(pose.platform_lps, dtype=np.float64, copy=True)
+                if not for_async:
+                    self.presenter.set_axis(tuple(-v for v in pose.axis_lps), pose.platform_lps)
+                pose_snap = _snapshot_pose(pose)
             if crown is None or tibase is None:
                 model = self._ios_provider() if self._ios_provider is not None else None
                 if model is None or model.GetParentTransformNode() is None:
                     raise ProstheticStepError("Cần ghép IOS–CBCT ở Bước 4 trước khi tạo mão từ vị trí implant")
                 vertices, faces = mesh_from_model_node(model)
+                ios_v = np.array(vertices, dtype=np.float64, copy=True)
+                ios_f = np.array(faces, dtype=np.int64, copy=True)
                 if registered_ios_key(model) is not None and model.GetScene() is not None:
-                    cached_gingival_mesh = (vertices, faces)
+                    cached_gingival_mesh = (ios_v, ios_f)
                 # FDI mặc định chỉ chọn dạng mão ảo minh họa, không ghi nhận vị trí mất răng.
-                site = self.session.real_fdi_confirmed or (46 if self.session.demo_bundle.pathway == "mandible" else 16)
-                draft_crown, draft_base = draft_tibase_inputs(vertices, pose, site_fdi=site)
-            cv, cf = draft_crown if crown is None else extract_mesh_from_model_node(crown)
-            tv, tf = draft_base if tibase is None else extract_mesh_from_model_node(tibase)
+                site = int(self.session.real_fdi_confirmed or (46 if self.session.demo_bundle.pathway == "mandible" else 16))
+            if crown is not None:
+                cv_raw, cf_raw = extract_mesh_from_model_node(crown)
+                cv = np.array(cv_raw, dtype=np.float64, copy=True)
+                cf = np.array(cf_raw, dtype=np.int64, copy=True)
+            if tibase is not None:
+                tv_raw, tf_raw = extract_mesh_from_model_node(tibase)
+                tv = np.array(tv_raw, dtype=np.float64, copy=True)
+                tf = np.array(tf_raw, dtype=np.int64, copy=True)
         else:
-            cv, cf = extract_mesh_from_model_node(crown)
-            tv, tf = extract_mesh_from_model_node(tibase)
-            self._load_common()
+            cv_raw, cf_raw = extract_mesh_from_model_node(crown)
+            tv_raw, tf_raw = extract_mesh_from_model_node(tibase)
+            cv = np.array(cv_raw, dtype=np.float64, copy=True)
+            cf = np.array(cf_raw, dtype=np.int64, copy=True)
+            tv = np.array(tv_raw, dtype=np.float64, copy=True)
+            tf = np.array(tf_raw, dtype=np.int64, copy=True)
+            pts = extract_points_from_markups(manual_axis, min_points=2)
+            ax, org = axis_from_points(pts[0], pts[1])
+            axis_lps = np.array(ax, dtype=np.float64, copy=True)
+            axis_norm = float(np.linalg.norm(axis_lps))
+            if not np.all(np.isfinite(axis_lps)) or axis_norm < 1e-9:
+                raise ProstheticStepError("trục: cần vectơ khác 0 và gốc 3D hữu hạn")
+            axis_lps = axis_lps / axis_norm
+            axis_origin_lps = np.array(org, dtype=np.float64, copy=True)
+            if not for_async:
+                self.presenter.set_axis(axis_lps, axis_origin_lps)
         use_emergence = bool(self.emergence_check.isChecked()) if self.emergence_check is not None else False
         tibase_diam = None
         if use_emergence:
             pose_ep = self.session.current_real_pose() if getattr(self.session, "current_real_pose", None) else None
             if pose_ep is not None and getattr(pose_ep, "diameter_mm", None):
                 tibase_diam = float(pose_ep.diameter_mm)
-            else:
-                import numpy as np
-
-                # Ước lượng đường kính từ mesh Ti-base quanh trục cục bộ khi người dùng bật vát 45° thủ công
-                ax_l = self.presenter.state.axis_lps
-                org_l = self.presenter.state.axis_origin_lps
-                rel_tb = tv - org_l
-                rad_tb = np.linalg.norm(rel_tb - np.outer(rel_tb @ ax_l, ax_l), axis=1)
-                tibase_diam = float(2.0 * np.max(rad_tb))
-        res = self.presenter.build_crown_tibase(
-            cv, cf, tv, tf, cement_spacer_mm=self.cement_spin.value, screw_channel_enabled=self.channel_check.isChecked(),
-            screw_channel_diameter_mm=self.channel_d_spin.value, min_thickness_mm=self.min_thk_spin.value,
-            chimney_reach=self.reach_combo.currentData, backend=self.backend_combo.currentData,
-            tibase_diameter_mm=tibase_diam)
-        node = publish_mesh(res.vertices_lps, res.faces, name="ImplantVN_CrownOnTiBase_DRAFT", color_rgb=_COLOR_CROWN)
-        node.SetAttribute("ImplantVN.Provenance", PROSTHETIC_LABELS_VI)
-        if auto:
-            node.SetSaveWithScene(False)
-            self._watch_ios()
-        elif not self._draft_nodes and self._print_future is None:
-            self._unwatch_ios()
-        if self._tibase_node is not None and self._tibase_node.GetScene() is not None:
-            self._tibase_node.GetScene().RemoveNode(self._tibase_node)
-        self._tibase_node = node
-        self._tibase_auto = bool(auto)
-
-        # #198: Custom Ti-base / hybrid abutment QC (registered IOS only, nominal cuff, fail closed).
         rg = getattr(getattr(self.session, "gate", None), "graph", None)
         live_rg = rg if type(rg) is _REVIEW_GRAPH_CLS else None
         raw_fdi = getattr(self.session, "real_fdi_confirmed", None)
@@ -870,81 +1398,123 @@ class ProstheticPanel:
         else:
             qc_site_fdi = None
             qc_fdi_confirmed = False
-
-        manual_axis_origin = (manual_axis is not None) or (pose is None)
-        if not manual_axis_origin and pose is not None and getattr(pose, "diameter_mm", None):
-            qc_platform_diameter: Optional[float] = float(pose.diameter_mm)
+        manual_axis_origin = (manual_axis is not None) or (pose_snap is None)
+        if not manual_axis_origin and pose_snap is not None and pose_snap.diameter_mm:
+            qc_platform_diameter: Optional[float] = float(pose_snap.diameter_mm)
         else:
             qc_platform_diameter = None
-
-        axis_coronal = getattr(self.presenter.state, "axis_lps", None)
-        axis_origin = getattr(self.presenter.state, "axis_origin_lps", None)
         gingival_mesh = cached_gingival_mesh
         gingival_extract_failed = False
         if gingival_mesh is None:
             try:
-                gingival_mesh = self._registered_ios_gingival_mesh()
+                gm = self._registered_ios_gingival_mesh()
             except Exception:  # noqa: BLE001 - fail-closed QC must never discard _tibase_node
-                gingival_mesh = None
+                gm = None
                 gingival_extract_failed = True
+            if gm is not None:
+                gingival_mesh = (
+                    np.array(gm[0], dtype=np.float64, copy=True),
+                    np.array(gm[1], dtype=np.int64, copy=True),
+                )
+        screw_enabled = bool(self.channel_check.isChecked()) if self.channel_check is not None else False
+        screw_d_val = self.channel_d_spin.value
+        qc_screw_diam = float(screw_d_val) if (screw_enabled and self.channel_d_spin is not None) else None
+        return {
+            "presenter": self.presenter,
+            "tibase_preset_path": self.presenter.tibase_preset_path,
+            "auto": auto,
+            "pose_snap": pose_snap,
+            "ios_v": ios_v,
+            "site": site,
+            "cv": cv,
+            "cf": cf,
+            "tv": tv,
+            "tf": tf,
+            "axis_lps": axis_lps,
+            "axis_origin_lps": axis_origin_lps,
+            "cement_spacer_mm": self.cement_spin.value,
+            "screw_enabled": screw_enabled,
+            "screw_channel_diameter_mm": screw_d_val,
+            "qc_screw_diam": qc_screw_diam,
+            "min_thickness_mm": self.min_thk_spin.value,
+            "chimney_reach": self.reach_combo.currentData,
+            "backend": self.backend_combo.currentData,
+            "use_emergence": use_emergence,
+            "tibase_diam": tibase_diam,
+            "gingival_mesh": gingival_mesh,
+            "gingival_extract_failed": gingival_extract_failed,
+            "qc_site_fdi": qc_site_fdi,
+            "qc_fdi_confirmed": qc_fdi_confirmed,
+            "manual_axis_origin": manual_axis_origin,
+            "qc_platform_diameter": qc_platform_diameter,
+            "custom_abutment_qc_preset_path": self._custom_abutment_qc_preset_path,
+            "live_rg": live_rg,
+            "job_key": self._tibase_job_key() if for_async else None,
+            "gen": int(getattr(self, "_tibase_gen", 0)),
+        }
 
-        if gingival_mesh is None and not gingival_extract_failed:
-            self.last_custom_abutment_qc = None
-            self.last_custom_abutment_diagnostics = None
-            self.custom_abutment_qc_error = "QC_UNAVAILABLE"
-            abt_txt = format_custom_abutment_qc_status(None, error_code="MISSING_REGISTERED_IOS")
-            abt_status = "UNKNOWN"
-            abt_src = "unknown"
-        elif gingival_mesh is None or axis_coronal is None or axis_origin is None:
-            self.last_custom_abutment_qc = None
-            self.last_custom_abutment_diagnostics = None
-            self.custom_abutment_qc_error = "QC_UNAVAILABLE"
-            abt_txt = format_custom_abutment_qc_status(None, error_code="QC_UNAVAILABLE")
-            abt_status = "UNKNOWN"
-            abt_src = "unknown"
-        else:
+    def _publish_tibase(self, job: dict, payload: dict, *, is_async: bool) -> None:
+        if is_async:
+            if (
+                job["gen"] != int(getattr(self, "_tibase_gen", 0))
+                or getattr(self.session, "current_step", None) != 6
+                or self.presenter is not job["presenter"]
+                or getattr(getattr(self.session, "gate", None), "graph", None) is not job["live_rg"]
+                or self._tibase_job_key() != job["job_key"]
+            ):
+                self._show(_STALE_INPUTS_TEXT, _WARN_STYLE)
+                return
+        res = payload["res"]
+        if is_async and self.presenter is job["presenter"]:
+            self.presenter.state.axis_lps = job["axis_lps"].copy()
+            self.presenter.state.axis_origin_lps = job["axis_origin_lps"].copy()
+            self.presenter.state.crown_tibase = res
+            self.presenter.state.messages = list(payload["messages"])
+        abt_bundle = payload["abt_bundle"]
+        abt_error = payload["abt_error"]
+        if is_async and abt_bundle is not None and job["live_rg"] is not None:
             try:
-                screw_enabled = bool(self.channel_check.isChecked()) if self.channel_check is not None else False
-                screw_diam = (
-                    float(self.channel_d_spin.value)
-                    if (screw_enabled and self.channel_d_spin is not None)
-                    else None
+                abt_bundle = dict(abt_bundle)
+                abt_bundle["diagnostics"] = custom_abutment_diagnostics(
+                    (abt_bundle["qc"],),
+                    case_tag=abt_bundle["diagnostics"]["case_tag"],
+                    review_graph=job["live_rg"],
                 )
-                abt_bundle = evaluate_draft_custom_abutment_qc(
-                    platform_center_lps=axis_origin,
-                    axis_apical_to_coronal_lps=axis_coronal,
-                    tibase_vertices_lps=tv,
-                    gingival_vertices_lps=gingival_mesh[0],
-                    gingival_faces=gingival_mesh[1],
-                    platform_diameter_mm=qc_platform_diameter,
-                    screw_channel_enabled=screw_enabled,
-                    screw_channel_diameter_mm=screw_diam,
-                    site_fdi=qc_site_fdi,
-                    fdi_confirmed=qc_fdi_confirmed,
-                    manual_axis_origin=manual_axis_origin,
-                    preset_path=self._custom_abutment_qc_preset_path,
-                    review_graph=live_rg,
-                )
-                abt_txt = format_custom_abutment_qc_status(abt_bundle)
-                abt_status = abt_bundle["diagnostics"]["status"]
-                abt_src = abt_bundle["preset_source"]
-                self.last_custom_abutment_qc = abt_bundle["qc"]
-                self.last_custom_abutment_diagnostics = abt_bundle["diagnostics"]
-                self.custom_abutment_qc_error = None
             except Exception:  # noqa: BLE001 - fail-closed QC must never discard _tibase_node or echo raw exception
-                self.last_custom_abutment_qc = None
-                self.last_custom_abutment_diagnostics = None
-                self.custom_abutment_qc_error = "QC_UNAVAILABLE"
-                abt_txt = format_custom_abutment_qc_status(None, error_code="QC_UNAVAILABLE")
-                abt_status = "UNKNOWN"
-                abt_src = "unknown"
-
+                abt_bundle = None
+                abt_error = "QC_UNAVAILABLE"
+        node = publish_mesh(res.vertices_lps, res.faces, name="ImplantVN_CrownOnTiBase_DRAFT", color_rgb=_COLOR_CROWN)
+        node.SetAttribute("ImplantVN.Provenance", PROSTHETIC_LABELS_VI)
+        if job["auto"]:
+            node.SetSaveWithScene(False)
+            self._watch_ios()
+        elif not self._draft_nodes and self._print_future is None:
+            self._unwatch_ios()
+        if self._tibase_node is not None and self._tibase_node.GetScene() is not None:
+            self._tibase_node.GetScene().RemoveNode(self._tibase_node)
+        self._tibase_node = node
+        self._tibase_auto = bool(job["auto"])
+        if abt_bundle is not None and abt_error is None:
+            abt_txt = format_custom_abutment_qc_status(abt_bundle)
+            abt_status = abt_bundle["diagnostics"]["status"]
+            abt_src = abt_bundle["preset_source"]
+            self.last_custom_abutment_qc = abt_bundle["qc"]
+            self.last_custom_abutment_diagnostics = abt_bundle["diagnostics"]
+            self.custom_abutment_qc_error = None
+        else:
+            err_code = abt_error or "QC_UNAVAILABLE"
+            self.last_custom_abutment_qc = None
+            self.last_custom_abutment_diagnostics = None
+            self.custom_abutment_qc_error = "QC_UNAVAILABLE"
+            abt_txt = format_custom_abutment_qc_status(None, error_code=err_code)
+            abt_status = "UNKNOWN"
+            abt_src = "unknown"
         if callable(getattr(node, "SetAttribute", None)):
             try:
                 node.SetAttribute("ImplantVN.CustomAbutmentQCStatus", str(abt_status))
                 node.SetAttribute("ImplantVN.CustomAbutmentPresetSource", str(abt_src))
             except Exception:  # noqa: BLE001 - MRML metadata failure must not abort Step 6 draft or lose QC state
-                pass
+                _LOGGER.debug("ProstheticPanel._publish_tibase: SetAttribute skipped")
         if self.custom_abutment_qc_label is not None:
             self.custom_abutment_qc_label.setText(abt_txt)
         qc_note = f" QC trụ Ti-base: {abt_status}."
@@ -954,6 +1524,102 @@ class ProstheticPanel:
             self._show("Đã tạo mão trên Ti-base (nháp)." + qc_note, _ERR_STYLE)
         else:
             self._show("Đã tạo mão trên Ti-base (nháp)." + qc_note, _WARN_STYLE)
+
+    def _on_tibase(self) -> None:
+        self._drop_custom_abutment_qc()
+        job = self._prep_tibase(for_async=False)
+        cv, cf, tv, tf, tibase_diam = _resolve_tibase_meshes(job)
+        res = job["presenter"].build_crown_tibase(
+            cv, cf, tv, tf, cement_spacer_mm=job["cement_spacer_mm"],
+            screw_channel_enabled=job["screw_enabled"],
+            screw_channel_diameter_mm=job["screw_channel_diameter_mm"],
+            min_thickness_mm=job["min_thickness_mm"],
+            chimney_reach=job["chimney_reach"], backend=job["backend"],
+            tibase_diameter_mm=tibase_diam)
+        axis_coronal = getattr(job["presenter"].state, "axis_lps", None)
+        axis_origin = getattr(job["presenter"].state, "axis_origin_lps", None)
+        abt_bundle, abt_error = _eval_tibase_qc_payload(
+            job, tv, axis_coronal, axis_origin, review_graph=job["live_rg"]
+        )
+        self._publish_tibase(
+            job,
+            {
+                "res": res,
+                "messages": list(getattr(job["presenter"].state, "messages", ())),
+                "tv": tv,
+                "abt_bundle": abt_bundle,
+                "abt_error": abt_error,
+            },
+            is_async=False,
+        )
+
+    def _start_tibase(self) -> None:
+        self._invalidate_tibase_job()
+        job = self._prep_tibase(for_async=True)
+        self._tibase_gen = int(getattr(self, "_tibase_gen", 0)) + 1
+        job["gen"] = self._tibase_gen
+        worker_job = {
+            k: v
+            for k, v in job.items()
+            if k not in ("presenter", "live_rg", "job_key", "gen")
+        }
+        worker = self._ensure_fast_worker()
+        self._tibase_future = worker.submit(_compute_tibase_job, worker_job)
+        self._tibase_job = job
+        self.tibase_busy = True
+        _set_btn_enabled(getattr(self, "tibase_btn", None), False)
+        qc_label = getattr(self, "custom_abutment_qc_label", None)
+        if qc_label is not None and hasattr(qc_label, "setText"):
+            self._tibase_prev_qc_text = str(getattr(qc_label, "text", "") or "")
+            qc_label.setText("Đang tính...")
+        self._show(_BUSY_TIBASE_TEXT, _WARN_STYLE)
+        self._start_fast_timer("tibase")
+
+    def _poll_tibase(self) -> None:
+        future = getattr(self, "_tibase_future", None)
+        job = getattr(self, "_tibase_job", None)
+        if future is None or job is None:
+            self.tibase_busy = False
+            timer = getattr(self, "_tibase_timer", None)
+            if timer is not None and hasattr(timer, "stop"):
+                timer.stop()
+            _set_btn_enabled(getattr(self, "tibase_btn", None), True)
+            self._restore_tibase_busy_label()
+            return
+        if not future.done():
+            return
+        self._tibase_future = None
+        self._tibase_job = None
+        self.tibase_busy = False
+        timer = getattr(self, "_tibase_timer", None)
+        if timer is not None and hasattr(timer, "stop"):
+            timer.stop()
+        _set_btn_enabled(getattr(self, "tibase_btn", None), True)
+        if (
+            job["gen"] != int(getattr(self, "_tibase_gen", 0))
+            or getattr(self.session, "current_step", None) != 6
+            or self.presenter is not job["presenter"]
+            or getattr(getattr(self.session, "gate", None), "graph", None) is not job["live_rg"]
+            or self._tibase_job_key() != job["job_key"]
+        ):
+            self._restore_tibase_busy_label()
+            self._show(_STALE_INPUTS_TEXT, _WARN_STYLE)
+            return
+        try:
+            payload = future.result()
+        except ProstheticStepError as exc:
+            self._restore_tibase_busy_label()
+            self._show(f"Lỗi (fail closed): {exc}", _ERR_STYLE)
+            return
+        except Exception as exc:  # noqa: BLE001 - UI không được sập; lỗi bất ngờ vẫn chặn kết quả
+            self._restore_tibase_busy_label()
+            self._show(f"Lỗi không mong đợi (kết quả bị từ chối): {type(exc).__name__}: {exc}", _ERR_STYLE)
+            return
+        self._tibase_prev_qc_text = None
+        self._publish_tibase(job, payload, is_async=True)
+        shell_refresh = getattr(self, "_shell_refresh", None)
+        if callable(shell_refresh):
+            shell_refresh()
 
     def _show(self, text: str, style: str) -> None:
         if self.status_label is not None:
@@ -987,10 +1653,15 @@ class ProstheticPanel:
         self._ios_observers.clear()
 
     def dispose(self) -> None:
+        self._invalidate_tibase_job()
+        self._invalidate_collision_job()
         self._drop_crown()
         self._drop_print()
         self._drop_custom_abutment_qc()
         self._drop_margin_preview(remove_owned_control=True)
+        if self._fast_worker is not None:
+            self._fast_worker.shutdown(wait=False, cancel_futures=True)
+            self._fast_worker = None
         if self._worker is not None:
             self._worker.shutdown(wait=False, cancel_futures=True)
             self._worker = None
@@ -1022,6 +1693,10 @@ class ProstheticPanel:
             and (
                 self._draft_nodes
                 or self._print_future is not None
+                or self._tibase_future is not None
+                or self.tibase_busy
+                or self._collision_future is not None
+                or self.collision_busy
                 or self.last_ci_ratio_qc is not None
                 or self.last_ci_ratio_diagnostics is not None
                 or self.ci_ratio_qc_error is not None
