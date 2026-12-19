@@ -152,6 +152,8 @@ _ALLOWED_INT_TYPES: FrozenSet[type] = frozenset(
 )
 _ISO_UTC_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 _SLUG_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
+_REMINDER_DAYS_RE = re.compile(r"(?<!\d)(\d+)\s+ngày\b")
+_ALLOWED_COUPON_TYPES: FrozenSet[str] = frozenset({"sleeve_fit_coupon", "tooth_offset_gauge"})
 
 _PathInput = Union[str, os.PathLike, PurePath]
 
@@ -323,11 +325,30 @@ def _is_symlink_or_reparse_point(path: Path) -> bool:
 
 
 def _has_symlink_or_reparse_in_chain(path: Path) -> bool:
-    abs_path = Path(os.path.abspath(os.fspath(path)))
-    for cur in [abs_path] + list(abs_path.parents):
+    raw_path = Path(os.fspath(path))
+    # Walk un-collapsed segments first so ``symlink/../target`` is caught before
+    # ``os.path.abspath`` lexically drops the symlinked directory component.
+    base = Path(raw_path.anchor) if raw_path.is_absolute() else Path(os.getcwd())
+    for ancestor in [base] + list(base.parents):
+        if _is_os_root_symlink(ancestor):
+            continue
+        if _is_symlink_or_reparse_point(ancestor):
+            return True
+    cur = base
+    start_parts = raw_path.parts[1:] if raw_path.is_absolute() else raw_path.parts
+    for part in start_parts:
+        if part in ("", "."):
+            continue
+        cur = cur / part
         if _is_os_root_symlink(cur):
             continue
         if _is_symlink_or_reparse_point(cur):
+            return True
+    abs_path = Path(os.path.abspath(os.fspath(raw_path)))
+    for cur_abs in [abs_path] + list(abs_path.parents):
+        if _is_os_root_symlink(cur_abs):
+            continue
+        if _is_symlink_or_reparse_point(cur_abs):
             return True
     return False
 
@@ -429,6 +450,14 @@ def verify_watertight_manifold(
     - strictly positive outward signed volume;
     - optional ``ivn.mesh_selfint.self_intersections(..., backend="numpy") == (0, 0)``.
     """
+    exp_genus: Optional[int] = None
+    if expected_genus is not None:
+        exp_genus = _coerce_strict_int(expected_genus, "expected_genus")
+        if exp_genus < 0:
+            raise GuideFitCalibratorError("expected_genus must be >= 0")
+    if type(check_self_intersections) is not bool:
+        raise GuideFitCalibratorError("check_self_intersections must be an exact bool")
+
     raw_v = np.asarray(vertices)
     raw_f = np.asarray(faces)
     if raw_v.dtype == np.bool_ or raw_v.dtype.kind not in "fiu":
@@ -539,9 +568,9 @@ def verify_watertight_manifold(
     if euler > 2 or (2 - euler) % 2 != 0:
         raise GuideFitCalibratorError(f"Invalid Euler characteristic for closed orientable surface: {euler}")
     genus = (2 - euler) // 2
-    if expected_genus is not None and genus != expected_genus:
+    if exp_genus is not None and genus != exp_genus:
         raise GuideFitCalibratorError(
-            f"Unexpected mesh genus: got {genus} (chi={euler}), expected {expected_genus}"
+            f"Unexpected mesh genus: got {genus} (chi={euler}), expected {exp_genus}"
         )
 
     signed_vol = _compute_signed_volume(v, f)
@@ -594,7 +623,7 @@ def _validate_and_quantize_stl_float32(
         v32_u.astype(np.float64, copy=False),
         f32_w,
         expected_genus=expected_genus,
-        check_self_intersections=False,
+        check_self_intersections=True,
     )
 
     tri32 = v32_f32[faces].astype(np.float64, copy=False)
@@ -603,6 +632,9 @@ def _validate_and_quantize_stl_float32(
     if not np.all(np.isfinite(lengths)) or np.any(lengths <= 0.0):
         raise GuideFitCalibratorError("Binary STL float32 quantization produced degenerate facet")
     normals = (cross32 / lengths[:, None]).astype("<f4")
+    if not np.all(np.isfinite(normals)):
+        raise GuideFitCalibratorError("Binary STL float32 quantization produced non-finite normal")
+    normals[normals == 0.0] = np.float32(0.0)
     return v32_f32[faces].astype("<f4", copy=False), normals
 
 
@@ -1174,12 +1206,17 @@ def generate_tooth_offset_gauge(
 
     comb_w = (k + 1) * fin_w + sum_gaps
     comb_x1 = comb_x0 + comb_w
+    fit_sliver_tol = max(1e-5, 4.0 * float(np.spacing(np.float32(ref_bar))))
     if comb_x1 <= ref_bar + 1e-12:
         x_total = ref_bar
-        # Place comb cleanly flush right or centered in [comb_x0, ref_bar] with exact grid cuts.
         pad_right = ref_bar - comb_x1
-        if pad_right > 1e-6:
+        if pad_right > 2.0 * fit_sliver_tol:
             comb_x0 += 0.5 * pad_right
+            comb_x1 = comb_x0 + comb_w
+        elif pad_right > 1e-12:
+            # Avoid a float32-collapsing sliver between comb_x1 and ref_bar while keeping
+            # exact fin/gap widths and exact ref_bar outer dimensions (left gap stays 0.95 mm).
+            comb_x0 -= 0.05
             comb_x1 = comb_x0 + comb_w
     else:
         x_total = comb_x1 + 1.0
@@ -1187,6 +1224,7 @@ def generate_tooth_offset_gauge(
     y_total = ref_bar
     if x_total > _MAX_DIMENSION_MM or y_total > _MAX_DIMENSION_MM:
         raise GuideFitCalibratorError(f"Gauge dimensions exceed {_MAX_DIMENSION_MM} mm limit")
+    sliver_tol = max(1e-5, 4.0 * float(np.spacing(np.float32(max(x_total, y_total)))))
 
     # Build strictly increasing X and Y grid cut lines.
     raw_xs: List[float] = [0.0, bar_w, comb_x0]
@@ -1226,15 +1264,19 @@ def generate_tooth_offset_gauge(
     # along y in [0, bar_w] so calipers still find unambiguous 20.00 mm faces on X, Y, and Z.
     fin_top_h = base_h + slot_d
     if x_total > ref_bar + 1e-9:
-        if ref_bar not in xs:
-            xs_with_ref = sorted(xs + [ref_bar])
-            xs = xs_with_ref
+        nearest_cut = min(xs, key=lambda xv: abs(xv - ref_bar))
+        if abs(nearest_cut - ref_bar) > sliver_tol:
+            xs = sorted(xs + [ref_bar])
             nx = len(xs) - 1
             heights = np.full((nx, ny), base_h, dtype=np.float64)
             heights[0, 0] = ref_bar
+            ridge_end = ref_bar
+        else:
+            # Snap ridge end to the nearby existing cut to prevent degenerate/float32-collapsing slivers.
+            ridge_end = nearest_cut
         for ix in range(nx):
             x_mid = 0.5 * (xs[ix] + xs[ix + 1])
-            if bar_w < x_mid < ref_bar:
+            if bar_w < x_mid < ridge_end:
                 heights[ix, 0] = base_h + min(2.0, 0.5 * slot_d)
 
     # Vertical slot fins in y in [slot_y0, slot_y1] rising to base_h + slot_d.
@@ -1302,6 +1344,13 @@ def export_calibration_coupon_stl(
     """
     if type(coupon) is not CalibrationCoupon:
         raise GuideFitCalibratorError("coupon must be a CalibrationCoupon instance")
+    if type(coupon.coupon_type) is not str or coupon.coupon_type not in _ALLOWED_COUPON_TYPES:
+        raise GuideFitCalibratorError("coupon.coupon_type is invalid")
+    if type(coupon.genus) is not int or coupon.genus < 0:
+        raise GuideFitCalibratorError("coupon.genus must be a non-negative exact int")
+    exp_vol = _require_exact_float(coupon.expected_volume_mm3, "coupon.expected_volume_mm3")
+    if exp_vol <= 0.0:
+        raise GuideFitCalibratorError("coupon.expected_volume_mm3 must be > 0")
     target = _normalize_io_path(out_path, expected_ext=".stl", must_exist=False)
 
     # Re-verify geometry & topology before writing to guard against mutated coupon arrays.
@@ -1356,7 +1405,7 @@ def export_calibration_coupon_stl(
         "euler_characteristic": topo["euler_characteristic"],
         "dimensions_mm": [dims[0], dims[1], dims[2]],
         "signed_volume_mm3": topo["signed_volume_mm3"],
-        "expected_volume_mm3": coupon.expected_volume_mm3,
+        "expected_volume_mm3": exp_vol,
         "units": COUPON_UNITS,
         "frame": COUPON_FRAME,
     }
@@ -1410,19 +1459,20 @@ def _compute_calibration_metrics(
         )
 
     hole_number: Optional[int] = None
+    cad_bore = nominal_sleeve_od_mm
     if best_fit_bore_index is not None:
         if best_fit_bore_index < 0 or best_fit_bore_index >= len(bore_deltas_mm):
             raise GuideFitCalibratorError("best_fit_bore_index out of bounds for bore_deltas_mm")
         hole_number = best_fit_bore_index + 1
+        cad_bore = nominal_sleeve_od_mm + bore_deltas_mm[best_fit_bore_index]
+        if not math.isfinite(cad_bore) or cad_bore <= _MIN_BORE_DIAMETER_MM_EXCL:
+            raise GuideFitCalibratorError(
+                f"Selected bore diameter must be > {_MIN_BORE_DIAMETER_MM_EXCL} mm"
+            )
 
     if measured_bore_diameter_mm is not None:
         if measured_bore_diameter_mm <= _MIN_BORE_DIAMETER_MM_EXCL or measured_bore_diameter_mm > _MAX_DIMENSION_MM:
             raise GuideFitCalibratorError("measured_bore_diameter_mm out of valid range")
-        cad_bore = (
-            nominal_sleeve_od_mm + bore_deltas_mm[best_fit_bore_index]
-            if best_fit_bore_index is not None
-            else nominal_sleeve_od_mm
-        )
         sleeve_clearance = cad_bore - measured_bore_diameter_mm
     else:
         sleeve_clearance = bore_deltas_mm[best_fit_bore_index]  # type: ignore[index]
@@ -1583,16 +1633,31 @@ def _validate_profile_instance(inst: object) -> Dict[str, object]:
     if interval < _MIN_RECAL_INTERVAL_DAYS or interval > _MAX_RECAL_INTERVAL_DAYS:
         raise GuideFitCalibratorError("recommended_recalibration_interval_days out of valid range")
 
-    _guard_text(raw["expiration_reminder_vi"], "expiration_reminder_vi", max_len=128)
+    reminder_text = _guard_text(raw["expiration_reminder_vi"], "expiration_reminder_vi", max_len=128)
+    reminder_days_matches = _REMINDER_DAYS_RE.findall(reminder_text)
+    if reminder_days_matches and any(int(tok) != interval for tok in reminder_days_matches):
+        raise GuideFitCalibratorError(
+            "recommended_recalibration_interval_days mismatches expiration_reminder_vi"
+        )
     guidance = raw["lab_guidance_vi"]
     if type(guidance) is not tuple or len(guidance) < 1 or len(guidance) > 16:
         raise GuideFitCalibratorError("lab_guidance_vi must be a non-empty tuple of guidance lines")
     for idx, line in enumerate(guidance):
         _guard_text(line, f"lab_guidance_vi[{idx}]", max_len=128)
 
-    if raw["units"] != COUPON_UNITS or raw["frame"] != COUPON_FRAME:
+    if (
+        type(raw["units"]) is not str
+        or type(raw["frame"]) is not str
+        or raw["units"] != COUPON_UNITS
+        or raw["frame"] != COUPON_FRAME
+    ):
         raise GuideFitCalibratorError("Profile units/frame must be mm / PRINT_BED_MM")
-    if raw["evidence_tier"] != "LAB_MEASURED" or raw["review_mode"] != "draft_lab":
+    if (
+        type(raw["evidence_tier"]) is not str
+        or type(raw["review_mode"]) is not str
+        or raw["evidence_tier"] != "LAB_MEASURED"
+        or raw["review_mode"] != "draft_lab"
+    ):
         raise GuideFitCalibratorError("Profile evidence_tier/review_mode invalid")
     if _require_exact_bool(raw["approved"], "approved") is not False:
         raise GuideFitCalibratorError("approved must remain False until operator confirmation")
@@ -1851,15 +1916,32 @@ def _reject_non_finite_constant(token: str) -> Any:
 def load_printer_calibration_profile(in_path: _PathInput) -> PrinterCalibrationProfile:
     """Strictly load and tamper-verify a calibration profile JSON file."""
     source = _normalize_io_path(in_path, expected_ext=".json", must_exist=True)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
     try:
-        size = source.stat().st_size
+        fd = os.open(os.fspath(source), flags)
+    except OSError:
+        raise GuideFitCalibratorError("Unable to open calibration profile file safely") from None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise GuideFitCalibratorError("Target path is not a regular file")
+        if st.st_size <= 0 or st.st_size > _MAX_PROFILE_JSON_BYTES:
+            raise GuideFitCalibratorError("Calibration profile JSON file size out of allowed bounds")
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw_bytes = fh.read(_MAX_PROFILE_JSON_BYTES + 1)
+    except GuideFitCalibratorError:
+        raise
     except OSError:
         raise GuideFitCalibratorError("Unable to inspect calibration profile file") from None
-    if size <= 0 or size > _MAX_PROFILE_JSON_BYTES:
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(raw_bytes) <= 0 or len(raw_bytes) > _MAX_PROFILE_JSON_BYTES:
         raise GuideFitCalibratorError("Calibration profile JSON file size out of allowed bounds")
     try:
-        raw_text = source.read_bytes().decode("utf-8")
-    except (OSError, UnicodeDecodeError):
+        raw_text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError:
         raise GuideFitCalibratorError("Calibration profile must be readable valid UTF-8") from None
 
     try:
