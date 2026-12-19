@@ -55,14 +55,51 @@ FORBIDDEN_EXTENSIONS: frozenset[str] = frozenset(
 
 FORBIDDEN_DIR_NAMES: frozenset[str] = frozenset({"cases", "seg_tmp"})
 
-_RAW_SLICER_LOG_NAME_RE: re.Pattern[str] = re.compile(
-    r"(?i)^slicer(?:"
-    r"[_-].*\.(?:log|txt)"
-    r"|qt.*\.(?:log|txt)"
-    r"|app(?:[_-].*)?\.(?:log|txt)"
-    r"|\.log"
-    r")(?:[._-][a-z0-9]+)*$"
+_RAW_SLICER_LOG_EXTS: frozenset[str] = frozenset(
+    {
+        ".log",
+        ".txt",
+        ".json",
+        ".md",
+        ".yaml",
+        ".yml",
+        ".toml",
+        ".ini",
+        ".cfg",
+        ".csv",
+        ".out",
+        ".err",
+        ".bak",
+        ".old",
+        ".tmp",
+    }
 )
+_RAW_SLICER_LOG_PREFIX_RE: re.Pattern[str] = re.compile(
+    r"(?i)^slicer(?:[_\s.-]|(?=\d)|qt|app)"
+)
+_RAW_SLICER_LOG_TOKEN_RE: re.Pattern[str] = re.compile(
+    r"(?i)(?:^|[\s_.-])slicer(?:$|[\s_.-]|\d|qt|app)"
+)
+_RAW_SLICER_LOG_EMBED_RE: re.Pattern[str] = re.compile(
+    r"(?i)(?:^|[\s_.-])slicer(?:"
+    r"qt|app"
+    r"|[_\s.-]+(?:\d|session|stdout|stderr|console|debug|log)"
+    r")"
+)
+_MATCH_EXTRA_NORM_TABLE: dict[int, int] = {
+    0x0130: ord("I"),  # Latin capital I with dot above
+    0x034F: None,  # Combining grapheme joiner (not Cf)
+    0x051A: ord("Q"),  # Cyrillic Qa
+    0x051B: ord("q"),  # Cyrillic qa
+    0x115F: None,  # Hangul choseong filler
+    0x1160: None,  # Hangul jungseong filler
+    0x17B4: None,  # Khmer vowel inherent aq
+    0x17B5: None,  # Khmer vowel inherent aa
+    0x180E: None,  # Mongolian vowel separator
+    0x2113: ord("l"),  # Script small l (also folded by NFKC)
+    0x3164: None,  # Hangul filler
+    0xFFA0: None,  # Halfwidth Hangul filler
+}  # type: ignore[dict-item]
 
 TEXT_EXTENSIONS: frozenset[str] = frozenset(
     {".txt", ".log", ".json", ".md", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".csv"}
@@ -467,7 +504,11 @@ _POSIX_ABS_MULTI_PATH_RE = re.compile(
     + _PATH_CONT_REQ_PAT,
 )
 _REL_FORBIDDEN_CONTAINER_PATH_RE = re.compile(
-    r"(?i)(?<![A-Za-z0-9_.\u00C0-\u1EFF:/\\-])"
+    r"(?i)(?:"
+    r"(?<![A-Za-z0-9_.\u00C0-\u1EFF:/\\-])"
+    r"(?:[A-Za-z0-9_.\u00C0-\u1EFF-]{1,64}[\\/]+){0,8}"
+    r"|(?<=[\\/])"
+    r")"
     r"(?:cases|patients?|benh[_-]?nhan|bệnh[_-]?nhân|seg_tmp|ivn_seg_[A-Za-z0-9_.-]{0,64})"
     r"[\\/]+"
     + _PATH_CONT_REQ_PAT,
@@ -537,13 +578,13 @@ _PHI_KEY_CORE_PAT = (
     r"|physicians?[\s_.-]*of[\s_.-]*record"
     r"|name[\s_.-]*of[\s_.-]*physicians?[\s_.-]*reading[\s_.-]*study"
     r"|operators?[\s_.-]*name|reviewer[\s_.-]*name"
-    r"|user[\s_.-]*name|computer[\s_.-]*name|user[\s_.-]*domain|log[\s_.-]*name"
+    r"|user(?:[\s_.-]*name)?|(?:computer|host)[\s_.-]*name|user[\s_.-]*domain|log[\s_.-]*name"
     r"|institution(?:al)?[\s_.-]*(?:department[\s_.-]*)?(?:name|address)"
     r"|issuer[\s_.-]*of[\s_.-]*patient[\s_.-]*id|medical[\s_.-]*record[\s_.-]*locator"
     r"|current[\s_.-]*patient[\s_.-]*location|accession[\s_.-]*number"
     r"|person[\s_.-]*names?"
     r"|(?:mã[\s_.-]*|ma[\s_.-]*|tên[\s_.-]*|ten[\s_.-]*)?(?:bệnh[\s_.-]*nhân|benh[\s_.-]*nhan)"
-    r"|(?:mã|ma|tên|ten)[\s_.-]*bn"
+    r"|(?:(?:mã|ma|tên|ten)[\s_.-]*)?bn"
     r"|họ[\s_.-]*(?:và[\s_.-]*)?tên|ho[\s_.-]*(?:va[\s_.-]*)?ten"
     r"|ngày[\s_.-]*sinh|ngay[\s_.-]*sinh|năm[\s_.-]*sinh|nam[\s_.-]*sinh"
     r"|birth[\s_.-]*(?:date|name|time)"
@@ -626,7 +667,7 @@ _PHI_KV_STEMS: tuple[str, ...] = (
     "medical", "person", "bệnh", "benh", "bn", "tên", "ten", "sinh", "birth",
     "name", "cước", "cuoc", "thoại", "thoai", "chỉ", "chi", "address", "phone",
     "tel", "mail", "cccd", "cmnd", "mrn", "ssn", "dob", "sđt", "sdt", "mobile",
-    "hsba", "user", "computer", "domain", "logname",
+    "hsba", "user", "computer", "host", "domain", "logname",
 )
 _PREFIXED_ID_STEMS: tuple[str, ...] = (
     "cccd", "cmnd", "mrn", "ssn", "hsba", "patient", "pid", "bn", "id",
@@ -716,7 +757,9 @@ _PHI_SINGLE_TOKENS: frozenset[str] = frozenset(
         "operatorsname",
         "reviewername",
         "username",
+        "user",
         "computername",
+        "hostname",
         "userdomain",
         "logname",
         "accessionnumber",
@@ -766,6 +809,7 @@ _PHI_TOKEN_BIGRAMS: frozenset[tuple[str, str]] = frozenset(
         ("reviewer", "name"),
         ("user", "name"),
         ("computer", "name"),
+        ("host", "name"),
         ("user", "domain"),
         ("log", "name"),
         ("accession", "number"),
@@ -967,15 +1011,53 @@ def _lexically_starts_inside(path: Path, root: Path) -> bool:
     return tuple(x.lower() for x in p_parts[: len(r_parts)]) == tuple(x.lower() for x in r_parts)
 
 
+def _split_cross_platform_parts(raw: str) -> tuple[str, ...]:
+    """Split a path string on both POSIX '/' and Windows '\\' separators."""
+    return tuple(seg for seg in raw.replace("\\", "/").split("/") if seg and seg != ".")
+
+
+def _strip_ads_and_trailing(name: str) -> str:
+    """Strip Windows trailing dots/spaces and NTFS alternate data stream suffixes from a basename."""
+    cleaned = name.strip()
+    if ":" in cleaned:
+        colon_idx = cleaned.find(":")
+        if colon_idx > 1:
+            cleaned = cleaned[:colon_idx]
+    return cleaned.rstrip(" .")
+
+
 def is_raw_slicer_log_name(name: str) -> bool:
     """Return True if *name* is a raw 3D Slicer or SlicerQT session log (R-PKG2-10)."""
-    norm = _normalize_for_match(name.strip())
-    return bool(norm and _RAW_SLICER_LOG_NAME_RE.match(norm))
+    norm = _strip_ads_and_trailing(_normalize_for_match(name))
+    if not norm:
+        return False
+    low = norm.lower()
+    if low == "slicer.log" or low == "slicer.txt":
+        return True
+    tokens = [tok.strip() for tok in low.split(".") if tok.strip()]
+    has_log_token = re.search(r"\.log(?:$|[\s._()\[\]-])", low) is not None
+    if has_log_token and _RAW_SLICER_LOG_TOKEN_RE.search(low) is not None:
+        return True
+    if len(tokens) < 2:
+        return False
+    last_ext = f".{tokens[-1]}"
+    is_text_or_backup = (
+        last_ext in _RAW_SLICER_LOG_EXTS
+        or last_ext in TEXT_EXTENSIONS
+        or tokens[-1].isdigit()
+    )
+    if not is_text_or_backup:
+        return False
+    if _RAW_SLICER_LOG_PREFIX_RE.match(low) is not None:
+        return True
+    if _RAW_SLICER_LOG_EMBED_RE.search(low) is not None:
+        return True
+    return False
 
 
 def _is_forbidden_dir_segment(segment: str) -> tuple[bool, str | None]:
     """Return (True, reason) if a directory component is a forbidden clinical/temp tree."""
-    low = _normalize_for_match(segment.strip()).lower()
+    low = _strip_ads_and_trailing(_normalize_for_match(segment)).lower()
     if low == "cases":
         return True, "inside cases/ directory"
     if low == "seg_tmp" or low.startswith(("seg_tmp_", "ivn_seg_")):
@@ -986,22 +1068,33 @@ def _is_forbidden_dir_segment(segment: str) -> tuple[bool, str | None]:
 def is_forbidden_path(path: Path, repo_root: Path | None = None) -> tuple[bool, str | None]:
     """Return (True, reason) if path is inside cases//seg_tmp/, a raw Slicer log, or forbidden ext."""
     parts_to_check: list[tuple[str, ...]] = []
-    if repo_root is not None:
-        try:
-            rel = path.resolve().relative_to(repo_root.resolve())
-            parts_to_check.append(rel.parts)
-        except (ValueError, OSError):
-            parts_to_check.append(path.parts)
-            try:
-                parts_to_check.append(path.resolve().parts)
-            except OSError:
-                pass
+    names_to_check: list[str] = []
+    raw_parts = _split_cross_platform_parts(str(path))
+    if raw_parts:
+        names_to_check.append(raw_parts[-1])
     else:
-        parts_to_check.append(path.parts)
+        names_to_check.append(path.name)
+
+    resolved_path: Path | None = None
+    try:
+        resolved_path = path.resolve()
+        res_parts = _split_cross_platform_parts(str(resolved_path))
+        if res_parts:
+            names_to_check.append(res_parts[-1])
+    except OSError:
+        resolved_path = None
+
+    if repo_root is not None and resolved_path is not None:
         try:
-            parts_to_check.append(path.resolve().parts)
-        except OSError:
-            pass
+            rel = resolved_path.relative_to(repo_root.resolve())
+            parts_to_check.append(_split_cross_platform_parts(str(rel)))
+        except (ValueError, OSError):
+            parts_to_check.append(raw_parts)
+            parts_to_check.append(_split_cross_platform_parts(str(resolved_path)))
+    else:
+        parts_to_check.append(raw_parts)
+        if resolved_path is not None:
+            parts_to_check.append(_split_cross_platform_parts(str(resolved_path)))
 
     for parts in parts_to_check:
         for part in parts:
@@ -1009,22 +1102,26 @@ def is_forbidden_path(path: Path, repo_root: Path | None = None) -> tuple[bool, 
             if bad_dir:
                 return True, dir_reason
 
-    name_stripped = path.name.strip()
-    norm_name = _normalize_for_match(name_stripped)
-    name_lower = norm_name.lower()
-    if is_raw_slicer_log_name(norm_name):
-        return True, "forbidden raw Slicer log"
-    if re.search(r"\.nii\s*\.gz(?=$|\s|\.)", name_lower):
-        return True, "forbidden extension .nii.gz"
+    seen_names: set[str] = set()
+    for raw_name in names_to_check:
+        if raw_name in seen_names:
+            continue
+        seen_names.add(raw_name)
+        norm_name = _strip_ads_and_trailing(_normalize_for_match(raw_name))
+        name_lower = norm_name.lower()
+        if is_raw_slicer_log_name(norm_name):
+            return True, "forbidden raw Slicer log"
+        if re.search(r"\.nii\s*\.gz(?=$|\s|\.)", name_lower):
+            return True, "forbidden extension .nii.gz"
 
-    for tok in norm_name.split(".")[1:]:
-        clean_tok = tok.strip().lower()
-        if clean_tok:
-            clean_sfx = f".{clean_tok}"
-            if clean_sfx in FORBIDDEN_EXTENSIONS:
-                return True, f"forbidden extension {clean_sfx}"
-            if clean_tok.startswith("nii"):
-                return True, "forbidden extension .nii*"
+        for tok in norm_name.split(".")[1:]:
+            clean_tok = tok.strip().lower()
+            if clean_tok:
+                clean_sfx = f".{clean_tok}"
+                if clean_sfx in FORBIDDEN_EXTENSIONS:
+                    return True, f"forbidden extension {clean_sfx}"
+                if clean_tok.startswith("nii"):
+                    return True, "forbidden extension .nii*"
 
     return False, None
 
@@ -1076,9 +1173,12 @@ def _check_candidate_file(
 
 
 def _normalize_for_match(text: str) -> str:
-    """Apply NFC, strip invisible zero-width/bidi format chars, and 1-to-1 homoglyph/fullwidth fold."""
-    norm = unicodedata.normalize("NFC", text).translate(_ZERO_WIDTH_STRIP_TABLE)
-    return norm if norm.isascii() else norm.translate(_SCRUB_NORM_TABLE)
+    """Apply NFKC, strip all Unicode Cf/invisible filler chars, and fold homoglyphs for matching."""
+    norm = unicodedata.normalize("NFKC", text).translate(_ZERO_WIDTH_STRIP_TABLE)
+    if not norm.isascii():
+        norm = "".join(ch for ch in norm if unicodedata.category(ch) != "Cf")
+        norm = norm.translate(_SCRUB_NORM_TABLE).translate(_MATCH_EXTRA_NORM_TABLE)
+    return norm
 
 
 def _sub_via_mirror(
@@ -1656,6 +1756,8 @@ def _safe_skipped_display(raw_path: str) -> str:
     name = p.name or PurePath(raw_path).name or "<REDACTED>"
     if name.startswith("<REDACTED_FILE>"):
         return name
+    if is_raw_slicer_log_name(name):
+        return "<REDACTED_SLICER_LOG>"
     if _is_phi_filename(name):
         return f"<REDACTED_FILE>{_safe_single_extension(name)}"
     return _sanitize_text_core(name)
@@ -2139,10 +2241,15 @@ def _load_workstation_report(
     explicit_path: Path | None,
     skipped: list[tuple[str, str]],
     already_handled: set[Path] | None = None,
+    *,
+    allow_repo_local: bool = True,
 ) -> bytes | None:
-    candidates: list[Path] = (
-        [explicit_path] if explicit_path is not None else _default_workstation_report_candidates(repo_root)
-    )
+    if explicit_path is not None:
+        candidates: list[Path] = [explicit_path]
+    else:
+        candidates = _default_workstation_report_candidates(repo_root)
+        if not allow_repo_local:
+            candidates = candidates[2:]
 
     for candidate in candidates:
         if _has_dotdot(candidate):
@@ -2237,9 +2344,9 @@ def _walk_safe_dir_files(
             if _is_reparse_or_symlink(sub_dir):
                 skipped.append((_safe_skipped_display(str(sub_dir)), "symlink_rejected"))
                 continue
-            d_low = _normalize_for_match(dname.strip()).lower()
-            if d_low == "seg_tmp" or d_low.startswith(("seg_tmp_", "ivn_seg_")):
-                skipped.append((_safe_skipped_display(str(sub_dir)), "inside seg_tmp/ directory"))
+            bad_dir, dir_reason = _is_forbidden_dir_segment(dname)
+            if bad_dir:
+                skipped.append((_safe_skipped_display(str(sub_dir)), dir_reason or "forbidden"))
                 continue
             safe_dirs.append(dname)
         dirnames[:] = safe_dirs
@@ -2369,7 +2476,11 @@ def build_bundle(
     now_utc: datetime | None = None,
 ) -> dict[str, Any]:
     """Assemble safe log entries and write zip unless dry_run is True."""
-    repo_root = repo_root.resolve()
+    raw_repo_root = repo_root
+    repo_root_has_dotdot = _has_dotdot(raw_repo_root)
+    repo_root_has_symlink = _has_symlink_in_chain(raw_repo_root)
+    repo_root_unsafe = repo_root_has_dotdot or repo_root_has_symlink
+    repo_root = raw_repo_root.resolve()
     now = now_utc or datetime.now(timezone.utc)
     timestamp_tag = now.strftime("%Y%m%d-%H%M")
 
@@ -2383,7 +2494,13 @@ def build_bundle(
     skipped: list[tuple[str, str]] = []
     already_handled: set[Path] = set()
 
-    ws_bytes = _load_workstation_report(repo_root, workstation_report, skipped, already_handled)
+    ws_bytes = _load_workstation_report(
+        repo_root,
+        workstation_report,
+        skipped,
+        already_handled,
+        allow_repo_local=not repo_root_unsafe,
+    )
     if ws_bytes is not None:
         entries["workstation_report.json"] = ws_bytes
 
@@ -2397,7 +2514,16 @@ def build_bundle(
     if tb_bytes is not None:
         entries["traceback.txt"] = tb_bytes
 
-    scanned_dirs = [repo_root / "logs"]
+    if repo_root_unsafe:
+        skipped.append(
+            (
+                _safe_skipped_display(str(raw_repo_root / "logs")),
+                "outside_allowed_root" if repo_root_has_dotdot else "symlink_rejected",
+            )
+        )
+        scanned_dirs: list[Path] = []
+    else:
+        scanned_dirs = [raw_repo_root / "logs"]
     extra_entries = _collect_extra_files(
         extra_inputs=extra or [],
         scanned_dirs=scanned_dirs,
@@ -2529,12 +2655,11 @@ def main(argv: list[str] | None = None) -> int:
     ):
         print("Error: unsafe output directory rejected.", file=sys.stderr)
         return 1
-    repo_root = raw_repo_root.resolve()
-    out_dir = args.out if args.out is not None else (repo_root / "logs")
+    out_dir = args.out if args.out is not None else (raw_repo_root.resolve() / "logs")
 
     try:
         result = build_bundle(
-            repo_root=repo_root,
+            repo_root=raw_repo_root,
             out_dir=out_dir,
             workstation_report=args.workstation_report,
             pytest_log=args.pytest_log,

@@ -1066,6 +1066,30 @@ def test_primary_stability_truth_table_has_exact_17_unique_cases():
         for (_cid, with_editor, layer_mode, workflow_mode, preview_only, has_real_seed, _exp) in _PRIMARY_STABILITY_TRUTH_TABLE_17
     }
     assert len(keys) == 17
+    expected_editor_matrix = {
+        (True, lm, wm, prev, hs)
+        for lm in ("clinician", "patient_consultation")
+        for wm in ("audit", "demo")
+        for prev in (False, True)
+        for hs in (False, True)
+    }
+    assert len(expected_editor_matrix) == 16
+    assert expected_editor_matrix.issubset(keys)
+    no_editor_keys = keys - expected_editor_matrix
+    assert len(no_editor_keys) == 1
+    assert next(iter(no_editor_keys))[0] is False
+    allowed_keys = {
+        (with_editor, layer_mode, workflow_mode, preview_only, has_real_seed)
+        for (_cid, with_editor, layer_mode, workflow_mode, preview_only, has_real_seed, exp) in _PRIMARY_STABILITY_TRUTH_TABLE_17
+        if exp
+    }
+    assert allowed_keys == {
+        (True, "clinician", "audit", False, False),
+        (True, "clinician", "audit", False, True),
+        (True, "clinician", "demo", False, False),
+        (True, "clinician", "demo", False, True),
+        (True, "clinician", "demo", True, True),
+    }
 
 
 @pytest.mark.parametrize(
@@ -1097,6 +1121,11 @@ def test_primary_stability_allowed_full_17_case_truth_table(
     assert panel._primary_stability_allowed(editor) is expected_allowed, case_id
     assert panel.stability_box.enabled is expected_allowed, case_id
 
+    rg = session.gate.graph
+    assert type(rg) is ReviewGraph
+    digest_before = rg.history_digest()
+    assert digest_before is not None
+
     if not with_editor:
         # Exhaustively verify editor=None stays False regardless of session mode/seed.
         for lm in ("clinician", "patient_consultation"):
@@ -1119,6 +1148,7 @@ def test_primary_stability_allowed_full_17_case_truth_table(
         assert panel.last_primary_stability_qc is None, case_id
         assert panel.primary_stability_qc_error == "QC_UNAVAILABLE", case_id
         assert "UNKNOWN (QC_UNAVAILABLE)" in panel.primary_stability_label.text, case_id
+    assert rg.history_digest() == digest_before, case_id
 
 
 def test_demo_l8_preview_only_evaluate_primary_stability_zero_review_graph_mutation(monkeypatch):
@@ -1149,20 +1179,43 @@ def test_demo_l8_preview_only_evaluate_primary_stability_zero_review_graph_mutat
 
     log_len_before = len(rg.log)
     log_entries_before = copy.deepcopy(list(rg.log))
-    state_versions_before = {aid: (art.state, art.version) for aid, art in rg.a.items()}
+    events_before = copy.deepcopy(rg.events())
+    artifact_specs_before = copy.deepcopy(rg._artifact_specs)
+    chain_bindings_before = copy.deepcopy(rg._chain_bindings)
+    retired_seals_before = copy.deepcopy(rg._retired_decision_seals)
+    version_bump_ns_before = copy.deepcopy(rg._version_bump_ns)
+    artifacts_before = {
+        aid: (art.id, art.kind, art.version, art.state, tuple(art.depends_on))
+        for aid, art in rg.a.items()
+    }
     digest_before = rg.history_digest()
     assert digest_before is not None
+    assert rg._logs_match_events() is True
     step_statuses_before = {step_no: session.gate.step_status(step_no) for step_no in range(1, 10)}
+    draft_pose_before = copy.deepcopy(getattr(session, "draft_implant_pose", None))
+    editor_pose_before = copy.deepcopy(editor.current_pose)
 
     def _assert_zero_rg_mutation() -> None:
+        assert type(rg) is ReviewGraph
         assert len(rg.log) == log_len_before
         assert list(rg.log) == log_entries_before
-        assert {aid: (art.state, art.version) for aid, art in rg.a.items()} == state_versions_before
+        assert rg.events() == events_before
+        assert rg._artifact_specs == artifact_specs_before
+        assert rg._chain_bindings == chain_bindings_before
+        assert rg._retired_decision_seals == retired_seals_before
+        assert rg._version_bump_ns == version_bump_ns_before
+        assert {
+            aid: (art.id, art.kind, art.version, art.state, tuple(art.depends_on))
+            for aid, art in rg.a.items()
+        } == artifacts_before
         assert rg.history_digest() == digest_before
+        assert rg._logs_match_events() is True
         assert {step_no: session.gate.step_status(step_no) for step_no in range(1, 10)} == step_statuses_before
         assert all(art.state != "approved" for art in rg.a.values())
         assert session.gate.can_export_report() is False
         assert editor.preview_only is True
+        assert editor.current_pose == editor_pose_before
+        assert getattr(session, "draft_implant_pose", None) == draft_pose_before
         assert session.plan_edit is None
 
     # 1) Button click with empty preoperative fields -> UNKNOWN, zero ReviewGraph mutation

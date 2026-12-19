@@ -72,10 +72,34 @@ def test_r_pkg2_10_is_forbidden_path_and_raw_slicer_log_classifier() -> None:
         "SlicerApp-real_12345.log",
         "Slicer-5.8.1.log",
         "Slicer.log",
-        # Unicode homoglyph (Cyrillic S) and zero-width space bypass attempts:
+        "Slicer.txt",
+        "Slicer 5.8.1.log",
+        "Slicer\u00a05.8.1.log",
+        "Slicer.5.8.1.log",
+        "Slicer5.8.1.log",
+        "Slicer.QT.log",
+        "Slicer_5.8.1_12345.log.",
+        "Slicer_5.8.1_12345.log ",
+        "Slicer_5.8.1_12345.log (1).json",
+        "Slicer_5.8.1_12345.log (1)",
+        "Slicer_5.8.1_12345.json",
+        "SlicerQT.json",
+        "SlicerQT_5.8.1.yaml",
+        "SlicerApp.json",
+        "copy_of_Slicer_5.8.1.log",
+        "20261219_Slicer_5.8.1.log",
+        "backup_SlicerQT_5.8.1.log",
+        "my_slicerqt.log",
+        "Slicer_5.8.1_12345.log::$DATA",
+        # Unicode homoglyph (Cyrillic S / Qa, script small l) and Cf/invisible bypass attempts:
         "\u0405licer_5.8.1_12345.log",
         "S\u200blicer_5.8.1_12345.log",
         "SlicerQT\u200b_5.8.1.log",
+        "S\u2113icer_5.8.1.log",
+        "Slicer\u051bT.log",
+        "S\u061clicer_5.8.1.log",
+        "S\u180elicer_5.8.1.log",
+        "S\u034flicer_5.8.1.log",
     )
     for bad_name in must_reject_slicer_logs:
         assert collect_logs.is_raw_slicer_log_name(bad_name) is True, bad_name
@@ -83,6 +107,21 @@ def test_r_pkg2_10_is_forbidden_path_and_raw_slicer_log_classifier() -> None:
         assert forbidden is True, bad_name
         assert reason == "forbidden raw Slicer log", (bad_name, reason)
 
+    # Cross-platform Windows backslash paths must still be rejected on POSIX:
+    backslash_targets = (
+        (r"logs\Slicer_5.8.1_12345.log", "forbidden raw Slicer log"),
+        (r"logs\nested\SLICERQT_123.LOG", "forbidden raw Slicer log"),
+        (r"cases\IVN-001\notes.txt", "inside cases/ directory"),
+        (r"seg_tmp\debug.log", "inside seg_tmp/ directory"),
+        (r"sub\ivn_seg_abc\info.json", "inside seg_tmp/ directory"),
+        (r"nested\scan.dcm:$DATA", "forbidden extension .dcm"),
+    )
+    for raw_win_path, expected_reason in backslash_targets:
+        forbidden, reason = collect_logs.is_forbidden_path(Path(raw_win_path))
+        assert forbidden is True, raw_win_path
+        assert reason == expected_reason, (raw_win_path, reason, expected_reason)
+
+    # Scripts/tools (.py) and normal DIBIX diagnostic logs must NOT be flagged as raw Slicer logs:
     allowed_dibix_logs = (
         "launch_20261219_093500.log",
         "crash_20261219_093501.log",
@@ -90,11 +129,16 @@ def test_r_pkg2_10_is_forbidden_path_and_raw_slicer_log_classifier() -> None:
         "pytest.log",
         "traceback.txt",
         "workstation_report.json",
+        "slicer_smoke.py",
     )
     for ok_name in allowed_dibix_logs:
         assert collect_logs.is_raw_slicer_log_name(ok_name) is False, ok_name
         forbidden, _reason = collect_logs.is_forbidden_path(Path(ok_name))
         assert forbidden is False, ok_name
+
+    # _safe_skipped_display redacts raw Slicer log basenames so embedded suffixes never echo:
+    assert collect_logs._safe_skipped_display("/tmp/Slicer_5.8.1_NGUYEN_VAN_A.log") == "<REDACTED_SLICER_LOG>"
+    assert collect_logs._safe_skipped_display(r"C:\Temp\SLICERQT_PATIENT_SECRET.LOG") == "<REDACTED_SLICER_LOG>"
 
     # Explicit clinical/array/temp exclusions required by R-PKG2-10 & R-PKG2-6:
     explicit_targets = (
@@ -321,6 +365,165 @@ def test_collect_logs_excludes_slicer_logs_seg_tmp_npz_niigz_dcm_stl_everywhere(
         assert forbidden_tok not in git_txt, (forbidden_tok, git_txt)
 
 
+def test_collect_logs_nested_dirs_symlinks_junctions_and_cases_pruning(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = tmp_path / "repo"
+    (repo / "logs" / "nested" / "deep").mkdir(parents=True)
+    _init_temp_git_repo(repo)
+
+    extra_dir = tmp_path / "drop"
+    (extra_dir / "level1" / "level2").mkdir(parents=True)
+
+    # Nested case-insensitive raw Slicer logs inside both repo/logs/ and extra_dir:
+    (repo / "logs" / "nested" / "deep" / "sLiCeR_5.8.1_777.LoG").write_text(
+        "CANARY_NESTED_REPO_SLICER_LOG\n", encoding="utf-8"
+    )
+    (repo / "logs" / "nested" / "slicerqt_888.LOG").write_text(
+        "CANARY_NESTED_REPO_SLICERQT\n", encoding="utf-8"
+    )
+    (repo / "logs" / "nested" / "deep" / "safe_nested.log").write_text(
+        "nested safe ok\n", encoding="utf-8"
+    )
+    (extra_dir / "level1" / "level2" / "SLICER_5.8.1_999.LOG").write_text(
+        "CANARY_NESTED_EXTRA_SLICER\n", encoding="utf-8"
+    )
+    (extra_dir / "level1" / "level2" / "SlicerQt-999.txt").write_text(
+        "CANARY_NESTED_EXTRA_SLICERQT\n", encoding="utf-8"
+    )
+    (extra_dir / "level1" / "level2" / "safe_extra_nested.log").write_text(
+        "extra nested safe ok\n", encoding="utf-8"
+    )
+
+    # cases/ directory pruning in _walk_safe_dir_files (even when nested inside logs/):
+    cases_nested = repo / "logs" / "cases" / "NGUYEN_VAN_A"
+    cases_nested.mkdir(parents=True)
+    (cases_nested / "notes.txt").write_text("CANARY_CASES_PRUNED\n", encoding="utf-8")
+    skipped_walk: list[tuple[str, str]] = []
+    walked = collect_logs._walk_safe_dir_files(repo / "logs", skipped_walk)
+    assert all("cases" not in p.parts for p in walked)
+    assert any(reason == "inside cases/ directory" for _p, reason in skipped_walk)
+
+    # Symlink file pointing to raw Slicer log, symlink dir, and broken symlink:
+    outside_secret_dir = tmp_path / "outside_secret"
+    outside_secret_dir.mkdir()
+    secret_slicer_log = outside_secret_dir / "Slicer_5.8.1_SECRET.log"
+    secret_slicer_log.write_text("CANARY_SYMLINK_SLICER_LOG\n", encoding="utf-8")
+    outside_safe_name = outside_secret_dir / "innocent.log"
+    outside_safe_name.write_text("CANARY_SYMLINK_OUTSIDE_DIR\n", encoding="utf-8")
+
+    symlinks_ok = True
+    sym_file = repo / "logs" / "innocent_alias.log"
+    sym_dir = extra_dir / "linked_dir"
+    sym_broken = extra_dir / "broken_link.log"
+    sym_repo = tmp_path / "symlink_repo"
+    try:
+        os.symlink(secret_slicer_log, sym_file)
+        os.symlink(outside_secret_dir, sym_dir)
+        os.symlink(tmp_path / "does_not_exist.log", sym_broken)
+        os.symlink(repo, sym_repo)
+    except (OSError, NotImplementedError):
+        symlinks_ok = False
+
+    if symlinks_ok:
+        # Direct is_forbidden_path on symlink whose TARGET is Slicer_*.log must reject:
+        fb, fb_reason = collect_logs.is_forbidden_path(sym_file)
+        assert fb is True and fb_reason == "forbidden raw Slicer log", (fb, fb_reason)
+
+        res = collect_logs.build_bundle(
+            repo_root=repo,
+            out_dir=tmp_path / "out_sym",
+            extra=[
+                extra_dir,
+                sym_file,
+                sym_dir,
+                sym_dir / "innocent.log",
+                sym_broken,
+            ],
+        )
+        with zipfile.ZipFile(res["zip_path"], "r") as zf:
+            names = set(zf.namelist())
+            assert "extra/logs/nested/deep/safe_nested.log" in names
+            assert "extra/level1/level2/safe_extra_nested.log" in names
+            for member in sorted(names):
+                body = zf.read(member).decode("utf-8")
+                low = member.lower()
+                assert "slicer" not in low, member
+                assert "innocent_alias" not in low, member
+                assert "linked_dir" not in low, member
+                assert "cases" not in low, member
+                for canary in (
+                    "CANARY_NESTED_REPO_SLICER_LOG",
+                    "CANARY_NESTED_REPO_SLICERQT",
+                    "CANARY_NESTED_EXTRA_SLICER",
+                    "CANARY_NESTED_EXTRA_SLICERQT",
+                    "CANARY_CASES_PRUNED",
+                    "CANARY_SYMLINK_SLICER_LOG",
+                    "CANARY_SYMLINK_OUTSIDE_DIR",
+                ):
+                    assert canary not in body, (canary, member)
+
+        # build_bundle called with symlinked repo_root must not traverse logs/ or repo workstation_report.json:
+        (repo / "scripts").mkdir(parents=True, exist_ok=True)
+        (repo / "scripts" / "workstation_report.json").write_text(
+            '{"canary": "CANARY_SYMLINK_REPO_WS"}\n', encoding="utf-8"
+        )
+        res_sym_repo = collect_logs.build_bundle(
+            repo_root=sym_repo,
+            out_dir=tmp_path / "out_sym_repo",
+        )
+        with zipfile.ZipFile(res_sym_repo["zip_path"], "r") as zf:
+            names = set(zf.namelist())
+            assert "workstation_report.json" not in names
+            assert not any(n.startswith("extra/logs/") for n in names)
+            for member in names:
+                assert "CANARY_SYMLINK_REPO_WS" not in zf.read(member).decode("utf-8")
+        assert any(r == "symlink_rejected" for _p, r in res_sym_repo["skipped"])
+
+    # Simulated Windows NTFS junctions (both Python 3.12+ _IS_JUNCTION and 3.9-3.11 lstat reparse attrs):
+    junc_dir = extra_dir / "ntfs_junction"
+    junc_dir.mkdir()
+    (junc_dir / "leaked_via_junction.log").write_text("CANARY_JUNCTION_LEAK\n", encoding="utf-8")
+
+    monkeypatch.setattr(collect_logs, "_IS_JUNCTION", lambda p: Path(p).name == "ntfs_junction")
+    res_junc1 = collect_logs.build_bundle(
+        repo_root=repo,
+        out_dir=tmp_path / "out_junc1",
+        extra=[extra_dir, junc_dir, junc_dir / "leaked_via_junction.log"],
+    )
+    with zipfile.ZipFile(res_junc1["zip_path"], "r") as zf:
+        for member in zf.namelist():
+            assert "leaked_via_junction" not in member
+            assert "CANARY_JUNCTION_LEAK" not in zf.read(member).decode("utf-8")
+    assert any(r == "symlink_rejected" for _p, r in res_junc1["skipped"])
+
+    monkeypatch.setattr(collect_logs, "_IS_JUNCTION", None)
+    real_lstat = Path.lstat
+
+    def _fake_lstat(self: Path, *args, **kwargs):
+        st = real_lstat(self, *args, **kwargs)
+        if self.name == "ntfs_junction":
+            return type(
+                "_FakeReparseStat",
+                (),
+                {"st_file_attributes": 0x0400, "st_reparse_tag": 0xA0000003},
+            )()
+        return st
+
+    monkeypatch.setattr(Path, "lstat", _fake_lstat)
+    res_junc2 = collect_logs.build_bundle(
+        repo_root=repo,
+        out_dir=tmp_path / "out_junc2",
+        extra=[extra_dir, junc_dir, junc_dir / "leaked_via_junction.log"],
+    )
+    with zipfile.ZipFile(res_junc2["zip_path"], "r") as zf:
+        for member in zf.namelist():
+            assert "leaked_via_junction" not in member
+            assert "CANARY_JUNCTION_LEAK" not in zf.read(member).decode("utf-8")
+    assert any(r == "symlink_rejected" for _p, r in res_junc2["skipped"])
+
+
 def test_collect_logs_adversarial_launcher_and_crash_host_path_phi_scrubbing() -> None:
     host_home = str(Path.home())
     adversarial_cases = [
@@ -375,6 +578,18 @@ def test_collect_logs_adversarial_launcher_and_crash_host_path_phi_scrubbing() -
         (
             f"Host path {host_home}/Patients/Nguyen_Van_A/notes.txt | patient_folder: Nguyen_Van_A | USERNAME=DrNguyen",
             (host_home, "Nguyen_Van_A", "DrNguyen"),
+        ),
+        (
+            "USER=DrHuy HOSTNAME=CLINIC-PC-01 BN: Nguyen Van A",
+            ("DrHuy", "CLINIC-PC-01", "Nguyen Van A"),
+        ),
+        (
+            r"Error in relative\dir\cases\Nguyen_Van_A\notes.txt",
+            ("Nguyen_Van_A", "notes.txt"),
+        ),
+        (
+            ("a/b/c/d/" * 20) + "cases/Nguyen_Van_A/notes.txt",
+            ("Nguyen_Van_A", "notes.txt"),
         ),
     ]
     for raw_line, forbidden_tokens in adversarial_cases:
