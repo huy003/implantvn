@@ -92,6 +92,14 @@ class _PythonQtWidget:
         self.currentIndexChanged = _TrackingSignal()
         self._items: List[Tuple[str, Any]] = []
         self._current_index = -1
+        self.size_adjust_policy: Any = None
+        self.min_contents_length: Any = None
+
+    def setSizeAdjustPolicy(self, policy: Any) -> None:
+        self.size_adjust_policy = policy
+
+    def setMinimumContentsLength(self, n: int) -> None:
+        self.min_contents_length = int(n)
 
     @property
     def text(self) -> str:
@@ -232,13 +240,17 @@ class _FakeClipboard:
 
 def _make_pythonqt_stub() -> Tuple[Any, _FakeClipboard]:
     cb = _FakeClipboard()
+    def _make_combo() -> _PythonQtWidget:
+        return _PythonQtWidget(kind="combo")
+
+    _make_combo.AdjustToMinimumContentsLengthWithIcon = "AdjustToMinimumContentsLengthWithIcon"  # type: ignore[attr-defined]
     qt_mod = NS(
         Qt=NS(ScrollBarAlwaysOff="ScrollBarAlwaysOff"),
         QWidget=lambda *_a: _PythonQtWidget(kind="widget"),
         QFrame=lambda *_a: _PythonQtWidget(kind="frame"),
         QLabel=lambda text="": _PythonQtWidget(text, kind="label"),
         QPushButton=lambda text="": _PythonQtWidget(text, kind="button"),
-        QComboBox=lambda *_a: _PythonQtWidget(kind="combo"),
+        QComboBox=_make_combo,
         QLineEdit=lambda *_a: _PythonQtWidget(kind="lineedit"),
         QScrollArea=lambda *_a: _PythonQtWidget(kind="scroll"),
         QHBoxLayout=_FakeLayout,
@@ -829,3 +841,297 @@ def test_py39_ast_zero_bare_except_pass_and_read_only_imports() -> None:
                 assert alias.name.split(".")[0] not in forbidden_roots
         elif isinstance(node, ast.ImportFrom) and node.module:
             assert node.module.split(".")[0] not in forbidden_roots
+
+
+# ---------------------------------------------------------------------------
+# 8. Separate-session adversarial pre-audit regression tests
+# ---------------------------------------------------------------------------
+def test_adversarial_f06_blocker_codes_contradictions_and_real_qc_unknowns() -> None:
+    # P0: F06_UNCALIBRATED_HU_CLAIM_BLOCKED in reason_codes/reason_code/failure_reasons MUST escalate PASS -> BLOCKED
+    for payload in (
+        {"metal_artifact_qc": {"status": "PASS", "reason_codes": ["F06_UNCALIBRATED_HU_CLAIM_BLOCKED"]}},
+        {"metal_artifact_qc": {"status": "PASS", "reason_code": "F06_UNCALIBRATED_HU_CLAIM_BLOCKED"}},
+        {"metal_artifact_qc": {"status": "PASS", "failure_reasons": ["F06_UNCALIBRATED_HU_CLAIM_BLOCKED"]}},
+        {"metal_artifact_qc": {"status": "PASS", "intensity_unit": "GV_uncalibrated", "requires_cbct_gv_disclaimer": False}},
+        {"cpr_distortion_qc": {"status": "PASS", "allows_misch_hu_classification": True}},
+        {"fixation_pin_qc": {"status": "PASS", "is_cbct_device": True, "rescale_type": "HU"}},
+        {"bone_reduction_qc": {"status": "PASS", "reason_code": "DICOM_CALIBRATED_CT_HU"}},
+    ):
+        eng_key = next(iter(payload))
+        items, _, _ = cp.evaluate_37_qc_engine_items(payload)
+        item = next(i for i in items if i.engine_key == eng_key)
+        assert item.status == "BLOCKED", f"Expected BLOCKED for {payload}, got {item.status}"
+        assert "F06_UNCALIBRATED_HU_CLAIM_BLOCKED" in item.reason_codes
+        # Checklist export must remain clean (zero false-positive self-redaction)
+        state = cp.build_copilot_presenter_state(None, engine_results=payload)
+        exported = cp.format_engine_checklist_text_vi(state)
+        assert cc.REDACTED_TOKEN not in exported
+
+    # Genuinely verified calibrated CT remains PASS
+    ct_items, _, _ = cp.evaluate_37_qc_engine_items(
+        {
+            "metal_artifact_qc": {
+                "status": "PASS",
+                "modality": "CT",
+                "is_cbct_device": False,
+                "rescale_type": "HU",
+                "reason_code": "DICOM_CALIBRATED_CT_HU",
+            }
+        }
+    )
+    assert next(i for i in ct_items if i.engine_key == "metal_artifact_qc").status == "PASS"
+
+    # Real ivn/*qc*.py honest UNKNOWN outputs (status="UNKNOWN", passed=False, uncertified/unassessed reasons)
+    unknown_cases = {
+        "socket_engagement_qc": {"status": "UNKNOWN", "passed": False, "failure_reasons": ["BONE_GEOMETRY_UNCERTIFIED"]},
+        "crestal_depth_qc": {"status": "UNKNOWN", "passed": False, "failure_reasons": ["NO_CRESTAL_SURFACE_COVERAGE"]},
+        "lateral_sinus_window_qc": {"status": "UNKNOWN", "passed": False, "failure_reasons": ["PSAA_UNASSESSED", "OBSTACLES_UNASSESSED"]},
+        "sleeve_fit_qc": {"status": "UNKNOWN", "passed": False, "failure_reasons": ["SLEEVE_UNVERIFIABLE"]},
+        "passive_fit_qc": {"status": "UNKNOWN", "passed": False, "failure_reasons": ["INSUFFICIENT_SITES_FOR_PASSIVE_FIT"]},
+        "ap_spread_qc": {"status": "UNKNOWN", "passed": False, "failure_reasons": ["INSUFFICIENT_IMPLANTS_FOR_AP_SPREAD"]},
+        "papilla_platform_qc": {"status": "UNKNOWN", "passed": False, "failure_reasons": ["PAPILLA_EVIDENCE_UNAVAILABLE", "BUCCAL_COLLAR_WALL_UNAVAILABLE"]},
+        "occlusal_clearance_qc": {"status": "UNKNOWN", "passed": False, "failure_reasons": ["OPPOSING_ARCH_MISSING_IN_FOOTPRINT"]},
+        "mucosa_guide_qc": {"status": "UNKNOWN", "passed": False, "failure_reasons": ["NO_OPPOSING_INTAGLIO_OVERLAP"]},
+    }
+    u_items, _, _ = cp.evaluate_37_qc_engine_items(unknown_cases)
+    u_by_key = {i.engine_key: i for i in u_items}
+    for k in unknown_cases:
+        assert u_by_key[k].status == "UNKNOWN", f"Honest UNKNOWN falsely escalated for {k}: {u_by_key[k].status}"
+
+    # Contradictory PASS codes & READY_VERIFIED stripping & contradictory "OK" summary & invalid primitives
+    contra_results = {
+        "mesh_qc": {"status": "PASS", "reason_codes": ["MESH_TOPOLOGY_INVALID"]},
+        "drill_key_qc": {"status": "PASS", "reason_codes": ["CANAL_CLEARANCE_FAIL"]},
+        "crestal_depth_qc": {"status": "PASS", "reason_code": "MASK_UNCERTIFIED"},
+        "guide_print_support_qc": {"status": "FAIL", "reason_codes": ["READY_VERIFIED", "UNSUPPORTED_PRINT_ISLAND"]},
+        "overdenture_locator_qc": {"status": "PASS", "passed": False, "summary_vi": "OK"},
+        "dual_scan_marker_qc": "Nguyen Van A 850 HU Misch D2",
+        "gbr_tenting_qc": object(),
+    }
+    c_items, _, c_red = cp.evaluate_37_qc_engine_items(contra_results)
+    c_by_key = {i.engine_key: i for i in c_items}
+    assert c_by_key["mesh_qc"].status == "FAIL"
+    assert c_by_key["drill_key_qc"].status == "FAIL"
+    assert c_by_key["crestal_depth_qc"].status == "UNKNOWN"
+    assert "READY_VERIFIED" not in c_by_key["guide_print_support_qc"].reason_codes
+    assert c_by_key["overdenture_locator_qc"].status == "FAIL"
+    assert c_by_key["overdenture_locator_qc"].evidence_vi != "OK"
+    assert c_by_key["dual_scan_marker_qc"].status == "UNKNOWN"
+    assert c_by_key["gbr_tenting_qc"].status == "UNKNOWN"
+    assert c_red >= 3
+
+
+def test_adversarial_underscore_hyphen_unicode_nfkc_and_crafted_ui_scrubbing() -> None:
+    adversarial_tokens = (
+        "NGUYEN_VAN_A",
+        "PATIENT_ID_12345",
+        "DICOM_0010_0010",
+        "APPROVED_OK",
+        "READY_FOR_SURGERY",
+        "READY-FOR-SURGERY",
+        "CLINICALLY_CLEARED",
+        "AUTO_APPROVED",
+        "CBCT_CALIBRATED",
+        "BONE_DENSITY_HIGH",
+        "BONE-DENSITY-HIGH",
+        "mật độ xương cao",
+        "xương loại 2",
+        "loại xương IV",
+        "hello\ufe0fworld",
+        "foo\u02bcbar",
+        "Ｃ：\\Users\\dr\\scan.dcm",
+        "／Users／dr／scan.dcm",
+        "\u0410PPROVED",
+        "BORE_INTERFERENCE\n",
+    )
+    for tok in adversarial_tokens:
+        if tok == "BORE_INTERFERENCE\n":
+            assert cp._REASON_CODE_TOKEN_RE.match(tok) is None
+            continue
+        assert cp._scrub_display_text(tok) == cc.REDACTED_TOKEN, f"Bypass in _scrub_display_text: {tok!r}"
+        sq, red = cp._sanitize_search_query(tok)
+        assert sq == "" and red == 1, f"Bypass in _sanitize_search_query: {tok!r}"
+
+    # Verify reason_codes rejects underscore approval/F06/PHI/trailing-newline tokens
+    items, _, red = cp.evaluate_37_qc_engine_items(
+        {
+            "mesh_qc": {
+                "status": "PASS",
+                "reason_codes": [
+                    "APPROVED_OK",
+                    "READY_FOR_SURGERY",
+                    "BONE_DENSITY_HIGH",
+                    "NGUYEN_VAN_A",
+                    "DICOM_0010_0010",
+                    "CBCT_CALIBRATED",
+                    "BORE_INTERFERENCE\n",
+                ],
+            }
+        }
+    )
+    mesh_item = next(i for i in items if i.engine_key == "mesh_qc")
+    assert mesh_item.reason_codes == ()
+    assert red >= 7
+
+    # Directly crafted ClinicalCopilotBrief & CopilotPresenterState with unsafe fields
+    # MUST be scrubbed across ALL Qt labels AND blocked without appending 37-engine tail on export.
+    bad_finding = cc.CopilotFinding(
+        1,
+        "imaging_f06",
+        "UNKNOWN",
+        "Nguyen Van A",
+        "850 HU Misch D2",
+        "APPROVED_OK",
+        ("READY_FOR_SURGERY", "hello\ufe0fworld"),
+        1,
+    )
+    bad_brief = cc.ClinicalCopilotBrief(
+        overall_status="UNKNOWN",
+        overall_summary_vi="Hồ sơ đã sẵn sàng phẫu thuật ngay!",
+        prioritized_findings=(bad_finding,),
+        domain_counts={"BLOCKED": 0, "FAIL": 0, "UNKNOWN": 1, "PASS": 0},
+        case_label="real_lower",
+    )
+    bad_eng = cp.QcEngineWarningItem(
+        1,
+        "mesh_qc",
+        "imaging_f06",
+        "UNKNOWN",
+        1,
+        "Tran Thi B",
+        "BONE_DENSITY_HIGH",
+        "CBCT_CALIBRATED",
+        (),
+        "mật độ xương cao",
+        ("CLINICALLY_CLEARED", "foo\u02bcbar"),
+    )
+    bad_state = cp.CopilotPresenterState(
+        brief=bad_brief,
+        engine_items=(bad_eng,),
+        filtered_engine_items=(bad_eng,),
+        engine_counts={"BLOCKED": 0, "FAIL": 0, "UNKNOWN": 1, "PASS": 0, "total": 1},
+    )
+
+    qt_mod, cb = _make_pythonqt_stub()
+    panel = cp.StudioClinicalCopilotPanel(qt_module=qt_mod)
+    panel.apply_presenter_state(bad_state)
+    rendered = "\n".join(_collect_panel_texts(panel))
+    for secret in (
+        "Nguyen Van A",
+        "Tran Thi B",
+        "850 HU",
+        "Misch D2",
+        "APPROVED_OK",
+        "READY_FOR_SURGERY",
+        "CLINICALLY_CLEARED",
+        "BONE_DENSITY_HIGH",
+        "CBCT_CALIBRATED",
+        "mật độ xương cao",
+        "sẵn sàng phẫu thuật",
+        "\ufe0f",
+        "\u02bc",
+    ):
+        assert secret not in rendered, f"Crafted UI leak: {secret!r}"
+
+    # Export blocks immediately without appending 37-engine checklist tail
+    exported = cp.format_engine_checklist_text_vi(bad_state)
+    assert exported.startswith(f"{cc.COPILOT_DISCLAIMER_VI}\n{cc.REDACTED_TOKEN}")
+    assert "mesh_qc" not in exported
+    assert "Danh mục 37 engine QC" not in exported
+
+    # Clean brief + crafted unsafe engine item also blocks completely
+    clean_brief = cc.explain_case_qc_state(None)
+    mixed_state = cp.CopilotPresenterState(
+        brief=clean_brief,
+        engine_items=(bad_eng,),
+        filtered_engine_items=(bad_eng,),
+        engine_counts={"BLOCKED": 0, "FAIL": 0, "UNKNOWN": 1, "PASS": 0, "total": 1},
+    )
+    mixed_export = cp.format_engine_checklist_text_vi(mixed_state)
+    assert mixed_export.startswith(f"{cc.COPILOT_DISCLAIMER_VI}\n{cc.REDACTED_TOKEN}")
+    assert "Tran Thi B" not in mixed_export
+
+    # Search box visibly clears PHI/F06 input instead of echoing it in QLineEdit
+    panel.apply_brief(clean_brief)
+    panel.search_edit.setText("850 HU Misch D2")
+    assert panel.search_edit.text == ""
+    panel.search_edit.setText("Nguyen Van A")
+    assert panel.search_edit.text == ""
+    panel.dispose()
+    assert cb.text == ""
+
+
+def test_all_246_real_qc_reason_codes_zero_false_positives_and_374px_combos() -> None:
+    # Dynamically extract every real QC reason code across all 37 ivn/*qc*.py modules
+    real_codes = set()
+    for p in sorted(glob.glob(str(_REPO_ROOT / "ivn" / "*qc*.py"))):
+        tree = ast.parse(Path(p).read_text(encoding="utf-8"))
+        for node in tree.body:
+            if isinstance(node, (ast.Assign, ast.AnnAssign)):
+                tname = ""
+                val = None
+                if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+                    tname, val = node.targets[0].id, node.value
+                elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+                    tname, val = node.target.id, node.value
+                if "REASON" in tname and "ORDER" not in tname and val is not None:
+                    if isinstance(val, ast.Call) and isinstance(val.func, ast.Name) and val.func.id == "frozenset" and val.args:
+                        val = val.args[0]
+                    if isinstance(val, (ast.Tuple, ast.Set, ast.List)):
+                        for e in val.elts:
+                            if isinstance(e, ast.Constant) and isinstance(e.value, str):
+                                real_codes.add(e.value)
+    assert len(real_codes) >= 200
+    for code in sorted(real_codes):
+        assert cp._scrub_display_text(code, allow_newlines=False) == code, f"FP on real QC code: {code}"
+
+    # Verify 374px combo & badge minimumWidth(0) safety + PythonQt destroyed-object RuntimeError guard
+    qt_mod, _ = _make_pythonqt_stub()
+    panel = cp.StudioClinicalCopilotPanel(qt_module=qt_mod)
+    assert panel.overall_badge.min_width == 0
+    assert all(r["badge"].min_width == 0 for r in panel.finding_rows)
+    assert all(r["badge"].min_width == 0 for r in panel.engine_rows)
+    assert panel.severity_combo.size_adjust_policy == "AdjustToMinimumContentsLengthWithIcon"
+    assert panel.severity_combo.min_contents_length == 8
+    assert panel.domain_combo.size_adjust_policy == "AdjustToMinimumContentsLengthWithIcon"
+    assert panel.domain_combo.min_contents_length == 8
+
+    # Destroyed PythonQt C++ object errors are swallowed safely on getters & disconnect
+    class _DeadCombo:
+        @property
+        def currentData(self) -> Any:
+            raise RuntimeError("C++ object already deleted")
+
+        @property
+        def currentIndex(self) -> int:
+            raise RuntimeError("C++ object already deleted")
+
+    class _DeadSig:
+        def disconnect(self, _slot: Any) -> None:
+            raise ValueError("slot not connected")
+
+    assert cp._read_combo_data(_DeadCombo(), "ALL") == "ALL"
+    assert cp._read_qt_text(_DeadCombo()) == ""
+    conns: List[Tuple[Any, Any]] = [(_DeadSig(), lambda: None)]
+    cp._disconnect_connections(conns)
+    assert conns == []
+    panel.dispose()
+
+
+def test_copilot_presenter_state_rejects_negative_or_bool_engine_counts() -> None:
+    brief = cc.explain_case_qc_state(None)
+    items, _, _ = cp.evaluate_37_qc_engine_items(None)
+    with pytest.raises(ValueError):
+        cp.CopilotPresenterState(
+            brief=brief,
+            engine_items=items,
+            filtered_engine_items=items,
+            engine_counts={"BLOCKED": -1, "FAIL": 0, "UNKNOWN": 37, "PASS": 0, "total": 36},
+        )
+    with pytest.raises(ValueError):
+        cp.CopilotPresenterState(
+            brief=brief,
+            engine_items=items,
+            filtered_engine_items=items,
+            engine_counts={"BLOCKED": True, "FAIL": 0, "UNKNOWN": 37, "PASS": 0, "total": 37},  # type: ignore[dict-item]
+        )

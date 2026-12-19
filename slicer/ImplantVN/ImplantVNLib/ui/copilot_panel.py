@@ -48,7 +48,9 @@ from ivn.clinical_copilot import (
     CopilotFinding,
     _DOMAIN_TITLES_VI,
     _SAFE_REASON_TEXT_VI,
+    _fold_ascii,
     _has_approval_or_clearance_claim,
+    _has_forbidden_unicode as _cc_has_forbidden_unicode,
     _is_f06_violation,
     _is_phi_violation,
     bsr_validator_flag_reason_codes,
@@ -111,7 +113,95 @@ _FAIL_STATUS_ALIASES: FrozenSet[str] = frozenset(
 )
 _BLOCK_STATUS_ALIASES: FrozenSet[str] = frozenset({"LOCKED", "REJECTED", "FORBIDDEN"})
 _PASS_STATUS_ALIASES: FrozenSet[str] = frozenset({"OK", "PASS_STRAIGHT", "PASS_ANGLED_TIBASE"})
-_REASON_CODE_TOKEN_RE = re.compile(r"^[A-Z][A-Z0-9_]{2,80}$")
+_PASS_REASON_CODES: FrozenSet[str] = frozenset(
+    {
+        "READY_VERIFIED",
+        "DICOM_GV_UNCALIBRATED_LABELED",
+        "DICOM_CALIBRATED_CT_HU",
+    }
+)
+_BLOCK_REASON_CODES: FrozenSet[str] = frozenset(
+    {
+        "F06_UNCALIBRATED_HU_CLAIM_BLOCKED",
+        "INTAKE_BLOCKED",
+        "CS2_APPROVAL_LOCKED",
+        "MISSING_VENDOR_DRILL_KIT",
+        "SIMULATED_DRILL_KIT_FORBIDDEN",
+        "ACTOR_AI_OR_MISSING_BLOCKED",
+        "CONSULTATION_READONLY_LOCKED",
+        "UPSTREAM_STEP_LOCKED",
+    }
+)
+_UNKNOWN_REASON_CODES: FrozenSet[str] = frozenset(
+    {
+        # Canonical 7-domain UNKNOWN reason codes
+        "CASE_NOT_LOADED",
+        "NOT_EVALUATED",
+        "MASK_UNCERTIFIED",
+        "FOV_TRUNCATED",
+        "RBH_UNCERTIFIED",
+        "REGISTRATION_PENDING",
+        "FDI_UNCONFIRMED",
+        "POSE_MISSING",
+        "KINEMATICS_UNMEASURED",
+        "GUIDE_NOT_BUILT",
+        "PROSTHETIC_NOT_BUILT",
+        "EXPORT_DRAFT_DEMO_ONLY",
+        "DOCTOR_CONFIRMATION_PENDING",
+        # Real ivn/*qc*.py fail-closed UNKNOWN reason codes
+        "INSUFFICIENT_IMPLANTS_FOR_AP_SPREAD",
+        "NO_REDUCTION_PLANE_INTERSECTION",
+        "NO_CRESTAL_SURFACE_COVERAGE",
+        "INDEXING_CLEARANCE_UNVERIFIED",
+        "NO_GINGIVAL_SURFACE_OVERLAP",
+        "PSAA_UNASSESSED",
+        "OBSTACLES_UNASSESSED",
+        "NO_OPPOSING_INTAGLIO_OVERLAP",
+        "OPPOSING_ARCH_MISSING_IN_FOOTPRINT",
+        "NO_CRESTAL_BONE_OVERLAP",
+        "BUCCAL_COLLAR_WALL_UNAVAILABLE",
+        "PAPILLA_EVIDENCE_UNAVAILABLE",
+        "INSUFFICIENT_SITES_FOR_PASSIVE_FIT",
+        "CLOCKING_TRANSPORT_AMBIGUOUS",
+        "CLOCKING_INDEX_MISSING",
+        "INCOMPLETE_PRIMARY_STABILITY_DATA",
+        "SLEEVE_UNVERIFIABLE",
+        "BONE_GEOMETRY_UNCERTIFIED",
+        "VOLUME_UNVERIFIABLE_OPEN_OR_NONMANIFOLD",
+        "EMPTY_SEQUENCE",
+        "EMPTY_SLEEVE_SET",
+    }
+)
+_FAIL_REASON_SUFFIXES: Tuple[str, ...] = (
+    "_FAIL",
+    "_FAILED",
+    "_EXCEEDED",
+    "_VIOLATION",
+    "_INVALID",
+    "_INSUFFICIENT",
+    "_COLLISION",
+    "_INTERFERENCE",
+    "_TOO_THIN",
+    "_TOO_SHORT",
+    "_TOO_SMALL",
+    "_TOO_SHARP",
+    "_MISMATCH",
+    "_OVERPENETRATION",
+    "_DEHISCENCE",
+    "_FENESTRATION",
+    "_UNSUPPORTED",
+    "_MISSING",
+    "_OBSTRUCTED",
+    "_CROWDING",
+    "_SUBMERGED",
+    "_CONTRAINDICATION",
+    "_INCOMPATIBLE",
+    "_DEGRADATION",
+)
+_CONTRADICTORY_OK_SUMMARIES: FrozenSet[str] = frozenset(
+    {"OK", "PASS", "PASS_STRAIGHT", "PASS_ANGLED_TIBASE", "READY"}
+)
+_REASON_CODE_TOKEN_RE = re.compile(r"\A[A-Z][A-Z0-9_]{2,80}\Z")
 _SAFE_NUMERIC_KEYS: Tuple[Tuple[str, str, str], ...] = (
     ("min_distance_mm", "Khoảng cách nhỏ nhất", "mm"),
     ("clearance_mm", "Khoảng hở", "mm"),
@@ -137,7 +227,6 @@ _SAFE_NUMERIC_KEYS: Tuple[Tuple[str, str, str], ...] = (
     ("cycles", "Số chu kỳ", ""),
 )
 
-_FORBIDDEN_UNICODE_CATS: FrozenSet[str] = frozenset({"Cc", "Cf", "Zl", "Zp", "Cs", "Co", "Cn"})
 _MAX_EVIDENCE_LEN = 360
 _MAX_SEARCH_LEN = 80
 _MAX_REASON_LIST = 12
@@ -149,6 +238,15 @@ _EXTRA_DISPLAY_BLOCK_RE = re.compile(
     r"|\\\\[A-Za-z0-9._-]+\\"
     r"|\b(?:file|https?|ftp|smb):[/\\]{2,}"
     r")",
+    re.IGNORECASE,
+)
+_EXTRA_F06_DISPLAY_RE = re.compile(
+    r"\b(?:"
+    r"bone\s+density"
+    r"|mat\s+do\s+xuong"
+    r"|xuong\s+loai\s+(?:[1-5]|i{1,3}|iv|v)"
+    r"|loai\s+xuong\s+(?:[1-5]|i{1,3}|iv|v)"
+    r")\b",
     re.IGNORECASE,
 )
 
@@ -344,10 +442,12 @@ class CopilotPresenterState:
             raise ValueError("requires_doctor_confirmation bắt buộc là True.")
         if self.approval_implied is not False or self.can_mutate_review_graph is not False:
             raise ValueError("Copilot bắt buộc không ngụ ý phê duyệt và không sửa ReviewGraph.")
-        counts_copy: Dict[str, int] = {
-            k: int(self.engine_counts.get(k, 0))
-            for k in ("BLOCKED", "FAIL", "UNKNOWN", "PASS", "total")
-        }
+        counts_copy: Dict[str, int] = {}
+        for k in ("BLOCKED", "FAIL", "UNKNOWN", "PASS", "total"):
+            raw_cnt = self.engine_counts.get(k, 0)
+            if type(raw_cnt) is not int or raw_cnt < 0:
+                raise ValueError("engine_counts phải chứa số nguyên int thuần >= 0.")
+            counts_copy[k] = raw_cnt
         object.__setattr__(self, "engine_counts", MappingProxyType(counts_copy))
 
 
@@ -1084,31 +1184,48 @@ def _require_qt(qt_module: Any) -> Any:
     return mod
 
 
-def _has_forbidden_unicode(text: str) -> bool:
-    for ch in text:
-        code = ord(ch)
-        if (code < 32 and ch not in ("\n", "\t")) or code == 127:
-            return True
-        if unicodedata.category(ch) in _FORBIDDEN_UNICODE_CATS:
-            return True
+def _has_forbidden_unicode(text: str, *, allow_newlines: bool = False) -> bool:
+    return _cc_has_forbidden_unicode(text, allow_newlines=allow_newlines)
+
+
+def _is_unsafe_display_text(text: str, *, allow_newlines: bool = False) -> bool:
+    """Return True if *text* violates Unicode, path/PHI, F06, or approval-claim rules."""
+    if _has_forbidden_unicode(text, allow_newlines=allow_newlines):
+        return True
+    nfkc_text = unicodedata.normalize("NFKC", text)
+    if _EXTRA_DISPLAY_BLOCK_RE.search(text) is not None or _EXTRA_DISPLAY_BLOCK_RE.search(nfkc_text) is not None:
+        return True
+    # Preserve hyphens for date detection while catching underscore-joined PHI tokens (e.g. NGUYEN_VAN_A).
+    underscore_norm = text.replace("_", " ")
+    if _is_phi_violation(text) or _is_phi_violation(underscore_norm):
+        return True
+    # Space both '_' and '-' so tokens like READY_FOR_SURGERY, APPROVED_OK, CBCT_CALIBRATED, BONE_DENSITY_HIGH are caught.
+    sep_norm = underscore_norm.replace("-", " ")
+    folded_norm = _fold_ascii(sep_norm).lower()
+    if (
+        _is_f06_violation(text)
+        or _is_f06_violation(sep_norm)
+        or _EXTRA_F06_DISPLAY_RE.search(folded_norm) is not None
+    ):
+        return True
+    if _has_approval_or_clearance_claim(text) or _has_approval_or_clearance_claim(sep_norm):
+        return True
     return False
 
 
-def _scrub_display_text(raw: Any, *, max_len: int = _MAX_EVIDENCE_LEN) -> str:
+def _scrub_display_text(
+    raw: Any,
+    *,
+    max_len: int = _MAX_EVIDENCE_LEN,
+    allow_newlines: bool = False,
+) -> str:
     """Fail-closed display sanitizer: zero PHI, zero paths, zero F06, zero approval claims."""
     if type(raw) is not str:
         return REDACTED_TOKEN
     text = raw.strip()
     if not text:
         return ""
-    if _has_forbidden_unicode(text):
-        return REDACTED_TOKEN
-    if (
-        _EXTRA_DISPLAY_BLOCK_RE.search(text) is not None
-        or _is_phi_violation(text)
-        or _is_f06_violation(text)
-        or _has_approval_or_clearance_claim(text)
-    ):
+    if _is_unsafe_display_text(text, allow_newlines=allow_newlines):
         return REDACTED_TOKEN
     if len(text) > max_len:
         return text[: max_len - 1] + "…"
@@ -1119,12 +1236,12 @@ def _read_qt_text(widget: Any) -> str:
     """PythonQt-safe text reader supporting both ``text()`` method and ``text`` property."""
     if widget is None:
         return ""
-    raw = getattr(widget, "text", None)
-    if callable(raw):
-        try:
+    try:
+        raw = getattr(widget, "text", None)
+        if callable(raw):
             raw = raw()
-        except TypeError:
-            return ""
+    except (TypeError, RuntimeError, AttributeError):
+        return ""
     return raw if type(raw) is str else (str(raw) if raw is not None else "")
 
 
@@ -1132,21 +1249,21 @@ def _read_combo_data(combo: Any, default: str = "ALL") -> str:
     """PythonQt-safe QComboBox data reader (handles property, method, and itemData fallback)."""
     if combo is None:
         return default
-    raw = getattr(combo, "currentData", None)
-    if callable(raw):
-        try:
+    try:
+        raw = getattr(combo, "currentData", None)
+        if callable(raw):
             raw = raw()
-        except TypeError:
-            raw = None
+    except (TypeError, RuntimeError, AttributeError):
+        raw = None
     if raw is None or raw == "":
-        idx_attr = getattr(combo, "currentIndex", None)
-        idx = idx_attr() if callable(idx_attr) else idx_attr
-        item_fn = getattr(combo, "itemData", None)
-        if type(idx) is int and idx >= 0 and callable(item_fn):
-            try:
+        try:
+            idx_attr = getattr(combo, "currentIndex", None)
+            idx = idx_attr() if callable(idx_attr) else idx_attr
+            item_fn = getattr(combo, "itemData", None)
+            if type(idx) is int and idx >= 0 and callable(item_fn):
                 raw = item_fn(idx)
-            except (TypeError, IndexError, RuntimeError):
-                raw = None
+        except (TypeError, IndexError, RuntimeError, AttributeError):
+            raw = None
     if raw is None or raw == "":
         return default
     return str(raw)
@@ -1201,9 +1318,31 @@ def _safe_disable_hscroll(scroll_area: Any, qt_module: Any) -> None:
         _LOGGER.debug("Ignoring setHorizontalScrollBarPolicy on stub scroll area")
 
 
+def _safe_configure_combo_374px(combo: Any, qt_module: Any) -> None:
+    _safe_set_min_width(combo, 0)
+    combo_cls = getattr(qt_module, "QComboBox", None)
+    policy = getattr(combo_cls, "AdjustToMinimumContentsLengthWithIcon", None) if combo_cls is not None else None
+    adj_fn = getattr(combo, "setSizeAdjustPolicy", None)
+    if policy is not None and callable(adj_fn):
+        try:
+            adj_fn(policy)
+        except (RuntimeError, TypeError, AttributeError):
+            _LOGGER.debug("Ignoring setSizeAdjustPolicy on stub combo")
+    min_len_fn = getattr(combo, "setMinimumContentsLength", None)
+    if callable(min_len_fn):
+        try:
+            min_len_fn(8)
+        except (RuntimeError, TypeError, AttributeError):
+            _LOGGER.debug("Ignoring setMinimumContentsLength on stub combo")
+
+
 def _safe_set_btn_text(btn: Any, raw_text: str) -> None:
-    if btn is not None and hasattr(btn, "setText"):
-        btn.setText(escape_qt_mnemonic(raw_text))
+    fn = getattr(btn, "setText", None)
+    if callable(fn):
+        try:
+            fn(escape_qt_mnemonic(raw_text))
+        except (RuntimeError, TypeError, AttributeError):
+            _LOGGER.debug("Ignoring setText on stub/destroyed button")
 
 
 def _safe_set_enabled(widget: Any, enabled: bool) -> None:
@@ -1218,7 +1357,7 @@ def _safe_set_enabled(widget: Any, enabled: bool) -> None:
 def _safe_set_tooltip(widget: Any, raw_text: str) -> None:
     fn = getattr(widget, "setToolTip", None)
     if callable(fn):
-        safe = _scrub_display_text(raw_text, max_len=260)
+        safe = _scrub_display_text(raw_text, max_len=260, allow_newlines=False)
         try:
             fn(safe)
         except (RuntimeError, TypeError, AttributeError):
@@ -1231,7 +1370,7 @@ def _disconnect_connections(conns: List[Tuple[Any, Any]]) -> None:
         if callable(disc):
             try:
                 disc(slot)
-            except (RuntimeError, TypeError, AttributeError):
+            except (RuntimeError, TypeError, AttributeError, ValueError):
                 _LOGGER.debug("Ignoring signal disconnect error during teardown")
     conns.clear()
 
@@ -1276,6 +1415,27 @@ def _escalate_status(current: str, candidate: Optional[str]) -> str:
     return candidate if _STATUS_RANK[candidate] < _STATUS_RANK[current] else current
 
 
+_ALLOWLISTED_ENGINE_ATTRS: Tuple[str, ...] = (
+    "status",
+    "overall_status",
+    "safety_status",
+    "passed",
+    "failure_reasons",
+    "reason_codes",
+    "reason_code",
+    "validator_bitmask",
+    "is_cbct_device",
+    "intensity_unit",
+    "f06_calibrated_hu",
+    "allows_misch_hu_classification",
+    "requires_cbct_gv_disclaimer",
+    "phantom_calibrated",
+    "rescale_type",
+    "modality",
+    "summary_vi",
+) + tuple(k for k, _, _ in _SAFE_NUMERIC_KEYS)
+
+
 def _extract_raw_engine_mapping(raw_obj: Any) -> Tuple[Dict[str, Any], int]:
     """Extract a plain dict view from an engine result mapping or dataclass/object."""
     if raw_obj is None:
@@ -1283,54 +1443,72 @@ def _extract_raw_engine_mapping(raw_obj: Any) -> Tuple[Dict[str, Any], int]:
     if isinstance(raw_obj, Mapping):
         if type(raw_obj) not in (dict, MappingProxyType):
             return {}, 1
-        return dict(raw_obj), 0
+        try:
+            return dict(raw_obj), 0
+        except (TypeError, ValueError, RuntimeError):
+            return {}, 1
+    if isinstance(raw_obj, (str, bytes, bytearray, int, float, bool, list, tuple, set, frozenset)):
+        return {}, 1
     extracted: Dict[str, Any] = {}
-    for attr in (
-        "status",
-        "overall_status",
-        "safety_status",
-        "passed",
-        "failure_reasons",
-        "reason_codes",
-        "reason_code",
-        "validator_bitmask",
-        "is_cbct_device",
-        "intensity_unit",
-        "f06_calibrated_hu",
-        "phantom_calibrated",
-        "rescale_type",
-        "modality",
-        "summary_vi",
-    ) + tuple(k for k, _, _ in _SAFE_NUMERIC_KEYS):
-        if hasattr(raw_obj, attr):
-            val = getattr(raw_obj, attr)
-            if not callable(val):
-                extracted[attr] = val
-    return extracted, 0
+    redactions = 0
+    for attr in _ALLOWLISTED_ENGINE_ATTRS:
+        try:
+            if hasattr(raw_obj, attr):
+                val = getattr(raw_obj, attr)
+                if not callable(val):
+                    extracted[attr] = val
+        except (AttributeError, TypeError, ValueError, RuntimeError):
+            redactions += 1
+    if not extracted and redactions == 0:
+        return {}, 1
+    return extracted, redactions
 
 
 def _detect_raw_f06_flag(raw_map: Mapping[str, Any]) -> bool:
     """Pre-scrub F06 contradiction check so redacting 'HU' never hides a F06 violation."""
+    raw_rc = raw_map.get("reason_code")
+    raw_rc_list: List[Any] = []
+    for lk in ("reason_codes", "failure_reasons"):
+        seq = raw_map.get(lk)
+        if isinstance(seq, (list, tuple)):
+            raw_rc_list.extend(seq)
+    if raw_rc == "F06_UNCALIBRATED_HU_CLAIM_BLOCKED" or "F06_UNCALIBRATED_HU_CLAIM_BLOCKED" in raw_rc_list:
+        return True
+
+    intensity_unit = raw_map.get("intensity_unit")
+    is_cbct = raw_map.get("is_cbct_device")
+    phantom_cal = raw_map.get("phantom_calibrated")
+    allows_misch = raw_map.get("allows_misch_hu_classification")
+    req_disc = raw_map.get("requires_cbct_gv_disclaimer")
+    rescale_type = raw_map.get("rescale_type")
+    modality = raw_map.get("modality")
+
     wants_hu = (
-        raw_map.get("intensity_unit") == "HU_calibrated_CT"
+        intensity_unit == "HU_calibrated_CT"
         or raw_map.get("f06_calibrated_hu") is True
-        or raw_map.get("reason_code") == "DICOM_CALIBRATED_CT_HU"
+        or allows_misch is True
+        or raw_rc == "DICOM_CALIBRATED_CT_HU"
+        or "DICOM_CALIBRATED_CT_HU" in raw_rc_list
     )
-    if not wants_hu:
-        raw_rcs = raw_map.get("reason_codes")
-        if isinstance(raw_rcs, (list, tuple)) and "DICOM_CALIBRATED_CT_HU" in raw_rcs:
-            wants_hu = True
+    if is_cbct is True and rescale_type == "HU":
+        return True
+    if intensity_unit == "GV_uncalibrated" and (allows_misch is True or req_disc is False):
+        return True
     if not wants_hu:
         return False
-    is_cbct = raw_map.get("is_cbct_device") is True
-    uncal = raw_map.get("intensity_unit") == "GV_uncalibrated"
-    non_ct = type(raw_map.get("modality")) is str and raw_map.get("modality") != "CT"
-    verified_ct = (
-        raw_map.get("modality") == "CT"
-        and raw_map.get("is_cbct_device") is False
-        and (raw_map.get("rescale_type") == "HU" or raw_map.get("phantom_calibrated") is True)
+    cbct_or_uncal = (
+        is_cbct is True
+        or intensity_unit == "GV_uncalibrated"
+        or (type(modality) is str and modality != "CT")
+        or (phantom_cal is not True and type(rescale_type) is str and rescale_type != "HU")
+        or req_disc is True
     )
-    return bool(is_cbct or uncal or non_ct or not verified_ct)
+    verified_ct = (
+        modality == "CT"
+        and is_cbct is False
+        and (rescale_type == "HU" or phantom_cal is True)
+    )
+    return bool(cbct_or_uncal or not verified_ct)
 
 
 def _safe_fmt_metric(label_vi: str, val: Any, unit: str) -> Optional[str]:
@@ -1449,43 +1627,60 @@ def evaluate_37_qc_engine_items(
         redactions += map_red
 
         status = "UNKNOWN"
+        explicit_status: Optional[str] = None
         saw_status = False
         for s_key in ("status", "overall_status", "safety_status"):
             cand = _normalize_engine_status(clean_map.get(s_key))
             if cand is not None:
                 status = cand if not saw_status else _escalate_status(status, cand)
+                explicit_status = status
                 saw_status = True
         passed_flag = clean_map.get("passed")
-        if type(passed_flag) is bool:
-            if not passed_flag:
-                status = _escalate_status(status, "FAIL")
-                saw_status = True
-            elif not saw_status:
-                status = "PASS"
-                saw_status = True
 
         reason_codes: List[str] = []
         reason_hints: List[str] = []
-        has_failure_reason_entry = False
+        has_non_unknown_failure_entry = False
+        has_unknown_reason_entry = False
         for list_key in ("failure_reasons", "reason_codes"):
             raw_list = clean_map.get(list_key)
             if isinstance(raw_list, (list, tuple)):
                 for item in raw_list[:_MAX_REASON_LIST]:
-                    if type(item) is str and _REASON_CODE_TOKEN_RE.match(item):
-                        if item == REDACTED_TOKEN:
-                            continue
-                        if _scrub_display_text(item, max_len=80) != REDACTED_TOKEN and item not in reason_codes:
-                            reason_codes.append(item)
-                            if list_key == "failure_reasons":
-                                has_failure_reason_entry = True
-                    elif item == REDACTED_TOKEN:
+                    if item == REDACTED_TOKEN:
                         continue
+                    if type(item) is str and item == "F06_UNCALIBRATED_HU_CLAIM_BLOCKED":
+                        if item not in reason_codes:
+                            reason_codes.append(item)
+                        f06_contradiction = True
+                        continue
+                    if type(item) is str and _REASON_CODE_TOKEN_RE.match(item):
+                        if item in _UNKNOWN_REASON_CODES:
+                            has_unknown_reason_entry = True
+                        if _scrub_display_text(item, max_len=80, allow_newlines=False) != REDACTED_TOKEN:
+                            if item not in reason_codes:
+                                reason_codes.append(item)
+                            if list_key == "failure_reasons" and item not in _UNKNOWN_REASON_CODES and item not in _PASS_REASON_CODES:
+                                has_non_unknown_failure_entry = True
+                        else:
+                            redactions += 1
                     else:
                         redactions += 1
         single_rc = clean_map.get("reason_code")
-        if type(single_rc) is str and _REASON_CODE_TOKEN_RE.match(single_rc):
-            if _scrub_display_text(single_rc, max_len=80) != REDACTED_TOKEN and single_rc not in reason_codes:
-                reason_codes.append(single_rc)
+        if single_rc is not None and single_rc != REDACTED_TOKEN:
+            if type(single_rc) is str and single_rc == "F06_UNCALIBRATED_HU_CLAIM_BLOCKED":
+                if single_rc not in reason_codes:
+                    reason_codes.append(single_rc)
+                f06_contradiction = True
+            elif type(single_rc) is str and _REASON_CODE_TOKEN_RE.match(single_rc):
+                if single_rc in _UNKNOWN_REASON_CODES:
+                    has_unknown_reason_entry = True
+                if _scrub_display_text(single_rc, max_len=80, allow_newlines=False) != REDACTED_TOKEN:
+                    if single_rc not in reason_codes:
+                        reason_codes.append(single_rc)
+                else:
+                    redactions += 1
+            else:
+                redactions += 1
+
         for bm_code in bitmask_codes:
             if bm_code not in reason_codes:
                 reason_codes.append(bm_code)
@@ -1496,17 +1691,44 @@ def evaluate_37_qc_engine_items(
             if "F06_UNCALIBRATED_HU_CLAIM_BLOCKED" not in reason_codes:
                 reason_codes.insert(0, "F06_UNCALIBRATED_HU_CLAIM_BLOCKED")
 
-        if any(rc in ("F06_UNCALIBRATED_HU_CLAIM_BLOCKED", "INTAKE_BLOCKED", "CS2_APPROVAL_LOCKED", "MISSING_VENDOR_DRILL_KIT", "SIMULATED_DRILL_KIT_FORBIDDEN", "ACTOR_AI_OR_MISSING_BLOCKED", "CONSULTATION_READONLY_LOCKED", "UPSTREAM_STEP_LOCKED") for rc in reason_codes):
+        has_block_code = any(rc in _BLOCK_REASON_CODES for rc in reason_codes)
+        has_fail_code = has_non_unknown_failure_entry or any(
+            (rc not in _UNKNOWN_REASON_CODES and rc not in _PASS_REASON_CODES and rc not in _BLOCK_REASON_CODES)
+            and (
+                rc in guide.reason_hints_vi
+                or rc in _SAFE_REASON_TEXT_VI
+                or rc.endswith(_FAIL_REASON_SUFFIXES)
+            )
+            for rc in reason_codes
+        )
+
+        if has_block_code:
             status = _escalate_status(status, "BLOCKED")
-        elif has_failure_reason_entry or any(rc in guide.reason_hints_vi for rc in reason_codes):
+        elif has_fail_code:
             status = _escalate_status(status, "FAIL")
-        elif status == "UNKNOWN" and reason_codes and not saw_status:
-            status = "FAIL"
+        elif has_unknown_reason_entry and status == "PASS":
+            status = _escalate_status(status, "UNKNOWN")
+
+        if type(passed_flag) is bool:
+            if not passed_flag:
+                # Preserve honest UNKNOWN from real QC engines (e.g. uncertified/unassessed geometry)
+                # when no failure/block reason is present; escalate PASS or missing status to FAIL.
+                if explicit_status == "UNKNOWN" and not has_fail_code and not has_block_code and not bitmask_codes and not f06_contradiction:
+                    status = _escalate_status(status, "UNKNOWN")
+                else:
+                    status = _escalate_status(status, "FAIL")
+                saw_status = True
+            elif not saw_status and not has_block_code and not has_fail_code and not has_unknown_reason_entry:
+                status = "PASS"
+                saw_status = True
+
+        if status in ("FAIL", "BLOCKED"):
+            reason_codes = [rc for rc in reason_codes if rc != "READY_VERIFIED"]
 
         for rc in reason_codes:
             hint = guide.reason_hints_vi.get(rc) or _SAFE_REASON_TEXT_VI.get(rc)
             if hint is not None:
-                safe_hint = _scrub_display_text(hint, max_len=160)
+                safe_hint = _scrub_display_text(hint, max_len=160, allow_newlines=False)
                 if safe_hint and safe_hint != REDACTED_TOKEN and safe_hint not in reason_hints:
                     reason_hints.append(safe_hint)
 
@@ -1522,14 +1744,16 @@ def evaluate_37_qc_engine_items(
                     ev_parts.append(formatted)
         custom_sum = clean_map.get("summary_vi")
         if type(custom_sum) is str and custom_sum.strip() and custom_sum != REDACTED_TOKEN:
-            scrubbed_sum = _scrub_display_text(custom_sum, max_len=180)
+            scrubbed_sum = _scrub_display_text(custom_sum, max_len=180, allow_newlines=False)
             if scrubbed_sum == REDACTED_TOKEN:
+                redactions += 1
+            elif status != "PASS" and scrubbed_sum.upper() in _CONTRADICTORY_OK_SUMMARIES:
                 redactions += 1
             elif scrubbed_sum:
                 ev_parts.append(scrubbed_sum)
         if not ev_parts:
             ev_parts.append(f"Trạng thái: {_STATUS_COMPACT_VI[status]} (chưa có số đo chi tiết).")
-        evidence_vi = _scrub_display_text(". ".join(ev_parts), max_len=_MAX_EVIDENCE_LEN)
+        evidence_vi = _scrub_display_text(". ".join(ev_parts), max_len=_MAX_EVIDENCE_LEN, allow_newlines=False)
         if not evidence_vi or evidence_vi == REDACTED_TOKEN:
             evidence_vi = f"{REDACTED_TOKEN} — Đã ẩn nội dung không hợp lệ; giữ trạng thái {_STATUS_COMPACT_VI[status]}."
             redactions += 1
@@ -1616,7 +1840,10 @@ def build_copilot_presenter_state(
 
 def format_engine_checklist_text_vi(state: CopilotPresenterState) -> str:
     """Format a PHI-free, F06-safe Vietnamese checklist covering the 7 domains + filtered 37 QC engines."""
+    blocked_stub = f"{COPILOT_DISCLAIMER_VI}\n{REDACTED_TOKEN} — Không thể xuất checklist do phát hiện nội dung cần ẩn."
     base_text = format_brief_text_vi(state.brief)
+    if base_text.startswith(f"{COPILOT_DISCLAIMER_VI}\n{REDACTED_TOKEN}"):
+        return blocked_stub
     lines: List[str] = base_text.splitlines() + [
         "",
         GOVERNANCE_STAMP_VI,
@@ -1637,13 +1864,8 @@ def format_engine_checklist_text_vi(state: CopilotPresenterState) -> str:
     if state.redaction_count > 0:
         lines.append(f"(Tổng số mục nghi ngờ PHI/F06 đã tự động ẩn: {state.redaction_count})")
     for line in lines:
-        if (
-            _EXTRA_DISPLAY_BLOCK_RE.search(line) is not None
-            or _is_phi_violation(line)
-            or _is_f06_violation(line)
-            or _has_approval_or_clearance_claim(line)
-        ):
-            return f"{COPILOT_DISCLAIMER_VI}\n{REDACTED_TOKEN} — Không thể xuất checklist do phát hiện nội dung cần ẩn."
+        if _is_unsafe_display_text(line, allow_newlines=False):
+            return blocked_stub
     return "\n".join(lines)
 
 
@@ -1768,6 +1990,7 @@ class StudioClinicalCopilotPanel:
         self.overall_badge = q.QLabel(_STATUS_BADGE_VI["UNKNOWN"])
         self.overall_badge.setObjectName("dibixCopilotOverallBadge")
         _safe_set_word_wrap(self.overall_badge, True)
+        _safe_set_min_width(self.overall_badge, 0)
         self.overall_badge.setStyleSheet(_STATUS_STYLE["UNKNOWN"])
         summary_top.addWidget(self.overall_badge)
         summary_top.addStretch(1)
@@ -1825,7 +2048,7 @@ class StudioClinicalCopilotPanel:
         if hasattr(q, "QComboBox"):
             self.severity_combo = q.QComboBox()
             self.severity_combo.setObjectName("dibixCopilotSeverityCombo")
-            _safe_set_min_width(self.severity_combo, 0)
+            _safe_configure_combo_374px(self.severity_combo, q)
             if hasattr(self.severity_combo, "addItem"):
                 for key, label in _SEVERITY_FILTERS:
                     self.severity_combo.addItem(label, key)
@@ -1840,7 +2063,7 @@ class StudioClinicalCopilotPanel:
         if hasattr(q, "QComboBox"):
             self.domain_combo = q.QComboBox()
             self.domain_combo.setObjectName("dibixCopilotDomainCombo")
-            _safe_set_min_width(self.domain_combo, 0)
+            _safe_configure_combo_374px(self.domain_combo, q)
             if hasattr(self.domain_combo, "addItem"):
                 self.domain_combo.addItem("Tất cả 7 phân hệ", "ALL")
                 for dk in CANONICAL_DOMAIN_KEYS:
@@ -2022,12 +2245,26 @@ class StudioClinicalCopilotPanel:
             self._render_cards(self._last_state)
         return self._show_engine_catalog
 
+    def _clear_search_edit_if_redacted(self, raw_query: str) -> None:
+        if not raw_query or self.search_edit is None or not hasattr(self.search_edit, "setText"):
+            return
+        self._syncing_filters = True
+        try:
+            self.search_edit.setText("")
+        except (RuntimeError, TypeError, AttributeError):
+            _LOGGER.debug("Ignoring search_edit clear error on stub/destroyed widget")
+        finally:
+            self._syncing_filters = False
+
     def _on_filter_changed(self) -> None:
         if self._disposed or self._syncing_filters:
             return
         sev = _read_combo_data(self.severity_combo, "ALL") if self.severity_combo is not None else "ALL"
         dom = _read_combo_data(self.domain_combo, "ALL") if self.domain_combo is not None else "ALL"
         raw_q = _read_qt_text(self.search_edit) if self.search_edit is not None else ""
+        _, q_red = _sanitize_search_query(raw_q)
+        if q_red > 0:
+            self._clear_search_edit_if_redacted(raw_q)
         self._rebuild_filtered_state(severity=sev, domain=dom, search_query=raw_q)
 
     def _rebuild_filtered_state(
@@ -2094,6 +2331,8 @@ class StudioClinicalCopilotPanel:
             search_query=cur_q,
         )
         _, q_red = _sanitize_search_query(cur_q)
+        if q_red > 0:
+            self._clear_search_edit_if_redacted(cur_q)
         eng_red = max(0, state.redaction_count - state.brief.redaction_count - q_red)
         self._last_engine_cache = (state.engine_items, dict(state.engine_counts), eng_red)
         self.apply_presenter_state(state, preserve_engine_cache=True)
@@ -2163,7 +2402,7 @@ class StudioClinicalCopilotPanel:
             f"37 engine QC: ĐANG KHÓA {ec['BLOCKED']} · KHÔNG ĐẠT {ec['FAIL']} · "
             f"THIẾU {ec['UNKNOWN']} · ĐẠT NHÁP {ec['PASS']}"
         )
-        safe_summary = _scrub_display_text(brief.overall_summary_vi, max_len=800)
+        safe_summary = _scrub_display_text(brief.overall_summary_vi, max_len=800, allow_newlines=True)
         self.summary_label.setText(safe_summary if safe_summary else REDACTED_TOKEN)
 
         chip_parts = [
@@ -2256,15 +2495,17 @@ class StudioClinicalCopilotPanel:
         badge = q.QLabel(f"#{finding.priority} · {_STATUS_BADGE_VI[finding.status]}")
         badge.setObjectName(f"dibixCopilotBadge_{finding.domain}")
         _safe_set_word_wrap(badge, True)
+        _safe_set_min_width(badge, 0)
         badge.setStyleSheet(_STATUS_STYLE[finding.status])
         top_row.addWidget(badge)
         top_row.addStretch(1)
 
+        safe_title = _scrub_display_text(finding.title_vi, max_len=140, allow_newlines=False) or REDACTED_TOKEN
         jump_btn = q.QPushButton(escape_qt_mnemonic(f"Đi tới Bước {finding.target_step}"))
         jump_btn.setObjectName(f"dibixCopilotJump_{finding.domain}")
         _safe_set_tooltip(
             jump_btn,
-            f"Mở Bước {finding.target_step} để bác sĩ kiểm tra trực tiếp phân hệ {finding.title_vi}.",
+            f"Mở Bước {finding.target_step} để bác sĩ kiểm tra trực tiếp phân hệ {safe_title}.",
         )
         jump_btn.setStyleSheet(_SECONDARY_BTN_QSS)
         self._connect_signal(
@@ -2275,25 +2516,31 @@ class StudioClinicalCopilotPanel:
         top_row.addWidget(jump_btn)
         card_layout.addLayout(top_row)
 
-        title = q.QLabel(finding.title_vi)
+        title = q.QLabel(safe_title)
         title.setObjectName(f"dibixCopilotTitle_{finding.domain}")
         _safe_set_word_wrap(title, True)
         _safe_set_min_width(title, 0)
         card_layout.addWidget(title)
 
-        evidence_label = q.QLabel(f"Bằng chứng số liệu: {finding.numeric_evidence_vi}")
+        safe_evidence = _scrub_display_text(finding.numeric_evidence_vi, max_len=520, allow_newlines=False) or REDACTED_TOKEN
+        evidence_label = q.QLabel(f"Bằng chứng số liệu: {safe_evidence}")
         evidence_label.setObjectName(f"dibixCopilotEvidence_{finding.domain}")
         _safe_set_word_wrap(evidence_label, True)
         _safe_set_min_width(evidence_label, 0)
         card_layout.addWidget(evidence_label)
 
-        why_label = q.QLabel(f"Ý nghĩa lâm sàng/kỹ thuật: {finding.why_it_matters_vi}")
+        safe_why = _scrub_display_text(finding.why_it_matters_vi, max_len=520, allow_newlines=False) or REDACTED_TOKEN
+        why_label = q.QLabel(f"Ý nghĩa lâm sàng/kỹ thuật: {safe_why}")
         why_label.setObjectName(f"dibixCopilotWhy_{finding.domain}")
         _safe_set_word_wrap(why_label, True)
         _safe_set_min_width(why_label, 0)
         card_layout.addWidget(why_label)
 
-        checks_text = "\n".join(f"• {chk}" for chk in finding.suggested_manual_checks_vi)
+        safe_checks = [
+            _scrub_display_text(chk, max_len=300, allow_newlines=False) or REDACTED_TOKEN
+            for chk in finding.suggested_manual_checks_vi
+        ]
+        checks_text = "\n".join(f"• {chk}" for chk in safe_checks)
         checks_label = q.QLabel(f"Kiểm tra thủ công đề xuất:\n{checks_text}")
         checks_label.setObjectName(f"dibixCopilotChecks_{finding.domain}")
         _safe_set_word_wrap(checks_label, True)
@@ -2328,15 +2575,18 @@ class StudioClinicalCopilotPanel:
         badge = q.QLabel(f"#{item.priority} · {_STATUS_COMPACT_VI[item.status]}")
         badge.setObjectName(f"dibixCopilotEngineBadge_{item.engine_key}")
         _safe_set_word_wrap(badge, True)
+        _safe_set_min_width(badge, 0)
         badge.setStyleSheet(_STATUS_STYLE[item.status])
         top_row.addWidget(badge)
         top_row.addStretch(1)
 
+        safe_eng_key = _scrub_display_text(item.engine_key, max_len=80, allow_newlines=False) or REDACTED_TOKEN
+        safe_eng_title = _scrub_display_text(item.title_vi, max_len=140, allow_newlines=False) or REDACTED_TOKEN
         jump_btn = q.QPushButton(escape_qt_mnemonic(f"Đi tới Bước {item.target_step}"))
         jump_btn.setObjectName(f"dibixCopilotEngineJump_{item.engine_key}")
         _safe_set_tooltip(
             jump_btn,
-            f"Mở Bước {item.target_step} để kiểm tra {item.title_vi} ({item.engine_key}).",
+            f"Mở Bước {item.target_step} để kiểm tra {safe_eng_title} ({safe_eng_key}).",
         )
         jump_btn.setStyleSheet(_SECONDARY_BTN_QSS)
         self._connect_signal(
@@ -2347,32 +2597,39 @@ class StudioClinicalCopilotPanel:
         top_row.addWidget(jump_btn)
         card_layout.addLayout(top_row)
 
-        title = q.QLabel(f"{item.title_vi} ({item.engine_key})")
+        title = q.QLabel(f"{safe_eng_title} ({safe_eng_key})")
         title.setObjectName(f"dibixCopilotEngineTitle_{item.engine_key}")
         _safe_set_word_wrap(title, True)
         _safe_set_min_width(title, 0)
         card_layout.addWidget(title)
 
-        source_lbl = q.QLabel(f"Nguồn: {item.bsr_context_vi} · {item.evidence_tier} / DRAFT_AI")
+        safe_source = _scrub_display_text(item.bsr_context_vi, max_len=160, allow_newlines=False) or REDACTED_TOKEN
+        source_lbl = q.QLabel(f"Nguồn: {safe_source} · {item.evidence_tier} / DRAFT_AI")
         source_lbl.setObjectName(f"dibixCopilotEngineSource_{item.engine_key}")
         _safe_set_word_wrap(source_lbl, True)
         _safe_set_min_width(source_lbl, 0)
         source_lbl.setStyleSheet(_META_QSS)
         card_layout.addWidget(source_lbl)
 
-        summary_lbl = q.QLabel(item.summary_vi)
+        safe_eng_sum = _scrub_display_text(item.summary_vi, max_len=400, allow_newlines=False) or REDACTED_TOKEN
+        summary_lbl = q.QLabel(safe_eng_sum)
         summary_lbl.setObjectName(f"dibixCopilotEngineSummary_{item.engine_key}")
         _safe_set_word_wrap(summary_lbl, True)
         _safe_set_min_width(summary_lbl, 0)
         card_layout.addWidget(summary_lbl)
 
-        evidence_lbl = q.QLabel(f"Kết quả: {item.evidence_vi}")
+        safe_eng_ev = _scrub_display_text(item.evidence_vi, max_len=_MAX_EVIDENCE_LEN, allow_newlines=False) or REDACTED_TOKEN
+        evidence_lbl = q.QLabel(f"Kết quả: {safe_eng_ev}")
         evidence_lbl.setObjectName(f"dibixCopilotEngineEvidence_{item.engine_key}")
         _safe_set_word_wrap(evidence_lbl, True)
         _safe_set_min_width(evidence_lbl, 0)
         card_layout.addWidget(evidence_lbl)
 
-        checks_text = "\n".join(f"• {chk}" for chk in item.checklist_vi)
+        safe_eng_checks = [
+            _scrub_display_text(chk, max_len=260, allow_newlines=False) or REDACTED_TOKEN
+            for chk in item.checklist_vi
+        ]
+        checks_text = "\n".join(f"• {chk}" for chk in safe_eng_checks)
         checks_lbl = q.QLabel(f"Checklist bác sĩ:\n{checks_text}")
         checks_lbl.setObjectName(f"dibixCopilotEngineChecks_{item.engine_key}")
         _safe_set_word_wrap(checks_lbl, True)
