@@ -35,6 +35,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable as _AbcIterable, Mapping as _AbcMapping, Sequence as _AbcSequence
 import math
+import os
 import re
 import unicodedata
 from dataclasses import dataclass, fields as _dc_fields
@@ -1198,7 +1199,7 @@ class _ShadowMesh2D:
         if np.any(hit):
             out[pi[hit]] = True
 
-    def point_hit(self, P: np.ndarray) -> np.ndarray:
+    def point_hit(self, P: np.ndarray, *, first_faces: Optional[np.ndarray] = None) -> np.ndarray:
         """True where ray from P along +r hits any non-vertical triangle at z > pz + eps."""
         n = len(P)
         out = np.zeros(n, dtype=bool)
@@ -1214,6 +1215,13 @@ class _ShadowMesh2D:
         tol_z = self.tol_z
         tol_box = 1e-12 * max(self.scale, 1.0)
         z_thr = pz + eps + tol_z
+        if first_faces is not None:
+            # A BVH exit face is a candidate, never a clearance certificate.
+            # Confirm it with exactly the same projected edge/height tests.
+            idx = np.flatnonzero(first_faces >= 0)
+            self._check_point_pairs(idx, first_faces[idx], pu, pv, z_thr, tol_box, out)
+            if out.all():
+                return out
 
         g = self.grid
         nx, ny = g.nx, g.ny
@@ -1229,7 +1237,7 @@ class _ShadowMesh2D:
         iy1 = np.clip(fy1, 0.0, float(ny - 1)).astype(np.int64)
 
         # Fast vectorized single-cell path (covers ~99.9%+ of queries)
-        single = in_grid & (ix0 == ix1) & (iy0 == iy1)
+        single = in_grid & (ix0 == ix1) & (iy0 == iy1) & ~out
         if np.any(single):
             s_idx = np.nonzero(single)[0]
             s_cid = iy0[s_idx] * nx + ix0[s_idx]
@@ -1570,9 +1578,9 @@ class _Occluder:
         return res
 
 
-# ------------------------------------------------------------------ VTK C++ backend (A11-18)
+# ------------------------------------------------------------------ optional C++ ray backends
 
-_BACKENDS = ("auto", "vtk", "numpy")
+_BACKENDS = ("auto", "native_bvh", "vtk", "numpy")
 
 
 def vtk_available() -> bool:
@@ -1590,11 +1598,81 @@ def _resolve_backend(backend: str) -> str:
         raise InsertionError("backend: một trong %s" % (_BACKENDS,))
     if backend == "numpy":
         return "numpy"
+    if backend in ("native_bvh", "auto"):
+        disabled = (
+            os.environ.get("IVN_DISABLE_NATIVE_BVH", "").strip().lower() in ("1", "true", "yes", "on")
+            or os.environ.get("IVN_USE_NATIVE_CPP", "").strip().lower() in ("0", "false", "off")
+        )
+        if disabled:
+            if backend == "native_bvh":
+                raise InsertionError("native_bvh đang bị tắt bởi IVN_DISABLE_NATIVE_BVH hoặc IVN_USE_NATIVE_CPP")
+        else:
+            from ivn import _bvh_native
+
+            # The default loader may try multiple candidates. Pin explicit
+            # overrides so a broken one can never select another library.
+            path = os.environ.get("IVN_BVH_LIB") or None
+            if path or backend == "native_bvh":
+                try:
+                    _bvh_native.load_bvh_library(lib_path=path)
+                except (_bvh_native.BVHUnavailableError, OSError) as exc:
+                    raise InsertionError(f"native_bvh (IVN_BVH_LIB) không khả dụng: {exc}") from exc
+                return "native_bvh"
+            if _bvh_native.bvh_available():
+                return "native_bvh"
     if vtk_available():
         return "vtk"
     if backend == "vtk":
         raise InsertionError("backend='vtk' nhưng không import được vtk (chỉ có trong runtime Slicer)")
     return "numpy"
+
+
+class _NativeBvhLocator:
+    """One read-only BVH over centered vertices, shared by all batches."""
+
+    def __init__(self, vc: np.ndarray, faces: np.ndarray):
+        from ivn import _bvh_native
+
+        try:
+            self.handle = _bvh_native.BVHHandle(vc, faces, lib_path=os.environ.get("IVN_BVH_LIB") or None)
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise InsertionError(f"native_bvh: {exc}") from exc
+        self.diag = float(np.linalg.norm(np.ptp(vc, axis=0))) * 1.05 + 1.0
+        self.n_faces = len(faces)
+
+    def first_faces(self, pc: np.ndarray, r: np.ndarray, eps: float) -> np.ndarray:
+        if not len(pc) or eps >= self.diag:
+            return np.full(len(pc), -1, dtype=np.int64)
+        try:
+            t, faces = self.handle.batch_ray_first_hit(
+                pc, np.broadcast_to(r, pc.shape), t_min=eps, reach=self.diag, n_threads=0,
+            )
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise InsertionError(f"native_bvh: {exc}") from exc
+        # +inf is a miss. Finite t with face == -1 can be an entry hit.
+        if (np.any(~(t > eps)) or np.any((t > self.diag) & np.isfinite(t))
+                or np.any((faces < -1) | (faces >= self.n_faces))
+                or np.any((faces >= 0) & ~np.isfinite(t))):
+            raise InsertionError("native_bvh: kết quả giao tia không hợp lệ")
+        return faces
+
+
+class _NativeBvhOccluder(_Occluder):
+    """Batch center rays, then use the original exact disk coverage test."""
+
+    def __init__(self, V, F, r, eps, *, precomp=None, roi_points=None):
+        super().__init__(V, F, r, eps, precomp=precomp, roi_points=roi_points)
+        sh = self._shadow
+        # Same conservative ROI (including depth cap) and face IDs as point_hit.
+        self.locator = _NativeBvhLocator(sh.Vc, F[sh.occ_fids]) if sh.K else None
+
+    def _hit(self, P: np.ndarray) -> np.ndarray:
+        if self.locator is None:
+            return self._shadow.point_hit(P)
+        first = self.locator.first_faces(P - self.origin, self.r, self.eps)
+        # All unresolved rays (including grazing, entry hits, tiny determinants
+        # and misses) go through the exact projected query before disk_covered.
+        return self._shadow.point_hit(P, first_faces=first)
 
 
 class _VtkLocator:
@@ -1688,6 +1766,8 @@ def _make_occluder(
 ):
     """Trả (occluder, tên backend thực dùng). ``vloc`` = ``_VtkLocator`` dùng lại (tùy chọn)."""
     be = _resolve_backend(backend)
+    if be == "native_bvh":
+        return _NativeBvhOccluder(V, F, r, eps, precomp=precomp, roi_points=roi_points), be
     if be == "vtk":
         return _VtkOccluder(vloc if vloc is not None else _VtkLocator(V, F), r, eps, roi_points=roi_points), "vtk"
     return _Occluder(V, F, r, eps, precomp=precomp, roi_points=roi_points), "numpy"
@@ -1702,7 +1782,7 @@ class UndercutMap:
     depth_mm: Optional[np.ndarray]       # (nV,) float; 0 cho đỉnh không undercut, NaN = không tính được; None nếu không yêu cầu
     direction: Tuple[float, float, float]
     eps: float
-    backend: str = "numpy"               # backend tia thực dùng: "vtk" (C++ Slicer) | "numpy"
+    backend: str = "numpy"               # "native_bvh" | "vtk" | "numpy"
     undercut_angle_deg: Optional[np.ndarray] = None       # (nV,) float64 in [0, 90]: góc lẹm từng đỉnh (0 khi không undercut)
     signed_draft_deg: Optional[np.ndarray] = None         # (nV,) float64 in [-90, 90]: góc thoát khuôn asin(-n·d)
     above_limit: Optional[np.ndarray] = None              # (nV,) bool (BSR SP!0x14087d8c0 p_isUndercutAboveLimitVertex)
@@ -1749,6 +1829,7 @@ def undercut_map(
 ) -> UndercutMap:
     """Bản đồ undercut theo đỉnh (+ mặt răng tựa tùy chọn) theo hướng lắp ``direction`` (bất biến ``SE(3)``).
 
+    - ``backend="auto"`` ưu tiên ``native_bvh``, rồi ``vtk``, rồi ``numpy``. Cả ba cùng xác nhận đĩa che khuất.
     - ``eps`` (mm, > 0): bỏ qua tự trúng mặt kề gần hơn ``eps`` và là bán kính đĩa tròn đối xứng xoay ``D(p, eps)``.
     - ``undercut_angle_deg`` (``(nV,)`` float64, ``[0, 90]``): góc lẹm hình học ``arcsin(max(n_v · d, 0))`` trên các
       đỉnh bị che khuất (``0.0`` cho đỉnh không undercut hoặc nằm ngoài vùng răng tựa).
@@ -1826,7 +1907,21 @@ def undercut_map(
         roi_points = (roi_pts, extra_xy)
 
     occ, used = _make_occluder(V, F, -d, e, backend, precomp=precomp, roi_points=roi_points)
-    if v_mask is None:
+    face_hits = None
+    if used == "native_bvh" and need_faces:
+        assert sel_f is not None and cen is not None
+        # Cast vertices and centroids in one call. Adaptive depth rounds
+        # depend on the preceding disk result and reuse this same locator.
+        points = roi_points[0] if roi_points is not None else np.vstack((V, cen[sel_f]))
+        hits = occ.occluded(points)
+        nv = len(V) if v_idx is None else len(v_idx)
+        if v_idx is None:
+            under = hits[:nv].copy()
+        else:
+            under = np.zeros(len(V), dtype=bool)
+            under[v_idx] = hits[:nv]
+        face_hits = hits[nv:]
+    elif v_mask is None:
         under = occ.occluded(V)
     else:
         under = np.zeros(len(V), dtype=bool)
@@ -1860,7 +1955,7 @@ def undercut_map(
     if need_faces:
         assert sel_f is not None and cen is not None and area_f is not None and cr_f is not None
         face_under = np.zeros(len(F), dtype=bool)
-        face_under[sel_f] = occ.occluded(cen[sel_f])
+        face_under[sel_f] = face_hits if face_hits is not None else occ.occluded(cen[sel_f])
         fn = np.full_like(cr_f, np.nan)
         ok_f = area_f > 1e-15
         fn[ok_f] = cr_f[ok_f] / (2.0 * area_f[ok_f, None])
@@ -1972,7 +2067,7 @@ class InsertionCheck:
     z_component: float = float("nan")
     status: str = "UNKNOWN"         # kết luận: "PASS" | "FAIL" | "UNKNOWN"
     passed: bool = False            # True <=> status == "PASS" (UNKNOWN không bao giờ là PASS)
-    backend: str = "numpy"          # A11-18: backend tia thực dùng ("vtk" | "numpy")
+    backend: str = "numpy"          # "native_bvh" | "vtk" | "numpy"
 
 
 @dataclass(frozen=True)
@@ -2281,6 +2376,7 @@ def _clip_region_to_footprint(
     footprint: Any,
     *,
     precomp: Optional[_MeshShadowPrecomp] = None,
+    batch_filter: bool = False,
 ) -> List[Tuple[int, Optional[List[Tuple[np.ndarray, np.ndarray, np.ndarray]]]]]:
     """Exact 3D clipping of mesh triangles to FootprintSpec (polygon_uv_mm x [w_min_mm, w_max_mm]).
 
@@ -2391,6 +2487,35 @@ def _clip_region_to_footprint(
     out_items: List[Tuple[int, Optional[List[Tuple[np.ndarray, np.ndarray, np.ndarray]]]]] = []
     fp_query_box = fp_grid.query_box if fp_grid is not None else None
 
+    # For concave footprints, many piece boxes overlap even though the
+    # triangles are disjoint. Reproduce the first rejecting edge of the
+    # scalar clipper in batches, only while earlier edges and the slab
+    # have left the three vertices unchanged. Keep the original order.
+    possible = None
+    if batch_filter and use_grid and len(cand_fids) * n_p <= 2_000_000:
+        x, y = qu[cand_fids], qv[cand_fids]
+        det = ((x[:, 1] - x[:, 0]) * (y[:, 2] - y[:, 0])
+               - (x[:, 2] - x[:, 0]) * (y[:, 1] - y[:, 0]))
+        intact = ((fw0[cand_fids] >= w_min - tol_fp) & (fw1[cand_fids] <= w_max + tol_fp)
+                  & (np.abs(det) > _VERTICAL_SIN_TOL * 2.0 * area_all[cand_fids]))
+        keep = ((fu1[cand_fids, None] >= pbx0 - tol_fp) & (fu0[cand_fids, None] <= pbx1 + tol_fp)
+                & (fv1[cand_fids, None] >= pby0 - tol_fp) & (fv0[cand_fids, None] <= pby1 + tol_fp))
+        for pk, edges in enumerate(piece_clip_edges):
+            idx = np.flatnonzero(keep[:, pk] & intact)
+            if not idx.size:
+                continue
+            xx, yy = x[idx], y[idx]
+            same = np.ones(len(idx), dtype=bool)
+            for ax, ay, dx, dy, inv_len in edges:
+                dist = (dx * (yy - ay) - dy * (xx - ax)) * inv_len
+                # The whole-piece fast path uses normalized components.
+                # Require it to reject the face on this edge as well.
+                sd = (xx - ax) * (-dy * inv_len) + (yy - ay) * (dx * inv_len)
+                reject = same & (dist < -tol_fp).all(axis=1) & (sd < -tol_fp).all(axis=1)
+                keep[idx[reject], pk] = False
+                same &= (dist >= -tol_fp).all(axis=1)
+        possible = keep.tolist()
+
     for ci in range(len(cand_fids_l)):
         area_i = area_c[ci]
         if area_i <= 0.0:
@@ -2407,6 +2532,9 @@ def _clip_region_to_footprint(
 
         if fp_query_box is not None:
             cand_pieces = fp_query_box(bx0_f - tol_fp, bx1_f + tol_fp, by0_f - tol_fp, by1_f + tol_fp)
+            if possible is not None:
+                valid = possible[ci]
+                cand_pieces = [pk for pk in cand_pieces if valid[pk]]
             if not cand_pieces:
                 continue
         else:
@@ -2702,14 +2830,14 @@ def _face_undercut_area(
     d,
     eps,
     mask,
-    backend: str = "auto",
+    used: str,
     *,
     clipped_items: Optional[List[Tuple[int, Optional[List[Tuple[np.ndarray, np.ndarray, np.ndarray]]]]]] = None,
     _precomp: Optional[_MeshShadowPrecomp] = None,
     _subjects: Optional[_SubjectTris3D] = None,
+    _locator: Optional[_NativeBvhLocator] = None,
 ) -> Tuple[float, float, str]:
     """Exact projected 2D triangle-over-triangle shadow area integration (retriangulation- & SE(3)-invariant)."""
-    used = _resolve_backend(backend)
     precomp = _precomp if _precomp is not None else _MeshShadowPrecomp(V, F)
     if not np.all(np.isfinite(precomp.area)):
         raise InsertionError("diện tích mặt không hữu hạn")
@@ -2955,6 +3083,21 @@ def _face_undercut_area(
                     surv_si_parts.append(si_p[rem_s])
                     surv_oj_parts.append(oj_p[rem_s])
 
+            if used == "native_bvh":
+                # Seed the existing exact full-coverage proof with one candidate
+                # per centroid. A miss cannot rule out a partly covered triangle.
+                idx = nv_idx[pos_a]
+                centers = (subjects.v0[idx] + subjects.v1[idx] + subjects.v2[idx]) / 3.0
+                if _locator is None:
+                    loc = _NativeBvhLocator(precomp.Vc, F[sh.occ_fids])
+                    first = loc.first_faces(centers, r, eps)
+                else:
+                    first = _locator.first_faces(centers, r, eps)
+                    hit = first >= 0
+                    first[hit] = fid_to_occ[first[hit]]
+                hit_idx = np.flatnonzero(first >= 0)
+                _eval_nv_pairs(hit_idx, first[hit_idx])
+
             g = sh.grid
             nx, ny = g.nx, g.ny
             gx0, gy0, inv_cx, inv_cy = g.gx0, g.gy0, g.inv_cx, g.inv_cy
@@ -2972,7 +3115,7 @@ def _face_undercut_area(
             sc_parts_s: List[np.ndarray] = []
             sc_parts_c: List[np.ndarray] = []
 
-            single_s = in_grid & (c_counts == 1)
+            single_s = in_grid & (c_counts == 1) & ~full_cov
             if np.any(single_s):
                 s_idx = np.nonzero(single_s)[0]
                 s_cid = iy0[s_idx] * nx + ix0[s_idx]
@@ -2981,7 +3124,7 @@ def _face_undercut_area(
                     sc_parts_s.append(s_idx[act])
                     sc_parts_c.append(s_cid[act])
 
-            multi_s = in_grid & (c_counts > 1) & (c_counts <= 64)
+            multi_s = in_grid & (c_counts > 1) & (c_counts <= 64) & ~full_cov
             if np.any(multi_s):
                 m_idx = np.nonzero(multi_s)[0]
                 ix0_m = ix0[m_idx]
@@ -3264,9 +3407,12 @@ def _ratio_part(mesh, direction, eps, max_undercut_fraction, region_faces, footp
     _check_closed_outward(V, F)
     if (region_faces is None) == (footprint is None):
         raise InsertionError("cần đúng một trong region_faces hoặc footprint (vùng phủ guide)")
+    backend = _resolve_backend(backend)
     if footprint is not None:
         precomp = _MeshShadowPrecomp(V, F)
-        clipped_items = _clip_region_to_footprint(V, F, footprint, precomp=precomp)
+        clipped_items = _clip_region_to_footprint(
+            V, F, footprint, precomp=precomp, batch_filter=backend == "native_bvh"
+        )
         ua, tot, used = _face_undercut_area(
             V, F, d, e, None, backend, clipped_items=clipped_items, _precomp=precomp
         )
@@ -3345,8 +3491,11 @@ def search_insertion_direction(mesh: Any, center_direction: Any, *, eps: float, 
     precomp = _MeshShadowPrecomp(V, F)
     if not np.all(np.isfinite(precomp.area)):
         raise InsertionError("diện tích mặt không hữu hạn")
+    used = _resolve_backend(backend)
     if footprint is not None:
-        clipped_items = _clip_region_to_footprint(V, F, footprint, precomp=precomp)
+        clipped_items = _clip_region_to_footprint(
+            V, F, footprint, precomp=precomp, batch_filter=used == "native_bvh"
+        )
         if not clipped_items:
             raise InsertionError("vùng phủ rỗng hoặc diện tích 0 (không tính được tỉ lệ)")
         subjects = _SubjectTris3D(precomp, clipped_items)
@@ -3369,9 +3518,11 @@ def search_insertion_direction(mesh: Any, center_direction: Any, *, eps: float, 
             dd = math.cos(th) * c + math.sin(th) * (math.cos(ph) * u + math.sin(ph) * v)
             cand.append((dd / np.linalg.norm(dd), math.degrees(th)))
     rows = []
+    locator = _NativeBvhLocator(precomp.Vc, F) if used == "native_bvh" else None
     for dd, tilt in cand:
         ua, tot, _ = _face_undercut_area(
-            V, F, dd, e, mask, backend, clipped_items=clipped_items, _precomp=precomp, _subjects=subjects
+            V, F, dd, e, mask, used, clipped_items=clipped_items, _precomp=precomp, _subjects=subjects,
+            _locator=locator,
         )
         rows.append(((float(dd[0]), float(dd[1]), float(dd[2])), ua / tot, tilt))
     best = min(rows, key=lambda r: (round(r[1], 12), r[2]))

@@ -308,7 +308,7 @@ from ivn.insertion import vtk_available  # noqa: E402
 needs_vtk = pytest.mark.skipif(not vtk_available(), reason="VTK C++ chỉ có trong runtime Slicer")
 
 
-def test_backend_provenance_numpy_forced_and_bad_name():
+def test_backend_provenance_numpy_forced_and_bad_name(monkeypatch):
     V, F = icosphere(5.0, 3)
     assert undercut_map((V, F), DOWN, EPS, backend="numpy").backend == "numpy"
     chk = insertion_direction_check((V, F), DOWN, eps=EPS, max_undercut_fraction=1.0, jaw="lower",
@@ -316,6 +316,7 @@ def test_backend_provenance_numpy_forced_and_bad_name():
     assert chk.backend == "numpy"
     with pytest.raises(InsertionError):
         undercut_map((V, F), DOWN, EPS, backend="gpu")
+    monkeypatch.setenv("IVN_DISABLE_NATIVE_BVH", "1")
     auto = undercut_map((V, F), DOWN, EPS)
     assert auto.backend == ("vtk" if vtk_available() else "numpy")
 

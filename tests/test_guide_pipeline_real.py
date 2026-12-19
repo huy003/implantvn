@@ -221,7 +221,7 @@ def test_real_guide_pipeline_exports_valid_stl_or_fails_closed_with_reason():
         if res["status"] == "EXPORTED":
             assert res["closed_manifold"] and res["components"] == 1 and res["self_intersections"] == 0
             assert res["signed_volume_mm3"] > 0 and res["insertion"]["status"] == "PASS"
-            assert res["insertion"]["backend"] == "vtk"
+            assert res["insertion"]["backend"] == insertion._resolve_backend("auto")
         else:
             assert len(res["reason"]) > 10                              # không âm thầm: có lý do tiếng Việt từ cổng
 

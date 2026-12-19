@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import stat
 import sys
+import weakref
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 import numpy as np
@@ -25,6 +26,7 @@ __all__ = [
     "batch_unsigned_distance",
     "winding_numbers_native",
     "batch_ray_first_hit",
+    "BVHHandle",
 ]
 
 _PathLike = Union[str, os.PathLike]
@@ -132,6 +134,20 @@ def _configure_library(lib: ctypes.CDLL) -> ctypes.CDLL:
         ctypes.c_int32,
     ]
     fn_ray.restype = ctypes.c_int32
+    # S3-PERF-16 libraries only have the single-batch entry point.
+    if hasattr(lib, "ivn_bvh_ray_create"):
+        try:
+            create = lib.ivn_bvh_ray_create
+            destroy = lib.ivn_bvh_ray_destroy
+            query = lib.ivn_bvh_ray_query
+        except AttributeError as exc:
+            raise BVHUnavailableError("Incomplete reusable ray BVH API") from exc
+        create.argtypes = fn_ray.argtypes[:4] + [ctypes.POINTER(ctypes.c_void_p)]
+        create.restype = ctypes.c_int32
+        destroy.argtypes = [ctypes.c_void_p]
+        destroy.restype = None
+        query.argtypes = [ctypes.c_void_p] + fn_ray.argtypes[4:]
+        query.restype = ctypes.c_int32
     return lib
 
 
@@ -471,21 +487,72 @@ def batch_ray_first_hit(
     smallest face index), or ``-1`` if no exit face lies in ``[t1, t1 + t_min]``.
     Output is bit-identical across ``n_threads``.
     """
+    v, f = _validate_mesh(vertices, faces)
+    lib = load_bvh_library(lib_path=lib_path)
+    return _trace_rays(
+        lib.ivn_bvh_batch_ray_first_hit, _mesh_args(v, f), len(v), len(f),
+        origins, directions, t_min, reach, own_vertex, own_face, n_threads,
+    )
+
+
+def _mesh_args(v: np.ndarray, f: np.ndarray) -> tuple:
+    return (v.ctypes.data_as(ctypes.POINTER(ctypes.c_double)), len(v),
+            f.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)), len(f))
+
+
+class BVHHandle:
+    """Read-only ray BVH snapshot shared across batches, including concurrent queries.
+
+    With an older library the same interface uses the original single-batch ABI.
+    """
+
+    def __init__(self, vertices: Any, faces: Any, *, lib_path: Optional[_PathLike] = None):
+        v, f = _validate_mesh(vertices, faces)
+        lib = load_bvh_library(lib_path=lib_path)
+        self._counts = len(v), len(f)
+        if not hasattr(lib, "ivn_bvh_ray_create"):
+            self._query = lib.ivn_bvh_batch_ray_first_hit
+            self._args = _mesh_args(v.copy(), f.copy())
+            return
+        ptr = ctypes.c_void_p()
+        rc = lib.ivn_bvh_ray_create(*_mesh_args(v, f), ctypes.byref(ptr))
+        if rc or not ptr.value:
+            _raise_native_error("ivn_bvh_ray_create", rc or 8)
+        # Keep the pointer alive in the query argument tuple until ctypes returns.
+        # Binding cleanup to ptr also makes shallow copies share the same lifetime.
+        weakref.finalize(ptr, lib.ivn_bvh_ray_destroy, ptr.value)
+        self._query = lib.ivn_bvh_ray_query
+        self._args = (ptr,)
+
+    def batch_ray_first_hit(
+        self, origins: Any, directions: Any, *, t_min: float, reach: float,
+        own_vertex: Optional[Any] = None, own_face: Optional[Any] = None, n_threads: int = 0,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """Same first-hit and exit-face semantics as batch_ray_first_hit."""
+        return _trace_rays(
+            self._query, self._args, *self._counts, origins, directions,
+            t_min, reach, own_vertex, own_face, n_threads,
+        )
+
+
+def _trace_rays(
+    query: Any, mesh_args: tuple, n_vertices: int, n_faces: int,
+    origins: Any, directions: Any, t_min: float, reach: float,
+    own_vertex: Optional[Any], own_face: Optional[Any], n_threads: int,
+) -> Tuple[np.ndarray, np.ndarray]:
     t_min_f = _validate_positive_finite(t_min, "t_min")
     reach_f = _validate_positive_finite(reach, "reach")
     if reach_f <= t_min_f:
         raise ValueError(f"reach ({reach_f!r}) must be strictly greater than t_min ({t_min_f!r})")
     nt = _validate_n_threads(n_threads)
-    v, f = _validate_mesh(vertices, faces)
     orig = _validate_points(origins, "origins")
     dirs = _validate_points(directions, "directions")
     if orig.shape != dirs.shape:
         raise ValueError(f"origins shape {orig.shape} must match directions shape {dirs.shape}")
     n_rays = int(orig.shape[0])
-    ov = _validate_optional_index(own_vertex, "own_vertex", n_rays, int(v.shape[0]))
-    of = _validate_optional_index(own_face, "own_face", n_rays, int(f.shape[0]))
+    ov = _validate_optional_index(own_vertex, "own_vertex", n_rays, n_vertices)
+    of = _validate_optional_index(own_face, "own_face", n_rays, n_faces)
 
-    lib = load_bvh_library(lib_path=lib_path)
     if n_rays == 0:
         return np.empty((0,), dtype=np.float64), np.empty((0,), dtype=np.int64)
 
@@ -497,11 +564,8 @@ def batch_ray_first_hit(
     of_ptr = of.ctypes.data_as(i64_ptr) if of is not None else i64_ptr()
 
     rc = int(
-        lib.ivn_bvh_batch_ray_first_hit(
-            v.ctypes.data_as(dbl_ptr),
-            ctypes.c_int64(int(v.shape[0])),
-            f.ctypes.data_as(i64_ptr),
-            ctypes.c_int64(int(f.shape[0])),
+        query(
+            *mesh_args,
             orig.ctypes.data_as(dbl_ptr),
             dirs.ctypes.data_as(dbl_ptr),
             ov_ptr,
@@ -515,5 +579,5 @@ def batch_ray_first_hit(
         )
     )
     if rc != 0:
-        _raise_native_error("ivn_bvh_batch_ray_first_hit", rc)
+        _raise_native_error(query.__name__, rc)
     return out_t1, out_face
