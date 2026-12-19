@@ -29,8 +29,9 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 from dataclasses import dataclass
-from typing import Any, Optional, Tuple
+from typing import Any, Dict, Optional, Set, Tuple
 
 import numpy as np
 from scipy.spatial import cKDTree
@@ -52,6 +53,7 @@ __all__ = [
     "validate_closed_mesh",
     "unsigned_distance_to_mesh",
     "min_unsigned_distance_to_mesh",
+    "active_distance_backend",
     "closest_point_on_triangles",
     "MAX_VOXELS_DEFAULT",
     "MAX_PAIR_EVALS_DEFAULT",
@@ -80,6 +82,87 @@ _LOG = logging.getLogger("ivn.mesh_offset")
 SDF_BACKENDS = ("numpy", "vtk_band", "vtk_full")
 ISO_METHODS = ("flying_edges", "marching_tets")
 _WARNED_NO_VTK = False
+_NATIVE_BVH_MIN_FACES = 64
+_NATIVE_BVH_MIN_QUERIES = 64
+_NATIVE_DISABLE_VALUES = ("0", "false", "off")
+_BVH_PROBE_CACHE: Dict[Tuple[Optional[str], Optional[str]], Tuple[bool, Optional[str]]] = {}
+_LOGGED_DIST_BACKENDS: Set[str] = set()
+_WARNED_BVH_DEFAULT_ERRORS: Set[Tuple[Optional[str], Optional[str]]] = set()
+
+
+def _native_cpp_disabled() -> bool:
+    return os.environ.get("IVN_USE_NATIVE_CPP", "").strip().lower() in _NATIVE_DISABLE_VALUES
+
+
+def _probe_bvh_backend() -> Tuple[bool, Optional[str]]:
+    """Return ``(available, explicit_lib_path)`` for the optional C++17 BVH kernel.
+
+    - ``IVN_USE_NATIVE_CPP`` in ``{"0", "false", "off"}`` disables native unconditionally.
+    - Non-empty ``IVN_BVH_LIB`` is an explicit override: missing, symlink, or corrupt
+      targets fail closed (never cached and never fall back to Python, so cwd changes
+      or in-place file replacement/removal are caught immediately).
+    - When ``IVN_BVH_LIB`` is unset/empty, missing default binaries fall back cleanly
+      to pure Python; corrupt/symlink default binaries warn once and fall back.
+    """
+    if _native_cpp_disabled():
+        return False, None
+    raw_use = os.environ.get("IVN_USE_NATIVE_CPP")
+    env_path = os.environ.get("IVN_BVH_LIB")
+    if env_path:
+        from ivn import _bvh_native
+
+        _bvh_native.load_bvh_library(lib_path=env_path)
+        return True, env_path
+    cache_key = (raw_use, env_path)
+    cached = _BVH_PROBE_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    from ivn import _bvh_native
+
+    try:
+        _bvh_native.load_bvh_library()
+    except (_bvh_native.BVHUnavailableError, OSError) as exc:
+        if "not found (searched:" not in str(exc) and cache_key not in _WARNED_BVH_DEFAULT_ERRORS:
+            _WARNED_BVH_DEFAULT_ERRORS.add(cache_key)
+            _LOG.warning("native ivn_bvh load failed at default path (%s); falling back to python_kdtree", exc)
+        result = (False, None)
+    else:
+        result = (True, None)
+    _BVH_PROBE_CACHE[cache_key] = result
+    return result
+
+
+def active_distance_backend() -> str:
+    """Return the active unsigned point-to-mesh distance backend (``'cpp_bvh'`` or ``'python_kdtree'``)."""
+    avail, _ = _probe_bvh_backend()
+    return "cpp_bvh" if avail else "python_kdtree"
+
+
+def _log_distance_backend(backend: str) -> None:
+    if backend not in _LOGGED_DIST_BACKENDS:
+        _LOGGED_DIST_BACKENDS.add(backend)
+        _LOG.debug("unsigned distance backend: %s", backend)
+
+
+def _safe_bvh_max_dist(v: np.ndarray, pts: np.ndarray) -> Optional[float]:
+    """Strictly positive finite upper bound > max_{p in pts, q in v} ||p - q||, or None on overflow."""
+    if pts.shape[0] == 0:
+        return 1.0
+    with np.errstate(over="ignore", invalid="ignore"):
+        lo = np.minimum(v.min(axis=0), pts.min(axis=0))
+        hi = np.maximum(v.max(axis=0), pts.max(axis=0))
+        span = hi - lo
+        if not np.all(np.isfinite(span)):
+            return None
+        mx = float(span.max())
+    if not math.isfinite(mx):
+        return None
+    if mx == 0.0:
+        return 1.0
+    bound = 2.0 * mx
+    if not math.isfinite(bound) or bound <= 0.0:
+        return None
+    return bound
 
 
 class MeshOffsetError(MeshError):
@@ -453,9 +536,26 @@ def _min_unsigned_distance_pair(
         pts_b = np.asarray(pb_arr, dtype=np.float64)
     na = int(pts_a.shape[0])
     nb = int(pts_b.shape[0])
+    bvh_avail, bvh_lib_path = _probe_bvh_backend()
     if na == 0 and nb == 0:
         return float("inf"), float("inf")
     pts_all = pts_a if nb == 0 else (pts_b if na == 0 else np.concatenate([pts_a, pts_b], axis=0))
+    n_tot = pts_all.shape[0]
+    if bvh_avail and f.shape[0] >= _NATIVE_BVH_MIN_FACES and n_tot >= _NATIVE_BVH_MIN_QUERIES:
+        max_dist = _safe_bvh_max_dist(v, pts_all)
+        if max_dist is not None:
+            from ivn import _bvh_native
+
+            _log_distance_backend("cpp_bvh")
+            dists = _bvh_native.batch_unsigned_distance(
+                v, f, pts_all, max_dist=max_dist, n_threads=0, lib_path=bvh_lib_path
+            )
+            if not np.all(np.isfinite(dists)):
+                raise MeshOffsetError("khoảng cách điểm-tam giác không hữu hạn")
+            min_a = float(dists[:na].min()) if na else float("inf")
+            min_all = min(min_a, float(dists[na:].min())) if nb else min_a
+            return min_a, min_all
+    _log_distance_backend("python_kdtree")
 
     a, b, c = _bisect_big_triangles(v[f[:, 0]], v[f[:, 1]], v[f[:, 2]], factor=bf)
     cent = (a + b + c) / 3.0
@@ -463,7 +563,6 @@ def _min_unsigned_distance_pair(
     tree = cKDTree(cent)
     k = min(int(knn), a.shape[0])
     rmax = float(rad.max())
-    n_tot = pts_all.shape[0]
     ub = np.empty(n_tot)
     d1 = np.empty(n_tot)
     step = 50000
@@ -532,8 +631,27 @@ def unsigned_distance_to_mesh(V: Any, F: Any, points: Any, *, knn: int = 8) -> n
     KD-tree trên tâm tam giác + bán kính an toàn R_t = max|tâm - đỉnh|: dist(p, tam giác t) >=
     |p - tâm_t| - R_t, nên chỉ cần xét tam giác có |p - tâm_t| <= U + R_t với U là cận trên
     (khoảng cách chính xác tới ``knn`` tam giác có tâm gần nhất). Kết quả chính xác, không xấp xỉ.
+    Khi thư viện C++17 tùy chọn ``ivn_bvh`` sẵn có (và ``IVN_USE_NATIVE_CPP`` không bị tắt),
+    truy vấn đủ lớn (``len(F) >= 64`` và ``len(points) >= 64``) chạy trên kernel native với sai số
+    <= 1e-12 mm.
     """
     v, f, pts = _distance_inputs(V, F, points, knn)
+    bvh_avail, bvh_lib_path = _probe_bvh_backend()
+    if pts.shape[0] == 0:
+        return np.empty((0,), dtype=np.float64)
+    if bvh_avail and f.shape[0] >= _NATIVE_BVH_MIN_FACES and pts.shape[0] >= _NATIVE_BVH_MIN_QUERIES:
+        max_dist = _safe_bvh_max_dist(v, pts)
+        if max_dist is not None:
+            from ivn import _bvh_native
+
+            _log_distance_backend("cpp_bvh")
+            dists = _bvh_native.batch_unsigned_distance(
+                v, f, pts, max_dist=max_dist, n_threads=0, lib_path=bvh_lib_path
+            )
+            if not np.all(np.isfinite(dists)):
+                raise MeshOffsetError("khoảng cách điểm-tam giác không hữu hạn")
+            return dists
+    _log_distance_backend("python_kdtree")
     a, b, c = _bisect_big_triangles(v[f[:, 0]], v[f[:, 1]], v[f[:, 2]])
     cent = (a + b + c) / 3.0
     rad = np.max(np.stack([np.linalg.norm(x - cent, axis=1) for x in (a, b, c)]), axis=0)

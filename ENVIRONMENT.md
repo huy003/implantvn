@@ -45,3 +45,18 @@ Chỉ nằm trên máy trạm (`cases/` đã gitignore). Không vào repo, promp
 
 ## Chạy test nhanh (song song, Lead 11/12/2026)
 `pytest-xdist` trong nhóm `dev`: `python -m pytest -q -n auto --dist loadfile tests slicer/ImplantVN/tests` (Mac 10 lõi: 16 phút thay vì 30 phút, 3107 passed khi máy đang tải thêm việc khác). `--dist loadfile` giữ các test cùng file trên một worker. Python của Slicer không cần xdist; chạy tuần tự như cũ.
+
+## Kernel C++17 tùy chọn (`ivn_bvh`, `ivn_selfint`)
+Hai kernel C++17 không phụ thuộc thư viện ngoài (tải qua `ctypes`) tăng tốc đo khoảng cách chính xác (`ivn/mesh_offset.py`) và kiểm tra tự cắt chính xác (`ivn/mesh_selfint.py`). **Không commit binary (`.dylib`/`.dll`/`.so`) vào git.**
+
+- **Build (tùy chọn, dùng compiler C++17 sẵn có: `clang++`/`g++` trên macOS/Linux, MSVC `cl.exe` hoặc MinGW `g++` trên Windows):**
+  - Mặc định builder xuất vào thư mục tạm hệ thống (`$TMPDIR/ivn_bvh`, `$TMPDIR/ivn_selfint`). Để runtime tự phát hiện mà không cần biến môi trường, xuất vào `build/`:
+    - `python native/ivn_bvh/build_bvh.py --out-dir native/ivn_bvh/build`
+    - `python native/ivn_selfint/build_selfint.py --out-dir native/ivn_selfint/build`
+  - `build_selfint.py` tự tắt FMA contraction (`-ffp-contract=off` / `/fp:precise`) để giữ biến đổi double-double chính xác.
+- **Thứ tự tìm thư viện:**
+  - `ivn_bvh`: `IVN_BVH_LIB` → `native/ivn_bvh/<lib>` → `native/ivn_bvh/build/<lib>` (`libivn_bvh.dylib` / `ivn_bvh.dll` / `libivn_bvh.so`).
+  - `ivn_selfint`: `IVN_SELFINT_LIB` → `native/ivn_selfint/<lib>` → `native/ivn_selfint/build/<lib>` (`libivn_selfint.dylib` / `ivn_selfint.dll` / `libivn_selfint.so`).
+- **Công tắc runtime:** `IVN_USE_NATIVE_CPP=0` (hoặc `false`/`off`, không phân biệt hoa/thường) tắt kernel C++17 native vô điều kiện (rơi về Python/VTK).
+- **Rosetta / `PythonSlicer` x86_64 trên Apple Silicon:** build `--arch universal` bằng Python native (`arm64`) ra `/tmp` hoặc `native/*/build`, sau đó truyền `IVN_BVH_LIB` / `IVN_SELFINT_LIB` (tránh gọi `clang++` dưới Rosetta gặp lỗi `libxcrun`).
+- **Fail closed:** Nếu đặt `IVN_BVH_LIB` hoặc `IVN_SELFINT_LIB` tường minh nhưng trỏ tới file thiếu, hỏng hoặc symlink/reparse-point thì báo lỗi ngay (không rơi âm thầm về Python). Khi không đặt biến môi trường và chưa build binary mặc định thì tự động rơi về Python/VTK sạch sẽ.

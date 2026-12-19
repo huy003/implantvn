@@ -8,12 +8,164 @@ báo hiệu năng. Dùng ``check_patch`` để kiểm chồng có diện tích t
 """
 from __future__ import annotations
 
-from typing import Optional, Tuple
+import logging
+import os
+from typing import Dict, Optional, Set, Tuple
 
 import numpy as np
 
 MAX_CELLS_PER_PIECE = 64
-BACKENDS = ("auto", "vtk", "numpy", "bvh")
+BACKENDS = ("auto", "cpp", "vtk", "numpy", "bvh")
+_LOG = logging.getLogger("ivn.mesh_selfint")
+_NATIVE_DISABLE_VALUES = ("0", "false", "off")
+_SELFINT_PROBE_CACHE: Dict[Tuple[Optional[str], Optional[str]], Tuple[bool, Optional[str]]] = {}
+_LOGGED_SELFINT_BACKENDS: Set[str] = set()
+_WARNED_SELFINT_DEFAULT_ERRORS: Set[Tuple[Optional[str], Optional[str]]] = set()
+
+
+def _native_cpp_disabled() -> bool:
+    return os.environ.get("IVN_USE_NATIVE_CPP", "").strip().lower() in _NATIVE_DISABLE_VALUES
+
+
+def _probe_selfint_backend(*, strict: bool = False) -> Tuple[bool, Optional[str]]:
+    """Return ``(available, explicit_lib_path)`` for the optional C++17 self-intersection kernel.
+
+    - ``IVN_USE_NATIVE_CPP`` in ``{"0", "false", "off"}`` disables native unconditionally
+      (or raises ``ValueError`` when ``strict=True`` via ``backend="cpp"``).
+    - Non-empty ``IVN_SELFINT_LIB`` is an explicit override: missing, symlink, or corrupt
+      targets always fail closed (never cached and never fall back, so cwd changes
+      or in-place file replacement/removal are caught immediately).
+    - When ``IVN_SELFINT_LIB`` is unset/empty and ``strict=False``, missing default binaries
+      fall back cleanly to Python/VTK; corrupt/symlink default binaries warn once and fall back.
+    """
+    if _native_cpp_disabled():
+        if strict:
+            raise ValueError("backend='cpp' nhưng IVN_USE_NATIVE_CPP đang tắt")
+        return False, None
+    raw_use = os.environ.get("IVN_USE_NATIVE_CPP")
+    env_path = os.environ.get("IVN_SELFINT_LIB")
+    if env_path:
+        from ivn import _selfint_native
+
+        _selfint_native.load_selfint_library(lib_path=env_path)
+        return True, env_path
+    cache_key = (raw_use, env_path)
+    if strict:
+        from ivn import _selfint_native
+
+        _selfint_native.load_selfint_library()
+        result = (True, None)
+        _SELFINT_PROBE_CACHE[cache_key] = result
+        return result
+    cached = _SELFINT_PROBE_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    from ivn import _selfint_native
+
+    try:
+        _selfint_native.load_selfint_library()
+    except (_selfint_native.SelfIntUnavailableError, OSError) as exc:
+        if "not found (searched:" not in str(exc) and cache_key not in _WARNED_SELFINT_DEFAULT_ERRORS:
+            _WARNED_SELFINT_DEFAULT_ERRORS.add(cache_key)
+            _LOG.warning("native ivn_selfint load failed at default path (%s); falling back to Python/VTK", exc)
+        result = (False, None)
+    else:
+        result = (True, None)
+    _SELFINT_PROBE_CACHE[cache_key] = result
+    return result
+
+
+def active_selfint_backend() -> str:
+    """Return the active self-intersection backend for ``backend='auto'`` (``'cpp_selfint'``, ``'vtk'``, or ``'numpy'``)."""
+    avail, _ = _probe_selfint_backend(strict=False)
+    if avail:
+        return "cpp_selfint"
+    return "vtk" if vtk_available() else "numpy"
+
+
+def _log_selfint_backend(backend: str) -> None:
+    if backend not in _LOGGED_SELFINT_BACKENDS:
+        _LOGGED_SELFINT_BACKENDS.add(backend)
+        _LOG.debug("self-intersection backend: %s", backend)
+
+
+def _run_native_selfint(
+    v: np.ndarray,
+    f: np.ndarray,
+    eps: float,
+    check_patch: bool,
+    return_pairs: bool,
+    lib_path: Optional[str],
+    *,
+    query: Optional[np.ndarray] = None,
+    strict: bool,
+):
+    from ivn import _selfint_native
+
+    def _invoke(max_w: int):
+        if query is not None:
+            q_arg = (
+                np.empty((0,), dtype=np.int32)
+                if query.size == 0
+                else query
+            )
+            return _selfint_native.detect_self_intersections_subset(
+                v,
+                f,
+                q_arg,
+                eps=eps,
+                check_patch=bool(check_patch),
+                max_witnesses=max_w,
+                n_threads=0,
+                lib_path=lib_path,
+            )
+        return _selfint_native.detect_self_intersections(
+            v,
+            f,
+            eps=eps,
+            check_patch=bool(check_patch),
+            max_witnesses=max_w,
+            n_threads=0,
+            lib_path=lib_path,
+        )
+
+    fn_label = "ivn_selfint_detect_subset" if query is not None else "ivn_selfint_detect"
+    if query is not None and not _selfint_native.selfint_subset_available(lib_path=lib_path):
+        if strict or lib_path is not None:
+            raise _selfint_native.SelfIntUnavailableError(
+                "Loaded library does not export 'ivn_selfint_detect_subset'"
+            )
+        warn_key = (os.environ.get("IVN_USE_NATIVE_CPP"), "subset_missing")
+        if warn_key not in _WARNED_SELFINT_DEFAULT_ERRORS:
+            _WARNED_SELFINT_DEFAULT_ERRORS.add(warn_key)
+            _LOG.warning(
+                "native ivn_selfint lacks ivn_selfint_detect_subset; falling back to Python/VTK for subset query"
+            )
+        return None
+
+    if not return_pairs:
+        res = _invoke(0)
+        return int(res.n_hits), int(res.n_coplanar)
+
+    cap = _selfint_native._MAX_WITNESSES_CAP
+    init_w = min(256, cap)
+    res = _invoke(init_w)
+    if res.n_hits > res.witness_pairs.shape[0]:
+        if res.n_hits <= cap:
+            res = _invoke(int(res.n_hits))
+            if res.witness_pairs.shape[0] != res.n_hits:
+                raise RuntimeError(
+                    f"{fn_label} returned truncated witnesses after retry: "
+                    f"{res.witness_pairs.shape[0]} != {res.n_hits}"
+                )
+        elif strict:
+            raise ValueError(
+                f"backend='cpp': {res.n_hits} cặp tự cắt vượt giới hạn witness {cap}"
+            )
+        else:
+            return None
+    pairs_out = np.ascontiguousarray(res.witness_pairs, dtype=np.int64)
+    return int(res.n_hits), int(res.n_coplanar), pairs_out
 
 
 def vtk_available() -> bool:
@@ -25,11 +177,14 @@ def vtk_available() -> bool:
 
 
 def resolve_backend(backend: str = "auto") -> str:
-    """Backend thực dùng cho broadphase, gồm VTK, lưới băm NumPy hoặc BVH."""
+    """Backend thực dùng cho broadphase Python/VTK (``'auto'`` trả ``'vtk' | 'numpy'``; xem ``active_selfint_backend()`` cho C++17 native)."""
     if backend not in BACKENDS:
         raise ValueError("backend: một trong %s" % (BACKENDS,))
     if backend in ("numpy", "bvh"):
         return backend
+    if backend == "cpp":
+        _probe_selfint_backend(strict=True)
+        return "cpp"
     if vtk_available():
         return "vtk"
     if backend == "vtk":
@@ -1720,9 +1875,11 @@ def self_intersections(v: np.ndarray, f: np.ndarray, *, query: Optional[np.ndarr
                        check_patch: bool = False):
     """Số cặp tam giác không kề nhau cắt nhau (``query`` = chỉ số mặt; chỉ xét cặp có ít nhất 1 mặt trong đó).
 
-    Trả ``(n_hits, n_coplanar_overlaps_candidate)`` hoặc thêm mảng cặp khi ``return_pairs``. ``backend``: ``"auto"`` (VTK C++
+    Trả ``(n_hits, n_coplanar_overlaps_candidate)`` hoặc thêm mảng cặp khi ``return_pairs``. ``backend``: ``"auto"`` (ưu tiên
+    C++17 native ``ivn_selfint`` khi sẵn có và ``IVN_USE_NATIVE_CPP`` không bị tắt, gồm cả truy vấn ``query`` subset khi
+    thư viện xuất ``ivn_selfint_detect_subset``; nếu không thì VTK C++
     nếu có VÀ ``query`` chỉ là phần nhỏ (<= 25 %) của lưới; quét toàn lưới dùng lưới băm NumPy vì nhanh hơn - đo A11-18),
-    ``"vtk"``, ``"numpy"``, ``"bvh"``. Với ``check_patch=True``, kiểm cả cặp chung đỉnh và tính cả
+    ``"cpp"``, ``"vtk"``, ``"numpy"``, ``"bvh"``. Với ``check_patch=True``, kiểm cả cặp chung đỉnh và tính cả
     chồng đồng phẳng có diện tích dương. Cạnh chung đơn thuần không phải tự giao."""
     # _tri_tri masks zero normals, including faces collapsed by STL float32
     # rounding. Keep the original face IDs for query and return_pairs.
@@ -1736,9 +1893,30 @@ def self_intersections(v: np.ndarray, f: np.ndarray, *, query: Optional[np.ndarr
         if q.ndim != 1 or (q.size and (q.dtype.kind not in "iu" or q.min() < 0 or q.max() >= len(f))):
             raise ValueError("query phải là dãy chỉ số mặt hợp lệ")
         q = q.astype(np.int64, copy=False)
-    use_vtk = resolve_backend(backend) == "vtk"
+    resolved = resolve_backend(backend)
+    native_avail = False
+    native_lib_path: Optional[str] = None
+    if backend == "cpp":
+        native_avail, native_lib_path = _probe_selfint_backend(strict=True)
+    elif backend == "auto":
+        native_avail, native_lib_path = _probe_selfint_backend(strict=False)
     if not len(f):
         return (0, 0, np.empty((0, 2), dtype=np.int64)) if return_pairs else (0, 0)
+    if native_avail and backend in ("cpp", "auto"):
+        native_res = _run_native_selfint(
+            v,
+            f,
+            float(eps),
+            bool(check_patch),
+            bool(return_pairs),
+            native_lib_path,
+            query=q,
+            strict=(backend == "cpp"),
+        )
+        if native_res is not None:
+            _log_selfint_backend("cpp_selfint_subset" if q is not None else "cpp_selfint")
+            return native_res
+    use_vtk = resolved == "vtk"
     if backend == "auto" and use_vtk and (q is None or len(q) > 0.25 * len(f)):
         use_vtk = False        # đo thật (A11-18): vòng Python theo từng mặt chỉ có lợi khi truy vấn là phần nhỏ của lưới
     if backend == "auto" and use_vtk and q is not None and len(q) > 0:
@@ -1751,10 +1929,13 @@ def self_intersections(v: np.ndarray, f: np.ndarray, *, query: Optional[np.ndarr
         if med > 0.0 and float(np.quantile(qe, 0.99)) > 8.0 * med:
             use_vtk = False
     if backend == "bvh":
+        _log_selfint_backend("bvh")
         pairs = _BoundsTree(tri)._pairs(q, eps)
     elif use_vtk:
+        _log_selfint_backend("vtk")
         pairs = _candidate_pairs_vtk(v, f, q, eps)
     else:
+        _log_selfint_backend("numpy")
         pairs = _candidate_pairs(tri, q, eps)
     if len(pairs) and not check_patch:
         fa, fb = f[pairs[:, 0]], f[pairs[:, 1]]
