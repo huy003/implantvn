@@ -99,7 +99,8 @@ def _probe_bvh_backend() -> Tuple[bool, Optional[str]]:
 
     - ``IVN_USE_NATIVE_CPP`` in ``{"0", "false", "off"}`` disables native unconditionally.
     - Non-empty ``IVN_BVH_LIB`` is an explicit override: missing, symlink, or corrupt
-      targets fail closed (never cached as unavailable and never fall back to Python).
+      targets fail closed (never cached and never fall back to Python, so cwd changes
+      or in-place file replacement/removal are caught immediately).
     - When ``IVN_BVH_LIB`` is unset/empty, missing default binaries fall back cleanly
       to pure Python; corrupt/symlink default binaries warn once and fall back.
     """
@@ -107,17 +108,12 @@ def _probe_bvh_backend() -> Tuple[bool, Optional[str]]:
         return False, None
     raw_use = os.environ.get("IVN_USE_NATIVE_CPP")
     env_path = os.environ.get("IVN_BVH_LIB")
-    cache_key = (raw_use, env_path)
     if env_path:
-        cached = _BVH_PROBE_CACHE.get(cache_key)
-        if cached is not None:
-            return cached
         from ivn import _bvh_native
 
         _bvh_native.load_bvh_library(lib_path=env_path)
-        result = (True, env_path)
-        _BVH_PROBE_CACHE[cache_key] = result
-        return result
+        return True, env_path
+    cache_key = (raw_use, env_path)
     cached = _BVH_PROBE_CACHE.get(cache_key)
     if cached is not None:
         return cached

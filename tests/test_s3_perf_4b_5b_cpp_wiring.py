@@ -64,13 +64,34 @@ def _has_cxx_compiler() -> bool:
 
 @pytest.fixture(scope="module")
 def native_libs(tmp_path_factory: pytest.TempPathFactory) -> Tuple[Path, Path]:
-    if not _has_cxx_compiler():
-        pytest.skip("No C++17 compiler available on host")
-    bvh_mod = _load_mod("ivn_build_bvh_wiring", BUILD_BVH)
-    si_mod = _load_mod("ivn_build_selfint_wiring", BUILD_SELFINT)
-    out_dir = tmp_path_factory.mktemp("ivn_native_wiring")
-    bvh_lib = bvh_mod.build_bvh(out_dir=out_dir, arch="native")
-    si_lib = si_mod.build_selfint(out_dir=out_dir, arch="native")
+    env_bvh = os.environ.get("IVN_BVH_LIB")
+    env_si = os.environ.get("IVN_SELFINT_LIB")
+    out_dir: Optional[Path] = None
+
+    def _tmp_dir() -> Path:
+        nonlocal out_dir
+        if out_dir is None:
+            out_dir = tmp_path_factory.mktemp("ivn_native_wiring")
+        return out_dir
+
+    if env_bvh:
+        _bvh_native.load_bvh_library(lib_path=env_bvh)
+        bvh_lib = Path(env_bvh)
+    else:
+        if not _has_cxx_compiler():
+            pytest.skip("No C++17 compiler available on host")
+        bvh_mod = _load_mod("ivn_build_bvh_wiring", BUILD_BVH)
+        bvh_lib = bvh_mod.build_bvh(out_dir=_tmp_dir(), arch="native")
+
+    if env_si:
+        _selfint_native.load_selfint_library(lib_path=env_si)
+        si_lib = Path(env_si)
+    else:
+        if not _has_cxx_compiler():
+            pytest.skip("No C++17 compiler available on host")
+        si_mod = _load_mod("ivn_build_selfint_wiring", BUILD_SELFINT)
+        si_lib = si_mod.build_selfint(out_dir=_tmp_dir(), arch="native")
+
     assert bvh_lib.is_file() and bvh_lib.stat().st_size > 0
     assert si_lib.is_file() and si_lib.stat().st_size > 0
     return bvh_lib, si_lib
@@ -272,8 +293,9 @@ def test_env_switches_and_debug_logging(
     monkeypatch.setenv("IVN_USE_NATIVE_CPP", "1")
     monkeypatch.setenv("IVN_BVH_LIB", str(bvh_lib))
     monkeypatch.setenv("IVN_SELFINT_LIB", str(si_lib))
-    assert mo.active_distance_backend() == "cpp_bvh"
+    assert ms.resolve_backend("auto") == ("vtk" if ms.vtk_available() else "numpy")
     assert ms.active_selfint_backend() == "cpp_selfint"
+    assert mo.active_distance_backend() == "cpp_bvh"
 
     with caplog.at_level(logging.DEBUG):
         _ = mo.unsigned_distance_to_mesh(v, f, pts)
@@ -373,6 +395,53 @@ def test_invalid_and_symlink_overrides_fail_closed(
     monkeypatch.setenv("IVN_SELFINT_LIB", str(si_lib))
     with pytest.raises(ValueError, match="query"):
         ms.self_intersections(v, f, query=np.array([0]), backend="cpp")
+    with pytest.raises(ValueError, match="query"):
+        ms.self_intersections(v, f, query=np.empty(0, dtype=np.int64), backend="cpp")
+
+    # Relative-path override must not stay cached as available after cwd changes
+    rel_dir = tmp_path / "rel_override"
+    rel_dir.mkdir()
+    bvh_copy = rel_dir / bvh_lib.name
+    si_copy = rel_dir / si_lib.name
+    shutil.copy2(bvh_lib, bvh_copy)
+    shutil.copy2(si_lib, si_copy)
+    _clear_wiring_caches(monkeypatch)
+    monkeypatch.setenv("IVN_USE_NATIVE_CPP", "1")
+    monkeypatch.setenv("IVN_BVH_LIB", bvh_copy.name)
+    monkeypatch.setenv("IVN_SELFINT_LIB", si_copy.name)
+    monkeypatch.chdir(rel_dir)
+    assert mo.active_distance_backend() == "cpp_bvh"
+    assert ms.active_selfint_backend() == "cpp_selfint"
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(_bvh_native.BVHUnavailableError):
+        mo.active_distance_backend()
+    with pytest.raises(_selfint_native.SelfIntUnavailableError):
+        ms.active_selfint_backend()
+
+    # Corrupt default binary warns once and falls back cleanly (when env override unset)
+    _clear_wiring_caches(monkeypatch)
+    monkeypatch.delenv("IVN_BVH_LIB", raising=False)
+    monkeypatch.delenv("IVN_SELFINT_LIB", raising=False)
+    monkeypatch.setenv("IVN_USE_NATIVE_CPP", "1")
+    bvh_warns = []
+    si_warns = []
+    monkeypatch.setattr(mo._LOG, "warning", lambda *a, **kw: bvh_warns.append(a))
+    monkeypatch.setattr(ms._LOG, "warning", lambda *a, **kw: si_warns.append(a))
+
+    def _bad_bvh(lib_path=None):
+        raise _bvh_native.BVHUnavailableError("No usable native BVH library found (corrupt)")
+
+    def _bad_si(lib_path=None):
+        raise _selfint_native.SelfIntUnavailableError("No usable native self-intersection library found (corrupt)")
+
+    monkeypatch.setattr(_bvh_native, "load_bvh_library", _bad_bvh)
+    monkeypatch.setattr(_selfint_native, "load_selfint_library", _bad_si)
+    assert mo.active_distance_backend() == "python_kdtree"
+    assert mo.active_distance_backend() == "python_kdtree"
+    assert ms.active_selfint_backend() == ("vtk" if ms.vtk_available() else "numpy")
+    assert ms.active_selfint_backend() == ("vtk" if ms.vtk_available() else "numpy")
+    assert len(bvh_warns) == 1
+    assert len(si_warns) == 1
 
 
 # ---------------------------------------------------------------------------
@@ -444,19 +513,21 @@ def test_mesh_offset_native_parity_threshold_and_edge_cases(
     got_deg = mo.unsigned_distance_to_mesh(v_deg, f_deg, p_deg)
     assert float(np.max(np.abs(got_deg - ref_deg))) <= 1e-12
 
-    # Extreme microscopic scale (1e-180) and overflow-bbox fallback (1e308)
+    # Extreme microscopic/macroscopic scale (1e-300, 1e-180, 1e+306) and overflow-bbox fallback (1e308)
     assert mo._safe_bvh_max_dist(v_iso * 1e-180, pa0 * 1e-180) is not None
     assert mo._safe_bvh_max_dist(v_iso * 1e-180, pa0 * 1e-180) < 1e-175
     assert mo._safe_bvh_max_dist(np.array([[-1e308, 0.0, 0.0], [1e308, 0.0, 0.0]]), np.zeros((1, 3))) is None
+    assert mo._safe_bvh_max_dist(np.array([[0.0, 0.0, 0.0], [1.5e308, 0.0, 0.0]]), np.zeros((1, 3))) is None
     assert mo._safe_bvh_max_dist(np.zeros((3, 3)), np.zeros((10, 3))) == 1.0
 
-    # At 1e-180 scale, Python's squared dot products underflow to 0 while C++ stays exact via safe_vec_norm.
+    # At extreme scales, Python's squared dot products underflow/overflow while C++ stays exact via safe_vec_norm.
     monkeypatch.setenv("IVN_USE_NATIVE_CPP", "1")
     d_unit = mo.unsigned_distance_to_mesh(v_iso, f_iso, pa0)
-    d_tiny_cpp = mo.unsigned_distance_to_mesh(v_iso * 1e-180, f_iso, pa0 * 1e-180)
-    expected_tiny = d_unit * 1e-180
-    rel_err = float(np.max(np.abs(d_tiny_cpp - expected_tiny) / np.maximum(expected_tiny, 1e-300)))
-    assert rel_err <= 1e-12
+    for scale in (1e-300, 1e-180, 1e306):
+        d_s_cpp = mo.unsigned_distance_to_mesh(v_iso * scale, f_iso, pa0 * scale)
+        expected_s = d_unit * scale
+        rel_err = float(np.max(np.abs(d_s_cpp - expected_s) / np.maximum(expected_s, 1e-320)))
+        assert np.all(np.isfinite(d_s_cpp)) and rel_err <= 1e-12, f"scale={scale}: rel_err={rel_err}"
 
     # Invalid inputs still fail closed with MeshOffsetError when native is active
     monkeypatch.setenv("IVN_USE_NATIVE_CPP", "1")
@@ -546,9 +617,41 @@ def test_mesh_selfint_native_parity_and_retry(
                 assert np.array_equal(_sort_pairs(got_p), _sort_pairs(ref_p)), f"{label} cp={cp} be={be} pairs mismatch"
                 assert np.array_equal(_sort_pairs(got_p), _sort_pairs(ref_bvh[2]))
 
-    # Explicit numpy & bvh NEVER invoke _selfint_native.detect_self_intersections
+    # Verify >256-hit retry issues max_witnesses=256 then max_witnesses=n_hits
+    retry_calls = []
     orig_det = _selfint_native.detect_self_intersections
 
+    def _spy_retry(*args, **kwargs):
+        retry_calls.append(kwargs.get("max_witnesses"))
+        return orig_det(*args, **kwargs)
+
+    monkeypatch.setattr(_selfint_native, "detect_self_intersections", _spy_retry)
+    h_r, c_r, p_r = ms.self_intersections(v_many, f_many, check_patch=True, return_pairs=True, backend="auto")
+    assert h_r == 435 and c_r == 435 and p_r.shape == (435, 2)
+    assert retry_calls == [256, 435]
+
+    # Truncated retry fails closed with RuntimeError; n_hits > cap raises (cpp) or falls back (auto)
+    fake_trunc = _selfint_native.SelfIntResult(
+        n_hits=300,
+        n_coplanar=0,
+        witness_pairs=np.zeros((256, 2), dtype=np.int64),
+        witness_kinds=np.ones((256,), dtype=np.int32),
+    )
+    monkeypatch.setattr(_selfint_native, "detect_self_intersections", lambda *a, **kw: fake_trunc)
+    with pytest.raises(RuntimeError, match="truncated"):
+        ms.self_intersections(v_cross, f_cross, return_pairs=True, backend="cpp")
+    fake_big = _selfint_native.SelfIntResult(
+        n_hits=_selfint_native._MAX_WITNESSES_CAP + 1,
+        n_coplanar=0,
+        witness_pairs=np.zeros((256, 2), dtype=np.int64),
+        witness_kinds=np.ones((256,), dtype=np.int32),
+    )
+    monkeypatch.setattr(_selfint_native, "detect_self_intersections", lambda *a, **kw: fake_big)
+    with pytest.raises(ValueError, match="witness"):
+        ms.self_intersections(v_cross, f_cross, return_pairs=True, backend="cpp")
+    assert ms.self_intersections(v_cross, f_cross, return_pairs=True, backend="auto")[:2] == (1, 0)
+
+    # Explicit numpy & bvh NEVER invoke _selfint_native.detect_self_intersections
     def _forbid_native(*_args, **_kwargs):
         raise AssertionError("native selfint must not be called for explicit numpy/bvh")
 
@@ -675,10 +778,14 @@ def test_real_cases_parity_and_surgical_guide_benchmark(
                     reference_up_lps=c["ref_up"],
                 )
                 dt_g_cpp = time.perf_counter() - t0
-                assert abs(r_cpp.metadata["min_gap_mm"] - r_py.metadata["min_gap_mm"]) <= 1e-12
+                assert np.array_equal(r_cpp.guide.body.vertices, r_py.guide.body.vertices)
+                assert np.array_equal(r_cpp.guide.body.faces, r_py.guide.body.faces)
+                gap_py = r_py.guide.body.checks["min_gap_mm"]
+                gap_cpp = r_cpp.guide.body.checks["min_gap_mm"]
+                assert abs(gap_cpp - gap_py) <= 1e-12
                 print(
                     f"  guide_e2e(vtk,0.38): Python={dt_g_py:.2f}s | C++17={dt_g_cpp:.2f}s "
-                    f"({dt_g_py / max(dt_g_cpp, 1e-9):.2f}x)\n"
+                    f"({dt_g_py / max(dt_g_cpp, 1e-9):.2f}x) | gap_diff={abs(gap_cpp - gap_py):.2e}\n"
                     f"    py_timings ={r_py.metadata.get('timings_s')}\n"
                     f"    cpp_timings={r_cpp.metadata.get('timings_s')}",
                     flush=True,

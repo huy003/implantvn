@@ -57,5 +57,6 @@ Hai kernel C++17 không phụ thuộc thư viện ngoài (tải qua `ctypes`) t�
 - **Thứ tự tìm thư viện:**
   - `ivn_bvh`: `IVN_BVH_LIB` → `native/ivn_bvh/<lib>` → `native/ivn_bvh/build/<lib>` (`libivn_bvh.dylib` / `ivn_bvh.dll` / `libivn_bvh.so`).
   - `ivn_selfint`: `IVN_SELFINT_LIB` → `native/ivn_selfint/<lib>` → `native/ivn_selfint/build/<lib>` (`libivn_selfint.dylib` / `ivn_selfint.dll` / `libivn_selfint.so`).
-- **Công tắc runtime:** `IVN_USE_NATIVE_CPP=0` (hoặc `false`/`off`, không phân biệt hoa/thường) ép chạy thuần Python vô điều kiện.
+- **Công tắc runtime:** `IVN_USE_NATIVE_CPP=0` (hoặc `false`/`off`, không phân biệt hoa/thường) tắt kernel C++17 native vô điều kiện (rơi về Python/VTK).
+- **Rosetta / `PythonSlicer` x86_64 trên Apple Silicon:** build `--arch universal` bằng Python native (`arm64`) ra `/tmp` hoặc `native/*/build`, sau đó truyền `IVN_BVH_LIB` / `IVN_SELFINT_LIB` (tránh gọi `clang++` dưới Rosetta gặp lỗi `libxcrun`).
 - **Fail closed:** Nếu đặt `IVN_BVH_LIB` hoặc `IVN_SELFINT_LIB` tường minh nhưng trỏ tới file thiếu, hỏng hoặc symlink/reparse-point thì báo lỗi ngay (không rơi âm thầm về Python). Khi không đặt biến môi trường và chưa build binary mặc định thì tự động rơi về Python/VTK sạch sẽ.

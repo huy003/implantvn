@@ -33,7 +33,8 @@ def _probe_selfint_backend(*, strict: bool = False) -> Tuple[bool, Optional[str]
     - ``IVN_USE_NATIVE_CPP`` in ``{"0", "false", "off"}`` disables native unconditionally
       (or raises ``ValueError`` when ``strict=True`` via ``backend="cpp"``).
     - Non-empty ``IVN_SELFINT_LIB`` is an explicit override: missing, symlink, or corrupt
-      targets always fail closed (never cached as unavailable and never fall back).
+      targets always fail closed (never cached and never fall back, so cwd changes
+      or in-place file replacement/removal are caught immediately).
     - When ``IVN_SELFINT_LIB`` is unset/empty and ``strict=False``, missing default binaries
       fall back cleanly to Python/VTK; corrupt/symlink default binaries warn once and fall back.
     """
@@ -43,17 +44,12 @@ def _probe_selfint_backend(*, strict: bool = False) -> Tuple[bool, Optional[str]
         return False, None
     raw_use = os.environ.get("IVN_USE_NATIVE_CPP")
     env_path = os.environ.get("IVN_SELFINT_LIB")
-    cache_key = (raw_use, env_path)
     if env_path:
-        cached = _SELFINT_PROBE_CACHE.get(cache_key)
-        if cached is not None:
-            return cached
         from ivn import _selfint_native
 
         _selfint_native.load_selfint_library(lib_path=env_path)
-        result = (True, env_path)
-        _SELFINT_PROBE_CACHE[cache_key] = result
-        return result
+        return True, env_path
+    cache_key = (raw_use, env_path)
     if strict:
         from ivn import _selfint_native
 
@@ -139,6 +135,11 @@ def _run_native_selfint(
                 n_threads=0,
                 lib_path=lib_path,
             )
+            if res.witness_pairs.shape[0] != res.n_hits:
+                raise RuntimeError(
+                    "ivn_selfint_detect returned truncated witnesses after retry: "
+                    f"{res.witness_pairs.shape[0]} != {res.n_hits}"
+                )
         elif strict:
             raise ValueError(
                 f"backend='cpp': {res.n_hits} cặp tự cắt vượt giới hạn witness {cap}"
@@ -158,7 +159,7 @@ def vtk_available() -> bool:
 
 
 def resolve_backend(backend: str = "auto") -> str:
-    """Backend thực dùng cho broadphase, gồm C++17 native, VTK, lưới băm NumPy hoặc BVH."""
+    """Backend thực dùng cho broadphase Python/VTK (``'auto'`` trả ``'vtk' | 'numpy'``; xem ``active_selfint_backend()`` cho C++17 native)."""
     if backend not in BACKENDS:
         raise ValueError("backend: một trong %s" % (BACKENDS,))
     if backend in ("numpy", "bvh"):
