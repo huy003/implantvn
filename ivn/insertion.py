@@ -144,13 +144,39 @@ def _face_geom(V: np.ndarray, F: np.ndarray):
 
 
 def _check_closed_outward(V: np.ndarray, F: np.ndarray) -> None:
-    ed = np.sort(np.concatenate([F[:, [0, 1]], F[:, [1, 2]], F[:, [2, 0]]]), axis=1)
-    _, cnt = np.unique(ed, axis=0, return_counts=True)
-    if np.any(cnt != 2):
+    m = len(F)
+    if (3 * m) & 1:
         raise InsertionError("mesh phải kín và đa tạp (mỗi cạnh đúng 2 mặt)")
+    f0, f1, f2 = F[:, 0], F[:, 1], F[:, 2]
+    lo = np.concatenate((np.minimum(f0, f1), np.minimum(f1, f2), np.minimum(f2, f0)))
+    hi = np.concatenate((np.maximum(f0, f1), np.maximum(f1, f2), np.maximum(f2, f0)))
+    n_v = len(V)
+    if n_v <= 2_000_000_000:
+        if lo.dtype == np.uint64 and lo.size:
+            if int(hi.max()) >= n_v:
+                raise InsertionError("faces: chỉ số ngoài phạm vi")
+            lo = lo.astype(np.int64)
+            hi = hi.astype(np.int64)
+        keys = lo * np.int64(n_v) + hi
+        keys.sort()
+        if np.any(keys[0::2] != keys[1::2]) or np.any(keys[1:-1:2] == keys[2::2]):
+            raise InsertionError("mesh phải kín và đa tạp (mỗi cạnh đúng 2 mặt)")
+    else:
+        order = np.lexsort((hi, lo))
+        slo, shi = lo[order], hi[order]
+        if (
+            np.any((slo[0::2] != slo[1::2]) | (shi[0::2] != shi[1::2]))
+            or np.any((slo[1:-1:2] == slo[2::2]) & (shi[1:-1:2] == shi[2::2]))
+        ):
+            raise InsertionError("mesh phải kín và đa tạp (mỗi cạnh đúng 2 mặt)")
     vc = V - _two_pass_mean(V)
-    a, b, c = vc[F[:, 0]], vc[F[:, 1]], vc[F[:, 2]]
-    vol = float(np.einsum("ij,ij->", a, np.cross(b, c))) / 6.0
+    a, b, c = vc[f0], vc[f1], vc[f2]
+    t = (
+        a[:, 0] * (b[:, 1] * c[:, 2] - b[:, 2] * c[:, 1])
+        + a[:, 1] * (b[:, 2] * c[:, 0] - b[:, 0] * c[:, 2])
+        + a[:, 2] * (b[:, 0] * c[:, 1] - b[:, 1] * c[:, 0])
+    )
+    vol = float(t.sum()) / 6.0
     if not math.isfinite(vol) or not vol > 0.0:
         raise InsertionError("mesh: thể tích có dấu <= 0 (pháp tuyến phải hướng ra ngoài)")
 
@@ -306,21 +332,16 @@ def _clip_tri_linear_ge_zero(
     return out
 
 
-def _split_convex_by_line(
+def _split_convex_by_line_precomp(
     poly: Sequence[Tuple[float, float]],
     ax: float,
     ay: float,
-    bx: float,
-    by: float,
+    dx: float,
+    dy: float,
+    inv_len: float,
     tol: float,
 ) -> Tuple[Optional[List[Tuple[float, float]]], Optional[List[Tuple[float, float]]]]:
-    """Split CCW convex polygon by directed line a -> b into (outside_right, inside_left)."""
-    dx = bx - ax
-    dy = by - ay
-    elen = math.hypot(dx, dy)
-    if elen <= 1e-15:
-        return None, list(poly)
-    inv_len = 1.0 / elen
+    """Split CCW convex polygon by directed line a -> a + (dx, dy) with precomputed inv_len."""
     n = len(poly)
     dists: List[float] = []
     has_pos = False
@@ -366,6 +387,41 @@ def _split_convex_by_line(
     return (outside if len(outside) >= 3 else None), (inside if len(inside) >= 3 else None)
 
 
+def _split_convex_by_line(
+    poly: Sequence[Tuple[float, float]],
+    ax: float,
+    ay: float,
+    bx: float,
+    by: float,
+    tol: float,
+) -> Tuple[Optional[List[Tuple[float, float]]], Optional[List[Tuple[float, float]]]]:
+    """Split CCW convex polygon by directed line a -> b into (outside_right, inside_left)."""
+    dx = bx - ax
+    dy = by - ay
+    elen = math.hypot(dx, dy)
+    if elen <= 1e-15:
+        return None, list(poly)
+    return _split_convex_by_line_precomp(poly, ax, ay, dx, dy, 1.0 / elen, tol)
+
+
+def _clip_convex_by_edges_precomp(
+    subject: Sequence[Tuple[float, float]],
+    clipper_edges: Sequence[Tuple[float, float, float, float, float]],
+    tol: float,
+    area_tol: float,
+) -> Optional[List[Tuple[float, float]]]:
+    """Return CCW convex polygon subject ∩ clipper using precomputed (ax, ay, dx, dy, inv_len) edges."""
+    cur = list(subject)
+    for ax, ay, dx, dy, inv_len in clipper_edges:
+        _, inside = _split_convex_by_line_precomp(cur, ax, ay, dx, dy, inv_len, tol)
+        if inside is None:
+            return None
+        cur = inside
+    if _poly2d_area(cur) <= area_tol:
+        return None
+    return cur
+
+
 def _clip_convex_by_convex(
     subject: Sequence[Tuple[float, float]],
     clipper: Sequence[Tuple[float, float]],
@@ -385,6 +441,27 @@ def _clip_convex_by_convex(
     if _poly2d_area(cur) <= area_tol:
         return None
     return cur
+
+
+def _subtract_convex_from_convex_edges(
+    piece: List[Tuple[float, float]],
+    clipper_edges: Sequence[Tuple[float, float, float, float, float]],
+    tol: float,
+    area_tol: float,
+) -> Tuple[List[List[Tuple[float, float]]], bool]:
+    """Exact disjoint convex partition of piece \\ clipper using precomputed clipper edges."""
+    rem: List[Tuple[float, float]] = piece
+    out_pieces: List[List[Tuple[float, float]]] = []
+    for ax, ay, dx, dy, inv_len in clipper_edges:
+        outside, inside = _split_convex_by_line_precomp(rem, ax, ay, dx, dy, inv_len, tol)
+        if outside is not None and _poly2d_area(outside) > area_tol:
+            out_pieces.append(outside)
+        if inside is None:
+            return [piece], False
+        rem = inside
+    if _poly2d_area(rem) <= area_tol:
+        return [piece], False
+    return out_pieces, True
 
 
 def _subtract_convex_from_convex(
@@ -533,6 +610,7 @@ def _covered_area_in_convex_tri(
 
     for occ in occluders:
         ox0, ox1, oy0, oy1 = _poly2d_bbox(occ)
+        occ_edges: Optional[List[Tuple[float, float, float, float, float]]] = None
         next_unc: List[List[Tuple[float, float]]] = []
         next_boxes: List[Tuple[float, float, float, float]] = []
         for piece, (px0, px1, py0, py1) in zip(uncovered, uncovered_boxes):
@@ -540,7 +618,18 @@ def _covered_area_in_convex_tri(
                 next_unc.append(piece)
                 next_boxes.append((px0, px1, py0, py1))
                 continue
-            rem_pieces, _ = _subtract_convex_from_convex(piece, occ, tol, area_tol)
+            if occ_edges is None:
+                m_o = len(occ)
+                occ_edges = []
+                for ko in range(m_o):
+                    ax_o, ay_o = occ[ko]
+                    bx_o, by_o = occ[(ko + 1) % m_o]
+                    dx_o = bx_o - ax_o
+                    dy_o = by_o - ay_o
+                    el_o = math.hypot(dx_o, dy_o)
+                    if el_o > 1e-15:
+                        occ_edges.append((ax_o, ay_o, dx_o, dy_o, 1.0 / el_o))
+            rem_pieces, _ = _subtract_convex_from_convex_edges(piece, occ_edges, tol, area_tol)
             for rp in rem_pieces:
                 next_unc.append(rp)
                 next_boxes.append(_poly2d_bbox(rp))
@@ -562,7 +651,7 @@ def _covered_area_in_convex_tri(
 
 
 class _Grid2D:
-    """Exact broad-phase uniform 2D spatial index over AABBs (conservative superset, zero misses)."""
+    """Exact broad-phase uniform 2D CSR spatial index over AABBs (vectorized NumPy build, optional zmax-DESC sort)."""
 
     def __init__(
         self,
@@ -571,20 +660,38 @@ class _Grid2D:
         by0: np.ndarray,
         by1: np.ndarray,
         domain: Optional[Tuple[float, float, float, float]] = None,
+        sort_zmax: Optional[np.ndarray] = None,
     ):
         k = len(bx0)
         self.k = k
+        self.large_arr = np.empty(0, dtype=np.int64)
         self.large: List[int] = []
-        self.cells: List[List[int]] = []
+        self.cell_offsets = np.zeros(2, dtype=np.int64)
+        self.cell_items = np.empty(0, dtype=np.int64)
+        self.cell_zmax = np.full(1, -np.inf, dtype=np.float64)
+        self.sort_zmax = sort_zmax
         self.nx = 1
         self.ny = 1
         self.gx0 = 0.0
         self.gy0 = 0.0
         self.inv_cx = 0.0
         self.inv_cy = 0.0
+        self._cell_offsets_list: Optional[List[int]] = None
+        self._cell_items_list: Optional[List[int]] = None
+        self._cell_zmax_list: Optional[List[float]] = None
+        self._stamp: Optional[np.ndarray] = None
+        self._epoch: int = 0
         if k == 0:
-            self.cells = [[]]
             return
+        if not (
+            np.all(np.isfinite(bx0))
+            and np.all(np.isfinite(bx1))
+            and np.all(np.isfinite(by0))
+            and np.all(np.isfinite(by1))
+        ):
+            raise InsertionError("lưới 2D: tọa độ hộp bao không hữu hạn")
+        if sort_zmax is not None and not np.all(np.isfinite(sort_zmax)):
+            raise InsertionError("lưới 2D: sort_zmax không hữu hạn")
         if domain is None:
             gx0, gx1 = float(bx0.min()), float(bx1.max())
             gy0, gy1 = float(by0.min()), float(by1.max())
@@ -592,50 +699,107 @@ class _Grid2D:
             gx0, gx1, gy0, gy1 = domain
         span_x = max(gx1 - gx0, 1e-9)
         span_y = max(gy1 - gy0, 1e-9)
-        pad = 1e-9 * max(span_x, span_y, 1.0)
+        pad = 1e-9 * max(span_x, span_y, abs(gx0), abs(gx1), abs(gy0), abs(gy1), 1.0)
         gx0 -= pad
         gx1 += pad
         gy0 -= pad
         gy1 += pad
         span_x = gx1 - gx0
         span_y = gy1 - gy0
-        target_cells = max(16, min(16384, k))
+        if not (
+            math.isfinite(gx0)
+            and math.isfinite(gx1)
+            and math.isfinite(gy0)
+            and math.isfinite(gy1)
+            and math.isfinite(span_x)
+            and math.isfinite(span_y)
+            and span_x > 0.0
+            and span_y > 0.0
+        ):
+            raise InsertionError("lưới 2D: miền lưới không hữu hạn")
+        target_cells = max(16, min(65536, k))
         aspect = span_x / span_y if span_y > 0.0 else 1.0
-        nx = max(1, min(128, int(round(math.sqrt(target_cells * max(0.05, min(20.0, aspect)))))))
-        ny = max(1, min(128, int(round(target_cells / nx))))
+        nx = max(1, min(256, int(round(math.sqrt(target_cells * max(0.05, min(20.0, aspect)))))))
+        ny = max(1, min(256, int(round(target_cells / nx))))
         self.nx = nx
         self.ny = ny
         self.gx0 = gx0
         self.gy0 = gy0
         self.inv_cx = nx / span_x
         self.inv_cy = ny / span_y
-        cells: List[List[int]] = [[] for _ in range(nx * ny)]
+        n_cells = nx * ny
 
-        ix0 = np.clip(np.floor((bx0 - gx0) * self.inv_cx).astype(np.int64), 0, nx - 1)
-        ix1 = np.clip(np.floor((bx1 - gx0) * self.inv_cx).astype(np.int64), 0, nx - 1)
-        iy0 = np.clip(np.floor((by0 - gy0) * self.inv_cy).astype(np.int64), 0, ny - 1)
-        iy1 = np.clip(np.floor((by1 - gy0) * self.inv_cy).astype(np.int64), 0, ny - 1)
+        ix0 = np.clip(np.floor((bx0 - gx0) * self.inv_cx), 0.0, float(nx - 1)).astype(np.int64)
+        ix1 = np.clip(np.floor((bx1 - gx0) * self.inv_cx), 0.0, float(nx - 1)).astype(np.int64)
+        iy0 = np.clip(np.floor((by0 - gy0) * self.inv_cy), 0.0, float(ny - 1)).astype(np.int64)
+        iy1 = np.clip(np.floor((by1 - gy0) * self.inv_cy), 0.0, float(ny - 1)).astype(np.int64)
         counts = (ix1 - ix0 + 1) * (iy1 - iy0 + 1)
 
-        large_idx = np.nonzero(counts > 64)[0]
-        self.large = large_idx.tolist()
+        large_arr = np.nonzero(counts > 64)[0]
+        if large_arr.size and sort_zmax is not None:
+            large_arr = large_arr[np.argsort(-sort_zmax[large_arr])]
+        self.large_arr = large_arr
+        self.large = large_arr.tolist()
+
+        cid_parts: List[np.ndarray] = []
+        tid_parts: List[np.ndarray] = []
         single_idx = np.nonzero(counts == 1)[0]
         if single_idx.size:
-            cids = (ix0[single_idx] + iy0[single_idx] * nx).tolist()
-            for idx_val, cid in zip(single_idx.tolist(), cids):
-                cells[cid].append(idx_val)
+            cid_parts.append(iy0[single_idx] * nx + ix0[single_idx])
+            tid_parts.append(single_idx)
+
         multi_idx = np.nonzero((counts > 1) & (counts <= 64))[0]
         if multi_idx.size:
-            ix0_l = ix0[multi_idx].tolist()
-            ix1_l = ix1[multi_idx].tolist()
-            iy0_l = iy0[multi_idx].tolist()
-            iy1_l = iy1[multi_idx].tolist()
-            for idx_val, x0, x1, y0, y1 in zip(multi_idx.tolist(), ix0_l, ix1_l, iy0_l, iy1_l):
-                for cy in range(y0, y1 + 1):
-                    row_off = cy * nx
-                    for cx in range(x0, x1 + 1):
-                        cells[row_off + cx].append(idx_val)
-        self.cells = cells
+            ix0_m = ix0[multi_idx]
+            w_m = ix1[multi_idx] - ix0_m + 1
+            iy0_m = iy0[multi_idx]
+            h_m = iy1[multi_idx] - iy0_m + 1
+            row_total = int(h_m.sum())
+            row_starts = np.cumsum(h_m) - h_m
+            row_rep_tri = np.repeat(np.arange(len(multi_idx), dtype=np.int64), h_m)
+            cy_rows = iy0_m[row_rep_tri] + (np.arange(row_total, dtype=np.int64) - np.repeat(row_starts, h_m))
+            w_rows = w_m[row_rep_tri]
+            ix0_rows = ix0_m[row_rep_tri]
+            tri_rows = multi_idx[row_rep_tri]
+            pair_total = int(w_rows.sum())
+            col_starts = np.cumsum(w_rows) - w_rows
+            p_rep_row = np.repeat(np.arange(row_total, dtype=np.int64), w_rows)
+            cx_all = ix0_rows[p_rep_row] + (np.arange(pair_total, dtype=np.int64) - np.repeat(col_starts, w_rows))
+            cid_parts.append(cy_rows[p_rep_row] * nx + cx_all)
+            tid_parts.append(tri_rows[p_rep_row])
+
+        if cid_parts:
+            all_cids = cid_parts[0] if len(cid_parts) == 1 else np.concatenate(cid_parts)
+            all_tids = tid_parts[0] if len(tid_parts) == 1 else np.concatenate(tid_parts)
+            if sort_zmax is not None:
+                order = np.lexsort((-sort_zmax[all_tids], all_cids))
+            else:
+                order = np.argsort(all_cids, kind="mergesort")
+            sorted_cids = all_cids[order]
+            sorted_tids = all_tids[order]
+            cell_counts = np.bincount(sorted_cids, minlength=n_cells)
+            cell_offsets = np.empty(n_cells + 1, dtype=np.int64)
+            cell_offsets[0] = 0
+            np.cumsum(cell_counts, out=cell_offsets[1:])
+            cell_zmax = np.full(n_cells, -np.inf, dtype=np.float64)
+            if sort_zmax is not None:
+                non_empty = np.nonzero(cell_counts > 0)[0]
+                if non_empty.size:
+                    cell_zmax[non_empty] = sort_zmax[sorted_tids[cell_offsets[non_empty]]]
+            self.cell_offsets = cell_offsets
+            self.cell_items = sorted_tids
+            self.cell_zmax = cell_zmax
+        else:
+            self.cell_offsets = np.zeros(n_cells + 1, dtype=np.int64)
+            self.cell_items = np.empty(0, dtype=np.int64)
+            self.cell_zmax = np.full(n_cells, -np.inf, dtype=np.float64)
+
+    def _ensure_py_lists(self) -> Tuple[List[int], List[int], List[float]]:
+        if self._cell_offsets_list is None:
+            self._cell_offsets_list = self.cell_offsets.tolist()
+            self._cell_items_list = self.cell_items.tolist()
+            self._cell_zmax_list = self.cell_zmax.tolist()
+        return self._cell_offsets_list, self._cell_items_list, self._cell_zmax_list  # type: ignore[return-value]
 
     def query_box(self, x0: float, x1: float, y0: float, y1: float) -> List[int]:
         if self.k == 0:
@@ -655,93 +819,261 @@ class _Grid2D:
             iy0 = 0
         if iy1 >= ny:
             iy1 = ny - 1
+        offsets, items, _ = self._ensure_py_lists()
         if ix0 == ix1 and iy0 == iy1:
-            cell = self.cells[iy0 * nx + ix0]
+            cid = iy0 * nx + ix0
+            s = offsets[cid]
+            e = offsets[cid + 1]
             if not self.large:
-                return cell
-            if not cell:
+                return items[s:e]
+            if s == e:
                 return self.large
-            return cell + self.large
-        seen: set = set()
+            return items[s:e] + self.large
+        if self._stamp is None:
+            self._stamp = np.zeros(self.k, dtype=np.int32)
+        self._epoch += 1
+        if self._epoch >= 2_000_000_000:
+            self._stamp.fill(0)
+            self._epoch = 1
+        ep = self._epoch
+        stamp = self._stamp
         out: List[int] = []
         for cy in range(iy0, iy1 + 1):
             row_off = cy * nx
             for cx in range(ix0, ix1 + 1):
-                for idx_val in self.cells[row_off + cx]:
-                    if idx_val not in seen:
-                        seen.add(idx_val)
+                cid = row_off + cx
+                for idx_val in items[offsets[cid]:offsets[cid + 1]]:
+                    if stamp[idx_val] != ep:
+                        stamp[idx_val] = ep
                         out.append(idx_val)
         for idx_val in self.large:
-            if idx_val not in seen:
-                seen.add(idx_val)
+            if stamp[idx_val] != ep:
+                stamp[idx_val] = ep
                 out.append(idx_val)
         return out
+
+    def query_box_above_z(
+        self,
+        x0: float,
+        x1: float,
+        y0: float,
+        y1: float,
+        z_thr: float,
+        zmax_list: List[float],
+    ) -> List[int]:
+        """Exact broad-phase query keeping only items with zmax > z_thr (requires sort_zmax)."""
+        if self.k == 0:
+            return []
+        nx, ny = self.nx, self.ny
+        ix0 = int(math.floor((x0 - self.gx0) * self.inv_cx))
+        ix1 = int(math.floor((x1 - self.gx0) * self.inv_cx))
+        iy0 = int(math.floor((y0 - self.gy0) * self.inv_cy))
+        iy1 = int(math.floor((y1 - self.gy0) * self.inv_cy))
+        if ix1 < 0 or ix0 >= nx or iy1 < 0 or iy0 >= ny:
+            if not self.large:
+                return []
+            out_l: List[int] = []
+            for idx_val in self.large:
+                if zmax_list[idx_val] <= z_thr:
+                    break
+                out_l.append(idx_val)
+            return out_l
+        if ix0 < 0:
+            ix0 = 0
+        if ix1 >= nx:
+            ix1 = nx - 1
+        if iy0 < 0:
+            iy0 = 0
+        if iy1 >= ny:
+            iy1 = ny - 1
+        offsets, items, cell_zmax = self._ensure_py_lists()
+        if ix0 == ix1 and iy0 == iy1:
+            cid = iy0 * nx + ix0
+            if cell_zmax[cid] <= z_thr and not self.large:
+                return []
+            out_s: List[int] = []
+            if cell_zmax[cid] > z_thr:
+                for idx_val in items[offsets[cid]:offsets[cid + 1]]:
+                    if zmax_list[idx_val] <= z_thr:
+                        break
+                    out_s.append(idx_val)
+            for idx_val in self.large:
+                if zmax_list[idx_val] <= z_thr:
+                    break
+                out_s.append(idx_val)
+            return out_s
+        if self._stamp is None:
+            self._stamp = np.zeros(self.k, dtype=np.int32)
+        self._epoch += 1
+        if self._epoch >= 2_000_000_000:
+            self._stamp.fill(0)
+            self._epoch = 1
+        ep = self._epoch
+        stamp = self._stamp
+        out: List[int] = []
+        for cy in range(iy0, iy1 + 1):
+            row_off = cy * nx
+            for cx in range(ix0, ix1 + 1):
+                cid = row_off + cx
+                if cell_zmax[cid] <= z_thr:
+                    continue
+                for idx_val in items[offsets[cid]:offsets[cid + 1]]:
+                    if zmax_list[idx_val] <= z_thr:
+                        break
+                    if stamp[idx_val] != ep:
+                        stamp[idx_val] = ep
+                        out.append(idx_val)
+        for idx_val in self.large:
+            if zmax_list[idx_val] <= z_thr:
+                break
+            if stamp[idx_val] != ep:
+                stamp[idx_val] = ep
+                out.append(idx_val)
+        return out
+
+
+class _MeshShadowPrecomp:
+    """Direction-independent mesh geometry reused across candidate insertion axes."""
+
+    def __init__(self, V: np.ndarray, F: np.ndarray):
+        self.V = V
+        self.F = F
+        origin = _two_pass_mean(V)
+        self.origin = origin
+        Vc = V - origin
+        self.Vc = Vc
+        a, b, c = Vc[F[:, 0]], Vc[F[:, 1]], Vc[F[:, 2]]
+        ab = b - a
+        ac = c - a
+        bc = c - b
+        cr = np.cross(ab, ac)
+        twice_area = np.linalg.norm(cr, axis=1)
+        e0 = np.linalg.norm(ab, axis=1)
+        e1 = np.linalg.norm(ac, axis=1)
+        e2 = np.linalg.norm(bc, axis=1)
+        max_edge = np.maximum(np.maximum(e0, e1), e2)
+        non_degen = (twice_area > 0.0) & (twice_area > 1e-14 * max_edge * max_edge)
+        fn = np.zeros_like(cr)
+        fn[non_degen] = cr[non_degen] / twice_area[non_degen, None]
+        self.cr = cr
+        self.area = 0.5 * twice_area
+        self.fn = fn
+        self.non_degen = non_degen
+        self.v_abs_max = float(np.abs(V).max())
 
 
 class _ShadowMesh2D:
     """2D projected occluder triangle acceleration structure (SO(2)/SE(3)-invariant exact queries)."""
 
-    def __init__(self, V: np.ndarray, F: np.ndarray, r: np.ndarray, eps: float):
+    def __init__(
+        self,
+        V: np.ndarray,
+        F: np.ndarray,
+        r: np.ndarray,
+        eps: float,
+        *,
+        precomp: Optional[_MeshShadowPrecomp] = None,
+        roi_points: Optional[Tuple[np.ndarray, float]] = None,
+        roi_uvz: Optional[Tuple[float, float, float, float, float]] = None,
+        _proj_cache: Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, float, float]] = None,
+    ):
         self.r = r
         self.eps = eps
-        self.origin = _two_pass_mean(V)
+        if precomp is None:
+            precomp = _MeshShadowPrecomp(V, F)
+        self.origin = precomp.origin
         self.u, self.v = _frame(r)
-        Vc = V - self.origin
+        Vc = precomp.Vc
         self.Vc = Vc
         self.F = F
-        vu = Vc @ self.u
-        vv = Vc @ self.v
-        vz = Vc @ r
+        fn = precomp.fn
+        non_degen = precomp.non_degen
+        if _proj_cache is not None:
+            vu, vv, vz, self.u, self.v, self.scale, self.tol_z = _proj_cache
+            self.vu = vu
+            self.vv = vv
+            self.vz = vz
+        else:
+            vu = Vc @ self.u
+            vv = Vc @ self.v
+            vz = Vc @ r
+            self.vu = vu
+            self.vv = vv
+            self.vz = vz
+            self.scale = float(max(np.ptp(vu), np.ptp(vv), np.ptp(vz), 1e-12))
+            v_abs_max = precomp.v_abs_max
+            f64_eps = float(np.finfo(np.float64).eps)
+            z_fp_tol = max(1e-12 * max(self.scale, eps, 1.0), 128.0 * f64_eps * max(v_abs_max, self.scale, 1.0))
+            self.tol_z = min(z_fp_tol, 1e-3 * eps) if eps > 0.0 else z_fp_tol
 
-        a, b, c = Vc[F[:, 0]], Vc[F[:, 1]], Vc[F[:, 2]]
-        cr = np.cross(b - a, c - a)
-        twice_area = np.linalg.norm(cr, axis=1)
-        e0 = np.linalg.norm(b - a, axis=1)
-        e1 = np.linalg.norm(c - a, axis=1)
-        e2 = np.linalg.norm(c - b, axis=1)
-        max_edge = np.maximum(np.maximum(e0, e1), e2)
-        non_degen = (twice_area > 0.0) & (twice_area > 1e-14 * max_edge * max_edge)
-        fn = np.zeros_like(cr)
-        fn[non_degen] = cr[non_degen] / twice_area[non_degen, None]
         fn_r = fn @ r
-        self.area = 0.5 * twice_area
+        self.area = precomp.area
         self.fn = fn
         self.fn_r = fn_r
         self.non_degen = non_degen
         self.non_vert = non_degen & (np.abs(fn_r) > _VERTICAL_SIN_TOL)
-        self.scale = float(max(np.ptp(vu), np.ptp(vv), np.ptp(vz), 1e-12))
-        v_abs_max = float(np.abs(V).max())
-        f64_eps = float(np.finfo(np.float64).eps)
-        z_fp_tol = max(1e-12 * max(self.scale, eps, 1.0), 128.0 * f64_eps * max(v_abs_max, self.scale, 1.0))
-        self.tol_z = min(z_fp_tol, 1e-3 * eps) if eps > 0.0 else z_fp_tol
-
-        self.all_tu = vu[F]
-        self.all_tv = vv[F]
-        self.all_tz = vz[F]
 
         occ_fids = np.nonzero(self.non_vert)[0]
-        self.occ_fids = occ_fids
-        self.K = len(occ_fids)
-        if self.K == 0:
-            self.tu = np.empty((0, 3), dtype=np.float64)
-            self.tv = np.empty((0, 3), dtype=np.float64)
-            self.tz = np.empty((0, 3), dtype=np.float64)
-            self.bu0 = np.empty(0, dtype=np.float64)
-            self.bu1 = np.empty(0, dtype=np.float64)
-            self.bv0 = np.empty(0, dtype=np.float64)
-            self.bv1 = np.empty(0, dtype=np.float64)
-            self.zmin = np.empty(0, dtype=np.float64)
-            self.zmax = np.empty(0, dtype=np.float64)
-            self.pa = np.empty(0, dtype=np.float64)
-            self.pb = np.empty(0, dtype=np.float64)
-            self.pc = np.empty(0, dtype=np.float64)
-            self.occ_up = np.empty(0, dtype=bool)
-            self.grid = _Grid2D(self.bu0, self.bu1, self.bv0, self.bv1)
+        if occ_fids.size == 0:
+            self._init_empty()
             return
 
-        tu = self.all_tu[occ_fids].copy()
-        tv = self.all_tv[occ_fids].copy()
-        tz = self.all_tz[occ_fids].copy()
+        F_o = F[occ_fids]
+        tu = vu[F_o]
+        tv = vv[F_o]
+        tz = vz[F_o]
+        bu0 = tu.min(axis=1)
+        bu1 = tu.max(axis=1)
+        bv0 = tv.min(axis=1)
+        bv1 = tv.max(axis=1)
+        zmax = tz.max(axis=1)
+
+        # Exact conservative ROI cull before CCW orientation, plane fitting, and CSR grid construction.
+        if roi_points is not None:
+            pts_roi, extra_xy = roi_points
+            if len(pts_roi) == 0:
+                self._init_empty()
+                return
+            Pc_r = pts_roi - self.origin
+            ru = Pc_r @ self.u
+            rv = Pc_r @ self.v
+            rz = Pc_r @ r
+            pad = eps + 1e-11 * max(self.scale, eps, 1.0) + extra_xy
+            z_slack = 1e-9 * max(self.scale, extra_xy, 1.0) if extra_xy > 0.0 else 0.0
+            roi_uvz = (
+                float(ru.min()) - pad,
+                float(ru.max()) + pad,
+                float(rv.min()) - pad,
+                float(rv.max()) + pad,
+                float(rz.min()) + eps + self.tol_z - z_slack,
+            )
+
+        if roi_uvz is not None:
+            ru0, ru1, rv0, rv1, rz_floor = roi_uvz
+            keep = (
+                (zmax > rz_floor)
+                & (bu1 >= ru0)
+                & (bu0 <= ru1)
+                & (bv1 >= rv0)
+                & (bv0 <= rv1)
+            )
+            if not np.any(keep):
+                self._init_empty()
+                return
+            if not np.all(keep):
+                occ_fids = occ_fids[keep]
+                tu = tu[keep].copy()
+                tv = tv[keep].copy()
+                tz = tz[keep].copy()
+                bu0 = bu0[keep]
+                bu1 = bu1[keep]
+                bv0 = bv0[keep]
+                bv1 = bv1[keep]
+                zmax = zmax[keep]
+
+        self.occ_fids = occ_fids
+        self.K = len(occ_fids)
+
         du1 = tu[:, 1] - tu[:, 0]
         dv1 = tv[:, 1] - tv[:, 0]
         du2 = tu[:, 2] - tu[:, 0]
@@ -768,17 +1100,103 @@ class _ShadowMesh2D:
         self.tu = tu
         self.tv = tv
         self.tz = tz
-        self.bu0 = tu.min(axis=1)
-        self.bu1 = tu.max(axis=1)
-        self.bv0 = tv.min(axis=1)
-        self.bv1 = tv.max(axis=1)
+        self.bu0 = bu0
+        self.bu1 = bu1
+        self.bv0 = bv0
+        self.bv1 = bv1
         self.zmin = tz.min(axis=1)
-        self.zmax = tz.max(axis=1)
+        self.zmax = zmax
         self.pa = pa
         self.pb = pb
         self.pc = pc
         self.occ_up = fn_r[occ_fids] > 0.0
+        self.grid = _Grid2D(bu0, bu1, bv0, bv1, sort_zmax=zmax)
+        self._py_cache: Optional[tuple] = None
+
+    def _init_empty(self) -> None:
+        self.occ_fids = np.empty(0, dtype=np.int64)
+        self.K = 0
+        self.tu = np.empty((0, 3), dtype=np.float64)
+        self.tv = np.empty((0, 3), dtype=np.float64)
+        self.tz = np.empty((0, 3), dtype=np.float64)
+        self.bu0 = np.empty(0, dtype=np.float64)
+        self.bu1 = np.empty(0, dtype=np.float64)
+        self.bv0 = np.empty(0, dtype=np.float64)
+        self.bv1 = np.empty(0, dtype=np.float64)
+        self.zmin = np.empty(0, dtype=np.float64)
+        self.zmax = np.empty(0, dtype=np.float64)
+        self.pa = np.empty(0, dtype=np.float64)
+        self.pb = np.empty(0, dtype=np.float64)
+        self.pc = np.empty(0, dtype=np.float64)
+        self.occ_up = np.empty(0, dtype=bool)
         self.grid = _Grid2D(self.bu0, self.bu1, self.bv0, self.bv1)
+        self._py_cache = None
+
+    def _ensure_py_cache(self) -> tuple:
+        if self._py_cache is None:
+            self._py_cache = (
+                self.tu.tolist(),
+                self.tv.tolist(),
+                self.tz.tolist(),
+                self.bu0.tolist(),
+                self.bu1.tolist(),
+                self.bv0.tolist(),
+                self.bv1.tolist(),
+                self.zmax.tolist(),
+                self.pa.tolist(),
+                self.pb.tolist(),
+                self.pc.tolist(),
+                self.occ_up.tolist(),
+                self.occ_fids.tolist(),
+            )
+        return self._py_cache
+
+    def _check_point_pairs(
+        self,
+        pi: np.ndarray,
+        pj: np.ndarray,
+        pu: np.ndarray,
+        pv: np.ndarray,
+        z_thr: np.ndarray,
+        tol_box: float,
+        out: np.ndarray,
+    ) -> None:
+        if pi.size == 0:
+            return
+        zt = z_thr[pi]
+        keep = self.zmax[pj] > zt
+        if not np.any(keep):
+            return
+        pi, pj, zt = pi[keep], pj[keep], zt[keep]
+        x = pu[pi]
+        y = pv[pi]
+        keep = (
+            (x >= self.bu0[pj] - tol_box)
+            & (x <= self.bu1[pj] + tol_box)
+            & (y >= self.bv0[pj] - tol_box)
+            & (y <= self.bv1[pj] + tol_box)
+        )
+        if not np.any(keep):
+            return
+        pi, pj, x, y, zt = pi[keep], pj[keep], x[keep], y[keep], zt[keep]
+        tu_j = self.tu[pj]
+        tv_j = self.tv[pj]
+        u0, u1, u2 = tu_j[:, 0], tu_j[:, 1], tu_j[:, 2]
+        v0, v1, v2 = tv_j[:, 0], tv_j[:, 1], tv_j[:, 2]
+        e0u, e0v = u1 - u0, v1 - v0
+        e2u, e2v = u2 - u0, v2 - v0
+        area2 = e0u * e2v - e0v * e2u
+        ctol = 1e-12 * area2
+        c0 = e0u * (y - v0) - e0v * (x - u0)
+        c1 = (u2 - u1) * (y - v1) - (v2 - v1) * (x - u1)
+        c2 = (u0 - u2) * (y - v2) - (v0 - v2) * (x - u2)
+        inside = (c0 >= -ctol) & (c1 >= -ctol) & (c2 >= -ctol)
+        if not np.any(inside):
+            return
+        pi, pj, x, y, zt = pi[inside], pj[inside], x[inside], y[inside], zt[inside]
+        hit = (self.pa[pj] * x + self.pb[pj] * y + self.pc[pj]) > zt
+        if np.any(hit):
+            out[pi[hit]] = True
 
     def point_hit(self, P: np.ndarray) -> np.ndarray:
         """True where ray from P along +r hits any non-vertical triangle at z > pz + eps."""
@@ -787,45 +1205,121 @@ class _ShadowMesh2D:
         if n == 0 or self.K == 0:
             return out
         Pc = P - self.origin
-        pu = (Pc @ self.u).tolist()
-        pv = (Pc @ self.v).tolist()
-        pz = (Pc @ self.r).tolist()
+        pu = Pc @ self.u
+        pv = Pc @ self.v
+        pz = Pc @ self.r
+        if not (np.all(np.isfinite(pu)) and np.all(np.isfinite(pv)) and np.all(np.isfinite(pz))):
+            raise InsertionError("điểm truy vấn tia chứa NaN hoặc Inf")
         eps = self.eps
         tol_z = self.tol_z
         tol_box = 1e-12 * max(self.scale, 1.0)
-        tu, tv = self.tu, self.tv
-        bu0, bu1, bv0, bv1 = self.bu0, self.bu1, self.bv0, self.bv1
-        zmax = self.zmax
-        pa, pb, pc = self.pa, self.pb, self.pc
-        query_box = self.grid.query_box
+        z_thr = pz + eps + tol_z
 
-        for i in range(n):
-            x = pu[i]
-            y = pv[i]
-            z_thr = pz[i] + eps + tol_z
-            cands = query_box(x - tol_box, x + tol_box, y - tol_box, y + tol_box)
-            for j in cands:
-                if zmax[j] <= z_thr:
-                    continue
-                if x < bu0[j] - tol_box or x > bu1[j] + tol_box or y < bv0[j] - tol_box or y > bv1[j] + tol_box:
-                    continue
-                u0 = float(tu[j, 0])
-                v0 = float(tv[j, 0])
-                u1 = float(tu[j, 1])
-                v1 = float(tv[j, 1])
-                u2 = float(tu[j, 2])
-                v2 = float(tv[j, 2])
-                # CCW triangle edge tests normalized by edge scale via cross product tolerance
-                c0 = (u1 - u0) * (y - v0) - (v1 - v0) * (x - u0)
-                c1 = (u2 - u1) * (y - v1) - (v2 - v1) * (x - u1)
-                c2 = (u0 - u2) * (y - v2) - (v0 - v2) * (x - u2)
-                area2 = (u1 - u0) * (v2 - v0) - (v1 - v0) * (u2 - u0)
-                ctol = 1e-12 * area2
-                if c0 >= -ctol and c1 >= -ctol and c2 >= -ctol:
-                    z_val = float(pa[j]) * x + float(pb[j]) * y + float(pc[j])
-                    if z_val > z_thr:
-                        out[i] = True
+        g = self.grid
+        nx, ny = g.nx, g.ny
+        gx0, gy0, inv_cx, inv_cy = g.gx0, g.gy0, g.inv_cx, g.inv_cy
+        fx0 = np.floor((pu - tol_box - gx0) * inv_cx)
+        fx1 = np.floor((pu + tol_box - gx0) * inv_cx)
+        fy0 = np.floor((pv - tol_box - gy0) * inv_cy)
+        fy1 = np.floor((pv + tol_box - gy0) * inv_cy)
+        in_grid = (fx1 >= 0.0) & (fx0 < float(nx)) & (fy1 >= 0.0) & (fy0 < float(ny))
+        ix0 = np.clip(fx0, 0.0, float(nx - 1)).astype(np.int64)
+        ix1 = np.clip(fx1, 0.0, float(nx - 1)).astype(np.int64)
+        iy0 = np.clip(fy0, 0.0, float(ny - 1)).astype(np.int64)
+        iy1 = np.clip(fy1, 0.0, float(ny - 1)).astype(np.int64)
+
+        # Fast vectorized single-cell path (covers ~99.9%+ of queries)
+        single = in_grid & (ix0 == ix1) & (iy0 == iy1)
+        if np.any(single):
+            s_idx = np.nonzero(single)[0]
+            s_cid = iy0[s_idx] * nx + ix0[s_idx]
+            active = g.cell_zmax[s_cid] > z_thr[s_idx]
+            if np.any(active):
+                s_idx = s_idx[active]
+                s_cid = s_cid[active]
+                starts = g.cell_offsets[s_cid]
+                lens = g.cell_offsets[s_cid + 1] - starts
+                chunk_max_pairs = 1_500_000
+                cur_pos = 0
+                ns = len(s_idx)
+                while cur_pos < ns:
+                    acc = 0
+                    end_pos = cur_pos
+                    while end_pos < ns and (acc == 0 or acc + int(lens[end_pos]) <= chunk_max_pairs):
+                        acc += int(lens[end_pos])
+                        end_pos += 1
+                    sub_pi = s_idx[cur_pos:end_pos]
+                    sub_st = starts[cur_pos:end_pos]
+                    sub_ln = lens[cur_pos:end_pos]
+                    if acc > 0:
+                        base_off = np.cumsum(sub_ln) - sub_ln
+                        rep_pos = np.repeat(np.arange(len(sub_pi), dtype=np.int64), sub_ln)
+                        item_pos = sub_st[rep_pos] + (np.arange(acc, dtype=np.int64) - np.repeat(base_off, sub_ln))
+                        self._check_point_pairs(sub_pi[rep_pos], g.cell_items[item_pos], pu, pv, z_thr, tol_box, out)
+                    cur_pos = end_pos
+
+        # Vectorized large-triangle check for remaining unhit points
+        if g.large_arr.size:
+            rem = np.nonzero(~out)[0]
+            if rem.size:
+                lg = g.large_arr
+                lg_zmax0 = float(self.zmax[lg[0]])
+                rem = rem[z_thr[rem] < lg_zmax0]
+                if rem.size:
+                    step = max(1, 1_000_000 // len(lg))
+                    for s0 in range(0, len(rem), step):
+                        sub = rem[s0:s0 + step]
+                        sub = sub[~out[sub]]
+                        if sub.size:
+                            pi_l = np.repeat(sub, len(lg))
+                            pj_l = np.tile(lg, len(sub))
+                            self._check_point_pairs(pi_l, pj_l, pu, pv, z_thr, tol_box, out)
+
+        # Rare multi-cell boundary points (within tol_box of a cell boundary)
+        multi = np.nonzero(in_grid & (~single) & (~out))[0]
+        if multi.size:
+            tu_l, tv_l, _tz_l, bu0_l, bu1_l, bv0_l, bv1_l, zmax_l, pa_l, pb_l, pc_l, _, _ = self._ensure_py_cache()
+            offsets, items, cell_zmax = g._ensure_py_lists()
+            pu_l = pu.tolist()
+            pv_l = pv.tolist()
+            zt_l = z_thr.tolist()
+            ix0_l = ix0[multi].tolist()
+            ix1_l = ix1[multi].tolist()
+            iy0_l = iy0[multi].tolist()
+            iy1_l = iy1[multi].tolist()
+            for i_val, x0c, x1c, y0c, y1c in zip(multi.tolist(), ix0_l, ix1_l, iy0_l, iy1_l):
+                x = pu_l[i_val]
+                y = pv_l[i_val]
+                zt = zt_l[i_val]
+                hit_i = False
+                for cy in range(y0c, y1c + 1):
+                    row_off = cy * nx
+                    for cx in range(x0c, x1c + 1):
+                        cid = row_off + cx
+                        if cell_zmax[cid] <= zt:
+                            continue
+                        for j in items[offsets[cid]:offsets[cid + 1]]:
+                            if zmax_l[j] <= zt:
+                                break
+                            if x < bu0_l[j] - tol_box or x > bu1_l[j] + tol_box or y < bv0_l[j] - tol_box or y > bv1_l[j] + tol_box:
+                                continue
+                            u0, u1, u2 = tu_l[j]
+                            v0, v1, v2 = tv_l[j]
+                            c0 = (u1 - u0) * (y - v0) - (v1 - v0) * (x - u0)
+                            c1 = (u2 - u1) * (y - v1) - (v2 - v1) * (x - u1)
+                            c2 = (u0 - u2) * (y - v2) - (v0 - v2) * (x - u2)
+                            area2 = (u1 - u0) * (v2 - v0) - (v1 - v0) * (u2 - u0)
+                            ctol = 1e-12 * area2
+                            if c0 >= -ctol and c1 >= -ctol and c2 >= -ctol:
+                                if pa_l[j] * x + pb_l[j] * y + pc_l[j] > zt:
+                                    hit_i = True
+                                    break
+                        if hit_i:
+                            break
+                    if hit_i:
                         break
+                if hit_i:
+                    out[i_val] = True
         return out
 
     def disk_covered(self, P: np.ndarray) -> np.ndarray:
@@ -846,22 +1340,23 @@ class _ShadowMesh2D:
         eff_r2 = eff_r * eff_r
         tol_pt = max(1e-12 * max(self.scale, 1.0), 1e-11 * eps)
         pad = eps + 1e-11 * max(self.scale, eps, 1.0)
-        tu, tv, tz = self.tu, self.tv, self.tz
-        bu0, bu1, bv0, bv1 = self.bu0, self.bu1, self.bv0, self.bv1
-        zmax = self.zmax
-        query_box = self.grid.query_box
+        tu_l, tv_l, tz_l, bu0_l, bu1_l, bv0_l, bv1_l, zmax_l, _, _, _, _, _ = self._ensure_py_cache()
+        query_box_z = self.grid.query_box_above_z
+        edge_tol = max(1e-12 * max(self.scale, 1.0), 1e-11 * eps)
+        min_seg_eps = 1e-11 * eps
 
         for i in range(n):
             px = pu[i]
             py = pv[i]
             z_thr = pz[i] + eps
-            cands = query_box(px - pad, px + pad, py - pad, py + pad)
+            z_req = z_thr + tol_z
+            cands = query_box_z(px - pad, px + pad, py - pad, py + pad, z_req, zmax_l)
             if not cands:
                 continue
 
             # Collect clipped CCW convex shadow polygons S_k = proj(T_j) ∩ {z_j >= pz + eps}
-            # intersecting the disk AABB, with precomputed edge inward unit normals.
-            polys_edges: List[List[Tuple[float, float, float, float, float, float, float]]] = []
+            # intersecting the disk AABB, with precomputed edge inward unit normals and c_dot.
+            polys_data: List[Tuple[float, List[Tuple[float, float, float, float, float, float, float, float]]]] = []
             u_lo = float("inf")
             u_hi = float("-inf")
             v_lo = float("inf")
@@ -870,17 +1365,20 @@ class _ShadowMesh2D:
             single_full = False
 
             for j in cands:
-                if zmax[j] <= z_thr + tol_z:
+                if zmax_l[j] <= z_req:
                     continue
-                if bu1[j] < px - pad or bu0[j] > px + pad or bv1[j] < py - pad or bv0[j] > py + pad:
+                if bu1_l[j] < px - pad or bu0_l[j] > px + pad or bv1_l[j] < py - pad or bv0_l[j] > py + pad:
                     continue
-                d0 = float(tz[j, 0]) - z_thr
-                d1 = float(tz[j, 1]) - z_thr
-                d2 = float(tz[j, 2]) - z_thr
+                tz_j = tz_l[j]
+                d0 = tz_j[0] - z_thr
+                d1 = tz_j[1] - z_thr
+                d2 = tz_j[2] - z_thr
+                tu_j = tu_l[j]
+                tv_j = tv_l[j]
                 poly = _clip_tri_linear_ge_zero(
-                    (float(tu[j, 0]), float(tv[j, 0])),
-                    (float(tu[j, 1]), float(tv[j, 1])),
-                    (float(tu[j, 2]), float(tv[j, 2])),
+                    (tu_j[0], tv_j[0]),
+                    (tu_j[1], tv_j[1]),
+                    (tu_j[2], tv_j[2]),
                     d0,
                     d1,
                     d2,
@@ -892,7 +1390,7 @@ class _ShadowMesh2D:
                 if bx1 < px - pad or bx0 > px + pad or by1 < py - pad or by0 > py + pad:
                     continue
                 m = len(poly)
-                edges_k: List[Tuple[float, float, float, float, float, float, float]] = []
+                edges_k: List[Tuple[float, float, float, float, float, float, float, float]] = []
                 min_inward = float("inf")
                 for k in range(m):
                     ax, ay = poly[k]
@@ -902,19 +1400,19 @@ class _ShadowMesh2D:
                     elen = math.hypot(ex, ey)
                     if elen <= 1e-14:
                         continue
-                    tx = ex / elen
-                    ty = ey / elen
+                    inv_e = 1.0 / elen
+                    tx = ex * inv_e
+                    ty = ey * inv_e
                     # CCW inward unit normal = (-ty, tx)
                     inx = -ty
                     iny = tx
-                    sd = (px - ax) * inx + (py - ay) * iny
+                    c_dot = ax * inx + ay * iny
+                    sd = px * inx + py * iny - c_dot
                     if sd < min_inward:
                         min_inward = sd
-                    edges_k.append((ax, ay, tx, ty, elen, inx, iny))
+                    edges_k.append((ax, ay, tx, ty, elen, inx, iny, c_dot))
                 if len(edges_k) < 3:
                     continue
-                # Quick disk-polygon reject: if center is farther than eps outside any edge half-plane,
-                # the polygon is disjoint from the open disk D(p, eps).
                 if min_inward <= -eff_r:
                     continue
                 if min_inward >= eff_r:
@@ -930,27 +1428,38 @@ class _ShadowMesh2D:
                     v_lo = by0
                 if by1 > v_hi:
                     v_hi = by1
-                polys_edges.append(edges_k)
+                polys_data.append((min_inward, edges_k))
 
             if single_full:
                 out[i] = True
                 continue
-            if (not center_in) or len(polys_edges) < 2:
+            if (not center_in) or len(polys_data) < 2:
                 continue
             if u_lo > px - eff_r or u_hi < px + eff_r or v_lo > py - eff_r or v_hi < py + eff_r:
                 continue
 
+            # Test polygons with largest disk-center clearance first so interior edges early-exit fast.
+            polys_data.sort(key=lambda item: item[0], reverse=True)
+            polys_edges = [item[1] for item in polys_data]
+            # Precompute stripped (cinx, ciny, c_dot) tuples for fast inner clipping.
+            polys_clip = [
+                [(e[5], e[6], e[7]) for e in ek]
+                for ek in polys_edges
+            ]
+
             # Exact multi-polygon disk coverage: D(p, eps) ⊆ ⋃ S_k  <=>  no edge of any S_k has
             # an outward-side sub-interval inside the open disk D(p, eps) left uncovered by other S_k'.
             n_p = len(polys_edges)
+            neg_edge_tol = -edge_tol
             covered_all = True
             for k in range(n_p):
                 edges_k = polys_edges[k]
-                for ax, ay, tx, ty, elen, inx, iny in edges_k:
-                    d_perp = (px - ax) * inx + (py - ay) * iny
-                    if d_perp * d_perp >= eff_r2:
+                for ax, ay, tx, ty, elen, inx, iny, c_dot_k in edges_k:
+                    d_perp = px * inx + py * iny - c_dot_k
+                    dp2 = d_perp * d_perp
+                    if dp2 >= eff_r2:
                         continue
-                    half_chord = math.sqrt(eff_r2 - d_perp * d_perp)
+                    half_chord = math.sqrt(eff_r2 - dp2)
                     sc = (px - ax) * tx + (py - ay) * ty
                     s0 = sc - half_chord
                     if s0 < 0.0:
@@ -958,34 +1467,36 @@ class _ShadowMesh2D:
                     s1 = sc + half_chord
                     if s1 > elen:
                         s1 = elen
-                    if s1 - s0 <= 1e-11 * eps:
+                    seg_len = s1 - s0
+                    if seg_len <= min_seg_eps:
                         continue
-                    # Outward normal of edge k is (-inx, -iny)
                     outx = -inx
                     outy = -iny
-                    edge_tol = max(1e-12 * max(self.scale, 1.0), 1e-11 * eps)
+                    gap_tol = 1e-9 * (eps if eps > seg_len else seg_len)
                     cov_ivs: List[Tuple[float, float]] = []
+                    reach = s0
+                    covered_edge = False
                     for kp in range(n_p):
                         if kp == k:
                             continue
                         u0 = s0
                         u1 = s1
                         valid = True
-                        for cx, cy, _ctx, _cty, _clen, cinx, ciny in polys_edges[kp]:
-                            g0 = (ax - cx) * cinx + (ay - cy) * ciny
+                        for cinx, ciny, c_dot in polys_clip[kp]:
+                            g0 = ax * cinx + ay * ciny - c_dot
                             g1 = tx * cinx + ty * ciny
                             v0 = g0 + u0 * g1
                             v1 = g0 + u1 * g1
-                            if abs(v0) <= edge_tol and abs(v1) <= edge_tol:
+                            if neg_edge_tol <= v0 <= edge_tol and neg_edge_tol <= v1 <= edge_tol:
                                 if outx * cinx + outy * ciny <= 1e-9:
                                     valid = False
                                     break
-                            elif v0 < -edge_tol and v1 < -edge_tol:
+                            elif v0 < neg_edge_tol and v1 < neg_edge_tol:
                                 valid = False
                                 break
-                            elif v0 >= -edge_tol and v1 >= -edge_tol:
+                            elif v0 >= neg_edge_tol and v1 >= neg_edge_tol:
                                 continue
-                            elif abs(g1) <= 1e-30:
+                            elif -1e-30 <= g1 <= 1e-30:
                                 valid = False
                                 break
                             else:
@@ -996,25 +1507,29 @@ class _ShadowMesh2D:
                                 else:
                                     if s_cut < u1:
                                         u1 = s_cut
-                                if u1 - u0 <= 1e-11 * eps:
+                                if u1 - u0 <= min_seg_eps:
                                     valid = False
                                     break
-                        if valid and u1 - u0 > 1e-11 * eps:
-                            cov_ivs.append((u0, u1))
-                    if not cov_ivs:
-                        covered_all = False
-                        break
-                    cov_ivs.sort(key=lambda iv: iv[0])
-                    gap_tol = 1e-9 * max(eps, s1 - s0)
-                    reach = s0
-                    for lo, hi in cov_ivs:
-                        if lo > reach + gap_tol:
+                        if valid and u1 - u0 > min_seg_eps:
+                            if u0 <= reach + gap_tol:
+                                if u1 > reach:
+                                    reach = u1
+                                    if reach >= s1 - gap_tol:
+                                        covered_edge = True
+                                        break
+                            else:
+                                cov_ivs.append((u0, u1))
+                    if not covered_edge:
+                        if cov_ivs:
+                            cov_ivs.sort(key=lambda iv: iv[0])
+                            for lo, hi in cov_ivs:
+                                if lo > reach + gap_tol:
+                                    break
+                                if hi > reach:
+                                    reach = hi
+                        if reach < s1 - gap_tol:
+                            covered_all = False
                             break
-                        if hi > reach:
-                            reach = hi
-                    if reach < s1 - gap_tol:
-                        covered_all = False
-                        break
                 if not covered_all:
                     break
             out[i] = covered_all
@@ -1024,9 +1539,19 @@ class _ShadowMesh2D:
 class _Occluder:
     """Tia từ điểm bất kỳ theo hướng tháo r; kiểm tra che khuất đối xứng xoay (đĩa tròn bán kính eps)."""
 
-    def __init__(self, V: np.ndarray, F: np.ndarray, r: np.ndarray, eps: float, chunk_pairs: int = 6_000_000):
+    def __init__(
+        self,
+        V: np.ndarray,
+        F: np.ndarray,
+        r: np.ndarray,
+        eps: float,
+        chunk_pairs: int = 6_000_000,
+        *,
+        precomp: Optional[_MeshShadowPrecomp] = None,
+        roi_points: Optional[Tuple[np.ndarray, float]] = None,
+    ):
         self.r, self.eps = r, eps
-        self._shadow = _ShadowMesh2D(V, F, r, eps)
+        self._shadow = _ShadowMesh2D(V, F, r, eps, precomp=precomp, roi_points=roi_points)
         self.origin = self._shadow.origin
         self.u, self.v = self._shadow.u, self._shadow.v
         self.chunk_pairs = chunk_pairs
@@ -1104,9 +1629,17 @@ class _VtkLocator:
 class _VtkOccluder:
     """Cùng giao diện :class:`_Occluder` (``occluded(P)``): lọc tia tâm bằng VTK C++ + xác nhận đĩa tròn đối xứng xoay."""
 
-    def __init__(self, vloc: _VtkLocator, r: np.ndarray, eps: float):
+    def __init__(
+        self,
+        vloc: _VtkLocator,
+        r: np.ndarray,
+        eps: float,
+        *,
+        roi_points: Optional[Tuple[np.ndarray, float]] = None,
+    ):
         self.vloc, self.r, self.eps = vloc, r, eps
         self.u, self.v = _frame(r)
+        self._roi_points = roi_points
         self._shadow: Optional[_ShadowMesh2D] = None
 
     def _hit(self, P: np.ndarray) -> np.ndarray:
@@ -1135,17 +1668,29 @@ class _VtkOccluder:
         idx = np.nonzero(res)[0]
         if idx.size:
             if self._shadow is None:
-                self._shadow = _ShadowMesh2D(self.vloc.V, self.vloc.F, self.r, self.eps)
+                self._shadow = _ShadowMesh2D(
+                    self.vloc.V, self.vloc.F, self.r, self.eps, roi_points=self._roi_points
+                )
             res[idx] = self._shadow.disk_covered(P[idx])
         return res
 
 
-def _make_occluder(V: np.ndarray, F: np.ndarray, r: np.ndarray, eps: float, backend: str, vloc=None):
+def _make_occluder(
+    V: np.ndarray,
+    F: np.ndarray,
+    r: np.ndarray,
+    eps: float,
+    backend: str,
+    vloc=None,
+    *,
+    precomp: Optional[_MeshShadowPrecomp] = None,
+    roi_points: Optional[Tuple[np.ndarray, float]] = None,
+):
     """Trả (occluder, tên backend thực dùng). ``vloc`` = ``_VtkLocator`` dùng lại (tùy chọn)."""
     be = _resolve_backend(backend)
     if be == "vtk":
-        return _VtkOccluder(vloc if vloc is not None else _VtkLocator(V, F), r, eps), "vtk"
-    return _Occluder(V, F, r, eps), "numpy"
+        return _VtkOccluder(vloc if vloc is not None else _VtkLocator(V, F), r, eps, roi_points=roi_points), "vtk"
+    return _Occluder(V, F, r, eps, precomp=precomp, roi_points=roi_points), "numpy"
 
 
 # ------------------------------------------------------------------ public
@@ -1169,11 +1714,18 @@ class UndercutMap:
     face_undercut_angle_deg: Optional[np.ndarray] = None  # (nF,) float64 in [0, 90]: góc lẹm từng mặt răng tựa
 
 
-def _vertex_normals(V: np.ndarray, F: np.ndarray) -> np.ndarray:
-    _, _, cr = _face_geom(V, F)
-    n = np.zeros_like(V)
-    for k in range(3):
-        np.add.at(n, F[:, k], cr)
+def _vertex_normals(V: np.ndarray, F: np.ndarray, *, _cr: Optional[np.ndarray] = None) -> np.ndarray:
+    cr = _cr if _cr is not None else _face_geom(V, F)[2]
+    n_v = len(V)
+    f0, f1, f2 = F[:, 0], F[:, 1], F[:, 2]
+    n = np.empty_like(V)
+    for ax in range(3):
+        w = cr[:, ax]
+        n[:, ax] = (
+            np.bincount(f0, weights=w, minlength=n_v)
+            + np.bincount(f1, weights=w, minlength=n_v)
+            + np.bincount(f2, weights=w, minlength=n_v)
+        )
     nn = np.linalg.norm(n, axis=1)
     out = np.full_like(V, np.nan)
     valid = nn > 1e-15
@@ -1231,6 +1783,7 @@ def undercut_map(
             raise InsertionError("depth_limit_mm phải <= depth_cap_mm để không phân loại sót đỉnh vượt cận")
 
     _check_closed_outward(V, F)
+    precomp = _MeshShadowPrecomp(V, F)
     f_mask: Optional[np.ndarray] = None
     v_mask: Optional[np.ndarray] = None
     if region_faces is not None or footprint is not None:
@@ -1240,16 +1793,48 @@ def undercut_map(
         v_mask = np.zeros(len(V), dtype=bool)
         v_mask[F[f_mask]] = True
 
-    occ, used = _make_occluder(V, F, -d, e, backend)
+    need_faces = bool(include_faces or f_mask is not None)
+    sel_f: Optional[np.ndarray] = None
+    cen: Optional[np.ndarray] = None
+    area_f: Optional[np.ndarray] = None
+    cr_f: Optional[np.ndarray] = None
+    if need_faces:
+        area_f = precomp.area
+        cr_f = precomp.cr
+        if not np.all(np.isfinite(area_f)):
+            raise InsertionError("diện tích mặt không hữu hạn")
+        sel_f = np.nonzero(f_mask)[0] if f_mask is not None else np.arange(len(F), dtype=np.int64)
+        if float(area_f[sel_f].sum()) <= 0.0:
+            raise InsertionError("vùng phủ rỗng hoặc diện tích 0 (không tính được góc lẹm mặt)")
+        vc_sel = precomp.Vc
+        cen_sel = (vc_sel[F[sel_f, 0]] + vc_sel[F[sel_f, 1]] + vc_sel[F[sel_f, 2]]) / 3.0 + precomp.origin
+        cen = np.empty((len(F), 3), dtype=np.float64)
+        cen[sel_f] = cen_sel
+
+    v_idx = np.nonzero(v_mask)[0] if v_mask is not None else None
+    roi_points: Optional[Tuple[np.ndarray, float]] = None
+    if v_mask is not None:
+        extra_xy = cap_val if cap_val is not None else 0.0
+        assert v_idx is not None
+        if need_faces and sel_f is not None and cen is not None:
+            pts_list = [V[v_idx]] if v_idx.size else []
+            if sel_f.size:
+                pts_list.append(cen[sel_f])
+            roi_pts = np.vstack(pts_list) if len(pts_list) > 1 else (pts_list[0] if pts_list else np.empty((0, 3), dtype=np.float64))
+        else:
+            roi_pts = V[v_idx]
+        roi_points = (roi_pts, extra_xy)
+
+    occ, used = _make_occluder(V, F, -d, e, backend, precomp=precomp, roi_points=roi_points)
     if v_mask is None:
         under = occ.occluded(V)
     else:
         under = np.zeros(len(V), dtype=bool)
-        v_idx = np.nonzero(v_mask)[0]
+        assert v_idx is not None
         if v_idx.size:
             under[v_idx] = occ.occluded(V[v_idx])
 
-    vn = _vertex_normals(V, F)
+    vn = _vertex_normals(V, F, _cr=precomp.cr)
     nd = np.clip(vn @ d, -1.0, 1.0)
     signed_draft = np.degrees(np.arcsin(-nd))
     raw_angle = np.degrees(np.arcsin(np.maximum(nd, 0.0)))
@@ -1261,7 +1846,7 @@ def undercut_map(
     above_limit: Optional[np.ndarray] = None
     excess_depth: Optional[np.ndarray] = None
     if cap_val is not None and res_val is not None:
-        depth = _depth(V, F, d, occ, under, cap_val, res_val, int(depth_steps))
+        depth = _depth(V, F, d, occ, under, cap_val, res_val, int(depth_steps), _vertex_n=vn)
         if lim is not None:
             above_limit = under & (np.isnan(depth) | (depth > lim))
             excess_depth = np.where(
@@ -1272,18 +1857,13 @@ def undercut_map(
 
     face_under: Optional[np.ndarray] = None
     face_angle: Optional[np.ndarray] = None
-    if include_faces or f_mask is not None:
-        cen, area, cr = _face_geom(V, F)
-        if not np.all(np.isfinite(area)):
-            raise InsertionError("diện tích mặt không hữu hạn")
-        sel_f = np.nonzero(f_mask)[0] if f_mask is not None else np.arange(len(F), dtype=np.int64)
-        if float(area[sel_f].sum()) <= 0.0:
-            raise InsertionError("vùng phủ rỗng hoặc diện tích 0 (không tính được góc lẹm mặt)")
+    if need_faces:
+        assert sel_f is not None and cen is not None and area_f is not None and cr_f is not None
         face_under = np.zeros(len(F), dtype=bool)
         face_under[sel_f] = occ.occluded(cen[sel_f])
-        fn = np.full_like(cr, np.nan)
-        ok_f = area > 1e-15
-        fn[ok_f] = cr[ok_f] / (2.0 * area[ok_f, None])
+        fn = np.full_like(cr_f, np.nan)
+        ok_f = area_f > 1e-15
+        fn[ok_f] = cr_f[ok_f] / (2.0 * area_f[ok_f, None])
         f_nd = np.clip(fn @ d, -1.0, 1.0)
         face_angle = np.where(face_under, np.degrees(np.arcsin(np.maximum(f_nd, 0.0))), 0.0)
 
@@ -1337,10 +1917,10 @@ def undercut_scalar_map(
     )
 
 
-def _depth(V, F, d, occ, under, cap, res, steps) -> np.ndarray:
+def _depth(V, F, d, occ, under, cap, res, steps, *, _vertex_n: Optional[np.ndarray] = None) -> np.ndarray:
     if steps < 2 or res > cap:
         raise InsertionError("depth_steps >= 2 và depth_resolution_mm <= depth_cap_mm")
-    n = _vertex_normals(V, F)
+    n = _vertex_n if _vertex_n is not None else _vertex_normals(V, F)
     h = n - (n @ d)[:, None] * d
     hn = np.linalg.norm(h, axis=1)
     out = np.zeros(len(V))
@@ -1699,6 +2279,8 @@ def _clip_region_to_footprint(
     V: np.ndarray,
     F: np.ndarray,
     footprint: Any,
+    *,
+    precomp: Optional[_MeshShadowPrecomp] = None,
 ) -> List[Tuple[int, Optional[List[Tuple[np.ndarray, np.ndarray, np.ndarray]]]]]:
     """Exact 3D clipping of mesh triangles to FootprintSpec (polygon_uv_mm x [w_min_mm, w_max_mm]).
 
@@ -1725,26 +2307,36 @@ def _clip_region_to_footprint(
     pby0 = np.empty(n_p, dtype=np.float64)
     pby1 = np.empty(n_p, dtype=np.float64)
     piece_edges: List[List[Tuple[float, float, float, float]]] = []
+    piece_clip_edges: List[List[Tuple[float, float, float, float, float]]] = []
     for k, poly in enumerate(pieces):
         bx0, bx1, by0, by1 = _poly2d_bbox(poly)
         pbx0[k], pbx1[k], pby0[k], pby1[k] = bx0, bx1, by0, by1
         m = len(poly)
         edges_k: List[Tuple[float, float, float, float]] = []
+        clip_edges_k: List[Tuple[float, float, float, float, float]] = []
         for ei in range(m):
             ax, ay = poly[ei]
             bx, by = poly[(ei + 1) % m]
             ex, ey = bx - ax, by - ay
             elen = math.hypot(ex, ey)
             if elen > 1e-15:
-                edges_k.append((ax, ay, -ey / elen, ex / elen))
+                inv_len = 1.0 / elen
+                edges_k.append((ax, ay, -ey * inv_len, ex * inv_len))
+                clip_edges_k.append((ax, ay, ex, ey, inv_len))
         piece_edges.append(edges_k)
+        piece_clip_edges.append(clip_edges_k)
 
     fp_u0, fp_u1 = float(pbx0.min()), float(pbx1.max())
     fp_v0, fp_v1 = float(pby0.min()), float(pby1.max())
-    fp_grid = _Grid2D(pbx0, pbx1, pby0, pby1, (fp_u0, fp_u1, fp_v0, fp_v1))
+    use_grid = n_p > 16
+    fp_grid = _Grid2D(pbx0, pbx1, pby0, pby1, (fp_u0, fp_u1, fp_v0, fp_v1)) if use_grid else None
+    pbx0_l = pbx0.tolist()
+    pbx1_l = pbx1.tolist()
+    pby0_l = pby0.tolist()
+    pby1_l = pby1.tolist()
+    all_piece_idx = list(range(n_p))
 
-    origin_sh = _two_pass_mean(V)
-    Vc = V - origin_sh
+    origin_sh = precomp.origin if precomp is not None else _two_pass_mean(V)
     Q = (V - o_fp) @ R_fp.T
     qu = Q[F, 0]
     qv = Q[F, 1]
@@ -1770,34 +2362,74 @@ def _clip_region_to_footprint(
     if not cand_fids.size:
         return []
 
-    _, area_all, cr_all = _face_geom(V, F)
+    if precomp is not None:
+        area_all = precomp.area
+        cr_all = precomp.cr
+    else:
+        _, area_all, cr_all = _face_geom(V, F)
     if not np.all(np.isfinite(area_all)):
         raise InsertionError("diện tích mặt không hữu hạn")
 
     o_shift = o_fp - origin_sh
-    out_items: List[Tuple[int, Optional[List[Tuple[np.ndarray, np.ndarray, np.ndarray]]]]] = []
+    ox, oy, oz = float(o_shift[0]), float(o_shift[1]), float(o_shift[2])
+    r00, r01, r02 = float(R_fp[0, 0]), float(R_fp[0, 1]), float(R_fp[0, 2])
+    r10, r11, r12 = float(R_fp[1, 0]), float(R_fp[1, 1]), float(R_fp[1, 2])
+    r20, r21, r22 = float(R_fp[2, 0]), float(R_fp[2, 1]), float(R_fp[2, 2])
 
-    for fi in cand_fids.tolist():
-        area_i = float(area_all[fi])
+    cand_fids_l = cand_fids.tolist()
+    qu_c = qu[cand_fids].tolist()
+    qv_c = qv[cand_fids].tolist()
+    qw_c = qw[cand_fids].tolist()
+    fu0_c = fu0[cand_fids].tolist()
+    fu1_c = fu1[cand_fids].tolist()
+    fv0_c = fv0[cand_fids].tolist()
+    fv1_c = fv1[cand_fids].tolist()
+    fw0_c = fw0[cand_fids].tolist()
+    fw1_c = fw1[cand_fids].tolist()
+    area_c = area_all[cand_fids].tolist()
+    cr_c = cr_all[cand_fids].tolist()
+    out_items: List[Tuple[int, Optional[List[Tuple[np.ndarray, np.ndarray, np.ndarray]]]]] = []
+    fp_query_box = fp_grid.query_box if fp_grid is not None else None
+
+    for ci in range(len(cand_fids_l)):
+        area_i = area_c[ci]
         if area_i <= 0.0:
             continue
-        q0 = (float(qu[fi, 0]), float(qv[fi, 0]), float(qw[fi, 0]))
-        q1 = (float(qu[fi, 1]), float(qv[fi, 1]), float(qw[fi, 1]))
-        q2 = (float(qu[fi, 2]), float(qv[fi, 2]), float(qw[fi, 2]))
-        bx0_f, bx1_f = float(fu0[fi]), float(fu1[fi])
-        by0_f, by1_f = float(fv0[fi]), float(fv1[fi])
+        fi = cand_fids_l[ci]
+        qu_f = qu_c[ci]
+        qv_f = qv_c[ci]
+        qw_f = qw_c[ci]
+        q0 = (qu_f[0], qv_f[0], qw_f[0])
+        q1 = (qu_f[1], qv_f[1], qw_f[1])
+        q2 = (qu_f[2], qv_f[2], qw_f[2])
+        bx0_f, bx1_f = fu0_c[ci], fu1_c[ci]
+        by0_f, by1_f = fv0_c[ci], fv1_c[ci]
 
-        cand_pieces = fp_grid.query_box(bx0_f - tol_fp, bx1_f + tol_fp, by0_f - tol_fp, by1_f + tol_fp)
-        if not cand_pieces:
-            continue
+        if fp_query_box is not None:
+            cand_pieces = fp_query_box(bx0_f - tol_fp, bx1_f + tol_fp, by0_f - tol_fp, by1_f + tol_fp)
+            if not cand_pieces:
+                continue
+        else:
+            cand_pieces = [
+                pk
+                for pk in all_piece_idx
+                if not (
+                    bx1_f < pbx0_l[pk] - tol_fp
+                    or bx0_f > pbx1_l[pk] + tol_fp
+                    or by1_f < pby0_l[pk] - tol_fp
+                    or by0_f > pby1_l[pk] + tol_fp
+                )
+            ]
+            if not cand_pieces:
+                continue
 
         # Fast path: entire triangle strictly inside [w_min, w_max] and a single convex footprint piece.
-        if float(fw0[fi]) >= w_min - tol_fp and float(fw1[fi]) <= w_max + tol_fp:
+        if fw0_c[ci] >= w_min - tol_fp and fw1_c[ci] <= w_max + tol_fp:
             whole_in = False
             for pk in cand_pieces:
-                if bx0_f < float(pbx0[pk]) - tol_fp or bx1_f > float(pbx1[pk]) + tol_fp:
+                if bx0_f < pbx0_l[pk] - tol_fp or bx1_f > pbx1_l[pk] + tol_fp:
                     continue
-                if by0_f < float(pby0[pk]) - tol_fp or by1_f > float(pby1[pk]) + tol_fp:
+                if by0_f < pby0_l[pk] - tol_fp or by1_f > pby1_l[pk] + tol_fp:
                     continue
                 ok_all = True
                 for ax, ay, inx, iny in piece_edges[pk]:
@@ -1820,19 +2452,21 @@ def _clip_region_to_footprint(
         if p3 is None:
             continue
 
-        fn_ref = cr_all[fi]
+        cr_x, cr_y, cr_z = cr_c[ci]
         sub_tris: List[Tuple[np.ndarray, np.ndarray, np.ndarray]] = []
         du1 = q1[0] - q0[0]
         dv1 = q1[1] - q0[1]
         du2 = q2[0] - q0[0]
         dv2 = q2[1] - q0[1]
         det_uv = du1 * dv2 - dv1 * du2
+        min_cr_norm = 1e-14 * area_i
 
         if abs(det_uv) > _VERTICAL_SIN_TOL * 2.0 * area_i:
             dw1 = q1[2] - q0[2]
             dw2 = q2[2] - q0[2]
-            aw = (dv2 * dw1 - dv1 * dw2) / det_uv
-            bw = (du1 * dw2 - du2 * dw1) / det_uv
+            inv_det_uv = 1.0 / det_uv
+            aw = (dv2 * dw1 - dv1 * dw2) * inv_det_uv
+            bw = (du1 * dw2 - du2 * dw1) * inv_det_uv
             cw = q0[2] - aw * q0[0] - bw * q0[1]
 
             p2 = [(p[0], p[1]) for p in p3]
@@ -1843,32 +2477,46 @@ def _clip_region_to_footprint(
                 continue
             area_tol_fp = 1e-14 * p2_area
             for pk in cand_pieces:
-                if bx1_f < float(pbx0[pk]) - tol_fp or bx0_f > float(pbx1[pk]) + tol_fp:
+                if bx1_f < pbx0_l[pk] - tol_fp or bx0_f > pbx1_l[pk] + tol_fp:
                     continue
-                if by1_f < float(pby0[pk]) - tol_fp or by0_f > float(pby1[pk]) + tol_fp:
+                if by1_f < pby0_l[pk] - tol_fp or by0_f > pby1_l[pk] + tol_fp:
                     continue
-                c2 = _clip_convex_by_convex(p2, pieces[pk], tol_fp, area_tol_fp)
+                c2 = _clip_convex_by_edges_precomp(p2, piece_clip_edges[pk], tol_fp, area_tol_fp)
                 if c2 is None:
                     continue
-                q_arr = np.array([(u_c, v_c, aw * u_c + bw * v_c + cw) for u_c, v_c in c2], dtype=np.float64)
-                vc_pts = o_shift + q_arr @ R_fp
-                v0_c = vc_pts[0]
-                for vi in range(1, len(vc_pts) - 1):
-                    va, vb = vc_pts[vi], vc_pts[vi + 1]
-                    cr_sub = np.cross(va - v0_c, vb - v0_c)
-                    if float(np.linalg.norm(cr_sub)) <= 1e-14 * area_i:
+                pts_xyz = [
+                    (
+                        ox + u_c * r00 + v_c * r10 + (aw * u_c + bw * v_c + cw) * r20,
+                        oy + u_c * r01 + v_c * r11 + (aw * u_c + bw * v_c + cw) * r21,
+                        oz + u_c * r02 + v_c * r12 + (aw * u_c + bw * v_c + cw) * r22,
+                    )
+                    for u_c, v_c in c2
+                ]
+                x0, y0, z0 = pts_xyz[0]
+                v0_c = np.array((x0, y0, z0), dtype=np.float64)
+                for vi in range(1, len(pts_xyz) - 1):
+                    xa, ya, za = pts_xyz[vi]
+                    xb, yb, zb = pts_xyz[vi + 1]
+                    eax, eay, eaz = xa - x0, ya - y0, za - z0
+                    ebx, eby, ebz = xb - x0, yb - y0, zb - z0
+                    cx = eay * ebz - eaz * eby
+                    cy = eaz * ebx - eax * ebz
+                    cz = eax * eby - eay * ebx
+                    if math.sqrt(cx * cx + cy * cy + cz * cz) <= min_cr_norm:
                         continue
-                    if float(cr_sub @ fn_ref) < 0.0:
+                    va = np.array((xa, ya, za), dtype=np.float64)
+                    vb = np.array((xb, yb, zb), dtype=np.float64)
+                    if cx * cr_x + cy * cr_y + cz * cr_z < 0.0:
                         sub_tris.append((v0_c, vb, va))
                     else:
                         sub_tris.append((v0_c, va, vb))
         else:
             # Triangle is vertical in footprint w_fp: projects to a 1D line segment in (u_fp, v_fp).
-            e_cands = [
+            e_cands = (
                 (q1[0] - q0[0], q1[1] - q0[1]),
                 (q2[0] - q0[0], q2[1] - q0[1]),
                 (q2[0] - q1[0], q2[1] - q1[1]),
-            ]
+            )
             best_e = max(e_cands, key=lambda ev: ev[0] * ev[0] + ev[1] * ev[1])
             elen = math.hypot(best_e[0], best_e[1])
             if elen <= 1e-15:
@@ -1889,9 +2537,9 @@ def _clip_region_to_footprint(
             # Intersect 1D line with all candidate footprint pieces and merge intervals (prevents diagonal double-count).
             s_ivs: List[Tuple[float, float]] = []
             for pk in cand_pieces:
-                if bx1_f < float(pbx0[pk]) - tol_fp or bx0_f > float(pbx1[pk]) + tol_fp:
+                if bx1_f < pbx0_l[pk] - tol_fp or bx0_f > pbx1_l[pk] + tol_fp:
                     continue
-                if by1_f < float(pby0[pk]) - tol_fp or by0_f > float(pby1[pk]) + tol_fp:
+                if by1_f < pby0_l[pk] - tol_fp or by0_f > pby1_l[pk] + tol_fp:
                     continue
                 iv = _clip_segment_in_convex_2d(u_ref, v_ref, ts_u, ts_v, s_lo_all, s_hi_all, pieces[pk], tol_fp)
                 if iv is not None:
@@ -1914,22 +2562,33 @@ def _clip_region_to_footprint(
             w_hi_p = max(pt[1] for pt in p_sw) + 1.0
             area_tol_sw = 1e-14 * sw_area
             for sa, sb in merged_ivs:
-                strip = [(sa, w_lo_p), (sb, w_lo_p), (sb, w_hi_p), (sa, w_hi_p)]
+                strip = ((sa, w_lo_p), (sb, w_lo_p), (sb, w_hi_p), (sa, w_hi_p))
                 c_sw = _clip_convex_by_convex(p_sw, strip, tol_fp, area_tol_sw)
                 if c_sw is None:
                     continue
-                q_arr = np.array(
-                    [(u_ref + s_c * ts_u, v_ref + s_c * ts_v, w_c) for s_c, w_c in c_sw],
-                    dtype=np.float64,
-                )
-                vc_pts = o_shift + q_arr @ R_fp
-                v0_c = vc_pts[0]
-                for vi in range(1, len(vc_pts) - 1):
-                    va, vb = vc_pts[vi], vc_pts[vi + 1]
-                    cr_sub = np.cross(va - v0_c, vb - v0_c)
-                    if float(np.linalg.norm(cr_sub)) <= 1e-14 * area_i:
+                pts_xyz = [
+                    (
+                        ox + (u_ref + s_c * ts_u) * r00 + (v_ref + s_c * ts_v) * r10 + w_c * r20,
+                        oy + (u_ref + s_c * ts_u) * r01 + (v_ref + s_c * ts_v) * r11 + w_c * r21,
+                        oz + (u_ref + s_c * ts_u) * r02 + (v_ref + s_c * ts_v) * r12 + w_c * r22,
+                    )
+                    for s_c, w_c in c_sw
+                ]
+                x0, y0, z0 = pts_xyz[0]
+                v0_c = np.array((x0, y0, z0), dtype=np.float64)
+                for vi in range(1, len(pts_xyz) - 1):
+                    xa, ya, za = pts_xyz[vi]
+                    xb, yb, zb = pts_xyz[vi + 1]
+                    eax, eay, eaz = xa - x0, ya - y0, za - z0
+                    ebx, eby, ebz = xb - x0, yb - y0, zb - z0
+                    cx = eay * ebz - eaz * eby
+                    cy = eaz * ebx - eax * ebz
+                    cz = eax * eby - eay * ebx
+                    if math.sqrt(cx * cx + cy * cy + cz * cz) <= min_cr_norm:
                         continue
-                    if float(cr_sub @ fn_ref) < 0.0:
+                    va = np.array((xa, ya, za), dtype=np.float64)
+                    vb = np.array((xb, yb, zb), dtype=np.float64)
+                    if cx * cr_x + cy * cr_y + cz * cr_z < 0.0:
                         sub_tris.append((v0_c, vb, va))
                     else:
                         sub_tris.append((v0_c, va, vb))
@@ -1938,6 +2597,103 @@ def _clip_region_to_footprint(
             out_items.append((fi, sub_tris))
 
     return out_items
+
+
+class _SubjectTris3D:
+    """Direction-independent flattened subject triangles (full faces + clipped sub-triangles)."""
+
+    def __init__(
+        self,
+        precomp: _MeshShadowPrecomp,
+        items: List[Tuple[int, Optional[List[Tuple[np.ndarray, np.ndarray, np.ndarray]]]]],
+    ):
+        Vc = precomp.Vc
+        F = precomp.F
+        area_all = precomp.area
+        non_degen = precomp.non_degen
+
+        full_fids: List[int] = []
+        sub_fids: List[int] = []
+        sub_v0_l: List[np.ndarray] = []
+        sub_v1_l: List[np.ndarray] = []
+        sub_v2_l: List[np.ndarray] = []
+        for fi, sub_tris in items:
+            if sub_tris is None:
+                if float(area_all[fi]) > 0.0:
+                    full_fids.append(fi)
+            else:
+                for v0_c, v1_c, v2_c in sub_tris:
+                    sub_fids.append(fi)
+                    sub_v0_l.append(v0_c)
+                    sub_v1_l.append(v1_c)
+                    sub_v2_l.append(v2_c)
+
+        tot_parts: List[float] = []
+        fi_parts: List[np.ndarray] = []
+        v0_parts: List[np.ndarray] = []
+        v1_parts: List[np.ndarray] = []
+        v2_parts: List[np.ndarray] = []
+        area_parts: List[np.ndarray] = []
+
+        if full_fids:
+            ff = np.asarray(full_fids, dtype=np.int64)
+            fa = area_all[ff]
+            tot_parts.extend(fa.tolist())
+            keep = non_degen[ff]
+            if np.any(keep):
+                ff_k = ff[keep]
+                tri_f = F[ff_k]
+                fi_parts.append(ff_k)
+                v0_parts.append(Vc[tri_f[:, 0]])
+                v1_parts.append(Vc[tri_f[:, 1]])
+                v2_parts.append(Vc[tri_f[:, 2]])
+                area_parts.append(fa[keep])
+
+        if sub_fids:
+            sf = np.asarray(sub_fids, dtype=np.int64)
+            sv0 = np.asarray(sub_v0_l, dtype=np.float64)
+            sv1 = np.asarray(sub_v1_l, dtype=np.float64)
+            sv2 = np.asarray(sub_v2_l, dtype=np.float64)
+            sa = 0.5 * np.linalg.norm(np.cross(sv1 - sv0, sv2 - sv0), axis=1)
+            pos = sa > 0.0
+            if np.any(pos):
+                sf = sf[pos]
+                sv0 = sv0[pos]
+                sv1 = sv1[pos]
+                sv2 = sv2[pos]
+                sa = sa[pos]
+                tot_parts.extend(sa.tolist())
+                keep = non_degen[sf]
+                if np.any(keep):
+                    fi_parts.append(sf[keep])
+                    v0_parts.append(sv0[keep])
+                    v1_parts.append(sv1[keep])
+                    v2_parts.append(sv2[keep])
+                    area_parts.append(sa[keep])
+
+        self.tot_area = float(math.fsum(tot_parts)) if tot_parts else 0.0
+        if fi_parts:
+            self.fi = fi_parts[0] if len(fi_parts) == 1 else np.concatenate(fi_parts)
+            self.v0 = v0_parts[0] if len(v0_parts) == 1 else np.concatenate(v0_parts)
+            self.v1 = v1_parts[0] if len(v1_parts) == 1 else np.concatenate(v1_parts)
+            self.v2 = v2_parts[0] if len(v2_parts) == 1 else np.concatenate(v2_parts)
+            self.area = area_parts[0] if len(area_parts) == 1 else np.concatenate(area_parts)
+        else:
+            self.fi = np.empty(0, dtype=np.int64)
+            self.v0 = np.empty((0, 3), dtype=np.float64)
+            self.v1 = np.empty((0, 3), dtype=np.float64)
+            self.v2 = np.empty((0, 3), dtype=np.float64)
+            self.area = np.empty(0, dtype=np.float64)
+
+        self.S = len(self.fi)
+        if self.S:
+            # Map each subject to its unique parent face slot so plane equations use full parent faces.
+            uniq_p, p_slot = np.unique(self.fi, return_inverse=True)
+            self.uniq_parent_fids = uniq_p
+            self.parent_slot = p_slot
+        else:
+            self.uniq_parent_fids = np.empty(0, dtype=np.int64)
+            self.parent_slot = np.empty(0, dtype=np.int64)
 
 
 def _face_undercut_area(
@@ -1949,331 +2705,551 @@ def _face_undercut_area(
     backend: str = "auto",
     *,
     clipped_items: Optional[List[Tuple[int, Optional[List[Tuple[np.ndarray, np.ndarray, np.ndarray]]]]]] = None,
+    _precomp: Optional[_MeshShadowPrecomp] = None,
+    _subjects: Optional[_SubjectTris3D] = None,
 ) -> Tuple[float, float, str]:
     """Exact projected 2D triangle-over-triangle shadow area integration (retriangulation- & SE(3)-invariant)."""
     used = _resolve_backend(backend)
-    _, area, _ = _face_geom(V, F)
-    if not np.all(np.isfinite(area)):
+    precomp = _precomp if _precomp is not None else _MeshShadowPrecomp(V, F)
+    if not np.all(np.isfinite(precomp.area)):
         raise InsertionError("diện tích mặt không hữu hạn")
 
-    if clipped_items is None:
-        sel = np.nonzero(mask)[0]
-        items: List[Tuple[int, Optional[List[Tuple[np.ndarray, np.ndarray, np.ndarray]]]]] = [
-            (fi, None) for fi in sel.tolist()
-        ]
-    else:
-        items = clipped_items
-
-    if not items:
-        raise InsertionError("vùng phủ rỗng hoặc diện tích 0 (không tính được tỉ lệ)")
-
-    r = -d
-    sh = _ShadowMesh2D(V, F, r, eps)
-    tol_2d = 1e-11 * max(sh.scale, 1.0)
-    tol_z = sh.tol_z
-    plane_tol = 1e-8 * max(sh.scale, 1.0)
-
-    # Map original face index -> occluder slot index (-1 if vertical/degenerate)
-    fid_to_occ = np.full(len(F), -1, dtype=np.int64)
-    if sh.K:
-        fid_to_occ[sh.occ_fids] = np.arange(sh.K, dtype=np.int64)
-
-    tu, tv, tz = sh.tu, sh.tv, sh.tz
-    bu0, bu1, bv0, bv1 = sh.bu0, sh.bu1, sh.bv0, sh.bv1
-    zmax = sh.zmax
-    pa, pb, pc = sh.pa, sh.pb, sh.pc
-    occ_fids = sh.occ_fids
-    occ_up = sh.occ_up
-    Vc = sh.Vc
-    fn = sh.fn
-    non_degen = sh.non_degen
-    non_vert = sh.non_vert
-    all_tu, all_tv, all_tz = sh.all_tu, sh.all_tv, sh.all_tz
-    u_sh, v_sh = sh.u, sh.v
-    query_box = sh.grid.query_box
-
-    tot_areas: List[float] = []
-    face_uas: List[float] = []
-
-    def _integrate_non_vert(
-        oi: int,
-        u0: float,
-        v0: float,
-        u1: float,
-        v1: float,
-        u2: float,
-        v2: float,
-        z_i0: float,
-        z_i1: float,
-        z_i2: float,
-        ai: float,
-        bi: float,
-        ci: float,
-        area_sub: float,
-    ) -> float:
-        tri_i = ((u0, v0), (u1, v1), (u2, v2))
-        area2_i = _poly2d_area(tri_i)
-        if area2_i < 0.0:
-            tri_i = ((u0, v0), (u2, v2), (u1, v1))
-            z_i1, z_i2 = z_i2, z_i1
-            area2_i = -area2_i
-        if area2_i <= 0.0 or sh.K == 0:
-            return 0.0
-        tu0_b = min(tri_i[0][0], tri_i[1][0], tri_i[2][0])
-        tu1_b = max(tri_i[0][0], tri_i[1][0], tri_i[2][0])
-        tv0_b = min(tri_i[0][1], tri_i[1][1], tri_i[2][1])
-        tv1_b = max(tri_i[0][1], tri_i[1][1], tri_i[2][1])
-        zmin_i = min(z_i0, z_i1, z_i2)
-
-        cands = query_box(tu0_b - tol_2d, tu1_b + tol_2d, tv0_b - tol_2d, tv1_b + tol_2d)
-        if not cands:
-            return 0.0
-
-        full_covered = False
-        occ_polys_up: List[List[Tuple[float, float]]] = []
-        occ_polys_dn: List[List[Tuple[float, float]]] = []
-        z_req = zmin_i + eps + tol_z
-
-        for j in cands:
-            if j == oi or float(zmax[j]) <= z_req:
-                continue
-            if (
-                float(bu1[j]) < tu0_b - tol_2d
-                or float(bu0[j]) > tu1_b + tol_2d
-                or float(bv1[j]) < tv0_b - tol_2d
-                or float(bv0[j]) > tv1_b + tol_2d
-            ):
-                continue
-            ju0 = float(tu[j, 0])
-            jv0 = float(tv[j, 0])
-            ju1 = float(tu[j, 1])
-            jv1 = float(tv[j, 1])
-            ju2 = float(tu[j, 2])
-            jv2 = float(tv[j, 2])
-
-            if (
-                float(bu0[j]) <= tu0_b + tol_2d
-                and float(bu1[j]) >= tu1_b - tol_2d
-                and float(bv0[j]) <= tv0_b + tol_2d
-                and float(bv1[j]) >= tv1_b - tol_2d
-            ):
-                aj = float(pa[j])
-                bj = float(pb[j])
-                cj = float(pc[j])
-                dz0 = (aj * tri_i[0][0] + bj * tri_i[0][1] + cj) - z_i0 - eps
-                dz1 = (aj * tri_i[1][0] + bj * tri_i[1][1] + cj) - z_i1 - eps
-                dz2 = (aj * tri_i[2][0] + bj * tri_i[2][1] + cj) - z_i2 - eps
-                if dz0 >= -tol_z and dz1 >= -tol_z and dz2 >= -tol_z and max(dz0, dz1, dz2) > tol_z:
-                    j_area2 = (ju1 - ju0) * (jv2 - jv0) - (jv1 - jv0) * (ju2 - ju0)
-                    ctol = 1e-13 * j_area2
-                    all_in = True
-                    for vx, vy in tri_i:
-                        if (
-                            (ju1 - ju0) * (vy - jv0) - (jv1 - jv0) * (vx - ju0) < -ctol
-                            or (ju2 - ju1) * (vy - jv1) - (jv2 - jv1) * (vx - ju1) < -ctol
-                            or (ju0 - ju2) * (vy - jv2) - (jv0 - jv2) * (vx - ju2) < -ctol
-                        ):
-                            all_in = False
-                            break
-                    if all_in:
-                        full_covered = True
-                        break
-
-            d0 = float(tz[j, 0]) - (ai * ju0 + bi * jv0 + ci) - eps
-            d1 = float(tz[j, 1]) - (ai * ju1 + bi * jv1 + ci) - eps
-            d2 = float(tz[j, 2]) - (ai * ju2 + bi * jv2 + ci) - eps
-            poly_j = _clip_tri_linear_ge_zero((ju0, jv0), (ju1, jv1), (ju2, jv2), d0, d1, d2, tol_z)
-            if poly_j is None:
-                continue
-            if bool(occ_up[j]):
-                occ_polys_up.append(poly_j)
-            else:
-                occ_polys_dn.append(poly_j)
-
-        if full_covered:
-            return area_sub
-        occ_polys = occ_polys_up + occ_polys_dn
-        if not occ_polys:
-            return 0.0
-        cov2 = _covered_area_in_convex_tri(tri_i, occ_polys, tol_2d)
-        if cov2 > 0.0:
-            frac_i = min(1.0, max(0.0, cov2 / area2_i))
-            return frac_i * area_sub
-        return 0.0
-
-    def _integrate_vert(fi: int, tri3: np.ndarray, area_sub: float) -> float:
-        if sh.K == 0:
-            return 0.0
-        mi = fn[fi] - float(fn[fi] @ r) * r
-        mn = float(np.linalg.norm(mi))
-        if mn <= 1e-12:
-            return 0.0
-        mi = mi / mn
-        es = np.cross(r, mi)
-        es = es / float(np.linalg.norm(es))
-        ci_plane = float(np.mean(tri3 @ mi))
-        s_vals = tri3 @ es
-        z_vals = tri3 @ r
-        tri_sz_raw = [
-            (float(s_vals[0]), float(z_vals[0])),
-            (float(s_vals[1]), float(z_vals[1])),
-            (float(s_vals[2]), float(z_vals[2])),
-        ]
-        if _poly2d_area(tri_sz_raw) < 0.0:
-            tri_sz_raw = [tri_sz_raw[0], tri_sz_raw[2], tri_sz_raw[1]]
-        area_sz = _poly2d_area(tri_sz_raw)
-        if area_sz <= 0.0:
-            return 0.0
-        zmin_i = float(z_vals.min())
-        z_bot = zmin_i - 1.0
-        z_req = zmin_i + eps + tol_z
-
-        tu_s = tri3 @ u_sh
-        tv_s = tri3 @ v_sh
-        fu0 = float(tu_s.min()) - plane_tol
-        fu1 = float(tu_s.max()) + plane_tol
-        fv0 = float(tv_s.min()) - plane_tol
-        fv1 = float(tv_s.max()) + plane_tol
-        cands = query_box(fu0, fu1, fv0, fv1)
-        if not cands:
-            return 0.0
-
-        plane_cut = ci_plane + plane_tol
-        occ_traps: List[List[Tuple[float, float]]] = []
-        for j in cands:
-            fj = int(occ_fids[j])
-            if fj == fi or float(zmax[j]) <= z_req:
-                continue
-            if (
-                float(bu1[j]) < fu0
-                or float(bu0[j]) > fu1
-                or float(bv1[j]) < fv0
-                or float(bv0[j]) > fv1
-            ):
-                continue
-            v3 = Vc[F[fj]]
-            h = (v3 @ mi) - plane_cut
-            h0, h1, h2 = float(h[0]), float(h[1]), float(h[2])
-            if (h0 <= 0.0 and h1 <= 0.0 and h2 <= 0.0) or (h0 > 0.0 and h1 > 0.0 and h2 > 0.0):
-                continue
-            hs = (h0, h1, h2)
-            seg_pts: List[Tuple[float, float]] = []
-            for e_idx in range(3):
-                ha = hs[e_idx]
-                if ha == 0.0:
-                    va = v3[e_idx]
-                    seg_pts.append((float(va @ es), float(va @ r)))
-                hb = hs[(e_idx + 1) % 3]
-                if (ha < 0.0 and hb > 0.0) or (ha > 0.0 and hb < 0.0):
-                    t = ha / (ha - hb)
-                    vq = v3[e_idx] + t * (v3[(e_idx + 1) % 3] - v3[e_idx])
-                    seg_pts.append((float(vq @ es), float(vq @ r)))
-            if len(seg_pts) < 2:
-                continue
-            seg_pts.sort(key=lambda pt: pt[0])
-            p_left = seg_pts[0]
-            p_right = seg_pts[-1]
-            s_lo, z_lo_top = p_left[0], p_left[1] - eps
-            s_hi, z_hi_top = p_right[0], p_right[1] - eps
-            if s_hi - s_lo <= tol_2d:
-                continue
-            if z_lo_top <= zmin_i + tol_z and z_hi_top <= zmin_i + tol_z:
-                continue
-            if z_lo_top < z_bot and z_hi_top < z_bot:
-                continue
-            if z_lo_top < z_bot:
-                t = (z_bot - z_lo_top) / (z_hi_top - z_lo_top)
-                s_lo = s_lo + t * (s_hi - s_lo)
-                z_lo_top = z_bot
-            elif z_hi_top < z_bot:
-                t = (z_bot - z_hi_top) / (z_lo_top - z_hi_top)
-                s_hi = s_hi + t * (s_lo - s_hi)
-                z_hi_top = z_bot
-            if s_hi - s_lo <= tol_2d:
-                continue
-            trap = [(s_lo, z_bot), (s_hi, z_bot)]
-            if z_hi_top > z_bot + tol_2d:
-                trap.append((s_hi, z_hi_top))
-            if z_lo_top > z_bot + tol_2d:
-                trap.append((s_lo, z_lo_top))
-            if len(trap) >= 3 and _poly2d_area(trap) > 1e-14 * area_sz:
-                occ_traps.append(trap)
-
-        if occ_traps:
-            cov_sz = _covered_area_in_convex_tri(tri_sz_raw, occ_traps, tol_2d)
-            if cov_sz > 0.0:
-                frac_i = min(1.0, max(0.0, cov_sz / area_sz))
-                return frac_i * area_sub
-        return 0.0
-
-    for fi, sub_tris in items:
-        if sub_tris is None:
-            area_i = float(area[fi])
-            if area_i <= 0.0:
-                continue
-            tot_areas.append(area_i)
-            if not bool(non_degen[fi]) or sh.K == 0:
-                continue
-            if bool(non_vert[fi]):
-                oi = int(fid_to_occ[fi])
-                ua_i = _integrate_non_vert(
-                    oi,
-                    float(tu[oi, 0]),
-                    float(tv[oi, 0]),
-                    float(tu[oi, 1]),
-                    float(tv[oi, 1]),
-                    float(tu[oi, 2]),
-                    float(tv[oi, 2]),
-                    float(tz[oi, 0]),
-                    float(tz[oi, 1]),
-                    float(tz[oi, 2]),
-                    float(pa[oi]),
-                    float(pb[oi]),
-                    float(pc[oi]),
-                    area_i,
-                )
-            else:
-                ua_i = _integrate_vert(fi, Vc[F[fi]], area_i)
-            if ua_i > 0.0:
-                face_uas.append(ua_i)
+    if _subjects is None:
+        if clipped_items is None:
+            sel = np.nonzero(mask)[0]
+            items: List[Tuple[int, Optional[List[Tuple[np.ndarray, np.ndarray, np.ndarray]]]]] = [
+                (fi, None) for fi in sel.tolist()
+            ]
         else:
-            is_nv = bool(non_vert[fi])
-            oi = int(fid_to_occ[fi]) if is_nv else -1
-            ai = float(pa[oi]) if is_nv else 0.0
-            bi = float(pb[oi]) if is_nv else 0.0
-            ci = float(pc[oi]) if is_nv else 0.0
-            for v0_c, v1_c, v2_c in sub_tris:
-                area_sub = 0.5 * float(np.linalg.norm(np.cross(v1_c - v0_c, v2_c - v0_c)))
-                if area_sub <= 0.0:
-                    continue
-                tot_areas.append(area_sub)
-                if not bool(non_degen[fi]) or sh.K == 0:
-                    continue
-                if is_nv:
-                    ua_sub = _integrate_non_vert(
-                        oi,
-                        float(v0_c @ u_sh),
-                        float(v0_c @ v_sh),
-                        float(v1_c @ u_sh),
-                        float(v1_c @ v_sh),
-                        float(v2_c @ u_sh),
-                        float(v2_c @ v_sh),
-                        float(v0_c @ r),
-                        float(v1_c @ r),
-                        float(v2_c @ r),
-                        ai,
-                        bi,
-                        ci,
-                        area_sub,
-                    )
-                else:
-                    ua_sub = _integrate_vert(fi, np.stack((v0_c, v1_c, v2_c)), area_sub)
-                if ua_sub > 0.0:
-                    face_uas.append(ua_sub)
+            items = clipped_items
+        if not items:
+            raise InsertionError("vùng phủ rỗng hoặc diện tích 0 (không tính được tỉ lệ)")
+        subjects = _SubjectTris3D(precomp, items)
+    else:
+        subjects = _subjects
 
-    tot = float(math.fsum(tot_areas)) if tot_areas else 0.0
+    tot = subjects.tot_area
     if tot <= 0.0:
         raise InsertionError("vùng phủ rỗng hoặc diện tích 0 (không tính được tỉ lệ)")
+    if subjects.S == 0:
+        return 0.0, tot, used
+
+    r = -d
+    u_sh, v_sh = _frame(r)
+    vu = precomp.Vc @ u_sh
+    vv = precomp.Vc @ v_sh
+    vz = precomp.Vc @ r
+    scale = float(max(np.ptp(vu), np.ptp(vv), np.ptp(vz), 1e-12))
+    tol_2d = 1e-11 * max(scale, 1.0)
+    plane_tol = 1e-8 * max(scale, 1.0)
+    f64_eps = float(np.finfo(np.float64).eps)
+    z_fp_tol = max(1e-12 * max(scale, eps, 1.0), 128.0 * f64_eps * max(precomp.v_abs_max, scale, 1.0))
+    tol_z = min(z_fp_tol, 1e-3 * eps) if eps > 0.0 else z_fp_tol
+
+    # Project all subject triangles into (u_sh, v_sh, r) once via vectorized matvec.
+    su0, sv0, sz0 = subjects.v0 @ u_sh, subjects.v0 @ v_sh, subjects.v0 @ r
+    su1, sv1, sz1 = subjects.v1 @ u_sh, subjects.v1 @ v_sh, subjects.v1 @ r
+    su2, sv2, sz2 = subjects.v2 @ u_sh, subjects.v2 @ v_sh, subjects.v2 @ r
+
+    roi_pad = max(tol_2d, plane_tol)
+    reg_u0 = float(min(su0.min(), su1.min(), su2.min())) - roi_pad
+    reg_u1 = float(max(su0.max(), su1.max(), su2.max())) + roi_pad
+    reg_v0 = float(min(sv0.min(), sv1.min(), sv2.min())) - roi_pad
+    reg_v1 = float(max(sv0.max(), sv1.max(), sv2.max())) + roi_pad
+    reg_zmin = float(min(sz0.min(), sz1.min(), sz2.min()))
+    roi_uvz = (reg_u0, reg_u1, reg_v0, reg_v1, reg_zmin + eps + tol_z)
+
+    sh = _ShadowMesh2D(
+        V, F, r, eps, precomp=precomp, roi_uvz=roi_uvz,
+        _proj_cache=(vu, vv, vz, u_sh, v_sh, scale, tol_z),
+    )
+    if sh.K == 0:
+        return 0.0, tot, used
+
+    # Map original face index -> ROI occluder slot index (-1 if vertical/degenerate/culled)
+    fid_to_occ = np.full(len(F), -1, dtype=np.int64)
+    fid_to_occ[sh.occ_fids] = np.arange(sh.K, dtype=np.int64)
+
+    non_vert = sh.non_vert
+    subj_is_nv = non_vert[subjects.fi]
+    face_uas: List[float] = []
+
+    # ---- Vectorized non-vertical subject triangles ----
+    nv_idx = np.nonzero(subj_is_nv)[0]
+    if nv_idx.size:
+        nv_fi = subjects.fi[nv_idx]
+        nv_area = subjects.area[nv_idx]
+        nv_oi = fid_to_occ[nv_fi]
+        u0 = su0[nv_idx]
+        v0 = sv0[nv_idx]
+        z0 = sz0[nv_idx]
+        u1 = su1[nv_idx].copy()
+        v1 = sv1[nv_idx].copy()
+        z1 = sz1[nv_idx].copy()
+        u2 = su2[nv_idx].copy()
+        v2 = sv2[nv_idx].copy()
+        z2 = sz2[nv_idx].copy()
+        area2_raw = 0.5 * ((u1 - u0) * (v2 - v0) - (v1 - v0) * (u2 - u0))
+        flip = area2_raw < 0.0
+        if np.any(flip):
+            u1[flip], u2[flip] = u2[flip].copy(), u1[flip].copy()
+            v1[flip], v2[flip] = v2[flip].copy(), v1[flip].copy()
+            z1[flip], z2[flip] = z2[flip].copy(), z1[flip].copy()
+        area2_arr = np.abs(area2_raw)
+        pos_a = area2_arr > 0.0
+        if np.any(pos_a):
+            if not np.all(pos_a):
+                nv_fi = nv_fi[pos_a]
+                nv_area = nv_area[pos_a]
+                nv_oi = nv_oi[pos_a]
+                u0, v0, z0 = u0[pos_a], v0[pos_a], z0[pos_a]
+                u1, v1, z1 = u1[pos_a], v1[pos_a], z1[pos_a]
+                u2, v2, z2 = u2[pos_a], v2[pos_a], z2[pos_a]
+                area2_arr = area2_arr[pos_a]
+                nv_slot = subjects.parent_slot[nv_idx[pos_a]]
+            else:
+                nv_slot = subjects.parent_slot[nv_idx]
+
+            # Exact full parent-face plane equations (identical to unaccelerated code; zero sliver ill-conditioning).
+            upf = subjects.uniq_parent_fids
+            upf_nv = non_vert[upf]
+            pa_p = np.zeros(len(upf), dtype=np.float64)
+            pb_p = np.zeros(len(upf), dtype=np.float64)
+            pc_p = np.zeros(len(upf), dtype=np.float64)
+            if np.any(upf_nv):
+                pf_idx = np.nonzero(upf_nv)[0]
+                pf_f = F[upf[pf_idx]]
+                pf_u = sh.vu[pf_f].copy()
+                pf_v = sh.vv[pf_f].copy()
+                pf_z = sh.vz[pf_f].copy()
+                pdu1 = pf_u[:, 1] - pf_u[:, 0]
+                pdv1 = pf_v[:, 1] - pf_v[:, 0]
+                pdu2 = pf_u[:, 2] - pf_u[:, 0]
+                pdv2 = pf_v[:, 2] - pf_v[:, 0]
+                pdet = pdu1 * pdv2 - pdv1 * pdu2
+                pflip = pdet < 0.0
+                if np.any(pflip):
+                    pf_u[pflip, 1], pf_u[pflip, 2] = pf_u[pflip, 2].copy(), pf_u[pflip, 1].copy()
+                    pf_v[pflip, 1], pf_v[pflip, 2] = pf_v[pflip, 2].copy(), pf_v[pflip, 1].copy()
+                    pf_z[pflip, 1], pf_z[pflip, 2] = pf_z[pflip, 2].copy(), pf_z[pflip, 1].copy()
+                    pdu1 = pf_u[:, 1] - pf_u[:, 0]
+                    pdv1 = pf_v[:, 1] - pf_v[:, 0]
+                    pdu2 = pf_u[:, 2] - pf_u[:, 0]
+                    pdv2 = pf_v[:, 2] - pf_v[:, 0]
+                    pdet = pdu1 * pdv2 - pdv1 * pdu2
+                pdz1 = pf_z[:, 1] - pf_z[:, 0]
+                pdz2 = pf_z[:, 2] - pf_z[:, 0]
+                ppa = (pdv2 * pdz1 - pdv1 * pdz2) / pdet
+                ppb = (pdu1 * pdz2 - pdu2 * pdz1) / pdet
+                ppc = pf_z[:, 0] - ppa * pf_u[:, 0] - ppb * pf_v[:, 0]
+                pa_p[pf_idx] = ppa
+                pb_p[pf_idx] = ppb
+                pc_p[pf_idx] = ppc
+
+            ai_arr = pa_p[nv_slot]
+            bi_arr = pb_p[nv_slot]
+            ci_arr = pc_p[nv_slot]
+
+            tu0_b = np.minimum(np.minimum(u0, u1), u2)
+            tu1_b = np.maximum(np.maximum(u0, u1), u2)
+            tv0_b = np.minimum(np.minimum(v0, v1), v2)
+            tv1_b = np.maximum(np.maximum(v0, v1), v2)
+            zmin_arr = np.minimum(np.minimum(z0, z1), z2)
+            z_req_arr = zmin_arr + eps + tol_z
+
+            ns = len(nv_fi)
+            full_cov = np.zeros(ns, dtype=bool)
+            surv_si_parts: List[np.ndarray] = []
+            surv_oj_parts: List[np.ndarray] = []
+
+            occ_tu, occ_tv, occ_tz = sh.tu, sh.tv, sh.tz
+            occ_bu0, occ_bu1, occ_bv0, occ_bv1 = sh.bu0, sh.bu1, sh.bv0, sh.bv1
+            occ_zmax = sh.zmax
+            occ_pa, occ_pb, occ_pc = sh.pa, sh.pb, sh.pc
+
+            def _eval_nv_pairs(si_p: np.ndarray, oj_p: np.ndarray) -> None:
+                if si_p.size == 0:
+                    return
+                keep = (
+                    (oj_p != nv_oi[si_p])
+                    & (~full_cov[si_p])
+                    & (occ_zmax[oj_p] > z_req_arr[si_p])
+                )
+                if not np.any(keep):
+                    return
+                si_p, oj_p = si_p[keep], oj_p[keep]
+                keep = (
+                    (occ_bu1[oj_p] >= tu0_b[si_p] - tol_2d)
+                    & (occ_bu0[oj_p] <= tu1_b[si_p] + tol_2d)
+                    & (occ_bv1[oj_p] >= tv0_b[si_p] - tol_2d)
+                    & (occ_bv0[oj_p] <= tv1_b[si_p] + tol_2d)
+                )
+                if not np.any(keep):
+                    return
+                si_p, oj_p = si_p[keep], oj_p[keep]
+
+                # Vectorized exact plane-height clip check (matches _clip_tri_linear_ge_zero).
+                jtu = occ_tu[oj_p]
+                jtv = occ_tv[oj_p]
+                jtz = occ_tz[oj_p]
+                ai_p = ai_arr[si_p]
+                bi_p = bi_arr[si_p]
+                ci_p = ci_arr[si_p] + eps
+                d0 = jtz[:, 0] - (ai_p * jtu[:, 0] + bi_p * jtv[:, 0]) - ci_p
+                d1 = jtz[:, 1] - (ai_p * jtu[:, 1] + bi_p * jtv[:, 1]) - ci_p
+                d2 = jtz[:, 2] - (ai_p * jtu[:, 2] + bi_p * jtv[:, 2]) - ci_p
+                alive = (d0 > tol_z) | (d1 > tol_z) | (d2 > tol_z)
+                if not np.any(alive):
+                    return
+                si_p, oj_p = si_p[alive], oj_p[alive]
+                jtu, jtv = jtu[alive], jtv[alive]
+
+                # Vectorized full-coverage fast exit (eliminates Python polygon clipping completely).
+                fc_box = (
+                    (occ_bu0[oj_p] <= tu0_b[si_p] + tol_2d)
+                    & (occ_bu1[oj_p] >= tu1_b[si_p] - tol_2d)
+                    & (occ_bv0[oj_p] <= tv0_b[si_p] + tol_2d)
+                    & (occ_bv1[oj_p] >= tv1_b[si_p] - tol_2d)
+                )
+                if np.any(fc_box):
+                    f_si = si_p[fc_box]
+                    f_oj = oj_p[fc_box]
+                    aj, bj, cj = occ_pa[f_oj], occ_pb[f_oj], occ_pc[f_oj]
+                    dz0 = (aj * u0[f_si] + bj * v0[f_si] + cj) - z0[f_si] - eps
+                    dz1 = (aj * u1[f_si] + bj * v1[f_si] + cj) - z1[f_si] - eps
+                    dz2 = (aj * u2[f_si] + bj * v2[f_si] + cj) - z2[f_si] - eps
+                    dz_ok = (
+                        (dz0 >= -tol_z)
+                        & (dz1 >= -tol_z)
+                        & (dz2 >= -tol_z)
+                        & ((dz0 > tol_z) | (dz1 > tol_z) | (dz2 > tol_z))
+                    )
+                    if np.any(dz_ok):
+                        f_si = f_si[dz_ok]
+                        f_oj = f_oj[dz_ok]
+                        ju0 = occ_tu[f_oj, 0]
+                        jv0 = occ_tv[f_oj, 0]
+                        ju1 = occ_tu[f_oj, 1]
+                        jv1 = occ_tv[f_oj, 1]
+                        ju2 = occ_tu[f_oj, 2]
+                        jv2 = occ_tv[f_oj, 2]
+                        e0u, e0v = ju1 - ju0, jv1 - jv0
+                        e1u, e1v = ju2 - ju1, jv2 - jv1
+                        e2u, e2v = ju0 - ju2, jv0 - jv2
+                        j_area2 = e0u * (jv2 - jv0) - e0v * (ju2 - ju0)
+                        ctol = -1e-13 * j_area2
+                        all_in = np.ones(len(f_si), dtype=bool)
+                        for vx_a, vy_a in ((u0, v0), (u1, v1), (u2, v2)):
+                            vx = vx_a[f_si]
+                            vy = vy_a[f_si]
+                            all_in &= (
+                                (e0u * (vy - jv0) - e0v * (vx - ju0) >= ctol)
+                                & (e1u * (vy - jv1) - e1v * (vx - ju1) >= ctol)
+                                & (e2u * (vy - jv2) - e2v * (vx - ju2) >= ctol)
+                            )
+                        if np.any(all_in):
+                            full_cov[f_si[all_in]] = True
+
+                rem_s = ~full_cov[si_p]
+                if np.any(rem_s):
+                    surv_si_parts.append(si_p[rem_s])
+                    surv_oj_parts.append(oj_p[rem_s])
+
+            g = sh.grid
+            nx, ny = g.nx, g.ny
+            gx0, gy0, inv_cx, inv_cy = g.gx0, g.gy0, g.inv_cx, g.inv_cy
+            fx0 = np.floor((tu0_b - tol_2d - gx0) * inv_cx)
+            fx1 = np.floor((tu1_b + tol_2d - gx0) * inv_cx)
+            fy0 = np.floor((tv0_b - tol_2d - gy0) * inv_cy)
+            fy1 = np.floor((tv1_b + tol_2d - gy0) * inv_cy)
+            in_grid = (fx1 >= 0.0) & (fx0 < float(nx)) & (fy1 >= 0.0) & (fy0 < float(ny))
+            ix0 = np.clip(fx0, 0.0, float(nx - 1)).astype(np.int64)
+            ix1 = np.clip(fx1, 0.0, float(nx - 1)).astype(np.int64)
+            iy0 = np.clip(fy0, 0.0, float(ny - 1)).astype(np.int64)
+            iy1 = np.clip(fy1, 0.0, float(ny - 1)).astype(np.int64)
+            c_counts = (ix1 - ix0 + 1) * (iy1 - iy0 + 1)
+
+            sc_parts_s: List[np.ndarray] = []
+            sc_parts_c: List[np.ndarray] = []
+
+            single_s = in_grid & (c_counts == 1)
+            if np.any(single_s):
+                s_idx = np.nonzero(single_s)[0]
+                s_cid = iy0[s_idx] * nx + ix0[s_idx]
+                act = g.cell_zmax[s_cid] > z_req_arr[s_idx]
+                if np.any(act):
+                    sc_parts_s.append(s_idx[act])
+                    sc_parts_c.append(s_cid[act])
+
+            multi_s = in_grid & (c_counts > 1) & (c_counts <= 64)
+            if np.any(multi_s):
+                m_idx = np.nonzero(multi_s)[0]
+                ix0_m = ix0[m_idx]
+                w_m = ix1[m_idx] - ix0_m + 1
+                iy0_m = iy0[m_idx]
+                h_m = iy1[m_idx] - iy0_m + 1
+                row_total = int(h_m.sum())
+                row_starts = np.cumsum(h_m) - h_m
+                row_rep = np.repeat(np.arange(len(m_idx), dtype=np.int64), h_m)
+                cy_rows = iy0_m[row_rep] + (np.arange(row_total, dtype=np.int64) - np.repeat(row_starts, h_m))
+                w_rows = w_m[row_rep]
+                ix0_rows = ix0_m[row_rep]
+                si_rows = m_idx[row_rep]
+                pair_total = int(w_rows.sum())
+                col_starts = np.cumsum(w_rows) - w_rows
+                p_rep = np.repeat(np.arange(row_total, dtype=np.int64), w_rows)
+                cx_all = ix0_rows[p_rep] + (np.arange(pair_total, dtype=np.int64) - np.repeat(col_starts, w_rows))
+                mc_cid = cy_rows[p_rep] * nx + cx_all
+                mc_si = si_rows[p_rep]
+                act = g.cell_zmax[mc_cid] > z_req_arr[mc_si]
+                if np.any(act):
+                    sc_parts_s.append(mc_si[act])
+                    sc_parts_c.append(mc_cid[act])
+
+            if sc_parts_s:
+                all_si = sc_parts_s[0] if len(sc_parts_s) == 1 else np.concatenate(sc_parts_s)
+                all_cid = sc_parts_c[0] if len(sc_parts_c) == 1 else np.concatenate(sc_parts_c)
+                starts = g.cell_offsets[all_cid]
+                lens = g.cell_offsets[all_cid + 1] - starts
+                pos_l = lens > 0
+                if np.any(pos_l):
+                    all_si = all_si[pos_l]
+                    starts = starts[pos_l]
+                    lens = lens[pos_l]
+                    chunk_max_pairs = 1_500_000
+                    cur = 0
+                    nt = len(all_si)
+                    while cur < nt:
+                        acc = 0
+                        end = cur
+                        while end < nt and (acc == 0 or acc + int(lens[end]) <= chunk_max_pairs):
+                            acc += int(lens[end])
+                            end += 1
+                        sub_si = all_si[cur:end]
+                        sub_st = starts[cur:end]
+                        sub_ln = lens[cur:end]
+                        base_off = np.cumsum(sub_ln) - sub_ln
+                        rep = np.repeat(np.arange(len(sub_si), dtype=np.int64), sub_ln)
+                        item_pos = sub_st[rep] + (np.arange(acc, dtype=np.int64) - np.repeat(base_off, sub_ln))
+                        _eval_nv_pairs(sub_si[rep], g.cell_items[item_pos])
+                        cur = end
+
+            if g.large_arr.size:
+                lg = g.large_arr
+                lg_zmax0 = float(occ_zmax[lg[0]])
+                rem_s = np.nonzero((~full_cov) & (z_req_arr < lg_zmax0))[0]
+                if rem_s.size:
+                    step = max(1, 1_000_000 // len(lg))
+                    for s0 in range(0, len(rem_s), step):
+                        sub = rem_s[s0:s0 + step]
+                        sub = sub[~full_cov[sub]]
+                        if sub.size:
+                            _eval_nv_pairs(np.repeat(sub, len(lg)), np.tile(lg, len(sub)))
+
+            huge_s = in_grid & (c_counts > 64) & (~full_cov)
+            if np.any(huge_s):
+                zmax_l = sh._ensure_py_cache()[7]
+                for si_h in np.nonzero(huge_s)[0].tolist():
+                    cands_h = g.query_box_above_z(
+                        float(tu0_b[si_h]) - tol_2d,
+                        float(tu1_b[si_h]) + tol_2d,
+                        float(tv0_b[si_h]) - tol_2d,
+                        float(tv1_b[si_h]) + tol_2d,
+                        float(z_req_arr[si_h]),
+                        zmax_l,
+                    )
+                    if cands_h:
+                        oj_h = np.asarray(cands_h, dtype=np.int64)
+                        si_arr_h = np.full(len(oj_h), si_h, dtype=np.int64)
+                        _eval_nv_pairs(si_arr_h, oj_h)
+
+            if np.any(full_cov):
+                face_uas.extend(nv_area[full_cov].tolist())
+
+            if surv_si_parts:
+                s_si = surv_si_parts[0] if len(surv_si_parts) == 1 else np.concatenate(surv_si_parts)
+                s_oj = surv_oj_parts[0] if len(surv_oj_parts) == 1 else np.concatenate(surv_oj_parts)
+                keep_u = ~full_cov[s_si]
+                if np.any(keep_u):
+                    s_si = s_si[keep_u]
+                    s_oj = s_oj[keep_u]
+                    ord_u = np.lexsort((s_oj, s_si))
+                    s_si = s_si[ord_u]
+                    s_oj = s_oj[ord_u]
+                    if len(s_si) > 1:
+                        uniq_m = np.empty(len(s_si), dtype=bool)
+                        uniq_m[0] = True
+                        uniq_m[1:] = (s_si[1:] != s_si[:-1]) | (s_oj[1:] != s_oj[:-1])
+                        s_si = s_si[uniq_m]
+                        s_oj = s_oj[uniq_m]
+                    diff_s = np.empty(len(s_si), dtype=bool)
+                    diff_s[0] = True
+                    diff_s[1:] = s_si[1:] != s_si[:-1]
+                    grp_starts = np.flatnonzero(diff_s).tolist()
+                    grp_ends = grp_starts[1:] + [len(s_si)]
+                    s_si_l = s_si.tolist()
+                    s_oj_l = s_oj.tolist()
+
+                    tu_l, tv_l, tz_l, _, _, _, _, _, _, _, _, occ_up_l, _ = sh._ensure_py_cache()
+                    u0_l, v0_l = u0.tolist(), v0.tolist()
+                    u1_l, v1_l = u1.tolist(), v1.tolist()
+                    u2_l, v2_l = u2.tolist(), v2.tolist()
+                    ai_l, bi_l, ci_l = ai_arr.tolist(), bi_arr.tolist(), ci_arr.tolist()
+                    area2_l = area2_arr.tolist()
+                    nv_area_l = nv_area.tolist()
+
+                    for gs, ge in zip(grp_starts, grp_ends):
+                        si_v = s_si_l[gs]
+                        u0_i, v0_i = u0_l[si_v], v0_l[si_v]
+                        u1_i, v1_i = u1_l[si_v], v1_l[si_v]
+                        u2_i, v2_i = u2_l[si_v], v2_l[si_v]
+                        tu0_i = min(u0_i, u1_i, u2_i) - tol_2d
+                        tu1_i = max(u0_i, u1_i, u2_i) + tol_2d
+                        tv0_i = min(v0_i, v1_i, v2_i) - tol_2d
+                        tv1_i = max(v0_i, v1_i, v2_i) + tol_2d
+                        tri_i = ((u0_i, v0_i), (u1_i, v1_i), (u2_i, v2_i))
+                        area2_i = area2_l[si_v]
+                        ai = ai_l[si_v]
+                        bi = bi_l[si_v]
+                        ci_eps = ci_l[si_v] + eps
+                        occ_polys_up: List[List[Tuple[float, float]]] = []
+                        occ_polys_dn: List[List[Tuple[float, float]]] = []
+                        for pos in range(gs, ge):
+                            j = s_oj_l[pos]
+                            tu_j = tu_l[j]
+                            tv_j = tv_l[j]
+                            tz_j = tz_l[j]
+                            ju0, ju1, ju2 = tu_j
+                            jv0, jv1, jv2 = tv_j
+                            d0 = tz_j[0] - (ai * ju0 + bi * jv0) - ci_eps
+                            d1 = tz_j[1] - (ai * ju1 + bi * jv1) - ci_eps
+                            d2 = tz_j[2] - (ai * ju2 + bi * jv2) - ci_eps
+                            poly_j = _clip_tri_linear_ge_zero((ju0, jv0), (ju1, jv1), (ju2, jv2), d0, d1, d2, tol_z)
+                            if poly_j is None:
+                                continue
+                            px0_j, px1_j, py0_j, py1_j = _poly2d_bbox(poly_j)
+                            if px1_j < tu0_i or px0_j > tu1_i or py1_j < tv0_i or py0_j > tv1_i:
+                                continue
+                            if occ_up_l[j]:
+                                occ_polys_up.append(poly_j)
+                            else:
+                                occ_polys_dn.append(poly_j)
+                        occ_polys = occ_polys_up + occ_polys_dn
+                        if occ_polys:
+                            cov2 = _covered_area_in_convex_tri(tri_i, occ_polys, tol_2d)
+                            if cov2 > 0.0:
+                                frac_i = min(1.0, max(0.0, cov2 / area2_i))
+                                ua_i = frac_i * nv_area_l[si_v]
+                                if ua_i > 0.0:
+                                    face_uas.append(ua_i)
+
+    # ---- Rare vertical subject triangles ----
+    vert_idx = np.nonzero(~subj_is_nv)[0]
+    if vert_idx.size:
+        _, _, _, bu0_l, bu1_l, bv0_l, bv1_l, zmax_l, _, _, _, _, occ_fids_l = sh._ensure_py_cache()
+        query_box_z = sh.grid.query_box_above_z
+        Vc = sh.Vc
+        fn = sh.fn
+        for vi in vert_idx.tolist():
+            fi = int(subjects.fi[vi])
+            tri3 = np.stack((subjects.v0[vi], subjects.v1[vi], subjects.v2[vi]))
+            area_sub = float(subjects.area[vi])
+            mi = fn[fi] - float(fn[fi] @ r) * r
+            mn = float(np.linalg.norm(mi))
+            if mn <= 1e-12:
+                continue
+            mi = mi / mn
+            es = np.cross(r, mi)
+            es = es / float(np.linalg.norm(es))
+            ci_plane = float(np.mean(tri3 @ mi))
+            s_vals = tri3 @ es
+            z_vals = tri3 @ r
+            tri_sz_raw = [
+                (float(s_vals[0]), float(z_vals[0])),
+                (float(s_vals[1]), float(z_vals[1])),
+                (float(s_vals[2]), float(z_vals[2])),
+            ]
+            if _poly2d_area(tri_sz_raw) < 0.0:
+                tri_sz_raw = [tri_sz_raw[0], tri_sz_raw[2], tri_sz_raw[1]]
+            area_sz = _poly2d_area(tri_sz_raw)
+            if area_sz <= 0.0:
+                continue
+            zmin_i = float(z_vals.min())
+            z_bot = zmin_i - 1.0
+            z_req = zmin_i + eps + tol_z
+
+            fu0_v = float(min(su0[vi], su1[vi], su2[vi])) - plane_tol
+            fu1_v = float(max(su0[vi], su1[vi], su2[vi])) + plane_tol
+            fv0_v = float(min(sv0[vi], sv1[vi], sv2[vi])) - plane_tol
+            fv1_v = float(max(sv0[vi], sv1[vi], sv2[vi])) + plane_tol
+            cands = query_box_z(fu0_v, fu1_v, fv0_v, fv1_v, z_req, zmax_l)
+            if not cands:
+                continue
+
+            plane_cut = ci_plane + plane_tol
+            occ_traps: List[List[Tuple[float, float]]] = []
+            for j in cands:
+                fj = occ_fids_l[j]
+                if fj == fi or zmax_l[j] <= z_req:
+                    continue
+                if bu1_l[j] < fu0_v or bu0_l[j] > fu1_v or bv1_l[j] < fv0_v or bv0_l[j] > fv1_v:
+                    continue
+                v3 = Vc[F[fj]]
+                h = (v3 @ mi) - plane_cut
+                h0, h1, h2 = float(h[0]), float(h[1]), float(h[2])
+                if (h0 <= 0.0 and h1 <= 0.0 and h2 <= 0.0) or (h0 > 0.0 and h1 > 0.0 and h2 > 0.0):
+                    continue
+                hs = (h0, h1, h2)
+                seg_pts: List[Tuple[float, float]] = []
+                for e_idx in range(3):
+                    ha = hs[e_idx]
+                    if ha == 0.0:
+                        va = v3[e_idx]
+                        seg_pts.append((float(va @ es), float(va @ r)))
+                    hb = hs[(e_idx + 1) % 3]
+                    if (ha < 0.0 and hb > 0.0) or (ha > 0.0 and hb < 0.0):
+                        t = ha / (ha - hb)
+                        vq = v3[e_idx] + t * (v3[(e_idx + 1) % 3] - v3[e_idx])
+                        seg_pts.append((float(vq @ es), float(vq @ r)))
+                if len(seg_pts) < 2:
+                    continue
+                seg_pts.sort(key=lambda pt: pt[0])
+                p_left = seg_pts[0]
+                p_right = seg_pts[-1]
+                s_lo, z_lo_top = p_left[0], p_left[1] - eps
+                s_hi, z_hi_top = p_right[0], p_right[1] - eps
+                if s_hi - s_lo <= tol_2d:
+                    continue
+                if z_lo_top <= zmin_i + tol_z and z_hi_top <= zmin_i + tol_z:
+                    continue
+                if z_lo_top < z_bot and z_hi_top < z_bot:
+                    continue
+                if z_lo_top < z_bot:
+                    t = (z_bot - z_lo_top) / (z_hi_top - z_lo_top)
+                    s_lo = s_lo + t * (s_hi - s_lo)
+                    z_lo_top = z_bot
+                elif z_hi_top < z_bot:
+                    t = (z_bot - z_hi_top) / (z_lo_top - z_hi_top)
+                    s_hi = s_hi + t * (s_lo - s_hi)
+                    z_hi_top = z_bot
+                if s_hi - s_lo <= tol_2d:
+                    continue
+                trap = [(s_lo, z_bot), (s_hi, z_bot)]
+                if z_hi_top > z_bot + tol_2d:
+                    trap.append((s_hi, z_hi_top))
+                if z_lo_top > z_bot + tol_2d:
+                    trap.append((s_lo, z_lo_top))
+                if len(trap) >= 3 and _poly2d_area(trap) > 1e-14 * area_sz:
+                    occ_traps.append(trap)
+
+            if occ_traps:
+                cov_sz = _covered_area_in_convex_tri(tri_sz_raw, occ_traps, tol_2d)
+                if cov_sz > 0.0:
+                    frac_i = min(1.0, max(0.0, cov_sz / area_sz))
+                    ua_i = frac_i * area_sub
+                    if ua_i > 0.0:
+                        face_uas.append(ua_i)
+
     ua = min(tot, max(0.0, float(math.fsum(face_uas))))
     return ua, tot, used
 
@@ -2289,8 +3265,11 @@ def _ratio_part(mesh, direction, eps, max_undercut_fraction, region_faces, footp
     if (region_faces is None) == (footprint is None):
         raise InsertionError("cần đúng một trong region_faces hoặc footprint (vùng phủ guide)")
     if footprint is not None:
-        clipped_items = _clip_region_to_footprint(V, F, footprint)
-        ua, tot, used = _face_undercut_area(V, F, d, e, None, backend, clipped_items=clipped_items)
+        precomp = _MeshShadowPrecomp(V, F)
+        clipped_items = _clip_region_to_footprint(V, F, footprint, precomp=precomp)
+        ua, tot, used = _face_undercut_area(
+            V, F, d, e, None, backend, clipped_items=clipped_items, _precomp=precomp
+        )
         n_reg = len(clipped_items)
     else:
         mask = _mask(V, F, region_faces, None)
@@ -2363,8 +3342,24 @@ def search_insertion_direction(mesh: Any, center_direction: Any, *, eps: float, 
     _check_closed_outward(V, F)
     if (region_faces is None) == (footprint is None):
         raise InsertionError("cần đúng một trong region_faces hoặc footprint (vùng phủ guide)")
-    clipped_items = _clip_region_to_footprint(V, F, footprint) if footprint is not None else None
-    mask = None if footprint is not None else _mask(V, F, region_faces, None)
+    precomp = _MeshShadowPrecomp(V, F)
+    if not np.all(np.isfinite(precomp.area)):
+        raise InsertionError("diện tích mặt không hữu hạn")
+    if footprint is not None:
+        clipped_items = _clip_region_to_footprint(V, F, footprint, precomp=precomp)
+        if not clipped_items:
+            raise InsertionError("vùng phủ rỗng hoặc diện tích 0 (không tính được tỉ lệ)")
+        subjects = _SubjectTris3D(precomp, clipped_items)
+        mask = None
+    else:
+        clipped_items = None
+        mask = _mask(V, F, region_faces, None)
+        sel = np.nonzero(mask)[0]
+        if not sel.size:
+            raise InsertionError("vùng phủ rỗng hoặc diện tích 0 (không tính được tỉ lệ)")
+        subjects = _SubjectTris3D(precomp, [(fi, None) for fi in sel.tolist()])
+    if subjects.tot_area <= 0.0:
+        raise InsertionError("vùng phủ rỗng hoặc diện tích 0 (không tính được tỉ lệ)")
     u, v = _frame(c)
     cand: List[Tuple[np.ndarray, float]] = [(c, 0.0)]
     for k in range(1, int(n_rings) + 1):
@@ -2375,7 +3370,9 @@ def search_insertion_direction(mesh: Any, center_direction: Any, *, eps: float, 
             cand.append((dd / np.linalg.norm(dd), math.degrees(th)))
     rows = []
     for dd, tilt in cand:
-        ua, tot, _ = _face_undercut_area(V, F, dd, e, mask, backend, clipped_items=clipped_items)
+        ua, tot, _ = _face_undercut_area(
+            V, F, dd, e, mask, backend, clipped_items=clipped_items, _precomp=precomp, _subjects=subjects
+        )
         rows.append(((float(dd[0]), float(dd[1]), float(dd[2])), ua / tot, tilt))
     best = min(rows, key=lambda r: (round(r[1], 12), r[2]))
     return DirectionSearchResult(best[0], best[1], best[2], tuple(rows))
