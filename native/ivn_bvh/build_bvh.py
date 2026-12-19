@@ -44,6 +44,8 @@ def _run_cmd(cmd: Sequence[str], *, cwd: Optional[Path] = None) -> None:
             cwd=str(cwd) if cwd is not None else None,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
         )
     except OSError as exc:
@@ -53,6 +55,23 @@ def _run_cmd(cmd: Sequence[str], *, cwd: Optional[Path] = None) -> None:
         raise BVHBuildError(
             f"Build command failed (exit {proc.returncode}): {' '.join(cmd)}\n{detail}"
         )
+
+
+def _probe_target_machine(cxx: str) -> str:
+    try:
+        proc = subprocess.run(
+            [cxx, "-dumpmachine"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+    except OSError:
+        return ""
+    if proc.returncode != 0:
+        return ""
+    return (proc.stdout or "").strip().lower()
 
 
 def _macos_arch_flags(arch: str) -> str:
@@ -84,7 +103,7 @@ def _build_macos(source: Path, output: Path, arch: str) -> Path:
         "-mmacosx-version-min=11.0",
         "-Wall",
         "-Wextra",
-        "-Wno-unused-function",
+        "-Wpedantic",
     ]
     if arch == "universal":
         lipo = shutil.which("lipo")
@@ -110,35 +129,64 @@ def _build_windows(source: Path, output: Path, arch: str) -> Path:
     cl = shutil.which("cl") or shutil.which("cl.exe")
     if cl is not None:
         with tempfile.TemporaryDirectory(prefix="ivn_bvh_msvc_") as tmp:
-            obj_path = Path(tmp) / "ivn_bvh.obj"
+            tmp_dir = Path(tmp)
+            obj_path = tmp_dir / "ivn_bvh.obj"
+            implib_path = tmp_dir / "ivn_bvh.lib"
             cmd = [
                 cl,
                 "/nologo",
                 "/std:c++17",
+                "/permissive-",
                 "/O2",
                 "/DNDEBUG",
+                "/MT",
                 "/EHsc",
                 "/W4",
                 "/LD",
                 str(source),
-                f"/Fo{obj_path}",
-                f"/Fe{output}",
+                f"/Fo:{obj_path}",
+                f"/Fe:{output}",
+                "/link",
+                f"/IMPLIB:{implib_path}",
             ]
-            _run_cmd(cmd, cwd=Path(tmp))
+            _run_cmd(cmd, cwd=tmp_dir)
         return output
 
     gxx = shutil.which("g++") or shutil.which("clang++")
     if gxx is not None:
+        target = _probe_target_machine(gxx)
+        if "msvc" in target:
+            with tempfile.TemporaryDirectory(prefix="ivn_bvh_clang_msvc_") as tmp:
+                implib_path = Path(tmp) / "ivn_bvh.lib"
+                cmd = [
+                    gxx,
+                    "-std=c++17",
+                    "-O3",
+                    "-DNDEBUG",
+                    "-shared",
+                    "-Wall",
+                    "-Wextra",
+                    "-Wpedantic",
+                    str(source),
+                    "-o",
+                    str(output),
+                    f"-Wl,/IMPLIB:{implib_path}",
+                ]
+                _run_cmd(cmd, cwd=Path(tmp))
+            return output
         cmd = [
             gxx,
             "-std=c++17",
             "-O3",
             "-DNDEBUG",
             "-shared",
+            "-pthread",
+            "-static",
             "-static-libgcc",
             "-static-libstdc++",
             "-Wall",
             "-Wextra",
+            "-Wpedantic",
             str(source),
             "-o",
             str(output),
@@ -152,6 +200,11 @@ def _build_windows(source: Path, output: Path, arch: str) -> Path:
 def _build_linux(source: Path, output: Path, arch: str) -> Path:
     if arch not in ("native", "x86_64", "arm64"):
         raise BVHBuildError(f"Unsupported Linux arch option: {arch!r}")
+    if arch != "native":
+        mach = platform.machine().lower()
+        host_arch = "arm64" if mach in ("arm64", "aarch64") else ("x86_64" if mach in ("x86_64", "amd64") else mach)
+        if host_arch != arch:
+            raise BVHBuildError(f"Linux arch {arch!r} does not match host architecture {mach!r}.")
     cxx = shutil.which("g++") or shutil.which("clang++")
     if cxx is None:
         raise BVHBuildError("No C++17 compiler found (expected g++ or clang++ on Linux).")
@@ -166,6 +219,7 @@ def _build_linux(source: Path, output: Path, arch: str) -> Path:
         "-pthread",
         "-Wall",
         "-Wextra",
+        "-Wpedantic",
         str(source),
         "-o",
         str(output),
@@ -193,10 +247,16 @@ def build_bvh(
         raise BVHBuildError(f"Source file not found: {src}")
 
     if out_path is not None:
-        output = Path(out_path).resolve()
+        raw_out = Path(out_path).expanduser()
+        if raw_out.is_symlink():
+            raise BVHBuildError(f"Refusing to write build output through symlink: {raw_out}")
+        output = raw_out.resolve()
     else:
-        target_dir = Path(out_dir) if out_dir is not None else (Path(tempfile.gettempdir()) / "ivn_bvh")
-        output = (target_dir / default_library_filename()).resolve()
+        target_dir = Path(out_dir).expanduser() if out_dir is not None else (Path(tempfile.gettempdir()) / "ivn_bvh")
+        raw_out = target_dir / default_library_filename()
+        if raw_out.is_symlink():
+            raise BVHBuildError(f"Refusing to write build output through symlink: {raw_out}")
+        output = raw_out.resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
 
     if sys.platform == "darwin":

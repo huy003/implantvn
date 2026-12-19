@@ -15,6 +15,8 @@ import sys
 import time
 from typing import Optional, Tuple
 
+from unittest import mock
+
 import numpy as np
 import pytest
 
@@ -328,17 +330,19 @@ def test_equivalence_random_box_sphere_se3_and_clamping(bvh_lib_path: Path) -> N
     assert abs(got_sub[1] - 5e-101) <= 1e-112
     assert got_sub[2] == 1e-100
 
-    # Underflowing max_dist^2 (< 1e-150): must stay finite and clamp far queries to max_dist
+    # Underflowing max_dist^2 (< 1e-150): must stay finite, preserve exact tiny distances,
+    # and clamp far queries to max_dist
     got_tiny = _bvh_native.batch_unsigned_distance(
         v_z0, f_z0,
-        np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 1e-140], [0.0, 0.0, 2.5]]),
+        np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 0.5e-200], [0.0, 0.0, 1e-140], [0.0, 0.0, 2.5]]),
         max_dist=1e-200,
         lib_path=bvh_lib_path,
     )
     assert np.all(np.isfinite(got_tiny))
     assert got_tiny[0] == 0.0
-    assert got_tiny[1] == 1e-200
+    assert abs(got_tiny[1] - 0.5e-200) <= 1e-212
     assert got_tiny[2] == 1e-200
+    assert got_tiny[3] == 1e-200
 
     got_huge = _bvh_native.batch_unsigned_distance(
         v_box, f_box, q_box[:64], max_dist=1e200, lib_path=bvh_lib_path
@@ -517,6 +521,245 @@ def test_adversarial_fail_closed_python_and_c_abi(bvh_lib_path: Path, tmp_path: 
               q.ctypes.data_as(dbl_ptr), len(q), 5.0, out.ctypes.data_as(dbl_ptr), 1) != 0
     assert fn(v.ctypes.data_as(dbl_ptr), len(v), f.ctypes.data_as(i64_ptr), len(f),
               q.ctypes.data_as(dbl_ptr), len(q), 5.0, out.ctypes.data_as(dbl_ptr), -2) != 0
+    assert fn(v.ctypes.data_as(dbl_ptr), 0, f.ctypes.data_as(i64_ptr), len(f),
+              q.ctypes.data_as(dbl_ptr), len(q), 5.0, out.ctypes.data_as(dbl_ptr), 1) == 2
+    assert fn(v.ctypes.data_as(dbl_ptr), len(v), f.ctypes.data_as(i64_ptr), 0,
+              q.ctypes.data_as(dbl_ptr), len(q), 5.0, out.ctypes.data_as(dbl_ptr), 1) == 2
+    assert fn(v.ctypes.data_as(dbl_ptr), len(v), f.ctypes.data_as(i64_ptr), len(f),
+              q.ctypes.data_as(dbl_ptr), -1, 5.0, out.ctypes.data_as(dbl_ptr), 1) == 2
+    assert fn(v.ctypes.data_as(dbl_ptr), len(v), f.ctypes.data_as(i64_ptr), len(f),
+              None, 0, 5.0, None, 1) == 0
+    assert fn(v.ctypes.data_as(dbl_ptr), len(v), f.ctypes.data_as(i64_ptr), len(f),
+              q.ctypes.data_as(dbl_ptr), len(q), 0.0, out.ctypes.data_as(dbl_ptr), 1) == 3
+    assert fn(v.ctypes.data_as(dbl_ptr), len(v), f.ctypes.data_as(i64_ptr), len(f),
+              q.ctypes.data_as(dbl_ptr), len(q), float("nan"), out.ctypes.data_as(dbl_ptr), 1) == 3
+    assert fn(v.ctypes.data_as(dbl_ptr), len(v), f.ctypes.data_as(i64_ptr), (1 << 30) + 1,
+              q.ctypes.data_as(dbl_ptr), len(q), 5.0, out.ctypes.data_as(dbl_ptr), 1) == 7
+    assert fn(v.ctypes.data_as(dbl_ptr), (1 << 63) - 1, f.ctypes.data_as(i64_ptr), len(f),
+              q.ctypes.data_as(dbl_ptr), len(q), 5.0, out.ctypes.data_as(dbl_ptr), 1) == 7
+
+    # Huge Python integer max_dist must fail closed with ValueError (not OverflowError)
+    with pytest.raises(ValueError):
+        _bvh_native.batch_unsigned_distance(v, f, q, max_dist=10**400, lib_path=bvh_lib_path)
+
+    # Empty/whitespace/NUL paths must fail closed with BVHUnavailableError
+    for bad_path in ("", "   ", f"{bvh_lib_path}\x00evil"):
+        with pytest.raises(_bvh_native.BVHUnavailableError):
+            _bvh_native.load_bvh_library(lib_path=bad_path)
+
+
+def test_symlink_rejection_and_env_loading(
+    bvh_lib_path: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    link = tmp_path / "symlink_bvh.dylib"
+    link.symlink_to(bvh_lib_path)
+    dangling = tmp_path / "dangling_bvh.dylib"
+    dangling.symlink_to(tmp_path / "missing_target.dylib")
+
+    # Explicit lib_path rejects live and dangling symlinks
+    for target in (link, dangling):
+        assert not _bvh_native.bvh_available(lib_path=target)
+        with pytest.raises(_bvh_native.BVHUnavailableError, match="symlink"):
+            _bvh_native.load_bvh_library(lib_path=target)
+
+    # IVN_BVH_LIB rejects symlinks fail-closed even without explicit lib_path
+    monkeypatch.setenv("IVN_BVH_LIB", str(link))
+    with pytest.raises(_bvh_native.BVHUnavailableError, match="symlink"):
+        _bvh_native.load_bvh_library()
+
+    # Non-symlink IVN_BVH_LIB loads cleanly
+    monkeypatch.setenv("IVN_BVH_LIB", str(bvh_lib_path))
+    lib = _bvh_native.load_bvh_library()
+    assert lib is not None
+
+    # build_bvh refuses to overwrite through a symlink out_path
+    build_mod = _load_build_module()
+    with pytest.raises(build_mod.BVHBuildError, match="symlink"):
+        build_mod.build_bvh(out_path=link)
+
+
+def test_extreme_scales_sliver_cancellation_and_unaligned(bvh_lib_path: Path) -> None:
+    f1 = np.array([[0, 1, 2]], dtype=np.int64)
+    dbl_max = float(np.finfo(np.float64).max)
+    dbl_denorm = float(np.nextafter(0.0, 1.0))
+
+    # Huge triangle (quartic normal overflow in unscaled arithmetic)
+    v_huge = np.array([[0.0, 0.0, 0.0], [1e100, 0.0, 0.0], [0.0, 1e100, 0.0]], dtype=np.float64)
+    got_huge_tri = _bvh_native.batch_unsigned_distance(
+        v_huge, f1, np.array([[1e99, 1e99, 5.0]]), max_dist=10.0, lib_path=bvh_lib_path
+    )
+    assert abs(got_huge_tri[0] - 5.0) <= 1e-12
+
+    # Opposite-sign near-DBL_MAX vertices (subtraction overflow risk)
+    v_opp = np.array([[-1e307, 0.0, 0.0], [1e307, 0.0, 0.0], [0.0, 1e307, 0.0]], dtype=np.float64)
+    got_opp = _bvh_native.batch_unsigned_distance(
+        v_opp, f1, np.array([[0.0, 0.0, 5.0], [0.0, 0.5e307, 1e306]]),
+        max_dist=1e308, lib_path=bvh_lib_path,
+    )
+    assert abs(got_opp[0] - 5.0) <= 1e-12
+    assert abs(got_opp[1] - 1e306) <= 1e294
+
+    # DBL_MAX centroid overflow with 20 identical faces (must terminate cleanly)
+    v_hi = np.array([[dbl_max, 0.0, 0.0], [dbl_max, 1.0, 0.0], [dbl_max, 0.0, 1.0]], dtype=np.float64)
+    f20 = np.tile([[0, 1, 2]], (20, 1)).astype(np.int64)
+    got_hi = _bvh_native.batch_unsigned_distance(
+        v_hi, f20, np.array([[dbl_max, 0.2, 0.2]]), max_dist=10.0, lib_path=bvh_lib_path
+    )
+    assert got_hi[0] == 0.0
+
+    # Degenerate segment at edge=1e155
+    v_seg = np.array([[0.0, 0.0, 0.0], [1e155, 0.0, 0.0], [1e155, 0.0, 0.0]], dtype=np.float64)
+    got_seg = _bvh_native.batch_unsigned_distance(
+        v_seg, f1, np.array([[0.5e155, 0.0, 1.0]]), max_dist=10.0, lib_path=bvh_lib_path
+    )
+    assert abs(got_seg[0] - 1.0) <= 1e-12
+
+    # Tiny (1e-100), subnormal (1e-310), and denorm_min triangles
+    for scale in (1e-100, 1e-310):
+        v_tiny = np.array([[0.0, 0.0, 0.0], [scale, 0.0, 0.0], [0.0, scale, 0.0]], dtype=np.float64)
+        q_tiny = np.array([[0.25 * scale, 0.25 * scale, 0.5 * scale]], dtype=np.float64)
+        got_t = _bvh_native.batch_unsigned_distance(
+            v_tiny, f1, q_tiny, max_dist=10.0 * scale, lib_path=bvh_lib_path
+        )
+        assert abs(got_t[0] - 0.5 * scale) <= 1e-12 * scale
+
+    v_den = np.array(
+        [[0.0, 0.0, 0.0], [100.0 * dbl_denorm, 0.0, 0.0], [0.0, 100.0 * dbl_denorm, 0.0]],
+        dtype=np.float64,
+    )
+    q_den = np.array([[20.0 * dbl_denorm, 20.0 * dbl_denorm, 50.0 * dbl_denorm]], dtype=np.float64)
+    got_den = _bvh_native.batch_unsigned_distance(
+        v_den, f1, q_den, max_dist=1000.0 * dbl_denorm, lib_path=bvh_lib_path
+    )
+    assert abs(got_den[0] - 50.0 * dbl_denorm) <= 2.0 * dbl_denorm
+
+    # Mixed scale (tiny triangle at origin + normal triangle at 10 mm)
+    v_mix = np.array(
+        [
+            [0.0, 0.0, 0.0], [1e-100, 0.0, 0.0], [0.0, 1e-100, 0.0],
+            [10.0, 10.0, 10.0], [11.0, 10.0, 10.0], [10.0, 11.0, 10.0],
+        ],
+        dtype=np.float64,
+    )
+    f_mix = np.array([[0, 1, 2], [3, 4, 5]], dtype=np.int64)
+    got_mix = _bvh_native.batch_unsigned_distance(
+        v_mix, f_mix, np.array([[0.25e-100, 0.25e-100, 0.5e-100]]),
+        max_dist=1.0, lib_path=bvh_lib_path,
+    )
+    assert abs(got_mix[0] - 0.5e-100) <= 1e-112
+
+    # Safe-path multi-threaded bitwise determinism (tiny and huge max_dist)
+    v_u = np.array([[-1.0, -1.0, 0.0], [1.0, -1.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float64)
+    q_u_tiny = np.column_stack([
+        np.zeros(4500, dtype=np.float64),
+        np.zeros(4500, dtype=np.float64),
+        np.linspace(0.0, 2e-180, 4500),
+    ])
+    t1 = _bvh_native.batch_unsigned_distance(v_u, f1, q_u_tiny, max_dist=1e-180, n_threads=1, lib_path=bvh_lib_path)
+    t4 = _bvh_native.batch_unsigned_distance(v_u, f1, q_u_tiny, max_dist=1e-180, n_threads=4, lib_path=bvh_lib_path)
+    assert np.array_equal(t1.view(np.uint64), t4.view(np.uint64))
+    assert float(np.max(np.abs(t1 - np.minimum(q_u_tiny[:, 2], 1e-180)))) <= 1e-192
+
+    got_hmd = _bvh_native.batch_unsigned_distance(
+        v_u, f1, np.array([[0.0, 0.0, 1e180]]), max_dist=1e200, lib_path=bvh_lib_path
+    )
+    assert abs(got_hmd[0] - 1e180) <= 1e168
+
+    # Rotated near-collinear sliver exterior cancellation check (200 SE(3) poses)
+    rng = np.random.default_rng(999)
+    tri = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.5, 1e-13, 0.0]], dtype=np.float64)
+    pts = np.array(
+        [[0.5, -1e-6, 0.0], [0.5, -1e-7, 0.0], [0.5, -1e-8, 0.0],
+         [0.5, -1e-5, 0.0], [0.5, -1e-4, 0.0], [0.25, 1e-4, 0.0]],
+        dtype=np.float64,
+    )
+    true_d = np.array([1e-6, 1e-7, 1e-8, 1e-5, 1e-4, 1e-4], dtype=np.float64)
+    worst = 0.0
+    for _ in range(200):
+        rot = _random_rotation_matrix(rng)
+        shift = rng.uniform(-10.0, 10.0, size=(3,))
+        got_s = _bvh_native.batch_unsigned_distance(
+            tri @ rot.T + shift, f1, pts @ rot.T + shift, max_dist=10.0, lib_path=bvh_lib_path
+        )
+        worst = max(worst, float(np.max(np.abs(got_s - true_d))))
+    assert worst <= 1e-12, f"Rotated sliver cancellation worst_err={worst}"
+
+    # 1000 identical centroids + extreme n_threads clamped safely
+    f1000 = np.tile([[0, 1, 2]], (1000, 1)).astype(np.int64)
+    q_many = np.column_stack([
+        np.full(5000, 0.2), np.full(5000, 0.2), np.linspace(0.0, 5.0, 5000)
+    ])
+    d_one = _bvh_native.batch_unsigned_distance(v_u, f1000, q_many, max_dist=10.0, n_threads=1, lib_path=bvh_lib_path)
+    d_hi = _bvh_native.batch_unsigned_distance(v_u, f1000, q_many, max_dist=10.0, n_threads=100000, lib_path=bvh_lib_path)
+    assert np.array_equal(d_one.view(np.uint64), d_hi.view(np.uint64))
+
+    # Unaligned C-contiguous buffers must be copied safely before C++ dereference
+    def _unaligned(arr: np.ndarray) -> np.ndarray:
+        raw = np.zeros(arr.nbytes + 1, dtype=np.uint8)
+        view = np.frombuffer(raw[1:], dtype=arr.dtype).reshape(arr.shape)
+        view[...] = arr
+        assert not view.flags.aligned and view.flags.c_contiguous
+        return view
+
+    got_un = _bvh_native.batch_unsigned_distance(
+        _unaligned(v_u), _unaligned(f1), _unaligned(np.array([[0.0, 0.0, 2.0]], dtype=np.float64)),
+        max_dist=10.0, lib_path=bvh_lib_path,
+    )
+    assert abs(got_un[0] - 2.0) <= 1e-12
+
+
+def test_windows_build_command_flags_and_strict_compile(tmp_path: Path) -> None:
+    build_mod = _load_build_module()
+    src = BVH_SOURCE
+    out = tmp_path / "ivn_bvh.dll"
+
+    # MSVC cl.exe command flags
+    captured = []
+    with mock.patch.object(build_mod.shutil, "which", side_effect=lambda c: "cl.exe" if c == "cl" else None), \
+         mock.patch.object(build_mod, "_run_cmd", side_effect=lambda cmd, cwd=None: captured.append(list(cmd))):
+        build_mod._build_windows(src, out, "x86_64")
+    msvc_cmd = captured[0]
+    for flag in ("/std:c++17", "/permissive-", "/MT", "/W4", "/LD", "/link"):
+        assert flag in msvc_cmd, f"Missing MSVC flag {flag} in {msvc_cmd}"
+    assert any(a.startswith("/IMPLIB:") for a in msvc_cmd)
+
+    # MinGW g++ command flags
+    captured.clear()
+    with mock.patch.object(build_mod.shutil, "which", side_effect=lambda c: "g++" if c == "g++" else None), \
+         mock.patch.object(build_mod, "_probe_target_machine", return_value="x86_64-w64-mingw32"), \
+         mock.patch.object(build_mod, "_run_cmd", side_effect=lambda cmd, cwd=None: captured.append(list(cmd))):
+        build_mod._build_windows(src, out, "native")
+    mingw_cmd = captured[0]
+    for flag in ("-std=c++17", "-pthread", "-static", "-static-libgcc", "-static-libstdc++", "-Wpedantic"):
+        assert flag in mingw_cmd, f"Missing MinGW flag {flag} in {mingw_cmd}"
+
+    # Windows clang++ targeting MSVC must NOT pass GCC-only static-libgcc flags
+    captured.clear()
+    with mock.patch.object(build_mod.shutil, "which", side_effect=lambda c: "clang++" if c == "clang++" else None), \
+         mock.patch.object(build_mod, "_probe_target_machine", return_value="x86_64-pc-windows-msvc"), \
+         mock.patch.object(build_mod, "_run_cmd", side_effect=lambda cmd, cwd=None: captured.append(list(cmd))):
+        build_mod._build_windows(src, out, "x86_64")
+    cm_cmd = captured[0]
+    assert "-static-libgcc" not in cm_cmd and "-static-libstdc++" not in cm_cmd
+    assert any(a.startswith("-Wl,/IMPLIB:") for a in cm_cmd)
+
+    # Strict warning-free C++17 compile on host (POSIX)
+    if sys.platform != "win32" and _has_cxx_compiler():
+        cxx = shutil.which("clang++") or shutil.which("g++")
+        assert cxx is not None
+        strict_out = tmp_path / _bvh_native.default_library_filename()
+        cmd = [
+            cxx, "-std=c++17", "-O3", "-DNDEBUG", "-fPIC",
+            "-dynamiclib" if sys.platform == "darwin" else "-shared",
+            "-fvisibility=hidden",
+            "-Wall", "-Wextra", "-Wpedantic", "-Wconversion", "-Wsign-conversion",
+            "-Wshadow", "-Wundef", "-Wcast-align", "-Wfloat-equal", "-Werror",
+            str(src), "-o", str(strict_out),
+        ]
+        if sys.platform != "darwin":
+            cmd.append("-pthread")
+        subprocess.run(cmd, check=True, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        assert strict_out.is_file() and strict_out.stat().st_size > 0
 
 
 def test_real_upper_500k_query_microbenchmark(bvh_lib_path: Path) -> None:
