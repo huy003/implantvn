@@ -59,18 +59,38 @@ def _should_track_module(name: str) -> bool:
 
 @pytest.fixture(scope="module", autouse=True)
 def _module_sys_modules_cleanup():
-    """Snapshot and restore qt/slicer/ctk/ImplantVNLib modules across this module."""
+    """Snapshot and restore qt/slicer/ctk/ImplantVNLib modules and parent attrs."""
+    import types
+
     snapshot = {k: v for k, v in sys.modules.items() if _should_track_module(k)}
+    parent_attrs = {
+        k: set(vars(v).keys())
+        for k, v in snapshot.items()
+        if hasattr(v, "__dict__")
+    }
     yield
+    removed_modules: Dict[str, Any] = {}
     for key in list(sys.modules):
         if _should_track_module(key):
             if key in snapshot:
                 sys.modules[key] = snapshot[key]
             else:
-                sys.modules.pop(key, None)
+                removed_modules[key] = sys.modules.pop(key, None)
     for key, val in snapshot.items():
         if key not in sys.modules:
             sys.modules[key] = val
+    for parent_name, orig_names in parent_attrs.items():
+        parent_mod = snapshot.get(parent_name)
+        if parent_mod is None or not hasattr(parent_mod, "__dict__"):
+            continue
+        for attr_name, attr_val in list(vars(parent_mod).items()):
+            if attr_name in orig_names:
+                continue
+            full_name = f"{parent_name}.{attr_name}"
+            if isinstance(attr_val, types.ModuleType) or (
+                full_name in removed_modules and attr_val is removed_modules[full_name]
+            ):
+                delattr(parent_mod, attr_name)
 
 
 @pytest.fixture
