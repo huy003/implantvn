@@ -290,6 +290,10 @@ def _weld_exact(v: np.ndarray, f: np.ndarray) -> Tuple[np.ndarray, np.ndarray, i
         if n_bad == 0:
             return v, f, 0
         return v, np.ascontiguousarray(f[~bad]), n_bad
+    if v.dtype.kind == "f" and np.any((v == 0.0) & np.signbit(v)):
+        # Keep the first occurrence's sign bits deterministically across NumPy versions.
+        _, first_occ = np.unique(inv, return_index=True)
+        u = np.ascontiguousarray(v[first_occ])
     w = inv[f]
     bad = (w[:, 0] == w[:, 1]) | (w[:, 1] == w[:, 2]) | (w[:, 0] == w[:, 2])
     n_bad = int(bad.sum())
@@ -360,41 +364,16 @@ def _boundary_directed_edges(f: np.ndarray, nv: int) -> np.ndarray:
             u[:nf], v[:nf] = f[:, 0], f[:, 1]
             u[nf:2 * nf], v[nf:2 * nf] = f[:, 1], f[:, 2]
             u[2 * nf:], v[2 * nf:] = f[:, 2], f[:, 0]
-            lo = np.minimum(u, v)
-            hi = np.maximum(u, v)
-            # Pack forward count (u<=v) in low 32 bits and reverse count (u>v) in high 32 bits;
-            # m <= INT32_MAX guarantees neither lane can overflow or carry.
-            packed = np.where(u <= v, np.int64(1), np.int64(1) << 32)
-            mat = csr_matrix((packed, (lo, hi)), shape=(nv, nv)).tocoo()
-            fwd_c = mat.data & np.int64(0xFFFFFFFF)
-            rev_c = (mat.data >> 32) & np.int64(0xFFFFFFFF)
-            # Self-loops (r == c) are their own reverse edge, never boundary edges.
-            non_self = mat.row != mat.col
-            sel_fwd = non_self & (fwd_c > 0) & (rev_c == 0)
-            sel_rev = non_self & (rev_c > 0) & (fwd_c == 0)
-            rf = mat.row[sel_fwd].astype(np.int64, copy=False)
-            cf = mat.col[sel_fwd].astype(np.int64, copy=False)
-            rr = mat.row[sel_rev].astype(np.int64, copy=False)
-            cr = mat.col[sel_rev].astype(np.int64, copy=False)
-            if np.any(fwd_c[sel_fwd] > 1):
-                rep_f = fwd_c[sel_fwd]
-                rf = np.repeat(rf, rep_f)
-                cf = np.repeat(cf, rep_f)
-            if np.any(rev_c[sel_rev] > 1):
-                rep_r = rev_c[sel_rev]
-                rr = np.repeat(rr, rep_r)
-                cr = np.repeat(cr, rep_r)
-            n_fwd = rf.size
-            n_rev = rr.size
-            if n_fwd + n_rev == 0:
+            # Build directed count CSR (m <= INT32_MAX guarantees int32 counts never overflow),
+            # then filter in the exact original occurrence order of d (including duplicates).
+            mat = csr_matrix((np.ones(m, dtype=np.int32), (u, v)), shape=(nv, nv))
+            has_rev = np.asarray(mat[v, u]).ravel() != 0
+            keep = ~has_rev
+            if not np.any(keep):
                 return np.empty((0, 2), dtype=np.int64)
-            be = np.empty((n_fwd + n_rev, 2), dtype=np.int64)
-            if n_fwd:
-                be[:n_fwd, 0] = rf
-                be[:n_fwd, 1] = cf
-            if n_rev:
-                be[n_fwd:, 0] = cr
-                be[n_fwd:, 1] = rr
+            be = np.empty((int(np.count_nonzero(keep)), 2), dtype=np.int64)
+            be[:, 0] = u[keep]
+            be[:, 1] = v[keep]
             return be
         except Exception:  # noqa: BLE001 - fall back to pure NumPy sort
             pass
@@ -1034,7 +1013,9 @@ def refine_long_interior_edges(v: np.ndarray, f: np.ndarray, start: int, max_edg
         if cand.size == 0:
             break
         cln = np.linalg.norm(cur_v[ua[cand]] - cur_v[ub[cand]], axis=1)
-        split_ids = cand[cln > max_edge]
+        # Promote to float64 before comparing against max_edge to match scalar float(norm) > float(max_edge)
+        # across both NumPy 1.26.x and NumPy 2.x (NEP 50).
+        split_ids = cand[cln.astype(np.float64, copy=False) > float(max_edge)]
         if split_ids.size == 0:
             break
         newp = 0.5 * (vv[ua[split_ids]] + vv[ub[split_ids]])
@@ -1104,10 +1085,19 @@ def refine_long_interior_edges(v: np.ndarray, f: np.ndarray, start: int, max_edg
         tail = out
         if labels is not None:
             labels = np.repeat(labels, counts)
-    vout = np.ascontiguousarray(vv[:n_now]) if n_now > n_orig else v
+    if n_now > n_orig:
+        vout = np.ascontiguousarray(vv[:n_now])
+        if head.dtype == np.uint64 and head.size > 0 and int(head.max()) >= (1 << 63):
+            fout = np.vstack([head, tail.astype(np.uint64)])
+        else:
+            fout = np.vstack([head.astype(np.int64, copy=False), tail.astype(np.int64, copy=False)])
+    else:
+        vout = v
+        # Preserve exact original face dtype (never promote uint64 + int64 -> float64).
+        fout = f.copy()
     if labels is None:
-        return vout, np.vstack([head, tail])
-    return vout, np.vstack([head, tail]), labels
+        return vout, fout
+    return vout, fout, labels
 
 
 CAP_NEAR_PLANE_MM = 0.05   # A11-26: chỉ còn là TRẦN của cận chạm đo từ dữ liệu; nắp lệch mặt phẳng hơn mức này => quét đầy đủ (không rút gọn)

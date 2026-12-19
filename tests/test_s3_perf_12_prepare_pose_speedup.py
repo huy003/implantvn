@@ -103,7 +103,7 @@ def _ref_boundary_directed_edges(f: np.ndarray, nv: int) -> List[Tuple[int, int]
     d = np.concatenate([f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]]])
     k = d[:, 0].astype(np.int64) * nv + d[:, 1].astype(np.int64)
     rk = d[:, 1].astype(np.int64) * nv + d[:, 0].astype(np.int64)
-    return sorted((int(a), int(b)) for a, b in d[~np.isin(k, rk)].tolist())
+    return [(int(a), int(b)) for a, b in d[~np.isin(k, rk)].tolist()]
 
 
 def _ref_undirected_boundary_edges(f: np.ndarray) -> List[Tuple[int, int]]:
@@ -413,7 +413,7 @@ def test_edge_and_used_vertex_helpers_match_reference(monkeypatch):
             assert ic._has_duplicate_directed_edges(np.array([[0, 1, 2], [0, 1, 3]], dtype=np.int64), 4)
 
             for ff, nv in ((fo, len(vo)), (fh, len(vh)), (f_dup, len(vh)), (f_self, len(vh)), (f_empty, 0)):
-                got_be = sorted((int(a), int(b)) for a, b in ic._boundary_directed_edges(ff, nv).tolist())
+                got_be = [(int(a), int(b)) for a, b in ic._boundary_directed_edges(ff, nv).tolist()]
                 ref_be = _ref_boundary_directed_edges(ff, nv)
                 assert got_be == ref_be, f"mode={mode}"
 
@@ -554,6 +554,127 @@ def test_adversarial_s3_perf_12_regressions(monkeypatch):
     assert sorted(gp._undirected_boundary_edges(f_open, 0).tolist()) == [[0, 1], [1, 2], [2, 0]]
     with pytest.raises(ic.IOSCloseError):
         ic._validate_closed(np.empty((0, 3), dtype=np.float64), f_open)
+
+
+def test_astra_r2_boundary_order_two_fans_and_pyramid():
+    """R2 [P1-1]: _boundary_directed_edges must preserve exact stream order of d."""
+    # (a) Two disjoint 20-triangle equal-rim fans placed orthogonally (equal rim length tie!).
+    n = 20
+    ang = np.linspace(0.0, 2.0 * math.pi, n, endpoint=False)
+    r = 5.0
+    # Fan A lies in XY plane (normal +Z), shifted to x=0; Fan B lies in YZ plane (normal +X), shifted to x=20.
+    ring_a = np.column_stack([r * np.cos(ang), r * np.sin(ang), np.zeros(n)])
+    ring_b = np.column_stack([np.full(n, 20.0), r * np.cos(ang), r * np.sin(ang)])
+    v_fans = np.vstack([[[0.0, 0.0, 0.5]], ring_a, [[20.5, 0.0, 0.0]], ring_b])
+    fa = [[0, 1 + i, 1 + (i + 1) % n] for i in range(n)]
+    fb = [[n + 1, n + 2 + i, n + 2 + (i + 1) % n] for i in range(n)]
+    # Place Fan B faces BEFORE Fan A faces so original stream order selects Fan B first.
+    f_fans = np.asarray(fb + fa, dtype=np.int64)
+    got_be = [(int(a), int(b)) for a, b in ic._boundary_directed_edges(f_fans, len(v_fans)).tolist()]
+    ref_be = _ref_boundary_directed_edges(f_fans, len(v_fans))
+    assert got_be == ref_be
+
+    # Verify loop order and dominant rim normal match the reference stream order exactly.
+    loops_got = [lp.tolist() for lp in ic.boundary_loops(f_fans, len(v_fans))]
+    orig_bde = ic._boundary_directed_edges
+    try:
+        ic._boundary_directed_edges = lambda ff, nv: np.asarray(_ref_boundary_directed_edges(ff, nv), dtype=np.int64)
+        loops_ref = [lp.tolist() for lp in ic.boundary_loops(f_fans, len(v_fans))]
+    finally:
+        ic._boundary_directed_edges = orig_bde
+    assert loops_got == loops_ref
+    # Verify SVD normal of the first selected loop matches (no 90 deg flip).
+    p_got = v_fans[loops_got[0]]
+    p_ref = v_fans[loops_ref[0]]
+    n_got = np.linalg.svd(p_got - p_got.mean(axis=0), full_matrices=False)[2][2]
+    n_ref = np.linalg.svd(p_ref - p_ref.mean(axis=0), full_matrices=False)[2][2]
+    assert abs(float(n_got @ n_ref)) == pytest.approx(1.0, abs=1e-12)
+
+    # (b) 4-triangle planar pyramid: loop [2, 1, 0, 3] and cap diagonal (1, 3).
+    vp = np.array([[0.0, 0.0, 0.0], [0.8, 0.0, 0.0], [0.8, 0.6, 0.0], [0.0, 0.6, 0.0], [0.4, 0.2, 2.0]], dtype=np.float64)
+    fp = np.array([[1, 2, 4], [2, 3, 4], [3, 0, 4], [0, 1, 4]], dtype=np.int64)
+    loops_p = [lp.tolist() for lp in ic.boundary_loops(fp, len(vp))]
+    assert loops_p == [[2, 1, 0, 3]]
+    params = ic.IOSCloseParams(
+        max_hole_diameter_mm=10.0,
+        base_extrusion_depth_mm=None,
+        max_base_loops=0,
+        max_filled_area_fraction=10.0,
+        min_component_faces=0,
+        backend="numpy",
+        preset_source="test_r2",
+    )
+    v_out, f_out, rep = ic.close_open_scan(vp, fp, params=params, crop_roi=ic.CropROI((0.0, 0.0, 1.0), 2.0))
+    assert rep.is_closed
+    cap_faces = f_out[len(fp):]
+    assert cap_faces.shape == (2, 3)
+    assert cap_faces.tolist() == [[3, 2, 1], [1, 0, 3]]
+    # Check cap diagonal is (1, 3) (both new cap triangles contain vertices 1 and 3).
+    for tri in cap_faces.tolist():
+        assert 1 in tri and 3 in tri
+    assert np.array_equal(v_out, vp)
+
+
+def test_astra_r2_refine_face_dtypes_and_float32_threshold():
+    """R2 [P2-1, P2-2]: preserve integer face dtypes on no-split/split and float64 threshold compare."""
+    v = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [1, 1, 0.0]], dtype=np.float64)
+    # No-split across all integer face dtypes (including uint64 which previously promoted to float64!).
+    for dt in (np.uint64, np.int32, np.uint32, np.int64):
+        f_dt = np.array([[0, 1, 2], [1, 3, 2]], dtype=dt)
+        v_o, f_o = ic.refine_long_interior_edges(v, f_dt, 1, 10.0)
+        assert f_o.dtype == dt
+        assert np.array_equal(f_o, f_dt)
+        assert v[f_o].shape == (2, 3, 3)
+
+    # Split case with uint64/int32/uint32/int64 head must stay integer and indexable.
+    v_big = np.array([[0, 0, 0], [10, 0, 0], [0, 10, 0], [10, 10, 0.0], [0, 0, 5.0]], dtype=np.float64)
+    for dt in (np.uint64, np.int32, np.uint32, np.int64):
+        f_dt = np.array([[0, 4, 1], [0, 1, 2], [1, 3, 2]], dtype=dt)
+        v_o, f_o = ic.refine_long_interior_edges(v_big, f_dt, 1, 1.5)
+        assert f_o.dtype.kind in "iu"
+        assert v_o[f_o].shape[1:] == (3, 3)
+
+    # [P2-2] float32 edge length 0.10000000149011612 > 0.1 and float32 1.0 > nextafter(1.0, 0.0).
+    v_f32_a = np.array([[0.0, 0.0, 0.0], [0.1, 0.0, 0.0], [0.0, 0.05, 0.0], [0.1, 0.05, 0.0]], dtype=np.float32)
+    f_q = np.array([[0, 1, 2], [1, 3, 2]], dtype=np.int64)
+    v_sa, f_sa = ic.refine_long_interior_edges(v_f32_a, f_q, 0, 0.1)
+    assert f_sa.shape[0] > f_q.shape[0]
+    assert v_sa.shape[0] > v_f32_a.shape[0]
+
+    v_f32_b = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.5, 0.0], [1.0, 0.5, 0.0]], dtype=np.float32)
+    thresh = float(np.nextafter(1.0, 0.0))
+    v_sb, f_sb = ic.refine_long_interior_edges(v_f32_b, f_q, 0, thresh)
+    assert f_sb.shape[0] > f_q.shape[0]
+    assert v_sb.shape[0] > v_f32_b.shape[0]
+
+
+def test_astra_r2_weld_exact_fallback_preserves_first_signed_zero():
+    """R2 [P3-1]: _weld_exact fallback preserves first occurrence sign bits for -0.0/+0.0."""
+    for dt in (np.float32, np.float64):
+        base = np.array(
+            [
+                [-0.0, 1.0, 2.0],
+                [0.0, 1.0, 2.0],
+                [0.0, 2.0, 3.0],
+                [-0.0, 2.0, 3.0],
+                [1.0, 0.0, -0.0],
+                [1.0, -0.0, 0.0],
+            ],
+            dtype=dt,
+        )
+        if dt == np.float64:
+            base = np.vstack([base, [[np.nan, 0.0, 0.0]]])
+        # Repeat rows to push into unsorted tie territory.
+        v = np.vstack([base, base[:2], base[2:4], base[4:6]])
+        f = np.array([[0, 1, 2], [2, 3, 4], [4, 5, 0]], dtype=np.int64)
+        u_got, _, _ = ic._weld_exact(v, f)
+        v_norm = np.where(v == 0.0, 0.0, v)
+        for i in range(u_got.shape[0]):
+            if np.any(np.isnan(u_got[i])):
+                continue
+            target = np.where(u_got[i] == 0.0, 0.0, u_got[i])
+            first = int(np.flatnonzero(np.all(v_norm == target, axis=1))[0])
+            assert np.array_equal(np.signbit(u_got[i]), np.signbit(v[first]))
 
 
 def test_prepare_pose_real_bundles_smoke_when_available():
