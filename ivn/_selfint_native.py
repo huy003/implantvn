@@ -125,7 +125,12 @@ def _is_symlink_or_reparse(st: os.stat_result) -> bool:
 
 
 def _validate_library_path(raw_path: _PathLike, *, require_file: bool) -> Optional[Path]:
-    raw_str = os.fspath(raw_path)
+    try:
+        raw_str = os.fspath(raw_path)
+    except TypeError as exc:
+        raise SelfIntUnavailableError(
+            f"Invalid native self-intersection library path: {raw_path!r}"
+        ) from exc
     if isinstance(raw_str, bytes):
         raw_str = os.fsdecode(raw_str)
     if not raw_str or not raw_str.strip() or "\x00" in raw_str:
@@ -250,7 +255,7 @@ def _validate_eps(eps: Any, vertices: np.ndarray) -> float:
         raise ValueError(f"eps must be a non-negative finite float, got {eps!r}") from exc
     if not math.isfinite(value) or value < 0.0:
         raise ValueError(f"eps must be finite and >= 0, got {value!r}")
-    return value
+    return 0.0 if value == 0.0 else value
 
 
 def _as_aligned_contiguous(arr: np.ndarray, dtype: Any) -> np.ndarray:
@@ -392,7 +397,14 @@ def detect_self_intersections(
             raise RuntimeError(f"ivn_selfint_detect failed: {msg}")
         raise ValueError(f"ivn_selfint_detect failed: {msg}")
 
+    n_hits = int(out_n_hits.value)
+    n_cop = int(out_n_cop.value)
     n_wit = int(out_n_wit.value)
+    if n_hits < 0 or n_cop < 0 or n_wit < 0 or n_wit > mw_arg or n_wit > n_hits:
+        raise RuntimeError(
+            "ivn_selfint_detect returned invalid counts: "
+            f"n_hits={n_hits}, n_coplanar={n_cop}, n_witnesses={n_wit}, max_witnesses={mw_arg}"
+        )
     if n_wit > 0:
         pairs_out = np.ascontiguousarray(wit_pairs_buf[:n_wit], dtype=np.int64)
         kinds_out = np.ascontiguousarray(wit_kinds_buf[:n_wit], dtype=np.int32)
@@ -401,8 +413,8 @@ def detect_self_intersections(
         kinds_out = np.empty((0,), dtype=np.int32)
 
     return SelfIntResult(
-        n_hits=int(out_n_hits.value),
-        n_coplanar=int(out_n_cop.value),
+        n_hits=n_hits,
+        n_coplanar=n_cop,
         witness_pairs=pairs_out,
         witness_kinds=kinds_out,
     )

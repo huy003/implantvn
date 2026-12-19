@@ -1072,7 +1072,9 @@ inline IntervalBounds compute_interval_bounds(
             const double dt = (obi + obj) / den_min + 4.0 * kEps;
             const double pj = t[j][ax];
             const double pt_c = pi + (pj - pi) * tt;
-            const double err_c = std::abs(pj - pi) * dt + 8.0 * kEps * (std::abs(pi) + std::abs(pj));
+            const double err_c = std::abs(pj - pi) * dt +
+                                 8.0 * kEps * (std::abs(pi) + std::abs(pj)) +
+                                 4.0 * std::numeric_limits<double>::denorm_min();
             const double lo_v = pt_c - err_c;
             const double hi_v = pt_c + err_c;
             lo_min = std::min(lo_min, lo_v);
@@ -1985,7 +1987,13 @@ inline void tri_tri_exact(const TriData& a, const TriData& b, bool aabb_overlap_
 // ---------------------------------------------------------------------------
 // Pair evaluation (exact parity with ivn/mesh_selfint.py::self_intersections)
 // ---------------------------------------------------------------------------
-inline PairVerdict eval_pair(const TriData& a, const TriData& b, bool aabb_overlap_zero, bool check_patch) {
+inline PairVerdict eval_pair(const TriData& a_in, const TriData& b_in, bool aabb_overlap_zero, bool check_patch) {
+    // Canonicalize to ascending face_id order to match ivn/mesh_selfint.py::self_intersections,
+    // which evaluates (i, j) with i < j and projects near-coplanar pairs using argmax(|n(a)|).
+    const bool swap_ab = a_in.face_id > b_in.face_id;
+    const TriData& a = swap_ab ? b_in : a_in;
+    const TriData& b = swap_ab ? a_in : b_in;
+
     if (a.n_state == 2 || b.n_state == 2) {
         return PairVerdict{false, false, 0};
     }
@@ -2013,10 +2021,29 @@ inline PairVerdict eval_pair(const TriData& a, const TriData& b, bool aabb_overl
     }
 
     // check_patch == true
+    const double ulp = pair_ulp(a, b);
     if (!aabb_overlap_zero) {
-        // Disjoint unpadded AABBs cannot yield proper hit or positive-area overlap.
+        // Disjoint unpadded AABBs cannot yield proper transverse or exact-coplanar overlap,
+        // but near-coplanar pairs inside eps-padded AABBs (e.g. 1..4 ulp separated double
+        // sheets) must still be tested for positive-area 2D overlap to match mesh_selfint.py.
+        if (a.n_state == 1) {
+            for (int k = 0; k < 3; ++k) {
+                if (shared_b[k]) continue;
+                bool orient_nz = false;
+                if (tip_near_plane_stage_a_reject(a, b.v[k], ulp, orient_nz)) {
+                    return PairVerdict{false, false, 0};
+                }
+            }
+        }
         const bool cop = is_exact_coplanar_only(a, b, shared);
-        return PairVerdict{false, cop, 0};
+        if (cop) {
+            return PairVerdict{false, true, 0};
+        }
+        if (shared < 3 && near_coplanar_shared(a, b, shared_a, shared_b, ulp)) {
+            const bool ov = coplanar_overlap(a, b, /*exact_coplanar_rows=*/false);
+            return PairVerdict{ov, false, ov ? kKindNearCoplanarOverlap : 0};
+        }
+        return PairVerdict{false, false, 0};
     }
 
     if (shared == 3) {
@@ -2030,7 +2057,6 @@ inline PairVerdict eval_pair(const TriData& a, const TriData& b, bool aabb_overl
     }
 
     // Fast exact rejection on real manifold meshes (shared == 2, 1, or 0)
-    const double ulp = pair_ulp(a, b);
     if (shared == 2) {
         // Transverse hits are suppressed (h &= shared < 2). Only coplanar or near-coplanar overlap matters.
         if (a.n_state == 1) {
@@ -2635,9 +2661,11 @@ extern "C" IVN_SELFINT_API int32_t ivn_selfint_detect(
     }
 
     const size_t max_size_t = std::numeric_limits<size_t>::max();
+    const uint64_t max_ptrdiff = static_cast<uint64_t>(std::numeric_limits<std::ptrdiff_t>::max());
     if (static_cast<uint64_t>(n_vertices) > max_size_t / 3ULL ||
         static_cast<uint64_t>(n_faces) > max_size_t / 3ULL ||
-        static_cast<uint64_t>(max_witnesses) > max_size_t / 2ULL) {
+        static_cast<uint64_t>(max_witnesses) > max_size_t / 2ULL ||
+        static_cast<uint64_t>(max_witnesses) > max_ptrdiff) {
         return 6;
     }
 
