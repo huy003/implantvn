@@ -2339,6 +2339,58 @@ def _require_qt(qt_module: Any) -> Any:
     return mod
 
 
+_CLINICIAN_F06_REPLACEMENTS: Tuple[Tuple[str, str], ...] = (
+    (
+        "Hình ảnh DICOM – CBCT & Chuẩn F06",
+        "Hình ảnh DICOM – CBCT & Kiểm soát giá trị xám chưa hiệu chuẩn",
+    ),
+    (
+        "Đang khóa an toàn F06 (chặn gán hiệu chuẩn sai cho CBCT)",
+        "Đang khóa an toàn (chặn gán sai thang xám CBCT chưa hiệu chuẩn)",
+    ),
+    (
+        "Giá trị xám CBCT chưa hiệu chuẩn (F06)",
+        "Giá trị xám CBCT chưa hiệu chuẩn",
+    ),
+    (
+        "đúng chuẩn F06",
+        "theo quy định kiểm soát giá trị xám CBCT chưa hiệu chuẩn",
+    ),
+    (
+        "Chặn theo F06:",
+        "Chặn an toàn (chưa hiệu chuẩn):",
+    ),
+    (
+        "Chuẩn F06",
+        "Kiểm soát giá trị xám CBCT chưa hiệu chuẩn",
+    ),
+    (
+        "chuẩn F06",
+        "kiểm soát giá trị xám CBCT chưa hiệu chuẩn",
+    ),
+    (
+        " (F06)",
+        "",
+    ),
+)
+
+_CLINICIAN_F06_TOKEN_RE = re.compile(r"\(\s*F06\s*\)|\bF06\b")
+
+
+def format_clinician_qc_text(text: str) -> str:
+    """Render plain clinical Vietnamese for Doctor-view labels without internal F06 spec tokens.
+
+    Canonical technical enums, JSON payloads, and tooltips keep the original ``F06`` identifiers.
+    """
+    out = str(text or "")
+    for raw, clean in _CLINICIAN_F06_REPLACEMENTS:
+        if raw in out:
+            out = out.replace(raw, clean)
+    if "F06" in out:
+        out = _CLINICIAN_F06_TOKEN_RE.sub("giá trị xám CBCT chưa hiệu chuẩn", out)
+    return re.sub(r"\s{2,}", " ", out).strip()
+
+
 def _format_meta_label_vi(state: CaseQcDashboardState) -> str:
     raw_case = str(state.case_label)
     case_txt = _CASE_LABELS_VI.get(raw_case, raw_case)
@@ -2533,9 +2585,12 @@ class StudioCaseQcDashboard:
             row_frame = q.QFrame()
             row_frame.setObjectName(f"dibixQcRow_{domain_key}")
             _set_policy(row_frame, pref_pol, min_exp_pol)
-            domain_label = q.QLabel(QC_DOMAIN_TITLES_VI[domain_key])
+            domain_title_clinician = format_clinician_qc_text(QC_DOMAIN_TITLES_VI[domain_key])
+            domain_label = q.QLabel(domain_title_clinician)
             domain_label.setObjectName(f"dibixQcDomain_{domain_key}")
             domain_label.setWordWrap(True)
+            if hasattr(domain_label, "setToolTip") and callable(domain_label.setToolTip):
+                domain_label.setToolTip(QC_DOMAIN_TITLES_VI[domain_key])
             _set_policy(domain_label, pref_pol, min_exp_pol)
             if hasattr(domain_label, "setContentsMargins") and callable(domain_label.setContentsMargins):
                 domain_label.setContentsMargins(2, 4, 2, 4)
@@ -2562,7 +2617,7 @@ class StudioCaseQcDashboard:
             nav_btn = q.QPushButton(f"Bước {step_id}")
             nav_btn.setObjectName("dibixActionBtn")
             _set_fixed_btn_policy(nav_btn, q)
-            nav_btn.setToolTip(f"Chuyển tới Bước {step_id} để kiểm tra phân hệ {QC_DOMAIN_TITLES_VI[domain_key]}.")
+            nav_btn.setToolTip(f"Chuyển tới Bước {step_id} để kiểm tra phân hệ {domain_title_clinician}.")
             nav_btn.clicked.connect(lambda _checked=False, dk=domain_key: self.navigate_to_domain(dk))
 
             if self._compact:
@@ -2665,7 +2720,10 @@ class StudioCaseQcDashboard:
         self.overall_badge.setText(
             f"QC: {_STATUS_BADGE_VI[state.overall_status]} ({passed}/{total}) · {state.evidence_tier}"
         )
-        self.meta_label.setText(_format_meta_label_vi(state))
+        raw_meta = _format_meta_label_vi(state)
+        self.meta_label.setText(format_clinician_qc_text(raw_meta))
+        if hasattr(self.meta_label, "setToolTip") and callable(self.meta_label.setToolTip):
+            self.meta_label.setToolTip(raw_meta)
         sp_cls = getattr(self._qt, "QSizePolicy", None)
         pref_pol = getattr(sp_cls, "Preferred", None) if sp_cls is not None else None
         min_exp_pol = getattr(sp_cls, "MinimumExpanding", getattr(sp_cls, "Minimum", pref_pol)) if sp_cls is not None else None
@@ -2675,13 +2733,21 @@ class StudioCaseQcDashboard:
             widgets = self.card_rows[card.domain_key]
             dom_lbl = widgets["domain_label"]
             st_lbl = widgets["status_label"]
-            status_text = f"[{_STATUS_BADGE_VI[card.status]}] {card.reason_summary_vi}"
-            dom_lbl.setText(card.title_vi)
+            dom_text = format_clinician_qc_text(card.title_vi)
+            status_text = f"[{_STATUS_BADGE_VI[card.status]}] {format_clinician_qc_text(card.reason_summary_vi)}"
+            codes_audit = ", ".join(card.reason_codes)
+            dom_lbl.setText(dom_text)
+            if hasattr(dom_lbl, "setToolTip") and callable(dom_lbl.setToolTip):
+                dom_lbl.setToolTip(card.title_vi)
             st_lbl.setText(status_text)
-            st_lbl.setToolTip(card.reason_summary_vi)
+            st_lbl.setToolTip(
+                f"{card.reason_summary_vi} · Mã kiểm soát: {codes_audit}"
+                if codes_audit
+                else card.reason_summary_vi
+            )
             widgets["nav_btn"].setText(f"Bước {card.target_step_id}")
             for lbl, txt, aw in (
-                (dom_lbl, card.title_vi, dom_avail),
+                (dom_lbl, dom_text, dom_avail),
                 (st_lbl, status_text, status_avail),
             ):
                 if hasattr(lbl, "setMaximumHeight") and callable(lbl.setMaximumHeight):
@@ -2761,6 +2827,7 @@ __all__ = [
     "collect_live_case_qc_inputs",
     "compute_overall_qc_status",
     "dumps_case_qc_dashboard_json",
+    "format_clinician_qc_text",
     "format_dashboard_summary_vi",
     "resolve_domain_target_step",
     "serialize_case_qc_dashboard",

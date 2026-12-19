@@ -836,7 +836,7 @@ class ShellSessionAdapter:
 
         steps.append(_step_restore_and_apply)
 
-        def _step_finalize() -> None:
+        def _step_fit_views() -> None:
             reset_fn = getattr(shell, "_reset_slice_orientations_safe", None) if shell is not None else None
             if callable(reset_fn):
                 reset_fn()
@@ -846,9 +846,12 @@ class ShellSessionAdapter:
                 from .main_shell import _visible_fit_meshes
 
                 fit_views(scene.volume_node, _visible_fit_meshes(scene))
+
+        def _step_finish_open() -> None:
             panel._finish_open(state, bundle, target, preinstalled=True)
 
-        steps.append(_step_finalize)
+        steps.append(_step_fit_views)
+        steps.append(_step_finish_open)
 
         def _pump_next() -> None:
             t0 = time.perf_counter()

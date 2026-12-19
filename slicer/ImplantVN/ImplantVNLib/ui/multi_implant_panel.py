@@ -416,6 +416,16 @@ _MI_FAIL_STYLE = "background-color: #7f1d1d; color: #fef2f2; border-left: 4px so
 _MI_UNKNOWN_STYLE = "background-color: #78350f; color: #fffbeb; border-left: 4px solid #f59e0b; padding: 6px 8px; border-radius: 3px; font-weight: 600;"
 _OPPOSING_GHOST_OPACITY = 0.16
 _OPPOSING_GHOST_COLOR = (0.74, 0.78, 0.84)
+_OPPOSING_GHOST_NAME_VI = "Bao giới hạn hàm đối (NHÁP)"
+_GINGIVA_GHOST_OPACITY = 0.22
+_GINGIVA_GHOST_COLOR = (0.90, 0.65, 0.68)
+_BRIDGE_PREVIEW_OPACITY = 0.62
+_BRIDGE_PREVIEW_BONE_OPACITY = 0.25
+_BRIDGE_BONE_SEGMENT_IDS = ("ivn_bone", "ivn_mandible", "ivn_maxilla")
+_BRIDGE_LEGEND_VI = (
+    "Chú giải 3D: Khung mờ xám = Bao giới hạn hàm đối (NHÁP) · "
+    "Cầu đỏ/vàng = Cầu ảo (NHÁP) · Trụ = Implant đa trụ"
+)
 _BRIDGE_BLOCKED_COLOR = (0.92, 0.34, 0.28)
 _BRIDGE_OK_COLOR = (1.0, 0.83, 0.48)
 
@@ -960,6 +970,9 @@ class MultiImplantPanel:
             self.preview_button.setMinimumHeight(30)
         self.cancel_button = button(layout, "Hủy / xóa kết quả", self.invalidate)
         self.status = note(layout, "")
+        self.preview_legend = note(layout, "")
+        if hasattr(self.preview_legend, "setVisible") and callable(self.preview_legend.setVisible):
+            self.preview_legend.setVisible(False)
         self.allonx_label = note(layout, "")
         self.papilla_label = note(layout, "")
         self.papilla_assumptions_box = ctk.ctkCollapsibleButton()
@@ -1957,59 +1970,175 @@ class MultiImplantPanel:
         _autofit_report_height(report, text)
 
     def _ghost_opposing_node(self) -> None:
-        """Render the bound opposing arch model subtly as a translucent ghost during bridge preview."""
+        """Render opposing arch as a soft labeled wireframe envelope and keep implants visible."""
         nodes = getattr(self, "nodes", None)
         opp_box = nodes.get("opposing") if isinstance(nodes, dict) else None
         opp_node = opp_box.currentNode() if opp_box is not None and callable(getattr(opp_box, "currentNode", None)) else None
-        if opp_node is None:
-            return
-        saved = getattr(self, "_ghosted_opposing", None)
-        if saved is not None and saved[0] is opp_node:
-            return
-        self._restore_opposing_node()
-        get_disp = getattr(opp_node, "GetDisplayNode", None)
-        disp = get_disp() if callable(get_disp) else None
-        if disp is None:
-            return
-        prev_opacity = None
-        if callable(getattr(disp, "GetOpacity", None)):
-            try:
-                prev_opacity = float(disp.GetOpacity())
-            except (TypeError, ValueError):
-                prev_opacity = None
-        prev_color = None
-        if callable(getattr(disp, "GetColor", None)):
-            try:
-                c = disp.GetColor()
-                if c is not None and len(c) == 3:
-                    prev_color = (float(c[0]), float(c[1]), float(c[2]))
-            except (TypeError, ValueError):
-                prev_color = None
-        if callable(getattr(disp, "SetOpacity", None)):
-            disp.SetOpacity(_OPPOSING_GHOST_OPACITY)
-        if callable(getattr(disp, "SetColor", None)):
-            disp.SetColor(*_OPPOSING_GHOST_COLOR)
-        self._ghosted_opposing = (opp_node, prev_opacity, prev_color)
+        if opp_node is not None:
+            saved = getattr(self, "_ghosted_opposing", None)
+            if saved is None or saved[0] is not opp_node:
+                self._restore_opposing_node()
+                get_disp = getattr(opp_node, "GetDisplayNode", None)
+                disp = get_disp() if callable(get_disp) else None
+                if disp is not None:
+                    prev_opacity = None
+                    if callable(getattr(disp, "GetOpacity", None)):
+                        try:
+                            prev_opacity = float(disp.GetOpacity())
+                        except (TypeError, ValueError):
+                            prev_opacity = None
+                    prev_color = None
+                    if callable(getattr(disp, "GetColor", None)):
+                        try:
+                            c = disp.GetColor()
+                            if c is not None and len(c) == 3:
+                                prev_color = (float(c[0]), float(c[1]), float(c[2]))
+                        except (TypeError, ValueError):
+                            prev_color = None
+                    prev_repr = None
+                    if callable(getattr(disp, "GetRepresentation", None)):
+                        try:
+                            prev_repr = int(disp.GetRepresentation())
+                        except (TypeError, ValueError):
+                            prev_repr = None
+                    prev_bf = None
+                    if callable(getattr(disp, "GetBackfaceCulling", None)):
+                        try:
+                            prev_bf = bool(disp.GetBackfaceCulling())
+                        except (TypeError, ValueError):
+                            prev_bf = None
+                    prev_name = None
+                    if callable(getattr(opp_node, "GetName", None)):
+                        try:
+                            raw_n = opp_node.GetName()
+                            prev_name = str(raw_n) if raw_n is not None else None
+                        except (TypeError, ValueError):
+                            prev_name = None
+                    if callable(getattr(disp, "SetOpacity", None)):
+                        disp.SetOpacity(_OPPOSING_GHOST_OPACITY)
+                    if callable(getattr(disp, "SetColor", None)):
+                        disp.SetColor(*_OPPOSING_GHOST_COLOR)
+                    if callable(getattr(disp, "SetRepresentation", None)):
+                        disp.SetRepresentation(1)  # VTK wireframe cage for antagonist envelope
+                    if callable(getattr(disp, "SetBackfaceCulling", None)):
+                        disp.SetBackfaceCulling(True)
+                    if callable(getattr(opp_node, "SetName", None)):
+                        opp_node.SetName(_OPPOSING_GHOST_NAME_VI)
+                    if callable(getattr(opp_node, "SetAttribute", None)):
+                        opp_node.SetAttribute("ImplantVN.LegendVi", _OPPOSING_GHOST_NAME_VI)
+                    self._ghosted_opposing = (opp_node, prev_opacity, prev_color, prev_repr, prev_bf, prev_name)
+        self._ghost_gingiva_and_bone()
+
+    def _ghost_gingiva_and_bone(self) -> None:
+        """Make gingiva model and bone segment translucent so multi-unit implant cylinders show in 3D."""
+        nodes = getattr(self, "nodes", None)
+        gin_box = nodes.get("gingiva") if isinstance(nodes, dict) else None
+        gin_node = gin_box.currentNode() if gin_box is not None and callable(getattr(gin_box, "currentNode", None)) else None
+        if gin_node is not None and getattr(self, "_ghosted_gingiva", None) is None:
+            get_disp = getattr(gin_node, "GetDisplayNode", None)
+            disp = get_disp() if callable(get_disp) else None
+            if disp is not None:
+                prev_op = None
+                if callable(getattr(disp, "GetOpacity", None)):
+                    try:
+                        prev_op = float(disp.GetOpacity())
+                    except (TypeError, ValueError):
+                        prev_op = None
+                prev_col = None
+                if callable(getattr(disp, "GetColor", None)):
+                    try:
+                        c = disp.GetColor()
+                        if c is not None and len(c) == 3:
+                            prev_col = (float(c[0]), float(c[1]), float(c[2]))
+                    except (TypeError, ValueError):
+                        prev_col = None
+                if callable(getattr(disp, "SetOpacity", None)):
+                    disp.SetOpacity(_GINGIVA_GHOST_OPACITY)
+                if callable(getattr(disp, "SetColor", None)):
+                    disp.SetColor(*_GINGIVA_GHOST_COLOR)
+                self._ghosted_gingiva = (gin_node, prev_op, prev_col)
+
+        if getattr(self, "_saved_bone_opacities", None) is None:
+            session = getattr(self, "session", None)
+            scene = getattr(session, "demo_scene", None) if session is not None else None
+            seg_node = getattr(scene, "segmentation_node", None) if scene is not None else None
+            get_sdisp = getattr(seg_node, "GetDisplayNode", None) if seg_node is not None else None
+            sdisp = get_sdisp() if callable(get_sdisp) else None
+            get_op3d = getattr(sdisp, "GetSegmentOpacity3D", None) if sdisp is not None else None
+            set_op3d = getattr(sdisp, "SetSegmentOpacity3D", None) if sdisp is not None else None
+            if sdisp is not None and callable(set_op3d):
+                seg = seg_node.GetSegmentation() if callable(getattr(seg_node, "GetSegmentation", None)) else None
+                saved_map: List[Tuple[str, Optional[float]]] = []
+                for sid in _BRIDGE_BONE_SEGMENT_IDS:
+                    if seg is not None and callable(getattr(seg, "GetSegment", None)) and seg.GetSegment(sid) is None:
+                        continue
+                    prev_b = None
+                    if callable(get_op3d):
+                        try:
+                            prev_b = float(get_op3d(sid))
+                        except (RuntimeError, TypeError, ValueError) as exc:
+                            _LOG.debug("MultiImplantPanel: GetSegmentOpacity3D(%s) skipped (%s)", sid, type(exc).__name__)
+                    try:
+                        set_op3d(sid, _BRIDGE_PREVIEW_BONE_OPACITY)
+                        saved_map.append((sid, prev_b))
+                    except (RuntimeError, TypeError, ValueError) as exc:
+                        _LOG.debug("MultiImplantPanel: SetSegmentOpacity3D(%s) skipped (%s)", sid, type(exc).__name__)
+                if saved_map:
+                    self._saved_bone_opacities = (sdisp, saved_map)
 
     def _restore_opposing_node(self) -> None:
         saved = getattr(self, "_ghosted_opposing", None)
         self._ghosted_opposing = None
-        if saved is None:
-            return
-        opp_node, prev_opacity, prev_color = saved
-        if opp_node is None:
-            return
-        get_scene = getattr(opp_node, "GetScene", None)
-        if callable(get_scene) and get_scene() is None:
-            return
-        get_disp = getattr(opp_node, "GetDisplayNode", None)
-        disp = get_disp() if callable(get_disp) else None
-        if disp is None:
-            return
-        if prev_opacity is not None and callable(getattr(disp, "SetOpacity", None)):
-            disp.SetOpacity(prev_opacity)
-        if prev_color is not None and callable(getattr(disp, "SetColor", None)):
-            disp.SetColor(*prev_color)
+        if saved is not None:
+            opp_node, prev_opacity, prev_color = saved[0], saved[1], saved[2]
+            prev_repr = saved[3] if len(saved) > 3 else None
+            prev_bf = saved[4] if len(saved) > 4 else None
+            prev_name = saved[5] if len(saved) > 5 else None
+            if opp_node is not None:
+                get_scene = getattr(opp_node, "GetScene", None)
+                if not (callable(get_scene) and get_scene() is None):
+                    get_disp = getattr(opp_node, "GetDisplayNode", None)
+                    disp = get_disp() if callable(get_disp) else None
+                    if disp is not None:
+                        if prev_opacity is not None and callable(getattr(disp, "SetOpacity", None)):
+                            disp.SetOpacity(prev_opacity)
+                        if prev_color is not None and callable(getattr(disp, "SetColor", None)):
+                            disp.SetColor(*prev_color)
+                        if prev_repr is not None and callable(getattr(disp, "SetRepresentation", None)):
+                            disp.SetRepresentation(prev_repr)
+                        if prev_bf is not None and callable(getattr(disp, "SetBackfaceCulling", None)):
+                            disp.SetBackfaceCulling(prev_bf)
+                    if prev_name is not None and callable(getattr(opp_node, "SetName", None)):
+                        opp_node.SetName(prev_name)
+
+        saved_g = getattr(self, "_ghosted_gingiva", None)
+        self._ghosted_gingiva = None
+        if saved_g is not None:
+            gin_node, prev_gop, prev_gcol = saved_g
+            if gin_node is not None:
+                get_scene = getattr(gin_node, "GetScene", None)
+                if not (callable(get_scene) and get_scene() is None):
+                    get_disp = getattr(gin_node, "GetDisplayNode", None)
+                    gdisp = get_disp() if callable(get_disp) else None
+                    if gdisp is not None:
+                        if prev_gop is not None and callable(getattr(gdisp, "SetOpacity", None)):
+                            gdisp.SetOpacity(prev_gop)
+                        if prev_gcol is not None and callable(getattr(gdisp, "SetColor", None)):
+                            gdisp.SetColor(*prev_gcol)
+
+        saved_b = getattr(self, "_saved_bone_opacities", None)
+        self._saved_bone_opacities = None
+        if saved_b is not None:
+            sdisp, items = saved_b
+            set_op3d = getattr(sdisp, "SetSegmentOpacity3D", None) if sdisp is not None else None
+            if callable(set_op3d):
+                for sid, prev_val in items:
+                    if prev_val is None:
+                        continue
+                    try:
+                        set_op3d(sid, float(prev_val))
+                    except (RuntimeError, TypeError, ValueError) as exc:
+                        _LOG.debug("MultiImplantPanel: restore bone opacity(%s) skipped (%s)", sid, type(exc).__name__)
 
     def _set_papilla_assumptions(self, text: str) -> None:
         box = getattr(self, "papilla_assumptions_box", None)
@@ -2102,7 +2231,12 @@ class MultiImplantPanel:
             is_blocked_or_fail = bool(result.blocked) or qc_status in ("FAIL", "BLOCKED")
             bridge_color = _BRIDGE_BLOCKED_COLOR if is_blocked_or_fail else _BRIDGE_OK_COLOR
             self.preview_node = model_node_from_mesh_lps(
-                bridge.vertices_lps, bridge.faces, name="Cầu ảo · ESTIMATED", color_rgb=bridge_color, opacity=.85)
+                bridge.vertices_lps,
+                bridge.faces,
+                name="Cầu ảo · ESTIMATED",
+                color_rgb=bridge_color,
+                opacity=_BRIDGE_PREVIEW_OPACITY,
+            )
             self.preview_node.SetSaveWithScene(False)
             self.preview_node.SetAttribute("ImplantVN.Status", "ESTIMATED")
             self.preview_node.SetAttribute("ImplantVN.Blocked", str(result.blocked))
@@ -2112,6 +2246,11 @@ class MultiImplantPanel:
                 if preset_src is not None:
                     self.preview_node.SetAttribute("ImplantVN.PresetSource", str(preset_src))
             self._ghost_opposing_node()
+            legend_lbl = getattr(self, "preview_legend", None)
+            if legend_lbl is not None and callable(getattr(legend_lbl, "setText", None)):
+                legend_lbl.setText(_BRIDGE_LEGEND_VI)
+                if callable(getattr(legend_lbl, "setVisible", None)):
+                    legend_lbl.setVisible(True)
         report_txt = _format_clinician_vi_text(multi.describe(result))
         self._set_report_text(report_txt)
         qc_suffix = ""
@@ -2155,6 +2294,12 @@ class MultiImplantPanel:
         if getattr(self, "status", None) is not None:
             self.status.clear()
             _apply_mi_pill_style(self.status, "")
+        legend_lbl = getattr(self, "preview_legend", None)
+        if legend_lbl is not None:
+            if callable(getattr(legend_lbl, "setText", None)):
+                legend_lbl.setText("")
+            if callable(getattr(legend_lbl, "setVisible", None)):
+                legend_lbl.setVisible(False)
 
     def invalidate(self, *_):
         if self._disposed:
