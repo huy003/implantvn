@@ -23,6 +23,8 @@ __all__ = [
     "load_bvh_library",
     "bvh_available",
     "batch_unsigned_distance",
+    "winding_numbers_native",
+    "batch_ray_first_hit",
 ]
 
 _PathLike = Union[str, os.PathLike]
@@ -31,12 +33,12 @@ _C_INT64_MAX = (1 << 63) - 1
 _C_INT32_MAX = (1 << 31) - 1
 
 _ERROR_MESSAGES = {
-    1: "null buffer passed to ivn_bvh_batch_unsigned_distance",
+    1: "null buffer passed to native ivn_bvh kernel",
     2: "invalid array dimensions or negative n_threads",
-    3: "max_dist must be finite and > 0",
+    3: "invalid scalar parameter (max_dist, t_min, or reach)",
     4: "vertices contain non-finite values (NaN/Inf)",
-    5: "faces contain out-of-range vertex indices",
-    6: "queries contain non-finite values (NaN/Inf)",
+    5: "faces, own_vertex, or own_face contain out-of-range indices",
+    6: "queries, origins, or directions contain non-finite values (NaN/Inf)",
     7: "mesh or query array exceeds native index capacity",
     8: "native BVH kernel encountered an internal error",
 }
@@ -67,24 +69,69 @@ def candidate_library_paths() -> List[Path]:
 
 
 def _configure_library(lib: ctypes.CDLL) -> ctypes.CDLL:
+    dbl_ptr = ctypes.POINTER(ctypes.c_double)
+    i64_ptr = ctypes.POINTER(ctypes.c_int64)
+
     try:
-        fn = lib.ivn_bvh_batch_unsigned_distance
+        fn_dist = lib.ivn_bvh_batch_unsigned_distance
     except AttributeError as exc:
         raise BVHUnavailableError(
             "Loaded library does not export 'ivn_bvh_batch_unsigned_distance'"
         ) from exc
-    fn.argtypes = [
-        ctypes.POINTER(ctypes.c_double),
+    fn_dist.argtypes = [
+        dbl_ptr,
         ctypes.c_int64,
-        ctypes.POINTER(ctypes.c_int64),
+        i64_ptr,
         ctypes.c_int64,
-        ctypes.POINTER(ctypes.c_double),
+        dbl_ptr,
         ctypes.c_int64,
         ctypes.c_double,
-        ctypes.POINTER(ctypes.c_double),
+        dbl_ptr,
         ctypes.c_int32,
     ]
-    fn.restype = ctypes.c_int32
+    fn_dist.restype = ctypes.c_int32
+
+    try:
+        fn_wind = lib.ivn_bvh_winding_numbers
+    except AttributeError as exc:
+        raise BVHUnavailableError(
+            "Loaded library does not export 'ivn_bvh_winding_numbers'"
+        ) from exc
+    fn_wind.argtypes = [
+        dbl_ptr,
+        ctypes.c_int64,
+        i64_ptr,
+        ctypes.c_int64,
+        dbl_ptr,
+        ctypes.c_int64,
+        dbl_ptr,
+        ctypes.c_int32,
+    ]
+    fn_wind.restype = ctypes.c_int32
+
+    try:
+        fn_ray = lib.ivn_bvh_batch_ray_first_hit
+    except AttributeError as exc:
+        raise BVHUnavailableError(
+            "Loaded library does not export 'ivn_bvh_batch_ray_first_hit'"
+        ) from exc
+    fn_ray.argtypes = [
+        dbl_ptr,
+        ctypes.c_int64,
+        i64_ptr,
+        ctypes.c_int64,
+        dbl_ptr,
+        dbl_ptr,
+        i64_ptr,
+        i64_ptr,
+        ctypes.c_int64,
+        ctypes.c_double,
+        ctypes.c_double,
+        dbl_ptr,
+        i64_ptr,
+        ctypes.c_int32,
+    ]
+    fn_ray.restype = ctypes.c_int32
     return lib
 
 
@@ -190,16 +237,20 @@ def bvh_available(lib_path: Optional[_PathLike] = None) -> bool:
     return True
 
 
-def _validate_max_dist(max_dist: Any) -> float:
-    if isinstance(max_dist, (bool, np.bool_, str, bytes, complex, np.complexfloating)):
-        raise ValueError(f"max_dist must be a positive finite float, got {type(max_dist).__name__}")
+def _validate_positive_finite(val: Any, name: str) -> float:
+    if isinstance(val, (bool, np.bool_, str, bytes, complex, np.complexfloating)):
+        raise ValueError(f"{name} must be a positive finite float, got {type(val).__name__}")
     try:
-        value = float(max_dist)
+        value = float(val)
     except (TypeError, ValueError, OverflowError) as exc:
-        raise ValueError(f"max_dist must be a positive finite float, got {max_dist!r}") from exc
+        raise ValueError(f"{name} must be a positive finite float, got {val!r}") from exc
     if not math.isfinite(value) or value <= 0.0:
-        raise ValueError(f"max_dist must be finite and > 0, got {value!r}")
+        raise ValueError(f"{name} must be finite and > 0, got {value!r}")
     return value
+
+
+def _validate_max_dist(max_dist: Any) -> float:
+    return _validate_positive_finite(max_dist, "max_dist")
 
 
 def _validate_n_threads(n_threads: Any) -> int:
@@ -218,16 +269,7 @@ def _as_aligned_contiguous(arr: np.ndarray, dtype: Any) -> np.ndarray:
     return out
 
 
-def _validate_inputs(
-    vertices: Any,
-    faces: Any,
-    queries: Any,
-    max_dist: Any,
-    n_threads: Any,
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray, float, int]:
-    md = _validate_max_dist(max_dist)
-    nt = _validate_n_threads(n_threads)
-
+def _validate_mesh(vertices: Any, faces: Any) -> Tuple[np.ndarray, np.ndarray]:
     v_raw = np.asarray(vertices)
     if v_raw.dtype == object or v_raw.dtype.kind not in "fiu":
         raise ValueError(f"vertices must have numeric dtype, got {v_raw.dtype}")
@@ -248,17 +290,61 @@ def _validate_inputs(
     f = _as_aligned_contiguous(f_raw, np.int64)
     if int(f.min()) < 0 or int(f.max()) >= n_vertices:
         raise ValueError(f"faces contain vertex index outside [0, {n_vertices - 1}]")
+    return v, f
 
-    q_raw = np.asarray(queries)
-    if q_raw.dtype == object or q_raw.dtype.kind not in "fiu":
-        raise ValueError(f"queries must have numeric dtype, got {q_raw.dtype}")
-    if q_raw.ndim != 2 or q_raw.shape[1] != 3:
-        raise ValueError(f"queries must have shape (Q, 3), got {q_raw.shape}")
-    q = _as_aligned_contiguous(q_raw, np.float64)
-    if q.shape[0] > 0 and not np.all(np.isfinite(q)):
-        raise ValueError("queries contain NaN or Inf")
 
+def _validate_points(arr: Any, name: str) -> np.ndarray:
+    raw = np.asarray(arr)
+    if raw.dtype == object or raw.dtype.kind not in "fiu":
+        raise ValueError(f"{name} must have numeric dtype, got {raw.dtype}")
+    if raw.ndim != 2 or raw.shape[1] != 3:
+        raise ValueError(f"{name} must have shape (Q, 3), got {raw.shape}")
+    out = _as_aligned_contiguous(raw, np.float64)
+    if out.shape[0] > 0 and not np.all(np.isfinite(out)):
+        raise ValueError(f"{name} contain NaN or Inf")
+    return out
+
+
+def _validate_optional_index(
+    arr: Optional[Any],
+    name: str,
+    n_rays: int,
+    upper_exclusive: int,
+) -> Optional[np.ndarray]:
+    if arr is None:
+        return None
+    raw = np.asarray(arr)
+    if raw.dtype == bool or raw.dtype.kind not in "iu":
+        raise ValueError(f"{name} must have integer dtype, got {raw.dtype}")
+    if raw.ndim != 1 or raw.shape[0] != n_rays:
+        raise ValueError(f"{name} must have shape ({n_rays},), got {raw.shape}")
+    if n_rays > 0 and raw.dtype.kind == "u" and int(raw.max()) > _C_INT64_MAX:
+        raise ValueError(f"{name} contains out-of-range index")
+    out = _as_aligned_contiguous(raw, np.int64)
+    if n_rays > 0 and (int(out.min()) < -1 or int(out.max()) >= upper_exclusive):
+        raise ValueError(f"{name} contains index outside [-1, {upper_exclusive - 1}]")
+    return out
+
+
+def _validate_inputs(
+    vertices: Any,
+    faces: Any,
+    queries: Any,
+    max_dist: Any,
+    n_threads: Any,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, float, int]:
+    md = _validate_max_dist(max_dist)
+    nt = _validate_n_threads(n_threads)
+    v, f = _validate_mesh(vertices, faces)
+    q = _validate_points(queries, "queries")
     return v, f, q, md, nt
+
+
+def _raise_native_error(fn_name: str, rc: int) -> None:
+    msg = _ERROR_MESSAGES.get(rc, f"unknown native error code {rc}")
+    if rc == 8:
+        raise RuntimeError(f"{fn_name} failed: {msg}")
+    raise ValueError(f"{fn_name} failed: {msg}")
 
 
 def batch_unsigned_distance(
@@ -318,8 +404,116 @@ def batch_unsigned_distance(
         )
     )
     if rc != 0:
-        msg = _ERROR_MESSAGES.get(rc, f"unknown native error code {rc}")
-        if rc == 8:
-            raise RuntimeError(f"ivn_bvh_batch_unsigned_distance failed: {msg}")
-        raise ValueError(f"ivn_bvh_batch_unsigned_distance failed: {msg}")
+        _raise_native_error("ivn_bvh_batch_unsigned_distance", rc)
     return out
+
+
+def winding_numbers_native(
+    vertices: Any,
+    faces: Any,
+    queries: Any,
+    *,
+    n_threads: int = 0,
+    lib_path: Optional[_PathLike] = None,
+) -> np.ndarray:
+    """Compute exact Van Oosterom-Strackee generalized winding numbers.
+
+    Matches ``ivn.guide_body._winding_numbers`` with zero octree/dipole approximation
+    and Neumaier compensated summation. Output is bit-identical across ``n_threads``.
+    """
+    nt = _validate_n_threads(n_threads)
+    v, f = _validate_mesh(vertices, faces)
+    q = _validate_points(queries, "queries")
+    lib = load_bvh_library(lib_path=lib_path)
+
+    n_queries = int(q.shape[0])
+    if n_queries == 0:
+        return np.empty((0,), dtype=np.float64)
+
+    out = np.empty((n_queries,), dtype=np.float64)
+    dbl_ptr = ctypes.POINTER(ctypes.c_double)
+    i64_ptr = ctypes.POINTER(ctypes.c_int64)
+
+    rc = int(
+        lib.ivn_bvh_winding_numbers(
+            v.ctypes.data_as(dbl_ptr),
+            ctypes.c_int64(int(v.shape[0])),
+            f.ctypes.data_as(i64_ptr),
+            ctypes.c_int64(int(f.shape[0])),
+            q.ctypes.data_as(dbl_ptr),
+            ctypes.c_int64(n_queries),
+            out.ctypes.data_as(dbl_ptr),
+            ctypes.c_int32(nt),
+        )
+    )
+    if rc != 0:
+        _raise_native_error("ivn_bvh_winding_numbers", rc)
+    return out
+
+
+def batch_ray_first_hit(
+    vertices: Any,
+    faces: Any,
+    origins: Any,
+    directions: Any,
+    *,
+    t_min: float,
+    reach: float,
+    own_vertex: Optional[Any] = None,
+    own_face: Optional[Any] = None,
+    n_threads: int = 0,
+    lib_path: Optional[_PathLike] = None,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Exact Moller-Trumbore first-hit raycast matching ``ivn/guide_body.py:first_hits``.
+
+    Returns ``(out_t1, out_face)`` where ``out_t1`` is ``+inf`` on miss and ``out_face``
+    is the exit face (``cos > 0``) within ``t1 + t_min`` minimizing ``cos`` (tie-break by
+    smallest face index), or ``-1`` if no exit face lies in ``[t1, t1 + t_min]``.
+    Output is bit-identical across ``n_threads``.
+    """
+    t_min_f = _validate_positive_finite(t_min, "t_min")
+    reach_f = _validate_positive_finite(reach, "reach")
+    if reach_f <= t_min_f:
+        raise ValueError(f"reach ({reach_f!r}) must be strictly greater than t_min ({t_min_f!r})")
+    nt = _validate_n_threads(n_threads)
+    v, f = _validate_mesh(vertices, faces)
+    orig = _validate_points(origins, "origins")
+    dirs = _validate_points(directions, "directions")
+    if orig.shape != dirs.shape:
+        raise ValueError(f"origins shape {orig.shape} must match directions shape {dirs.shape}")
+    n_rays = int(orig.shape[0])
+    ov = _validate_optional_index(own_vertex, "own_vertex", n_rays, int(v.shape[0]))
+    of = _validate_optional_index(own_face, "own_face", n_rays, int(f.shape[0]))
+
+    lib = load_bvh_library(lib_path=lib_path)
+    if n_rays == 0:
+        return np.empty((0,), dtype=np.float64), np.empty((0,), dtype=np.int64)
+
+    out_t1 = np.empty((n_rays,), dtype=np.float64)
+    out_face = np.empty((n_rays,), dtype=np.int64)
+    dbl_ptr = ctypes.POINTER(ctypes.c_double)
+    i64_ptr = ctypes.POINTER(ctypes.c_int64)
+    ov_ptr = ov.ctypes.data_as(i64_ptr) if ov is not None else i64_ptr()
+    of_ptr = of.ctypes.data_as(i64_ptr) if of is not None else i64_ptr()
+
+    rc = int(
+        lib.ivn_bvh_batch_ray_first_hit(
+            v.ctypes.data_as(dbl_ptr),
+            ctypes.c_int64(int(v.shape[0])),
+            f.ctypes.data_as(i64_ptr),
+            ctypes.c_int64(int(f.shape[0])),
+            orig.ctypes.data_as(dbl_ptr),
+            dirs.ctypes.data_as(dbl_ptr),
+            ov_ptr,
+            of_ptr,
+            ctypes.c_int64(n_rays),
+            ctypes.c_double(t_min_f),
+            ctypes.c_double(reach_f),
+            out_t1.ctypes.data_as(dbl_ptr),
+            out_face.ctypes.data_as(i64_ptr),
+            ctypes.c_int32(nt),
+        )
+    )
+    if rc != 0:
+        _raise_native_error("ivn_bvh_batch_ray_first_hit", rc)
+    return out_t1, out_face

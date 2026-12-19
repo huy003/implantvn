@@ -77,21 +77,34 @@ _TIE_EPS = 1e-6  # (theo bước lưới) đẩy phi == iso sang phía ngoài đ
 
 _LOG = logging.getLogger("ivn.mesh_offset")
 # A11-08: backend tính trường SDF. "numpy" = chiếu mặt/cạnh + số quấn (baseline, luôn có); "vtk_band" = |d| chính xác bằng
-# vtkImplicitPolyDataDistance + vtkSampleFunction (đa luồng) CHỈ trên khối nút trong dải; "vtk_full" = cả lưới một lần.
+# vtkImplicitPolyDataDistance + vtkSampleFunction (đa luồng) CHỈ trên khối nút trong dải; "vtk_full" = cả lưới một lần;
+# "native_bvh" = |d| chính xác bằng kernel C++17 ivn_bvh (đa luồng) trên mặt nạ hộp bao tam giác (không cần VTK).
 # Dấu luôn là số quấn 3 trục (cùng kiểm fail-closed) nên mọi backend cho cùng dấu/ngoại lệ.
-SDF_BACKENDS = ("numpy", "vtk_band", "vtk_full")
+SDF_BACKENDS = ("numpy", "vtk_band", "vtk_full", "native_bvh")
 ISO_METHODS = ("flying_edges", "marching_tets")
 _WARNED_NO_VTK = False
 _NATIVE_BVH_MIN_FACES = 64
 _NATIVE_BVH_MIN_QUERIES = 64
 _NATIVE_DISABLE_VALUES = ("0", "false", "off")
+_DISABLE_NATIVE_BVH_ENV = "IVN_DISABLE_NATIVE_BVH"
+_NATIVE_OPT_OUT_VALUES = ("1", "true", "yes", "on")
 _BVH_PROBE_CACHE: Dict[Tuple[Optional[str], Optional[str]], Tuple[bool, Optional[str]]] = {}
 _LOGGED_DIST_BACKENDS: Set[str] = set()
 _WARNED_BVH_DEFAULT_ERRORS: Set[Tuple[Optional[str], Optional[str]]] = set()
+_WARNED_BVH_SDF_ERRORS: Set[Tuple[Optional[str], str]] = set()
+_BVH_MASK_CHUNK_TRIS = 250_000
+_BVH_INTERLEAVE_CHUNK = 64
+_BVH_INTERLEAVE_GROUPS = 64
 
 
 def _native_cpp_disabled() -> bool:
     return os.environ.get("IVN_USE_NATIVE_CPP", "").strip().lower() in _NATIVE_DISABLE_VALUES
+
+
+def _native_bvh_sdf_disabled() -> bool:
+    return _native_cpp_disabled() or (
+        os.environ.get(_DISABLE_NATIVE_BVH_ENV, "").strip().lower() in _NATIVE_OPT_OUT_VALUES
+    )
 
 
 def _probe_bvh_backend() -> Tuple[bool, Optional[str]]:
@@ -987,21 +1000,61 @@ def _signed_field(tri, origin, s, shape, w, max_pair_evals):
     return phi, n_band
 
 
+def _resolve_fallback_sdf_backend(n_nodes: Optional[int] = None) -> str:
+    """Resolve fallback SDF backend (VTK when available, else NumPy) when native BVH is unavailable/disabled."""
+    from ivn import sdf_vtk
+    if sdf_vtk.available():
+        return "vtk_full" if (n_nodes is not None and int(n_nodes) <= VTK_FULL_MAX_NODES) else "vtk_band"
+    global _WARNED_NO_VTK_SDF
+    if not _WARNED_NO_VTK_SDF:
+        _WARNED_NO_VTK_SDF = True
+        _LOG.warning("vtk không có: SDF rơi về numpy (provenance 'numpy')")
+    return "numpy"
+
+
+def _warn_bvh_sdf_fallback(exc: BaseException) -> None:
+    key = (os.environ.get("IVN_BVH_LIB"), str(exc))
+    if key not in _WARNED_BVH_SDF_ERRORS:
+        _WARNED_BVH_SDF_ERRORS.add(key)
+        _LOG.warning("native_bvh SDF không khả dụng (%s); rơi về VTK/numpy", exc)
+
+
 def resolve_sdf_backend(backend: Optional[str], n_nodes: Optional[int] = None) -> str:
-    """``None``/``"auto"`` -> khi VTK import được (runtime Slicer): ``"vtk_full"`` nếu lưới nhỏ (``n_nodes`` <= ``VTK_FULL_MAX_NODES``,
-    đo A11-08: mặt nạ dải không đáng chi phí), ngược lại ``"vtk_band"``; không có VTK -> ``"numpy"``. Backend tường minh
-    không có VTK -> ``MeshOffsetError`` (không rơi âm thầm). Kết quả luôn mang nhãn backend đã dùng."""
+    """``None``/``"auto"`` -> ``"native_bvh"`` khi thư viện C++17 ``ivn_bvh`` sẵn có và không bị tắt bởi
+    ``IVN_DISABLE_NATIVE_BVH`` / ``IVN_USE_NATIVE_CPP``; ngược lại khi VTK import được (runtime Slicer): ``"vtk_full"``
+    nếu lưới nhỏ (``n_nodes`` <= ``VTK_FULL_MAX_NODES``, đo A11-08: mặt nạ dải không đáng chi phí), ngược lại
+    ``"vtk_band"``; không có VTK -> ``"numpy"``. Backend tường minh thiếu thư viện / bị tắt -> ``MeshOffsetError``
+    (không rơi âm thầm). Kết quả luôn mang nhãn backend đã dùng."""
     if backend is None or backend == "auto":
-        from ivn import sdf_vtk
-        if sdf_vtk.available():
-            return "vtk_full" if (n_nodes is not None and int(n_nodes) <= VTK_FULL_MAX_NODES) else "vtk_band"
-        global _WARNED_NO_VTK_SDF
-        if not _WARNED_NO_VTK_SDF:
-            _WARNED_NO_VTK_SDF = True
-            _LOG.warning("vtk không có: SDF rơi về numpy (provenance 'numpy')")
-        return "numpy"
+        if not _native_bvh_sdf_disabled():
+            from ivn import _bvh_native
+
+            try:
+                avail, _ = _probe_bvh_backend()
+            except (_bvh_native.BVHUnavailableError, OSError) as exc:
+                if os.environ.get("IVN_BVH_LIB"):
+                    raise MeshOffsetError(f"sdf backend 'native_bvh' (IVN_BVH_LIB) không khả dụng: {exc}") from exc
+                _warn_bvh_sdf_fallback(exc)
+            else:
+                if avail:
+                    return "native_bvh"
+        return _resolve_fallback_sdf_backend(n_nodes)
     if backend not in SDF_BACKENDS:
         raise MeshOffsetError(f"sdf backend không hợp lệ: {backend!r}; chọn None/'auto' hoặc một trong {SDF_BACKENDS}")
+    if backend == "native_bvh":
+        if _native_bvh_sdf_disabled():
+            raise MeshOffsetError(
+                f"sdf backend 'native_bvh' đang bị tắt bởi {_DISABLE_NATIVE_BVH_ENV} hoặc IVN_USE_NATIVE_CPP"
+            )
+        from ivn import _bvh_native
+
+        try:
+            avail, _ = _probe_bvh_backend()
+        except (_bvh_native.BVHUnavailableError, OSError) as exc:
+            raise MeshOffsetError(f"sdf backend 'native_bvh' không khả dụng: {exc}") from exc
+        if not avail:
+            raise MeshOffsetError("sdf backend 'native_bvh' không khả dụng (chưa build libivn_bvh / ivn_bvh.dll)")
+        return "native_bvh"
     if backend != "numpy":
         from ivn import sdf_vtk
         if not sdf_vtk.available():
@@ -1011,6 +1064,163 @@ def resolve_sdf_backend(backend: Optional[str], n_nodes: Optional[int] = None) -
 
 VTK_FULL_MAX_NODES = 150_000  # S3-PERF-3: grids above 150k vox (e.g. real_lower 0.38mm = 395,808) use vtk_band (~28% faster)
 _WARNED_NO_VTK_SDF = False
+
+
+def _bvh_aabb_band_mask(tri: np.ndarray, origin: np.ndarray, s: float, shape: Tuple[int, int, int], w: float) -> np.ndarray:
+    """Pure-NumPy narrow-band superset mask via vectorized 3D Imos prefix sums over padded triangle AABBs.
+
+    Zero VTK and zero SciPy dependency. Pads every triangle AABB by ``w + max(1e-6, 1e-12 * scale)`` so
+    no voxel with true Euclidean distance <= ``w`` can ever be excluded. Skipping edge refinement avoids
+    ~90-135 ms of Python splitting while adding <0.25% voxels on real dental arches (verified on
+    ``real_lower`` max_edge=22.66 mm and ``real_upper``).
+    """
+    nx, ny, nz = shape
+    if tri.shape[0] == 0:
+        return np.zeros(shape, dtype=bool)
+    tmin = tri.min(axis=1)
+    tmax = tri.max(axis=1)
+    scale = max(float(np.abs(origin).max()), float(np.abs(tri).max()), w, 1.0)
+    w_pad = w + max(1e-6, 1e-12 * scale)
+    with np.errstate(over="ignore", invalid="ignore"):
+        lo_f = np.ceil((tmin - w_pad - origin) / s - 1e-9)
+        hi_f = np.floor((tmax + w_pad - origin) / s + 1e-9)
+    if not (bool(np.all(np.isfinite(lo_f))) and bool(np.all(np.isfinite(hi_f)))):
+        return np.ones(shape, dtype=bool)
+    hi_lim = np.asarray((nx - 1, ny - 1, nz - 1), dtype=np.float64)
+    in_grid = np.all((hi_f >= 0.0) & (lo_f <= hi_lim), axis=1)
+    if not bool(np.any(in_grid)):
+        return np.zeros(shape, dtype=bool)
+    lo = np.maximum(lo_f[in_grid], 0.0).astype(np.int64)
+    hi = np.minimum(hi_f[in_grid], hi_lim).astype(np.int64)
+    valid = np.all(hi >= lo, axis=1)
+    lo = lo[valid]
+    hi = hi[valid]
+    if lo.shape[0] == 0:
+        return np.zeros(shape, dtype=bool)
+
+    dx, dy, dz = nx + 1, ny + 1, nz + 1
+    sy_d = dy * dz
+    sz_d = dz
+    n_diff = dx * sy_d
+    # Choose int32 when triangle count cannot overflow int32; avoids excess memory on large grids.
+    count_dtype = np.int32 if lo.shape[0] < (1 << 30) else np.int64
+    diff = np.zeros(n_diff, dtype=count_dtype)
+    for c0 in range(0, lo.shape[0], _BVH_MASK_CHUNK_TRIS):
+        c1 = min(c0 + _BVH_MASK_CHUNK_TRIS, lo.shape[0])
+        lc = lo[c0:c1]
+        hc = hi[c0:c1]
+        i0s = lc[:, 0] * sy_d
+        ies = (hc[:, 0] + 1) * sy_d
+        j0s = lc[:, 1] * sz_d
+        jes = (hc[:, 1] + 1) * sz_d
+        k0 = lc[:, 2]
+        ke = hc[:, 2] + 1
+        pos = np.concatenate((i0s + j0s + k0, ies + jes + k0, ies + j0s + ke, i0s + jes + ke))
+        neg = np.concatenate((ies + j0s + k0, i0s + jes + k0, i0s + j0s + ke, ies + jes + ke))
+        diff += np.bincount(pos, minlength=n_diff).astype(count_dtype, copy=False)
+        diff -= np.bincount(neg, minlength=n_diff).astype(count_dtype, copy=False)
+    diff3 = diff.reshape((dx, dy, dz))
+    np.cumsum(diff3, axis=0, out=diff3)
+    np.cumsum(diff3, axis=1, out=diff3)
+    np.cumsum(diff3, axis=2, out=diff3)
+    return diff3[:nx, :ny, :nz] > 0
+
+
+def _interleave_chunk_order(
+    n: int,
+    chunk: int = _BVH_INTERLEAVE_CHUNK,
+    groups: int = _BVH_INTERLEAVE_GROUPS,
+) -> Optional[np.ndarray]:
+    """Round-robin chunks of ``chunk`` indices across ``groups`` buckets for BVH thread load balance.
+
+    Preserves L1 cache locality within each chunk while evening out dense/sparse arch regions across
+    contiguous worker slices in ``ivn_bvh_batch_unsigned_distance``. Returns ``None`` when ``n`` is small.
+    """
+    period = chunk * groups
+    if n < period:
+        return None
+    n_blocks = n // period
+    n_main = n_blocks * period
+    main = np.arange(n_main, dtype=np.int64).reshape(n_blocks, groups, chunk).transpose(1, 0, 2).ravel()
+    if n_main == n:
+        return main
+    return np.concatenate((main, np.arange(n_main, n, dtype=np.int64)))
+
+
+def _bvh_abs_distance(
+    v: np.ndarray,
+    f: np.ndarray,
+    origin: np.ndarray,
+    s: float,
+    shape: Tuple[int, int, int],
+    w: float,
+    max_pair_evals: int,
+    *,
+    bvh_lib_path: Optional[str] = None,
+) -> Tuple[np.ndarray, int]:
+    """|d| float32 (clamped at ``w``) via native C++17 ``ivn_bvh`` on pure-NumPy AABB narrow-band mask.
+
+    Raises ``MeshOffsetError`` on invalid inputs or ``max_pair_evals`` exceeded.
+    Propagates ``BVHUnavailableError`` / ``OSError`` if the native library cannot load/run so callers can
+    decide fail-closed (explicit ``"native_bvh"``) vs fallback (``None`` / ``"auto"``).
+    """
+    if not math.isfinite(s) or s <= 0.0:
+        raise MeshOffsetError("spacing_mm phải hữu hạn và > 0")
+    if not math.isfinite(w) or w < 0.0:
+        raise MeshOffsetError("band_mm phải hữu hạn và >= 0")
+    with np.errstate(over="ignore"):
+        w32 = np.float32(w)
+    if not math.isfinite(float(w32)):
+        raise MeshOffsetError("band_mm vượt phạm vi float32 hữu hạn")
+    if len(shape) != 3 or min(shape) < 1:
+        raise MeshOffsetError("shape: cần 3 số nguyên >= 1")
+    org = np.asarray(origin, dtype=np.float64).reshape(-1)
+    if org.shape != (3,) or not bool(np.all(np.isfinite(org))):
+        raise MeshOffsetError("origin: cần 3 số hữu hạn")
+    vc = np.ascontiguousarray(v, dtype=np.float64)
+    fc = np.ascontiguousarray(f, dtype=np.int64)
+    if vc.ndim != 2 or vc.shape[1] != 3 or not bool(np.all(np.isfinite(vc))):
+        raise MeshOffsetError("vertices: cần (N, 3) hữu hạn")
+    if fc.ndim != 2 or fc.shape[1] != 3:
+        raise MeshOffsetError("faces: cần (M, 3) nguyên")
+    if fc.shape[0] > 0 and (vc.shape[0] < 1 or int(fc.min()) < 0 or int(fc.max()) >= vc.shape[0]):
+        raise MeshOffsetError("faces chứa chỉ số ngoài phạm vi")
+    if w == 0.0 or fc.shape[0] == 0:
+        return np.full(shape, w32, dtype=np.float32), 0
+
+    tri = vc[fc]
+    mask = _bvh_aabb_band_mask(tri, org, s, shape, w)
+    gi, gj, gk = np.nonzero(mask)
+    n_mask = int(gi.size)
+    if n_mask > max_pair_evals:
+        raise MeshOffsetError(f"số nút BVH ({n_mask}) vượt max_pair_evals ({max_pair_evals})")
+    if n_mask == 0:
+        return np.full(shape, w32, dtype=np.float32), 0
+
+    order = _interleave_chunk_order(n_mask)
+    if order is not None:
+        gi, gj, gk = gi[order], gj[order], gk[order]
+    mask_pts = np.empty((n_mask, 3), dtype=np.float64)
+    mask_pts[:, 0] = org[0] + gi * s
+    mask_pts[:, 1] = org[1] + gj * s
+    mask_pts[:, 2] = org[2] + gk * s
+
+    from ivn import _bvh_native
+
+    _log_distance_backend("cpp_bvh")
+    try:
+        d_mask = _bvh_native.batch_unsigned_distance(
+            vc, fc, mask_pts, max_dist=float(w), n_threads=0, lib_path=bvh_lib_path
+        )
+    except (ValueError, RuntimeError) as exc:
+        if isinstance(exc, _bvh_native.BVHUnavailableError):
+            raise
+        raise MeshOffsetError(f"sdf backend native_bvh: {exc}") from exc
+    if not bool(np.all(np.isfinite(d_mask))):
+        raise MeshOffsetError("khoảng cách điểm-tam giác không hữu hạn")
+    d = np.full(shape, w32, dtype=np.float32)
+    d[gi, gj, gk] = np.minimum(d_mask.astype(np.float32), w32)
+    return d, n_mask
 
 
 def _vtk_abs_distance(v, f, origin, s, shape, w, backend, max_pair_evals):
@@ -1039,21 +1249,57 @@ def _vtk_abs_distance(v, f, origin, s, shape, w, backend, max_pair_evals):
 _VTK_MASK_EDGE_MM = 1.0  # cạnh tối đa (mm; tối thiểu 2*spacing) của mẫu lập mặt nạ dải (chia đôi tam giác dài; không đổi khoảng cách)
 
 
+def _abs_distance_with_backend(
+    v: np.ndarray,
+    f: np.ndarray,
+    origin: np.ndarray,
+    s: float,
+    shape: Tuple[int, int, int],
+    w: float,
+    max_pair_evals: int,
+    backend: Optional[str],
+) -> Tuple[Optional[np.ndarray], int, str]:
+    """Resolve and evaluate unsigned distance grid; returns ``(d_or_None_for_numpy, n_eval, used_backend)``.
+
+    Falls back from ``native_bvh`` to VTK/NumPy only when ``backend`` is ``None`` or ``"auto"`` and
+    the failure is ``BVHUnavailableError`` / ``OSError`` (never on ``MeshOffsetError`` / ``max_pair_evals``).
+    """
+    n_nodes = int(np.prod(shape, dtype=np.int64))
+    is_auto = backend is None or backend == "auto"
+    used = resolve_sdf_backend(backend, n_nodes)
+    if used == "native_bvh":
+        from ivn import _bvh_native
+
+        env_lib = os.environ.get("IVN_BVH_LIB") or None
+        try:
+            d, n_eval = _bvh_abs_distance(v, f, origin, s, shape, w, max_pair_evals, bvh_lib_path=env_lib)
+            return d, n_eval, "native_bvh"
+        except (_bvh_native.BVHUnavailableError, OSError) as exc:
+            if not is_auto or env_lib:
+                raise MeshOffsetError(f"sdf backend 'native_bvh' không khả dụng: {exc}") from exc
+            _warn_bvh_sdf_fallback(exc)
+            used = _resolve_fallback_sdf_backend(n_nodes)
+    if used == "numpy":
+        return None, 0, "numpy"
+    d, n_eval = _vtk_abs_distance(v, f, origin, s, shape, w, used, max_pair_evals)
+    return d, n_eval, used
+
+
 def _signed_field_ex(v, f, origin, s, shape, w, max_pair_evals, backend="numpy"):
     """Như ``_signed_field`` nhưng chọn backend; trả ``(phi, n_band, backend_đã_dùng)``. ``v``,``f`` đã qua ``_check_closed_mesh``."""
-    backend = resolve_sdf_backend(backend, int(np.prod(shape, dtype=np.int64)))
     tri = v[f]
-    if backend == "numpy":
+    d, _, used = _abs_distance_with_backend(v, f, origin, s, shape, w, max_pair_evals, backend)
+    if used == "numpy":
         phi, n_band = _signed_field(tri, origin, s, shape, w, max_pair_evals)
         return phi, n_band, "numpy"
-    d, _ = _vtk_abs_distance(v, f, origin, s, shape, w, backend, max_pair_evals)
+    assert d is not None
     # chặn xa: nút xa hơn w giữ đúng w (cùng hợp đồng numpy: d2 < w2 là "trong dải")
     n_band = int(np.count_nonzero(d < np.float32(w)))
     d2 = d * d
     inside = _inside_by_winding(tri, origin, s, shape, d2)
     phi = d.copy()
     phi[inside] *= -1.0
-    return phi, n_band, backend
+    return phi, n_band, used
 
 
 def unsigned_distance_grid(vertices: Any, faces: Any, *, origin: Any, shape: Any, spacing_mm: float, band_mm: float,
@@ -1066,12 +1312,12 @@ def unsigned_distance_grid(vertices: Any, faces: Any, *, origin: Any, shape: Any
     sh = tuple(int(x) for x in shape)
     v = np.asarray(vertices, dtype=np.float64)
     f = np.asarray(faces, dtype=np.int64)
-    b = resolve_sdf_backend(backend, int(np.prod(sh, dtype=np.int64)))
-    if b == "numpy":
+    d, _, used = _abs_distance_with_backend(v, f, o, s, sh, w, int(max_pair_evals), backend)
+    if used == "numpy":
         d2, n_band = _band_distance2(v[f], o, s, sh, w, int(max_pair_evals))
         return np.sqrt(d2.astype(np.float64)).astype(np.float32), n_band, "numpy"
-    d, _ = _vtk_abs_distance(v, f, o, s, sh, w, b, max_pair_evals)
-    return d, int(np.count_nonzero(d < np.float32(w))), b
+    assert d is not None
+    return d, int(np.count_nonzero(d < np.float32(w))), used
 
 
 @dataclass(frozen=True)
@@ -1268,8 +1514,10 @@ def signed_distance_grid(
     3 trục). Nút xa mặt hơn ``band_mm`` nhận ±band_mm. Lưới có thể chỉ phủ một phần mesh (số quấn vẫn đúng vì
     dùng toàn bộ tam giác). Fail closed như ``offset_mesh``.
 
-    ``backend`` (A11-08): ``None``/``"auto"`` = ``vtk_band`` khi VTK import được, ngược lại ``numpy``; hoặc một trong
-    ``SDF_BACKENDS``. Dấu luôn là số quấn 3 trục; backend đã dùng nằm ở ``SignedDistanceGrid.backend``.
+    ``backend`` (A11-08 / S3-PERF-15): ``None``/``"auto"`` = ``"native_bvh"`` khi thư viện C++17 ``ivn_bvh`` sẵn có
+    và không bị tắt (``IVN_BVH_LIB`` tường minh lỗi sẽ fail closed theo ``ENVIRONMENT.md``), ngược lại ``vtk_full`` /
+    ``vtk_band`` khi VTK import được, ngược lại ``numpy``; hoặc một trong ``SDF_BACKENDS``. Dấu luôn là số quấn 3 trục;
+    backend đã dùng nằm ở ``SignedDistanceGrid.backend``.
     """
     s = _scalar(spacing_mm, "spacing_mm")
     w = _scalar(band_mm, "band_mm")

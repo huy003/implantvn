@@ -1148,3 +1148,218 @@ def test_benchmark_800k_csg_and_marching_tets(vox_lib_path: Path):
     assert vol_rel_diff < 1e-4
     assert self_intersections(verts, faces, backend="numpy")[0] == 0
     assert speedup_mt > 5.0, f"Expected >5x speedup, got {speedup_mt:.2f}x"
+
+
+# ---------------------------------------------------------------------------- Canonical MT Triangle Parity (S3-PERF-14a)
+
+
+def _canonical_oriented_triangle_diff(
+    vn: np.ndarray,
+    fn: np.ndarray,
+    vp: np.ndarray,
+    fp: np.ndarray,
+    *,
+    v_tol: float = 1e-12,
+) -> Tuple[int, float]:
+    """Return ``(symmetric_diff_count, max_vertex_dist)`` of oriented triangle sets."""
+    from scipy.spatial import cKDTree
+
+    assert vn.shape == vp.shape, f"vertex shape mismatch: native={vn.shape} vs py={vp.shape}"
+    assert fn.shape == fp.shape, f"face shape mismatch: native={fn.shape} vs py={fp.shape}"
+    if vn.shape[0] == 0 and fn.shape[0] == 0:
+        return 0, 0.0
+    dists, idx = cKDTree(vp).query(vn)
+    assert int(np.unique(idx).shape[0]) == int(vp.shape[0]), "vertex match is not a 1-to-1 bijection"
+    max_v_diff = float(np.max(dists))
+    assert max_v_diff <= v_tol, f"max vertex mismatch {max_v_diff:.3e} > {v_tol:.3e}"
+
+    def _canon_set(faces: np.ndarray) -> set:
+        out = set()
+        for a, b, c in faces:
+            ia, ib, ic = int(a), int(b), int(c)
+            if ib <= ia and ib <= ic:
+                out.add((ib, ic, ia))
+            elif ic <= ia and ic <= ib:
+                out.add((ic, ia, ib))
+            else:
+                out.add((ia, ib, ic))
+        return out
+
+    sn = _canon_set(idx[fn])
+    sp = _canon_set(fp)
+    assert len(sn) == int(fn.shape[0]), "duplicate oriented triangles in native mesh"
+    assert len(sp) == int(fp.shape[0]), "duplicate oriented triangles in Python mesh"
+    return len(sn.symmetric_difference(sp)), max_v_diff
+
+
+def test_mt_canonical_oriented_triangle_parity_vs_python(vox_lib_path: Path):
+    """Bit-exact Kuhn MT oriented triangle parity vs ivn.mesh_offset._extract_isosurface (P2-1)."""
+    from ivn.mesh_offset import _KUHN, _TIE_EPS, _extract_isosurface
+
+    def _py_extract(phi: np.ndarray, origin: Tuple[float, float, float], spacing: float):
+        arr = phi.copy()
+        tie = arr == 0
+        if np.any(tie):
+            eps_tie = np.float32(_TIE_EPS * spacing) if arr.dtype == np.float32 else float(_TIE_EPS * spacing)
+            arr[tie] = eps_tie
+        return _extract_isosurface(arr, spacing, np.asarray(origin, dtype=np.float64))
+
+    # 1. Exhaustive 2x2x2 corner-sign masks (0..255) cover all 6 Kuhn tets x all 16 sign masks (96 pairs).
+    hit_pairs = set()
+    for mask in range(256):
+        cell = np.empty((2, 2, 2), dtype=np.float64)
+        for ci in range(2):
+            for cj in range(2):
+                for ck in range(2):
+                    bit = (ci << 2) | (cj << 1) | ck
+                    cell[ci, cj, ck] = -1.0 if ((mask >> bit) & 1) else 1.0
+        for ti, tet in enumerate(_KUHN):
+            tmask = 0
+            for c_idx, (dx, dy, dz) in enumerate(tet):
+                if cell[int(dx), int(dy), int(dz)] < 0.0:
+                    tmask |= 1 << c_idx
+            hit_pairs.add((ti, tmask))
+
+        padded = np.pad(cell, 1, mode="constant", constant_values=1.0)
+        vp, fp = _py_extract(padded, (-1.0, -1.0, -1.0), 1.0)
+        vn, fn = gv.marching_tets(cell, (0.0, 0.0, 0.0), (1.0, 1.0, 1.0), pad_boundary=True, lib_path=vox_lib_path)
+        tri_diff, v_diff = _canonical_oriented_triangle_diff(vn, fn, vp, fp, v_tol=1e-12)
+        assert tri_diff == 0, f"cube mask={mask}: {tri_diff} differing oriented triangles (v_diff={v_diff:.3e})"
+        if mask != 0:
+            repm = _topology_report(vn, fn, 1.0)
+            eulers = repm["component_eulers"]
+            _assert_watertight(
+                repm,
+                expected_euler=sum(eulers),  # type: ignore[arg-type]
+                expected_components=int(repm["n_components"]),  # type: ignore[arg-type]
+            )
+    assert len(hit_pairs) == 6 * 16, f"expected all 96 (tet, mask) pairs, hit {len(hit_pairs)}"
+
+    # 2. Multi-cell curved SDFs (including exact zero tie nodes, float32/float64, genus-1, checkerboard, random).
+    s = 0.5
+    origin = (-6.0, -6.0, -6.0)
+    shape = (25, 25, 25)
+    X, Y, Z = _make_grid_axes(origin, (s, s, s), shape)
+    rng = np.random.default_rng(42)
+    rand_core = rng.choice([-1.0, 1.0], size=(8, 8, 8)) * rng.uniform(0.1, 2.0, size=(8, 8, 8))
+    checker_core = np.fromfunction(lambda i, j, k: np.where((i + j + k) % 2 == 0, -1.0, 1.0), (4, 4, 4))
+    cases = [
+        ("sphere_f64", (np.sqrt(X * X + Y * Y + Z * Z) - 4.3).astype(np.float64), origin, s, 2),
+        ("sphere_f32", (np.sqrt(X * X + Y * Y + Z * Z) - 4.3).astype(np.float32), origin, s, 2),
+        ("sphere_tie_f64", (np.sqrt(X * X + Y * Y + Z * Z) - 4.0).astype(np.float64), origin, s, 2),
+        ("torus_f32", (np.sqrt((np.sqrt(X * X + Y * Y) - 3.2) ** 2 + Z * Z) - 1.35).astype(np.float32), origin, s, 0),
+        ("checker_f64", np.pad(checker_core.astype(np.float64), 1, mode="constant", constant_values=1.0), (0.0, 0.0, 0.0), 1.0, -44),
+        ("random_f64", np.pad(rand_core.astype(np.float64), 1, mode="constant", constant_values=1.0), (-2.0, -2.0, -2.0), 0.5, None),
+    ]
+    assert np.any(cases[2][1] == 0.0), "sphere_tie_f64 must include exact zero nodes"
+    def _assert_edgekey_parity(
+        name: str,
+        phi: np.ndarray,
+        vn: np.ndarray,
+        fn: np.ndarray,
+        vp: np.ndarray,
+        fp: np.ndarray,
+        org: Tuple[float, float, float],
+        sp: float,
+    ) -> None:
+        # Exact-zero nodes trigger native kMinEdgeT=1e-4 edge clamping (no _weld needed),
+        # so match vertices by canonical grid edge key ((u, w)) and assert 0 oriented tri diffs.
+        org_arr = np.asarray(org, dtype=np.float64)
+
+        def _edge_keys(verts: np.ndarray):
+            g = (verts - org_arr) / sp
+            u = np.floor(g + 1e-12).astype(np.int64)
+            w = np.ceil(g - 1e-12).astype(np.int64)
+            return [
+                (int(u[i, 0]), int(u[i, 1]), int(u[i, 2]), int(w[i, 0]), int(w[i, 1]), int(w[i, 2]))
+                for i in range(verts.shape[0])
+            ]
+
+        def _canon_key_set(keys, faces: np.ndarray) -> set:
+            out = set()
+            for a, b, c in faces:
+                ka, kb, kc = keys[int(a)], keys[int(b)], keys[int(c)]
+                if kb <= ka and kb <= kc:
+                    out.add((kb, kc, ka))
+                elif kc <= ka and kc <= kb:
+                    out.add((kc, ka, kb))
+                else:
+                    out.add((ka, kb, kc))
+            return out
+
+        kp = _edge_keys(vp)
+        kn = _edge_keys(vn)
+        assert len(set(kp)) == vp.shape[0] and set(kp) == set(kn), f"{name}: edge key set mismatch"
+        assert len(_canon_key_set(kn, fn).symmetric_difference(_canon_key_set(kp, fp))) == 0, (
+            f"{name}: oriented edge-key triangle diff != 0"
+        )
+        vp_by_key = {k: vp[i] for i, k in enumerate(kp)}
+        vn_by_key = {k: vn[i] for i, k in enumerate(kn)}
+        edge_errs = [float(np.linalg.norm(vn_by_key[k] - vp_by_key[k])) for k in kp]
+        assert max(edge_errs) <= 1e-4 * sp * math.sqrt(3.0) + 1e-12
+        # Non-tie edges (far from kMinEdgeT clamp) still agree to floating-point roundoff.
+        non_tie_errs = [
+            float(np.linalg.norm(vn_by_key[k] - vp_by_key[k]))
+            for k in kp
+            if phi[k[0], k[1], k[2]] != 0.0 and phi[k[3], k[4], k[5]] != 0.0
+        ]
+        if non_tie_errs:
+            assert max(non_tie_errs) <= 1e-12
+
+    for name, phi, org, sp, exp_euler in cases:
+        vp, fp = _py_extract(phi, org, sp)
+        vn, fn = gv.marching_tets(phi, org, (sp, sp, sp), pad_boundary=False, lib_path=vox_lib_path)
+        if np.any(phi == 0.0):
+            _assert_edgekey_parity(name, phi, vn, fn, vp, fp, org, sp)
+        else:
+            tri_diff, v_diff = _canonical_oriented_triangle_diff(vn, fn, vp, fp, v_tol=1e-12)
+            assert tri_diff == 0, f"{name}: {tri_diff} differing oriented triangles (v_diff={v_diff:.3e})"
+        rep = _topology_report(vn, fn, sp)
+        if exp_euler is not None:
+            _assert_watertight(rep, expected_euler=exp_euler, expected_components=1)
+        else:
+            eulers = rep["component_eulers"]
+            _assert_watertight(
+                rep,
+                expected_euler=sum(eulers),  # type: ignore[arg-type]
+                expected_components=int(rep["n_components"]),  # type: ignore[arg-type]
+            )
+
+    # 3. Synthetic guide shell SDF (2 sleeves w/ lip + opposite stepped seats + cuboid & cylinder windows).
+    #    - guide_on_lattice_conditioned: mirrors guide_body._condition_iso_nodes (no kMinEdgeT clamp) -> coordinate bijection <= 1e-12, tri_diff == 0
+    #    - guide_off_lattice: raw unconditioned SDF with no zero nodes -> coordinate bijection <= 1e-12, tri_diff == 0
+    from ivn.guide_body import _condition_iso_nodes
+
+    g_s = 0.5
+    g_sh = (41, 33, 25)
+    sleeves = [
+        gv.SleeveCSGSpec(
+            bottom_center=(-4.0, 0.0, -2.5), coronal_axis=(0.0, 0.0, 1.0),
+            outer_radius=3.2, height=4.5, lip_radius=3.9, lip_height=1.0,
+            bore_radius=1.5, seat_radius=2.2, seat_shoulder=2.5, seat_opening_side="coronal",
+        ),
+        gv.SleeveCSGSpec(
+            bottom_center=(4.0, 0.0, -2.5), coronal_axis=(0.0, 0.0, 1.0),
+            outer_radius=3.0, height=5.0, bore_radius=1.4,
+            seat_radius=2.0, seat_shoulder=2.5, seat_opening_side="apical",
+        ),
+    ]
+    windows = [
+        gv.WindowCSGSpec(center=(0.0, 3.2, 0.0), axis_z=(0.0, 0.0, 1.0), half_extents=(1.5, 1.5, 4.0), kind="cuboid"),
+        gv.WindowCSGSpec(center=(0.0, -3.2, 0.0), axis_z=(0.0, 0.0, 1.0), half_extents=(1.4, 4.0, 0.0), kind="cylinder"),
+    ]
+    for g_name, g_org, condition in (
+        ("guide_on_lattice_conditioned", (-10.0, -8.0, -6.0), True),
+        ("guide_off_lattice", (-10.13, -8.07, -6.11), False),
+    ):
+        Xg, Yg, Zg = _make_grid_axes(g_org, (g_s, g_s, g_s), g_sh)
+        base = _box_sd(np.stack([Xg.ravel(), Yg.ravel(), Zg.ravel()], axis=1), np.array([8.0, 5.5, 2.5])).reshape(g_sh).astype(np.float32)
+        fused = gv.eval_sleeve_csg(base, g_org, (g_s, g_s, g_s), sleeves, windows=windows, n_threads=4, inplace=False, lib_path=vox_lib_path)
+        if condition:
+            _condition_iso_nodes(fused, g_s)
+        vp_g, fp_g = _py_extract(fused, g_org, g_s)
+        vn_g, fn_g = gv.marching_tets(fused, g_org, (g_s, g_s, g_s), pad_boundary=False, lib_path=vox_lib_path)
+        tri_diff_g, v_diff_g = _canonical_oriented_triangle_diff(vn_g, fn_g, vp_g, fp_g, v_tol=1e-12)
+        assert tri_diff_g == 0, f"{g_name}: {tri_diff_g} differing oriented triangles (v_diff={v_diff_g:.3e})"
+        # 2 through bores + 2 through windows => genus 4 => Euler = 2 - 2*4 = -6
+        _assert_watertight(_topology_report(vn_g, fn_g, g_s), expected_euler=-6, expected_components=1)
