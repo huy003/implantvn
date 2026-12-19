@@ -34,6 +34,27 @@ for _entry in (str(ROOT), str(SCRIPTS_DIR), str(SLICER_EXT)):
 import doctor_qa_e2e as dqa  # noqa: E402
 from ivn.phi_f06_guard import has_explicit_phi_text  # noqa: E402
 
+_CLEANUP_EXACT_MODULES = frozenset({"ImplantVNLib", "qt", "ctk", "slicer"})
+_CLEANUP_PREFIX_MODULES = ("ImplantVNLib.", "qt.", "ctk.", "slicer.", "slicer_")
+
+
+def _is_ui_or_slicer_module(name: str) -> bool:
+    return name in _CLEANUP_EXACT_MODULES or name.startswith(_CLEANUP_PREFIX_MODULES)
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _restore_ui_and_slicer_sys_modules():
+    """Keep ImplantVNLib/qt/ctk/slicer module imports from leaking past this test module."""
+    before = {k: v for k, v in sys.modules.items() if _is_ui_or_slicer_module(k)}
+    try:
+        yield
+    finally:
+        for name in list(sys.modules):
+            if _is_ui_or_slicer_module(name) and name not in before:
+                sys.modules.pop(name, None)
+        for name, mod in before.items():
+            sys.modules[name] = mod
+
 
 class _FakeLabel:
     def __init__(self, text: str = "") -> None:
