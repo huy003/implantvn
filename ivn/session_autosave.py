@@ -1,6 +1,7 @@
 """Crash-safe atomic rolling session auto-save, schema migration, and recovery diff engine (DoD #7).
 
-Pure Python 3.9+ standard library plus ``ivn.atomic_io`` and ``ivn.phi_f06_guard``.
+Pure Python 3.9+ standard library plus ``ivn.atomic_io``, ``ivn.phi_f06_guard``,
+and lazy ``ivn.review.is_ai_actor`` validation during schema migration.
 Zero Qt, VTK, NumPy, or network imports.
 
 Design invariants:
@@ -157,6 +158,12 @@ _CASE_STATE_KEYS: FrozenSet[str] = frozenset(
 )
 _ALLOWED_REVIEW_STATES: FrozenSet[str] = frozenset(
     {"draft_ai", "edited_by_clinician", "under_review", "approved", "rejected", "superseded"}
+)
+_HUMAN_ONLY_LOG_STATES: FrozenSet[str] = frozenset(
+    {"approved", "under_review", "rejected", "edited_by_clinician"}
+)
+_EMPTY_OMITTED_LIST_KEYS: FrozenSet[str] = frozenset(
+    {"guide_windows", "inspection_windows", "sleeves"}
 )
 _SHA256_TOP_FIELDS: FrozenSet[str] = frozenset(
     {"bundle_manifest_sha256", "content_sha256", "source_content_sha256"}
@@ -375,7 +382,10 @@ def _walk_and_check_uncollapsed(raw_path: Union[str, os.PathLike], *, must_be_di
     raw_str = _validate_raw_path_text(raw_path)
     path_obj = Path(raw_str)
 
-    if path_obj.is_absolute() or path_obj.drive:
+    if path_obj.drive and not path_obj.is_absolute():
+        raise SessionSecurityError("INVALID_PATH_DRIVE_RELATIVE")
+
+    if path_obj.is_absolute():
         cur = Path(path_obj.anchor)
         segments = list(path_obj.parts[1:])
     else:
@@ -390,6 +400,8 @@ def _walk_and_check_uncollapsed(raw_path: Union[str, os.PathLike], *, must_be_di
     for part in segments:
         if not part or part == ".":
             continue
+        if os.name == "nt" and ":" in part:
+            raise SessionSecurityError("INVALID_PATH_ADS")
         if part == "..":
             if prev_missing:
                 raise SessionSecurityError("PATH_TRAVERSAL_DETECTED")
@@ -401,6 +413,8 @@ def _walk_and_check_uncollapsed(raw_path: Union[str, os.PathLike], *, must_be_di
         except FileNotFoundError:
             prev_missing = True
             continue
+        except NotADirectoryError:
+            raise SessionSecurityError("AUTOSAVE_PATH_NOT_DIRECTORY") from None
         except OSError:
             raise SessionSecurityError("PATH_ACCESS_ERROR") from None
 
@@ -443,7 +457,17 @@ def _walk_and_check_uncollapsed(raw_path: Union[str, os.PathLike], *, must_be_di
 def _ensure_safe_directory(raw_dir: Union[str, os.PathLike]) -> Path:
     """Validate and safely create missing directory segments without traversing symlinks."""
     resolved = _walk_and_check_uncollapsed(raw_dir, must_be_dir_if_exists=True)
-    if resolved.exists():
+    try:
+        res_st = os.lstat(resolved)
+    except FileNotFoundError:
+        res_st = None
+    except OSError:
+        raise SessionSecurityError("PATH_ACCESS_ERROR") from None
+    if res_st is not None:
+        if _is_symlink_or_reparse(res_st):
+            raise SessionSecurityError("SYMLINK_OR_REPARSE_DETECTED")
+        if not stat.S_ISDIR(res_st.st_mode):
+            raise SessionSecurityError("AUTOSAVE_PATH_NOT_DIRECTORY")
         return resolved
 
     cur = Path(resolved.anchor)
@@ -490,6 +514,17 @@ def _validate_single_filename(name: str) -> str:
 
 def _safe_child_path(base_dir: Path, filename: str) -> Path:
     safe_name = _validate_single_filename(filename)
+    try:
+        base_st = os.lstat(base_dir)
+    except FileNotFoundError:
+        base_st = None
+    except OSError:
+        raise SessionSecurityError("PATH_ACCESS_ERROR") from None
+    if base_st is not None:
+        if _is_symlink_or_reparse(base_st):
+            raise SessionSecurityError("SYMLINK_OR_REPARSE_DETECTED")
+        if not stat.S_ISDIR(base_st.st_mode):
+            raise SessionSecurityError("AUTOSAVE_PATH_NOT_DIRECTORY")
     candidate = base_dir / safe_name
     try:
         st = os.lstat(candidate)
@@ -524,7 +559,10 @@ def _read_file_bounded(path: Path, max_bytes: int) -> bytes:
             raise SessionSecurityError("SYMLINK_OR_REPARSE_DETECTED") from None
         raise SessionIntegrityError("FILE_READ_FAILED") from None
     try:
-        st = os.fstat(fd)
+        try:
+            st = os.fstat(fd)
+        except OSError:
+            raise SessionIntegrityError("FILE_READ_FAILED") from None
         if _is_symlink_or_reparse(st):
             raise SessionSecurityError("SYMLINK_OR_REPARSE_DETECTED")
         if not stat.S_ISREG(st.st_mode):
@@ -534,7 +572,10 @@ def _read_file_bounded(path: Path, max_bytes: int) -> bytes:
         chunks: List[bytes] = []
         total = 0
         while True:
-            chunk = os.read(fd, min(65536, max_bytes - total + 1))
+            try:
+                chunk = os.read(fd, min(65536, max_bytes - total + 1))
+            except OSError:
+                raise SessionIntegrityError("FILE_READ_FAILED") from None
             if not chunk:
                 break
             total += len(chunk)
@@ -563,7 +604,8 @@ def _fsync_directory_best_effort(dir_path: Path) -> None:
         os.close(fd)
 
 
-def _atomic_write_bytes(target: Path, data: bytes, *, base_dir: Path) -> Path:
+def _stage_temp_bytes(target: Path, data: bytes, *, base_dir: Path) -> Path:
+    """Write and fsync *data* into a temp file inside *base_dir* without replacing *target*."""
     _safe_child_path(base_dir, target.name)
     tmp_path: Optional[Path] = None
     try:
@@ -578,21 +620,44 @@ def _atomic_write_bytes(target: Path, data: bytes, *, base_dir: Path) -> Path:
             fh.write(data)
             fh.flush()
             os.fsync(fh.fileno())
+        return tmp_path
+    except SessionAutosaveError:
+        _cleanup_temp_file(tmp_path)
+        raise
+    except OSError:
+        _cleanup_temp_file(tmp_path)
+        raise SessionAutosaveError("ATOMIC_WRITE_FAILED") from None
+
+
+def _commit_staged_bytes(tmp_path: Path, target: Path, *, base_dir: Path) -> Path:
+    try:
         _safe_child_path(base_dir, target.name)
         atomic_replace_with_retry(tmp_path, target)
-        tmp_path = None
         _fsync_directory_best_effort(target.parent)
         return target
     except SessionAutosaveError:
         raise
     except OSError:
         raise SessionAutosaveError("ATOMIC_WRITE_FAILED") from None
+
+
+def _cleanup_temp_file(tmp_path: Optional[Path]) -> None:
+    if tmp_path is not None:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError as exc:
+            _LOGGER.debug("Temp file cleanup skipped (%s)", type(exc).__name__)
+
+
+def _atomic_write_bytes(target: Path, data: bytes, *, base_dir: Path) -> Path:
+    tmp_path: Optional[Path] = None
+    try:
+        tmp_path = _stage_temp_bytes(target, data, base_dir=base_dir)
+        _commit_staged_bytes(tmp_path, target, base_dir=base_dir)
+        tmp_path = None
+        return target
     finally:
-        if tmp_path is not None:
-            try:
-                tmp_path.unlink(missing_ok=True)
-            except OSError as exc:
-                _LOGGER.debug("Temp file cleanup skipped (%s)", type(exc).__name__)
+        _cleanup_temp_file(tmp_path)
 
 
 def _no_duplicate_object_pairs(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
@@ -798,6 +863,9 @@ def _validate_payload_zero_phi(payload: Dict[str, Any]) -> None:
                 raise SessionIntegrityError("NON_FINITE_NUMBER")
             continue
         if type(cur) is str:
+            if cur == "" and field_key == "note":
+                # Real clinic .ivnsess.json audit entries clear free-text note to "".
+                continue
             if depth == 1 and field_key in _SHA256_TOP_FIELDS and _SHA256_HEX_RE.fullmatch(cur) is not None:
                 continue
             if field_key in _MACHINE_ID_FIELDS and _MACHINE_HASH_ID_RE.fullmatch(cur) is not None:
@@ -876,10 +944,82 @@ def _validate_gate_structure(gate: object) -> None:
         log = gate["log"]
         if type(log) is not list or any(type(item) is not dict for item in log):
             raise SessionMigrationError("INVALID_GATE_LOG")
+        from ivn.review import is_ai_actor
+
+        human_approved_artifacts = set()
+        for item in log:
+            to_state = item.get("to")
+            if to_state in _HUMAN_ONLY_LOG_STATES:
+                if is_ai_actor(item.get("by")):
+                    raise SessionMigrationError(
+                        "AI_AUTO_APPROVE_FORBIDDEN" if to_state == "approved" else "AI_CLINICAL_ACTION_FORBIDDEN"
+                    )
+                if to_state == "approved" and type(item.get("artifact")) is str:
+                    human_approved_artifacts.add(item["artifact"])
+        if type(gate.get("artifacts")) is dict:
+            for aid, art in gate["artifacts"].items():
+                if art.get("state") == "approved" and aid not in human_approved_artifacts:
+                    raise SessionMigrationError("UNLOGGED_APPROVAL_STATE")
+    elif type(gate.get("artifacts")) is dict:
+        if any(art.get("state") == "approved" for art in gate["artifacts"].values()):
+            raise SessionMigrationError("UNLOGGED_APPROVAL_STATE")
     if "intake_block_reasons" in gate:
         reasons = gate["intake_block_reasons"]
         if type(reasons) is not list or any(type(item) is not str for item in reasons):
             raise SessionMigrationError("INVALID_GATE_BLOCK_REASONS")
+
+
+def _validate_schema_migrations(migrations: object) -> None:
+    if type(migrations) is not list:
+        raise SessionMigrationError("INVALID_SCHEMA_MIGRATIONS")
+    for entry in migrations:
+        if type(entry) is not dict:
+            raise SessionMigrationError("INVALID_SCHEMA_MIGRATIONS")
+        if "from_version" in entry:
+            fv = entry["from_version"]
+            if not _is_exact_int(fv) or fv < MIN_SCHEMA_VERSION or fv > CURRENT_SCHEMA_VERSION:
+                raise SessionMigrationError("UNSUPPORTED_SCHEMA_MIGRATION_RECORD")
+        if "to_version" in entry:
+            tv = entry["to_version"]
+            if not _is_exact_int(tv) or tv < MIN_SCHEMA_VERSION or tv > CURRENT_SCHEMA_VERSION:
+                raise SessionMigrationError("UNSUPPORTED_SCHEMA_MIGRATION_RECORD")
+        if "from_version" in entry and "to_version" in entry and entry["from_version"] > entry["to_version"]:
+            raise SessionMigrationError("UNSUPPORTED_SCHEMA_MIGRATION_RECORD")
+
+
+def _artifact_current_version_edited(gate: Dict[str, Any], artifact_id: str) -> bool:
+    artifacts = gate.get("artifacts")
+    art = artifacts.get(artifact_id) if type(artifacts) is dict else None
+    if type(art) is not dict:
+        return False
+    if art.get("state") == "edited_by_clinician":
+        return True
+    log = gate.get("log")
+    if type(log) is not list:
+        return False
+    art_ver = art.get("version")
+    ver = 0
+    edited = False
+    for ev in log:
+        if type(ev) is not dict or ev.get("artifact") != artifact_id:
+            continue
+        frm = ev.get("from")
+        to = ev.get("to")
+        note = ev.get("note", "")
+        if frm is None:
+            ver = 1
+            edited = to == "edited_by_clinician"
+        elif (
+            to in ("draft_ai", "edited_by_clinician")
+            and note == f"new version {ver + 1}"
+            and _is_exact_int(art_ver)
+            and ver + 1 <= art_ver
+        ):
+            ver += 1
+            edited = to == "edited_by_clinician"
+        elif to == "edited_by_clinician" or frm == "edited_by_clinician":
+            edited = True
+    return edited
 
 
 def _check_clinical_lock_consistency(payload: Dict[str, Any]) -> None:
@@ -892,8 +1032,21 @@ def _check_clinical_lock_consistency(payload: Dict[str, Any]) -> None:
         raise SessionMigrationError("INVALID_CAD_LOCK_FLAG")
     if "requires_doctor_confirmation" in cad and type(cad["requires_doctor_confirmation"]) is not bool:
         raise SessionMigrationError("INVALID_CAD_LOCK_FLAG")
-    if cad.get("user_edited") is True and cad.get("requires_doctor_confirmation") is False:
+    if cad.get("user_edited") is True and cad.get("requires_doctor_confirmation") is not True:
         raise SessionMigrationError("CLINICAL_LOCK_INCONSISTENT")
+    gate = payload.get("gate")
+    if type(gate) is dict and type(gate.get("artifacts")) is dict:
+        for aid, art in gate["artifacts"].items():
+            if type(art) is not dict:
+                continue
+            state = art.get("state")
+            needs_edit_lock = state == "edited_by_clinician" or (
+                state in ("under_review", "rejected") and _artifact_current_version_edited(gate, aid)
+            )
+            if needs_edit_lock and (
+                cad.get("user_edited") is not True or cad.get("requires_doctor_confirmation") is not True
+            ):
+                raise SessionMigrationError("CLINICAL_LOCK_INCONSISTENT")
 
 
 def _assert_clinical_locks_preserved(before: Dict[str, Any], after: Dict[str, Any]) -> None:
@@ -938,6 +1091,8 @@ def migrate_session_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
         raise SessionMigrationError("MISSING_FRAME_DECLARATION")
     if "gate" in clean_before:
         _validate_gate_structure(clean_before["gate"])
+    if "schema_migrations" in clean_before:
+        _validate_schema_migrations(clean_before["schema_migrations"])
     _check_clinical_lock_consistency(clean_before)
     _validate_payload_zero_phi(clean_before)
 
@@ -969,8 +1124,8 @@ def migrate_session_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
         migrated["content_sha256"] = _sha256_hex(_canonical_json_bytes(migrated))
     elif src_version == CURRENT_SCHEMA_VERSION:
         # Validate self-consistency if caller already has v2.
-        if "schema_migrations" in migrated and type(migrated["schema_migrations"]) is not list:
-            raise SessionMigrationError("INVALID_SCHEMA_MIGRATIONS")
+        if "schema_migrations" in migrated:
+            _validate_schema_migrations(migrated["schema_migrations"])
         if "autosave_meta" in migrated and type(migrated["autosave_meta"]) is not dict:
             raise SessionMigrationError("INVALID_AUTOSAVE_META")
     else:  # pragma: no cover - unreachable while MIN=1, CURRENT=2
@@ -1006,25 +1161,26 @@ def _pose_displacement_mm(old_pose: Dict[str, Any], new_pose: Dict[str, Any]) ->
         return 0.0
     max_disp = _vec_dist(old_plat, new_plat)
 
-    if (
-        "axis_lps" in old_pose
-        and "axis_lps" in new_pose
-        and "length_mm" in old_pose
+    has_lengths = (
+        "length_mm" in old_pose
         and "length_mm" in new_pose
         and _is_exact_number(old_pose["length_mm"])
         and _is_exact_number(new_pose["length_mm"])
-    ):
-        old_axis = _validate_point3(old_pose["axis_lps"])
-        new_axis = _validate_point3(new_pose["axis_lps"])
+    )
+    if has_lengths:
         old_len = float(old_pose["length_mm"])
         new_len = float(new_pose["length_mm"])
         if not (math.isfinite(old_len) and math.isfinite(new_len)):
             raise SessionIntegrityError("NON_FINITE_NUMBER")
         if old_len <= 0.0 or new_len <= 0.0:
             raise SessionAutosaveError("INVALID_IMPLANT_LENGTH")
-        old_norm = math.sqrt(old_axis[0] ** 2 + old_axis[1] ** 2 + old_axis[2] ** 2)
-        new_norm = math.sqrt(new_axis[0] ** 2 + new_axis[1] ** 2 + new_axis[2] ** 2)
-        if old_norm > 0.0 and new_norm > 0.0:
+        if "axis_lps" in old_pose and "axis_lps" in new_pose:
+            old_axis = _validate_point3(old_pose["axis_lps"])
+            new_axis = _validate_point3(new_pose["axis_lps"])
+            old_norm = math.sqrt(old_axis[0] ** 2 + old_axis[1] ** 2 + old_axis[2] ** 2)
+            new_norm = math.sqrt(new_axis[0] ** 2 + new_axis[1] ** 2 + new_axis[2] ** 2)
+            if old_norm == 0.0 or new_norm == 0.0:
+                raise SessionAutosaveError("INVALID_IMPLANT_AXIS")
             old_apex = (
                 old_plat[0] + old_axis[0] / old_norm * old_len,
                 old_plat[1] + old_axis[1] / old_norm * old_len,
@@ -1036,6 +1192,8 @@ def _pose_displacement_mm(old_pose: Dict[str, Any], new_pose: Dict[str, Any]) ->
                 new_plat[2] + new_axis[2] / new_norm * new_len,
             )
             max_disp = max(max_disp, _vec_dist(old_apex, new_apex))
+        else:
+            max_disp = max(max_disp, abs(new_len - old_len))
     return max_disp
 
 
@@ -1071,6 +1229,8 @@ def _extract_implants(payload: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
                     )
                 except PhiF06GuardError as exc:
                     raise SessionSecurityError(f"PHI_OR_GUARD_VIOLATION:{_extract_guard_reason(exc)}") from None
+                if clean_id in implants:
+                    raise SessionAutosaveError("DUPLICATE_IMPLANT_ID")
                 implants[clean_id] = entry
         elif type(container) is list:
             for idx, entry in enumerate(container):
@@ -1093,6 +1253,8 @@ def _extract_implants(payload: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
                     clean_id = f"FDI-{entry['fdi']}"
                 else:
                     clean_id = f"implant_{idx + 1}"
+                if clean_id in implants:
+                    raise SessionAutosaveError("DUPLICATE_IMPLANT_ID")
                 implants[clean_id] = entry
 
     return implants
@@ -1117,9 +1279,21 @@ def _normalize_for_equality(obj: Any) -> Any:
 def _canonical_section_bytes(payload: Dict[str, Any], keys: FrozenSet[str]) -> bytes:
     cad = payload.get("cad")
     cad_dict = cad if type(cad) is dict else {}
+
+    def _collect(src: Dict[str, Any]) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        for k in sorted(keys):
+            if k not in src:
+                continue
+            val = src[k]
+            if k in _EMPTY_OMITTED_LIST_KEYS and type(val) in (list, tuple) and len(val) == 0:
+                continue
+            out[k] = _normalize_for_equality(val)
+        return out
+
     section = {
-        "top": {k: _normalize_for_equality(payload[k]) for k in sorted(keys) if k in payload},
-        "cad": {k: _normalize_for_equality(cad_dict[k]) for k in sorted(keys) if k in cad_dict},
+        "top": _collect(payload),
+        "cad": _collect(cad_dict),
     }
     return _canonical_json_bytes(section)
 
@@ -1167,7 +1341,9 @@ def compute_session_recovery_diff(
         new_entry = new_implants[implant_id]
         disp = _pose_displacement_mm(old_entry, new_entry)
         if disp > _DISPLACEMENT_EPS_MM:
-            moved[implant_id] = round(disp, 3)
+            rounded = round(disp, 3)
+            if rounded > 0.0:
+                moved[implant_id] = rounded
         if not sleeve_or_kit_changed:
             old_sk = {
                 k: _normalize_for_equality(old_entry[k]) for k in _IMPLANT_SLEEVE_OR_KIT_KEYS if k in old_entry
@@ -1189,10 +1365,14 @@ def compute_session_recovery_diff(
         parts.append(f"xóa {len(removed)} implant ({_format_id_list(removed)})")
     if moved:
         moved_items = sorted(moved.items())
+
+        def _fmt_mm(val: float) -> str:
+            return f"{val:.3f}" if val < 0.01 else f"{val:.2f}"
+
         if len(moved_items) <= _MAX_DIFF_LIST_ITEMS:
-            moved_text = ", ".join(f"{k}: {v:.2f} mm" for k, v in moved_items)
+            moved_text = ", ".join(f"{k}: {_fmt_mm(v)} mm" for k, v in moved_items)
         else:
-            shown = ", ".join(f"{k}: {v:.2f} mm" for k, v in moved_items[:_MAX_DIFF_LIST_ITEMS])
+            shown = ", ".join(f"{k}: {_fmt_mm(v)} mm" for k, v in moved_items[:_MAX_DIFF_LIST_ITEMS])
             moved_text = f"{shown} và {len(moved_items) - _MAX_DIFF_LIST_ITEMS} khác"
         parts.append(f"dịch chuyển {len(moved_items)} implant ({moved_text})")
     if sleeve_or_kit_changed:
@@ -1292,13 +1472,15 @@ class SessionAutosaveManager:
         payload = envelope["payload"]
         if type(payload) is not dict:
             raise SessionIntegrityError("PAYLOAD_MUST_BE_DICT")
-        computed_sha = _sha256_hex(_canonical_json_bytes(payload))
+        # Enforce strict JSON types, finite floats, depth and node caps BEFORE canonicalization.
+        detached_payload = _clone_strict_json(payload)
+        computed_sha = _sha256_hex(_canonical_json_bytes(detached_payload))
         if not hmac.compare_digest(recorded_sha, computed_sha):
             raise SessionIntegrityError("PAYLOAD_SHA256_MISMATCH")
-        if "version" in payload:
-            if not _is_exact_int(payload["version"]) or payload["version"] != payload_version:
+        if "version" in detached_payload:
+            if not _is_exact_int(detached_payload["version"]) or detached_payload["version"] != payload_version:
                 raise SessionIntegrityError("PAYLOAD_VERSION_MISMATCH")
-        _validate_payload_zero_phi(payload)
+        _validate_payload_zero_phi(detached_payload)
         return AutosaveSnapshot(
             slot_index=slot_index,
             path=path,
@@ -1307,7 +1489,7 @@ class SessionAutosaveManager:
             saved_utc=saved_utc,
             case_key=clean_case_key,
             payload_sha256=recorded_sha,
-            payload=_clone_strict_json(payload),
+            payload=detached_payload,
         )
 
     def read_slot(self, slot_index: int) -> AutosaveSnapshot:
@@ -1320,12 +1502,12 @@ class SessionAutosaveManager:
         if self._max_slots <= 1:
             return
         slot0 = _safe_child_path(base_dir, f"{_SLOT_PREFIX}0{SESSION_SUFFIX}")
-        if not slot0.exists():
-            return
-        # Avoid evicting intact older snapshots if slot 0 was externally truncated or tampered.
+        # Avoid evicting intact older snapshots if slot 0 is missing, unreadable, or corrupt.
         try:
             slot0_bytes = _read_file_bounded(slot0, self._max_payload_bytes)
             self._verify_envelope_bytes(slot0_bytes, slot_index=0, path=slot0)
+        except FileNotFoundError:
+            return
         except SessionIntegrityError as exc:
             _LOGGER.warning("Skipping rotation of corrupt autosave slot 0 (%s)", str(exc))
             return
@@ -1333,9 +1515,19 @@ class SessionAutosaveManager:
         for idx in range(self._max_slots - 1, 0, -1):
             src = _safe_child_path(base_dir, f"{_SLOT_PREFIX}{idx - 1}{SESSION_SUFFIX}")
             dst = _safe_child_path(base_dir, f"{_SLOT_PREFIX}{idx}{SESSION_SUFFIX}")
-            if not src.exists():
-                continue
-            src_bytes = _read_file_bounded(src, self._max_payload_bytes)
+            if idx == 1:
+                src_bytes = slot0_bytes
+            else:
+                try:
+                    src_bytes = _read_file_bounded(src, self._max_payload_bytes)
+                    self._verify_envelope_bytes(src_bytes, slot_index=idx - 1, path=src)
+                except FileNotFoundError:
+                    continue
+                except SessionIntegrityError as exc:
+                    _LOGGER.warning(
+                        "Skipping rotation of corrupt autosave slot %d (%s)", idx - 1, str(exc)
+                    )
+                    continue
             _atomic_write_bytes(dst, src_bytes, base_dir=base_dir)
 
     def _load_state(self, base_dir: Path) -> Optional[Dict[str, Any]]:
@@ -1370,9 +1562,12 @@ class SessionAutosaveManager:
                     _LOGGER.warning("Autosave sentinel rejected (INVALID_CASE_STATE_FLAG)")
                     return None
             for tkey in ("last_autosave_utc", "last_clean_shutdown_utc", "last_saved_utc"):
-                if tkey in entry and entry[tkey] is not None and type(entry[tkey]) is not str:
-                    _LOGGER.warning("Autosave sentinel rejected (INVALID_CASE_STATE_TS)")
-                    return None
+                if tkey in entry and entry[tkey] is not None:
+                    try:
+                        _parse_strict_iso_utc(entry[tkey], label=tkey)
+                    except SessionIntegrityError:
+                        _LOGGER.warning("Autosave sentinel rejected (INVALID_CASE_STATE_TS)")
+                        return None
             for hkey in ("last_autosave_sha256", "last_clean_payload_sha256", "last_saved_payload_sha256"):
                 if hkey in entry and entry[hkey] is not None and (
                     type(entry[hkey]) is not str or _SHA256_HEX_RE.fullmatch(entry[hkey]) is None
@@ -1419,10 +1614,10 @@ class SessionAutosaveManager:
                 if not _is_exact_int(cloned_payload["version"]) or cloned_payload["version"] != schema_version:
                     raise SessionMigrationError("PAYLOAD_VERSION_MISMATCH")
 
-        _validate_payload_zero_phi(cloned_payload)
         payload_bytes = _canonical_json_bytes(cloned_payload)
         if len(payload_bytes) > self._max_payload_bytes:
             raise SessionSecurityError("PAYLOAD_TOO_LARGE")
+        _validate_payload_zero_phi(cloned_payload)
 
         ts_str = _utc_now_iso() if saved_utc is None else _normalize_utc_str(saved_utc, label="saved_utc")
         payload_sha = _sha256_hex(payload_bytes)
@@ -1439,9 +1634,16 @@ class SessionAutosaveManager:
             raise SessionSecurityError("PAYLOAD_TOO_LARGE")
 
         base_dir = self._refresh_safe_dir(create=True)
-        self._rotate_slots_before_write(base_dir)
         slot0 = _safe_child_path(base_dir, f"{_SLOT_PREFIX}0{SESSION_SUFFIX}")
-        _atomic_write_bytes(slot0, envelope_bytes, base_dir=base_dir)
+        # Stage and fsync the new slot 0 BEFORE rotating older slots so write/ENOSPC failures leave history intact.
+        tmp_path: Optional[Path] = None
+        try:
+            tmp_path = _stage_temp_bytes(slot0, envelope_bytes, base_dir=base_dir)
+            self._rotate_slots_before_write(base_dir)
+            _commit_staged_bytes(tmp_path, slot0, base_dir=base_dir)
+            tmp_path = None
+        finally:
+            _cleanup_temp_file(tmp_path)
         self._update_case_state(
             base_dir,
             clean_case_key,
@@ -1477,10 +1679,9 @@ class SessionAutosaveManager:
             path = _safe_child_path(base_dir, f"{_SLOT_PREFIX}{idx}{SESSION_SUFFIX}")
             try:
                 raw_bytes = _read_file_bounded(path, self._max_payload_bytes)
+                snap = self._verify_envelope_bytes(raw_bytes, slot_index=idx, path=path)
             except FileNotFoundError:
                 continue
-            try:
-                snap = self._verify_envelope_bytes(raw_bytes, slot_index=idx, path=path)
             except SessionIntegrityError as exc:
                 _LOGGER.warning("Autosave slot %d rejected (%s); trying older slot", idx, str(exc))
                 continue
