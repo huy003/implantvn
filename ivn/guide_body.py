@@ -37,6 +37,7 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import math
+import os
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -52,7 +53,7 @@ from ivn.mesh_decimate import decimate_quadric
 from ivn.mesh_io import write_stl_binary
 from ivn.mesh_offset import (MAX_PAIR_EVALS_DEFAULT, MAX_VOXELS_DEFAULT, iso_surface,
                              signed_distance_grid, unsigned_distance_to_mesh, validate_closed_mesh,
-                             min_unsigned_distance_to_mesh, closest_point_on_triangles)
+                             min_unsigned_distance_to_mesh, closest_point_on_triangles, vtk_available)
 from ivn.mesh_ops import component_face_report, mesh_topology_report, taubin_smooth
 from ivn.mesh_qc import MeshError
 
@@ -1199,6 +1200,89 @@ def _smooth_opening(fld: np.ndarray, s: float) -> np.ndarray:
     return gaussian_filter(np.clip(fld, -3.0 * s, 3.0 * s), sigma=1.5)
 
 
+_DISABLE_NATIVE_GUIDE_VOX_ENV = "IVN_DISABLE_NATIVE_GUIDE_VOX"
+
+
+def _native_guide_vox_module() -> Any:
+    """Return ``ivn._guide_vox_native`` when enabled and loadable, else ``None``."""
+    if os.environ.get(_DISABLE_NATIVE_GUIDE_VOX_ENV, "").strip().lower() in ("1", "true", "yes", "on"):
+        return None
+    try:
+        from ivn import _guide_vox_native as gv
+    except Exception:  # noqa: BLE001 - optional native wrapper fallback
+        return None
+    try:
+        if not gv.guide_vox_available():
+            return None
+    except Exception:  # noqa: BLE001 - optional native library fallback
+        return None
+    return gv
+
+
+def _build_sleeve_csg_spec(
+    gv: Any,
+    pb: np.ndarray,
+    a_r: np.ndarray,
+    sp: SleevePlacement,
+    *,
+    bore_radius: float,
+    seat_spec: Optional[SleeveSeatSpec],
+) -> Any:
+    """Build a grid-frame ``SleeveCSGSpec`` matching ``_signed_distance`` + hard bore/seat."""
+    ax_cor = -np.asarray(a_r, dtype=np.float64)
+    nrm = float(np.linalg.norm(ax_cor))
+    if not math.isfinite(nrm) or nrm <= 1e-12:
+        raise GuideBodyError("Trục sleeve suy biến khi dựng thông số CSG")
+    ax_cor = ax_cor / nrm
+    lip = sp.sleeve.lip
+    return gv.SleeveCSGSpec(
+        bottom_center=(float(pb[0]), float(pb[1]), float(pb[2])),
+        coronal_axis=(float(ax_cor[0]), float(ax_cor[1]), float(ax_cor[2])),
+        outer_radius=0.5 * float(sp.sleeve.outer_diameter_mm),
+        height=float(sp.sleeve.height_mm),
+        lip_radius=0.5 * float(lip.diameter_mm) if lip is not None else 0.0,
+        lip_height=float(lip.height_mm) if lip is not None else 0.0,
+        bore_radius=float(bore_radius),
+        seat_radius=0.5 * float(seat_spec.seat_diameter_mm) if seat_spec is not None else 0.0,
+        seat_shoulder=float(seat_spec.shoulder_from_bottom_mm) if seat_spec is not None else 0.0,
+        seat_opening_side=seat_spec.opening_side if seat_spec is not None else "coronal",
+    )
+
+
+def _build_window_csg_spec(gv: Any, wsp: WindowSpec, R: np.ndarray, org: np.ndarray) -> Any:
+    """Build a grid-frame cuboid ``WindowCSGSpec`` matching ``WindowSpec.signed_distance``."""
+    cen = R @ (np.asarray(wsp.matrix_lps[:3, 3], dtype=np.float64) - org)
+    rot = R @ np.asarray(wsp.matrix_lps[:3, :3], dtype=np.float64)
+    half = wsp.half_mm
+    return gv.WindowCSGSpec(
+        center=(float(cen[0]), float(cen[1]), float(cen[2])),
+        axis_x=(float(rot[0, 0]), float(rot[1, 0]), float(rot[2, 0])),
+        axis_y=(float(rot[0, 1]), float(rot[1, 1]), float(rot[2, 1])),
+        axis_z=(float(rot[0, 2]), float(rot[1, 2]), float(rot[2, 2])),
+        half_extents=(float(half[0]), float(half[1]), float(half[2])),
+        kind="cuboid",
+    )
+
+
+def _extract_native_mt(gv: Any, fld: np.ndarray, s: float, lo: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """Extract a watertight Kuhn Marching Tetrahedra mesh via native C++17 kernel."""
+    try:
+        vi, fi = gv.marching_tets(
+            fld,
+            (float(lo[0]), float(lo[1]), float(lo[2])),
+            (float(s), float(s), float(s)),
+            iso_level=0.0,
+            pad_boundary=False,
+        )
+    except gv.GuideVoxUnavailableError:
+        raise
+    except (ValueError, RuntimeError) as exc:
+        raise GuideBodyError(f"iso-surface (native marching_tets) thất bại: {exc}") from exc
+    if vi.shape[0] == 0 or fi.shape[0] == 0:
+        raise GuideBodyError("iso-surface rỗng")
+    return vi, fi
+
+
 def _condition_iso_nodes(fld: np.ndarray, s: float) -> None:
     """Condition edge interpolation in-place without changing any cell sign.
 
@@ -1429,18 +1513,26 @@ def _build(vertices, faces, footprint, sleeves, thickness_mm, offset_mm, spacing
     sdf_backend_used = sdg.backend  # provenance (A11-08)
     tm["sdf"] = time.perf_counter() - t0
 
+    native_vox = _native_guide_vox_module()
+    csg_backend_used = "python"
+    iso_backend_used = ""
+    guide_vox_native_used = False
+
     def carve_bores_and_seats(fld_arr: np.ndarray, with_seats: bool) -> None:
         for i, (pb, a_r, _, _) in enumerate(tube_geo):
             r = np.float32(bore_r[i])
+            DY, DZ = np.meshgrid(ys - pb[1], zs - pb[2], indexing="ij")
+            dyz2 = DY * DY + DZ * DZ
+            tt_yz = DY * a_r[1] + DZ * a_r[2]
+            st_i = seat_list[i] if (with_seats and seat_r[i] is not None) else None
+            sr_i = seat_r[i] if st_i is not None else None
             for ix in range(shape[0]):
                 dx = xs[ix] - pb[0]
-                DY, DZ = np.meshgrid(ys - pb[1], zs - pb[2], indexing="ij")
-                tt = dx * a_r[0] + DY * a_r[1] + DZ * a_r[2]
-                rho = np.sqrt(np.maximum(dx * dx + DY * DY + DZ * DZ - tt * tt, 0.0)).astype(np.float32)
+                tt = dx * a_r[0] + tt_yz
+                rho = np.sqrt(np.maximum(dx * dx + dyz2 - tt * tt, 0.0)).astype(np.float32)
                 np.maximum(fld_arr[ix], r - rho, out=fld_arr[ix])
-                if with_seats and seat_r[i] is not None:
-                    st = seat_list[i]
-                    sd = _seat_sd(rho.astype(np.float64), -tt, seat_r[i], st.shoulder_from_bottom_mm, st.opening_side)
+                if st_i is not None and sr_i is not None:
+                    sd = _seat_sd(rho.astype(np.float64), -tt, sr_i, st_i.shoulder_from_bottom_mm, st_i.opening_side)
                     np.maximum(fld_arr[ix], (-sd).astype(np.float32), out=fld_arr[ix])
 
     # --- vỏ ∩ footprint; block: vỏ của vật "đã chặn undercut" S_sw (giải phẫu quét theo +w)
@@ -1483,34 +1575,61 @@ def _build(vertices, faces, footprint, sleeves, thickness_mm, offset_mm, spacing
     # --- ống: trường, kiểm va chạm trên hộp con
     t0 = time.perf_counter()
     cap = np.float32(2.0 * s)
+    all_uninflated = all(inflate == 0.0 for inflate in housing_inflate)
+    csg_full_specs: List[Any] = []
     tubes: List[Tuple[Tuple[slice, slice, slice], np.ndarray, np.ndarray]] = []
-    for sp, (pb, a_r, tlo, thi), inflate in zip(sleeves, tube_geo, housing_inflate):
+    for i, (sp, (pb, a_r, tlo, thi), inflate) in enumerate(zip(sleeves, tube_geo, housing_inflate)):
         i0 = np.maximum(np.floor((tlo - lo) / s).astype(int), 0)
         i1 = np.minimum(np.ceil((thi - lo) / s).astype(int) + 1, np.asarray(shape))
         sl = (slice(i0[0], i1[0]), slice(i0[1], i1[1]), slice(i0[2], i1[2]))
-        gx, gy, gz = np.meshgrid(xs[sl[0]], ys[sl[1]], zs[sl[2]], indexing="ij")
-        pr_pts = np.stack([gx.ravel(), gy.ravel(), gz.ravel()], axis=1)
-        pw = pr_pts @ R + org
-        ft = np.minimum(_housing_field(pw, sp, inflate), float(cap)).astype(np.float32).reshape(gx.shape)
-        tubes.append((sl, ft, pr_pts))
-    for i, (sp, (pb, a_r, _, _)) in enumerate(zip(sleeves, tube_geo)):
-        sl, ft, pts = tubes[i]
-        solid = (ft < 0).ravel()
-        if not np.any(solid):
+        sub_shape = (int(i1[0] - i0[0]), int(i1[1] - i0[1]), int(i1[2] - i0[2]))
+        ft: Optional[np.ndarray] = None
+        if native_vox is not None and inflate == 0.0 and all(d > 0 for d in sub_shape):
+            try:
+                h_spec = _build_sleeve_csg_spec(
+                    native_vox, pb, a_r, sp, bore_radius=0.0, seat_spec=None
+                )
+                sub_lo = (float(xs[sl[0].start]), float(ys[sl[1].start]), float(zs[sl[2].start]))
+                ft_buf = np.full(sub_shape, cap, dtype=np.float32)
+                native_vox.eval_sleeve_csg(
+                    ft_buf, sub_lo, (float(s), float(s), float(s)), [h_spec], n_threads=0, inplace=True
+                )
+                ft = ft_buf
+                guide_vox_native_used = True
+            except native_vox.GuideVoxUnavailableError:
+                native_vox = None
+        if ft is None:
+            gx, gy, gz = np.meshgrid(xs[sl[0]], ys[sl[1]], zs[sl[2]], indexing="ij")
+            pr_pts = np.stack([gx.ravel(), gy.ravel(), gz.ravel()], axis=1)
+            pw = pr_pts @ R + org
+            ft = np.minimum(_housing_field(pw, sp, inflate), float(cap)).astype(np.float32).reshape(gx.shape)
+        ii, jj, kk = np.nonzero(ft < 0)
+        if ii.size == 0:
             raise GuideBodyError(f"ống {i}: nằm ngoài lưới/không có thể tích (spacing quá thô?)")
-        rho_i = _rho(pts, pb, a_r)
+        pts_solid = np.stack([xs[sl[0]][ii], ys[sl[1]][jj], zs[sl[2]][kk]], axis=1)
+        tubes.append((sl, ft, (ii, jj, kk, pts_solid)))
+    if native_vox is not None and all_uninflated:
+        csg_full_specs = [
+            _build_sleeve_csg_spec(
+                native_vox, pb, a_r, sp, bore_radius=bore_r[i], seat_spec=seat_list[i]
+            )
+            for i, (sp, (pb, a_r, _, _)) in enumerate(zip(sleeves, tube_geo))
+        ]
+    for i, (sp, (pb, a_r, _, _)) in enumerate(zip(sleeves, tube_geo)):
+        sl, ft, (ii, jj, kk, pts_solid) = tubes[i]
+        rho_i = _rho(pts_solid, pb, a_r)
         in_bore = rho_i < bore_r[i]
-        Dsub = D[sl].ravel()
-        ann = solid & ~in_bore
-        if np.any(ann & (Dsh[sl].ravel() < np.float32(off))):
+        Dsub = D[sl][ii, jj, kk]
+        ann = ~in_bore
+        if np.any(ann & (Dsh[sl][ii, jj, kk] < np.float32(off))):
             raise GuideBodyError(f"ống {i} chạm giải phẫu (hoặc nằm trong bóng undercut khi block): "
                                  f"có điểm thân ống cách mesh < khe hở {off} mm")
-        if np.any(solid & in_bore & (Dsub < 0)):
+        if np.any(in_bore & (Dsub < 0)):
             raise GuideBodyError(f"lỗ khoan {i} bị chặn: giải phẫu nằm trong đường khoan tại vùng sleeve")
         for j, (spj, (pbj, aj, _, _)) in enumerate(zip(sleeves, tube_geo)):
             if j == i:
                 continue
-            if np.any(solid & (_rho(pts, pbj, aj) < bore_r[j])):
+            if np.any(_rho(pts_solid, pbj, aj) < bore_r[j]):
                 raise GuideBodyError(f"lỗ khoan {j} bị ống {i} chặn")
             slj, ftj, _ = tubes[j]
             lo_i = [max(sl[k].start, slj[k].start) for k in range(3)]
@@ -1532,11 +1651,45 @@ def _build(vertices, faces, footprint, sleeves, thickness_mm, offset_mm, spacing
         if rm < bore_r[i]:
             raise GuideBodyError(f"lỗ khoan {i} bị giải phẫu chặn (đo liên tục trên mesh răng): khoảng cách tối thiểu "
                                  f"từ trục tới mesh trong đoạn sleeve {rm:.4f} mm < bán kính lỗ {bore_r[i]:.4f} mm")
-    # hợp ống rồi trừ lỗ khoan
-    def apply_housings(fld: np.ndarray) -> None:
+    # hợp ống rồi trừ lỗ khoan (+ cửa sổ nếu truyền csg_windows)
+    def apply_housings(fld: np.ndarray, *, csg_windows: Optional[Sequence[Any]] = None) -> bool:
+        nonlocal native_vox, csg_backend_used, guide_vox_native_used
+        if native_vox is not None and all_uninflated and csg_full_specs:
+            try:
+                if not fld.flags.c_contiguous or fld.dtype != np.float32:
+                    fld_c = np.ascontiguousarray(fld, dtype=np.float32)
+                    native_vox.eval_sleeve_csg(
+                        fld_c,
+                        (float(lo[0]), float(lo[1]), float(lo[2])),
+                        (float(s), float(s), float(s)),
+                        csg_full_specs,
+                        windows=csg_windows,
+                        n_threads=0,
+                        inplace=True,
+                    )
+                    fld[...] = fld_c
+                else:
+                    native_vox.eval_sleeve_csg(
+                        fld,
+                        (float(lo[0]), float(lo[1]), float(lo[2])),
+                        (float(s), float(s), float(s)),
+                        csg_full_specs,
+                        windows=csg_windows,
+                        n_threads=0,
+                        inplace=True,
+                    )
+                csg_backend_used = "native_cpp"
+                guide_vox_native_used = True
+                return csg_windows is not None
+            except native_vox.GuideVoxUnavailableError:
+                native_vox = None
+            except (ValueError, RuntimeError) as exc:
+                raise GuideBodyError(f"eval_sleeve_csg thất bại: {exc}") from exc
         for sl, ft, _ in tubes:
             np.minimum(fld[sl], ft, out=fld[sl])
         carve_bores_and_seats(fld, with_seats=True)
+        csg_backend_used = "python" if all_uninflated else "python_inflated"
+        return False
 
     apply_housings(Fld)
     tm["tubes_bores"] = time.perf_counter() - t0
@@ -1650,9 +1803,15 @@ def _build(vertices, faces, footprint, sleeves, thickness_mm, offset_mm, spacing
             Fld, thin_info["final"] = morphological_opening_field(Fld, s, float(opening_radius_mm))
         Fld = _smooth_opening(Fld, s)
         constrain_shell(Fld)
-        apply_housings(Fld)
-        for sl, cut in window_cuts:
-            np.maximum(Fld[sl], cut, out=Fld[sl])
+        csg_win_specs = (
+            [_build_window_csg_spec(native_vox, wsp, R, org) for wsp in win_list]
+            if (native_vox is not None and all_uninflated and win_list)
+            else None
+        )
+        windows_applied = apply_housings(Fld, csg_windows=csg_win_specs)
+        if not windows_applied:
+            for sl, cut in window_cuts:
+                np.maximum(Fld[sl], cut, out=Fld[sl])
         # Full cell diagonal around the analytic housing, including seat and bore.
         sleeve_nodes = np.zeros(shape, dtype=bool)
         for sl, ft, _ in tubes:
@@ -1701,21 +1860,78 @@ def _build(vertices, faces, footprint, sleeves, thickness_mm, offset_mm, spacing
     Fld += np.float32(_ISO_SHIFT * s)
     if opening_radius_mm is not None:
         _condition_iso_nodes(Fld, s)
-    iso_res = iso_surface(Fld, s, lo, empty_msg="iso-surface rỗng", method=iso_method)
-    vi, fi = iso_res.vertices, iso_res.faces
+    # Backend selection (measured on real_lower / real_upper 1.5M-voxel grids):
+    # - Explicit "marching_tets", or "auto"/None without VTK: prefer native C++17 Kuhn MT
+    #   (20-21x faster than NumPy MT, watertight, bitwise deterministic).
+    # - "auto"/None WITH VTK (PythonSlicer): prefer vtkFlyingEdges3D first because Kuhn MT
+    #   emits ~3.3x more triangles (slowing self-int & wall-thickness checks ~2x end-to-end),
+    #   and automatically retry native C++17 Kuhn MT if FlyingEdges is non-closed/self-intersecting.
+    iso_res = None
+    vi: np.ndarray
+    fi: np.ndarray
+    iso_method_used = ""
+    has_vtk = vtk_available()
+    prefer_native_mt = native_vox is not None and (
+        iso_method == "marching_tets"
+        or (iso_method in (None, "auto") and not has_vtk)
+    )
+    if prefer_native_mt:
+        try:
+            vi, fi = _extract_native_mt(native_vox, Fld, s, lo)
+            iso_method_used = "marching_tets"
+            iso_backend_used = "native_cpp"
+            guide_vox_native_used = True
+        except native_vox.GuideVoxUnavailableError:
+            native_vox = None
+    if not iso_method_used:
+        if iso_method in (None, "auto") and has_vtk and native_vox is not None:
+            try:
+                iso_res = iso_surface(Fld, s, lo, empty_msg="iso-surface rỗng", method="flying_edges")
+                vi, fi = iso_res.vertices, iso_res.faces
+                iso_method_used = iso_res.method
+                iso_backend_used = "vtk_flying_edges"
+            except MeshError as exc:
+                if "không kín" not in str(exc) and "Euler" not in str(exc):
+                    raise
+                try:
+                    vi, fi = _extract_native_mt(native_vox, Fld, s, lo)
+                    iso_method_used = "marching_tets"
+                    iso_backend_used = "native_cpp"
+                    guide_vox_native_used = True
+                except native_vox.GuideVoxUnavailableError:
+                    native_vox = None
+        if not iso_method_used:
+            iso_res = iso_surface(Fld, s, lo, empty_msg="iso-surface rỗng", method=iso_method)
+            vi, fi = iso_res.vertices, iso_res.faces
+            iso_method_used = iso_res.method
+            iso_backend_used = "vtk_flying_edges" if iso_res.method == "flying_edges" else "python_marching_tets"
     # tự cắt: hai tấm bề mặt gần chạm nhau (khe/nêm dưới một ô lưới) làm iso-surface cắt chính nó dù đóng kín/đa tạp. Kiểm NGAY (mẫu hẹp, rẻ); nếu có và backend tự
     # động thì thử lại bằng marching tets (không có ca mơ hồ của marching cubes) trên CÙNG trường; còn tự cắt -> từ chối (không xuất mesh tự cắt).
     def _n_self_int(vv: np.ndarray, ff: np.ndarray) -> int:
         return _iso_self_intersection_count(vv @ R + org, ff)
 
     si_iso = _n_self_int(vi, fi)
-    iso_si_info: Dict[str, Any] = {"method": iso_res.method, "self_intersections": si_iso}
-    if si_iso > 0 and iso_method in (None, "auto") and iso_res.method != "marching_tets":
-        alt = iso_surface(Fld, s, lo, empty_msg="iso-surface rỗng", method="marching_tets")
-        si_alt = _n_self_int(alt.vertices, alt.faces)
+    iso_si_info: Dict[str, Any] = {"method": iso_method_used, "self_intersections": si_iso}
+    if si_iso > 0 and iso_method in (None, "auto") and iso_method_used != "marching_tets":
+        alt_v: Optional[np.ndarray] = None
+        alt_f: Optional[np.ndarray] = None
+        alt_backend = "python_marching_tets"
+        if native_vox is not None:
+            try:
+                alt_v, alt_f = _extract_native_mt(native_vox, Fld, s, lo)
+                alt_backend = "native_cpp"
+                guide_vox_native_used = True
+            except native_vox.GuideVoxUnavailableError:
+                native_vox = None
+        if alt_v is None or alt_f is None:
+            alt = iso_surface(Fld, s, lo, empty_msg="iso-surface rỗng", method="marching_tets")
+            alt_v, alt_f = alt.vertices, alt.faces
+        si_alt = _n_self_int(alt_v, alt_f)
         iso_si_info.update(retry_method="marching_tets", retry_self_intersections=si_alt)
         if si_alt < si_iso:
-            iso_res, vi, fi = alt, alt.vertices, alt.faces
+            vi, fi = alt_v, alt_f
+            iso_method_used = "marching_tets"
+            iso_backend_used = alt_backend
             iso_si_info["used"] = "marching_tets"
             si_iso = si_alt
     del Fld, D
@@ -2004,7 +2220,10 @@ def _build(vertices, faces, footprint, sleeves, thickness_mm, offset_mm, spacing
         "bore_scope": "trụ vô hạn đồng trục sleeve",
         "windows": win_checks, "seats": seat_checks, "shell_support_voxels": shell_support_voxels,
         "mesh_sha256": _mesh_sha256(vw, fi),
-        "thin_opening": thin_info, "iso_self_intersection": iso_si_info, "iso_method": iso_res.method, "sdf_backend": sdf_backend_used,
+        "thin_opening": thin_info, "iso_self_intersection": iso_si_info,
+        "iso_method": iso_method_used, "iso_backend": iso_backend_used,
+        "csg_backend": csg_backend_used, "guide_vox_native": guide_vox_native_used,
+        "sdf_backend": sdf_backend_used,
     }
     params = {"thickness_mm": T, "offset_mm": off, "spacing_mm": s, "bore_gap_mm": gap, "undercut": undercut,
               "n_sleeves": len(sleeves), "n_windows": len(win_list),
