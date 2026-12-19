@@ -145,7 +145,12 @@ def test_undo_redo_multi_step_analytic_millimetres_and_snapshot_isolation() -> N
 @pytest.mark.parametrize("mutate", [
     lambda r: r.pop("case_id"),
     lambda r: r.update(version=True),
-    lambda r: r.update(version=2),
+    lambda r: r.update(version=0),
+    lambda r: r.update(version=1),
+    lambda r: r.update(version=3),
+    lambda r: r.update(version=99),
+    lambda r: r.update(version="2"),
+    lambda r: r.pop("workflow_mode"),
     lambda r: r.update(frame="SLICER_RAS"),
     lambda r: r.update(bundle_ref="../other"),
     lambda r: r.update(bundle_ref="C:" + chr(92) + "outside"),
@@ -170,6 +175,41 @@ def test_invalid_session_fails_closed(session_path: Path, mutate) -> None:
     session_path.write_text(json.dumps(raw), encoding="utf-8")
     with pytest.raises(SessionStateError):
         load_session(session_path)
+
+
+def test_supported_v1_and_v2_sessions_keep_fail_closed_guards(session_path: Path) -> None:
+    def write_signed(raw: dict) -> None:
+        payload = {k: v for k, v in raw.items() if k != "content_sha256"}
+        encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        payload["content_sha256"] = hashlib.sha256(encoded).hexdigest()
+        session_path.write_text(json.dumps(payload), encoding="utf-8")
+
+    gate = WorkflowGate()
+    _approve(gate, 1)
+    save_session(session_path, _state(gate))
+    v2_raw = json.loads(session_path.read_text(encoding="utf-8"))
+    assert v2_raw["version"] == 2
+    assert load_session(session_path).workflow_mode == "audit"
+
+    v1_raw = json.loads(json.dumps(v2_raw))
+    v1_raw["version"] = 1
+    v1_raw.pop("workflow_mode")
+    for key in ("draft_implant_pose", "multi_implant_drafts", "sinus_points_lps", "guide_ui_options"):
+        v1_raw["cad"].pop(key)
+    write_signed(v1_raw)
+    assert load_session(session_path).workflow_mode == "audit"
+
+    for mutate in (
+        lambda r: r.update(frame="SLICER_RAS"),
+        lambda r: r.update(workflow_mode="audit"),
+        lambda r: r["gate"]["log"][-1].update(by="agent-fake"),
+        lambda r: r["gate"]["artifacts"]["report_bundle"].update(state="approved"),
+    ):
+        bad = json.loads(json.dumps(v1_raw))
+        mutate(bad)
+        write_signed(bad)
+        with pytest.raises(SessionStateError):
+            load_session(session_path)
 
 
 @pytest.mark.parametrize("content", ["{", '{"format": 1, "format": 2}', "[]"])
