@@ -14,7 +14,7 @@
 > 2. **Giới hạn vật lý hình ảnh F06:** Máy chụp CBCT nha khoa **chỉ đo giá trị xám chưa hiệu chuẩn (`GV`)**, tuyệt đối không quy đổi sang mật độ xương định lượng (`HU` hay phân loại `Misch D1–D4`), và **không đo được lực siết đặt trụ (`Ncm`) hay chỉ số ổn định `ISQ`** từ ảnh X-quang.
 > 3. **Minh bạch kiểm chứng độc lập:** Không tuyên bố vượt trội hay tương đương lâm sàng với **Blue Sky Plan**. Hai mốc kiểm chứng thực địa gồm **DoD #11** (benchmark đối đầu trực tiếp với Blue Sky Plan trên cùng bộ dữ liệu) và **DoD #12** (in 3D vật lý kiểm tra độ khít máng và dung sai lỗ gắn sleeve trên mẫu hàm thực) hiện **đang chờ xác nhận thực tế**.
 
-### 1.1. Chính sách bảo mật dữ liệu bệnh nhân (Zero-PHI) & Chữ ký số bản cài đặt
+### 1.1. Chính sách bảo mật dữ liệu bệnh nhân (Xử lý cục bộ & Sàng lọc PHI theo mẫu) & Chữ ký số bản cài đặt
 - **100% xử lý cục bộ (Offline-First):** Dữ liệu DICOM CBCT, tệp quét IOS (`.stl`, `.ply`; backend `clinic_case_import.py` chấp nhận thêm `.obj` nhưng hộp thoại Bước 1 hiện lọc `*.stl *.ply`) và kế hoạch của bệnh nhân chỉ lưu tại ổ đĩa cục bộ được phân quyền ACL trên máy trạm phòng khám. Không có bất kỳ kết nối API đám mây hay tải ngầm trọng số AI nào khi vận hành.
 - **Quy định phân phối bộ cài (R-PKG2-12):**
   - Bản cài đặt nội bộ chưa ký số Authenticode (đi kèm tệp đối chiếu mã băm `.sha256`) **chỉ được phép cài đặt trên máy trạm thử nghiệm nội bộ** của nhóm nghiên cứu và bác sĩ đồng kiểm thử.
@@ -152,74 +152,51 @@ Theo chính sách bảo mật phòng khám, phần mềm **không bao giờ tự
 
 ---
 
-## 5. Nhập & Xác Thực Catalog Implant / Kit Khoan Hãng Thật Từ PDF Chính Hãng (`import_vendor_catalog.py`)
+## 5. Khởi Tạo Biểu Mẫu & Kiểm Định Catalog Implant / Kit Khoan Hãng Thật (`check_l6_data_readiness.py`)
 
-Để đảm bảo an toàn tuyệt đối, `DIBIX Studio` **không đi kèm bất kỳ thông số thương mại đoán mò nào**; mọi tệp mẫu trong kho đều bị gắn khóa `is_template: true`, `not_real_clinical_products: true`, `human_verified: false`. Trên ca phòng khám, cổng `CS-2` sẽ khóa xuất báo cáo chính thức và máng phẫu thuật (`MISSING_KIT`) cho đến khi phòng khám nạp tệp catalog hãng đã được bác sĩ kiểm chứng từ tài liệu PDF/IFU gốc của nhà sản xuất.
+`DIBIX Studio` **không đi kèm bất kỳ thông số thương mại đoán mò nào** và bản checkout hiện tại **không có** `scripts\import_vendor_catalog.py` hay thư mục `config\catalogs\templates\`. Cần phân biệt chính xác hai bộ nhãn khác nhau trong mã nguồn thực tế:
+- **Catalog tổng hợp đi kèm repo (`config\catalogs\SYNTHETIC.json`):** Gắn `catalog_kind: "SYNTHETIC_DEMO"`, `not_real_clinical_products: true` và trường `note` ghi rõ `"SYNTHETIC — không phải sản phẩm thật; chỉ dùng phát triển và kiểm thử."` (**không** có trường `is_template` hay `human_verified`). Các cổng ca thật (`real_unlock.py`, `real_setup.py`) chặn mọi catalog mang `catalog_kind` bắt đầu bằng `SYNTHETIC` hoặc `not_real_clinical_products != false`.
+- **Hai biểu mẫu JSON thương mại sinh từ `ivn.catalog.generate_commercial_catalog_template()`:** Gắn `template_status: "TEMPLATE_PLACEHOLDER_NOT_CLINICAL"`, `verification_status: "UNVERIFIED_EXAMPLE"`, `not_real_clinical_products: true`, `is_template: true` (**không** có trường `human_verified` ở bước sinh mẫu); mọi kích thước hình học (`diameter_mm`, `length_mm`, `working_length_mm`, ...) đều để `null`.
 
-Thực hiện quy trình chuẩn 4 bước sau bằng `PythonSlicer.exe` đi kèm trong bộ cài:
+Trên ca phòng khám, cổng `CS-2` sẽ khóa xuất báo cáo chính thức (`MISSING_KIT`) cho đến khi phòng khám nạp tệp catalog hãng thật hợp lệ cùng tệp mở khóa đối chiếu T24. Thực hiện quy trình 4 bước đúng theo công cụ hiện có trên nhánh này bằng `PythonSlicer.exe`:
 
-### Bước 1: Sinh bộ biểu mẫu CSV/JSON trống tại thư mục làm việc cục bộ
+### Bước 1: Sinh 2 biểu mẫu JSON trống tại thư mục làm việc do người dùng chọn
 ```powershell
-& '<ThuMucCaiDat>\slicer-runtime\bin\PythonSlicer.exe' -X utf8 scripts\import_vendor_catalog.py init-templates --out config\catalogs\staging
+& '<ThuMucCaiDat>\slicer-runtime\bin\PythonSlicer.exe' -X utf8 scripts\check_l6_data_readiness.py --generate-catalog-template config\catalogs\staging
 ```
 *(Hoặc chạy trực tiếp tại `<ThuMucCaiDat>`):*
 ```powershell
-.\slicer-runtime\bin\PythonSlicer.exe -X utf8 scripts\import_vendor_catalog.py init-templates --out config\catalogs\staging
+.\slicer-runtime\bin\PythonSlicer.exe -X utf8 scripts\check_l6_data_readiness.py --generate-catalog-template config\catalogs\staging
 ```
-Lệnh này sao chép 4 biểu mẫu chuẩn từ `config\catalogs\templates\` (`*_TEMPLATE.*`) sang 4 tệp làm việc trong `config\catalogs\staging\` (từ chối ghi đè nếu không truyền `--overwrite`; thư mục này cùng `config\catalogs\pdfs\` và `config\catalogs\local\` đã được `.gitignore` loại trừ để không bao giờ lọt lên kho mã nguồn):
-- `vendor_bundle.json`
-- `vendor_implants.csv`
-- `vendor_sleeves.csv`
-- `vendor_drill_steps.csv`
+Lệnh này gọi `ivn.catalog.generate_commercial_catalog_template()` để tạo đúng **2 tệp JSON** trong thư mục đích (từ chối ghi đè nếu một trong hai tệp đã tồn tại; qua Python API có tham số `overwrite=True`):
+- `commercial_catalog_TEMPLATE.json`
+- `commercial_drill_kit_TEMPLATE.json`
 
-### Bước 2: Trích lục thông số từ tài liệu PDF/IFU chính hãng vào CSV & JSON
-Mở 4 tệp vừa tạo (`vendor_bundle.json`, `vendor_implants.csv`, `vendor_sleeves.csv`, `vendor_drill_steps.csv`), đặt tệp PDF hướng dẫn phẫu thuật chính hãng vào `config\catalogs\pdfs\vendor_ifu.pdf` và nhập số liệu với các quy tắc kiểm tra nghiêm ngặt sau:
-1. **Quy tắc định dạng dữ liệu CSV (Fail-Closed):**
-   - Dùng mã hóa UTF-8 (chấp nhận UTF-8-SIG), dấu chấm thập phân chuẩn quốc tế (`4.0`, `10.5` — **từ chối dấu phẩy `4,0`**).
-   - **Không bỏ trống bất kỳ ô bắt buộc nào** (công cụ tuyệt đối không tự điền `0.0`).
-   - Không bắt đầu các ô văn bản bằng ký tự công thức bảng tính (`=`, `+`, `-`, `@`, `\t`, `\r`, dấu trừ Unicode `−` hoặc ký tự toàn độ rộng tương đương).
-   - Mọi dòng trụ, ống sleeve và mũi khoan phải ghi rõ số trang tài liệu gốc `pdf_page` (số nguyên `>= 1`).
+### Bước 2: Điền thông số từ tài liệu PDF/IFU chính hãng & gỡ nhãn mẫu
+Sao chép hai tệp biểu mẫu sang thư mục làm việc cục bộ (ví dụ `config\catalogs\local\real_catalog.local.json` và, nếu tách riêng bộ kit, `config\catalogs\local\real_drill_kit.local.json`), sau đó nhập chính xác số liệu theo `_FIELD_GUIDE` từ tài liệu IFU/brochure chính hãng của nhà sản xuất:
+1. **Quy tắc định dạng & gỡ cờ mẫu (Fail-Closed):**
+   - Dùng mã hóa UTF-8, đơn vị **`"units": "mm"`** chính xác, số thực hữu hạn (dấu chấm thập phân chuẩn quốc tế; không để `null` ở các trường bắt buộc).
+   - Xóa hoặc thay thế toàn bộ chuỗi `TEMPLATE_PLACEHOLDER_NOT_CLINICAL` / `UNVERIFIED_EXAMPLE`, đặt `"not_real_clinical_products": false` và `"is_template": false` *(giữ mọi nhãn không chứa chuỗi `"synthetic"` để qua kiểm tra `real_setup.py` / `real_unlock.py`)*.
+   - Không đưa thông tin nghi PHI (thẻ định danh DICOM, email, SĐT, dãy số định danh dài, đường dẫn cục bộ máy trạm) vào các trường văn bản của catalog.
 2. **Quy tắc hình học trình tự mũi khoan & ống dẫn hướng (trên `main` `b65d31dd`):**
    - Trong `ivn/catalog.py`, mỗi `drill_protocol` yêu cầu **tối thiểu `≥ 2` bước** (cảnh báo `SHORT_DRILL_PROTOCOL` nếu `< 3`; khuyến nghị `≥ 3` bước), còn trình tạo trình tự khoan `ivn/drill_protocol.py` bắt buộc nghiêm ngặt **`≥ 3` bước** (`pilot`, `twist`, và `shaping`/`final`). Đường kính tăng nghiêm ngặt (`diameter_mm <= implant_diameter` và `< min(sleeve_inner_diameter, drill_stop_inner_diameter)`).
    - **Kiểm tra chiều dài mũi khoan & bệ phẳng (flush shoulder):** Trong `ivn/catalog.py` trên `main`, chiều dài làm việc ngắn hơn tổng chiều sâu (`working_length_mm < exact_total_reach`) bị từ chối với mã `DRILL_WORKING_LENGTH_INSUFFICIENT`; **tuy nhiên tại `ivn/drill_protocol.py`**, điều kiện bắt buộc là **`working_length_mm > exact_total_reach`** (so sánh phân số chính xác `Fraction`), từ chối mũi bằng mặt (`collar = 0`) bằng `GuideError("Chiều dài mũi ngoài kit hoặc không đủ cho chóp và cữ")`. *(Mã lỗi riêng `DRILL_FLUSH_SHOULDER_NO_COLLAR` đang nằm trên nhánh chờ hợp nhất `team/S3-CAT-1-PROVENANCE-DRILL-ALIGN`.)*
    - **Vai trò mũi khoan (`role`):** `ivn/catalog.py` trên `main` hiện chấp nhận 9 vai trò (`initial`, `lance`, `pilot`, `twist`, `cortical`, `countersink`, `shaping`, `tap`, `final`), còn `ivn/drill_protocol.py` chỉ chấp nhận chuỗi `pilot` → `twist` → `shaping`/`final`. *(Chặn sớm vai trò khoan nửa chiều sâu `cortical`/`countersink` với mã `DRILL_PARTIAL_DEPTH_ROLE_UNMODELLED` hiện nằm trên nhánh chờ hợp nhất `team/S3-CAT-1-PROVENANCE-DRILL-ALIGN`.)*
    - Nếu hãng công bố chiều dài chóp mũi nhọn (`drill_tip_length_mm`) khác nhau giữa các mũi trong cùng một bộ kit, phải nhập **giá trị lớn nhất** cho cấp bộ kit nhằm bảo đảm điểm sâu nhất của mũi khoan luôn nằm trong biên an toàn trên ống thần kinh.
-3. **Điền khối nguồn gốc tài liệu (`provenance`) trong `vendor_bundle.json`:**
-   - `manufacturer_pdf_url`: **Bắt buộc là URL `https://` không rỗng**, thuần ASCII (`<= 512` ký tự), không khoảng trắng/dấu `\`, không dùng địa chỉ IP hay tên miền nội bộ/dự phòng, không chứa thông tin đăng nhập/`@`, chuỗi truy vấn `?token=...` hay mảnh `#...` *(ngoài ra, bộ kiểm `phi_f06_guard` quét chặn chuỗi `≥ 9` chữ số trong các trường văn bản của catalog để phòng lọt số định danh; nếu đường dẫn hãng chứa mã số dài hoặc query string, hãy ghi URL trang danh mục chính thức `https://...` và định danh bản tài liệu qua `document_code` + `revision` + `pdf_sha256`)*.
-   - `document_code`, `revision`, `publication_date` (`YYYY-MM-DD`), `transcribed_by` (mã định danh người nhập liệu, cấm các tên AI/agent).
 
-### Bước 3: Biên dịch gói catalog kết hợp & Băm đối chiếu tệp PDF (`build`)
+### Bước 3: Kiểm định cấu trúc, hình học & sàng lọc nhãn mẫu/PHI (`check_l6_data_readiness.py`)
 ```powershell
-.\slicer-runtime\bin\PythonSlicer.exe -X utf8 scripts\import_vendor_catalog.py build `
-    --meta config\catalogs\staging\vendor_bundle.json `
-    --implants config\catalogs\staging\vendor_implants.csv `
-    --sleeves config\catalogs\staging\vendor_sleeves.csv `
-    --drills config\catalogs\staging\vendor_drill_steps.csv `
-    --pdf config\catalogs\pdfs\vendor_ifu.pdf `
-    --out config\catalogs\local\real_catalog.local.json `
-    --report logs\catalog_build_report.json
+.\slicer-runtime\bin\PythonSlicer.exe -X utf8 scripts\check_l6_data_readiness.py `
+    --catalog config\catalogs\local\real_catalog.local.json `
+    --json
 ```
-- Công cụ tự động xác minh chữ ký tệp `%PDF-`, tính chính xác `pdf_sha256` (64 ký tự hex thường) và `pdf_byte_size`, chạy toàn bộ kiểm định hình học phân số chính xác (`Fraction`) và quét khử PHI/F06.
-- **Lưu ý quản trị:** Đúng luật cấm công cụ tự duyệt, tệp `real_catalog.local.json` sau lệnh `build` luôn có `human_verified: false`.
+*(Nếu tách riêng tệp kit khoan ngoài tệp catalog, bổ sung `--kit config\catalogs\local\real_drill_kit.local.json`.)*
+- Kiểm tra `groups.A_commercial_catalog` (`BSP-M5-01`) trong JSON kết quả đạt `"status": "READY_FOR_L6"`, cùng `metrics.clinic_unlock_allowed: true`, `metrics.is_placeholder: false` và `metrics.phi_detected: false` *(lưu ý lệnh mặc định trả mã thoát `0` kể cả khi chưa đạt; nếu dùng `--strict`, lệnh kiểm cả 4 nhóm dữ liệu L6 A/B/C/D)*.
+- **Giới hạn hiện tại của checkout này (cần kiểm soát thủ công):** Công cụ nhập 4 biểu mẫu CSV/JSON kèm băm tệp PDF gốc (`pdf_sha256`), cờ xác nhận `human_verified` / `verified_by` / `verified_at` và lệnh `scripts\import_vendor_catalog.py` (`init-templates` / `build` / `verify --strict-provenance`) **chưa có** trong checkout hiện tại. `check_l6_data_readiness.py` chỉ xác thực schema, hình học, cờ mẫu/placeholder và sàng lọc PHI theo mẫu trên JSON — **không** xác minh tệp PDF gốc hay danh tính người ký duyệt. Bác sĩ phụ trách chuyên môn vẫn bắt buộc tự đối chiếu trang-đối-trang với tài liệu PDF/IFU gốc của hãng trước khi kích hoạt.
 
-### Bước 4: Bác sĩ đối chiếu trang-đối-trang, ký xác nhận & Kiểm định mở khóa (`verify --strict-provenance`)
-1. **Bác sĩ phụ trách chuyên môn** đối chiếu độc lập từng dòng thông số trong `real_catalog.local.json` với trang PDF gốc của hãng, sau đó trực tiếp cập nhật trong khối `provenance`:
-   - `"human_verified": true`
-   - `"not_real_clinical_products": false` và `"is_template": false`
-   - `"verified_by"`: mã định danh bác sĩ hợp lệ trong `config\reviewers.json` (mặc định bản cài phòng khám giữ `BAC-SI-TAI-MAY` và đã lược bỏ `SYNTHETIC-REVIEWER-1`; tuyệt đối chặn `SYNTHETIC*` và mọi tên AI/bot).
-   - `"verified_at"`: mốc thời gian chuẩn ISO-8601 có múi giờ (ví dụ `"2026-12-19T15:00:00+07:00"`, không nằm trong tương lai và `>= publication_date`).
-2. **Chạy lệnh xác thực nghiêm ngặt:**
-   ```powershell
-   .\slicer-runtime\bin\PythonSlicer.exe -X utf8 scripts\import_vendor_catalog.py verify `
-       --catalog config\catalogs\local\real_catalog.local.json `
-       --pdf config\catalogs\pdfs\vendor_ifu.pdf `
-       --strict-provenance `
-       --report logs\catalog_verify_report.json
-   ```
-   Kết quả bắt buộc phải in ra: **`OK [VERIFY:strict-provenance] status=READY_FOR_L6`** (báo cáo JSON chỉ lưu `pdf_sha256`, `document_code`, `revision`, không bao giờ in lộ đường dẫn máy chủ).
-3. **Kích hoạt tệp cho ứng dụng & Đối chiếu nhập kép T24:**
-   - Trên bản cài độc lập **Path A** (`DIBIX_DATA_ROOT` được `DIBIXStudio.exe` tự thiết lập), sao chép tệp `real_catalog.local.json` đã đạt `READY_FOR_L6` vào **`<DIBIX_DATA_ROOT>\config\real_catalog.local.json`** (trỏ qua `IVN_REAL_CATALOG_FILE`). *(Ghi chú: khi chạy trực tiếp từ kho mã nguồn không đặt `DIBIX_DATA_ROOT`, đường dẫn mặc định của `ivn/real_setup.py` là `config\catalogs\real_catalog.local.json`.)*
-   - Mở hộp thoại **`Kit và ngưỡng…`** (trong ngăn `Phiên ca: Lưu / Mở / Hoàn tác` trên giao diện) để bác sĩ cấu hình tệp ngưỡng mở khóa **`real_case_unlock.local.json`** (đặt tại `<DIBIX_DATA_ROOT>\config\real_case_unlock.local.json` hoặc trỏ qua `IVN_REAL_UNLOCK_FILE`), bao gồm **nhập kép độc lập chiều dài chóp mũi khoan (`safety.drill_tip_length_mm`) gắn theo từng mã `kit_ref`** (hệ thống bắt buộc con số bác sĩ nhập độc lập trong tệp mở khóa phải khớp chính xác 100% với thông số của bộ kit trong catalog, tuyệt đối không tự sao chép ngầm).
+### Bước 4: Kích hoạt tệp cho ứng dụng & Đối chiếu nhập kép T24
+- Trên bản cài độc lập **Path A** (`DIBIX_DATA_ROOT` được `DIBIXStudio.exe` tự thiết lập), sao chép tệp `real_catalog.local.json` đã đạt `READY_FOR_L6` và được bác sĩ đối chiếu vào **`<DIBIX_DATA_ROOT>\config\real_catalog.local.json`** (trỏ qua `IVN_REAL_CATALOG_FILE`). *(Ghi chú: khi chạy trực tiếp từ kho mã nguồn không đặt `DIBIX_DATA_ROOT`, đường dẫn mặc định của `ivn/real_setup.py` là `config\catalogs\real_catalog.local.json`.)*
+- Mở hộp thoại **`Kit và ngưỡng…`** (trong ngăn `Phiên ca: Lưu / Mở / Hoàn tác` trên giao diện) để bác sĩ cấu hình tệp ngưỡng mở khóa **`real_case_unlock.local.json`** (đặt tại `<DIBIX_DATA_ROOT>\config\real_case_unlock.local.json` hoặc trỏ qua `IVN_REAL_UNLOCK_FILE`), bao gồm **nhập kép độc lập chiều dài chóp mũi khoan (`safety.drill_tip_length_mm`) gắn theo từng mã `kit_ref`** (hệ thống bắt buộc con số bác sĩ nhập độc lập trong tệp mở khóa phải khớp chính xác 100% với thông số của bộ kit trong catalog, tuyệt đối không tự sao chép ngầm).
 
 ---
 
@@ -275,7 +252,7 @@ Sau khi hoàn tất cài đặt ứng dụng và gói AI, quản trị viên CNT
 
 **Tiêu chí đọc báo cáo JSON (`schema: "implantvn.win_rtx_ai_seg_report/1"`):**
 - `overall_status` phải đạt **`"PASS"`** với mã thoát `0` (mã `1` khi `FAIL`, mã `2` khi lỗi tham số hoặc bị cổng tẩy PHI/đường dẫn chặn; trên máy không phải Windows sẽ luôn gắn cờ `"NON_WINDOWS_DEV"`, không bao giờ báo PASS giả; nếu bị tụt về CPU khi có `--require-gpu` sẽ báo `"FAIL"` ngay lập tức).
-- Xác nhận đầy đủ 8 pha kiểm định: (1) Windows UTF-8 & không Symlink, (2) CUDA + phép toán `fp16_matmul_ok: true` + `nnUNetv2_predict.exe` gốc, (3) Toàn vẹn trọng số offline, (4) Chuẩn bị thể tích `CBCT_LPS`, (5) Thời gian suy luận thực không dùng cache (`--no-cache`) và đỉnh bộ nhớ VRAM đo qua `nvidia-smi` (`0.5s`), (6) Xuất & đọc ngược hợp đồng `seg.npz` + đúng 15 khóa `seg_meta.json` (`review_status == "draft_ai"`, khóa `sinus` ghi rõ `"KHÔNG có (DentalSegmentator không phân đoạn xoang) — RBH chứng nhận = UNKNOWN"`, đồng thời `SegmentationResult.metadata["sinus_segmented"] == false`), (7) Hủy tác vụ sạch `0` tiến trình mồ côi (`--check-cancel`), và (8) Quét xác nhận **0% PHI / 0% đường dẫn máy trạm** trong tệp JSON xuất ra.
+- Xác nhận đầy đủ 8 pha kiểm định: (1) Windows UTF-8 & không Symlink, (2) CUDA + phép toán `fp16_matmul_ok: true` + `nnUNetv2_predict.exe` gốc, (3) Toàn vẹn trọng số offline, (4) Chuẩn bị thể tích `CBCT_LPS`, (5) Thời gian suy luận thực không dùng cache (`--no-cache`) và đỉnh bộ nhớ VRAM đo qua `nvidia-smi` (`0.5s`), (6) Xuất & đọc ngược hợp đồng `seg.npz` + đúng 15 khóa `seg_meta.json` (`review_status == "draft_ai"`, khóa `sinus` ghi rõ `"KHÔNG có (DentalSegmentator không phân đoạn xoang) — RBH chứng nhận = UNKNOWN"`, đồng thời `SegmentationResult.metadata["sinus_segmented"] == false`), (7) Hủy tác vụ sạch `0` tiến trình mồ côi (`--check-cancel`), và (8) Sàng lọc theo mẫu PHI / đường dẫn máy trạm (best-effort) trong tệp JSON xuất ra *(không thay thế rà soát thủ công)*.
 
 ---
 
@@ -292,7 +269,7 @@ Khi cần gửi thông tin kỹ thuật từ máy trạm phòng khám về nhóm
        --out logs\ `
        --dry-run
    ```
-2. **Tạo gói nén `.zip` đã khử PHI:**
+2. **Tạo gói nén `.zip` đã sàng lọc/tẩy PHI theo mẫu (best-effort):**
    ```powershell
    .\slicer-runtime\bin\PythonSlicer.exe -X utf8 scripts\collect_logs.py `
        --workstation-report logs\workstation_report.json `
@@ -305,7 +282,7 @@ Khi cần gửi thông tin kỹ thuật từ máy trạm phòng khám về nhóm
 - Chỉ chấp nhận danh sách trắng tệp văn bản cấu hình/nhật ký (`.txt`, `.log`, `.json`, `.md`, `.yaml`, `.yml`, `.toml`, `.ini`, `.cfg`, `.csv`, giới hạn đọc an toàn tối đa `2 MiB` mỗi tệp).
 - **Loại trừ bắt buộc hiện có trên `main`:** toàn bộ thư mục **`cases\`** và mọi tệp hình ảnh/lưới 3D (`.dcm`, `.dicom`, `.stl`, `.ply`, `.obj`, `.nii`, `.nii.gz`, `.nrrd`, `.nhdr`, `.mha`, `.mhd`, `.png`, `.jpg`, `.jpeg`, `.bmp`, `.tif`, `.tiff`). *(**Lưu ý quan trọng:** `scripts\collect_logs.py` trên `main` `b65d31dd` **CHƯA** có quy tắc loại trừ tự động theo tên đối với thư mục `seg_tmp\` hay tệp **`Slicer_*.log` / `SlicerQT*.log`** — vì hai loại tệp `.log` đó khớp đuôi văn bản `TEXT_EXTENSIONS`, quản trị viên **tuyệt đối KHÔNG truyền** thư mục `seg_tmp\` hoặc tệp `Slicer_*.log` / `SlicerQT*.log` vào `--extra`.)*
 - Mở kiểm tra từng tệp để chặn mọi tệp có chứa 4 byte định danh **`DICM`** tại vị trí byte `128..131` (phòng trường hợp tệp DICOM bị đổi đuôi thành `.txt`/`.log`).
-- Chạy bộ chuẩn hóa chống giả dạng ký tự Unicode (Cyrillic/Greek/Fullwidth) và tự động tẩy sạch mọi đường dẫn thư mục người dùng, thẻ DICOM PS3.15, số điện thoại, số định danh cá nhân, email và chuỗi vi phạm F06 trước khi ghi vào tệp `.zip`.
+- Chạy bộ chuẩn hóa chống giả dạng ký tự Unicode (Cyrillic/Greek/Fullwidth) và sàng lọc/tẩy theo mẫu (best-effort) các đường dẫn thư mục người dùng, thẻ DICOM PS3.15, số điện thoại, số định danh cá nhân, email và chuỗi vi phạm F06 trước khi ghi vào tệp `.zip` *(không bảo đảm khử định danh đầy đủ — quản trị viên cần kiểm tra danh sách bằng `--dry-run` và rà soát trước khi gửi)*.
 
 ### 7.2. Bảng chẩn đoán nhanh các tình huống thường gặp tại phòng khám
 
@@ -314,4 +291,4 @@ Khi cần gửi thông tin kỹ thuật từ máy trạm phòng khám về nhóm
 | Bộ cài báo lỗi yêu cầu quyền quản trị (*Per-machine installation required*) | Đường dẫn `%LOCALAPPDATA%` hoặc `%TEMP%` của tài khoản Windows có dấu tiếng Việt / ký tự ngoài ASCII. | Đóng bộ cài, nhấp chuột phải vào tệp `Setup.exe` → chọn **Run as administrator** để cài vào `%ProgramFiles%\DIBIXStudio` kèm vùng dữ liệu khóa ACL `C:\DIBIXData\u_<12hex>`. |
 | `setup_windows_nnunet_gpu.ps1` hoặc `verify_win_rtx_ai_seg.py` báo lỗi `reparse point / symlink` | Thư mục `IVN_SEG_HOME` đặt trong vùng đồng bộ OneDrive hoặc đi qua ổ đĩa gắn Junction/Symlink. | Chuyển `IVN_SEG_HOME` sang thư mục vật lý thuần ASCII trên ổ NTFS cục bộ (ví dụ `<DIBIX_DATA_ROOT>\seg`) và chạy lại. |
 | Đã chép trọng số AI nhưng vẫn báo `MISSING` tại pha kiểm tra trọng số | Đặt nhầm `plans.json` và `dataset.json` vào trong `fold_0\` (hoặc giải nén thừa một cấp thư mục). | Đặt `plans.json` & `dataset.json` ở cấp `...\nnUNetTrainer__nnUNetPlans__3d_fullres\`, chỉ để `checkpoint_final.pth` bên trong `...\fold_0\`. |
-| Nút **`Xuất PDF`** trên TopBar bị mờ kèm chú thích `Khóa xuất PDF (CS-2 · MISSING_KIT)` | Đang mở ca phòng khám hoặc chế độ `Kiểm định chặt` nhưng chưa nạp catalog hãng thật khớp mã trụ, hoặc mới chỉ có kit mô phỏng `sim-K`. | Thực hiện Mục 5 với `import_vendor_catalog.py` để biên dịch và bác sĩ ký duyệt `real_catalog.local.json` đạt `READY_FOR_L6`, đặt tại `<DIBIX_DATA_ROOT>\config\real_catalog.local.json`, đồng thời đối chiếu nhập kép T24 (`real_case_unlock.local.json`) trong hộp **`Kit và ngưỡng…`**. |
+| Nút **`Xuất PDF`** trên TopBar bị mờ kèm chú thích `Khóa xuất PDF (CS-2 · MISSING_KIT)` | Đang mở ca phòng khám hoặc chế độ `Kiểm định chặt` nhưng chưa nạp catalog hãng thật khớp mã trụ, hoặc mới chỉ có kit mô phỏng `sim-K`. | Thực hiện Mục 5 để sinh 2 biểu mẫu JSON (`check_l6_data_readiness.py --generate-catalog-template`), điền và bác sĩ tự đối chiếu trang-đối-trang với PDF/IFU gốc rồi kiểm đạt `READY_FOR_L6` qua `check_l6_data_readiness.py --catalog ...`, đặt tại `<DIBIX_DATA_ROOT>\config\real_catalog.local.json`, đồng thời đối chiếu nhập kép T24 (`real_case_unlock.local.json`) trong hộp **`Kit và ngưỡng…`**. |
