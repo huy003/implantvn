@@ -118,7 +118,7 @@ def main():
     for key in [c.strip() for c in _arg("--cases", "real_lower,real_upper").split(",") if c.strip()]:
         shell.select_demo_case(key)
         t0 = time.perf_counter()
-        shell.open_case(key)           # che do demo: bang Buoc 4 tu de xuat mot lan/ca
+        shell.open_case(key, async_load=False)           # che do demo: bang Buoc 4 tu de xuat mot lan/ca
         panel = shell.reg_panel
         if getattr(panel, "auto_busy", False) and hasattr(panel, "wait_auto"):
             panel.wait_auto()

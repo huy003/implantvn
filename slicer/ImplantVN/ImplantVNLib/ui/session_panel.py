@@ -677,6 +677,8 @@ class SessionPanel:
         autosave_interval_ms: int = _DEFAULT_AUTOSAVE_INTERVAL_MS,
         after_recovery_install: Optional[Callable[[], None]] = None,
         is_dirty_provider: Optional[Callable[[], bool]] = None,
+        open_async: Optional[Callable[[Path], Any]] = None,
+        is_busy: Optional[Callable[[], bool]] = None,
     ) -> None:
         self._capture = capture
         self._install = install
@@ -687,6 +689,8 @@ class SessionPanel:
         self._has_pending = has_pending
         self._refresh_shell = refresh
         self._can_edit = can_edit
+        self._open_async = open_async
+        self._is_busy = is_busy
         # Returns the gate of the case currently shown. Commands may only touch the bound case.
         self._live_gate = live_gate
         self._default_dir_provider = default_dir_provider
@@ -1126,23 +1130,38 @@ class SessionPanel:
         self.refresh()
         return saved_path
 
-    def open(self, path: Path) -> SessionState:
-        state = load_session(path)
-        bundle = load_session_bundle(path, state)
-        stack = CADCommandStack(state.cad, state.gate, self._apply_cad)
+    def _check_not_busy(self) -> None:
+        is_busy = getattr(self, "_is_busy", None)
+        if callable(is_busy) and bool(is_busy()):
+            raise SessionStateError("Đang bận nạp/xuất ca, vui lòng chờ hoàn tất.")
+
+    def _abort_open(self) -> None:
+        # P1-3: install may already have swapped the live bundle/gate. The old
+        # history must not stay bound to the new scene.
+        self._stack = self._bound = None
+        self._pending_recovery = None
+        self._stop_autosave_timer()
         try:
-            self._install(state, bundle)
-        except BaseException:
-            # P1-3: install may already have swapped the live bundle/gate. The old
-            # history must not stay bound to the new scene.
-            self._stack = self._bound = None
-            self._pending_recovery = None
-            self._stop_autosave_timer()
+            self._notify_shell()
+        except Exception:  # noqa: BLE001 - keep the original install error
+            pass
+
+    def _finish_open(
+        self,
+        state: SessionState,
+        bundle: Any,
+        path: Path,
+        *,
+        preinstalled: bool = False,
+    ) -> SessionState:
+        """Shared session-open commit path for both sync open() and async open_session_async()."""
+        stack = CADCommandStack(state.cad, state.gate, self._apply_cad)
+        if not preinstalled:
             try:
-                self._notify_shell()
-            except Exception:  # noqa: BLE001 - keep the original install error
-                pass
-            raise
+                self._install(state, bundle)
+            except BaseException:
+                self._abort_open()
+                raise
         self._stack, self._bound = stack, state
         self._last_saved_path = Path(path)
         self._dirty_since_save = False
@@ -1157,6 +1176,29 @@ class SessionPanel:
         self._start_autosave_timer()
         self._notify_shell()
         return state
+
+    def open(self, path: Path) -> SessionState:
+        self._check_not_busy()
+        state = load_session(path)
+        bundle = load_session_bundle(path, state)
+        return self._finish_open(state, bundle, path)
+
+    def open_path(self, path: Path) -> Optional[SessionState]:
+        """Production UI open path: delegates to open_async under Qt, else sync open()."""
+        import sys
+
+        try:
+            self._check_not_busy()
+        except SessionStateError as exc:
+            self._status(str(exc))
+            return None
+        target = Path(path)
+        open_async = getattr(self, "_open_async", None)
+        qt_mod = sys.modules.get("qt")
+        if callable(open_async) and qt_mod is not None and callable(getattr(qt_mod, "QTimer", None)):
+            return open_async(target)
+        self._run(lambda: self.open(target), "Đã mở phiên ca.")
+        return None
 
     def undo(self) -> Optional[CADState]:
         self._assert_editable()
@@ -1216,8 +1258,12 @@ class SessionPanel:
         if self.widget is None:
             return
         stack = self._stack
-        editable = (self._can_edit is None or self._can_edit()) and self.is_bound_to_live()
-        self._buttons["save"].setEnabled(stack is not None)
+        is_busy_fn = getattr(self, "_is_busy", None)
+        busy = bool(callable(is_busy_fn) and is_busy_fn())
+        editable = (not busy) and (self._can_edit is None or self._can_edit()) and self.is_bound_to_live()
+        self._buttons["save"].setEnabled((not busy) and stack is not None)
+        if "open" in self._buttons:
+            self._buttons["open"].setEnabled(not busy)
         self._buttons["undo"].setEnabled(editable and stack is not None and stack.can_undo)
         self._buttons["redo"].setEnabled(editable and stack is not None and stack.can_redo)
         if "autosave_now" in self._buttons:
@@ -1348,6 +1394,11 @@ class SessionPanel:
     def _file_dialog(self, saving: bool) -> None:
         import qt
 
+        if not saving:
+            is_busy_fn = getattr(self, "_is_busy", None)
+            if callable(is_busy_fn) and bool(is_busy_fn()):
+                self._status("Đang bận nạp/xuất ca, vui lòng chờ hoàn tất.")
+                return
         dialog = qt.QFileDialog.getSaveFileName if saving else qt.QFileDialog.getOpenFileName
         start_dir = self._default_dialog_dir()
         chosen = dialog(
@@ -1362,7 +1413,7 @@ class SessionPanel:
                 path = path.with_name(path.name + SESSION_SUFFIX)
             self._run(lambda: self.save(path), "Đã lưu phiên ca.")
         else:
-            self._run(lambda: self.open(path), "Đã mở phiên ca.")
+            self.open_path(path)
 
     def _open_setup(self) -> None:
         from .real_setup_dialog import RealSetupDialog

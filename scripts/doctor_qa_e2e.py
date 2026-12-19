@@ -1320,7 +1320,6 @@ class _InSlicerDoctorQARunner:
             (getattr(shell, "prosthetic_panel", None), "custom_abutment_qc_label"),
             (getattr(shell, "prosthetic_panel", None), "collision_label"),
             (ie_panel, "autoplan_label"),
-            (ie_panel, "verdict_label"),
             (multi_panel, "status"),
             (multi_panel, "papilla_label"),
             (multi_panel, "allonx_label"),
@@ -1338,6 +1337,9 @@ class _InSlicerDoctorQARunner:
         *,
         wait_fn: Optional[Callable[[], None]] = None,
     ) -> Any:
+        shell = getattr(getattr(self, "cw", None), "shell", None)
+        if shell is not None and hasattr(shell, "_last_max_main_thread_tick_ms"):
+            shell._last_max_main_thread_tick_ms = 0.0
         t0 = time.perf_counter()
         result = fn()
         sync_ms = (time.perf_counter() - t0) * 1000.0
@@ -1345,13 +1347,14 @@ class _InSlicerDoctorQARunner:
         if wait_fn is not None:
             wait_fn()
             prog = prog or self._has_progress_indicator()
+        max_tick_ms = float(getattr(shell, "_last_max_main_thread_tick_ms", 0.0) or 0.0) if shell is not None else 0.0
         wall_ms = (time.perf_counter() - t0) * 1000.0
         self.freeze.record(
             action_id=action_id,
             persona=self._active_persona,
             case_key=self._active_case,
             wall_elapsed_ms=wall_ms,
-            main_thread_sync_block_ms=sync_ms,
+            main_thread_sync_block_ms=max(sync_ms, max_tick_ms),
             progress_indicator_visible=prog,
         )
         self._scan_error_log_delta()
@@ -2060,12 +2063,11 @@ class _InSlicerDoctorQARunner:
                 self.slicer.mrmlScene.Clear(0)
                 _pump(self.slicer, cycles=3)
 
-                adapter_obj = getattr(shell, "session_adapter", None)
-                open_async = getattr(adapter_obj, "open_session_async", None) if adapter_obj is not None else None
+                open_ui_path = getattr(shell.session_panel, "open_path", None)
                 self._run_timed(
                     f"persona_a.{key}.dod7_reopen_session",
-                    (lambda: open_async(saved_path)) if callable(open_async) else (lambda: shell.session_panel.open(saved_path)),
-                    wait_fn=shell_wait_fn if callable(open_async) else None,
+                    (lambda: open_ui_path(saved_path)) if callable(open_ui_path) else (lambda: shell.session_panel.open(saved_path)),
+                    wait_fn=shell_wait_fn if callable(open_ui_path) else None,
                 )
                 _pump(self.slicer, cycles=3)
                 reg_after = shell.reg_panel
@@ -2544,8 +2546,6 @@ class _InSlicerDoctorQARunner:
         if split is not None and hasattr(split, "setSizes"):
             split.setSizes([left, 1440 - left])
         self.cw.start(types.SimpleNamespace(mode="demo", case=None, headless_smoke=True))
-        if hasattr(self.cw.shell, "_prefer_async_open"):
-            self.cw.shell._prefer_async_open = True
 
         # DQA-05: Redirect ALL output providers BEFORE first click
         self._redirect_temp_providers(self.work_root)

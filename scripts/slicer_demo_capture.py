@@ -91,7 +91,7 @@ def _open_case(shell, key):
     if str(shell._demo_case_combo.currentData) != key:
         raise RuntimeError("o chon ca khong co %s" % key)
     shell.session.demo_bundle = None if shell.session.demo_bundle is None else shell.session.demo_bundle
-    shell.open_case(key)
+    shell.open_case(key, async_load=False)
     if shell.session.demo_bundle is None or shell.session.demo_bundle.case_key != key:
         raise RuntimeError("nap ca %s that bai: %s" % (key, shell._status_label.text))
 

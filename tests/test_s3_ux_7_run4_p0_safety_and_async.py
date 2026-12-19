@@ -379,15 +379,20 @@ def test_p0_2_async_open_case_and_export_draft_pdf_and_toctou(monkeypatch, tmp_p
     shell = object.__new__(ms.ImplantVNShellView)
     shell._loading = False
     shell._closing = False
-    shell._prefer_async_open = False
     shell._shell_executor = None
     shell._load_gen = 0
     shell._load_job = None
     shell._load_timer = None
+    shell._load_stage_fn = None
+    shell._load_stage_timer = None
+    shell._load_busy_held = False
     shell._pdf_gen = 0
     shell._pdf_job = None
     shell._pdf_timer = None
+    shell._pdf_busy_held = False
+    shell._busy_depth = 0
     shell._busy_cursor_active = False
+    shell._last_max_main_thread_tick_ms = 0.0
     shell._status_label = _FakeWidget("")
     shell._busy_progress = _FakeWidget("")
     shell._busy_progress.setVisible(False)
@@ -688,6 +693,7 @@ def test_p0_2_session_adapter_open_session_async(monkeypatch, tmp_path: Path) ->
     from ImplantVNLib.logic.session_state import CADState
     from ImplantVNLib.logic.workflow_gate import WorkflowGate
     from ImplantVNLib.ui import session_adapter as sa
+    from ImplantVNLib.ui import session_panel as sp
 
     fake_qt = NS(QTimer=_FakeTimer, QApplication=NS(processEvents=lambda *_a: None))
     monkeypatch.setitem(sys.modules, "qt", fake_qt)
@@ -698,6 +704,12 @@ def test_p0_2_session_adapter_open_session_async(monkeypatch, tmp_path: Path) ->
     release = threading.Event()
     fake_state = NS(cad=CADState(), gate=WorkflowGate(pathway="mandible"))
     fake_bundle = NS(case_key="real_lower")
+    restored: List[tuple] = []
+    monkeypatch.setattr(
+        sa,
+        "restore_shell_session",
+        lambda _sess, st, b, _scene: restored.append((st, b)),
+    )
 
     def _fake_load(target: Path):
         worker_tids.append(threading.get_ident())
@@ -709,27 +721,43 @@ def test_p0_2_session_adapter_open_session_async(monkeypatch, tmp_path: Path) ->
     busy_events: List[tuple] = []
     adapter._shell = NS(
         _closing=False,
+        _loading=False,
+        _load_job=None,
+        _load_stage_fn=None,
+        _pdf_job=None,
+        _last_max_main_thread_tick_ms=0.0,
         root_widget=None,
+        refresh=Mock(),
         _set_busy_indicator=lambda active, msg=None: busy_events.append((bool(active), msg)),
     )
+    adapter.session = NS(layers=NS(mode="clinician"), gate=fake_state.gate)
+    adapter._sync_timer = None
+    adapter._reg = None
+    adapter._scene_loader = None
+    adapter._scene_sync = None
+    adapter._on_installed = Mock()
+    adapter.apply_cad = Mock()
     adapter._open_executor = None
     adapter._open_gen = 0
     adapter._open_job = None
     adapter._open_timer = None
+    adapter._open_stage_fn = None
+    adapter._open_stage_timer = None
+    adapter._open_busy_held = False
+    adapter._in_session_open_install = False
     adapter._status = Mock()
     adapter._load_session_and_bundle = _fake_load
-    installed: List[tuple] = []
-    adapter.panel = NS(
-        _apply_cad=lambda _c: None,
-        _install=lambda st, b: installed.append((st, b)),
-        _stop_autosave_timer=Mock(),
-        _resolve_case_key=lambda _s: "real_lower",
-        _resolve_manager_for_case=lambda _k: None,
-        _build_baseline_payload=lambda _s: {},
-        check_for_recovery=Mock(),
-        _start_autosave_timer=Mock(),
-        _notify_shell=Mock(),
-    )
+    panel = object.__new__(sp.SessionPanel)
+    panel._apply_cad = lambda _c: None
+    panel._install = Mock(side_effect=AssertionError("staged async path must not double-install"))
+    panel._stop_autosave_timer = Mock()
+    panel._resolve_case_key = lambda _s: "real_lower"
+    panel._resolve_manager_for_case = lambda _k: None
+    panel._build_baseline_payload = lambda _s: {}
+    panel.check_for_recovery = Mock()
+    panel._start_autosave_timer = Mock()
+    panel._notify_shell = Mock()
+    adapter.panel = panel
 
     try:
         sess_file = tmp_path / "test.ivnsess.json"
@@ -737,6 +765,7 @@ def test_p0_2_session_adapter_open_session_async(monkeypatch, tmp_path: Path) ->
         assert adapter.is_open_busy is True
         assert busy_events[0][0] is True
         assert "Đang nạp ca" in str(busy_events[0][1])
+        adapter._shell.refresh.assert_called_once()
         assert started.wait(timeout=3.0)
         assert worker_tids[0] != main_tid
 
@@ -748,9 +777,15 @@ def test_p0_2_session_adapter_open_session_async(monkeypatch, tmp_path: Path) ->
 
         assert adapter.is_open_busy is False
         adapter._status.assert_not_called()
-        assert installed == [(fake_state, fake_bundle)]
+        assert restored == [(fake_state, fake_bundle)]
+        adapter.panel._install.assert_not_called()
+        adapter._on_installed.assert_called_once()
+        adapter.apply_cad.assert_called_once_with(fake_state.cad)
+        assert panel._bound is fake_state
+        assert panel._last_saved_path == sess_file
         assert busy_events[-1][0] is False
-        adapter.panel._notify_shell.assert_called_once()
+        assert adapter._shell._last_max_main_thread_tick_ms >= 0.0
+        panel._notify_shell.assert_called_once()
     finally:
         if adapter._open_executor is not None:
             adapter._open_executor.shutdown(wait=False)
@@ -816,15 +851,20 @@ def _make_async_shell_fixture(monkeypatch, tmp_path: Path):
     shell = object.__new__(ms.ImplantVNShellView)
     shell._loading = False
     shell._closing = False
-    shell._prefer_async_open = False
     shell._shell_executor = None
     shell._load_gen = 0
     shell._load_job = None
     shell._load_timer = None
+    shell._load_stage_fn = None
+    shell._load_stage_timer = None
+    shell._load_busy_held = False
     shell._pdf_gen = 0
     shell._pdf_job = None
     shell._pdf_timer = None
+    shell._pdf_busy_held = False
+    shell._busy_depth = 0
     shell._busy_cursor_active = False
+    shell._last_max_main_thread_tick_ms = 0.0
     shell._status_label = _FakeWidget("")
     shell._busy_progress = _FakeWidget("")
     shell._busy_progress.setVisible(False)
@@ -924,6 +964,9 @@ def test_audit_cancel_shell_async_jobs_resets_loading_and_busy_indicator(monkeyp
         adapter._open_executor = None
         adapter._open_gen = 0
         adapter._open_job = (Future(), 1, tmp_path / "x.ivnsess.json")
+        adapter._open_stage_fn = None
+        adapter._open_stage_timer = None
+        adapter._open_busy_held = False
         adapter._open_timer = _FakeTimer()
         adapter._open_timer.start()
         adapter._cancel_open_job()
@@ -992,6 +1035,10 @@ def test_audit_mutual_exclusion_process_events_guard_and_submit_failure(monkeypa
         adapter._open_executor = None
         adapter._open_gen = 0
         adapter._open_job = None
+        adapter._open_stage_fn = None
+        adapter._open_stage_timer = None
+        adapter._open_busy_held = False
+        adapter._in_session_open_install = False
         adapter._open_timer = None
         adapter._status = Mock()
         adapter._load_session_and_bundle = Mock(side_effect=AssertionError("must not submit"))
@@ -1153,3 +1200,252 @@ def test_audit_implant_edit_preview_never_writes_draft_pose_on_clinic_case() -> 
 
     panel._on_editor_change()
     assert session.draft_implant_pose == "ORIGINAL"
+
+
+# ---------------------------------------------------------------------------
+# R2 Opus 5.5 audit closure tests (P0-1, P0-2, P1-1, P1-2, P2-2, P3-1/2/4)
+# ---------------------------------------------------------------------------
+def test_r2_p0_1_default_open_case_is_async_and_no_prefer_async_flag(monkeypatch, tmp_path: Path) -> None:
+    from ImplantVNLib.logic import real_sample
+
+    main_shell_src = (ROOT / "slicer" / "ImplantVN" / "ImplantVNLib" / "ui" / "main_shell.py").read_text(encoding="utf-8")
+    dqa_src = (ROOT / "scripts" / "doctor_qa_e2e.py").read_text(encoding="utf-8")
+    assert "_prefer_async_open" not in main_shell_src
+    assert "_prefer_async_open" not in dqa_src
+    for cli_name in ("launch_implantvn_chairside.py", "slicer_demo_capture.py", "slicer_auto_reg_check.py"):
+        cli_src = (ROOT / "scripts" / cli_name).read_text(encoding="utf-8")
+        assert "async_load=False" in cli_src, cli_name
+
+    # Opus Probe A inverted: default open_case("real_lower") under Qt runs OFF main thread + staged ticks.
+    shell, bundle, _qt, _timers, _ov, restores = _make_async_shell_fixture(monkeypatch, tmp_path)
+    assert not hasattr(shell, "_prefer_async_open")
+    shell.session.demo_bundle = None
+    main_tid = threading.get_ident()
+    worker_tids: List[int] = []
+    started = threading.Event()
+    release = threading.Event()
+    reset_calls: List[int] = []
+    stage_order: List[str] = []
+
+    shell._before_case_change = Mock(side_effect=lambda **_kw: stage_order.append("before"))
+    shell._scene_loader = Mock(side_effect=lambda b: (stage_order.append("scene"), NS(volume_node=None, mesh_nodes=[]))[1])
+    shell._scene_sync = Mock(side_effect=lambda _s: stage_order.append("sync"))
+    shell._reset_slice_orientations_safe = Mock(side_effect=lambda: (reset_calls.append(1), stage_order.append("reset_mpr")))
+
+    def _fake_bundle(_key: str):
+        worker_tids.append(threading.get_ident())
+        started.set()
+        assert release.wait(timeout=5.0)
+        return bundle
+
+    monkeypatch.setattr(real_sample, "get_real_bundle", _fake_bundle)
+    try:
+        shell.open_case("real_lower")
+        assert shell._load_job is not None
+        assert shell.is_busy is True
+        shell.refresh.assert_called()
+        assert started.wait(timeout=3.0)
+        assert worker_tids[0] != main_tid
+
+        release.set()
+        shell.wait_async(timeout_s=5.0)
+        assert shell.is_busy is False
+        assert shell._load_job is None
+        assert shell._load_stage_fn is None
+        assert shell.session.demo_bundle is bundle
+        assert stage_order == ["before", "scene", "sync", "reset_mpr"]
+        assert len(reset_calls) == 1  # P3-2: single MPR orientation reset per load
+        assert shell._last_max_main_thread_tick_ms >= 0.0
+        assert shell._busy_depth == 0
+        assert len(restores) == 1
+    finally:
+        shell.dispose_panels()
+
+
+def test_r2_p1_1_sync_session_install_cancels_inflight_async_load(monkeypatch, tmp_path: Path) -> None:
+    """Opus Probe B: sync session_adapter.install() cancels in-flight async case load so late bundle cannot win."""
+    from ImplantVNLib.logic import real_sample
+    from ImplantVNLib.logic.session_state import CADState
+    from ImplantVNLib.logic.workflow_gate import WorkflowGate
+    from ImplantVNLib.ui import session_adapter as sa
+
+    shell, stale_bundle, fake_qt, _timers, _ov, _restores = _make_async_shell_fixture(monkeypatch, tmp_path)
+    monkeypatch.setitem(sys.modules, "qt", fake_qt)
+    shell.session.demo_bundle = None
+    started = threading.Event()
+    release = threading.Event()
+    restored_bundle = NS(case_key="real_upper", case_id="RESTORED", is_real=True, data_kind=real_sample.REAL_DATA_KIND)
+    restored_state = NS(cad=CADState(), gate=WorkflowGate(pathway="maxilla"), data_kind=real_sample.REAL_DATA_KIND)
+    loaded_bundles: List[Any] = []
+    shell._scene_loader = Mock(side_effect=lambda b: (loaded_bundles.append(b), NS(volume_node=None, mesh_nodes=[]))[1])
+
+    def _slow_stale(_key: str):
+        started.set()
+        release.wait(timeout=5.0)
+        return stale_bundle
+
+    monkeypatch.setattr(real_sample, "get_real_bundle", _slow_stale)
+
+    adapter = object.__new__(sa.ShellSessionAdapter)
+    adapter._shell = shell
+    adapter.session = shell.session
+    adapter._sync_timer = None
+    adapter._reg = None
+    adapter._scene_loader = shell._scene_loader
+    adapter._scene_sync = shell._scene_sync
+    adapter._on_installed = None
+    adapter.apply_cad = Mock()
+    adapter._open_executor = None
+    adapter._open_gen = 0
+    adapter._open_job = None
+    adapter._open_stage_fn = None
+    adapter._open_stage_timer = None
+    adapter._open_busy_held = False
+    adapter._in_session_open_install = False
+    shell.session_adapter = adapter
+    monkeypatch.setattr(sa, "restore_shell_session", lambda sess, _st, b, _s: setattr(sess, "demo_bundle", b))
+
+    try:
+        shell.open_case("real_lower")
+        assert started.wait(timeout=3.0)
+        gen_before = shell._load_gen
+        assert shell.is_busy is True
+
+        adapter.install(restored_state, restored_bundle)
+        assert shell._load_gen > gen_before
+        assert shell._load_job is None
+        assert shell._load_stage_fn is None
+        assert shell.session.demo_bundle is restored_bundle
+
+        # Release the stale worker and drain any queued callbacks: restored session MUST remain intact.
+        release.set()
+        shell.wait_async(timeout_s=5.0)
+        assert shell.session.demo_bundle is restored_bundle
+        assert loaded_bundles == [restored_bundle]
+        assert shell._busy_depth == 0
+        assert shell._busy_progress.visible is False
+    finally:
+        shell.dispose_panels()
+
+
+def test_r2_p0_2_session_panel_shared_finish_open_and_busy_guards(monkeypatch, tmp_path: Path) -> None:
+    from ImplantVNLib.logic.session_state import SessionStateError
+    from ImplantVNLib.ui import session_panel as sp
+
+    fake_qt = NS(QTimer=_FakeTimer, QFileDialog=NS(getOpenFileName=lambda *_a: str(tmp_path / "demo.ivnsess.json")))
+    monkeypatch.setitem(sys.modules, "qt", fake_qt)
+
+    busy_flag = {"val": True}
+    statuses: List[str] = []
+    async_calls: List[Path] = []
+    panel = object.__new__(sp.SessionPanel)
+    panel.widget = _FakeWidget()
+    panel._is_busy = lambda: busy_flag["val"]
+    panel._open_async = lambda p: async_calls.append(Path(p))
+    panel._status = lambda m: statuses.append(str(m))
+    panel._default_dialog_dir = lambda: str(tmp_path)
+    panel._stack = NS(can_undo=False, can_redo=False)
+    panel._can_edit = lambda: True
+    panel.is_bound_to_live = lambda: True
+    panel._pending_recovery = None
+    panel._autosave_manager = None
+    panel._autosave_case_key = None
+    panel._last_checkpoint_utc = None
+    panel._last_checkpoint_sha256 = None
+    panel._last_autosave_error = None
+    panel._autosave_status_label = None
+    panel._recovery_banner = None
+    panel._buttons = {k: _FakeWidget() for k in ("save", "open", "undo", "redo", "autosave_now")}
+
+    # Busy refuses open(), open_path(), _file_dialog(False), and disables open/save buttons.
+    with pytest.raises(SessionStateError):
+        panel.open(tmp_path / "demo.ivnsess.json")
+    assert panel.open_path(tmp_path / "demo.ivnsess.json") is None
+    assert async_calls == []
+    panel._file_dialog(False)
+    assert async_calls == []
+    panel.refresh()
+    assert panel._buttons["open"].enabled is False
+    assert panel._buttons["save"].enabled is False
+
+    # When idle under Qt, _file_dialog(False) delegates through open_path() -> open_async().
+    busy_flag["val"] = False
+    panel.refresh()
+    assert panel._buttons["open"].enabled is True
+    panel._file_dialog(False)
+    assert async_calls == [tmp_path / "demo.ivnsess.json"]
+
+
+def test_r2_p3_4_busy_indicator_ref_counted_and_force_reset(monkeypatch, tmp_path: Path) -> None:
+    shell, _bundle, _qt, _timers, overrides, restores = _make_async_shell_fixture(monkeypatch, tmp_path)
+    try:
+        shell._set_busy_indicator(True, "outer")
+        assert shell._busy_depth == 1
+        assert shell._busy_progress.visible is True
+        assert len(overrides) == 1
+        shell._set_busy_indicator(True, "inner")
+        assert shell._busy_depth == 2
+        assert shell._status_label.text == "inner"
+        assert len(overrides) == 1  # no nested overrideCursor push
+        shell._set_busy_indicator(False)
+        assert shell._busy_depth == 1
+        assert shell._busy_progress.visible is True
+        assert len(restores) == 0  # inner release MUST NOT clear outer busy bar
+        shell._set_busy_indicator(False)
+        assert shell._busy_depth == 0
+        assert shell._busy_progress.visible is False
+        assert len(restores) == 1
+
+        # force_reset=True clears nested depth cleanly (Clear(0) / scene_closing).
+        shell._set_busy_indicator(True, "a")
+        shell._set_busy_indicator(True, "b")
+        shell._set_busy_indicator(False, force_reset=True)
+        assert shell._busy_depth == 0
+        assert shell._busy_progress.visible is False
+        assert shell._busy_cursor_active is False
+        assert len(restores) == 2
+    finally:
+        shell.dispose_panels()
+
+
+def test_r2_p1_2_and_p2_2_doctor_qa_honest_progress_and_max_tick() -> None:
+    dqa_src = (ROOT / "scripts" / "doctor_qa_e2e.py").read_text(encoding="utf-8")
+    assert "verdict_label" not in dqa_src
+    assert "FREEZE_THRESHOLD_MS = 3000.0" in dqa_src
+    assert 'getattr(shell.session_panel, "open_path", None)' in dqa_src
+    assert "main_thread_sync_block_ms=max(sync_ms, max_tick_ms)" in dqa_src
+
+    try:
+        import doctor_qa_e2e as dqa
+    except ModuleNotFoundError:
+        return  # host .venv / PythonSlicer executes full runtime assertions below
+
+    assert dqa.FREEZE_THRESHOLD_MS == 3000.0
+    runner = object.__new__(dqa._InSlicerDoctorQARunner)
+    runner._active_persona = "persona_a"
+    runner._active_case = "real_lower"
+    runner._scan_error_log_delta = Mock()
+    shell = NS(
+        _busy_progress=_FakeWidget(""),
+        _status_label=_FakeWidget("Sẵn sàng"),
+        _last_max_main_thread_tick_ms=0.0,
+        implant_edit_panel=NS(verdict_label=_FakeWidget("Đang tính toán..."), autoplan_label=_FakeWidget("")),
+    )
+    shell._busy_progress.setVisible(False)
+    runner.cw = NS(shell=shell)
+
+    # P2-2: verdict_label alone MUST NOT count as an active progress indicator.
+    assert runner._has_progress_indicator() is False
+    shell._busy_progress.setVisible(True)
+    assert runner._has_progress_indicator() is True
+
+    # P1-2: _run_timed records max(sync_ms, _last_max_main_thread_tick_ms).
+    recorded: List[dict] = []
+    runner.freeze = NS(record=lambda **kw: recorded.append(kw))
+    runner._run_timed(
+        "persona_a.real_lower.test_tick",
+        lambda: "ok",
+        wait_fn=lambda: setattr(shell, "_last_max_main_thread_tick_ms", 3500.0),
+    )
+    assert len(recorded) == 1
+    assert recorded[0]["main_thread_sync_block_ms"] >= 3500.0

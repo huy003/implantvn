@@ -178,6 +178,9 @@ class ShellSessionAdapter:
         self._open_gen: int = 0
         self._open_job: Any = None
         self._open_timer: Any = None
+        self._open_stage_fn: Optional[Callable[[], None]] = None
+        self._open_busy_held: bool = False
+        self._in_session_open_install: bool = False
         self.panel = _ShellPanel(
             capture=self.capture,
             install=self.install,
@@ -199,6 +202,8 @@ class ShellSessionAdapter:
             autosave_interval_ms=autosave_interval_ms,
             after_recovery_install=self._after_recovery_install,
             is_dirty_provider=self._has_live_unsaved_edits,
+            open_async=self.open_session_async,
+            is_busy=lambda: bool(getattr(self._shell, "is_busy", False)) if self._shell is not None else self.is_open_busy,
         )
         if self._reg is not None and self._canal is not None:
             self._connect_inputs()
@@ -618,16 +623,83 @@ class ShellSessionAdapter:
                                 s.current_step, s.site_fdi, s.real_fdi_confirmed_by, workflow_mode=wf)
         return capture_shell_session(s, path, self._bundle_dir(bundle), cad)
 
+    def _set_open_busy(self, active: bool, message: Optional[str] = None) -> None:
+        shell = getattr(self, "_shell", None)
+        busy_fn = getattr(shell, "_set_busy_indicator", None) if shell is not None else None
+        held = bool(getattr(self, "_open_busy_held", False))
+        if active:
+            if not held:
+                self._open_busy_held = True
+                if callable(busy_fn):
+                    busy_fn(True, message)
+        else:
+            if held:
+                self._open_busy_held = False
+                if callable(busy_fn):
+                    busy_fn(False)
+
+    def _record_open_tick(self, elapsed_ms: float) -> None:
+        shell = getattr(self, "_shell", None)
+        if shell is None:
+            return
+        recorder = getattr(shell, "_record_main_thread_tick", None)
+        if callable(recorder):
+            recorder(elapsed_ms)
+            return
+        cur = float(getattr(shell, "_last_max_main_thread_tick_ms", 0.0) or 0.0)
+        if float(elapsed_ms) > cur:
+            try:
+                shell._last_max_main_thread_tick_ms = float(elapsed_ms)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _schedule_open_stage(self, fn: Callable[[], None]) -> None:
+        import sys
+
+        self._open_stage_fn = fn
+        shell = getattr(self, "_shell", None)
+        sched = getattr(shell, "_schedule_stage_callback", None) if shell is not None else None
+        if callable(sched):
+            sched(fn)
+            return
+        qt_mod = sys.modules.get("qt")
+        timer_cls = getattr(qt_mod, "QTimer", None) if qt_mod is not None else None
+        single_shot = getattr(timer_cls, "singleShot", None) if timer_cls is not None else None
+        if callable(single_shot):
+            single_shot(0, fn)
+            return
+        if callable(timer_cls):
+            t = getattr(self, "_open_stage_timer", None)
+            if t is None:
+                parent = getattr(shell, "root_widget", None) if shell is not None else None
+                t = timer_cls(parent) if parent is not None else timer_cls()
+                if hasattr(t, "setSingleShot"):
+                    t.setSingleShot(True)
+                if hasattr(t, "setInterval"):
+                    t.setInterval(0)
+                self._open_stage_timer = t
+            try:
+                t.timeout.disconnect()
+            except Exception:  # noqa: BLE001
+                pass
+            t.timeout.connect(fn)
+            t.start()
+
     @property
     def is_open_busy(self) -> bool:
-        """True while a background session open (load + bundle verify) is in flight."""
-        return getattr(self, "_open_job", None) is not None
+        """True while a background session open or staged MRML install is in flight."""
+        return getattr(self, "_open_job", None) is not None or getattr(self, "_open_stage_fn", None) is not None
 
     def _cancel_open_job(self) -> None:
         self._open_gen = int(getattr(self, "_open_gen", 0)) + 1
         timer = getattr(self, "_open_timer", None)
         if timer is not None and callable(getattr(timer, "stop", None)):
             timer.stop()
+        stage_timer = getattr(self, "_open_stage_timer", None)
+        if stage_timer is not None and callable(getattr(stage_timer, "stop", None)):
+            stage_timer.stop()
+        had_stage = getattr(self, "_open_stage_fn", None) is not None
+        self._open_stage_fn = None
         job = getattr(self, "_open_job", None)
         self._open_job = None
         if job is not None:
@@ -635,9 +707,13 @@ class ShellSessionAdapter:
                 job[0].cancel()
             except Exception:  # noqa: BLE001
                 pass
+        if job is not None or had_stage or getattr(self, "_open_busy_held", False):
+            # Ensure standalone mocks without _open_busy_held still send False once.
             shell = getattr(self, "_shell", None)
             busy_fn = getattr(shell, "_set_busy_indicator", None) if shell is not None else None
-            if callable(busy_fn):
+            if getattr(self, "_open_busy_held", False):
+                self._set_open_busy(False)
+            elif callable(busy_fn):
                 busy_fn(False)
 
     @staticmethod
@@ -647,40 +723,42 @@ class ShellSessionAdapter:
         bundle = load_session_bundle(target, state)
         return state, bundle
 
+    def _shell_has_blocking_job(self) -> bool:
+        shell = self._shell
+        return bool(
+            shell is not None
+            and (
+                getattr(shell, "_closing", False)
+                or getattr(shell, "_loading", False)
+                or getattr(shell, "_load_job", None) is not None
+                or getattr(shell, "_load_stage_fn", None) is not None
+                or getattr(shell, "_pdf_job", None) is not None
+            )
+        )
+
     def open_session_async(self, path: Path) -> Optional[SessionState]:
         """Open a .ivnsess.json without stalling Qt main thread on bundle I/O + SHA-256 verification."""
         import sys
 
         shell = self._shell
-        if shell is not None and (
-            getattr(shell, "_closing", False)
-            or getattr(shell, "_loading", False)
-            or getattr(shell, "_load_job", None) is not None
-            or getattr(shell, "_pdf_job", None) is not None
-        ):
+        if self._shell_has_blocking_job():
             return None
         qt_mod = sys.modules.get("qt")
         if qt_mod is None or not callable(getattr(qt_mod, "QTimer", None)):
             return self.panel.open(Path(path))
         if self.is_open_busy:
             return None
-        busy_fn = getattr(shell, "_set_busy_indicator", None) if shell is not None else None
+        if shell is not None and hasattr(shell, "_last_max_main_thread_tick_ms"):
+            shell._last_max_main_thread_tick_ms = 0.0
         target = Path(path)
         self._open_gen = int(getattr(self, "_open_gen", 0)) + 1
         gen = self._open_gen
-        if callable(busy_fn):
-            busy_fn(True, "Đang nạp ca từ phiên…")
-        if gen != int(getattr(self, "_open_gen", 0)) or (
-            shell is not None
-            and (
-                getattr(shell, "_closing", False)
-                or getattr(shell, "_loading", False)
-                or getattr(shell, "_load_job", None) is not None
-                or getattr(shell, "_pdf_job", None) is not None
-            )
-        ):
-            if callable(busy_fn):
-                busy_fn(False)
+        self._set_open_busy(True, "Đang nạp ca từ phiên…")
+        refresh_fn = getattr(shell, "refresh", None) if shell is not None else None
+        if callable(refresh_fn):
+            refresh_fn()
+        if gen != int(getattr(self, "_open_gen", 0)) or self._shell_has_blocking_job():
+            self._set_open_busy(False)
             return None
         try:
             if self._open_executor is None:
@@ -688,8 +766,7 @@ class ShellSessionAdapter:
             future = self._open_executor.submit(self._load_session_and_bundle, target)
         except Exception as exc:  # noqa: BLE001
             self._open_job = None
-            if callable(busy_fn):
-                busy_fn(False)
+            self._set_open_busy(False)
             self._status(f"BLOCKED: {exc}")
             return None
         self._open_job = (future, gen, target)
@@ -703,74 +780,177 @@ class ShellSessionAdapter:
         timer.start()
         return None
 
+    def _run_staged_open_install(self, state: SessionState, bundle: Any, target: Path, gen: int) -> None:
+        import time
+
+        shell = self._shell
+        panel = self.panel
+        scene_box: dict = {"scene": None}
+        steps: list = []
+
+        # Cancel any stale case load / PDF jobs without cancelling this session open.
+        def _step_prepare() -> None:
+            cancel_jobs = getattr(shell, "_cancel_shell_async_jobs", None) if shell is not None else None
+            if callable(cancel_jobs):
+                try:
+                    cancel_jobs(include_open=False)
+                except TypeError:
+                    pass
+            if self._sync_timer is not None:
+                self._sync_timer.stop()
+            if shell is not None and callable(getattr(shell, "_before_case_change", None)):
+                try:
+                    shell._before_case_change(
+                        opening_clinic=state.data_kind == CLINIC_DATA_KIND,
+                        cancel_async=False,
+                        reset_mpr=False,
+                    )
+                except TypeError:
+                    shell._before_case_change(opening_clinic=state.data_kind == CLINIC_DATA_KIND)
+            if self._reg is not None:
+                self._reg._auto_done_for = bundle
+
+        steps.append(_step_prepare)
+
+        build_scene_steps = getattr(shell, "_build_staged_scene_steps", None) if shell is not None else None
+        if callable(build_scene_steps) and self._scene_loader is not None:
+            steps.extend(build_scene_steps(bundle, scene_box, loader=self._scene_loader))
+        elif self._scene_loader is not None:
+            steps.append(lambda: scene_box.__setitem__("scene", self._scene_loader(bundle)))
+
+        def _step_restore_and_apply() -> None:
+            scene = scene_box["scene"]
+            restore_shell_session(self.session, state, bundle, scene)
+            want_patient = self.session.layers.mode == "patient_consultation"
+            if want_patient:
+                self.session.switch_mode("clinician")
+            try:
+                if self._scene_sync is not None and scene is not None:
+                    self._scene_sync(scene)
+                if self._on_installed is not None:
+                    self._on_installed()
+                self.apply_cad(state.cad)
+            finally:
+                if want_patient and self.session.gate.can_enter_patient_mode():
+                    self.session.switch_mode("patient_consultation")
+
+        steps.append(_step_restore_and_apply)
+
+        def _step_finalize() -> None:
+            reset_fn = getattr(shell, "_reset_slice_orientations_safe", None) if shell is not None else None
+            if callable(reset_fn):
+                reset_fn()
+            scene = scene_box["scene"]
+            if scene is not None and getattr(scene, "volume_node", None) is not None and self._scene_sync is not None:
+                from ..logic.view_fit import fit_views
+                from .main_shell import _visible_fit_meshes
+
+                fit_views(scene.volume_node, _visible_fit_meshes(scene))
+            panel._finish_open(state, bundle, target, preinstalled=True)
+
+        steps.append(_step_finalize)
+
+        def _pump_next() -> None:
+            t0 = time.perf_counter()
+            self._open_stage_fn = None
+            if gen != int(getattr(self, "_open_gen", 0)) or (shell is not None and getattr(shell, "_closing", False)):
+                steps.clear()
+                self._set_open_busy(False)
+                return
+            if not steps:
+                self._set_open_busy(False)
+                return
+            step = steps.pop(0)
+            self._in_session_open_install = True
+            try:
+                step()
+            except BaseException as exc:
+                steps.clear()
+                abort = getattr(panel, "_abort_open", None)
+                if callable(abort):
+                    abort()
+                if isinstance(exc, Exception):
+                    self._status(f"BLOCKED: {exc}")
+                self._set_open_busy(False)
+                if not isinstance(exc, Exception):
+                    raise
+                return
+            finally:
+                self._in_session_open_install = False
+                self._record_open_tick((time.perf_counter() - t0) * 1000.0)
+            if gen != int(getattr(self, "_open_gen", 0)) or (shell is not None and getattr(shell, "_closing", False)):
+                steps.clear()
+                self._set_open_busy(False)
+                return
+            if steps:
+                self._schedule_open_stage(_pump_next)
+            else:
+                self._set_open_busy(False)
+
+        self._schedule_open_stage(_pump_next)
+
     def _poll_open_session(self) -> None:
+        import time
+
+        stage_fn = getattr(self, "_open_stage_fn", None)
+        if stage_fn is not None and getattr(self, "_open_job", None) is None:
+            self._open_stage_fn = None
+            stage_fn()
+            return
         job = getattr(self, "_open_job", None)
         if job is None:
             timer = getattr(self, "_open_timer", None)
             if timer is not None and callable(getattr(timer, "stop", None)):
                 timer.stop()
             return
-        future, gen, target = job
-        shell = self._shell
-        if gen != int(getattr(self, "_open_gen", 0)) or (shell is not None and getattr(shell, "_closing", False)):
+        t0 = time.perf_counter()
+        try:
+            future, gen, target = job
+            shell = self._shell
+            if gen != int(getattr(self, "_open_gen", 0)) or (shell is not None and getattr(shell, "_closing", False)):
+                self._open_job = None
+                timer = getattr(self, "_open_timer", None)
+                if timer is not None and callable(getattr(timer, "stop", None)):
+                    timer.stop()
+                self._set_open_busy(False)
+                return
+            if not future.done():
+                return
             self._open_job = None
             timer = getattr(self, "_open_timer", None)
             if timer is not None and callable(getattr(timer, "stop", None)):
                 timer.stop()
-            busy_fn = getattr(shell, "_set_busy_indicator", None) if shell is not None else None
-            if callable(busy_fn):
-                busy_fn(False)
-            return
-        if not future.done():
-            return
-        self._open_job = None
-        timer = getattr(self, "_open_timer", None)
-        if timer is not None and callable(getattr(timer, "stop", None)):
-            timer.stop()
-        busy_fn = getattr(shell, "_set_busy_indicator", None) if shell is not None else None
-        panel = self.panel
-        try:
-            state, bundle = future.result()
-            stack = CADCommandStack(state.cad, state.gate, panel._apply_cad)
             try:
-                panel._install(state, bundle)
-            except BaseException:
-                panel._stack = panel._bound = None
-                panel._pending_recovery = None
-                panel._stop_autosave_timer()
-                try:
-                    panel._notify_shell()
-                except Exception:  # noqa: BLE001
-                    pass
-                raise
-            panel._stack, panel._bound = stack, state
-            panel._last_saved_path = Path(target)
-            panel._dirty_since_save = False
-            panel._pending_recovery = None
-            panel._last_checkpoint_utc = None
-            panel._last_checkpoint_sha256 = None
-            panel._last_autosave_error = None
-            panel._autosave_case_key = panel._resolve_case_key(state)
-            panel._autosave_manager = panel._resolve_manager_for_case(panel._autosave_case_key)
-            panel._baseline_payload = panel._build_baseline_payload(state)
-            panel.check_for_recovery(notify=True)
-            panel._start_autosave_timer()
-            panel._notify_shell()
-        except Exception as exc:  # noqa: BLE001
-            self._status(f"BLOCKED: {exc}")
+                state, bundle = future.result()
+                self._run_staged_open_install(state, bundle, target, gen)
+            except Exception as exc:  # noqa: BLE001
+                self._status(f"BLOCKED: {exc}")
+                self._set_open_busy(False)
         finally:
-            if callable(busy_fn):
-                busy_fn(False)
+            self._record_open_tick((time.perf_counter() - t0) * 1000.0)
 
     def install(self, state: SessionState, bundle: Any) -> None:
         shell = self._shell
+        if shell is not None and not getattr(self, "_in_session_open_install", False):
+            cancel_jobs = getattr(shell, "_cancel_shell_async_jobs", None)
+            if callable(cancel_jobs):
+                try:
+                    cancel_jobs(include_open=True)
+                except TypeError:
+                    cancel_jobs()
         busy_fn = getattr(shell, "_set_busy_indicator", None) if shell is not None else None
         if callable(busy_fn):
             busy_fn(True, "Đang nạp ca từ phiên…")
         try:
             if self._sync_timer is not None:
                 self._sync_timer.stop()
-                self._shell._before_case_change(opening_clinic=state.data_kind == CLINIC_DATA_KIND)
+                try:
+                    self._shell._before_case_change(
+                        opening_clinic=state.data_kind == CLINIC_DATA_KIND,
+                        cancel_async=False,
+                    )
+                except TypeError:
+                    self._shell._before_case_change(opening_clinic=state.data_kind == CLINIC_DATA_KIND)
                 # The saved IOS transform wins over automatic demo registration.
                 self._reg._auto_done_for = bundle
             scene = None
