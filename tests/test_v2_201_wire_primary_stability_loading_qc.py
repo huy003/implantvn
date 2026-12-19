@@ -349,15 +349,19 @@ def _make_panel(
     real_fdi_confirmed=46,
     preview_only: bool = False,
     layer_mode: str = "clinician",
+    workflow_mode: str = "audit",
+    real_seed=None,
+    with_editor: bool = True,
     preset_path=None,
 ):
     _install_fake_qt(monkeypatch)
-    session = ShellSession()
+    session = ShellSession(workflow_mode=workflow_mode)
     session.current_step = 7
     session.real_fdi_confirmed = real_fdi_confirmed
+    session.real_seed = real_seed
     session.layers.set_mode(layer_mode)
     session.demo_bundle = SimpleNamespace(is_real=False, pathway="mandible")
-    editor = _make_editor(pose=pose, preview_only=preview_only)
+    editor = _make_editor(pose=pose, preview_only=preview_only) if with_editor else None
     panel = edit_ui_mod.ImplantEditPanel(
         session,
         lambda: "SYNTHETIC-REVIEWER-1",
@@ -366,7 +370,7 @@ def _make_panel(
     )
     panel._bundle_ref = session.demo_bundle
     panel.editor = editor
-    session.plan_edit = None if preview_only else editor
+    session.plan_edit = None if (preview_only or editor is None) else editor
     monkeypatch.setattr(panel, "_ensure_editor", lambda: panel.editor)
     panel.refresh()
     return panel, session, editor
@@ -1025,6 +1029,197 @@ def test_panel_disables_stability_box_for_preview_only_non_clinician_and_no_edit
     assert p_pat.stability_box.enabled is False
     assert p_pat.last_primary_stability_qc is None
     assert p_pat.primary_stability_label.text == ""
+
+
+# Full 17-case truth table for ImplantEditPanel._primary_stability_allowed (AUDIT_S2_6 F1):
+# 1 editor=None row + 16 combinations of:
+#   layer_mode in ("clinician", "patient_consultation")
+#   x workflow_mode in ("audit", "demo")
+#   x preview_only in (False, True)
+#   x has_real_seed in (False, True)
+_PRIMARY_STABILITY_TRUTH_TABLE_17 = (
+    # (case_id, with_editor, layer_mode, workflow_mode, preview_only, has_real_seed, expected_allowed)
+    ("01_editor_none_demo_seed", False, "clinician", "demo", False, True, False),
+    ("02_clinician_edit_audit_no_seed", True, "clinician", "audit", False, False, True),
+    ("03_clinician_edit_audit_with_seed", True, "clinician", "audit", False, True, True),
+    ("04_clinician_edit_demo_no_seed", True, "clinician", "demo", False, False, True),
+    ("05_clinician_edit_demo_with_seed", True, "clinician", "demo", False, True, True),
+    ("06_clinician_preview_audit_no_seed", True, "clinician", "audit", True, False, False),
+    ("07_clinician_preview_audit_with_seed", True, "clinician", "audit", True, True, False),
+    ("08_clinician_preview_demo_no_seed", True, "clinician", "demo", True, False, False),
+    ("09_clinician_preview_demo_with_seed_unlocked", True, "clinician", "demo", True, True, True),
+    ("10_patient_edit_audit_no_seed", True, "patient_consultation", "audit", False, False, False),
+    ("11_patient_edit_audit_with_seed", True, "patient_consultation", "audit", False, True, False),
+    ("12_patient_edit_demo_no_seed", True, "patient_consultation", "demo", False, False, False),
+    ("13_patient_edit_demo_with_seed", True, "patient_consultation", "demo", False, True, False),
+    ("14_patient_preview_audit_no_seed", True, "patient_consultation", "audit", True, False, False),
+    ("15_patient_preview_audit_with_seed", True, "patient_consultation", "audit", True, True, False),
+    ("16_patient_preview_demo_no_seed", True, "patient_consultation", "demo", True, False, False),
+    ("17_patient_preview_demo_with_seed", True, "patient_consultation", "demo", True, True, False),
+)
+
+
+def test_primary_stability_truth_table_has_exact_17_unique_cases():
+    assert len(_PRIMARY_STABILITY_TRUTH_TABLE_17) == 17
+    keys = {
+        (with_editor, layer_mode, workflow_mode, preview_only, has_real_seed)
+        for (_cid, with_editor, layer_mode, workflow_mode, preview_only, has_real_seed, _exp) in _PRIMARY_STABILITY_TRUTH_TABLE_17
+    }
+    assert len(keys) == 17
+
+
+@pytest.mark.parametrize(
+    "case_id,with_editor,layer_mode,workflow_mode,preview_only,has_real_seed,expected_allowed",
+    _PRIMARY_STABILITY_TRUTH_TABLE_17,
+    ids=[row[0] for row in _PRIMARY_STABILITY_TRUTH_TABLE_17],
+)
+def test_primary_stability_allowed_full_17_case_truth_table(
+    monkeypatch,
+    case_id,
+    with_editor,
+    layer_mode,
+    workflow_mode,
+    preview_only,
+    has_real_seed,
+    expected_allowed,
+):
+    seed_pose = _make_pose() if has_real_seed else None
+    panel, session, editor = _make_panel(
+        monkeypatch,
+        with_editor=with_editor,
+        layer_mode=layer_mode,
+        workflow_mode=workflow_mode,
+        preview_only=preview_only,
+        real_seed=seed_pose,
+    )
+    assert session.demo_mode is (workflow_mode == "demo"), case_id
+    assert (session.real_seed is not None) is has_real_seed, case_id
+    assert panel._primary_stability_allowed(editor) is expected_allowed, case_id
+    assert panel.stability_box.enabled is expected_allowed, case_id
+
+    if not with_editor:
+        # Exhaustively verify editor=None stays False regardless of session mode/seed.
+        for lm in ("clinician", "patient_consultation"):
+            for wm in ("audit", "demo"):
+                for hs in (False, True):
+                    session.layers.set_mode(lm)
+                    session.set_workflow_mode(wm)
+                    session.real_seed = _make_pose() if hs else None
+                    assert panel._primary_stability_allowed(None) is False
+
+    if expected_allowed:
+        panel.torque_edit.setText("40")
+        panel.isq_edit.setText("74")
+        outcome = panel._on_evaluate_primary_stability()
+        assert outcome is not None, case_id
+        assert outcome["diagnostics"]["status"] == "PASS", case_id
+        assert panel.primary_stability_qc_error is None, case_id
+    else:
+        assert panel._on_evaluate_primary_stability() is None, case_id
+        assert panel.last_primary_stability_qc is None, case_id
+        assert panel.primary_stability_qc_error == "QC_UNAVAILABLE", case_id
+        assert "UNKNOWN (QC_UNAVAILABLE)" in panel.primary_stability_label.text, case_id
+
+
+def test_demo_l8_preview_only_evaluate_primary_stability_zero_review_graph_mutation(monkeypatch):
+    seed_pose = _make_pose(platform_lps=(12.5, -6.0, 14.0))
+    panel, session, editor = _make_panel(
+        monkeypatch,
+        pose=seed_pose,
+        real_fdi_confirmed=46,
+        preview_only=True,
+        layer_mode="clinician",
+        workflow_mode="demo",
+        real_seed=seed_pose,
+    )
+    assert session.demo_mode is True
+    assert session.real_seed is seed_pose
+    assert editor.preview_only is True
+    assert session.plan_edit is None
+    assert panel._primary_stability_allowed(editor) is True
+    assert panel.stability_box.enabled is True
+
+    rg = session.gate.graph
+    assert type(rg) is ReviewGraph
+    assert len(rg.a) > 0
+    # Seed one real ReviewGraph clinician edit before snapshot so log & versions are non-trivial.
+    first_aid = sorted(rg.a.keys())[0]
+    rg.new_version(first_aid, by="BAC-SI-TAI-MAY", state="edited_by_clinician")
+    assert len(rg.log) >= 2
+
+    log_len_before = len(rg.log)
+    log_entries_before = copy.deepcopy(list(rg.log))
+    state_versions_before = {aid: (art.state, art.version) for aid, art in rg.a.items()}
+    digest_before = rg.history_digest()
+    assert digest_before is not None
+    step_statuses_before = {step_no: session.gate.step_status(step_no) for step_no in range(1, 10)}
+
+    def _assert_zero_rg_mutation() -> None:
+        assert len(rg.log) == log_len_before
+        assert list(rg.log) == log_entries_before
+        assert {aid: (art.state, art.version) for aid, art in rg.a.items()} == state_versions_before
+        assert rg.history_digest() == digest_before
+        assert {step_no: session.gate.step_status(step_no) for step_no in range(1, 10)} == step_statuses_before
+        assert all(art.state != "approved" for art in rg.a.values())
+        assert session.gate.can_export_report() is False
+        assert editor.preview_only is True
+        assert session.plan_edit is None
+
+    # 1) Button click with empty preoperative fields -> UNKNOWN, zero ReviewGraph mutation
+    panel.stability_btn.clicked.emit()
+    assert panel.last_primary_stability_diagnostics is not None
+    assert panel.last_primary_stability_diagnostics["status"] == "UNKNOWN"
+    assert panel.last_primary_stability_diagnostics["review_graph_attached"] is True
+    assert panel.last_primary_stability_diagnostics["review_graph_mutated"] is False
+    _assert_zero_rg_mutation()
+
+    # 2) Button click with clinician intraoperative values -> PASS (advisory), zero ReviewGraph mutation
+    panel.torque_edit.setText("42,0")
+    panel.isq_edit.setText("75,0")
+    panel.stability_btn.clicked.emit()
+    assert panel.last_primary_stability_qc is not None
+    assert panel.last_primary_stability_diagnostics["status"] == "PASS"
+    assert panel.last_primary_stability_diagnostics["review_graph_attached"] is True
+    assert panel.last_primary_stability_diagnostics["review_graph_mutated"] is False
+    _assert_zero_rg_mutation()
+
+    # 3) Direct _on_evaluate_primary_stability() on contraindication -> FAIL, zero ReviewGraph mutation
+    panel.parafunction_check.toggle_to(True)
+    out_fail = panel._on_evaluate_primary_stability()
+    assert out_fail is not None
+    assert out_fail["diagnostics"]["status"] == "FAIL"
+    assert out_fail["diagnostics"]["review_graph_mutated"] is False
+    _assert_zero_rg_mutation()
+
+    # 4) Invalid field input -> None / INPUT_INVALID, zero ReviewGraph mutation
+    panel.parafunction_check.toggle_to(False)
+    panel.torque_edit.setText("invalid_ncm")
+    assert panel._on_evaluate_primary_stability() is None
+    assert panel.primary_stability_qc_error == "INPUT_INVALID"
+    _assert_zero_rg_mutation()
+
+    # 5) Re-lock transitions (clearing real_seed or switching demo -> audit) clear QC & block evaluation
+    panel.torque_edit.setText("42")
+    panel.isq_edit.setText("75")
+    assert panel._on_evaluate_primary_stability() is not None
+    session.real_seed = None
+    panel.refresh()
+    assert panel.stability_box.enabled is False
+    assert panel.last_primary_stability_qc is None
+    assert panel._on_evaluate_primary_stability() is None
+    _assert_zero_rg_mutation()
+
+    session.real_seed = seed_pose
+    panel.refresh()
+    assert panel.stability_box.enabled is True
+    assert panel._on_evaluate_primary_stability() is not None
+    session.set_workflow_mode("audit")
+    panel.refresh()
+    assert session.demo_mode is False
+    assert panel.stability_box.enabled is False
+    assert panel.last_primary_stability_qc is None
+    assert panel._on_evaluate_primary_stability() is None
+    _assert_zero_rg_mutation()
 
 
 @pytest.mark.parametrize(
