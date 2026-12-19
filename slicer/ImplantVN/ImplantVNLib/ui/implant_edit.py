@@ -8,8 +8,11 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 import logging
+import math
 from threading import Event
 from typing import Any, Callable, List, Optional, Tuple
+
+import numpy as np
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -177,6 +180,72 @@ _COORD_RANGE = 5000.0
 _DEMO_PREVIEW_BLOCK_VI = (
     "Chế độ Trải nghiệm chỉ cho phép xem thử vị trí nháp, không lưu vào hồ sơ duyệt."
 )
+_OFF_BONE_WARNING_VI = (
+    "Cảnh báo: trục implant nằm ngoài vùng xương phân đoạn — bác sĩ cần chỉnh vào lõi sống hàm"
+)
+_BONE_ENVELOPE_MIN_OCCUPANCY = 0.35
+
+
+def _check_pose_bone_envelope(session: Any, pose: Any) -> Optional[str]:
+    """Read-only UX indicator: warn when <35% of the implant centerline sits in segmented jaw bone.
+
+    Never mutates ReviewGraph, session state, or clinical gates. Returns None when jaw bone mask
+    or affine metadata is unavailable or when occupancy meets the threshold.
+    """
+    if session is None or pose is None:
+        return None
+    bundle = getattr(session, "demo_bundle", None)
+    if bundle is None:
+        return None
+    pathway = getattr(bundle, "pathway", None)
+    mask_key = "mandible" if pathway == "mandible" else ("maxilla_skull" if pathway == "maxilla" else None)
+    if mask_key is None:
+        return None
+    masks = getattr(bundle, "masks", None)
+    if not isinstance(masks, dict):
+        return None
+    raw_mask = masks.get(mask_key)
+    raw_aff = getattr(bundle, "volume_affine_lps", None)
+    if raw_mask is None or raw_aff is None:
+        return None
+    try:
+        mask = np.asarray(raw_mask)
+        aff = np.asarray(raw_aff, dtype=np.float64)
+        plat = np.asarray(pose.platform_lps, dtype=np.float64).reshape(3)
+        axis = np.asarray(pose.axis_lps, dtype=np.float64).reshape(3)
+        length_mm = float(pose.length_mm)
+    except (AttributeError, TypeError, ValueError):
+        return None
+    if mask.ndim != 3 or mask.size == 0 or aff.shape != (4, 4) or not np.all(np.isfinite(aff)):
+        return None
+    if not (np.all(np.isfinite(plat)) and np.all(np.isfinite(axis)) and math.isfinite(length_mm) and length_mm > 0.0):
+        return None
+    axis_norm = float(np.linalg.norm(axis))
+    if not math.isfinite(axis_norm) or axis_norm <= 1e-9:
+        return None
+    axis = axis / axis_norm
+    try:
+        inv_lin = np.linalg.inv(aff[:3, :3])
+    except np.linalg.LinAlgError:
+        return None
+    trans = aff[:3, 3]
+    nk, nj, ni = mask.shape
+    t_samples = np.linspace(0.0, length_mm, 11)
+    pts_lps = plat + t_samples[:, None] * axis
+    ijk = np.rint((pts_lps - trans) @ inv_lin.T).astype(np.int64)
+    in_bounds = (
+        (ijk[:, 0] >= 0) & (ijk[:, 0] < ni)
+        & (ijk[:, 1] >= 0) & (ijk[:, 1] < nj)
+        & (ijk[:, 2] >= 0) & (ijk[:, 2] < nk)
+    )
+    hits = np.zeros(len(t_samples), dtype=bool)
+    if np.any(in_bounds):
+        hits[in_bounds] = np.asarray(
+            mask[ijk[in_bounds, 2], ijk[in_bounds, 1], ijk[in_bounds, 0]], dtype=bool
+        )
+    if float(np.mean(hits)) < _BONE_ENVELOPE_MIN_OCCUPANCY:
+        return _OFF_BONE_WARNING_VI
+    return None
 
 
 def _humanize_primary_stability_text(text: str) -> str:
@@ -501,10 +570,16 @@ class ImplantEditPanel:
             self.primary_stability_label = qt.QLabel("")
             self.primary_stability_label.setWordWrap(True)
             self.primary_stability_label.setTextFormat(qt.Qt.PlainText)
+            qt_ns = getattr(qt, "Qt", None)
+            if qt_ns is not None and callable(getattr(self.primary_stability_label, "setAlignment", None)):
+                align_left = getattr(qt_ns, "AlignLeft", None)
+                align_top = getattr(qt_ns, "AlignTop", None)
+                if align_left is not None and align_top is not None:
+                    self.primary_stability_label.setAlignment(int(align_left) | int(align_top))
             sp_cls = getattr(qt, "QSizePolicy", None)
             if sp_cls is not None:
                 h_pol = getattr(sp_cls, "Preferred", None)
-                v_pol = getattr(sp_cls, "MinimumExpanding", getattr(sp_cls, "Minimum", None))
+                v_pol = getattr(sp_cls, "Minimum", None)
                 if h_pol is not None and v_pol is not None and callable(
                     getattr(self.primary_stability_label, "setSizePolicy", None)
                 ):
@@ -980,6 +1055,15 @@ class ImplantEditPanel:
             return
         clean = str(text or "")
         label.setText(clean)
+        qt_ns = getattr(qt, "Qt", None)
+        if qt_ns is not None and callable(getattr(label, "setAlignment", None)):
+            align_left = getattr(qt_ns, "AlignLeft", None)
+            align_top = getattr(qt_ns, "AlignTop", None)
+            if align_left is not None and align_top is not None:
+                try:
+                    label.setAlignment(int(align_left) | int(align_top))
+                except (RuntimeError, TypeError, ValueError) as exc:
+                    _LOGGER.debug("ImplantEditPanel: stability setAlignment skipped (%s)", type(exc).__name__)
         if hasattr(label, "setWordWrap") and callable(label.setWordWrap):
             label.setWordWrap(True)
         if hasattr(label, "setStyleSheet"):
@@ -1249,9 +1333,11 @@ class ImplantEditPanel:
             info = (f"{ESTIMATED_POSE_VI} · Kéo/xoay hoặc nhập số để xem thử. "
                     "Xác nhận vị trí và kích thước ở Bước 5 (L8) để lập kế hoạch."
                     + (f" {safe_last_error}" if safe_last_error else ""))
-        self._set_info(info)
-
         pose = editor.current_pose
+        bone_warn = _check_pose_bone_envelope(self.session, pose)
+        if bone_warn:
+            info = f"{info}\n{bone_warn}" if info else bone_warn
+        self._set_info(info)
         tip = pose.apex_lps
         theta, phi = editor.tilt_deg()
         self._syncing = True

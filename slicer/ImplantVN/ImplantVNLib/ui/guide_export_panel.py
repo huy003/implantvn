@@ -236,6 +236,8 @@ class GuideExportPanel:
     _package_job = None
     _package_plan: Any = None
     _suggestion_job = None
+    preview_node: Any = None
+    last_preview: Any = None
     undercut_heatmap_node: Any = None
     last_sleeve_check: Any = None
     last_sleeve_fit_qc: Any = None
@@ -442,15 +444,28 @@ class GuideExportPanel:
         directions.addRow("Hướng từ miệng vào mô", self.insertion_mode)
         self.direction = picker("Đường tham chiếu", "vtkMRMLMarkupsLineNode", directions)
         self.direction_spins = (qt.QDoubleSpinBox(), qt.QDoubleSpinBox(), qt.QDoubleSpinBox())
-        for name, spin in zip(("dx", "dy", "dz"), self.direction_spins):
-            spin.setPrefix(name + " ")
-            spin.setDecimals(6)
+        self.direction_vector_row = qt.QWidget() if hasattr(qt, "QWidget") and callable(qt.QWidget) else None
+        if self.direction_vector_row is not None:
+            vec_form = qt.QFormLayout(self.direction_vector_row)
+            if callable(getattr(vec_form, "setContentsMargins", None)):
+                vec_form.setContentsMargins(0, 0, 0, 0)
+            if callable(getattr(vec_form, "setSpacing", None)):
+                vec_form.setSpacing(4)
+            target_form = vec_form
+        else:
+            target_form = directions
+        for axis_label, spin in zip(("X", "Y", "Z"), self.direction_spins):
+            spin.setDecimals(3)
             spin.setRange(-_COMPONENT_BOUND, _COMPONENT_BOUND)
-            spin.setToolTip("Nhập thành phần từ −1000 đến 1000, không gồm hai đầu. Có thể thu nhỏ cả vector.")
+            spin.setToolTip("Nhập thành phần hướng từ −1000 đến 1000 (không gồm hai đầu). Có thể thu nhỏ cả vector.")
             spin.setSingleStep(.01)
             _enforce_input_row_height(spin, qt, min_px=26, expand_horiz=True)
             spin.connect("valueChanged(double)", self._input_changed)
-            directions.addRow(spin)
+            target_form.addRow(axis_label, spin)
+        if self.direction_vector_row is not None:
+            directions.addRow(self.direction_vector_row)
+            if callable(getattr(self.direction_vector_row, "setVisible", None)):
+                self.direction_vector_row.setVisible(False)
         self.insertion_button = qt.QPushButton("Kiểm hướng lắp && vùng lẹm")
         if callable(getattr(self.insertion_button, "setMinimumHeight", None)):
             self.insertion_button.setMinimumHeight(26)
@@ -2564,10 +2579,14 @@ class GuideExportPanel:
             if hasattr(self.export_button, "setToolTip"):
                 self.export_button.setToolTip(export_tip)
         if hasattr(self, "insertion_mode"):
+            is_custom_vec = self.insertion_mode.currentIndex == 2
             self.insertion_box.setEnabled(allowed)
             self.direction.setEnabled(self.insertion_mode.currentIndex == 1)
             for spin in self.direction_spins:
-                spin.setEnabled(self.insertion_mode.currentIndex == 2)
+                spin.setEnabled(is_custom_vec)
+            vec_row = getattr(self, "direction_vector_row", None)
+            if vec_row is not None and callable(getattr(vec_row, "setVisible", None)):
+                vec_row.setVisible(is_custom_vec)
             # Only the automatic pose path with a registered IOS can measure undercuts.
             # A manual direction is compatible; manual mesh/rim/axis/window inputs aren't.
             can_measure = ready and context[2] is not None and context[3] is not None and not context[5]
@@ -2786,6 +2805,12 @@ class GuideExportPanel:
             node.SetSaveWithScene(False)
             self.last_preview = result
             self.status.setText("\n".join([PREVIEW_LABEL, "Đã hiển thị máng xem thử trong cảnh 3D.", *details]))
+            focus_cb = getattr(self, "on_preview_published", None)
+            if callable(focus_cb):
+                try:
+                    focus_cb(self.session.current_real_pose())
+                except Exception:  # noqa: BLE001 - camera focus failure must never drop guide preview
+                    pass
             self._apply_sleeve_fit_qc_outcome(qc_outcome, case_tag="guide_step7_preview")
             if print_qc_outcome is not None:
                 self._apply_print_support_qc_outcome(print_qc_outcome, case_tag="guide_step7_preview_print")

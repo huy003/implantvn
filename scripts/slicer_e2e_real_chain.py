@@ -41,6 +41,97 @@ def _check_artifacts(stl_path, pdf_path):
     return triangles
 
 
+def _snap_arch_site_to_bone(
+    site,
+    bone_mask,
+    affine_lps,
+    crest_h: float,
+    *,
+    min_centerline_occupancy: float = 0.45,
+    radius_mm: float = 7.0,
+    z_min_mm: float = -12.0,
+    z_max_mm: float = 4.0,
+    min_bone_voxels: int = 20,
+):
+    """Horizontally shift an extra-bony arch site onto the local jaw-bone centroid (leave intra-bony sites untouched)."""
+    import dataclasses
+    import math
+    import numpy as np
+
+    mask = np.asarray(bone_mask)
+    if mask.ndim != 3 or mask.size == 0:
+        return site
+    aff = np.asarray(affine_lps, dtype=np.float64)
+    if aff.shape != (4, 4) or not np.all(np.isfinite(aff)):
+        return site
+    lin = aff[:3, :3]
+    trans = aff[:3, 3]
+    try:
+        inv_lin = np.linalg.inv(lin)
+    except np.linalg.LinAlgError:
+        return site
+    center = np.asarray(site.center_lps, dtype=np.float64)
+    up = np.asarray(site.up_lps, dtype=np.float64)
+    up_norm = float(np.linalg.norm(up))
+    if not (np.all(np.isfinite(center)) and math.isfinite(up_norm) and up_norm > 1e-9):
+        return site
+    up = up / up_norm
+    nk, nj, ni = mask.shape
+
+    t_samples = np.linspace(0.0, 10.0, 21)
+    line_lps = center + (float(crest_h) - t_samples)[:, None] * up
+    ijk_line = np.rint((line_lps - trans) @ inv_lin.T).astype(np.int64)
+    in_bounds = (
+        (ijk_line[:, 0] >= 0) & (ijk_line[:, 0] < ni)
+        & (ijk_line[:, 1] >= 0) & (ijk_line[:, 1] < nj)
+        & (ijk_line[:, 2] >= 0) & (ijk_line[:, 2] < nk)
+    )
+    hits = np.zeros(len(t_samples), dtype=bool)
+    if np.any(in_bounds):
+        hits[in_bounds] = mask[
+            ijk_line[in_bounds, 2], ijk_line[in_bounds, 1], ijk_line[in_bounds, 0]
+        ].astype(bool)
+    if float(np.mean(hits)) >= float(min_centerline_occupancy):
+        return site
+
+    # Build a tight IJK bounding box around the local cylinder (rad <= radius_mm, z_min_mm <= z_proj <= z_max_mm).
+    ref = np.array([1.0, 0.0, 0.0]) if abs(float(up[0])) < 0.9 else np.array([0.0, 1.0, 0.0])
+    e1 = np.cross(up, ref)
+    e1 /= float(np.linalg.norm(e1))
+    e2 = np.cross(up, e1)
+    corners_lps = np.array([
+        center + sx * radius_mm * e1 + sy * radius_mm * e2 + sz * up
+        for sx in (-1.0, 1.0)
+        for sy in (-1.0, 1.0)
+        for sz in (z_min_mm, z_max_mm)
+    ], dtype=np.float64)
+    corners_ijk = (corners_lps - trans) @ inv_lin.T
+    i0 = max(0, int(math.floor(float(corners_ijk[:, 0].min()))) - 1)
+    i1 = min(ni - 1, int(math.ceil(float(corners_ijk[:, 0].max()))) + 1)
+    j0 = max(0, int(math.floor(float(corners_ijk[:, 1].min()))) - 1)
+    j1 = min(nj - 1, int(math.ceil(float(corners_ijk[:, 1].max()))) + 1)
+    k0 = max(0, int(math.floor(float(corners_ijk[:, 2].min()))) - 1)
+    k1 = min(nk - 1, int(math.ceil(float(corners_ijk[:, 2].max()))) + 1)
+    if i0 > i1 or j0 > j1 or k0 > k1:
+        return site
+    sub = mask[k0:k1 + 1, j0:j1 + 1, i0:i1 + 1].astype(bool)
+    kji = np.argwhere(sub)
+    if len(kji) < int(min_bone_voxels):
+        return site
+    ijk_vox = np.column_stack([kji[:, 2] + i0, kji[:, 1] + j0, kji[:, 0] + k0]).astype(np.float64)
+    vox_lps = ijk_vox @ lin.T + trans
+    rel = vox_lps - center
+    z_proj = rel @ up
+    rad = np.linalg.norm(rel - np.outer(z_proj, up), axis=1)
+    sel = (rad <= float(radius_mm)) & (z_proj >= float(z_min_mm)) & (z_proj <= float(z_max_mm))
+    if int(np.sum(sel)) < int(min_bone_voxels):
+        return site
+    centroid = vox_lps[sel].mean(axis=0)
+    delta = centroid - center
+    shift_horiz = delta - float(delta @ up) * up
+    return dataclasses.replace(site, center_lps=center + shift_horiz)
+
+
 def _drag_pose(shell, registered_model):
     import numpy as np
 
@@ -58,7 +149,13 @@ def _drag_pose(shell, registered_model):
     site = find_arch_site(teeth, params, occlusal_axis(teeth, jaw))
     ios, _ = mesh_from_model_node(registered_model)
     bone = bundle.masks["mandible" if jaw == "lower" else "maxilla_skull"]
-    crest = bone_crest_height(bone, bundle.volume_affine_lps, site, params.bone_window_mm)
+    crest0 = bone_crest_height(bone, bundle.volume_affine_lps, site, params.bone_window_mm)
+    site_snapped = _snap_arch_site_to_bone(site, bone, bundle.volume_affine_lps, crest0)
+    if site_snapped is not site:
+        site = site_snapped
+        crest = bone_crest_height(bone, bundle.volume_affine_lps, site, params.bone_window_mm)
+    else:
+        crest = crest0
     sleeve = research_sleeve_input(site, crest, occlusal_level_h(ios, site, params), params)
     target = EditPose.from_pose(sleeve.plan)
     editor = shell.implant_edit_panel.editor

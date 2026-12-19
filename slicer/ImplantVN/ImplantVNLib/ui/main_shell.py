@@ -573,7 +573,7 @@ def _format_audit_step_button_text(status: Any, available: bool) -> Tuple[str, s
     """Return compact button text + full tooltip for Audit-mode step buttons."""
     lock_prefix = "🔓" if available else "🔒"
     raw_title = str(getattr(status, "title_vi", "") or "").strip()
-    short_title = raw_title if len(raw_title) <= 24 else raw_title[:23].rstrip() + "…"
+    short_title = raw_title if len(raw_title) <= 29 else raw_title[:28].rstrip() + "…"
     state_label = str(getattr(status, "state_label_vi", "") or "").strip()
     short_badge = _AUDIT_STATE_BADGE_SHORT_VI.get(state_label, state_label)
     if not available and short_badge not in ("Khóa", "Từ chối"):
@@ -1099,6 +1099,7 @@ class ImplantVNShellView:
                 actor_provider=self._actor_id,
                 drilling_sequence_provider=self._provide_drilling_sequence,
             )
+            self.guide_export_panel.on_preview_published = self._focus_3d_camera_on_pose
         if step.index == 3:  # A10-03: sửa ống thần kinh hàm dưới (panel riêng ở ui/canal_panel.py)
             from .canal_panel import attach_canal_panel
 
@@ -1923,8 +1924,66 @@ class ImplantVNShellView:
     def _registered_ios_model(self) -> Any:
         return getattr(getattr(self, "reg_panel", None), "_model", None)
 
-    def _begin_sync_busy(self) -> None:
-        """Refcounted WaitCursor + busy bar for short synchronous UI operations (no processEvents)."""
+    def _focus_3d_camera_on_pose(self, pose: Any) -> bool:
+        """Safely frame the 3D camera on the active implant platform at an oblique anterolateral-occlusal angle."""
+        if pose is None:
+            return False
+        try:
+            import math
+            import numpy as np
+            import slicer as _slicer  # type: ignore
+
+            from ivn.frames import lps_to_ras_points
+
+            plat_lps = np.asarray(getattr(pose, "platform_lps", None), dtype=np.float64).reshape(3)
+            if not np.all(np.isfinite(plat_lps)):
+                return False
+            lm_fn = getattr(getattr(_slicer, "app", None), "layoutManager", None)
+            lm = lm_fn() if callable(lm_fn) else None
+            if lm is None:
+                return False
+            w3_fn = getattr(lm, "threeDWidget", None)
+            w3 = w3_fn(0) if callable(w3_fn) else None
+            if w3 is None:
+                return False
+            view_fn = getattr(w3, "threeDView", None)
+            view = view_fn() if callable(view_fn) else None
+            if view is None:
+                return False
+            ren = view.renderWindow().GetRenderers().GetFirstRenderer()
+            cam = ren.GetActiveCamera() if ren is not None else None
+            if ren is None or cam is None:
+                return False
+
+            plat_ras = np.asarray(lps_to_ras_points([plat_lps])[0], dtype=np.float64).reshape(3)
+            if not np.all(np.isfinite(plat_ras)):
+                return False
+            side = 1.0 if float(plat_ras[0]) >= 0.0 else -1.0
+            bundle = getattr(getattr(self, "session", None), "demo_bundle", None)
+            pathway = getattr(bundle, "pathway", None)
+            elev_sign = -1.0 if pathway == "maxilla" else 1.0
+            az_rad = math.radians(38.0)
+            el_rad = math.radians(35.0)
+            horiz = math.cos(el_rad)
+            offset_dir = np.array(
+                [horiz * side * math.sin(az_rad), horiz * math.cos(az_rad), elev_sign * math.sin(el_rad)],
+                dtype=np.float64,
+            )
+            cam_pos = plat_ras + 65.0 * offset_dir
+            cam.SetFocalPoint(float(plat_ras[0]), float(plat_ras[1]), float(plat_ras[2]))
+            cam.SetPosition(float(cam_pos[0]), float(cam_pos[1]), float(cam_pos[2]))
+            cam.SetViewUp(0.0, 0.0, 1.0)
+            ren.ResetCameraClippingRange()
+            force_render = getattr(view, "forceRender", None)
+            if callable(force_render):
+                force_render()
+            return True
+        except Exception as exc:  # noqa: BLE001 - camera focus is pure UX and must never fail workflow/headless mocks
+            _LOGGER.debug("ImplantVNShellView._focus_3d_camera_on_pose skipped (%s)", type(exc).__name__)
+            return False
+
+    def _begin_sync_busy(self, message: Optional[str] = None) -> None:
+        """Refcounted WaitCursor + painted busy bar for short synchronous UI operations (no processEvents)."""
         depth = int(getattr(self, "_sync_busy_depth", 0) or 0) + 1
         self._sync_busy_depth = depth
         if depth > 1:
@@ -1933,8 +1992,27 @@ class ImplantVNShellView:
         if bar is not None and callable(getattr(bar, "setVisible", None)):
             try:
                 bar.setVisible(True)
+                repaint_bar = getattr(bar, "repaint", None)
+                if callable(repaint_bar):
+                    repaint_bar()
             except (RuntimeError, ValueError) as exc:
                 _LOGGER.debug("ImplantVNShellView._begin_sync_busy: setVisible skipped (%s)", type(exc).__name__)
+        status_lbl = getattr(self, "_status_label", None)
+        self._sync_busy_prev_status = None
+        self._sync_busy_active_message = None
+        if message and status_lbl is not None and callable(getattr(status_lbl, "setText", None)):
+            try:
+                raw_prev = getattr(status_lbl, "text", "")
+                self._sync_busy_prev_status = str(raw_prev() if callable(raw_prev) else raw_prev or "")
+                self._sync_busy_active_message = str(message)
+                status_lbl.setText(str(message))
+                repaint_lbl = getattr(status_lbl, "repaint", None)
+                if callable(repaint_lbl):
+                    repaint_lbl()
+            except (RuntimeError, TypeError, ValueError) as exc:
+                _LOGGER.debug("ImplantVNShellView._begin_sync_busy: status skipped (%s)", type(exc).__name__)
+                self._sync_busy_prev_status = None
+                self._sync_busy_active_message = None
         app = getattr(qt, "QApplication", None) if qt is not None else None
         qt_ns = getattr(qt, "Qt", None) if qt is not None else None
         wait_cursor = getattr(qt_ns, "WaitCursor", None)
@@ -1962,6 +2040,20 @@ class ImplantVNShellView:
         self._sync_busy_depth = depth
         if depth > 0:
             return
+        prev_status = getattr(self, "_sync_busy_prev_status", None)
+        active_msg = getattr(self, "_sync_busy_active_message", None)
+        self._sync_busy_prev_status = None
+        self._sync_busy_active_message = None
+        if prev_status is not None and active_msg is not None:
+            status_lbl = getattr(self, "_status_label", None)
+            if status_lbl is not None and callable(getattr(status_lbl, "setText", None)):
+                try:
+                    raw_cur = getattr(status_lbl, "text", "")
+                    cur_txt = str(raw_cur() if callable(raw_cur) else raw_cur or "")
+                    if cur_txt == active_msg:
+                        status_lbl.setText(prev_status)
+                except (RuntimeError, TypeError, ValueError):
+                    pass
         app = getattr(qt, "QApplication", None) if qt is not None else None
         restore_cursor = getattr(app, "restoreOverrideCursor", None)
         if getattr(self, "_sync_busy_cursor_set", False) and callable(restore_cursor):
@@ -1979,7 +2071,7 @@ class ImplantVNShellView:
                     _LOGGER.debug("ImplantVNShellView._end_sync_busy: setVisible skipped (%s)", type(exc).__name__)
 
     def _on_pose_change(self) -> None:
-        self._begin_sync_busy()
+        self._begin_sync_busy("Đang tính lại vùng an toàn sau khi chỉnh vị trí…")
         try:
             # Invalidate now, even if drag and Undo occur in the same Qt event loop.
             if self.session.is_real_case() and (
@@ -3103,10 +3195,13 @@ class ImplantVNShellView:
         """Open/focus the guarded Step 7 drill protocol panel (called by StudioTopBar)."""
         if self._loading or self._closing:
             return False
-        self._begin_sync_busy()
+        self._begin_sync_busy("Đang xử lý trình tự mũi khoan & cữ 3D…")
         try:
             if self.chairside is not None and hasattr(self.chairside, "open_drill_protocol"):
-                return bool(self.chairside.open_drill_protocol())
+                opened = bool(self.chairside.open_drill_protocol())
+                if opened and callable(getattr(self.session, "current_real_pose", None)):
+                    self._focus_3d_camera_on_pose(self.session.current_real_pose())
+                return opened
             if self.session is None or self.session.demo_bundle is None:
                 self._set_status("Chưa mở ca: hãy mở ca mẫu hoặc ca phòng khám trước khi xem Bảng khoan.")
                 return False
@@ -3131,6 +3226,8 @@ class ImplantVNShellView:
                         "Đã mở Bước 7 · Bảng khoan: ca phòng khám / kiểm định cần bộ kit hãng đã đối chiếu "
                         "(không tự kích hoạt kit mô phỏng V2-03)."
                     )
+            if callable(getattr(self.session, "current_real_pose", None)):
+                self._focus_3d_camera_on_pose(self.session.current_real_pose())
             return True
         finally:
             self._end_sync_busy()
@@ -3377,6 +3474,8 @@ class ImplantVNShellView:
         except Exception as exc:  # noqa: BLE001
             self._set_status(f"BLOCKED: {exc}")
         self.refresh()
+        if step_idx == 7 and callable(getattr(self.session, "current_real_pose", None)):
+            self._focus_3d_camera_on_pose(self.session.current_real_pose())
 
     def _on_begin_review(self, step_idx: int) -> None:
         if not self._review_allowed():

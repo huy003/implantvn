@@ -874,8 +874,8 @@ def test_r2_p1_1_prosthetic_draft_box_uses_vbox_and_dynamic_label_heights(
     )
     panel._set_draft_label_text(lbl, long_collision)
     assert lbl.wordWrap is True
-    assert lbl.size_policy == (fake_qt.QSizePolicy.Preferred, fake_qt.QSizePolicy.MinimumExpanding)
-    assert "padding: 3px 2px" in lbl.styleSheet
+    assert lbl.size_policy == (fake_qt.QSizePolicy.Preferred, fake_qt.QSizePolicy.Minimum)
+    assert "padding: 4px 2px" in lbl.styleSheet
     assert lbl.minimumHeight >= 67
     assert lbl.update_geom_count >= 1
     assert box_lay.activated >= 1
@@ -995,7 +995,7 @@ def test_r3_p1_1_ci_ratio_label_width_aware_height_and_wall_form_spacing(
 
     _FakeFontMetrics.calls.clear()
     fake_qt = NS(
-        Qt=NS(TextWordWrap=0x1000),
+        Qt=NS(TextWordWrap=0x1000, AlignLeft=0x0001, AlignTop=0x0020),
         QFontMetrics=_FakeFontMetrics,
         QSizePolicy=NS(Fixed=1, Preferred=3, Minimum=4, MinimumExpanding=5),
     )
@@ -1008,8 +1008,12 @@ def test_r3_p1_1_ci_ratio_label_width_aware_height_and_wall_form_spacing(
     box_adjust_calls: List[int] = []
     box.adjustSize = lambda: box_adjust_calls.append(1)  # type: ignore[attr-defined]
     lbl = _FakeWidget(box)
-    lbl.width = 0  # Unshown widget must assume <= 235 px inner width
+    lbl.width = 0  # Unshown widget must assume 185 px inner width
     lbl.font = lambda: "fake-font"  # type: ignore[attr-defined]
+    align_calls: List[int] = []
+    lbl.setAlignment = lambda flags: align_calls.append(int(flags))  # type: ignore[attr-defined]
+    margins_calls: List[Tuple[int, int, int, int]] = []
+    lbl.setContentsMargins = lambda l, t, r, b: margins_calls.append((l, t, r, b))  # type: ignore[attr-defined]
     panel.draft_box = box
     panel.widget = box
 
@@ -1021,35 +1025,49 @@ def test_r3_p1_1_ci_ratio_label_width_aware_height_and_wall_form_spacing(
     panel._set_draft_label_text(lbl, ci_text)
     assert _FakeFontMetrics.calls
     measured_w, _h, wrap_flag, _txt = _FakeFontMetrics.calls[-1]
-    assert 180 <= measured_w <= 235
+    assert measured_w == 185
     assert wrap_flag == 0x1000
     expected_lines = sum(
         max(1, (len(p) + max(12, measured_w // 9) - 1) // max(12, measured_w // 9))
         for p in ci_text.splitlines()
     )
-    assert lbl.minimumHeight >= expected_lines * 18 + 14
+    fb_lines = sum(max(1, (len(p) + 21) // 22) for p in ci_text.splitlines())
+    assert lbl.minimumHeight >= max(28, expected_lines * 18 + 28, fb_lines * 22 + 24)
     assert lbl.max_height == 16777215
-    assert lbl.size_policy == (fake_qt.QSizePolicy.Preferred, fake_qt.QSizePolicy.MinimumExpanding)
-    assert box_adjust_calls == [1]
+    assert lbl.size_policy == (fake_qt.QSizePolicy.Preferred, fake_qt.QSizePolicy.Minimum)
+    assert align_calls and align_calls[-1] == (0x0001 | 0x0020)
+    assert margins_calls and margins_calls[-1] == (2, 4, 2, 4)
+    assert "padding: 4px 2px;" in lbl.styleSheet
+    # Must NOT force stale geometry via draft_box.adjustSize() inside QScrollArea
+    assert box_adjust_calls == []
     assert box_lay.activated >= 1
     assert ancestor.update_geom_count >= 1
 
-    # Shown wide widget clamps avail_w <= 250 px
+    # Shown wide widget clamps avail_w <= 195 px; narrow clamps >= 155 px
     _FakeFontMetrics.calls.clear()
     lbl.width = 420
     panel._set_draft_label_text(lbl, ci_text)
-    assert _FakeFontMetrics.calls[-1][0] == 250
+    assert _FakeFontMetrics.calls[-1][0] == 195
+    _FakeFontMetrics.calls.clear()
+    lbl.width = 120
+    panel._set_draft_label_text(lbl, ci_text)
+    assert _FakeFontMetrics.calls[-1][0] == 155
 
-    # Headless fallback (no QFontMetrics): conservative 24 chars/line * 22 px + 16 px
+    # Native heightForWidth wins when larger than QFontMetrics & fallback estimates
+    lbl.heightForWidth = lambda _w: 420  # type: ignore[attr-defined]
+    panel._set_draft_label_text(lbl, ci_text)
+    assert lbl.minimumHeight == 440
+    delattr(lbl, "heightForWidth")
+
+    # Headless fallback (no QFontMetrics): conservative 22 chars/line * 22 px + 24 px
     monkeypatch.setattr(pp, "qt", NS(QSizePolicy=fake_qt.QSizePolicy))
     panel._set_draft_label_text(lbl, ci_text)
-    fb_lines = sum(max(1, (len(p) + 23) // 24) for p in ci_text.splitlines())
-    assert lbl.minimumHeight == fb_lines * 22 + 16
+    assert lbl.minimumHeight == fb_lines * 22 + 24
 
     # Wall form container spacing & fixed height guard
     src = (_EXT / "ImplantVNLib" / "ui" / "prosthetic_panel.py").read_text(encoding="utf-8")
-    assert "draft_vbox.addSpacing(10)" in src
-    assert "self.wall_row_widget.setMinimumHeight(34)" in src
+    assert "draft_vbox.addSpacing(14)" in src
+    assert "self.wall_row_widget.setMinimumHeight(38)" in src
     assert "wall_form.addRow(\"Thành mẫu in (bắt buộc)\", self.wall_spin)" in src
 
 
@@ -1352,3 +1370,315 @@ def test_r3_p2_4_shell_sync_busy_wait_cursor_refcount(monkeypatch: pytest.Monkey
     shell._on_pose_change()
     assert ("restore_cursor", None) in events
     assert ("busy_bar", False) not in events
+
+
+# ---------------------------------------------------------------------------
+# R4 (Doctor-QA Run #8 -> Official PASS): 2 P1 + 4 P2 surgical polish tests
+# ---------------------------------------------------------------------------
+def test_r4_p1_2_snap_arch_site_to_bone_and_off_bone_warning() -> None:
+    from dataclasses import dataclass
+    from ImplantVNLib.ui import implant_edit as ie
+
+    scripts_dir = _ROOT / "scripts"
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    import slicer_e2e_real_chain as e2e_chain
+
+    @dataclass(frozen=True)
+    class _FakeSite:
+        center_lps: np.ndarray
+        up_lps: np.ndarray
+
+    # Analytical maxillary voxel phantom [k, j, i] with anisotropic spacing (0.5, 0.5, 1.0) mm
+    # and origin (10.0, -60.0, -15.0) LPS. Solid alveolar bone block spans LPS:
+    # X in [18.0, 22.0], Y in [-51.0, -45.0], Z in [-6.0, 8.0].
+    nk, nj, ni = 30, 30, 36
+    aff = np.array([
+        [0.5, 0.0, 0.0, 10.0],
+        [0.0, 0.5, 0.0, -60.0],
+        [0.0, 0.0, 1.0, -15.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ], dtype=np.float64)
+    kk, jj, ii = np.meshgrid(np.arange(nk), np.arange(nj), np.arange(ni), indexing="ij")
+    x_lps = 10.0 + 0.5 * ii
+    y_lps = -60.0 + 0.5 * jj
+    z_lps = -15.0 + 1.0 * kk
+    bone = (
+        (x_lps >= 18.0) & (x_lps <= 22.0)
+        & (y_lps >= -51.0) & (y_lps <= -45.0)
+        & (z_lps >= -6.0) & (z_lps <= 8.0)
+    )
+
+    # Extra-bony buccal site (X=24.8 -> 0/21 hits, bone slab is 2.8-6.8 mm away inside rad<=7)
+    # For maxilla, up_lps=[0,0,-1] points occlusally; occlusal crest at Z=-6.0 has crest_h=13.0
+    # relative to center_lps.z=7.0, so marching crest_h - t apically samples Z in [-6.0, +4.0].
+    site_buccal = _FakeSite(center_lps=np.array([24.8, -48.0, 7.0]), up_lps=np.array([0.0, 0.0, -1.0]))
+    snapped = e2e_chain._snap_arch_site_to_bone(site_buccal, bone, aff, crest_h=13.0)
+    assert snapped is not site_buccal
+    # Shift must be purely horizontal (orthogonal to up_lps)
+    shift = np.asarray(snapped.center_lps) - np.asarray(site_buccal.center_lps)
+    assert abs(float(shift @ site_buccal.up_lps)) < 1e-9
+    assert 18.0 <= float(snapped.center_lps[0]) <= 22.0
+    assert -51.0 <= float(snapped.center_lps[1]) <= -45.0
+    # Re-snapping the now intra-bony site returns the exact same object untouched
+    assert e2e_chain._snap_arch_site_to_bone(snapped, bone, aff, crest_h=13.0) is snapped
+
+    # Pure-UX bone-envelope warning in ImplantEditPanel
+    session_max = NS(demo_bundle=NS(pathway="maxilla", masks={"maxilla_skull": bone}, volume_affine_lps=aff))
+    pose_off = NS(platform_lps=(24.8, -48.0, 7.0), axis_lps=(0.0, 0.0, -1.0), length_mm=10.0)
+    pose_in = NS(platform_lps=(20.0, -48.0, 7.0), axis_lps=(0.0, 0.0, -1.0), length_mm=10.0)
+    warn = ie._check_pose_bone_envelope(session_max, pose_off)
+    assert warn == ie._OFF_BONE_WARNING_VI
+    assert "ngoài vùng xương phân đoạn" in warn
+    assert "HU" not in warn
+    assert ie._check_pose_bone_envelope(session_max, pose_in) is None
+    # Fail-safe when mask/affine missing or singular
+    assert ie._check_pose_bone_envelope(NS(demo_bundle=NS(pathway="maxilla", masks={}, volume_affine_lps=aff)), pose_off) is None
+    assert ie._check_pose_bone_envelope(NS(demo_bundle=NS(pathway="maxilla", masks={"maxilla_skull": bone}, volume_affine_lps=np.zeros((4, 4)))), pose_off) is None
+
+
+def test_r4_p2_1_camera_focus_and_sinus_high_contrast_labels(monkeypatch: pytest.MonkeyPatch) -> None:
+    from ImplantVNLib.ui import main_shell as ms
+    from ImplantVNLib.ui import sinus_panel as sp
+
+    # Mock Slicer 3D camera + renderer
+    cam_calls: List[Tuple[str, Any]] = []
+    cam = NS(
+        SetFocalPoint=lambda x, y, z: cam_calls.append(("focal", (x, y, z))),
+        SetPosition=lambda x, y, z: cam_calls.append(("pos", (x, y, z))),
+        SetViewUp=lambda x, y, z: cam_calls.append(("up", (x, y, z))),
+    )
+    ren = NS(
+        GetActiveCamera=lambda: cam,
+        ResetCameraClippingRange=lambda: cam_calls.append(("clip", True)),
+    )
+    view = NS(
+        renderWindow=lambda: NS(GetRenderers=lambda: NS(GetFirstRenderer=lambda: ren)),
+        forceRender=lambda: cam_calls.append(("render", True)),
+    )
+    lm = NS(threeDWidget=lambda _i: NS(threeDView=lambda: view))
+    fake_slicer = ModuleType("slicer")
+    fake_slicer.app = NS(layoutManager=lambda: lm)  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "slicer", fake_slicer)
+
+    shell = object.__new__(ms.ImplantVNShellView)
+    # Right mandibular pose: LPS (+20, +10, -5) -> RAS (-20, -10, -5)
+    shell.session = NS(demo_bundle=NS(pathway="mandible"))
+    ok = shell._focus_3d_camera_on_pose(NS(platform_lps=(20.0, 10.0, -5.0)))
+    assert ok is True
+    call_map = dict(cam_calls)
+    focal = np.asarray(call_map["focal"])
+    pos = np.asarray(call_map["pos"])
+    np.testing.assert_allclose(focal, lps_to_ras_points([[20.0, 10.0, -5.0]])[0])
+    assert abs(float(np.linalg.norm(pos - focal)) - 65.0) < 1e-6
+    assert pos[0] < focal[0]  # implant side (negative RAS X)
+    assert pos[2] > focal[2]  # mandible viewed from superior-occlusal (+Z)
+    assert call_map["up"] == (0.0, 0.0, 1.0)
+    assert call_map["clip"] is True and call_map["render"] is True
+
+    # Left maxillary pose: LPS (-22, +12, +8) -> RAS (+22, -12, +8)
+    cam_calls.clear()
+    shell.session = NS(demo_bundle=NS(pathway="maxilla"))
+    assert shell._focus_3d_camera_on_pose(NS(platform_lps=(-22.0, 12.0, 8.0))) is True
+    call_map = dict(cam_calls)
+    focal_u = np.asarray(call_map["focal"])
+    pos_u = np.asarray(call_map["pos"])
+    assert abs(float(np.linalg.norm(pos_u - focal_u)) - 65.0) < 1e-6
+    assert pos_u[0] > focal_u[0]  # positive RAS X side
+    assert pos_u[2] < focal_u[2]  # maxilla viewed from inferior-occlusal (-Z)
+    assert shell._focus_3d_camera_on_pose(None) is False
+
+    # High-contrast sinus fiducial text styling
+    style_calls: List[Tuple[str, Any]] = []
+    tp = NS(
+        SetColor=lambda *rgb: style_calls.append(("color", rgb)),
+        SetBold=lambda v: style_calls.append(("bold", v)),
+        SetShadow=lambda v: style_calls.append(("shadow", v)),
+        SetShadowOffset=lambda x, y: style_calls.append(("shadow_off", (x, y))),
+        SetBackgroundColor=lambda *rgb: style_calls.append(("bg", rgb)),
+        SetBackgroundOpacity=lambda v: style_calls.append(("bg_op", v)),
+    )
+    dn = NS(
+        SetTextScale=lambda s: style_calls.append(("scale", s)),
+        SetSelectedColor=lambda *rgb: style_calls.append(("sel_color", rgb)),
+        GetTextProperty=lambda: tp,
+        Modified=lambda: style_calls.append(("modified", True)),
+    )
+    node = NS(
+        GetDisplayNode=lambda: dn,
+        GetName=lambda: sp.SINUS_POINT_LABELS_VI["seed"],
+        SetControlPointLabelFormat=lambda _f: None,
+        GetNumberOfControlPoints=lambda: 1,
+        GetNthControlPointLabel=lambda _i: "Xoang-1",
+        SetNthControlPointLabel=lambda *_a: None,
+    )
+    sp.shorten_sinus_control_point_labels(node, "seed", font_ok=True)
+    assert ("sel_color", (0.95, 0.98, 1.0)) in style_calls
+    assert ("color", (0.95, 0.98, 1.0)) in style_calls
+    assert ("bold", 1) in style_calls
+    assert ("shadow", 1) in style_calls
+    assert ("bg_op", 0.65) in style_calls
+
+
+def test_r4_p2_2_direction_vector_hidden_in_auto_and_stability_align_top() -> None:
+    from ImplantVNLib.ui import guide_export_panel as gep
+
+    gep_src = (_EXT / "ImplantVNLib" / "ui" / "guide_export_panel.py").read_text(encoding="utf-8")
+    assert "self.direction_vector_row" in gep_src
+    assert 'zip(("X", "Y", "Z"), self.direction_spins)' in gep_src
+    assert "spin.setDecimals(3)" in gep_src
+    assert 'spin.setPrefix(name + " ")' not in gep_src
+    assert "self.direction_vector_row.setVisible(False)" in gep_src
+
+    panel = object.__new__(gep.GuideExportPanel)
+    panel.session = NS(
+        demo_bundle=NS(pathway="maxilla"),
+        demo_mode=True,
+        is_real_case=lambda: True,
+        current_real_pose=lambda: None,
+        layers=NS(mode="clinician"),
+        gate=NS(is_intake_blocked=False),
+        current_step=7,
+    )
+    panel.step = NS(reset=lambda: None, last_result=None)
+    panel.ios_provider = None
+    panel._implant_plan = lambda: None
+    panel.direction = _FakeWidget()
+    panel.insertion_box = _FakeWidget()
+    panel.drill_box = _FakeWidget()
+    panel.drill_panel = None
+    panel.drill_status = None
+    panel._drill_warning = None
+    panel.insertion_mode = NS(currentIndex=0)
+    panel.direction_spins = tuple(NS(value=0.0, setEnabled=lambda _v: None) for _ in range(3))
+    panel.direction_vector_row = _FakeWidget()
+    panel.preview_button = _FakeWidget()
+    panel.export_button = _FakeWidget()
+    panel.insertion_button = _FakeWidget()
+    panel.insertion_status = _FakeWidget()
+    panel.status = _FakeWidget()
+    panel._preview_inputs = None
+    panel._preview_future = None
+    panel._revision = 0
+    panel._insertion_error = None
+    panel._context = None
+    panel._export_key = lambda: ("b", True, None, None, "maxilla", ())
+    panel._clinician_allowed = lambda: True
+    panel._drill_available = lambda: False
+    panel._dispose_drill = lambda: None
+    panel._reset_insertion = lambda: None
+    panel._clear_sleeve_fit_qc = lambda: None
+    panel._clear_print_support_qc = lambda: None
+    panel._clear_extended_qc = lambda: None
+    panel._clear_preview = lambda: None
+    panel._export_gate_tooltip_and_enabled = lambda _r: (False, "")
+
+    panel.refresh()
+    assert panel.direction_vector_row.visible is False
+    panel.insertion_mode.currentIndex = 1
+    panel.refresh()
+    assert panel.direction_vector_row.visible is False
+    panel.insertion_mode.currentIndex = 2
+    panel.refresh()
+    assert panel.direction_vector_row.visible is True
+
+    ie_src = (_EXT / "ImplantVNLib" / "ui" / "implant_edit.py").read_text(encoding="utf-8")
+    assert 'v_pol = getattr(sp_cls, "Minimum", None)' in ie_src
+    assert 'align_top = getattr(qt_ns, "AlignTop", None)' in ie_src
+
+
+def test_r4_p2_3_compact_welcome_banner_and_wider_audit_step_titles() -> None:
+    from ImplantVNLib.logic.workflow_gate import STEPS
+    from ImplantVNLib.ui import main_shell as ms
+    from ImplantVNLib.ui import studio_chrome as sc
+
+    fake_qt = NS(
+        QFrame=_FakeWidget,
+        QLabel=_FakeWidget,
+        QPushButton=_FakeWidget,
+        QHBoxLayout=_FakeLayout,
+        QVBoxLayout=_FakeLayout,
+    )
+    banner = sc.StudioWelcomeBanner(qt_module=fake_qt)
+    assert isinstance(banner.widget.layout(), _FakeLayout)
+    assert banner.widget.max_height is not None and banner.widget.max_height <= 44
+    assert banner.subtitle_label.visible is False
+    assert banner.note_label.visible is False
+    assert banner.title_label.toolTip
+    assert banner.open_lower_btn.visible is True
+    assert banner.open_upper_btn.visible is True
+    assert banner.open_clinic_btn.visible is True
+
+    # Audit step button budget: fits steps 1-4 fully, widens 5-9, and keeps ALL <= 42 chars
+    for step in STEPS:
+        st = NS(
+            index=step.index,
+            title_vi=step.title_vi,
+            state_label_vi="Bị khóa",
+            provenance_badge="draft_ai",
+        )
+        btn_txt, btn_tip = ms._format_audit_step_button_text(st, available=(step.index == 1))
+        assert len(btn_txt) <= 42, (step.index, btn_txt, len(btn_txt))
+        assert step.title_vi in btn_tip
+    # Steps 1 & 2 are no longer truncated at 23 chars
+    st1 = NS(index=1, title_vi=STEPS[0].title_vi, state_label_vi="Nháp", provenance_badge="draft_ai")
+    txt1, _ = ms._format_audit_step_button_text(st1, available=True)
+    assert "…" not in txt1
+
+
+def test_r4_p2_4_sync_busy_repaints_bar_and_restores_status_honestly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ImplantVNLib.ui import main_shell as ms
+
+    events: List[Any] = []
+    fake_qt = NS(
+        Qt=NS(WaitCursor=9),
+        QApplication=NS(
+            setOverrideCursor=lambda c: events.append(("set_cursor", c)),
+            restoreOverrideCursor=lambda: events.append(("restore_cursor", None)),
+            processEvents=lambda *_a: events.append(("process_events", None)),
+        ),
+    )
+    monkeypatch.setattr(ms, "qt", fake_qt)
+
+    status_lbl = _FakeWidget("Sẵn sàng")
+    status_lbl.repaint = lambda: events.append(("status_repaint", status_lbl.text))  # type: ignore[attr-defined]
+    bar = NS(
+        setVisible=lambda flag: events.append(("bar_vis", bool(flag))),
+        repaint=lambda: events.append(("bar_repaint", True)),
+    )
+    shell = object.__new__(ms.ImplantVNShellView)
+    shell._loading = False
+    shell._closing = False
+    shell._busy_depth = 0
+    shell._sync_busy_depth = 0
+    shell._busy_progress = bar
+    shell._status_label = status_lbl
+    shell.session = NS(
+        is_real_case=lambda: False,
+        demo_bundle=object(),
+        layers=NS(mode="clinician"),
+        gate=NS(is_intake_blocked=False),
+        current_step=7,
+    )
+    shell.decision_panel = NS(clear=lambda: None, context=None)
+    shell.guide_export_panel = NS(refresh=lambda: events.append(("inside", status_lbl.text)))
+    shell.request_refresh = lambda: None
+    shell.chairside = NS(open_drill_protocol=lambda: status_lbl.setText("Trình tự sẵn sàng") or True)
+
+    # _on_pose_change restores prior status when unchanged inside the block
+    shell._on_pose_change()
+    assert ("bar_vis", True) in events
+    assert ("bar_repaint", True) in events
+    assert ("inside", "Đang tính lại vùng an toàn sau khi chỉnh vị trí…") in events
+    assert ("bar_vis", False) in events
+    assert ("process_events", None) not in events
+    assert status_lbl.text == "Sẵn sàng"
+
+    # open_drill_protocol preserves a NEW status written inside the block
+    events.clear()
+    shell.open_drill_protocol()
+    assert ("bar_repaint", True) in events
+    assert status_lbl.text == "Trình tự sẵn sàng"
+    assert ("bar_vis", False) in events

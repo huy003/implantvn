@@ -267,6 +267,44 @@ def apply_vtk_vietnamese_font(display_node: Any, font_path: str | None = None) -
     return True
 
 
+def _apply_high_contrast_fiducial_text(display_node: Any, *, modify: bool = True) -> None:
+    """Style markups fiducial labels with bright white-cyan text + bold shadow so they pop over bone."""
+    if display_node is None:
+        return
+    set_sel_col = getattr(display_node, "SetSelectedColor", None)
+    if callable(set_sel_col):
+        set_sel_col(0.95, 0.98, 1.0)
+    get_tp = getattr(display_node, "GetTextProperty", None)
+    tp = get_tp() if callable(get_tp) else None
+    if tp is not None:
+        set_col = getattr(tp, "SetColor", None)
+        if callable(set_col):
+            set_col(0.95, 0.98, 1.0)
+        set_bold = getattr(tp, "SetBold", None)
+        if callable(set_bold):
+            set_bold(1)
+        elif callable(getattr(tp, "BoldOn", None)):
+            tp.BoldOn()
+        set_shadow = getattr(tp, "SetShadow", None)
+        if callable(set_shadow):
+            set_shadow(1)
+        elif callable(getattr(tp, "ShadowOn", None)):
+            tp.ShadowOn()
+        set_shadow_off = getattr(tp, "SetShadowOffset", None)
+        if callable(set_shadow_off):
+            set_shadow_off(1, -1)
+        set_bg = getattr(tp, "SetBackgroundColor", None)
+        if callable(set_bg):
+            set_bg(0.05, 0.09, 0.16)
+        set_bg_op = getattr(tp, "SetBackgroundOpacity", None)
+        if callable(set_bg_op):
+            set_bg_op(0.65)
+    if modify:
+        modified = getattr(display_node, "Modified", None)
+        if callable(modified):
+            modified()
+
+
 def ensure_sinus_point_label_and_font(
     node: Any,
     kind: str,
@@ -284,6 +322,7 @@ def ensure_sinus_point_label_and_font(
             create_dn()
             dn = get_dn() if callable(get_dn) else None
     font_ok = apply_vtk_vietnamese_font(dn, font_path=font_path)
+    reset_modified = False
     if not font_ok and dn is not None:
         get_tp = getattr(dn, "GetTextProperty", None)
         tp = get_tp() if callable(get_tp) else None
@@ -309,10 +348,12 @@ def ensure_sinus_point_label_and_font(
             modified = getattr(dn, "Modified", None)
             if changed and callable(modified):
                 modified()
+                reset_modified = True
     if dn is not None:
         set_text_scale = getattr(dn, "SetTextScale", None)
         if callable(set_text_scale):
             set_text_scale(SINUS_POINT_TEXT_SCALE)
+        _apply_high_contrast_fiducial_text(dn, modify=not (font_ok or reset_modified))
     vi_base = SINUS_POINT_LABELS_VI[kind]
     ascii_base = SINUS_POINT_LABELS_ASCII[kind]
     target_base = vi_base if font_ok else ascii_base
@@ -355,6 +396,7 @@ def shorten_sinus_control_point_labels(
         set_text_scale = getattr(dn, "SetTextScale", None)
         if callable(set_text_scale):
             set_text_scale(SINUS_POINT_TEXT_SCALE)
+        _apply_high_contrast_fiducial_text(dn)
     if font_ok is None:
         get_name = getattr(node, "GetName", None)
         cur_name = get_name() if callable(get_name) else ""
