@@ -55,34 +55,53 @@ def _make_synthetic_pe_dll(
     *,
     machine: int = builder.PE_MACHINE_AMD64,
     magic: int = 0x020B,
+    characteristics: int = 0x2022,
+    forward_export_index: int | None = None,
+    imports: Sequence[str] = (),
 ) -> bytes:
-    """Build a minimal valid PE32/PE32+ DLL containing an IMAGE_EXPORT_DIRECTORY."""
+    """Build a minimal valid PE32/PE32+ DLL containing export (and optional import) directories."""
     sorted_names = list(exports)
     sec_va = 0x1000
     sec_raw_ptr = 0x200
 
     # Layout inside .rdata section:
     #   [0x000..0x028): IMAGE_EXPORT_DIRECTORY (40 bytes)
-    #   [0x028..):      AddressOfFunctions (unused zero slots)
+    #   [0x028..):      AddressOfFunctions (4 bytes * max(N, 1))
     #   AddressOfNames: 4 bytes * N
     #   AddressOfNameOrdinals: 2 bytes * N
-    #   ASCII NUL-terminated name strings
+    #   optional import descriptors + NUL-terminated ASCII strings
     n = len(sorted_names)
     dir_size = 40
     funcs_off = dir_size
     names_off = funcs_off + max(n, 1) * 4
     ords_off = names_off + n * 4
-    str_cursor = ords_off + n * 2
+    cursor = ords_off + n * 2
 
     name_rvas: List[int] = []
     str_chunks: List[bytes] = []
     for sym in sorted_names:
-        name_rvas.append(sec_va + str_cursor)
+        name_rvas.append(sec_va + cursor)
         encoded = sym.encode("ascii") + b"\x00"
         str_chunks.append(encoded)
-        str_cursor += len(encoded)
+        cursor += len(encoded)
 
-    rdata = bytearray(str_cursor)
+    import_dir_rva = 0
+    import_dir_size = 0
+    import_descs_off = 0
+    import_name_rvas: List[int] = []
+    import_str_chunks: List[bytes] = []
+    if imports:
+        import_descs_off = cursor
+        import_dir_rva = sec_va + import_descs_off
+        import_dir_size = (len(imports) + 1) * 20
+        cursor += import_dir_size
+        for dll_name in imports:
+            import_name_rvas.append(sec_va + cursor)
+            encoded = dll_name.encode("ascii") + b"\x00"
+            import_str_chunks.append(encoded)
+            cursor += len(encoded)
+
+    rdata = bytearray(cursor)
     struct.pack_into(
         "<IIIIIIIIIII",
         rdata,
@@ -99,13 +118,23 @@ def _make_synthetic_pe_dll(
         sec_va + ords_off if n > 0 else 0,  # AddressOfNameOrdinals
         0,
     )
+    export_dir_len = import_descs_off if imports else len(rdata)
     for idx, name_rva in enumerate(name_rvas):
+        if forward_export_index == idx:
+            struct.pack_into("<I", rdata, funcs_off + idx * 4, sec_va + 0x10)
         struct.pack_into("<I", rdata, names_off + idx * 4, name_rva)
         struct.pack_into("<H", rdata, ords_off + idx * 2, idx)
     pos = ords_off + n * 2
     for chunk in str_chunks:
         rdata[pos : pos + len(chunk)] = chunk
         pos += len(chunk)
+    if imports:
+        for idx, name_rva in enumerate(import_name_rvas):
+            struct.pack_into("<IIIII", rdata, import_descs_off + idx * 20, 0, 0, 0, name_rva, 0)
+        pos = import_descs_off + import_dir_size
+        for chunk in import_str_chunks:
+            rdata[pos : pos + len(chunk)] = chunk
+            pos += len(chunk)
 
     raw_size = max(0x200, ((len(rdata) + 0x1FF) // 0x200) * 0x200)
     rdata.extend(b"\x00" * (raw_size - len(rdata)))
@@ -127,17 +156,21 @@ def _make_synthetic_pe_dll(
         0,  # PointerToSymbolTable
         0,  # NumberOfSymbols
         opt_size,
-        0x2022,  # EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE | DLL
+        characteristics,
     )
 
     opt = bytearray(opt_size)
     struct.pack_into("<H", opt, 0, magic)
     if is_pe32_plus:
         struct.pack_into("<I", opt, 108, 16)
-        struct.pack_into("<II", opt, 112, sec_va, len(rdata))
+        struct.pack_into("<II", opt, 112, sec_va, export_dir_len)
+        if imports:
+            struct.pack_into("<II", opt, 120, import_dir_rva, import_dir_size)
     else:
         struct.pack_into("<I", opt, 92, 16)
-        struct.pack_into("<II", opt, 96, sec_va, len(rdata))
+        struct.pack_into("<II", opt, 96, sec_va, export_dir_len)
+        if imports:
+            struct.pack_into("<II", opt, 104, import_dir_rva, import_dir_size)
 
     sec_hdr = struct.pack(
         "<8sIIIIIIHHI",
@@ -388,6 +421,10 @@ def test_detect_windows_toolchain_rejects_posix_gxx_and_respects_preference(
     with pytest.raises(builder.NativeDllBuildError, match="No Windows x64"):
         builder.detect_windows_toolchain("auto")
 
+    monkeypatch.setattr(builder, "_probe_dumpmachine", lambda _exe: "i686-w64-mingw32")
+    with pytest.raises(builder.NativeDllBuildError, match="No Windows x64"):
+        builder.detect_windows_toolchain("auto")
+
     monkeypatch.setattr(builder, "_probe_dumpmachine", lambda _exe: "x86_64-w64-mingw32")
     assert builder.detect_windows_toolchain("auto") == ("mingw", "/usr/bin/g++")
 
@@ -508,6 +545,134 @@ def test_verify_windows_native_dir_accepts_valid_pe64_and_rejects_tampering(
         with pytest.raises(builder.NativeDllBuildError, match="Non-POSIX or absolute"):
             builder.verify_windows_native_dir(bad_dir, require_manifest=True)
 
+    # Explicit manifest_path missing fails closed even with require_manifest=False.
+    explicit_missing = tmp_path / "explicit_missing"
+    _write_valid_prebuilt_dir(explicit_missing)
+    with pytest.raises(builder.NativeDllBuildError, match="Missing required manifest"):
+        builder.verify_windows_native_dir(
+            explicit_missing,
+            manifest_path=tmp_path / "nonexistent_manifest.json",
+            require_manifest=False,
+        )
+
+    # Duplicate JSON keys, NaN constants, unknown keys, invalid built_utc & host paths rejected.
+    dup_dir = tmp_path / "dup_json"
+    _write_valid_prebuilt_dir(dup_dir)
+    (dup_dir / builder.MANIFEST_RELPATH).write_text(
+        '{"schema": "dibix.windows_native_dll_manifest/1", "schema": "x"}',
+        encoding="utf-8",
+    )
+    with pytest.raises(builder.NativeDllBuildError, match="Duplicate JSON key"):
+        builder.verify_windows_native_dir(dup_dir, require_manifest=True)
+
+    nan_dir = tmp_path / "nan_json"
+    _write_valid_prebuilt_dir(nan_dir)
+    (nan_dir / builder.MANIFEST_RELPATH).write_text('{"schema": NaN}', encoding="utf-8")
+    with pytest.raises(builder.NativeDllBuildError, match="Non-standard JSON constant"):
+        builder.verify_windows_native_dir(nan_dir, require_manifest=True)
+
+    leak_dir = tmp_path / "leak_flag"
+    man_leak = _write_valid_prebuilt_dir(leak_dir)
+    man_leak["kernels"][0]["compiler_flags"] = ["/opt/build/secret"]  # type: ignore[index]
+    (leak_dir / builder.MANIFEST_RELPATH).write_text(json.dumps(man_leak), encoding="utf-8")
+    with pytest.raises(builder.NativeDllBuildError, match="Host path rejected"):
+        builder.verify_windows_native_dir(leak_dir, require_manifest=True)
+    man_leak["kernels"][0]["compiler_flags"] = [f"{chr(68)}:" + "\\build\\host"]  # type: ignore[index]
+    (leak_dir / builder.MANIFEST_RELPATH).write_text(json.dumps(man_leak), encoding="utf-8")
+    with pytest.raises(builder.NativeDllBuildError, match="Host path rejected"):
+        builder.verify_windows_native_dir(leak_dir, require_manifest=True)
+
+    extra_key_dir = tmp_path / "extra_key"
+    man_extra = _write_valid_prebuilt_dir(extra_key_dir)
+    man_extra["patient_name"] = "REDACTED"
+    (extra_key_dir / builder.MANIFEST_RELPATH).write_text(json.dumps(man_extra), encoding="utf-8")
+    with pytest.raises(builder.NativeDllBuildError, match="Unexpected key"):
+        builder.verify_windows_native_dir(extra_key_dir, require_manifest=True)
+
+    bad_utc_dir = tmp_path / "bad_utc"
+    man_utc = _write_valid_prebuilt_dir(bad_utc_dir)
+    man_utc["built_utc"] = "not-a-utc-timestamp"
+    (bad_utc_dir / builder.MANIFEST_RELPATH).write_text(json.dumps(man_utc), encoding="utf-8")
+    with pytest.raises(builder.NativeDllBuildError, match="Invalid built_utc"):
+        builder.verify_windows_native_dir(bad_utc_dir, require_manifest=True)
+
+    # PE non-DLL (missing IMAGE_FILE_DLL), PE32-on-AMD64 mismatch, export forwarder & dynamic CRT imports rejected.
+    non_dll = tmp_path / "non_dll"
+    _write_valid_prebuilt_dir(non_dll)
+    (non_dll / "native" / "ivn_bvh" / "ivn_bvh.dll").write_bytes(
+        _make_synthetic_pe_dll(("ivn_bvh_batch_unsigned_distance",), characteristics=0x0022)
+    )
+    (non_dll / builder.MANIFEST_RELPATH).unlink()
+    with pytest.raises(builder.NativeDllBuildError, match="IMAGE_FILE_DLL"):
+        builder.verify_windows_native_dir(non_dll, require_manifest=False)
+
+    bad_magic = tmp_path / "bad_magic"
+    _write_valid_prebuilt_dir(bad_magic)
+    (bad_magic / "native" / "ivn_bvh" / "ivn_bvh.dll").write_bytes(
+        _make_synthetic_pe_dll(
+            ("ivn_bvh_batch_unsigned_distance",),
+            machine=builder.PE_MACHINE_AMD64,
+            magic=0x010B,
+        )
+    )
+    (bad_magic / builder.MANIFEST_RELPATH).unlink()
+    with pytest.raises(builder.NativeDllBuildError, match="PE32 optional header incompatible"):
+        builder.verify_windows_native_dir(bad_magic, require_manifest=False)
+
+    fwd_dir = tmp_path / "fwd_export"
+    _write_valid_prebuilt_dir(fwd_dir)
+    (fwd_dir / "native" / "ivn_bvh" / "ivn_bvh.dll").write_bytes(
+        _make_synthetic_pe_dll(("ivn_bvh_batch_unsigned_distance",), forward_export_index=0)
+    )
+    (fwd_dir / builder.MANIFEST_RELPATH).unlink()
+    with pytest.raises(builder.NativeDllBuildError, match="Forwarded PE export"):
+        builder.verify_windows_native_dir(fwd_dir, require_manifest=False)
+
+    dyn_crt = tmp_path / "dyn_crt"
+    _write_valid_prebuilt_dir(dyn_crt)
+    (dyn_crt / "native" / "ivn_bvh" / "ivn_bvh.dll").write_bytes(
+        _make_synthetic_pe_dll(
+            ("ivn_bvh_batch_unsigned_distance",),
+            imports=("KERNEL32.dll", "libwinpthread-1.dll"),
+        )
+    )
+    (dyn_crt / builder.MANIFEST_RELPATH).unlink()
+    with pytest.raises(builder.NativeDllBuildError, match="dynamically imports non-OS runtime"):
+        builder.verify_windows_native_dir(dyn_crt, require_manifest=False)
+
+    # Pure OS DLL imports pass cleanly.
+    os_imp = tmp_path / "os_imp"
+    man_os = _write_valid_prebuilt_dir(os_imp)
+    os_dll_bytes = _make_synthetic_pe_dll(
+        ("ivn_bvh_batch_unsigned_distance",),
+        imports=("KERNEL32.dll", "msvcrt.dll"),
+    )
+    (os_imp / "native" / "ivn_bvh" / "ivn_bvh.dll").write_bytes(os_dll_bytes)
+    man_os["kernels"][0]["bytes"] = len(os_dll_bytes)  # type: ignore[index]
+    man_os["kernels"][0]["sha256"] = hashlib.sha256(os_dll_bytes).hexdigest()  # type: ignore[index]
+    (os_imp / builder.MANIFEST_RELPATH).write_text(json.dumps(man_os), encoding="utf-8")
+    assert builder.verify_windows_native_dir(os_imp, require_manifest=True)["status"] == "PASS"
+
+    # Response-file '@' and newline injection rejected in compiler argv builder.
+    spec0 = builder.NATIVE_KERNELS[0]
+    with pytest.raises(builder.NativeDllBuildError, match="Unsafe compiler"):
+        builder.build_compiler_command(
+            spec0,
+            toolchain="msvc",
+            compiler_exe="cl.exe",
+            source_path="@evil.rsp",
+            output_path="out.dll",
+        )
+    with pytest.raises(builder.NativeDllBuildError, match="Unsafe compiler"):
+        builder.build_compiler_command(
+            spec0,
+            toolchain="msvc",
+            compiler_exe="cl.exe",
+            source_path="a.cpp",
+            output_path="out.dll",
+            obj_dir="bad\ndir",
+        )
+
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX symlink check")
 def test_symlink_rejection_in_verify_and_build(tmp_path: Path) -> None:
@@ -539,6 +704,15 @@ def test_symlink_rejection_in_verify_and_build(tmp_path: Path) -> None:
 
     with pytest.raises(builder.NativeDllBuildError, match="symlink/reparse point"):
         builder.build_windows_native_dlls(link_root, toolchain="msvc")
+
+    # Dot-dot traversal through a symlink dir must NOT bypass ancestor reparse checks.
+    good_sibling = tmp_path / "good_sibling"
+    _write_valid_prebuilt_dir(good_sibling)
+    bypass_verify = link_root / ".." / "good_sibling"
+    with pytest.raises(builder.NativeDllBuildError, match="symlink/reparse point"):
+        builder.verify_windows_native_dir(bypass_verify, require_manifest=True)
+    with pytest.raises(builder.NativeDllBuildError, match="symlink/reparse point"):
+        builder.build_windows_native_dlls(link_root / ".." / "out_escape", toolchain="msvc")
 
 
 def test_simulated_windows_build_emits_manifest_and_leaves_no_obj_or_lib(
@@ -590,6 +764,12 @@ def test_simulated_windows_build_emits_manifest_and_leaves_no_obj_or_lib(
     verified = builder.verify_windows_native_dir(out_dir, require_manifest=True)
     assert verified["status"] == "PASS"
 
+    # Existing directory at output DLL path fails closed before invoking compiler.
+    bad_out = tmp_path / "bad_out_dir"
+    (bad_out / "native" / "ivn_bvh" / "ivn_bvh.dll").mkdir(parents=True)
+    with pytest.raises(builder.NativeDllBuildError, match="not a regular file"):
+        builder.build_windows_native_dlls(bad_out, toolchain="mingw")
+
 
 # ---------------------------------------------------------------------------
 # 4. Real host C++17 compile into tmp_path with 0 warnings + wrapper load
@@ -634,11 +814,16 @@ def test_build_installer_ps1_wires_native_dlls_and_manuals_cleanly() -> None:
         '[string]$NativeToolchain = "auto"',
         "[switch]$RequireNativeDlls",
         "Specify either -NativeDllDir or -BuildNativeDlls, not both.",
-        "^(auto|msvc|clang-cl|mingw)$",
+        "-cnotmatch '^(auto|msvc|clang-cl|mingw)\\z'",
+        "GetFullPath($NativeDllDir).TrimEnd('\\')",
+        "Test-ReparseInChain $srcNative",
+        "Test-IsReparsePoint $StagedNativeManifestPath",
+        "Test-IsReparsePoint $fullDll",
         "scripts\\build_windows_native_dlls.py",
         "--build --toolchain $NativeToolchain --out-dir $StagingDir --arch x86_64",
         "--verify-dir $NativeDllDir --require-manifest",
         "--verify-dir $StagingDir --require-manifest",
+        "dibix.windows_native_dll_manifest/1",
         "native\\ivn_bvh\\ivn_bvh.dll",
         "native\\ivn_selfint\\ivn_selfint.dll",
         "native\\ivn_guide_vox\\ivn_guide_vox.dll",
@@ -687,6 +872,7 @@ def test_dibix_studio_iss_and_readme_bundle_native_dlls_and_manuals() -> None:
     assert len(manual_lines) == 1
     assert r'DestDir: "{app}\docs\manual"' in manual_lines[0]
     assert "skipifsourcedoesntexist" in manual_lines[0]
+    assert "recursesubdirs" not in manual_lines[0]
 
     icons_text = "\n".join(sections.get("icons", []))
     assert "DIBIX_IMPLANT_CLINICIAN_MANUAL_VI.md" in icons_text

@@ -90,9 +90,16 @@ if (-not [string]::IsNullOrWhiteSpace($NativeDllDir) -and $BuildNativeDlls) {
     exit 1
 }
 
-if ($NativeToolchain -notmatch '^(auto|msvc|clang-cl|mingw)$') {
+if ($NativeToolchain -cnotmatch '^(auto|msvc|clang-cl|mingw)\z') {
     Write-Error "[DIBIX Build] Invalid -NativeToolchain '$NativeToolchain'. Expected auto, msvc, clang-cl, or mingw."
     exit 1
+}
+if (-not [string]::IsNullOrWhiteSpace($NativeDllDir)) {
+    $NativeDllDir = [System.IO.Path]::GetFullPath($NativeDllDir).TrimEnd('\')
+    if ($NativeDllDir -match '^[A-Za-z]:\z') {
+        Write-Error "[DIBIX Build] FAIL-CLOSED: -NativeDllDir cannot be a bare drive root."
+        exit 1
+    }
 }
 
 if ($TimestampUrl -notmatch '^https?://[^\s]+$') {
@@ -794,6 +801,9 @@ foreach ($mf in $ManualEntries) {
         Write-Error "[DIBIX Build] FAIL-CLOSED: Unexpected directory matching *.md in docs\manual: $($mf.Name)"
         exit 1
     }
+    if (-not [string]::Equals($mf.Extension, ".md", [System.StringComparison]::OrdinalIgnoreCase)) {
+        continue
+    }
     $dstMf = Join-Path $ManualDestDir $mf.Name
     Copy-Item -LiteralPath $mf.FullName -Destination $dstMf -Force
     $mfSha = (Get-FileHash -LiteralPath $dstMf -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -804,7 +814,11 @@ foreach ($mf in $ManualEntries) {
     }
     $StagedCount++
 }
-$ManualsBundled = ($ManualFiles.Count -gt 0)
+if ($ManualFiles.Count -eq 0) {
+    Write-Error "[DIBIX Build] FAIL-CLOSED: No clinician manual *.md files matched exact .md extension in docs\manual."
+    exit 1
+}
+$ManualsBundled = $true
 Write-Host "[DIBIX Build] Staged $($ManualFiles.Count) Vietnamese manual files into staging\docs\manual\."
 
 $ThirdPartySrc = Join-Path $RepoRoot "THIRD_PARTY.md"
@@ -1160,6 +1174,11 @@ print(json.dumps({
             Write-Error "[DIBIX Build] FAIL-CLOSED: Native DLL build failed (exit code $LASTEXITCODE)."
             exit $LASTEXITCODE
         }
+        & $PythonSlicerExe -X utf8 $NativeBuilderScript --verify-dir $StagingDir --require-manifest
+        if ($LASTEXITCODE -ne 0) {
+            Write-Error "[DIBIX Build] FAIL-CLOSED: Built native DLL verification failed (exit code $LASTEXITCODE)."
+            exit $LASTEXITCODE
+        }
     } elseif (-not [string]::IsNullOrWhiteSpace($NativeDllDir)) {
         Write-Host "[DIBIX Build] Step 3b: Verifying and staging prebuilt native C++17 x64 DLLs..."
         if (-not (Test-Path -LiteralPath $NativeBuilderScript -PathType Leaf) -or (Test-IsReparsePoint $NativeBuilderScript)) {
@@ -1178,7 +1197,7 @@ print(json.dumps({
         foreach ($relNative in $AllowedNativeFiles) {
             $srcNative = Join-Path $NativeDllDir $relNative
             $dstNative = Join-Path $StagingDir $relNative
-            if (-not (Test-Path -LiteralPath $srcNative -PathType Leaf) -or (Test-IsReparsePoint $srcNative)) {
+            if (-not (Test-Path -LiteralPath $srcNative -PathType Leaf) -or (Test-ReparseInChain $srcNative)) {
                 Write-Error "[DIBIX Build] FAIL-CLOSED: Missing or symlinked native artifact: $relNative"
                 exit 1
             }
@@ -1202,16 +1221,24 @@ print(json.dumps({
 
     $StagedNativeManifestPath = Join-Path $StagingDir "native\NATIVE_DLL_MANIFEST.json"
     if ($BuildNativeDlls -or -not [string]::IsNullOrWhiteSpace($NativeDllDir)) {
-        if (-not (Test-Path -LiteralPath $StagedNativeManifestPath -PathType Leaf)) {
-            Write-Error "[DIBIX Build] FAIL-CLOSED: Missing staged native\NATIVE_DLL_MANIFEST.json."
+        if (-not (Test-Path -LiteralPath $StagedNativeManifestPath -PathType Leaf) -or (Test-IsReparsePoint $StagedNativeManifestPath)) {
+            Write-Error "[DIBIX Build] FAIL-CLOSED: Missing or symlinked staged native\NATIVE_DLL_MANIFEST.json."
             exit 1
         }
         $NativeManifestRaw = [System.IO.File]::ReadAllText($StagedNativeManifestPath, [System.Text.UTF8Encoding]::new($false))
         $NativeManifestObj = $NativeManifestRaw | ConvertFrom-Json
+        if ($null -eq $NativeManifestObj -or ([string]$NativeManifestObj.schema) -cne "dibix.windows_native_dll_manifest/1" -or ([string]$NativeManifestObj.toolchain) -cnotmatch '^(msvc|clang-cl|mingw)\z') {
+            Write-Error "[DIBIX Build] FAIL-CLOSED: Invalid staged native\NATIVE_DLL_MANIFEST.json metadata."
+            exit 1
+        }
         $NativeDllManifestSha = (Get-FileHash -LiteralPath $StagedNativeManifestPath -Algorithm SHA256).Hash.ToLowerInvariant()
         $NativeDllToolchainUsed = [string]$NativeManifestObj.toolchain
         foreach ($relDll in $AllowedNativeDllFiles) {
             $fullDll = Join-Path $StagingDir $relDll
+            if (Test-IsReparsePoint $fullDll) {
+                Write-Error "[DIBIX Build] FAIL-CLOSED: Symlink/reparse point blocked in staged DLL: $relDll"
+                exit 1
+            }
             $dllSha = (Get-FileHash -LiteralPath $fullDll -Algorithm SHA256).Hash.ToLowerInvariant()
             $dllInfo = Get-Item -LiteralPath $fullDll -Force
             $NativeDllFiles += [ordered]@{

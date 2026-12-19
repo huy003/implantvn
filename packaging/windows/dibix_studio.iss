@@ -74,7 +74,7 @@ Source: "{#StagingDir}\slicer\ImplantVN\*"; DestDir: "{app}\slicer\ImplantVN"; E
 Source: "{#StagingDir}\config\*"; DestDir: "{app}\config"; Excludes: "*.local.json,catalogs\pdfs\*,catalogs\local\*,catalogs\staging\*,pdfs\*,pdfs,local\*,staging\*,*.dcm,*.stl,*.npz,seg_tmp,seg_tmp\*"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#StagingDir}\scripts\*"; DestDir: "{app}\scripts"; Excludes: "*.pyc,__pycache__,*.local.json,*.dcm,*.stl,*.npz,seg_tmp,seg_tmp\*"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#StagingDir}\native\*"; DestDir: "{app}\native"; Excludes: "*.obj,*.lib,*.exp,*.pdb,*.local.json,seg_tmp,seg_tmp\*"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
-Source: "{#StagingDir}\docs\manual\*.md"; DestDir: "{app}\docs\manual"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
+Source: "{#StagingDir}\docs\manual\*.md"; DestDir: "{app}\docs\manual"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "{#StagingDir}\licenses\*"; DestDir: "{app}\licenses"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
 Source: "{#StagingDir}\THIRD_PARTY.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StagingDir}\LICENSE*"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist

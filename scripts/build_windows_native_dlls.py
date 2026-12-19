@@ -72,9 +72,52 @@ _MAX_PE_BYTES = 64 * 1024 * 1024
 _MAX_PE_SECTIONS = 96
 _MAX_EXPORT_NAMES = 65536
 _MAX_EXPORT_NAME_LEN = 256
+_MAX_IMPORT_DLLS = 256
 _MAX_MANIFEST_BYTES = 2 * 1024 * 1024
+_IMAGE_FILE_DLL = 0x2000
+_FORBIDDEN_RUNTIME_IMPORT_PREFIXES: Tuple[str, ...] = (
+    "vcruntime",
+    "msvcp",
+    "vccorlib",
+    "concrt",
+    "libstdc++",
+    "libgcc_s",
+    "libwinpthread",
+    "cygwin",
+    "msys-",
+)
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+_UTC_ISO_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 _SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_SAFE_EXPORT_TOKEN_RE = re.compile(r"^[A-Za-z0-9_?.@$]+$")
+_MANIFEST_TOP_KEYS = frozenset(
+    {
+        "schema",
+        "target_os",
+        "target_arch",
+        "pe_machine",
+        "toolchain",
+        "built_utc",
+        "kernels",
+    }
+)
+_MANIFEST_KERNEL_KEYS = frozenset(
+    {
+        "name",
+        "source_rel",
+        "source_sha256",
+        "bundle_rel",
+        "dll_filename",
+        "env_var",
+        "bytes",
+        "sha256",
+        "pe_machine",
+        "exported_symbols_required",
+        "exported_symbols_verified",
+        "extra_exports",
+        "compiler_flags",
+    }
+)
 _FILE_ATTRIBUTE_REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
 
 SUPPORTED_TOOLCHAINS: Tuple[str, ...] = ("auto", "msvc", "clang-cl", "mingw")
@@ -202,13 +245,19 @@ def _configure_utf8_streams() -> None:
                 pass
 
 
+def _safe_oserror_text(exc: OSError) -> str:
+    return exc.strerror or type(exc).__name__
+
+
 def _is_symlink_or_reparse(path: Path) -> bool:
     try:
         st = os.lstat(path)
     except (FileNotFoundError, NotADirectoryError):
         return False
     except OSError as exc:
-        raise NativeDllBuildError(f"Cannot inspect path {path.name!r}: {exc}") from exc
+        raise NativeDllBuildError(
+            f"Cannot inspect path {path.name!r}: {_safe_oserror_text(exc)}"
+        ) from exc
     if stat.S_ISLNK(st.st_mode):
         return True
     if sys.platform == "win32":
@@ -234,22 +283,58 @@ def _is_allowed_darwin_root_link(cur: Path) -> bool:
 
 
 def _assert_no_reparse_in_chain(raw_path: Path, label: str) -> None:
-    """Reject symlinks/reparse points on the target and every ancestor directory."""
-    if not raw_path.is_absolute():
-        candidate = Path(os.path.abspath(os.fspath(raw_path)))
+    """Reject symlinks/reparse points on the target and every ancestor directory.
+
+    Inspects un-normalized path components before collapsing ``..`` so inputs like
+    ``good/symlink_dir/../sibling`` cannot bypass symlink detection.
+    """
+    raw_str = os.fspath(raw_path)
+    if raw_path.is_absolute():
+        parts = Path(raw_str).parts
+        if not parts:
+            raise NativeDllBuildError(f"Invalid path for {label}")
+        stack: List[str] = [parts[0]]
+        remaining = parts[1:]
     else:
-        candidate = Path(os.path.normpath(os.fspath(raw_path)))
-    cur = candidate
-    for _ in range(128):
+        cwd_parts = Path(os.getcwd()).parts
+        if not cwd_parts:
+            raise NativeDllBuildError(f"Cannot determine working directory for {label}")
+        stack = [cwd_parts[0]]
+        for part in cwd_parts[1:]:
+            stack.append(part)
+            cur = Path(*stack)
+            if _is_symlink_or_reparse(cur) and not _is_allowed_darwin_root_link(cur):
+                raise NativeDllBuildError(
+                    f"Refusing symlink/reparse point in {label}: {cur.name!r}"
+                )
+        remaining = Path(raw_str).parts
+
+    if len(stack) + len(remaining) > 128:
+        raise NativeDllBuildError(f"Path depth exceeded safety limit for {label}")
+
+    # Check the anchor itself first (no-op for normal drives/root, guards odd mounts).
+    cur = Path(*stack)
+    if _is_symlink_or_reparse(cur) and not _is_allowed_darwin_root_link(cur):
+        raise NativeDllBuildError(
+            f"Refusing symlink/reparse point in {label}: {cur.name!r}"
+        )
+
+    for part in remaining:
+        if not part or part == ".":
+            continue
+        if part == "..":
+            # Current top of stack has already been verified as non-symlink.
+            if len(stack) > 1:
+                stack.pop()
+            continue
+        stack.append(part)
+        if len(stack) > 128:
+            raise NativeDllBuildError(f"Path depth exceeded safety limit for {label}")
+        cur = Path(*stack)
         if _is_symlink_or_reparse(cur) and not _is_allowed_darwin_root_link(cur):
             raise NativeDllBuildError(
                 f"Refusing symlink/reparse point in {label}: {cur.name!r}"
             )
-        parent = cur.parent
-        if parent == cur:
-            return
-        cur = parent
-    raise NativeDllBuildError(f"Path depth exceeded safety limit for {label}")
 
 
 def _normalize_path_input(raw: Union[str, os.PathLike], label: str) -> Path:
@@ -310,13 +395,83 @@ def _validate_regular_file(path: Path, label: str) -> None:
     except (FileNotFoundError, NotADirectoryError) as exc:
         raise NativeDllBuildError(f"Missing required {label}: {path.name!r}") from exc
     except OSError as exc:
-        raise NativeDllBuildError(f"Cannot inspect {label}: {exc}") from exc
+        raise NativeDllBuildError(
+            f"Cannot inspect {label}: {_safe_oserror_text(exc)}"
+        ) from exc
     if stat.S_ISLNK(st.st_mode):
         raise NativeDllBuildError(f"Refusing symlink for {label}: {path.name!r}")
     if sys.platform == "win32" and (int(getattr(st, "st_file_attributes", 0)) & _FILE_ATTRIBUTE_REPARSE_POINT):
         raise NativeDllBuildError(f"Refusing reparse point for {label}: {path.name!r}")
     if not stat.S_ISREG(st.st_mode):
         raise NativeDllBuildError(f"Expected regular file for {label}: {path.name!r}")
+
+
+def _reject_existing_non_regular(path: Path, label: str) -> None:
+    try:
+        st = os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return
+    except OSError as exc:
+        raise NativeDllBuildError(
+            f"Cannot inspect {label}: {_safe_oserror_text(exc)}"
+        ) from exc
+    if stat.S_ISLNK(st.st_mode):
+        raise NativeDllBuildError(f"Refusing symlink for {label}: {path.name!r}")
+    if sys.platform == "win32" and (int(getattr(st, "st_file_attributes", 0)) & _FILE_ATTRIBUTE_REPARSE_POINT):
+        raise NativeDllBuildError(f"Refusing reparse point for {label}: {path.name!r}")
+    if not stat.S_ISREG(st.st_mode):
+        raise NativeDllBuildError(f"Existing path is not a regular file for {label}: {path.name!r}")
+
+
+def _read_regular_file_bytes(path: Path, label: str, *, max_bytes: int) -> bytes:
+    """Safely read a bounded regular non-symlink file into memory in a single pass."""
+    try:
+        pre_st = os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError) as exc:
+        raise NativeDllBuildError(f"Missing required {label}: {path.name!r}") from exc
+    except OSError as exc:
+        raise NativeDllBuildError(
+            f"Cannot inspect {label}: {_safe_oserror_text(exc)}"
+        ) from exc
+    if stat.S_ISLNK(pre_st.st_mode):
+        raise NativeDllBuildError(f"Refusing symlink for {label}: {path.name!r}")
+    if sys.platform == "win32" and (
+        int(getattr(pre_st, "st_file_attributes", 0)) & _FILE_ATTRIBUTE_REPARSE_POINT
+    ):
+        raise NativeDllBuildError(f"Refusing reparse point for {label}: {path.name!r}")
+    if not stat.S_ISREG(pre_st.st_mode):
+        raise NativeDllBuildError(f"Expected regular file for {label}: {path.name!r}")
+
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(os.fspath(path), flags)
+    except OSError as exc:
+        raise NativeDllBuildError(
+            f"Refused or failed to open {label} {path.name!r}: {_safe_oserror_text(exc)}"
+        ) from exc
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            raise NativeDllBuildError(f"Expected regular file for {label}: {path.name!r}")
+        if (pre_st.st_ino and fst.st_ino) and (
+            pre_st.st_ino != fst.st_ino or pre_st.st_dev != fst.st_dev
+        ):
+            raise NativeDllBuildError(f"File changed during read for {label}: {path.name!r}")
+        if fst.st_size > max_bytes:
+            raise NativeDllBuildError(
+                f"{label} exceeds safety size limit ({fst.st_size} > {max_bytes} bytes): {path.name!r}"
+            )
+    except BaseException:
+        os.close(fd)
+        raise
+
+    with os.fdopen(fd, "rb") as fh:
+        data = fh.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise NativeDllBuildError(
+            f"{label} exceeds safety size limit (> {max_bytes} bytes): {path.name!r}"
+        )
+    return data
 
 
 def _validate_output_dir(raw_out_dir: Union[str, os.PathLike]) -> Path:
@@ -407,7 +562,7 @@ def detect_windows_toolchain(preferred: str = "auto") -> Tuple[str, str]:
             generic = shutil.which("g++") or shutil.which("g++.exe")
             if generic:
                 mach = _probe_dumpmachine(generic)
-                if "mingw" in mach or "w64" in mach:
+                if ("x86_64" in mach or "amd64" in mach) and ("mingw" in mach or "w64" in mach):
                     return "mingw", generic
     raise NativeDllBuildError(
         f"No Windows x64 C++17 compiler found for toolchain={preferred!r} "
@@ -428,6 +583,17 @@ def _macos_arch_flag(arch: str) -> str:
     raise NativeDllBuildError(f"Unsupported macOS arch option: {arch!r}")
 
 
+def _validate_compiler_token(value: str, label: str) -> None:
+    if (
+        not value
+        or "\x00" in value
+        or "\r" in value
+        or "\n" in value
+        or value.startswith("@")
+    ):
+        raise NativeDllBuildError(f"Unsafe compiler {label} value rejected")
+
+
 def build_compiler_command(
     spec: KernelSpec,
     *,
@@ -441,8 +607,11 @@ def build_compiler_command(
     """Construct the exact deterministic compiler argv list without shell execution."""
     src = os.fspath(source_path)
     out = os.fspath(output_path)
-    if not compiler_exe or "\x00" in compiler_exe or "\x00" in src or "\x00" in out:
-        raise NativeDllBuildError("Compiler executable or path contains invalid characters")
+    _validate_compiler_token(compiler_exe, "executable")
+    _validate_compiler_token(src, "source_path")
+    _validate_compiler_token(out, "output_path")
+    if obj_dir is not None:
+        _validate_compiler_token(os.fspath(obj_dir), "obj_dir")
 
     if toolchain in ("msvc", "clang-cl"):
         if arch != "x86_64":
@@ -587,73 +756,88 @@ def _extract_public_flags(cmd: Sequence[str], compiler_exe: str, source_path: Pa
 
 def _read_cstring_ascii(data: bytes, offset: int, limit: int = _MAX_EXPORT_NAME_LEN) -> str:
     if offset < 0 or offset >= len(data):
-        raise NativeDllBuildError("PE export name offset out of bounds")
+        raise NativeDllBuildError("PE string table offset out of bounds")
     end_bound = min(len(data), offset + limit)
     nul = data.find(b"\x00", offset, end_bound)
     if nul < 0:
-        raise NativeDllBuildError("Unterminated or oversized PE export symbol name")
+        raise NativeDllBuildError("Unterminated or oversized PE symbol/import name")
     raw_name = data[offset:nul]
+    if not raw_name:
+        raise NativeDllBuildError("Empty PE symbol/import name")
     try:
         return raw_name.decode("ascii")
     except UnicodeDecodeError as exc:
-        raise NativeDllBuildError("Non-ASCII PE export symbol name") from exc
+        raise NativeDllBuildError("Non-ASCII PE symbol/import name") from exc
 
 
-def read_pe_exports(dll_path: Path) -> Tuple[int, Tuple[str, ...]]:
-    """Parse a Windows PE32/PE32+ DLL export directory in pure Python.
+def _check_static_runtime_imports(imports: Sequence[str], label: str) -> None:
+    forbidden = [
+        dll
+        for dll in imports
+        if dll.lower().startswith(_FORBIDDEN_RUNTIME_IMPORT_PREFIXES)
+    ]
+    if forbidden:
+        raise NativeDllBuildError(
+            f"DLL {label} dynamically imports non-OS runtime DLL(s): {sorted(set(forbidden))} "
+            "(expected static CRT /MT or -static)"
+        )
 
-    Returns ``(coff_machine_u16, sorted_unique_export_names)``.
+
+def _parse_pe_image(data: bytes, label: str) -> Tuple[int, Tuple[str, ...], Tuple[str, ...]]:
+    """Parse a Windows PE32/PE32+ DLL image from in-memory bytes.
+
+    Returns ``(coff_machine_u16, sorted_unique_export_names, sorted_unique_import_dlls)``.
+    Enforces ``IMAGE_FILE_DLL``, COFF machine vs optional-header magic consistency,
+    non-forwarded export ordinals, and bounded import table parsing.
     """
-    _validate_regular_file(dll_path, "DLL")
-    size = dll_path.stat().st_size
-    if size < 64 or size > _MAX_PE_BYTES:
-        raise NativeDllBuildError(f"Invalid PE DLL file size ({size} bytes): {dll_path.name!r}")
-    data = dll_path.read_bytes()
+    if len(data) < 64 or len(data) > _MAX_PE_BYTES:
+        raise NativeDllBuildError(f"Invalid PE DLL file size ({len(data)} bytes): {label!r}")
     if data[:2] != b"MZ":
-        raise NativeDllBuildError(f"Not a valid PE/COFF DLL (missing MZ header): {dll_path.name!r}")
+        raise NativeDllBuildError(f"Not a valid PE/COFF DLL (missing MZ header): {label!r}")
 
     e_lfanew = struct.unpack_from("<I", data, 0x3C)[0]
     if e_lfanew + 24 > len(data):
-        raise NativeDllBuildError(f"Truncated PE header offset in {dll_path.name!r}")
+        raise NativeDllBuildError(f"Truncated PE header offset in {label!r}")
     if data[e_lfanew : e_lfanew + 4] != b"PE\x00\x00":
-        raise NativeDllBuildError(f"Missing PE signature in {dll_path.name!r}")
+        raise NativeDllBuildError(f"Missing PE signature in {label!r}")
 
     coff_off = e_lfanew + 4
-    machine, num_sections, _ts, _sym_ptr, _num_syms, size_opt, _chars = struct.unpack_from(
+    machine, num_sections, _ts, _sym_ptr, _num_syms, size_opt, characteristics = struct.unpack_from(
         "<HHIIIHH", data, coff_off
     )
+    if (characteristics & _IMAGE_FILE_DLL) == 0:
+        raise NativeDllBuildError(
+            f"PE image is not a DLL (missing IMAGE_FILE_DLL flag): {label!r}"
+        )
     if num_sections == 0 or num_sections > _MAX_PE_SECTIONS:
-        raise NativeDllBuildError(f"Invalid PE section count ({num_sections}) in {dll_path.name!r}")
+        raise NativeDllBuildError(f"Invalid PE section count ({num_sections}) in {label!r}")
 
     opt_off = coff_off + 20
     if size_opt < 96 or opt_off + size_opt > len(data):
-        raise NativeDllBuildError(f"Truncated PE optional header in {dll_path.name!r}")
+        raise NativeDllBuildError(f"Truncated PE optional header in {label!r}")
 
     magic = struct.unpack_from("<H", data, opt_off)[0]
     if magic == _PE_OPT_MAGIC_PE32_PLUS:
         if size_opt < 120:
-            raise NativeDllBuildError(f"Truncated PE32+ data directories in {dll_path.name!r}")
+            raise NativeDllBuildError(f"Truncated PE32+ data directories in {label!r}")
+        if machine == PE_MACHINE_I386:
+            raise NativeDllBuildError(f"PE32+ optional header incompatible with x86 machine in {label!r}")
         num_dirs = struct.unpack_from("<I", data, opt_off + 108)[0]
-        export_dir_offset = opt_off + 112
+        dirs_offset = opt_off + 112
     elif magic == _PE_OPT_MAGIC_PE32:
         if size_opt < 104:
-            raise NativeDllBuildError(f"Truncated PE32 data directories in {dll_path.name!r}")
+            raise NativeDllBuildError(f"Truncated PE32 data directories in {label!r}")
+        if machine == PE_MACHINE_AMD64:
+            raise NativeDllBuildError(f"PE32 optional header incompatible with x64 machine in {label!r}")
         num_dirs = struct.unpack_from("<I", data, opt_off + 92)[0]
-        export_dir_offset = opt_off + 96
+        dirs_offset = opt_off + 96
     else:
         raise NativeDllBuildError(f"Unsupported PE optional header magic 0x{magic:04x}")
-
-    if num_dirs < 1:
-        return int(machine), ()
-
-    export_rva, export_size = struct.unpack_from("<II", data, export_dir_offset)
-    if export_rva == 0 or export_size == 0:
-        return int(machine), ()
 
     sec_table_off = opt_off + size_opt
     sec_table_end = sec_table_off + num_sections * 40
     if sec_table_end > len(data):
-        raise NativeDllBuildError(f"Truncated PE section table in {dll_path.name!r}")
+        raise NativeDllBuildError(f"Truncated PE section table in {label!r}")
 
     sections: List[Tuple[int, int, int, int]] = []
     for i in range(num_sections):
@@ -674,28 +858,84 @@ def read_pe_exports(dll_path: Path) -> Tuple[int, Tuple[str, ...]]:
                 return off
         raise NativeDllBuildError(f"PE RVA 0x{rva:x} does not map to any section")
 
-    exp_off = _rva_to_offset(export_rva, 40)
-    num_names = struct.unpack_from("<I", data, exp_off + 24)[0]
-    names_rva = struct.unpack_from("<I", data, exp_off + 32)[0]
-    if num_names == 0:
-        return int(machine), ()
-    if num_names > _MAX_EXPORT_NAMES:
-        raise NativeDllBuildError(f"PE export count ({num_names}) exceeds safety cap")
-
-    names_table_off = _rva_to_offset(names_rva, num_names * 4)
     names: List[str] = []
-    for idx in range(num_names):
-        name_rva = struct.unpack_from("<I", data, names_table_off + idx * 4)[0]
-        name_off = _rva_to_offset(name_rva, 1)
-        names.append(_read_cstring_ascii(data, name_off))
+    if num_dirs >= 1 and dirs_offset + 8 <= opt_off + size_opt:
+        export_rva, export_size = struct.unpack_from("<II", data, dirs_offset)
+        if export_rva != 0 or export_size != 0:
+            if export_rva == 0 or export_size < 40:
+                raise NativeDllBuildError(f"Truncated or invalid PE export directory in {label!r}")
+            exp_off = _rva_to_offset(export_rva, 40)
+            num_functions = struct.unpack_from("<I", data, exp_off + 20)[0]
+            num_names = struct.unpack_from("<I", data, exp_off + 24)[0]
+            funcs_rva = struct.unpack_from("<I", data, exp_off + 28)[0]
+            names_rva = struct.unpack_from("<I", data, exp_off + 32)[0]
+            ords_rva = struct.unpack_from("<I", data, exp_off + 36)[0]
+            if num_functions > _MAX_EXPORT_NAMES or num_names > _MAX_EXPORT_NAMES:
+                raise NativeDllBuildError(
+                    f"PE export count ({num_functions}/{num_names}) exceeds safety cap"
+                )
+            if num_names > 0:
+                if num_functions == 0:
+                    raise NativeDllBuildError(f"PE export table has names but zero functions in {label!r}")
+                names_table_off = _rva_to_offset(names_rva, num_names * 4)
+                ords_table_off = _rva_to_offset(ords_rva, num_names * 2)
+                funcs_table_off = _rva_to_offset(funcs_rva, num_functions * 4)
+                exp_end = export_rva + export_size
+                for idx in range(num_names):
+                    name_rva = struct.unpack_from("<I", data, names_table_off + idx * 4)[0]
+                    ord_val = struct.unpack_from("<H", data, ords_table_off + idx * 2)[0]
+                    if ord_val >= num_functions:
+                        raise NativeDllBuildError(
+                            f"PE export ordinal {ord_val} out of bounds in {label!r}"
+                        )
+                    func_rva = struct.unpack_from("<I", data, funcs_table_off + ord_val * 4)[0]
+                    if export_rva <= func_rva < exp_end:
+                        raise NativeDllBuildError(
+                            f"Forwarded PE export rejected in {label!r}"
+                        )
+                    name_off = _rva_to_offset(name_rva, 1)
+                    names.append(_read_cstring_ascii(data, name_off))
 
-    return int(machine), tuple(sorted(set(names)))
+    imports: List[str] = []
+    if num_dirs >= 2 and dirs_offset + 16 <= opt_off + size_opt:
+        import_rva, import_size = struct.unpack_from("<II", data, dirs_offset + 8)
+        if import_rva != 0 or import_size != 0:
+            if import_rva == 0 or import_size < 20:
+                raise NativeDllBuildError(f"Truncated or invalid PE import directory in {label!r}")
+            terminated = False
+            for idx in range(_MAX_IMPORT_DLLS):
+                desc_off = _rva_to_offset(import_rva + idx * 20, 20)
+                fields = struct.unpack_from("<IIIII", data, desc_off)
+                if fields == (0, 0, 0, 0, 0):
+                    terminated = True
+                    break
+                name_rva = fields[3]
+                if name_rva == 0:
+                    raise NativeDllBuildError(f"PE import descriptor has null DLL name in {label!r}")
+                dll_name = _read_cstring_ascii(data, _rva_to_offset(name_rva, 1))
+                imports.append(dll_name)
+            if not terminated:
+                raise NativeDllBuildError(
+                    f"PE import table exceeds safety cap ({_MAX_IMPORT_DLLS}) in {label!r}"
+                )
+
+    return int(machine), tuple(sorted(set(names))), tuple(sorted(set(imports)))
 
 
-def _read_posix_exports(lib_path: Path, is_darwin: bool) -> Tuple[str, ...]:
+def read_pe_exports(dll_path: Path) -> Tuple[int, Tuple[str, ...]]:
+    """Parse a Windows PE32/PE32+ DLL export directory in pure Python.
+
+    Returns ``(coff_machine_u16, sorted_unique_export_names)``.
+    """
+    data = _read_regular_file_bytes(dll_path, "DLL", max_bytes=_MAX_PE_BYTES)
+    machine, exports, _imports = _parse_pe_image(data, dll_path.name)
+    return machine, exports
+
+
+def _read_posix_exports(lib_path: Path, is_darwin: bool) -> Optional[Tuple[str, ...]]:
     nm_exe = shutil.which("nm")
     if nm_exe is None:
-        return ()
+        return None
     args = [nm_exe, "-gU", str(lib_path)] if is_darwin else [nm_exe, "-D", "--defined-only", str(lib_path)]
     proc = _run_cmd(args, timeout=60)
     if proc.returncode != 0:
@@ -707,7 +947,7 @@ def _read_posix_exports(lib_path: Path, is_darwin: bool) -> Tuple[str, ...]:
             continue
         sym_type = parts[1]
         sym_name = parts[2]
-        if sym_type not in ("T", "t"):
+        if sym_type != "T":
             continue
         if is_darwin and sym_name.startswith("_"):
             sym_name = sym_name[1:]
@@ -798,6 +1038,61 @@ def generate_build_plan(
     }
 
 
+def _strict_json_loads(raw_text: str) -> Any:
+    def _reject_dups(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
+        obj: Dict[str, Any] = {}
+        for k, v in pairs:
+            if k in obj:
+                raise NativeDllBuildError(f"Duplicate JSON key in NATIVE_DLL_MANIFEST.json: {k!r}")
+            obj[k] = v
+        return obj
+
+    def _reject_const(tok: str) -> Any:
+        raise NativeDllBuildError(f"Non-standard JSON constant rejected: {tok!r}")
+
+    return json.loads(
+        raw_text,
+        object_pairs_hook=_reject_dups,
+        parse_constant=_reject_const,
+    )
+
+
+def _validate_public_compiler_flag(tok: Any, name: str) -> str:
+    if not isinstance(tok, str) or not tok or len(tok) > 128:
+        raise NativeDllBuildError(f"Invalid compiler_flags entry in manifest for {name}")
+    if any(ord(ch) <= 32 or ord(ch) > 126 for ch in tok):
+        raise NativeDllBuildError(f"Unsafe character in manifest compiler_flags for {name}")
+    if "\\" in tok or ":\\" in tok or ":/" in tok or (tok.startswith("/") and "/" in tok[1:]):
+        raise NativeDllBuildError(f"Host path rejected in manifest compiler_flags for {name}")
+    return tok
+
+
+def _atomic_write_bytes(path: Path, data: bytes, label: str) -> None:
+    _assert_no_reparse_in_chain(path.parent, f"{label}_dir")
+    _reject_existing_non_regular(path, label)
+    tmp_path: Optional[Path] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=str(path.parent),
+            prefix=".ivn_manifest_tmp_",
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        _reject_existing_non_regular(path, label)
+        os.replace(str(tmp_path), str(path))
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
 def build_windows_native_dlls(
     out_dir: Union[str, os.PathLike],
     *,
@@ -824,6 +1119,7 @@ def build_windows_native_dlls(
             dll_path = _join_contained_path(out_root, spec.bundle_relpath, f"output:{spec.name}")
             dll_path.parent.mkdir(parents=True, exist_ok=True)
             _assert_no_reparse_in_chain(dll_path.parent, f"output_dir:{spec.name}")
+            _reject_existing_non_regular(dll_path, f"output:{spec.name}")
 
             cmd = build_compiler_command(
                 spec,
@@ -845,17 +1141,20 @@ def build_windows_native_dlls(
                     f"Compiler emitted warnings for {spec.name} with --strict-warnings:\n{proc.stderr.strip()}"
                 )
 
-            _validate_regular_file(dll_path, f"dll:{spec.name}")
-            size_bytes = dll_path.stat().st_size
+            dll_bytes = _read_regular_file_bytes(
+                dll_path, f"dll:{spec.name}", max_bytes=_MAX_PE_BYTES
+            )
+            size_bytes = len(dll_bytes)
             if size_bytes <= 0:
                 raise NativeDllBuildError(f"Compiled DLL is empty: {spec.bundle_relpath}")
 
-            machine, actual_exports = read_pe_exports(dll_path)
+            machine, actual_exports, imports = _parse_pe_image(dll_bytes, spec.bundle_relpath)
             if machine != PE_MACHINE_AMD64:
                 raise NativeDllBuildError(
                     f"Unexpected PE machine 0x{machine:04x} for {spec.bundle_relpath} "
                     f"(expected x64 0x{PE_MACHINE_AMD64:04x})"
                 )
+            _check_static_runtime_imports(imports, spec.bundle_relpath)
             missing = sorted(set(spec.exported_symbols) - set(actual_exports))
             if missing:
                 raise NativeDllBuildError(
@@ -864,7 +1163,7 @@ def build_windows_native_dlls(
             if sys.platform == "win32":
                 _verify_symbols_via_ctypes(dll_path, spec)
 
-            dll_sha = sha256_file(dll_path)
+            dll_sha = hashlib.sha256(dll_bytes).hexdigest()
             kernel_records.append(
                 {
                     "name": spec.name,
@@ -901,7 +1200,7 @@ def build_windows_native_dlls(
     manifest_bytes = (
         json.dumps(manifest, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
     ).encode("utf-8")
-    manifest_path.write_bytes(manifest_bytes)
+    _atomic_write_bytes(manifest_path, manifest_bytes, "manifest")
     manifest["manifest_relpath"] = MANIFEST_RELPATH
     manifest["manifest_sha256"] = hashlib.sha256(manifest_bytes).hexdigest()
     return manifest
@@ -909,25 +1208,36 @@ def build_windows_native_dlls(
 
 def _validate_manifest_payload(
     manifest_obj: Any,
-    root_dir: Path,
+    dll_snapshots: Dict[str, Tuple[int, str]],
     *,
     repo_root: Optional[Path] = None,
 ) -> Dict[str, Dict[str, Any]]:
     if not isinstance(manifest_obj, dict):
         raise NativeDllBuildError("NATIVE_DLL_MANIFEST.json root must be a JSON object")
+    unknown_top = sorted(set(manifest_obj.keys()) - _MANIFEST_TOP_KEYS)
+    if unknown_top:
+        raise NativeDllBuildError(
+            f"Unexpected key(s) in NATIVE_DLL_MANIFEST.json: {unknown_top}"
+        )
     if manifest_obj.get("schema") != MANIFEST_SCHEMA:
         raise NativeDllBuildError(
             f"Unsupported manifest schema: {manifest_obj.get('schema')!r}"
         )
     if manifest_obj.get("target_os") != "windows" or manifest_obj.get("target_arch") != "x86_64":
         raise NativeDllBuildError("Manifest target must be windows/x86_64")
-    if str(manifest_obj.get("pe_machine", "")).lower() != f"0x{PE_MACHINE_AMD64:04x}":
+    pe_machine = manifest_obj.get("pe_machine")
+    if not isinstance(pe_machine, str) or pe_machine != f"0x{PE_MACHINE_AMD64:04x}":
         raise NativeDllBuildError(
             f"Manifest pe_machine must be 0x{PE_MACHINE_AMD64:04x}"
         )
     tc = manifest_obj.get("toolchain")
-    if tc not in _WINDOWS_EXACT_TOOLCHAINS:
+    if not isinstance(tc, str) or tc not in _WINDOWS_EXACT_TOOLCHAINS:
         raise NativeDllBuildError(f"Unsupported manifest toolchain: {tc!r}")
+    built_utc = manifest_obj.get("built_utc")
+    if built_utc is not None and (
+        not isinstance(built_utc, str) or not _UTC_ISO_RE.fullmatch(built_utc)
+    ):
+        raise NativeDllBuildError("Invalid built_utc format in manifest")
 
     entries = manifest_obj.get("kernels")
     if not isinstance(entries, list) or len(entries) != len(NATIVE_KERNELS):
@@ -944,16 +1254,25 @@ def _validate_manifest_payload(
             raise NativeDllBuildError(f"Unknown kernel name in manifest: {name!r}")
         if name in by_name:
             raise NativeDllBuildError(f"Duplicate kernel entry in manifest: {name!r}")
+        unknown_k = sorted(set(entry.keys()) - _MANIFEST_KERNEL_KEYS)
+        if unknown_k:
+            raise NativeDllBuildError(
+                f"Unexpected key(s) in manifest entry for {name}: {unknown_k}"
+            )
         spec = _KERNEL_BY_NAME[name]
 
         bundle_rel = entry.get("bundle_rel")
-        _validate_safe_relpath(str(bundle_rel), f"manifest.bundle_rel:{name}")
+        if not isinstance(bundle_rel, str):
+            raise NativeDllBuildError(f"Invalid bundle_rel type in manifest for {name}")
+        _validate_safe_relpath(bundle_rel, f"manifest.bundle_rel:{name}")
         if bundle_rel != spec.bundle_relpath:
             raise NativeDllBuildError(
                 f"Unexpected bundle_rel {bundle_rel!r} for {name} (expected {spec.bundle_relpath!r})"
             )
         source_rel = entry.get("source_rel")
-        _validate_safe_relpath(str(source_rel), f"manifest.source_rel:{name}")
+        if not isinstance(source_rel, str):
+            raise NativeDllBuildError(f"Invalid source_rel type in manifest for {name}")
+        _validate_safe_relpath(source_rel, f"manifest.source_rel:{name}")
         if source_rel != spec.source_rel:
             raise NativeDllBuildError(
                 f"Unexpected source_rel {source_rel!r} for {name} (expected {spec.source_rel!r})"
@@ -962,9 +1281,10 @@ def _validate_manifest_payload(
             raise NativeDllBuildError(f"Unexpected dll_filename for {name}")
         if entry.get("env_var") != spec.env_var:
             raise NativeDllBuildError(f"Unexpected env_var for {name}")
-        if str(entry.get("pe_machine", "")).lower() != f"0x{PE_MACHINE_AMD64:04x}":
+        k_machine = entry.get("pe_machine")
+        if not isinstance(k_machine, str) or k_machine != f"0x{PE_MACHINE_AMD64:04x}":
             raise NativeDllBuildError(
-                f"Unexpected pe_machine for {name}: {entry.get('pe_machine')!r}"
+                f"Unexpected pe_machine for {name}: {k_machine!r}"
             )
 
         sha_val = entry.get("sha256")
@@ -984,14 +1304,12 @@ def _validate_manifest_payload(
         if isinstance(size_val, bool) or not isinstance(size_val, int) or size_val <= 0:
             raise NativeDllBuildError(f"Invalid bytes count in manifest for {name}")
 
-        dll_path = _join_contained_path(root_dir, spec.bundle_relpath, f"dll:{name}")
-        _validate_regular_file(dll_path, f"dll:{name}")
-        if dll_path.stat().st_size != size_val:
+        actual_size, actual_sha = dll_snapshots[name]
+        if actual_size != size_val:
             raise NativeDllBuildError(
                 f"Byte size mismatch for {spec.bundle_relpath}: "
-                f"manifest={size_val}, actual={dll_path.stat().st_size}"
+                f"manifest={size_val}, actual={actual_size}"
             )
-        actual_sha = sha256_file(dll_path)
         if actual_sha != sha_val:
             raise NativeDllBuildError(
                 f"SHA-256 mismatch for {spec.bundle_relpath}: manifest={sha_val}, actual={actual_sha}"
@@ -1001,8 +1319,20 @@ def _validate_manifest_payload(
         if req_syms != list(spec.exported_symbols):
             raise NativeDllBuildError(f"Manifest exported_symbols_required mismatch for {name}")
         ver_syms = entry.get("exported_symbols_verified")
-        if ver_syms is not None and ver_syms != sorted(spec.exported_symbols):
+        if ver_syms != sorted(spec.exported_symbols):
             raise NativeDllBuildError(f"Manifest exported_symbols_verified mismatch for {name}")
+        extra_ex = entry.get("extra_exports")
+        if extra_ex is not None:
+            if not isinstance(extra_ex, list) or not all(
+                isinstance(sym, str) and _SAFE_EXPORT_TOKEN_RE.fullmatch(sym) for sym in extra_ex
+            ):
+                raise NativeDllBuildError(f"Invalid extra_exports in manifest for {name}")
+        flags = entry.get("compiler_flags")
+        if flags is not None:
+            if not isinstance(flags, list):
+                raise NativeDllBuildError(f"Invalid compiler_flags in manifest for {name}")
+            for tok in flags:
+                _validate_public_compiler_flag(tok, name)
         by_name[name] = entry
 
     return by_name
@@ -1016,7 +1346,7 @@ def verify_windows_native_dir(
     require_manifest: bool = True,
     verify_source_sha: bool = True,
 ) -> Dict[str, Any]:
-    """Verify prebuilt Windows x64 DLLs (symlinks, PE arch, ABI exports, and SHA-256 manifest)."""
+    """Verify prebuilt Windows x64 DLLs (symlinks, PE arch, static imports, ABI exports, and SHA-256 manifest)."""
     raw_dir = _normalize_path_input(target_dir, "verify_dir")
     _assert_no_reparse_in_chain(raw_dir, "verify_dir")
     if not raw_dir.exists() or not raw_dir.is_dir():
@@ -1033,46 +1363,63 @@ def verify_windows_native_dir(
     else:
         m_path = _join_contained_path(root_dir, MANIFEST_RELPATH, "manifest")
 
-    manifest_entries: Optional[Dict[str, Dict[str, Any]]] = None
+    manifest_obj: Optional[Any] = None
     manifest_sha: Optional[str] = None
-    manifest_toolchain: Optional[str] = None
     if m_path.exists() or _is_symlink_or_reparse(m_path):
-        _validate_regular_file(m_path, "manifest")
-        if m_path.stat().st_size > _MAX_MANIFEST_BYTES:
-            raise NativeDllBuildError("NATIVE_DLL_MANIFEST.json exceeds safety size limit")
-        raw_bytes = m_path.read_bytes()
+        raw_bytes = _read_regular_file_bytes(
+            m_path, "manifest", max_bytes=_MAX_MANIFEST_BYTES
+        )
         manifest_sha = hashlib.sha256(raw_bytes).hexdigest()
         try:
-            manifest_obj = json.loads(raw_bytes.decode("utf-8"))
+            manifest_obj = _strict_json_loads(raw_bytes.decode("utf-8"))
+        except NativeDllBuildError:
+            raise
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise NativeDllBuildError(f"Invalid JSON in NATIVE_DLL_MANIFEST.json: {exc}") from exc
+    elif require_manifest or manifest_path is not None:
+        missing_label = m_path.name if manifest_path is not None else MANIFEST_RELPATH
+        raise NativeDllBuildError(f"Missing required manifest: {missing_label}")
+
+    # Single-pass read per DLL eliminates TOCTOU between SHA-256 verification and PE parsing.
+    dll_snapshots: Dict[str, Tuple[int, str]] = {}
+    parsed_pe: Dict[str, Tuple[int, Tuple[str, ...], Tuple[str, ...]]] = {}
+    dll_paths: Dict[str, Path] = {}
+    for spec in NATIVE_KERNELS:
+        dll_path = _join_contained_path(root_dir, spec.bundle_relpath, f"dll:{spec.name}")
+        dll_bytes = _read_regular_file_bytes(
+            dll_path, f"dll:{spec.name}", max_bytes=_MAX_PE_BYTES
+        )
+        dll_paths[spec.name] = dll_path
+        dll_snapshots[spec.name] = (len(dll_bytes), hashlib.sha256(dll_bytes).hexdigest())
+        parsed_pe[spec.name] = _parse_pe_image(dll_bytes, spec.bundle_relpath)
+
+    manifest_entries: Optional[Dict[str, Dict[str, Any]]] = None
+    manifest_toolchain: Optional[str] = None
+    if manifest_obj is not None:
         manifest_entries = _validate_manifest_payload(
             manifest_obj,
-            root_dir,
+            dll_snapshots,
             repo_root=src_repo,
         )
         manifest_toolchain = str(manifest_obj["toolchain"])
-    elif require_manifest:
-        raise NativeDllBuildError(f"Missing required manifest: {MANIFEST_RELPATH}")
 
     verified_kernels: List[Dict[str, Any]] = []
     for spec in NATIVE_KERNELS:
-        dll_path = _join_contained_path(root_dir, spec.bundle_relpath, f"dll:{spec.name}")
-        _validate_regular_file(dll_path, f"dll:{spec.name}")
-        machine, actual_exports = read_pe_exports(dll_path)
+        machine, actual_exports, imports = parsed_pe[spec.name]
         if machine != PE_MACHINE_AMD64:
             raise NativeDllBuildError(
                 f"Unexpected PE machine 0x{machine:04x} for {spec.bundle_relpath} "
                 f"(expected x64 0x{PE_MACHINE_AMD64:04x})"
             )
+        _check_static_runtime_imports(imports, spec.bundle_relpath)
         missing = sorted(set(spec.exported_symbols) - set(actual_exports))
         if missing:
             raise NativeDllBuildError(
                 f"DLL {spec.bundle_relpath} missing required C ABI symbols: {missing}"
             )
         if sys.platform == "win32":
-            _verify_symbols_via_ctypes(dll_path, spec)
-        dll_sha = sha256_file(dll_path)
+            _verify_symbols_via_ctypes(dll_paths[spec.name], spec)
+        dll_size, dll_sha = dll_snapshots[spec.name]
         if manifest_entries is not None and manifest_entries[spec.name]["sha256"] != dll_sha:
             raise NativeDllBuildError(f"Manifest SHA-256 mismatch for {spec.bundle_relpath}")
         verified_kernels.append(
@@ -1080,7 +1427,7 @@ def verify_windows_native_dir(
                 "name": spec.name,
                 "bundle_rel": spec.bundle_relpath,
                 "dll_filename": spec.dll_filename,
-                "bytes": int(dll_path.stat().st_size),
+                "bytes": int(dll_size),
                 "sha256": dll_sha,
                 "pe_machine": f"0x{machine:04x}",
                 "exported_symbols_verified": sorted(
@@ -1142,6 +1489,8 @@ def verify_host_native_build(
                 out_rel = f"{spec.bundle_rel_dir}/{out_name}"
                 out_path = _join_contained_path(work_dir, out_rel, f"host_output:{spec.name}")
                 out_path.parent.mkdir(parents=True, exist_ok=True)
+                _assert_no_reparse_in_chain(out_path.parent, f"host_output_dir:{spec.name}")
+                _reject_existing_non_regular(out_path, f"host_output:{spec.name}")
                 cmd = build_compiler_command(
                     spec,
                     toolchain=tc_name,
@@ -1164,12 +1513,16 @@ def verify_host_native_build(
                     )
                 _validate_regular_file(out_path, f"host_lib:{spec.name}")
                 if is_win:
-                    machine, exports = read_pe_exports(out_path)
+                    dll_bytes = _read_regular_file_bytes(
+                        out_path, f"host_lib:{spec.name}", max_bytes=_MAX_PE_BYTES
+                    )
+                    machine, exports, imports = _parse_pe_image(dll_bytes, out_name)
                     if machine != PE_MACHINE_AMD64:
                         raise NativeDllBuildError(f"Unexpected PE machine 0x{machine:04x}")
+                    _check_static_runtime_imports(imports, out_name)
                 else:
                     exports = _read_posix_exports(out_path, is_darwin=is_darwin)
-                if exports:
+                if exports is not None:
                     missing = sorted(set(spec.exported_symbols) - set(exports))
                     if missing:
                         raise NativeDllBuildError(
@@ -1257,8 +1610,8 @@ def _parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--arch",
-        default="x86_64",
-        help="Target architecture (x86_64 for Windows DLLs; native/arm64/x86_64 for --host-verify).",
+        default=None,
+        help="Target architecture (defaults to x86_64 for Windows DLLs; native for --host-verify).",
     )
     parser.add_argument(
         "--manifest",
@@ -1294,7 +1647,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = _parse_args(argv)
     try:
         if args.plan:
-            result = generate_build_plan(repo_root=args.repo_root, arch=args.arch)
+            result = generate_build_plan(
+                repo_root=args.repo_root,
+                arch="x86_64" if args.arch is None else args.arch,
+            )
         elif args.build:
             if args.out_dir is None:
                 raise NativeDllBuildError("--build requires --out-dir")
@@ -1302,7 +1658,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 args.out_dir,
                 repo_root=args.repo_root,
                 toolchain=args.toolchain,
-                arch=args.arch,
+                arch="x86_64" if args.arch is None else args.arch,
                 strict_warnings=bool(args.strict_warnings),
             )
         elif args.verify_dir is not None:
@@ -1314,7 +1670,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 verify_source_sha=not bool(args.skip_source_sha),
             )
         else:
-            host_arch = "native" if args.arch == "x86_64" else args.arch
+            host_arch = "native" if args.arch is None else args.arch
             result = verify_host_native_build(
                 repo_root=args.repo_root,
                 out_dir=args.out_dir,
