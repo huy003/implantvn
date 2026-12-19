@@ -644,3 +644,163 @@ def test_edited_ui_files_parse_py39_and_no_bare_pythonqt_calls(rel_path: str) ->
     assert re.search(r"self\.opening_side\.currentIndex\(\)", src) is None
     assert re.search(r"self\.insertion_mode\.currentIndex\(\)", src) is None
     assert re.search(r"self\.handles_check\.checked\(\)", src) is None
+
+
+# ---------------------------------------------------------------------------
+# Adversarial pre-audit regressions (PythonQt, re-entrancy, closing, sanitization)
+# ---------------------------------------------------------------------------
+def test_adversarial_busy_indicator_qcursor_destroyed_widgets_and_closing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from ImplantVNLib.ui import main_shell as ms
+
+    cursor_args: List[Any] = []
+    proc_calls: List[Any] = []
+    export_calls: List[str] = []
+
+    class _FakeCursor:
+        def __init__(self, shape: Any) -> None:
+            self.shape = shape
+
+    class _FakeApp:
+        @staticmethod
+        def setOverrideCursor(cur: Any) -> None:
+            cursor_args.append(cur)
+
+        @staticmethod
+        def restoreOverrideCursor() -> None:
+            cursor_args.append("RESTORE")
+
+        @staticmethod
+        def processEvents(*args: Any) -> None:
+            proc_calls.append(args)
+            if args:
+                raise ValueError("enum coercion failed in PythonQt")
+
+    fake_qt = NS(
+        QApplication=_FakeApp,
+        QCursor=_FakeCursor,
+        Qt=NS(WaitCursor=3),
+        QEventLoop=NS(ExcludeUserInputEvents=1),
+    )
+    monkeypatch.setattr(ms, "qt", fake_qt)
+
+    class _DestroyedWidget(_FakeWidget):
+        def repaint(self) -> None:
+            raise ValueError("Trying to call repaint on a destroyed QLabel")
+
+        def setVisible(self, _flag: bool) -> None:
+            raise ValueError("Trying to call setVisible on a destroyed QProgressBar")
+
+    shell = object.__new__(ms.ImplantVNShellView)
+    shell._loading = False
+    shell._closing = False
+    shell._busy_cursor_active = False
+    shell._status_label = _FakeWidget()
+    shell._busy_progress = _DestroyedWidget()
+    shell.chairside = NS(
+        message=_DestroyedWidget(),
+        inline_status=_DestroyedWidget(),
+        show_message=lambda _t: None,
+    )
+    shell.pdf_output_dir = tmp_path
+    shell.session = NS(
+        layers=NS(mode="clinician"),
+        gate=NS(is_intake_blocked=False),
+        demo_mode=True,
+        is_real_case=lambda: True,
+        is_clinic_case=lambda: False,
+        export_draft_report=lambda d: (export_calls.append("draft") or (d / "draft.pdf")),
+    )
+
+    out = shell._on_export_pdf()
+    assert out == tmp_path / "draft.pdf"
+    assert isinstance(cursor_args[0], _FakeCursor) and cursor_args[0].shape == 3
+    assert cursor_args[-1] == "RESTORE"
+    assert shell._loading is False
+    assert shell._busy_cursor_active is False
+    assert len(proc_calls) == 2 and proc_calls[0] == (1,) and proc_calls[1] == ()
+
+    # Destroyed primary _status_label aborts export cleanly & resets _loading/cursor
+    export_calls.clear()
+    shell._status_label = _DestroyedWidget()
+    assert shell._on_export_pdf() is None
+    assert export_calls == []
+    assert shell._loading is False
+    assert shell._busy_cursor_active is False
+    shell._status_label = _FakeWidget()
+
+    # Re-entrancy guard when _loading is True
+    export_calls.clear()
+    shell._loading = True
+    assert shell._on_export_pdf() is None
+    assert export_calls == []
+
+    # Abort export cleanly if window closes during processEvents
+    shell._loading = False
+
+    def _close_on_process(*_args: Any) -> None:
+        shell._closing = True
+
+    monkeypatch.setattr(_FakeApp, "processEvents", staticmethod(_close_on_process))
+    assert shell._on_export_pdf() is None
+    assert export_calls == []
+    assert shell._loading is False
+    assert shell._busy_cursor_active is False
+
+
+def test_adversarial_sanitization_guard_overwrite_and_mpr_noncallable() -> None:
+    from ivn.guide_pipeline import GuidePipelineError
+    from ImplantVNLib.logic.workflow_gate import WorkflowGateError
+    from ImplantVNLib.ui import guide_export_panel as gep
+    from ImplantVNLib.ui import implant_edit as ie_mod
+    from ImplantVNLib.ui import main_shell as ms
+    from scripts.doctor_qa_e2e import PhiF06UiAuditor
+
+    # Windows backslash config paths sanitized cleanly without leaving stray 'config\\'
+    win_msg = ms._sanitize_catalog_path_note(
+        "Thiếu config\\real_case_unlock.local.json và config\\catalogs\\catalog_registry.local.json"
+    )
+    assert "config\\" not in win_msg
+    assert "real_case_unlock.local.json" not in win_msg
+    assert "catalog_registry.local.json" not in win_msg
+
+    # Audit log sanitizes host paths / config keys / HU leaks in actor and freeform note
+    ev_line = ms._format_audit_log_entry_vi(
+        {
+            "t": "2026-12-19",
+            "artifact": "guide",
+            "from": "draft_ai",
+            "to": "rejected",
+            "by": "C:\\Users\\Clinic\\doctor",
+            "note": "Thiếu config\\real_price_list.local.json và T17 prosthetic.cement_spacer_mm (mm)",
+        }
+    )
+    assert "real_price_list.local.json" not in ev_line
+    assert "prosthetic.cement_spacer_mm" not in ev_line
+    assert "C:\\Users\\Clinic" not in ev_line
+    auditor = PhiF06UiAuditor()
+    assert auditor.scan_string(ev_line, widget_name="audit.sanitized") == ev_line
+    assert auditor.summary()["passed"] is True
+
+    # Double-BLOCKED IOS message is normalized once
+    pre_blocked = "BLOCKED: Không có đỉnh IOS quanh khe"
+    res = gep._format_step7_blocked_status(pre_blocked)
+    assert res.startswith("BLOCKED · Cần ghép IOS–CBCT ở Bước 4 (Không có đỉnh IOS quanh khe)")
+    assert "BLOCKED:" not in res
+    assert gep._format_step7_blocked_status(res) == res
+
+    # ImplantEditPanel._guard preserves GuidePipelineError/WorkflowGateError message across refresh()
+    edit = object.__new__(ie_mod.ImplantEditPanel)
+    edit._syncing = False
+    edit.editor = object()
+    edit.session = NS(layers=NS(mode="clinician"))
+    edit.info_label = _FakeWidget()
+    edit.refresh = lambda: edit._set_info("Bước 7 mở bình thường")
+    edit._guard(lambda: (_ for _ in ()).throw(GuidePipelineError("Không có đỉnh IOS quanh khe")))
+    assert "BLOCKED · Cần ghép IOS–CBCT ở Bước 4" in edit.info_label.text
+    edit._guard(lambda: (_ for _ in ()).throw(WorkflowGateError("Cần ca mẫu")))
+    assert edit.info_label.text == "BLOCKED: Cần ca mẫu"
+
+    # Non-callable GetDisplayNode safely ignored
+    ie_mod.tune_mpr_interaction_ring(NS(transform_node=NS(GetDisplayNode="not_callable")), show_slice_ring=False)

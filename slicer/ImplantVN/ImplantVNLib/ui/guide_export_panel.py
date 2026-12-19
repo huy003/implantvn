@@ -165,8 +165,17 @@ def _is_ios_registration_error(message: Any) -> bool:
 
 def _format_step7_blocked_status(exc: Any) -> str:
     raw = str(exc or "").strip()
+    if raw.startswith("BLOCKED · Cần ghép IOS–CBCT ở Bước 4"):
+        return _sanitize_status(raw)
     if _is_ios_registration_error(raw):
-        return _sanitize_status(f"BLOCKED · Cần ghép IOS–CBCT ở Bước 4 ({raw})")
+        detail = raw
+        if detail.startswith("BLOCKED"):
+            for sep in (":", "·", "—", "-"):
+                idx = detail.find(sep)
+                if 7 <= idx <= 10:
+                    detail = detail[idx + 1:].strip()
+                    break
+        return _sanitize_status(f"BLOCKED · Cần ghép IOS–CBCT ở Bước 4 ({detail})")
     if raw.startswith("BLOCKED"):
         return _sanitize_status(raw)
     return _sanitize_status(f"BLOCKED · {raw}")

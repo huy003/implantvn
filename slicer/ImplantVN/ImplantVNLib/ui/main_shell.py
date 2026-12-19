@@ -525,10 +525,15 @@ def _sanitize_catalog_path_note(text: str) -> str:
     )
     for raw_path, clean_vi in (
         ("config/catalogs/catalog_registry.local.json", "danh bạ catalog hãng tại máy"),
+        ("config\\catalogs\\catalog_registry.local.json", "danh bạ catalog hãng tại máy"),
         ("catalog_registry.local.json", "danh bạ catalog hãng tại máy"),
+        ("config/catalogs/real_catalog.local.json", "file cấu hình catalog hãng tại máy"),
+        ("config\\catalogs\\real_catalog.local.json", "file cấu hình catalog hãng tại máy"),
         ("config/real_case_unlock.local.json", "bộ ngưỡng lâm sàng đã duyệt tại máy"),
+        ("config\\real_case_unlock.local.json", "bộ ngưỡng lâm sàng đã duyệt tại máy"),
         ("real_case_unlock.local.json", "bộ ngưỡng lâm sàng đã duyệt tại máy"),
         ("config/real_price_list.local.json", "bảng giá tại máy"),
+        ("config\\real_price_list.local.json", "bảng giá tại máy"),
         ("real_price_list.local.json", "bảng giá tại máy"),
         ("real_catalog.local.json", "cấu hình catalog hãng tại máy"),
     ):
@@ -590,9 +595,13 @@ def _format_audit_log_entry_vi(ev: Any) -> str:
     src_vi = _AUDIT_LOG_STATE_VI.get(src_raw, src_raw)
     dst_vi = _AUDIT_LOG_STATE_VI.get(dst_raw, dst_raw)
     actor_raw = str(ev.get("by", "") or "")
-    actor_vi = "Hệ thống" if actor_raw == "system" else (actor_raw or "Chưa rõ")
+    actor_vi = "Hệ thống" if actor_raw == "system" else (
+        _sanitize_ui_status_text(_sanitize_catalog_path_note(actor_raw)) if actor_raw else "Chưa rõ"
+    )
     note_raw = str(ev.get("note", "") or "")
     note_vi = _AUDIT_NOTE_VI.get(note_raw, note_raw)
+    if note_vi and note_raw not in _AUDIT_NOTE_VI:
+        note_vi = _sanitize_ui_status_text(_sanitize_catalog_path_note(note_vi))
     parts = [p for p in (ts, art_vi, f"{src_vi} → {dst_vi}", f"Người thực hiện: {actor_vi}") if p]
     if note_vi:
         parts.append(note_vi)
@@ -2310,7 +2319,8 @@ class ImplantVNShellView:
         self.refresh()
         if loaded and scene is not None and getattr(scene, "volume_node", None) is not None and self._scene_sync is not None:
             self._flush_ui_events()
-            fit_views(scene.volume_node, _visible_fit_meshes(scene))
+            if not self._closing:
+                fit_views(scene.volume_node, _visible_fit_meshes(scene))
         if loaded and self.chairside is not None:
             if callable(getattr(self.chairside, "reset_scroll", None)):
                 self.chairside.reset_scroll()
@@ -2318,9 +2328,14 @@ class ImplantVNShellView:
             self.chairside.prepare_masks()
 
     def _set_busy_indicator(self, active: bool, message: Optional[str] = None) -> None:
+        if active and getattr(self, "_closing", False):
+            return
         bar = getattr(self, "_busy_progress", None)
         if bar is not None and callable(getattr(bar, "setVisible", None)):
-            bar.setVisible(bool(active))
+            try:
+                bar.setVisible(bool(active))
+            except (RuntimeError, ValueError):
+                pass
         if active and message:
             self._set_status(message)
         app = getattr(qt, "QApplication", None) if qt is not None else None
@@ -2329,10 +2344,17 @@ class ImplantVNShellView:
             wait_cursor = getattr(qt_ns, "WaitCursor", None)
             set_cursor = getattr(app, "setOverrideCursor", None)
             if not getattr(self, "_busy_cursor_active", False) and wait_cursor is not None and callable(set_cursor):
+                cursor_arg = wait_cursor
+                qcursor_cls = getattr(qt, "QCursor", None)
+                if callable(qcursor_cls):
+                    try:
+                        cursor_arg = qcursor_cls(wait_cursor)
+                    except (RuntimeError, TypeError, ValueError):
+                        cursor_arg = wait_cursor
                 try:
-                    set_cursor(wait_cursor)
+                    set_cursor(cursor_arg)
                     self._busy_cursor_active = True
-                except (RuntimeError, TypeError, AttributeError):
+                except (RuntimeError, TypeError, ValueError, AttributeError):
                     pass
             self._flush_ui_events()
         else:
@@ -2340,21 +2362,26 @@ class ImplantVNShellView:
             if getattr(self, "_busy_cursor_active", False) and callable(restore_cursor):
                 try:
                     restore_cursor()
-                except (RuntimeError, TypeError, AttributeError):
+                except (RuntimeError, TypeError, ValueError, AttributeError):
                     pass
                 self._busy_cursor_active = False
 
     def _flush_ui_events(self) -> None:
+        status_label = getattr(self, "_status_label", None)
+        if status_label is not None and callable(getattr(status_label, "repaint", None)):
+            status_label.repaint()
         chair = getattr(self, "chairside", None)
-        targets = (
-            getattr(self, "_status_label", None),
+        aux_targets = (
             getattr(self, "_busy_progress", None),
             getattr(chair, "message", None) if chair is not None else None,
             getattr(chair, "inline_status", None) if chair is not None else None,
         )
-        for widget in targets:
+        for widget in aux_targets:
             if widget is not None and callable(getattr(widget, "repaint", None)):
-                widget.repaint()
+                try:
+                    widget.repaint()
+                except (RuntimeError, ValueError):
+                    pass
         app = getattr(qt, "QApplication", None) if qt is not None else None
         proc = getattr(app, "processEvents", None) if app is not None else None
         if callable(proc):
@@ -2364,7 +2391,7 @@ class ImplantVNShellView:
                 try:
                     proc(flags)
                     return
-                except TypeError:
+                except (TypeError, ValueError):
                     pass
             proc()
 
@@ -2408,7 +2435,8 @@ class ImplantVNShellView:
 
             try:
                 self._flush_ui_events()
-                fit_views(scene.volume_node, _visible_fit_meshes(scene))
+                if not self._closing:
+                    fit_views(scene.volume_node, _visible_fit_meshes(scene))
             except ImportError as exc:
                 _LOGGER.debug("ImplantVNShellView._on_load_demo: fit_views skipped (%s)", type(exc).__name__)
         if loaded and self.chairside is not None:
@@ -2454,6 +2482,8 @@ class ImplantVNShellView:
         return True
 
     def _on_export_pdf(self) -> Optional[Path]:
+        if getattr(self, "_loading", False) or getattr(self, "_closing", False):
+            return None
         if (
             self.session.layers.mode != "clinician"
             or getattr(self.session.gate, "is_intake_blocked", None) is not False
@@ -2462,8 +2492,11 @@ class ImplantVNShellView:
             return None
         is_draft_pdf = bool(self.session.demo_mode and self.session.is_real_case() and not self.session.is_clinic_case())
         busy_msg = "Đang xử lý xuất PDF nháp…" if is_draft_pdf else "Đang xử lý xuất báo cáo PDF…"
-        self._set_busy_indicator(True, busy_msg)
+        self._loading = True
         try:
+            self._set_busy_indicator(True, busy_msg)
+            if getattr(self, "_closing", False):
+                return None
             if is_draft_pdf:
                 out = self.session.export_draft_report(self.pdf_output_dir)
                 self._set_status(f"Đã xuất PDF Nháp (Trải nghiệm): {Path(out).name}")
@@ -2487,6 +2520,7 @@ class ImplantVNShellView:
             self._set_status(self._export_blocked_text(exc))
             return None
         finally:
+            self._loading = False
             self._set_busy_indicator(False)
 
     def _on_export_xnav(self) -> None:

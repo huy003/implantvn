@@ -88,9 +88,10 @@ def tune_mpr_interaction_ring(scene: Any, *, show_slice_ring: bool = False) -> N
     from ``set_mpr_projection_visible``.
     """
     tf = getattr(scene, "transform_node", None)
-    if tf is None or not hasattr(tf, "GetDisplayNode"):
+    get_disp = getattr(tf, "GetDisplayNode", None) if tf is not None else None
+    if not callable(get_disp):
         return
-    disp = tf.GetDisplayNode()
+    disp = get_disp()
     if disp is None:
         return
     if hasattr(disp, "SetEditorSliceIntersectionVisibility") and callable(
@@ -688,14 +689,21 @@ class ImplantEditPanel:
     def _guard(self, fn: Callable[[], None]) -> None:
         if self._syncing or self.editor is None or self.session.layers.mode != "clinician":
             return
+        blocked_msg: Optional[str] = None
         try:
             fn()
-        except (PlacementEditError, GuidePipelineError, WorkflowGateError) as exc:
+        except PlacementEditError as exc:
             self._set_info(self._format_blocked_status(exc))
+        except (GuidePipelineError, WorkflowGateError) as exc:
+            blocked_msg = self._format_blocked_status(exc)
+            self._set_info(blocked_msg)
         try:
             self.refresh()
         except (GuidePipelineError, WorkflowGateError) as exc:
             self._set_info(self._format_blocked_status(exc))
+        else:
+            if blocked_msg is not None:
+                self._set_info(blocked_msg)
 
     def _on_platform(self) -> None:
         self._guard(lambda: self.editor.set_platform([s.value for s in self.platform_spins]))
