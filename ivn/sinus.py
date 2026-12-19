@@ -555,11 +555,21 @@ def _audit_connected_air_fov(
     base_fov = audit_sinus_fov(LabelMap(air_mask, aff))
     if base_fov.truncated:
         return base_fov
-    bounds_init = (
-        initial_bounds_kji if initial_bounds_kji is not None else _tight_mask_bounds_kji(air_mask)
-    )
-    if bounds_init is None:
+    tight_bounds = _tight_mask_bounds_kji(air_mask)
+    if tight_bounds is None:
         return base_fov
+    if initial_bounds_kji is None:
+        bounds_init = tight_bounds
+    else:
+        # Union caller-provided bounds with actual air_mask extent so no air seed is ever skipped.
+        bounds_init = (
+            (min(int(initial_bounds_kji[0][0]), tight_bounds[0][0]),
+             max(int(initial_bounds_kji[0][1]), tight_bounds[0][1])),
+            (min(int(initial_bounds_kji[1][0]), tight_bounds[1][0]),
+             max(int(initial_bounds_kji[1][1]), tight_bounds[1][1])),
+            (min(int(initial_bounds_kji[2][0]), tight_bounds[2][0]),
+             max(int(initial_bounds_kji[2][1]), tight_bounds[2][1])),
+        )
     bounds = np.array(bounds_init, dtype=np.int64)
     crop0 = (
         slice(int(bounds[0, 0]), int(bounds[0, 1])),
@@ -723,25 +733,30 @@ def _audit_connected_air_fov(
             else None
         )
 
-        seed = np.zeros(tshape, dtype=bool)
+        init_seed: np.ndarray | None = None
         if init_box is not None:
             lok, hik, loj, hij, loi, hii = init_box
-            seed[lok:hik, loj:hij, loi:hii] |= air_mask[
+            init_seed = np.zeros(tshape, dtype=bool)
+            init_seed[lok:hik, loj:hij, loi:hii] = air_mask[
                 tk0 + lok : tk0 + hik,
                 tj0 + loj : tj0 + hij,
                 ti0 + loi : ti0 + hii,
             ]
+        face_seed: np.ndarray | None = None
         if faces_in:
+            face_seed = np.zeros(tshape, dtype=bool)
             for (axis_in, side_in), fmask_in in faces_in.items():
                 fsl_in = _TILE_FACE_SLICES[axis_in][side_in]
                 if fmask_in is None:
-                    seed[fsl_in] = True
+                    face_seed[fsl_in] = True
                 else:
-                    seed[fsl_in] |= fmask_in
+                    face_seed[fsl_in] |= fmask_in
 
-        if old_vis is not None:
-            seed &= ~old_vis
-            if not bool(seed.any()):
+        if init_seed is None and old_vis is not None:
+            if face_seed is None:
+                continue
+            face_seed &= ~old_vis
+            if not bool(face_seed.any()):
                 continue
 
         vol_tile = vol_data[tk0:tk1, tj0:tj1, ti0:ti1]
@@ -754,7 +769,18 @@ def _audit_connected_air_fov(
             allowed = vol_tile <= thr
         if bone_mask is not None:
             allowed &= ~bone_mask[tk0:tk1, tj0:tj1, ti0:ti1]
-        seed &= allowed
+        # Match SciPy binary_propagation(air_mask, mask=allowed): initial air_mask seeds
+        # stay True and continue 6-connected dilation even where overlapping bone_mask
+        # or exceeding air_threshold; incoming face seeds must still satisfy allowed.
+        if init_seed is not None:
+            allowed |= init_seed
+            seed = init_seed if face_seed is None else (init_seed | (face_seed & allowed))
+        else:
+            if face_seed is None:
+                continue
+            seed = face_seed & allowed
+        if old_vis is not None:
+            seed &= ~old_vis
         if not bool(seed.any()):
             continue
 

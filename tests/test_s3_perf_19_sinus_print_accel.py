@@ -117,19 +117,173 @@ def test_sinus_tile_bfs_snake_tunnel_across_tiles_and_float_nan() -> None:
     ref = _ref_connected_air_fov(data, aff, air, air_threshold=-400.0)
     assert got.touched_faces == ref == ("j_max",)
 
-    # Seed overlapping bone_mask / above-threshold must not propagate (matches binary_propagation).
+    # Seed overlapping bone_mask still acts as an active seed (matches SciPy binary_propagation).
     bone_block = np.zeros(shape, dtype=bool)
     bone_block[10:14, 10:14, 10:14] = True
-    got_blocked = sinus._audit_connected_air_fov(
+    got_seed_overlap = sinus._audit_connected_air_fov(
         data, aff, air, air_threshold=-400.0, bone_mask=bone_block,
     )
-    assert got_blocked.touched_faces == ()
+    ref_seed_overlap = _ref_connected_air_fov(
+        data, aff, air, air_threshold=-400.0, bone_mask=bone_block,
+    )
+    assert got_seed_overlap.touched_faces == ref_seed_overlap == ("j_max",)
+
+    # Non-seed bone voxel blocking the corridor MUST halt propagation.
+    bone_wall = np.zeros(shape, dtype=bool)
+    bone_wall[12, 12, 14] = True
+    got_blocked = sinus._audit_connected_air_fov(
+        data, aff, air, air_threshold=-400.0, bone_mask=bone_wall,
+    )
+    ref_blocked = _ref_connected_air_fov(
+        data, aff, air, air_threshold=-400.0, bone_mask=bone_wall,
+    )
+    assert got_blocked.touched_faces == ref_blocked == ()
 
     # Float NaN in a reached tile MUST fail closed with SinusError.
     fdata = data.astype(np.float32)
     fdata[119, 119, 45] = np.nan
     with pytest.raises(sinus.SinusError, match="non-finite"):
         sinus._audit_connected_air_fov(fdata, aff, air, air_threshold=-400.0)
+
+
+def test_sinus_fov_bone_overlap_seed_bridge() -> None:
+    """P1-1(a): air seed face overlapping bone_mask still bridges to corridor reaching i_min."""
+    shape = (32, 32, 96)
+    data = np.full(shape, 700, dtype=np.int16)
+    air = np.zeros(shape, dtype=bool)
+    bone = np.zeros(shape, dtype=bool)
+    # Seed sits across the i=64 tile boundary; its i=63 face overlaps bone_mask and is the only
+    # bridge into the air corridor running from i=62 straight to i_min (i=0).
+    air[14:18, 14:18, 63:67] = True
+    data[14:18, 14:18, 63:67] = -900
+    bone[14:18, 14:18, 63] = True
+    data[15, 15, 0:63] = -900
+    aff = np.diag([0.5, 0.5, 0.5, 1.0])
+
+    got = sinus._audit_connected_air_fov(data, aff, air, air_threshold=-400.0, bone_mask=bone)
+    ref = _ref_connected_air_fov(data, aff, air, air_threshold=-400.0, bone_mask=bone)
+    assert got.touched_faces == ref == ("i_min",)
+
+    # Stale/partial initial_bounds_kji omitting an air_mask voxel must still see all seeds.
+    air[16, 16, 20] = True
+    data[16:32, 16, 20] = -900
+    got_partial = sinus._audit_connected_air_fov(
+        data, aff, air, air_threshold=-400.0, bone_mask=bone,
+        initial_bounds_kji=((14, 18), (14, 18), (64, 67)),
+    )
+    ref_partial = _ref_connected_air_fov(data, aff, air, air_threshold=-400.0, bone_mask=bone)
+    assert got_partial.touched_faces == ref_partial == ("k_max", "i_min")
+
+
+def test_sinus_fov_above_threshold_seed_bridge() -> None:
+    """P1-1(b): air seed voxel at -200 HU (above air_threshold=-400) still bridges to i_min."""
+    shape = (32, 32, 80)
+    data = np.full(shape, 700, dtype=np.int16)
+    air = np.zeros(shape, dtype=bool)
+    air[14:18, 14:18, 62:66] = True
+    data[14:18, 14:18, 62:66] = -200  # above -400 threshold
+    data[15, 15, 0:62] = -900
+    aff = np.diag([0.5, 0.5, 0.5, 1.0])
+
+    got = sinus._audit_connected_air_fov(data, aff, air, air_threshold=-400.0)
+    ref = _ref_connected_air_fov(data, aff, air, air_threshold=-400.0)
+    assert got.touched_faces == ref == ("i_min",)
+
+
+def test_residual_bone_height_floor_bone_side_fov_truncated() -> None:
+    """P1-1(c): 1-voxel floor_bone_side mask overlapping partial-volume cortical floor detects k_max."""
+    shape = (40, 32, 32)
+    # Surrounding tissue sits strictly above the 300 HU partial-volume cortical floor seed
+    # so only the -900 HU sinus lumen reaching k_max connects through floor_bone_side.
+    data = np.full(shape, 400, dtype=np.int16)
+    bone = np.zeros(shape, dtype=bool)
+    floor_bone_side = np.zeros(shape, dtype=bool)
+
+    # Bulk bone slab k=8..19 at 1000 HU; cortical sinus floor slice k=20 at partial-volume 300 HU.
+    data[8:20, 8:24, 8:24] = 1000
+    data[20, 8:24, 8:24] = 300
+    bone[8:21, 8:24, 8:24] = True
+    # Sinus air above cortical floor reaches k_max FOV face.
+    data[21:40, 8:24, 8:24] = -900
+    # Documented 1-voxel floor_bone_side mask overlaps the cortical bone exit slice k=20.
+    floor_bone_side[20, 10:22, 10:22] = True
+
+    aff = np.diag([0.5, 0.5, 0.5, 1.0])
+    vol = Volume(data, aff, (0.5, 0.5, 0.5), "FLOOR-BONE-SIDE-FOV")
+    rbh = sinus.residual_bone_height(
+        LabelMap(bone, aff),
+        LabelMap(floor_bone_side, aff),
+        vol,
+        site_lps=(8.25, 8.25, 2.0),
+        axis_lps=(0.0, 0.0, 1.0),
+        error_budget_mm=0.5,
+    )
+    assert rbh.provenance["truncated_sinus"] is True
+    assert rbh.provenance["sinus_fov_faces"] == ("k_max",)
+    assert rbh.provenance["ray_has_certified_bone_cell"] is False
+    assert rbh.rbh_lower_bound_mm is None
+    assert rbh.provenance["rbh_status"] == sinus.RBH_STATUS_UNKNOWN
+    rm = rbh.provenance["sinus_readiness_metrics"]
+    assert rm["blocker_code"] == "SINUS_FOV_TRUNCATED"
+
+
+def test_sinus_tile_bfs_randomized_percolation_fuzz() -> None:
+    """P1-1(d): 60-case sparse percolation fuzz with bone overlapping the seed shell."""
+    rng = np.random.default_rng(20261220)
+    struct6 = ndimage.generate_binary_structure(3, 1)
+    aff = np.diag([0.4, 0.4, 0.4, 1.0])
+    diffs: list[tuple[int, tuple[str, ...], tuple[str, ...]]] = []
+
+    for case_idx in range(60):
+        # First 45 cases: fast 32^3 single-tile; last 15 cases: 70^3 multi-tile crossing 64 boundary.
+        if case_idx < 45:
+            shape = (32, 32, 32)
+            c0, c1 = 12, 18
+        else:
+            shape = (70, 70, 70)
+            c0, c1 = 61, 67  # straddles tile boundary at index 64 on all 3 axes
+
+        p_air = float(rng.uniform(0.18, 0.36))
+        p_bone = float(rng.uniform(0.08, 0.35))
+        data = np.where(rng.random(shape) < p_air, np.int16(-850), np.int16(650))
+        bone = rng.random(shape) < p_bone
+        air = np.zeros(shape, dtype=bool)
+        # Seed shell with a mix of normal air, above-threshold HU, and bone_mask overlap.
+        air[c0:c1, c0:c1, c0:c1] = rng.random((c1 - c0, c1 - c0, c1 - c0)) < 0.45
+        if not air.any():
+            air[c0 + 2, c0 + 2, c0 + 2] = True
+        # Force bone overlap & above-threshold intensity on part of the seed shell.
+        shell_ov = rng.random((c1 - c0, c1 - c0, c1 - c0)) < 0.5
+        bone[c0:c1, c0:c1, c0:c1] |= air[c0:c1, c0:c1, c0:c1] & shell_ov
+        hi_ov = rng.random((c1 - c0, c1 - c0, c1 - c0)) < 0.4
+        data[c0:c1, c0:c1, c0:c1] = np.where(
+            air[c0:c1, c0:c1, c0:c1] & hi_ov, np.int16(-150), data[c0:c1, c0:c1, c0:c1]
+        )
+
+        # Ensure bone_mask passed to _audit_connected_air_fov never triggers base_fov truncation.
+        if case_idx % 2 == 0:
+            got = sinus._audit_connected_air_fov(
+                data, aff, air, air_threshold=-400.0, bone_mask=bone,
+                initial_bounds_kji=((c0, c1), (c0, c1), (c0, c1)),
+            )
+            allowed = (data <= -400.0) & (~bone)
+        else:
+            got = sinus._audit_connected_air_fov(data, aff, air, air_threshold=-400.0)
+            allowed = data <= -400.0
+
+        conn = ndimage.binary_propagation(air, structure=struct6, mask=allowed)
+        ref_list: list[str] = []
+        for axis, name in enumerate(("k", "j", "i")):
+            view = np.moveaxis(conn, axis, 0)
+            if bool(view[0].any()):
+                ref_list.append(f"{name}_min")
+            if bool(view[-1].any()):
+                ref_list.append(f"{name}_max")
+        ref = tuple(ref_list)
+        if got.touched_faces != ref:
+            diffs.append((case_idx, got.touched_faces, ref))
+
+    assert diffs == [], f"tile BFS mismatch vs binary_propagation: {diffs}"
 
 
 def test_sinus_600_cubed_interior_memory_budget() -> None:
