@@ -65,6 +65,7 @@ __all__ = [
     "publish_mesh",
     "publish_closed_curve",
     "snap_margin_curve_geodesic",
+    "compute_crown_tibase",
     "morphology_mesh",
     "solve_draft_crown",
     "DEFAULT_PRINT_READINESS_PRESET",
@@ -268,6 +269,88 @@ def snap_margin_curve_geodesic(
     )
 
 
+def compute_crown_tibase(
+    crown_vertices: Any,
+    crown_faces: Any,
+    tibase_vertices: Any,
+    tibase_faces: Any,
+    *,
+    axis_lps: Any,
+    axis_origin_lps: Any,
+    cement_spacer_mm: Any,
+    screw_channel_enabled: bool,
+    screw_channel_diameter_mm: Any = None,
+    min_thickness_mm: Optional[float] = None,
+    chimney_reach: Optional[str] = None,
+    backend: Optional[str] = None,
+    frame: str = "CBCT_LPS",
+    tibase_diameter_mm: Optional[float] = None,
+    emergence_profile: Optional[EmergenceProfileSpec] = None,
+    tibase_preset_path: Path = DEFAULT_TIBASE_PRESET,
+) -> Tuple[CrownTiBaseResult, List[str]]:
+    """Hàm thuần không chạm ``self``/state: tính mão trên Ti-base và trả ``(result, messages)``."""
+    gap = _positive("Khe xi măng", cement_spacer_mm)
+    if axis_lps is None or axis_origin_lps is None:
+        raise ProstheticStepError("Chưa có trục abutment (đường 2 điểm); không tự suy trục")
+    if backend is not None and backend not in BACKENDS:
+        raise ProstheticStepError(f"backend phải thuộc {BACKENDS}")
+    if chimney_reach is not None and chimney_reach not in CHIMNEY_REACHES:
+        raise ProstheticStepError(f"ống khói phải thuộc {CHIMNEY_REACHES}")
+    axis_arr = np.asarray(axis_lps, dtype=np.float64).reshape(-1)
+    origin_arr = np.asarray(axis_origin_lps, dtype=np.float64).reshape(-1)
+    if (
+        axis_arr.shape != (3,)
+        or origin_arr.shape != (3,)
+        or not (np.all(np.isfinite(axis_arr)) and np.all(np.isfinite(origin_arr)))
+    ):
+        raise ProstheticStepError("trục: cần vectơ khác 0 và gốc 3D hữu hạn")
+    axis_norm = float(np.linalg.norm(axis_arr))
+    if axis_norm < 1e-9:
+        raise ProstheticStepError("trục: cần vectơ khác 0 và gốc 3D hữu hạn")
+    if abs(axis_norm - 1.0) > 1e-12:
+        axis_arr = axis_arr / axis_norm
+    cv, cf = mesh_arrays_to_lps(crown_vertices, crown_faces, frame=frame, name="mão ngoài")
+    tv, tf = mesh_arrays_to_lps(tibase_vertices, tibase_faces, frame=frame, name="Ti-base")
+    try:
+        params = load_crown_tibase_params(
+            Path(tibase_preset_path),
+            gap_mm=gap,
+            backend=backend,
+            chimney_reach=chimney_reach,
+            min_thickness_mm=min_thickness_mm,
+            screw_channel_enabled=bool(screw_channel_enabled),
+            tibase_diameter_mm=tibase_diameter_mm,
+            emergence_profile=emergence_profile,
+        )
+        spec = None
+        if params.screw_channel_enabled:
+            spec = default_screw_channel(
+                tv,
+                cv,
+                axis_arr,
+                origin_arr,
+                diameter_mm=screw_channel_diameter_mm,
+                extension_mm=params.chimney_extension_mm,
+            )
+        r = build_crown_on_tibase(
+            cv,
+            cf,
+            tv,
+            tf,
+            axis_lps=axis_arr,
+            axis_origin_lps=origin_arr,
+            params=params,
+            screw_channel=spec,
+        )
+    except CrownTiBaseError as exc:
+        raise ProstheticStepError(f"Tạo mão trên Ti-base thất bại: {exc}") from exc
+    messages = [
+        f"Mão trên Ti-base: {r.faces.shape[0]} mặt, thể tích {r.volume_mm3:.1f} mm³, backend {r.backend}/{r.iso_method}, "
+        f"{r.timings_s.get('total', 0.0):.1f} s — " + PROSTHETIC_LABELS_VI,
+    ] + [f"CẢNH BÁO: {w}" for w in r.warnings]
+    return r, messages
+
+
 @dataclass
 class ProstheticStepState:
     prep_vertices_lps: Optional[np.ndarray] = None
@@ -412,40 +495,30 @@ class ProstheticStepPresenter:
                            tibase_diameter_mm: Optional[float] = None,
                            emergence_profile: Optional[EmergenceProfileSpec] = None) -> CrownTiBaseResult:
         st = self.state
-        gap = _positive("Khe xi măng", cement_spacer_mm)
-        if st.axis_lps is None:
-            raise ProstheticStepError("Chưa có trục abutment (đường 2 điểm); không tự suy trục")
-        if backend is not None and backend not in BACKENDS:
-            raise ProstheticStepError(f"backend phải thuộc {BACKENDS}")
-        if chimney_reach is not None and chimney_reach not in CHIMNEY_REACHES:
-            raise ProstheticStepError(f"ống khói phải thuộc {CHIMNEY_REACHES}")
-        cv, cf = mesh_arrays_to_lps(crown_vertices, crown_faces, frame=frame, name="mão ngoài")
-        tv, tf = mesh_arrays_to_lps(tibase_vertices, tibase_faces, frame=frame, name="Ti-base")
         try:
-            params = load_crown_tibase_params(
-                self.tibase_preset_path,
-                gap_mm=gap,
-                backend=backend,
-                chimney_reach=chimney_reach,
+            r, messages = compute_crown_tibase(
+                crown_vertices,
+                crown_faces,
+                tibase_vertices,
+                tibase_faces,
+                axis_lps=st.axis_lps,
+                axis_origin_lps=st.axis_origin_lps,
+                cement_spacer_mm=cement_spacer_mm,
+                screw_channel_enabled=screw_channel_enabled,
+                screw_channel_diameter_mm=screw_channel_diameter_mm,
                 min_thickness_mm=min_thickness_mm,
-                screw_channel_enabled=bool(screw_channel_enabled),
+                chimney_reach=chimney_reach,
+                backend=backend,
+                frame=frame,
                 tibase_diameter_mm=tibase_diameter_mm,
                 emergence_profile=emergence_profile,
+                tibase_preset_path=self.tibase_preset_path,
             )
-            spec = None
-            if params.screw_channel_enabled:
-                spec = default_screw_channel(tv, cv, st.axis_lps, st.axis_origin_lps, diameter_mm=screw_channel_diameter_mm,
-                                             extension_mm=params.chimney_extension_mm)
-            st.crown_tibase = build_crown_on_tibase(cv, cf, tv, tf, axis_lps=st.axis_lps, axis_origin_lps=st.axis_origin_lps,
-                                                    params=params, screw_channel=spec)
-        except CrownTiBaseError as exc:
+        except ProstheticStepError:
             st.crown_tibase = None
-            raise ProstheticStepError(f"Tạo mão trên Ti-base thất bại: {exc}") from exc
-        r = st.crown_tibase
-        st.messages = [
-            f"Mão trên Ti-base: {r.faces.shape[0]} mặt, thể tích {r.volume_mm3:.1f} mm³, backend {r.backend}/{r.iso_method}, "
-            f"{r.timings_s.get('total', 0.0):.1f} s — " + PROSTHETIC_LABELS_VI,
-        ] + [f"CẢNH BÁO: {w}" for w in r.warnings]
+            raise
+        st.crown_tibase = r
+        st.messages = messages
         return r
 
     # --- hiển thị ---
