@@ -794,19 +794,40 @@ def dicom_geometry_qc_summary(
     return summary
 
 
+def _classify_segmentator_diag_line(line: bytes, current_reason: str) -> str:
+    low = line.lower()
+    if (
+        (b"pytorch_cuda_alloc_conf" in low or b"expandable_segments" in low)
+        and not re.search(rb"outofmemoryerror|memoryerror|bad_alloc|tried to allocate", low)
+    ):
+        return current_reason
+    if re.search(rb"\boom\b|out of memory|outofmemory|memoryerror|cannot allocate memory|bad_alloc", low):
+        return "Không đủ bộ nhớ (OOM)."
+    if re.search(rb"modulenotfounderror|no module named|importerror|dll load failed", low):
+        return "Thiếu hoặc không nạp được thư viện phụ thuộc."
+    return current_reason
+
+
 def _segmentator_diagnostic(stream: Optional[BinaryIO]) -> str:
     """Drain stderr even after a match. Only fixed messages may leave this reader."""
     reason = "Kiểm tra môi trường và bộ nhớ."
     if stream is None:
         return reason
-    overlap = b""
+    pending = b""
     while chunk := stream.read(4096):
-        data = overlap + chunk.lower()
-        if re.search(rb"\boom\b|out of memory|outofmemory|memoryerror|cannot allocate memory|bad_alloc", data):
-            reason = "Không đủ bộ nhớ (OOM)."
-        elif re.search(rb"modulenotfounderror|no module named|importerror|dll load failed", data):
-            reason = "Thiếu hoặc không nạp được thư viện phụ thuộc."
-        overlap = data[-64:]  # A diagnostic may straddle two reads.
+        buf = pending + chunk
+        parts = re.split(rb"[\r\n]+", buf)
+        for completed in parts[:-1]:
+            if completed:
+                reason = _classify_segmentator_diag_line(completed, reason)
+        tail = parts[-1]
+        if len(tail) > 4096:
+            reason = _classify_segmentator_diag_line(tail, reason)
+            pending = tail[-128:]
+        else:
+            pending = tail
+    if pending:
+        reason = _classify_segmentator_diag_line(pending, reason)
     return reason
 
 
@@ -823,13 +844,17 @@ def _run_segmentator(key, seg_home, cancel_requested):
     # runner so no thread ever changes the environment of the Slicer UI.
     check_cancelled(cancel_requested)
     _segmentator_paths(seg_home)
-    python = Path(home) / "bin" / ("python-real.exe" if os.name == "nt" else "python-real")
+    is_win = sys.platform == "win32" or os.name == "nt"
+    python = Path(home) / "bin" / ("python-real.exe" if is_win else "python-real")
     root = _find_repo_root()
     paths = [str(root), str(root / "slicer" / "ImplantVN")]
     paths.extend(p for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p)
     extra_popen = {}
-    if sys.platform == "win32" or os.name == "nt":
-        extra_popen["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+    if is_win:
+        extra_popen["creationflags"] = (
+            getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+            | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        )
     else:
         extra_popen["start_new_session"] = True
     tmp_dir = Path(tempfile.mkdtemp(prefix="ivn_seg_parent_"))

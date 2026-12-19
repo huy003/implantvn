@@ -66,6 +66,7 @@ __all__ = [
     "SINUS_NOT_SEGMENTED_WARNING",
     "VALID_BACKENDS",
     "VALID_DEVICES",
+    "WEIGHTS_MANIFEST_STATUSES",
     "WINDOWS_CMD_METACHARS",
     "SegRunnerConfig",
     "SegmentationError",
@@ -85,6 +86,7 @@ __all__ = [
     "sanitize_diagnostic_text",
     "terminate_process_tree",
     "validate_windows_batch_command",
+    "verify_weights_manifest",
 ]
 
 
@@ -109,9 +111,36 @@ def check_cancelled(cancel_requested: Callable[[], bool] | None) -> None:
         raise SegmentationCancelled("Segmentation cancelled")
 
 
+_REAL_OOM_EXCEPTION_RE = re.compile(
+    r"outofmemoryerror|memoryerror|bad_alloc|tried to allocate",
+    re.IGNORECASE,
+)
+
+
+def _strip_alloc_conf_warnings(detail: str) -> str:
+    """Drop benign Windows PYTORCH_CUDA_ALLOC_CONF / expandable_segments warning lines.
+
+    Preserves genuine PyTorch ``OutOfMemoryError`` lines (which recommend setting
+    ``PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`` in their trailing hint)
+    while preventing platform allocator warnings from tripping the OOM classifier.
+    """
+    if not detail:
+        return ""
+    kept: list[str] = []
+    for line in detail.splitlines():
+        low = line.lower()
+        if (
+            ("pytorch_cuda_alloc_conf" in low or "expandable_segments" in low)
+            and not _REAL_OOM_EXCEPTION_RE.search(low)
+        ):
+            continue
+        kept.append(line)
+    return "\n".join(kept)
+
+
 def _failure_type(detail: str) -> type[SegmentationError]:
     # Runner exit codes are backend-specific. Only classify explicit diagnostics.
-    text = detail.lower()
+    text = _strip_alloc_conf_warnings(detail).lower()
     if re.search(r"\boom\b|out of memory|outofmemoryerror|cannot allocate memory|memoryerror", text):
         return SegmentationOutOfMemory
     if re.search(r"\btensors?\b|tensorerror", text):
@@ -145,6 +174,12 @@ ENV_IN_ISOLATED_PGROUP: str = "IVN_IN_ISOLATED_PGROUP"
 VALID_DEVICES: frozenset[str] = frozenset({"auto", "cpu", "cuda", "mps"})
 RESOLVED_DEVICES: frozenset[str] = frozenset({"cpu", "cuda", "mps"})
 VALID_BACKENDS: frozenset[str] = frozenset({"nnunet_cli", "slicer_headless"})
+WEIGHTS_MANIFEST_STATUSES: frozenset[str] = frozenset(
+    {"PASS", "UNPINNED", "MISSING", "MISMATCH", "SYMLINK_REJECTED"}
+)
+_SAFE_MANIFEST_ID_RE = re.compile(r"^[A-Za-z0-9._@:+-]{1,128}$")
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+_WEIGHTS_HASH_CHUNK_BYTES: int = 1024 * 1024
 ISLAND_FILTER_EXCLUDED_LABELS: frozenset[int] = frozenset({5})
 HAZARD_LABEL_NAME_PARTS: tuple[str, ...] = ("canal", "nerve", "sinus")
 _ISOLATED_PYTHON_ENV_KEYS: frozenset[str] = frozenset(
@@ -450,7 +485,8 @@ class SegRunnerConfig:
         timeout_seconds: Positive finite subprocess timeout in seconds.
         extra_args: Optional additional CLI arguments passed directly in argv list.
         model_dir: Optional directory containing nnU-Net ``Dataset*`` weights.
-        dataset_name: nnU-Net dataset folder name (default ``Dataset111_453CT``).
+        dataset_name: nnU-Net dataset folder name (default ``Dataset111_453CT``;
+            CLI runtime overrides to ``Dataset112_DentalSegmentator_v100``).
         trainer: nnU-Net trainer class name.
         plans: nnU-Net plans identifier.
         configuration: nnU-Net configuration (e.g. ``3d_fullres``).
@@ -1432,7 +1468,8 @@ def build_subprocess_env(
 
     Always strips ``PYTHONHOME``, ``PYTHONPATH``, and ``PYTHONNOUSERSITE`` so
     3D Slicer's embedded Python configuration never crashes an external nnU-Net
-    virtual environment with ``No module named 'encodings'``.
+    virtual environment with ``No module named 'encodings'``, and enforces
+    offline air-gapped locks plus CUDA expandable-segment allocation.
     """
     if not isinstance(config, SegRunnerConfig):
         raise SegmentationError(f"Expected SegRunnerConfig, got {type(config).__name__}")
@@ -1441,6 +1478,10 @@ def build_subprocess_env(
 
     env = _strip_isolated_python_env(dict(os.environ if base_env is None else base_env))
     env["PYTHONUTF8"] = "1"
+    env["HF_HUB_OFFLINE"] = "1"
+    env["TRANSFORMERS_OFFLINE"] = "1"
+    env["NO_ALBUMENTATIONS_UPDATE"] = "1"
+    env["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
     cpu_count = os.cpu_count() or 1
     env["nnUNet_n_proc_DA"] = str(min(12, cpu_count))
     env["nnUNet_def_n_proc"] = str(min(8, cpu_count))
@@ -1449,9 +1490,464 @@ def build_subprocess_env(
         env["nnUNet_raw"] = model_dir_str
         env["nnUNet_preprocessed"] = model_dir_str
         env["nnUNet_results"] = model_dir_str
+        m_dir = config.model_dir
+        parent_dir = m_dir.parent
+        if (
+            m_dir.name == "nnUNet_results"
+            and parent_dir != m_dir
+            and parent_dir.parent != parent_dir
+            and str(parent_dir) not in ("", ".")
+        ):
+            torch_root = parent_dir
+        else:
+            torch_root = m_dir
+        env["TORCH_HOME"] = str(torch_root / "torch_cache")
+    else:
+        raw_seg_home = env.get("IVN_SEG_HOME", "")
+        if isinstance(raw_seg_home, str) and raw_seg_home.strip() and "\x00" not in raw_seg_home:
+            env["TORCH_HOME"] = str(Path(raw_seg_home.strip()) / "torch_cache")
     if resolved_device == "mps":
         env["PYTORCH_ENABLE_MPS_FALLBACK"] = "1"
     return env
+
+
+def _coerce_fs_path_no_echo(value: object, label: str) -> Path:
+    """Validate and coerce *value* to ``Path`` without echoing host paths in errors."""
+    if isinstance(value, bool) or not isinstance(value, (str, os.PathLike)):
+        raise SegmentationError(f"{label}: expected Path or str, got {type(value).__name__}")
+    try:
+        raw = os.fspath(value)
+    except TypeError:
+        raise SegmentationError(f"{label}: invalid path-like object") from None
+    if not isinstance(raw, str) or not raw.strip() or "\x00" in raw:
+        raise SegmentationError(f"{label}: path must be a non-empty string without NUL bytes")
+    return Path(raw)
+
+
+def _validate_manifest_relpath(raw: object, field_label: str) -> tuple[str, ...]:
+    """Validate a manifest relative path and return safe path parts (no '..', drive, or root)."""
+    if type(raw) is not str or not raw.strip() or "\x00" in raw or "\\" in raw:
+        raise SegmentationError(f"Invalid {field_label} in weights manifest")
+    if raw.startswith("/") or ":" in raw:
+        raise SegmentationError(f"Absolute or drive-qualified {field_label} forbidden in weights manifest")
+    parts = tuple(part for part in raw.split("/") if part)
+    if not parts or any(part in (".", "..") for part in parts) or "//" in raw:
+        raise SegmentationError(f"Unsafe relative path in weights manifest ({field_label})")
+    return parts
+
+
+def _parse_strict_weights_manifest_json(raw_text: str) -> dict[str, Any]:
+    """Parse weights manifest JSON strictly (no NaN/Inf, no duplicate keys, no path echo)."""
+    def _reject_const(_tok: str) -> None:
+        raise SegmentationError("Invalid weights manifest JSON: NaN/Infinity forbidden")
+
+    def _strict_float(tok: str) -> float:
+        try:
+            val = float(tok)
+        except (ValueError, OverflowError):
+            raise SegmentationError("Invalid weights manifest JSON: malformed float") from None
+        if not math.isfinite(val):
+            raise SegmentationError("Invalid weights manifest JSON: non-finite float")
+        return val
+
+    def _strict_int(tok: str) -> int:
+        digits = tok.lstrip("+-")
+        if len(digits) > 30:
+            raise SegmentationError("Invalid weights manifest JSON: oversized integer")
+        return int(tok)
+
+    def _no_dup_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for key, val in pairs:
+            if type(key) is not str or key in out:
+                raise SegmentationError("Invalid weights manifest JSON: duplicate key")
+            out[key] = val
+        return out
+
+    try:
+        parsed = json.loads(
+            raw_text,
+            parse_constant=_reject_const,
+            parse_float=_strict_float,
+            parse_int=_strict_int,
+            object_pairs_hook=_no_dup_pairs,
+        )
+    except SegmentationError:
+        raise
+    except (ValueError, TypeError, RecursionError):
+        raise SegmentationError("Invalid weights manifest JSON syntax") from None
+    if not isinstance(parsed, dict):
+        raise SegmentationError("Invalid weights manifest JSON: root must be an object")
+    return parsed
+
+
+def _weights_manifest_report(
+    *,
+    status: str,
+    require_pinned: bool,
+    pinned: bool,
+    dataset_name: str | None = None,
+    model_version: str | None = None,
+    hash_pin_status: str | None = None,
+    files: dict[str, dict[str, Any]] | None = None,
+    errors: list[str] | None = None,
+) -> dict[str, Any]:
+    if status not in WEIGHTS_MANIFEST_STATUSES:
+        raise SegmentationError("Internal weights manifest status invariant violated")
+    ok = status == "PASS" or (status == "UNPINNED" and not require_pinned)
+    return {
+        "status": status,
+        "ok": ok,
+        "pinned": bool(pinned),
+        "require_pinned": bool(require_pinned),
+        "dataset_name": dataset_name,
+        "model_version": model_version,
+        "hash_pin_status": hash_pin_status,
+        "files": {} if files is None else files,
+        "errors": [] if errors is None else list(errors),
+    }
+
+
+def _stream_sha256_and_size(target: Path) -> tuple[str, int] | None:
+    """Stream-hash a regular file without following symlinks; returns None on non-regular/race."""
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(os.fspath(target), flags)
+    except OSError:
+        return None
+    hasher = hashlib.sha256()
+    total = 0
+    try:
+        st_fd = os.fstat(fd)
+        if not stat.S_ISREG(st_fd.st_mode):
+            return None
+        with os.fdopen(fd, "rb", closefd=True) as fh:
+            fd = -1
+            while True:
+                chunk = fh.read(_WEIGHTS_HASH_CHUNK_BYTES)
+                if not chunk:
+                    break
+                hasher.update(chunk)
+                total += len(chunk)
+    except OSError:
+        return None
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    return hasher.hexdigest(), total
+
+
+def verify_weights_manifest(
+    model_dir: Path | os.PathLike[str] | str,
+    manifest_path: Path | os.PathLike[str] | str,
+    *,
+    require_pinned: bool = False,
+) -> dict[str, Any]:
+    """Verify offline nnU-Net weights directory against a JSON checksum manifest.
+
+    Security & honesty guarantees:
+    - Rejects symlinks and Windows NTFS junctions/reparse points anywhere in
+      ``manifest_path``, ``model_dir``, intermediate subdirectories, or weight files.
+    - Never guesses hashes: unpinned manifests honestly report ``status="UNPINNED"``
+      (``ok=True`` when ``require_pinned=False``, ``ok=False`` when ``require_pinned=True``).
+    - Enforces strict fail-closed SHA-256 and byte-length verification the instant
+      pinned values are present in the manifest.
+    - Never echoes raw host filesystem paths in the returned dict or raised errors.
+    """
+    if not isinstance(require_pinned, bool):
+        raise SegmentationError("require_pinned must be a bool")
+    model_p = _coerce_fs_path_no_echo(model_dir, "model_dir")
+    manifest_p = _coerce_fs_path_no_echo(manifest_path, "manifest_path")
+
+    if _is_existing_symlink_or_junction(manifest_p) or _path_chain_has_symlink(manifest_p):
+        return _weights_manifest_report(
+            status="SYMLINK_REJECTED",
+            require_pinned=require_pinned,
+            pinned=False,
+            errors=["SYMLINK_IN_MANIFEST_PATH"],
+        )
+    if _is_existing_symlink_or_junction(model_p) or _path_chain_has_symlink(model_p):
+        return _weights_manifest_report(
+            status="SYMLINK_REJECTED",
+            require_pinned=require_pinned,
+            pinned=False,
+            errors=["SYMLINK_IN_MODEL_DIR"],
+        )
+
+    try:
+        man_st = manifest_p.lstat()
+    except FileNotFoundError:
+        return _weights_manifest_report(
+            status="MISSING",
+            require_pinned=require_pinned,
+            pinned=False,
+            errors=["MANIFEST_NOT_FOUND"],
+        )
+    except OSError:
+        raise SegmentationError("Unable to stat weights manifest") from None
+
+    if stat.S_ISLNK(man_st.st_mode) or _is_existing_symlink_or_junction(manifest_p):
+        return _weights_manifest_report(
+            status="SYMLINK_REJECTED",
+            require_pinned=require_pinned,
+            pinned=False,
+            errors=["SYMLINK_IN_MANIFEST_PATH"],
+        )
+    if not stat.S_ISREG(man_st.st_mode):
+        return _weights_manifest_report(
+            status="MISSING",
+            require_pinned=require_pinned,
+            pinned=False,
+            errors=["MANIFEST_NOT_REGULAR_FILE"],
+        )
+
+    man_stream_flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        man_fd = os.open(os.fspath(manifest_p), man_stream_flags)
+        with os.fdopen(man_fd, "rb", closefd=True) as mfh:
+            manifest_raw = mfh.read().decode("utf-8")
+    except UnicodeDecodeError:
+        raise SegmentationError("Weights manifest is not valid UTF-8") from None
+    except OSError:
+        raise SegmentationError("Unable to read weights manifest") from None
+
+    manifest = _parse_strict_weights_manifest_json(manifest_raw)
+
+    def _opt_clean_id(field: str) -> str | None:
+        val = manifest.get(field)
+        if val is None:
+            return None
+        if type(val) is not str or not _SAFE_MANIFEST_ID_RE.fullmatch(val):
+            raise SegmentationError(f"Invalid {field} in weights manifest")
+        return val
+
+    dataset_name = _opt_clean_id("dataset_name")
+    model_version = _opt_clean_id("model_version")
+    hash_pin_status = _opt_clean_id("hash_pin_status")
+
+    files_obj = manifest.get("files")
+    if not isinstance(files_obj, dict) or not files_obj:
+        raise SegmentationError("Weights manifest must define a non-empty 'files' object")
+
+    parsed_entries: list[tuple[str, tuple[str, ...], str | None, int | None]] = []
+    for file_key, spec in files_obj.items():
+        _validate_manifest_relpath(file_key, "files key")
+        if not isinstance(spec, dict):
+            raise SegmentationError("Weights manifest file entry must be an object")
+        rel_raw = spec.get("relpath", file_key)
+        rel_parts = _validate_manifest_relpath(rel_raw, "relpath")
+        exp_sha = spec.get("sha256")
+        if exp_sha is not None and (type(exp_sha) is not str or not _SHA256_HEX_RE.fullmatch(exp_sha)):
+            raise SegmentationError("Weights manifest sha256 must be 64 lowercase hex chars or null")
+        exp_bytes = spec.get("bytes")
+        if exp_bytes is not None and (type(exp_bytes) is not int or exp_bytes < 0):
+            raise SegmentationError("Weights manifest bytes must be a non-negative integer or null")
+        if hash_pin_status == "PINNED" and (exp_sha is None or exp_bytes is None):
+            raise SegmentationError("Weights manifest marked PINNED cannot contain null sha256 or bytes")
+        parsed_entries.append((file_key, rel_parts, exp_sha, exp_bytes))
+
+    all_sha_pinned = all(entry[2] is not None for entry in parsed_entries)
+    explicitly_unverified = bool(
+        hash_pin_status
+        and any(tok in hash_pin_status.upper() for tok in ("UNPINNED", "UNVERIFIED"))
+    )
+    pinned = bool((all_sha_pinned and not explicitly_unverified) or hash_pin_status == "PINNED")
+
+    model_dir_exists = True
+    try:
+        mod_st = model_p.lstat()
+    except FileNotFoundError:
+        model_dir_exists = False
+        mod_st = None
+    except OSError:
+        raise SegmentationError("Unable to stat model_dir") from None
+
+    if mod_st is not None:
+        if stat.S_ISLNK(mod_st.st_mode) or _is_existing_symlink_or_junction(model_p):
+            return _weights_manifest_report(
+                status="SYMLINK_REJECTED",
+                require_pinned=require_pinned,
+                pinned=pinned,
+                dataset_name=dataset_name,
+                model_version=model_version,
+                hash_pin_status=hash_pin_status,
+                errors=["SYMLINK_IN_MODEL_DIR"],
+            )
+        if not stat.S_ISDIR(mod_st.st_mode):
+            return _weights_manifest_report(
+                status="MISSING",
+                require_pinned=require_pinned,
+                pinned=pinned,
+                dataset_name=dataset_name,
+                model_version=model_version,
+                hash_pin_status=hash_pin_status,
+                errors=["MODEL_DIR_NOT_DIRECTORY"],
+            )
+
+    dataset_root = model_p
+    if model_dir_exists and dataset_name is not None:
+        cand_ds = model_p / dataset_name
+        if _is_existing_symlink_or_junction(cand_ds):
+            return _weights_manifest_report(
+                status="SYMLINK_REJECTED",
+                require_pinned=require_pinned,
+                pinned=pinned,
+                dataset_name=dataset_name,
+                model_version=model_version,
+                hash_pin_status=hash_pin_status,
+                errors=["SYMLINK_IN_DATASET_DIR"],
+            )
+        try:
+            ds_st = cand_ds.lstat()
+        except FileNotFoundError:
+            ds_st = None
+        except OSError:
+            raise SegmentationError("Unable to stat dataset directory") from None
+        if ds_st is not None:
+            if not stat.S_ISDIR(ds_st.st_mode):
+                return _weights_manifest_report(
+                    status="MISSING",
+                    require_pinned=require_pinned,
+                    pinned=pinned,
+                    dataset_name=dataset_name,
+                    model_version=model_version,
+                    hash_pin_status=hash_pin_status,
+                    errors=["DATASET_DIR_NOT_DIRECTORY"],
+                )
+            dataset_root = cand_ds
+
+    if model_dir_exists:
+        for _fkey, rel_parts, _esha, _ebytes in parsed_entries:
+            cur = dataset_root
+            for part in rel_parts:
+                cur = cur / part
+                if _is_existing_symlink_or_junction(cur):
+                    return _weights_manifest_report(
+                        status="SYMLINK_REJECTED",
+                        require_pinned=require_pinned,
+                        pinned=pinned,
+                        dataset_name=dataset_name,
+                        model_version=model_version,
+                        hash_pin_status=hash_pin_status,
+                        errors=["SYMLINK_IN_WEIGHTS_PATH"],
+                    )
+
+    file_reports: dict[str, dict[str, Any]] = {}
+    errors: list[str] = []
+    has_missing = not model_dir_exists
+    has_mismatch = False
+
+    if not model_dir_exists:
+        errors.append("MODEL_DIR_NOT_FOUND")
+        for file_key, _rel_parts, exp_sha, exp_bytes in parsed_entries:
+            file_reports[file_key] = {
+                "status": "MISSING",
+                "expected_sha256": exp_sha,
+                "actual_sha256": None,
+                "expected_bytes": exp_bytes,
+                "actual_bytes": None,
+            }
+    else:
+        for file_key, rel_parts, exp_sha, exp_bytes in parsed_entries:
+            target = dataset_root.joinpath(*rel_parts)
+            if _is_existing_symlink_or_junction(target):
+                return _weights_manifest_report(
+                    status="SYMLINK_REJECTED",
+                    require_pinned=require_pinned,
+                    pinned=pinned,
+                    dataset_name=dataset_name,
+                    model_version=model_version,
+                    hash_pin_status=hash_pin_status,
+                    errors=["SYMLINK_IN_WEIGHTS_PATH"],
+                )
+            try:
+                f_st = target.lstat()
+            except FileNotFoundError:
+                has_missing = True
+                if "WEIGHTS_FILE_MISSING" not in errors:
+                    errors.append("WEIGHTS_FILE_MISSING")
+                file_reports[file_key] = {
+                    "status": "MISSING",
+                    "expected_sha256": exp_sha,
+                    "actual_sha256": None,
+                    "expected_bytes": exp_bytes,
+                    "actual_bytes": None,
+                }
+                continue
+            except OSError:
+                raise SegmentationError("Unable to stat weights file") from None
+
+            if not stat.S_ISREG(f_st.st_mode):
+                has_missing = True
+                if "WEIGHTS_FILE_NOT_REGULAR" not in errors:
+                    errors.append("WEIGHTS_FILE_NOT_REGULAR")
+                file_reports[file_key] = {
+                    "status": "MISSING",
+                    "expected_sha256": exp_sha,
+                    "actual_sha256": None,
+                    "expected_bytes": exp_bytes,
+                    "actual_bytes": None,
+                }
+                continue
+
+            hashed = _stream_sha256_and_size(target)
+            if hashed is None:
+                return _weights_manifest_report(
+                    status="SYMLINK_REJECTED" if _is_existing_symlink_or_junction(target) else "MISSING",
+                    require_pinned=require_pinned,
+                    pinned=pinned,
+                    dataset_name=dataset_name,
+                    model_version=model_version,
+                    hash_pin_status=hash_pin_status,
+                    errors=["UNREADABLE_OR_SYMLINKED_WEIGHTS_FILE"],
+                )
+            actual_sha, actual_bytes = hashed
+            bytes_bad = exp_bytes is not None and actual_bytes != exp_bytes
+            sha_bad = exp_sha is not None and actual_sha != exp_sha
+            if bytes_bad or sha_bad:
+                has_mismatch = True
+                if bytes_bad and "BYTE_SIZE_MISMATCH" not in errors:
+                    errors.append("BYTE_SIZE_MISMATCH")
+                if sha_bad and "SHA256_MISMATCH" not in errors:
+                    errors.append("SHA256_MISMATCH")
+                f_status = "MISMATCH"
+            elif exp_sha is not None and not explicitly_unverified:
+                f_status = "PASS"
+            else:
+                f_status = "UNPINNED"
+
+            file_reports[file_key] = {
+                "status": f_status,
+                "expected_sha256": exp_sha,
+                "actual_sha256": actual_sha,
+                "expected_bytes": exp_bytes,
+                "actual_bytes": actual_bytes,
+            }
+
+    if has_mismatch:
+        overall_status = "MISMATCH"
+    elif has_missing:
+        overall_status = "MISSING"
+    elif pinned:
+        overall_status = "PASS"
+    else:
+        overall_status = "UNPINNED"
+        if require_pinned:
+            errors.append("UNPINNED_MANIFEST_REJECTED")
+
+    return _weights_manifest_report(
+        status=overall_status,
+        require_pinned=require_pinned,
+        pinned=pinned,
+        dataset_name=dataset_name,
+        model_version=model_version,
+        hash_pin_status=hash_pin_status,
+        files=file_reports,
+        errors=errors,
+    )
 
 
 def _sanitize_command_for_metadata(cmd: Sequence[str]) -> list[str]:
