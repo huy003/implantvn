@@ -12,9 +12,25 @@ from typing import Any, Callable, Optional
 
 from ..logic.implant_edit import Debouncer, EditPose
 from ..logic.real_sample import CLINIC_DATA_KIND
-from ..logic.session_state import CADState, SessionState, SessionStateError, _manifest_sha256
+from ..logic.session_state import (
+    CADState,
+    SessionState,
+    SessionStateError,
+    _clinic_metadata,
+    _encode,
+    _manifest_sha256,
+    bundle_reference,
+    load_session_bundle,
+    sample_bundle_reference,
+)
 from ..logic.workflow_gate import WorkflowGate
-from .session_panel import SessionPanel, capture_shell_session, restore_shell_session
+from .session_panel import (
+    SessionPanel,
+    _default_autosave_root,
+    _resolve_autosave_case_key,
+    capture_shell_session,
+    restore_shell_session,
+)
 
 
 def default_bundle_dir(bundle: Any) -> Path:
@@ -85,7 +101,8 @@ class _ShellPanel(SessionPanel):
         self._clinic_save = qt.QPushButton("Lưu phiên tại máy")
         self._clinic_save.setToolTip("Chỉ lưu tham chiếu ca phòng khám. Mở lại cần đúng kho ca tại máy.")
         self._clinic_save.clicked.connect(lambda _checked=False: self._file_dialog(True))
-        self.widget.layout().insertWidget(0, self._clinic_save)
+        target_layout = self._button_row if self._button_row is not None else self.widget.layout()
+        target_layout.insertWidget(0, self._clinic_save)
         self.refresh()
 
     def refresh(self) -> None:
@@ -125,6 +142,10 @@ class ShellSessionAdapter:
         bundle_dir_provider: Callable[[Any], Path] = default_bundle_dir,
         on_applied: Optional[Callable[[], None]] = None,
         on_installed: Optional[Callable[[], None]] = None,
+        autosave_dir: Optional[Path] = None,
+        autosave_manager: Optional[Any] = None,
+        autosave_interval_ms: int = 30000,
+        confirm_recovery: Optional[Callable[[str, str], bool]] = None,
     ) -> None:
         self.session = session
         # Step 7 may attach after bind_case and be edited before any widget signal.
@@ -138,6 +159,7 @@ class ShellSessionAdapter:
         self._bundle_dir = bundle_dir_provider
         self._on_applied = on_applied
         self._on_installed = on_installed
+        self._autosave_dir = Path(autosave_dir) if autosave_dir is not None else None
         # main_shell supplies its bound refresh method after building all step panels.
         self._shell = getattr(refresh, "__self__", None)
         self._canal = getattr(self._shell, "canal_panel", None)
@@ -161,6 +183,15 @@ class ShellSessionAdapter:
             can_edit=self.can_edit,
             live_gate=lambda: self.session.gate,
             default_dir_provider=self._default_dialog_dir,
+            autosave_manager=autosave_manager,
+            autosave_dir_provider=self._resolve_autosave_root,
+            autosave_payload_provider=self._build_autosave_payload,
+            case_key_provider=self._autosave_case_key_for,
+            recovery_bundle_loader=self._load_recovery_bundle,
+            confirm_recovery=confirm_recovery,
+            autosave_interval_ms=autosave_interval_ms,
+            after_recovery_install=self._after_recovery_install,
+            is_dirty_provider=self._has_live_unsaved_edits,
         )
         if self._reg is not None and self._canal is not None:
             self._connect_inputs()
@@ -423,11 +454,21 @@ class ShellSessionAdapter:
         )
         self.panel.bind_case(state)
 
-    # --- SessionPanel callbacks ---------------------------------------------
-    def capture(self, path: Path, cad: CADState) -> SessionState:
+    # --- Autosave & recovery helpers (DoD #7) --------------------------------
+    def _resolve_autosave_root(self) -> Optional[Path]:
+        if self._autosave_dir is not None:
+            return self._autosave_dir
+        return _default_autosave_root()
+
+    def _autosave_case_key_for(self, state: SessionState) -> Optional[str]:
+        return _resolve_autosave_case_key(state, bundle=self.session.demo_bundle)
+
+    def _has_live_unsaved_edits(self) -> bool:
+        return bool(self.panel._dirty_since_save or self.has_pending_edits())
+
+    def _enrich_cad_for_snapshot(self, cad: CADState) -> CADState:
         s = self.session
-        bundle = s.demo_bundle
-        if s.demo_mode and s.real_seed is None:
+        if getattr(s, "demo_mode", False) and getattr(s, "real_seed", None) is None:
             if self._sinus is not None and "anatomy_sinus" in s.gate.graph.a:
                 sinus_pts = self._sinus_inputs()
                 if sinus_pts and not cad.sinus_points_lps:
@@ -436,6 +477,131 @@ class ShellSessionAdapter:
                 guide_opts = self._guide_ui_options()
                 if guide_opts is not None:
                     cad = replace(cad, guide_ui_options=guide_opts)
+            if (
+                getattr(s, "is_real_case", lambda: False)()
+                and not getattr(s, "is_clinic_case", lambda: False)()
+                and getattr(s, "draft_implant_pose", None) is not None
+                and cad.draft_implant_pose is None
+            ):
+                cad = replace(cad, draft_implant_pose=s.draft_implant_pose)
+        live_multi = tuple(getattr(s, "multi_implant_drafts", ()))
+        if live_multi and not cad.multi_implant_drafts:
+            cad = replace(cad, multi_implant_drafts=live_multi)
+        return cad
+
+    def _build_autosave_payload(self, cad: CADState) -> dict:
+        s = self.session
+        bundle = s.demo_bundle
+        if bundle is None:
+            raise SessionStateError("Chưa nạp ca để tự lưu.")
+        cad = self._enrich_cad_for_snapshot(cad)
+        bound = self.panel._bound
+        if s.is_clinic_case():
+            from ..logic.clinic_case_import import validate_clinic_identity
+
+            validate_clinic_identity(bundle)
+            wf = "patient_consultation" if getattr(s.layers, "mode", "clinician") == "patient_consultation" else "audit"
+            digest = bound.bundle_manifest_sha256 if bound is not None else None
+            if digest is None:
+                digest = _manifest_sha256(bundle.out_dir)
+            state = SessionState(
+                s.case_id,
+                CLINIC_DATA_KIND,
+                bundle.case_key,
+                s.gate,
+                cad,
+                s.current_step,
+                s.site_fdi,
+                s.real_fdi_confirmed_by,
+                bundle_manifest_sha256=digest,
+                workflow_mode=wf,
+            )
+            payload = _encode(state)
+            _clinic_metadata(payload)
+            return payload
+
+        bdir: Optional[Path] = None
+        try:
+            bdir = self._bundle_dir(bundle)
+        except (SessionStateError, OSError, ValueError, TypeError, AttributeError):
+            bdir = None
+
+        ref = "bundle"
+        if bdir is not None:
+            sample_ref = sample_bundle_reference(getattr(bundle, "case_key", None), bdir)
+            if sample_ref is not None:
+                ref = sample_ref
+            elif self.panel._last_saved_path is not None:
+                try:
+                    ref = bundle_reference(self.panel._last_saved_path, bdir)
+                except SessionStateError:
+                    ref = "bundle"
+
+        digest = bound.bundle_manifest_sha256 if bound is not None else None
+        if digest is None and bdir is not None:
+            try:
+                digest = _manifest_sha256(bdir)
+            except (SessionStateError, OSError, ValueError):
+                digest = None
+        if digest is None:
+            raise SessionStateError("Thiếu SHA-256 manifest của bundle để tự lưu.")
+
+        layers = getattr(s, "layers", None)
+        if getattr(layers, "mode", "clinician") == "patient_consultation":
+            wf = "patient_consultation"
+        elif getattr(s, "workflow_mode", "audit") == "demo":
+            wf = "demo"
+        else:
+            wf = "audit"
+
+        state = SessionState(
+            s.case_id,
+            bundle.data_kind,
+            ref,
+            s.gate,
+            cad,
+            s.current_step,
+            s.site_fdi,
+            s.real_fdi_confirmed_by,
+            bundle_manifest_sha256=digest,
+            workflow_mode=wf,
+        )
+        return _encode(state)
+
+    def _load_recovery_bundle(self, state: SessionState, snapshot: Any) -> Any:
+        if state.data_kind == CLINIC_DATA_KIND or (
+            type(state.bundle_ref) is str and state.bundle_ref.startswith("sample:")
+        ):
+            return load_session_bundle(snapshot.path, state)
+        if self.panel._last_saved_path is not None:
+            return load_session_bundle(self.panel._last_saved_path, state)
+        bundle = self.session.demo_bundle
+        if bundle is None:
+            raise SessionStateError("Không tìm thấy bundle đang mở để khôi phục bản tự lưu.")
+        if (bundle.case_id, bundle.data_kind, bundle.pathway) != (
+            state.case_id, state.data_kind, state.gate.pathway
+        ):
+            raise SessionStateError("Bundle đang mở không khớp bản tự lưu sau sự cố.")
+        bdir = self._bundle_dir(bundle)
+        if bdir is None or _manifest_sha256(bdir) != state.bundle_manifest_sha256:
+            raise SessionStateError("Manifest bundle đã thay đổi hoặc không khớp bản tự lưu.")
+        mesh_index = state.cad.registration_mesh_index
+        mesh_count = 1 if state.data_kind == "SYNTHETIC_PHANTOM" else len(bundle.meshes)
+        if mesh_index is not None and mesh_index >= mesh_count:
+            raise SessionStateError("Mốc đăng ký tham chiếu lưới IOS không tồn tại trong bundle.")
+        return bundle
+
+    def _after_recovery_install(self) -> None:
+        # Crash recovery MUST force live safety re-evaluation even on synthetic phantoms.
+        self.session._decision_inputs = None
+        self.session.real_decision_pose = None
+        self.session._demo_panel_actor = None
+
+    # --- SessionPanel callbacks ---------------------------------------------
+    def capture(self, path: Path, cad: CADState) -> SessionState:
+        s = self.session
+        bundle = s.demo_bundle
+        cad = self._enrich_cad_for_snapshot(cad)
         if s.is_clinic_case():
             from ..logic.clinic_case_import import validate_clinic_identity
 
