@@ -1023,3 +1023,233 @@ def test_headless_no_qt_stub_still_runs_engines_and_returns_none_widget() -> Non
         panel.dispose()
     finally:
         cleanup()
+
+
+# =============================================================================
+# 6. Adversarial Pre-Audit Regressions (Unset Osteotomy Z, Session Gate,
+#    FAIL Draft Banner, Stale Lab Save, Strict Parsing, Multi-Lot, PHI/Symlink)
+# =============================================================================
+
+
+def test_stackable_reduction_z_never_defaults_silently_and_honors_explicit_zero() -> None:
+    qt_mod, ctk_mod, slicer_mod, _ = _make_fake_qt_modules(property_mode=True, with_ctk=True)
+    gwp, cleanup = _load_isolated_panel_module(qt_mod, ctk_mod, slicer_mod)
+    try:
+        ctx = _make_stackable_context(include_bone_mesh=False)
+        panel = gwp.GuideWindowPanel(stackable_context_provider=lambda: ctx)
+
+        # Tier 2 enabled with untouched spinbox and no plane in ctx -> FAIL CLOSED (never 0.0!)
+        panel.stack_reduction_check.setChecked(True)
+        assert panel.stack_reduction_z_spin.value <= -500.5
+        msg_unset = panel.on_design_stackable_guide()
+        assert "LỖI máng xếp tầng" in msg_unset
+        assert "không tự dùng tọa độ mặc định" in panel.stack_summary_text.toPlainText()
+        assert panel.active_stackable_draft() is None
+
+        # Untouched spinbox MUST NOT overwrite ctx["reduction_plane_z"]
+        ctx_z = _make_stackable_context(include_bone_mesh=False)
+        ctx_z["reduction_plane_z"] = 1.25
+        assert "PASS" in panel.on_design_stackable_guide(ctx_z)
+        asm_ctx_z = panel.active_stackable_draft()
+        assert asm_ctx_z is not None and asm_ctx_z.bone_reduction_tier is not None
+        assert asm_ctx_z.bone_reduction_tier.reduction_plane_z_mm == pytest.approx(1.25)
+
+        # Untouched spinbox with ctx["reduction_plane_z"] = True (bool) -> FAIL CLOSED
+        ctx_bool = _make_stackable_context(include_bone_mesh=False)
+        ctx_bool["reduction_plane_z"] = True
+        assert "LỖI máng xếp tầng" in panel.on_design_stackable_guide(ctx_bool)
+
+        # Explicit user 0.0 overrides ctx["reduction_plane_z"] (and emits change from unset sentinel)
+        panel.stack_reduction_z_spin.setValue(0.0)
+        assert "PASS" in panel.on_design_stackable_guide(ctx_z)
+        asm_zero = panel.active_stackable_draft()
+        assert asm_zero is not None and asm_zero.bone_reduction_tier is not None
+        assert asm_zero.bone_reduction_tier.reduction_plane_z_mm == pytest.approx(0.0)
+    finally:
+        cleanup()
+
+    # Headless mode MUST also fail closed instead of inventing -3.0 mm
+    stub_qt = types.ModuleType("qt")
+    gwp_hl, cleanup_hl = _load_isolated_panel_module(stub_qt, None, None)
+    try:
+        panel_hl = gwp_hl.GuideWindowPanel()
+        ctx_missing = _make_stackable_context(include_bone_mesh=False)
+        ctx_missing["include_bone_reduction_tier"] = True
+        msg_hl = panel_hl.on_design_stackable_guide(ctx_missing)
+        assert "LỖI máng xếp tầng" in msg_hl
+        assert panel_hl.active_stackable_draft() is None
+    finally:
+        cleanup_hl()
+
+
+def test_stackable_export_enforces_session_mode_intake_block_and_fail_banner(
+    tmp_path: Path,
+) -> None:
+    qt_mod, ctk_mod, slicer_mod, _ = _make_fake_qt_modules(property_mode=True, with_ctk=True)
+    gwp, cleanup = _load_isolated_panel_module(qt_mod, ctk_mod, slicer_mod)
+    try:
+        ctx = _make_stackable_context(include_bone_mesh=False)
+        state = {"actor": "BS-LAN-01"}
+        guide = NS(
+            _export_actor=lambda: state["actor"],
+            session=NS(
+                layers=NS(mode="patient"),
+                gate=NS(is_intake_blocked=False),
+            ),
+        )
+        panel = gwp.GuideWindowPanel(
+            guide_provider=lambda: guide,
+            stackable_context_provider=lambda: ctx,
+        )
+        assert "PASS" in panel.on_design_stackable_guide()
+        panel.stack_confirm_check.setChecked(True)
+        out_json = tmp_path / "blocked_export.json"
+
+        # Non-clinician mode disables button and blocks direct export
+        assert panel.stack_export_json_btn.enabled is False
+        assert "Từ chối lưu bản nháp" in panel.on_export_stackable_draft(out_json)
+        assert not out_json.exists()
+
+        # Intake-blocked session disables button and blocks direct export
+        guide.session.layers.mode = "clinician"
+        guide.session.gate.is_intake_blocked = True
+        panel._sync_stackable_buttons()
+        assert panel.stack_export_json_btn.enabled is False
+        assert "Từ chối lưu bản nháp" in panel.on_export_stackable_draft(out_json)
+        assert not out_json.exists()
+
+        # AI actor disables button too
+        guide.session.gate.is_intake_blocked = False
+        state["actor"] = "codex-agent"
+        panel._sync_stackable_buttons()
+        assert panel.stack_export_json_btn.enabled is False
+        assert "Từ chối lưu bản nháp" in panel.on_export_stackable_draft(out_json)
+        assert not out_json.exists()
+
+        # Exporting a FAIL draft JSON clearly warns KHÔNG ĐẠT QC in banner & body
+        state["actor"] = "BS-LAN-01"
+        panel.stack_interlock_clr_spin.setValue(0.25)
+        assert "FAIL" in panel.on_design_stackable_guide()
+        panel.stack_confirm_check.setChecked(True)
+        assert panel.stack_export_json_btn.enabled is True
+        fail_json = tmp_path / "fail_draft.json"
+        msg_fail = panel.on_export_stackable_draft(fail_json)
+        assert "KHÔNG ĐẠT QC" in msg_fail
+        assert "KHÔNG ĐẠT QC" in panel.stack_summary_text.toPlainText()
+        saved = json.loads(fail_json.read_text(encoding="utf-8"))
+        assert saved["status"] == "FAIL"
+        assert saved["passed"] is False
+        assert saved["approved"] is False
+        assert saved["not_for_clinical_use"] is True
+        # Control char in filename path fails closed
+        assert "LỖI lưu bản nháp" in panel.on_export_stackable_draft(str(tmp_path / "bad\nname.json"))
+    finally:
+        cleanup()
+
+
+def test_lab_calibrator_stale_save_strict_parse_multilot_and_bad_profile_jsons(
+    tmp_path: Path,
+) -> None:
+    qt_mod, ctk_mod, slicer_mod, _ = _make_fake_qt_modules(property_mode=True, with_ctk=True)
+    gwp, cleanup = _load_isolated_panel_module(qt_mod, ctk_mod, slicer_mod)
+    try:
+        panel = gwp.GuideWindowPanel()
+
+        # Populate valid Lot A and save
+        panel.lab_printer_edit.setText("Phrozen Sonic Mini 8K")
+        panel.lab_resin_edit.setText("NextDent SG")
+        panel.lab_resin_lot_edit.setText("LOT-2026A")
+        panel.lab_layer_um_edit.setText("50")
+        panel.lab_meas_x_edit.setText("19.90")
+        panel.lab_meas_y_edit.setText("19.92")
+        panel.lab_meas_z_edit.setText("19.96")
+        panel.lab_bore_index_combo.setCurrentIndex(1)  # 0 (-0.05 mm)
+        panel.lab_best_tooth_gap_edit.setText("0.15")
+        assert "Đã tính nháp hồ sơ" in panel.on_compute_calibration_profile()
+        lot_a_path = tmp_path / "lot_a.json"
+        assert "Đã lưu hồ sơ" in panel.on_save_calibration_profile(lot_a_path)
+        assert panel.lab_save_profile_btn.enabled is True
+
+        # Editing measurements after save disables Save and blocks silent stale re-save!
+        panel.lab_meas_x_edit.setText("19.85")
+        assert panel.lab_save_profile_btn.enabled is False
+        stale_path = tmp_path / "stale_overwrite.json"
+        assert "Chưa tính lại hồ sơ" in panel.on_save_calibration_profile(stale_path)
+        assert not stale_path.exists()
+
+        # Reject underscores and non-ASCII digits in decimal text
+        panel.lab_meas_x_edit.setText("1_9.90")
+        assert "Chưa tính được hồ sơ" in panel.on_compute_calibration_profile()
+        panel.lab_meas_x_edit.setText("١٩.٩٠")
+        assert "Chưa tính được hồ sơ" in panel.on_compute_calibration_profile()
+        panel.lab_meas_x_edit.setText("19.90")
+
+        # Reject float bore_idx_raw (would otherwise truncate 0.9 -> 0)
+        panel.lab_bore_index_combo.addItem("Bad float", 0.9)
+        panel.lab_bore_index_combo.setCurrentIndex(panel.lab_bore_index_combo.count() - 1)
+        assert "Chưa tính được hồ sơ" in panel.on_compute_calibration_profile()
+        panel.lab_bore_index_combo.setCurrentIndex(1)
+
+        # Save Lot B (same printer/resin/layer_um) -> both lots stay distinct and labeled!
+        panel.lab_resin_lot_edit.setText("LOT-2026B")
+        panel.lab_meas_x_edit.setText("19.94")
+        assert "Đã tính nháp hồ sơ" in panel.on_compute_calibration_profile()
+        lot_b_path = tmp_path / "lot_b.json"
+        assert "Đã lưu hồ sơ" in panel.on_save_calibration_profile(lot_b_path)
+        assert panel.lab_profile_combo.count() == 3  # blank + Lot A + Lot B
+        combo_labels = [panel.lab_profile_combo._items[i][0] for i in range(panel.lab_profile_combo.count())]
+        assert any("LOT-2026A" in lbl for lbl in combo_labels)
+        assert any("LOT-2026B" in lbl for lbl in combo_labels)
+        # Ambiguous profile_id lookup across two lots fails closed
+        shared_pid = panel.active_calibration_profile().profile_id
+        assert "trùng mã" in panel.on_select_calibration_profile(shared_pid)
+        assert panel.active_calibration_profile() is None
+
+        # Symlink, dangling symlink, symlinked parent, corrupt JSON, duplicate keys,
+        # review_mode promotion, and PHI contamination MUST all fail closed
+        sym_prof = tmp_path / "sym_prof.json"
+        sym_prof.symlink_to(lot_a_path)
+        assert "LỖI mở hồ sơ" in panel.on_load_calibration_profile(sym_prof)
+
+        dangling = tmp_path / "dangling.json"
+        dangling.symlink_to(tmp_path / "missing.json")
+        assert "LỖI mở hồ sơ" in panel.on_load_calibration_profile(dangling)
+
+        real_dir = tmp_path / "real_dir"
+        real_dir.mkdir()
+        (real_dir / "ok.json").write_text(lot_a_path.read_text(encoding="utf-8"), encoding="utf-8")
+        sym_dir = tmp_path / "sym_dir"
+        sym_dir.symlink_to(real_dir)
+        assert "LỖI mở hồ sơ" in panel.on_load_calibration_profile(sym_dir / "ok.json")
+
+        corrupt = tmp_path / "corrupt.json"
+        corrupt.write_text("{not valid json", encoding="utf-8")
+        assert "LỖI mở hồ sơ" in panel.on_load_calibration_profile(corrupt)
+
+        dup = tmp_path / "dup.json"
+        raw_obj = json.loads(lot_a_path.read_text(encoding="utf-8"))
+        dup_text = lot_a_path.read_text(encoding="utf-8").replace(
+            '"approved": false,',
+            '"approved": false,\n  "approved": false,',
+            1,
+        )
+        assert dup_text != lot_a_path.read_text(encoding="utf-8")
+        dup.write_text(dup_text, encoding="utf-8")
+        assert "LỖI mở hồ sơ" in panel.on_load_calibration_profile(dup)
+
+        promoted = dict(raw_obj, review_mode="verified")
+        promoted_path = tmp_path / "promoted.json"
+        promoted_path.write_text(json.dumps(promoted), encoding="utf-8")
+        assert "LỖI mở hồ sơ" in panel.on_load_calibration_profile(promoted_path)
+
+        phi_obj = dict(raw_obj, resin_lot_id="0912345678")
+        phi_path = tmp_path / "phi.json"
+        phi_path.write_text(json.dumps(phi_obj), encoding="utf-8")
+        assert "LỖI mở hồ sơ" in panel.on_load_calibration_profile(phi_path)
+
+        phi_name = dict(raw_obj, printer_model="PatientName: Nguyen Van A")
+        phi_name_path = tmp_path / "phi_name.json"
+        phi_name_path.write_text(json.dumps(phi_name), encoding="utf-8")
+        assert "LỖI mở hồ sơ" in panel.on_load_calibration_profile(phi_name_path)
+    finally:
+        cleanup()

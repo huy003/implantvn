@@ -73,6 +73,8 @@ _LAB_BADGE_VI = (
     "LAB_MEASURED | draft_lab | Không tự bịa số đo | Chưa duyệt lâm sàng"
 )
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
+_REDUCTION_Z_UNSET = -501.0
+_REDUCTION_Z_UNSET_CUTOFF = -500.5
 
 _SUPPORT_MODE_ITEMS: Tuple[Tuple[str, str], ...] = (
     ("bone_supported", "Tựa xương (bone_supported)"),
@@ -414,6 +416,8 @@ def _parse_decimal_text(raw: str, label_vi: str, *, required: bool = True) -> Op
         if text.count(",") > 1:
             raise GuideFitCalibratorError(f"Giá trị {label_vi} không hợp lệ.")
         text = text.replace(",", ".")
+    if "_" in text or not text.isascii():
+        raise GuideFitCalibratorError(f"Giá trị {label_vi} không hợp lệ.")
     low = text.lower()
     if low in ("nan", "+nan", "-nan", "inf", "+inf", "-inf", "infinity", "true", "false"):
         raise GuideFitCalibratorError(f"Giá trị {label_vi} phải là số thực hữu hạn.")
@@ -501,7 +505,7 @@ def _write_json_atomic(payload: Dict[str, Any], out_path: Union[str, os.PathLike
     else:
         raise StackableGuideCADError("Đường dẫn lưu tệp không hợp lệ.")
 
-    if not raw_str.strip() or "\x00" in raw_str:
+    if not raw_str.strip() or any(ord(ch) < 32 for ch in raw_str):
         raise StackableGuideCADError("Đường dẫn lưu tệp trống hoặc chứa ký tự không hợp lệ.")
     if os.name != "nt" and "\\" in raw_str:
         raise StackableGuideCADError("Đường dẫn không được chứa dấu '\\' trên hệ POSIX.")
@@ -764,13 +768,13 @@ class GuideWindowPanel:
         self._build_plan = self._target = self._temp = None
         self.last_directory = None
         self._stack_pin_plan: Optional[FixationPinPlanResult] = None
-        self._stack_pin_plan_sig: Optional[Tuple[Any, ...]] = None
         self._stack_assembly: Optional[StackableGuideAssembly] = None
         self._stack_anti_rotation_proof: Optional[AntiRotationKeyProof] = None
         self._stack_last_export: Optional[Dict[str, Any]] = None
         self._lab_last_coupon: Optional[CalibrationCoupon] = None
         self._lab_last_export: Optional[Dict[str, Any]] = None
         self._lab_draft_profile: Optional[PrinterCalibrationProfile] = None
+        self._lab_inputs_dirty: bool = False
         self._lab_profiles: Dict[str, PrinterCalibrationProfile] = {}
         self._active_calibration_profile: Optional[PrinterCalibrationProfile] = None
         self.step = step
@@ -1006,7 +1010,14 @@ class GuideWindowPanel:
         _qt_set_checked(self.stack_reduction_check, False)
         form.addRow(self.stack_reduction_check)
 
-        self.stack_reduction_z_spin = _dspin(-500.0, 500.0, 0.0, 0.5, 2, " mm")
+        self.stack_reduction_z_spin = _dspin(_REDUCTION_Z_UNSET, 500.0, _REDUCTION_Z_UNSET, 0.5, 2, " mm")
+        if hasattr(self.stack_reduction_z_spin, "setSpecialValueText"):
+            self.stack_reduction_z_spin.setSpecialValueText("Chưa nhập")
+        if hasattr(self.stack_reduction_z_spin, "setToolTip"):
+            self.stack_reduction_z_spin.setToolTip(
+                "Bắt buộc nhập cao độ Z (LPS) hoặc dùng reduction_plane_origin_lps/reduction_plane_z "
+                "của dữ liệu ca. Trạng thái 'Chưa nhập' sẽ từ chối chạy thay vì tự dùng 0,0 mm."
+            )
         _qt_set_enabled(self.stack_reduction_z_spin, False)
         form.addRow("Mặt cắt hạ xương (Z LPS)", self.stack_reduction_z_spin)
 
@@ -1780,13 +1791,13 @@ class GuideWindowPanel:
         self._discard_preview()
         _qt_disconnect_all(self._local_signals)
         self._stack_pin_plan = None
-        self._stack_pin_plan_sig = None
         self._stack_assembly = None
         self._stack_anti_rotation_proof = None
         self._stack_last_export = None
         self._lab_last_coupon = None
         self._lab_last_export = None
         self._lab_draft_profile = None
+        self._lab_inputs_dirty = False
         if self.step is not None:
             try:
                 self.step.invalidate()
@@ -1993,7 +2004,6 @@ class GuideWindowPanel:
             or self._stack_anti_rotation_proof is not None
         )
         self._stack_pin_plan = None
-        self._stack_pin_plan_sig = None
         self._stack_assembly = None
         self._stack_anti_rotation_proof = None
         self._stack_last_export = None
@@ -2008,6 +2018,29 @@ class GuideWindowPanel:
                 ["Thông số xếp tầng đã thay đổi. Cần tính toán lại trước khi xác nhận/lưu."],
             )
 
+    def _stackable_export_block_reason(self) -> Optional[str]:
+        guide_provider = getattr(self, "guide_provider", None)
+        if not callable(guide_provider):
+            return None
+        try:
+            guide = guide_provider()
+        except (AttributeError, RuntimeError, TypeError, ValueError):
+            return "Không xác định được phiên làm việc để kiểm tra quyền lưu bản nháp."
+        if guide is None:
+            return None
+        if is_ai_actor(self._actor(guide)):
+            return "AI/agent hoặc người dùng chưa định danh không được lưu bản nháp máng xếp tầng."
+        session = getattr(guide, "session", None)
+        if session is not None:
+            layers = getattr(session, "layers", None)
+            gate = getattr(session, "gate", None)
+            if (
+                (layers is not None and getattr(layers, "mode", None) != "clinician")
+                or (gate is not None and getattr(gate, "is_intake_blocked", None) is True)
+            ):
+                return "Cần mở chế độ bác sĩ và hồ sơ không bị khóa QC trước khi lưu bản nháp máng xếp tầng."
+        return None
+
     def _sync_stackable_buttons(self, *_args: Any) -> None:
         has_asm = self._stack_assembly is not None
         has_base = (
@@ -2017,11 +2050,12 @@ class GuideWindowPanel:
             and self._stack_assembly.implant_drilling_tier is not None
         )
         confirmed = _qt_checked(self.stack_confirm_check)
+        export_allowed = has_asm and confirmed and (self._stackable_export_block_reason() is None)
         _qt_set_enabled(self.stack_reduction_z_spin, _qt_checked(self.stack_reduction_check))
         _qt_set_enabled(self.stack_verify_key_btn, has_base)
-        _qt_set_enabled(self.stack_export_json_btn, has_asm and confirmed)
+        _qt_set_enabled(self.stack_export_json_btn, export_allowed)
 
-    def _read_stackable_config(self) -> Tuple[StackableGuideDesignConfig, int, bool, float, bool]:
+    def _read_stackable_config(self) -> Tuple[StackableGuideDesignConfig, int, bool, Optional[float], bool]:
         defaults = StackableGuideDesignConfig()
         support_mode = str(_qt_combo_data(self.stack_support_combo, defaults.support_mode))
         coupling_kind = str(_qt_combo_data(self.stack_coupling_combo, defaults.coupling_kind))
@@ -2047,11 +2081,11 @@ class GuideWindowPanel:
             else defaults.max_total_stack_height_mm
         )
         inc_reduction = _qt_checked(self.stack_reduction_check)
-        red_z = (
-            float(_qt_value(self.stack_reduction_z_spin, -3.0))
-            if self.stack_reduction_z_spin is not None
-            else -3.0
-        )
+        red_z: Optional[float] = None
+        if self.stack_reduction_z_spin is not None:
+            raw_z = float(_qt_value(self.stack_reduction_z_spin, _REDUCTION_Z_UNSET))
+            if math.isfinite(raw_z) and raw_z > _REDUCTION_Z_UNSET_CUTOFF:
+                red_z = 0.0 if raw_z == 0.0 else raw_z
         inc_pickup = _qt_checked(self.stack_pickup_check)
         cfg = StackableGuideDesignConfig(
             preset_source="bsr_observed",
@@ -2076,7 +2110,6 @@ class GuideWindowPanel:
         ctx = self._resolve_stackable_context(context)
         if ctx is None:
             self._stack_pin_plan = None
-            self._stack_pin_plan_sig = None
             self._sync_stackable_buttons()
             return self._stack_report(
                 "Thiếu dữ liệu cung hàm cho chốt cố định",
@@ -2125,14 +2158,12 @@ class GuideWindowPanel:
             )
         except (StackableGuideCADError, TypeError, ValueError) as exc:
             self._stack_pin_plan = None
-            self._stack_pin_plan_sig = None
             self._sync_stackable_buttons()
             return self._stack_report(
                 f"LỖI đề xuất chốt: {exc}",
                 [_STACKABLE_BADGE_VI, f"Không thể đề xuất chốt cố định: {exc}"],
             )
         self._stack_pin_plan = plan
-        self._stack_pin_plan_sig = (id(ctx), pin_count, cfg.pin_diameter_mm)
         self._sync_stackable_buttons()
         badge = "FEASIBLE (NHÁP)" if plan.feasible else "INFEASIBLE — KHÔNG ĐẠT"
         return self._stack_report(
@@ -2180,12 +2211,22 @@ class GuideWindowPanel:
             arg_red_origin: Optional[Any] = None
             arg_red_z: Optional[float] = None
             if inc_red:
-                if ctx_red_origin is not None:
-                    arg_red_origin = ctx_red_origin
-                elif ctx_red_z is not None and self.stack_reduction_z_spin is None:
-                    arg_red_z = float(ctx_red_z)
-                else:
+                if red_z is not None:
                     arg_red_z = red_z
+                elif ctx_red_origin is not None:
+                    arg_red_origin = ctx_red_origin
+                elif ctx_red_z is not None:
+                    if type(ctx_red_z) is bool:
+                        raise StackableGuideCADError("reduction_plane_z không hợp lệ (không được là bool).")
+                    parsed_ctx_z = float(ctx_red_z)
+                    if not math.isfinite(parsed_ctx_z):
+                        raise StackableGuideCADError("reduction_plane_z phải là số thực hữu hạn.")
+                    arg_red_z = 0.0 if parsed_ctx_z == 0.0 else parsed_ctx_z
+                else:
+                    raise StackableGuideCADError(
+                        "Chưa nhập cao độ mặt cắt hạ xương (Z LPS) và thiếu "
+                        "reduction_plane_origin_lps/reduction_plane_z. Hệ thống không tự dùng tọa độ mặc định."
+                    )
             explicit_plan = _extract_stackable_context_value(ctx, "fixation_pin_plan", None)
             assembly = design_stackable_guide_assembly(
                 arch,
@@ -2280,15 +2321,11 @@ class GuideWindowPanel:
                 "Chưa có bản nháp máng xếp tầng để lưu",
                 [_STACKABLE_BADGE_VI, "Hãy chạy 'Tính lắp ghép & QC' trước khi lưu JSON."],
             )
-        guide_provider = getattr(self, "guide_provider", None)
-        guide = guide_provider() if callable(guide_provider) else None
-        if guide is not None and is_ai_actor(self._actor(guide)):
+        block_reason = self._stackable_export_block_reason()
+        if block_reason is not None:
             return self._stack_report(
-                "Từ chối lưu bản nháp (tác nhân AI/chưa định danh)",
-                [
-                    _STACKABLE_BADGE_VI,
-                    "AI/agent hoặc người dùng chưa định danh không được lưu bản nháp máng xếp tầng.",
-                ],
+                "Từ chối lưu bản nháp (chưa đủ quyền hoặc hồ sơ bị khóa)",
+                [_STACKABLE_BADGE_VI, block_reason],
             )
         if not _qt_checked(self.stack_confirm_check):
             return self._stack_report(
@@ -2329,14 +2366,22 @@ class GuideWindowPanel:
                 [_STACKABLE_BADGE_VI, f"Không thể lưu bản nháp JSON: {exc}"],
             )
         self._stack_last_export = meta
+        qc_note = (
+            "chưa duyệt lâm sàng"
+            if asm.passed
+            else "KHÔNG ĐẠT QC — KHÔNG DÙNG SẢN XUẤT"
+        )
+        lines = [
+            _STACKABLE_BADGE_VI,
+            f"Tệp: {meta['file_name']} ({meta['byte_size']} byte)",
+            f"SHA-256: {meta['sha256']}",
+            "Trạng thái trong tệp: approved=False, draft_ai=True, not_for_clinical_use=True.",
+        ]
+        if not asm.passed:
+            lines.append("CẢNH BÁO: Bản nháp này KHÔNG ĐẠT QC (status=FAIL), chỉ dùng rà soát kỹ thuật.")
         return self._stack_report(
-            f"Đã lưu bản nháp {meta['file_name']} (chưa duyệt lâm sàng)",
-            [
-                _STACKABLE_BADGE_VI,
-                f"Tệp: {meta['file_name']} ({meta['byte_size']} byte)",
-                f"SHA-256: {meta['sha256']}",
-                "Trạng thái trong tệp: approved=False, draft_ai=True, not_for_clinical_use=True.",
-            ],
+            f"Đã lưu bản nháp {meta['file_name']} ({qc_note})",
+            lines,
         )
 
     # --- 3D-Printer Guide Fit Calibrator (DoD #12, ivn.guide_fit_calibrator) ---
@@ -2360,31 +2405,47 @@ class GuideWindowPanel:
 
     def _invalidate_lab_draft_profile(self, *_args: Any) -> None:
         self._lab_draft_profile = None
+        self._lab_inputs_dirty = True
         self._sync_lab_buttons()
 
     def _on_lab_nominal_changed(self, *_args: Any) -> None:
         self._lab_last_coupon = None
         self._lab_last_export = None
         self._lab_draft_profile = None
+        self._lab_inputs_dirty = True
         self._sync_lab_buttons()
 
     def _sync_lab_buttons(self) -> None:
         _qt_set_enabled(self.lab_export_stl_btn, self._lab_last_coupon is not None)
-        can_save = (self._lab_draft_profile is not None) or (self._active_calibration_profile is not None)
+        can_save = (self._lab_draft_profile is not None) or (
+            self._active_calibration_profile is not None and not self._lab_inputs_dirty
+        )
         _qt_set_enabled(self.lab_save_profile_btn, can_save)
 
-    def _refresh_lab_profile_combo(self, selected_id: str = "") -> None:
+    @staticmethod
+    def _lab_profile_key(profile: PrinterCalibrationProfile) -> str:
+        if profile.resin_lot_id:
+            return f"{profile.profile_id}::{profile.resin_lot_id}"
+        return profile.profile_id
+
+    @staticmethod
+    def _lab_profile_label(profile: PrinterCalibrationProfile) -> str:
+        printer = _sanitize_ui_status_text(profile.printer_model)
+        resin = _sanitize_ui_status_text(profile.resin_name)
+        lot = f" · lô {_sanitize_ui_status_text(profile.resin_lot_id)}" if profile.resin_lot_id else ""
+        return f"{printer} · {resin}{lot} ({profile.layer_height_um:.0f} µm)"
+
+    def _refresh_lab_profile_combo(self, selected_key: str = "") -> None:
         combo = self.lab_profile_combo
         if combo is None:
             return
         _qt_block_signals(combo, True)
         combo.clear()
         combo.addItem("Chưa chọn hồ sơ (bsr_observed)", "")
-        for pid, prof in sorted(self._lab_profiles.items()):
-            label = f"{prof.printer_model} · {prof.resin_name} ({prof.layer_height_um:.0f} µm)"
-            combo.addItem(label, pid)
-        if selected_id:
-            _qt_set_combo_data(combo, selected_id)
+        for pkey, prof in sorted(self._lab_profiles.items()):
+            combo.addItem(self._lab_profile_label(prof), pkey)
+        if selected_key:
+            _qt_set_combo_data(combo, selected_key)
         elif hasattr(combo, "setCurrentIndex"):
             combo.setCurrentIndex(0)
         _qt_block_signals(combo, False)
@@ -2498,9 +2559,16 @@ class GuideWindowPanel:
             bore_idx_raw = _qt_combo_data(self.lab_bore_index_combo, None)
             bore_idx: Optional[int] = None
             if bore_idx_raw is not None and bore_idx_raw != "":
-                if type(bore_idx_raw) is bool:
+                if type(bore_idx_raw) is int:
+                    bore_idx = bore_idx_raw
+                elif isinstance(bore_idx_raw, str):
+                    stripped_idx = bore_idx_raw.strip()
+                    digits = stripped_idx[1:] if stripped_idx.startswith("-") else stripped_idx
+                    if not (digits and digits.isascii() and digits.isdigit()):
+                        raise GuideFitCalibratorError("Chỉ số lỗ vừa nhất không hợp lệ.")
+                    bore_idx = int(stripped_idx)
+                else:
                     raise GuideFitCalibratorError("Chỉ số lỗ vừa nhất không hợp lệ.")
-                bore_idx = int(bore_idx_raw)
             if bore_idx is None and meas_bore is None:
                 raise GuideFitCalibratorError(
                     "Chưa chọn lỗ ống vừa nhất hoặc nhập đường kính lỗ đo thực tế. "
@@ -2536,12 +2604,14 @@ class GuideWindowPanel:
             )
         except (GuideFitCalibratorError, TypeError, ValueError) as exc:
             self._lab_draft_profile = None
+            self._lab_inputs_dirty = True
             self._sync_lab_buttons()
             return self._lab_report(
                 f"Chưa tính được hồ sơ: {exc}",
                 [_LAB_BADGE_VI, f"Từ chối tính hồ sơ hiệu chuẩn: {exc}"],
             )
         self._lab_draft_profile = profile
+        self._lab_inputs_dirty = False
         self._sync_lab_buttons()
         return self._lab_report(
             f"Đã tính nháp hồ sơ: {profile.profile_id} (chưa lưu tệp, chưa duyệt)",
@@ -2549,6 +2619,15 @@ class GuideWindowPanel:
         )
 
     def on_save_calibration_profile(self, out_path: Optional[Any] = None) -> str:
+        if self._lab_draft_profile is None and self._lab_inputs_dirty:
+            return self._lab_report(
+                "Chưa tính lại hồ sơ hiệu chuẩn sau khi sửa số đo",
+                [
+                    _LAB_BADGE_VI,
+                    "Thông số đo đã thay đổi — hãy bấm 'Tính hồ sơ hiệu chuẩn' trước khi lưu "
+                    "(không tự lưu lại hồ sơ cũ).",
+                ],
+            )
         profile = self._lab_draft_profile or self._active_calibration_profile
         if profile is None:
             return self._lab_report(
@@ -2577,10 +2656,12 @@ class GuideWindowPanel:
                 f"LỖI lưu hồ sơ máy in: {exc}",
                 [_LAB_BADGE_VI, f"Không thể lưu hồ sơ hiệu chuẩn: {exc}"],
             )
-        self._lab_profiles[profile.profile_id] = profile
+        slot_key = self._lab_profile_key(profile)
+        self._lab_profiles[slot_key] = profile
         self._active_calibration_profile = profile
         self._lab_draft_profile = None
-        self._refresh_lab_profile_combo(profile.profile_id)
+        self._lab_inputs_dirty = False
+        self._refresh_lab_profile_combo(slot_key)
         self._sync_lab_buttons()
         lines = [
             f"Đã lưu hồ sơ: {meta['file_name']} ({meta['byte_size']} byte)",
@@ -2614,10 +2695,12 @@ class GuideWindowPanel:
                 f"LỖI mở hồ sơ máy in: {exc}",
                 [_LAB_BADGE_VI, f"Không thể mở hồ sơ hiệu chuẩn: {exc}"],
             )
-        self._lab_profiles[profile.profile_id] = profile
+        slot_key = self._lab_profile_key(profile)
+        self._lab_profiles[slot_key] = profile
         self._active_calibration_profile = profile
         self._lab_draft_profile = None
-        self._refresh_lab_profile_combo(profile.profile_id)
+        self._lab_inputs_dirty = False
+        self._refresh_lab_profile_combo(slot_key)
         self._sync_lab_buttons()
         return self._lab_report(
             f"Đã chọn hồ sơ {profile.profile_id} (draft_lab, chưa duyệt)",
@@ -2637,7 +2720,19 @@ class GuideWindowPanel:
                 _LAB_BADGE_VI,
                 ["Chưa chọn hồ sơ máy in. Dùng tham số bsr_observed cho đến khi nạp/chọn hồ sơ lab."],
             )
+        resolved_key = selected
         prof = self._lab_profiles.get(selected)
+        if prof is None:
+            matches = [(k, p) for k, p in self._lab_profiles.items() if p.profile_id == selected]
+            if len(matches) == 1:
+                resolved_key, prof = matches[0]
+            elif len(matches) > 1:
+                self._active_calibration_profile = None
+                self._sync_lab_buttons()
+                return self._lab_report(
+                    "Có nhiều hồ sơ trùng mã (khác lô nhựa)",
+                    [_LAB_BADGE_VI, "Hãy chọn đúng lô nhựa trực tiếp từ danh sách hồ sơ máy in."],
+                )
         if prof is None:
             self._active_calibration_profile = None
             self._sync_lab_buttons()
@@ -2648,7 +2743,7 @@ class GuideWindowPanel:
         self._active_calibration_profile = prof
         if self.lab_profile_combo is not None:
             _qt_block_signals(self.lab_profile_combo, True)
-            _qt_set_combo_data(self.lab_profile_combo, selected)
+            _qt_set_combo_data(self.lab_profile_combo, resolved_key)
             _qt_block_signals(self.lab_profile_combo, False)
         self._sync_lab_buttons()
         return self._lab_report(
@@ -2678,6 +2773,7 @@ class GuideWindowPanel:
                 self.lab_bore_index_combo.setCurrentIndex(0)
             _qt_block_signals(self.lab_bore_index_combo, False)
         self._lab_draft_profile = None
+        self._lab_inputs_dirty = False
         self._sync_lab_buttons()
         return self._lab_report(
             _LAB_BADGE_VI,
