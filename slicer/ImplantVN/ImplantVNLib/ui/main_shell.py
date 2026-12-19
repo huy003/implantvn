@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 import math
 import os
+import re
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
@@ -297,19 +298,35 @@ def _format_clinician_gate_note(note_vi: str) -> str:
     return text
 
 
+_CATALOG_PATH_WITH_FILE_RE = re.compile(
+    r"\bfile\s+config/catalogs/real_catalog\.local\.json",
+    re.IGNORECASE,
+)
+
+
+def _sanitize_catalog_path_note(text: str) -> str:
+    """Replace raw local catalog paths with Vietnamese copy without duplicating ``file``."""
+    out = text.replace(
+        "Thiếu catalog implant tại máy: config/catalogs/real_catalog.local.json",
+        "Thiếu catalog implant thật tại máy (cần nạp file cấu hình catalog hãng)",
+    )
+    out = _CATALOG_PATH_WITH_FILE_RE.sub(
+        lambda m: f"{m.group(0)[:4]} cấu hình catalog hãng tại máy",
+        out,
+    )
+    out = out.replace(
+        "config/catalogs/real_catalog.local.json",
+        "file cấu hình catalog hãng tại máy",
+    )
+    return out
+
+
 def _format_clinician_missing_note(step_idx: int, note: str) -> str:
     """Sanitize raw catalog paths and deduplicate nested ``Bước X đang khóa`` prefixes."""
     text = str(note or "").strip()
     if not text:
         return ""
-    text = text.replace(
-        "Thiếu catalog implant tại máy: config/catalogs/real_catalog.local.json",
-        "Thiếu catalog implant thật tại máy (cần nạp file cấu hình catalog hãng)",
-    )
-    text = text.replace(
-        "config/catalogs/real_catalog.local.json",
-        "file cấu hình catalog hãng tại máy",
-    )
+    text = _sanitize_catalog_path_note(text)
     dup_prefix = f"Bước {step_idx} đang khóa vì thiếu dữ liệu: "
     if text.startswith(dup_prefix):
         rest = text[len(dup_prefix):].strip()
@@ -1152,15 +1169,7 @@ class ImplantVNShellView:
 
     def _set_status(self, message: str) -> None:
         if self._status_label is not None:
-            raw = str(message)
-            raw = raw.replace(
-                "Thiếu catalog implant tại máy: config/catalogs/real_catalog.local.json",
-                "Thiếu catalog implant thật tại máy (cần nạp file cấu hình catalog hãng)",
-            )
-            raw = raw.replace(
-                "config/catalogs/real_catalog.local.json",
-                "file cấu hình catalog hãng tại máy",
-            )
+            raw = _sanitize_catalog_path_note(str(message))
             text = _sanitize_ui_status_text(raw)
             if hasattr(self._status_label, "setToolTip"):
                 self._status_label.setToolTip(text)

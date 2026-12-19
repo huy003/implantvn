@@ -1,0 +1,488 @@
+"""Regression tests for HOTFIX-LIVE-GUI-DOCTOR-QA (live 3D Slicer 5.8.1 Doctor-QA #222).
+
+Covers:
+(a) PythonQt property-vs-method safety in scripts/doctor_qa_e2e.py (dp.table.rowCount,
+    log_model.rowCount, shell._tabs.count/currentIndex, label text, cancel_btn.visible)
+    plus AST audit preventing zero-arg calls on Qt Q_PROPERTY getters.
+(b) main_shell catalog path sanitization (zero 'file file' duplicate across _sanitize_catalog_path_note,
+    _format_clinician_missing_note, and _set_status).
+(c) MultiImplantPanel busy/progress indicator visibility for multi_papilla_qc and multi_bridge_qc
+    (matching S3-PERF-1 Step 6 pattern, cleanly restored/cleared on finish/cancel/error/stale/dispose)
+    and Doctor-QA _has_progress_indicator() / FreezeDetector integration.
+"""
+from __future__ import annotations
+
+import ast
+from concurrent.futures import Future
+from pathlib import Path
+import re
+import sys
+from typing import Any
+from types import SimpleNamespace as NS
+from unittest.mock import Mock
+
+import numpy as np
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS_DIR = ROOT / "scripts"
+SLICER_EXT = ROOT / "slicer" / "ImplantVN"
+for _entry in (str(ROOT), str(SCRIPTS_DIR), str(SLICER_EXT)):
+    if _entry not in sys.path:
+        sys.path.insert(0, _entry)
+
+import doctor_qa_e2e as dqa  # noqa: E402
+from ivn.phi_f06_guard import has_explicit_phi_text  # noqa: E402
+
+
+class _FakeLabel:
+    def __init__(self, text: str = "") -> None:
+        self.text = text
+        self.tooltip = ""
+
+    def setText(self, value: str) -> None:
+        self.text = str(value)
+
+    def setToolTip(self, value: str) -> None:
+        self.tooltip = str(value)
+
+
+class _FakeTimer:
+    def __init__(self) -> None:
+        self.active = False
+
+    def start(self) -> None:
+        self.active = True
+
+    def stop(self) -> None:
+        self.active = False
+
+
+class _FakeReport:
+    def __init__(self) -> None:
+        self.plainText = ""
+
+    def toPlainText(self) -> str:
+        return self.plainText
+
+    def setPlainText(self, value: str) -> None:
+        self.plainText = str(value)
+
+    def clear(self) -> None:
+        self.plainText = ""
+
+
+def _sample_pose(x_mm: float) -> Any:
+    from ImplantVNLib.logic.implant_edit import EditPose
+
+    return EditPose(
+        platform_lps=(x_mm, 5.0, 5.0),
+        axis_lps=(0.0, 0.0, -1.0),
+        diameter_mm=4.0,
+        length_mm=10.0,
+        catalog_ref=None,
+    )
+
+
+def _bare_multi_panel() -> Any:
+    from ImplantVNLib.ui import multi_implant_panel as multi_ui
+
+    panel = object.__new__(multi_ui.MultiImplantPanel)
+    panel._disposed = False
+    panel.editors = {
+        45: NS(current_pose=_sample_pose(3.0)),
+        46: NS(current_pose=_sample_pose(10.0)),
+    }
+    panel.nodes = {"buccal": NS(currentNode=lambda: None)}
+    panel.bundle = NS(pathway="mandible", is_real=False)
+    panel.session = NS(gate=NS(graph=None))
+    panel.step = NS(future=None, result=None, invalidate=Mock(), dispose=Mock())
+    panel.timer = _FakeTimer()
+    panel._observers = []
+    panel.preview_node = None
+    panel.report = _FakeReport()
+    panel.status = _FakeLabel()
+    panel.papilla_label = _FakeLabel()
+    panel.allonx_label = _FakeLabel()
+    panel._papilla_future = None
+    panel._papilla_cancel = None
+    panel._papilla_prev_label_text = None
+    panel.papilla_qc_bundle = None
+    panel.papilla_qc_error = None
+    panel._allonx_future = None
+    panel._allonx_cancel = None
+    panel._allonx_prev_label_text = None
+    panel._allonx_generation = 0
+    panel._allonx_submitted_gen = None
+    panel.allonx_qc_bundles = multi_ui._empty_allonx_bundles()
+    panel._allonx_raw_bundles = {}
+    panel.prosthetic_mode = NS(currentData=multi_ui.MODE_FIXED_BRIDGE)
+    panel.cantilever_left_spin = NS(value=0.0)
+    panel.cantilever_right_spin = NS(value=0.0)
+    return panel
+
+
+# ---------------------------------------------------------------------------
+# (a) PythonQt int property vs callable method safety + AST audit
+# ---------------------------------------------------------------------------
+def test_qt_attr_helpers_handle_pythonqt_properties_and_callables() -> None:
+    assert dqa._qt_int(NS(rowCount=3), "rowCount", 0) == 3
+    assert dqa._qt_int(NS(rowCount=lambda: 4), "rowCount", 0) == 4
+    assert dqa._qt_int(NS(rowCount=0), "rowCount", 5) == 0
+    assert dqa._qt_int(NS(rowCount=None), "rowCount", 2) == 2
+    assert dqa._qt_int(NS(), "rowCount", 7) == 7
+
+    assert dqa._qt_int(NS(count=2), "count", 0) == 2
+    assert dqa._qt_int(NS(count=lambda: 5), "count", 0) == 5
+    assert dqa._qt_int(NS(currentIndex=1), "currentIndex", -1) == 1
+    assert dqa._qt_int(NS(currentIndex=lambda: 0), "currentIndex", -1) == 0
+
+    assert dqa._qt_attr_value(NS(text="Đang tính..."), "text", "") == "Đang tính..."
+    assert dqa._qt_attr_value(NS(text=lambda: "Đang đánh giá"), "text", "") == "Đang đánh giá"
+    assert dqa._qt_attr_value(NS(visible=True), "visible", False) is True
+    assert dqa._qt_attr_value(NS(visible=lambda: True), "visible", False) is True
+
+
+def test_doctor_qa_e2e_has_zero_pythonqt_qproperty_method_calls() -> None:
+    """Guard scripts/doctor_qa_e2e.py against calling PythonQt Q_PROPERTY getters as methods."""
+    source = (SCRIPTS_DIR / "doctor_qa_e2e.py").read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    # Names that PythonQt exposes as properties on QWidget/QTableWidget/QTabWidget/QComboBox/etc.
+    forbidden_zero_arg_calls = {
+        "rowCount",
+        "columnCount",
+        "count",
+        "text",
+        "value",
+        "isChecked",
+        "checked",
+        "isVisible",
+        "visible",
+        "isEnabled",
+        "enabled",
+        "currentIndex",
+        "currentText",
+        "currentData",
+        "currentRow",
+        "currentColumn",
+        "title",
+        "windowTitle",
+        "objectName",
+        "collapsed",
+        "plainText",
+        "applicationVersion",
+    }
+    offenders = []
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr in forbidden_zero_arg_calls
+            and len(node.args) == 0
+            and not node.keywords
+        ):
+            offenders.append(f"L{node.lineno}:{ast.unparse(node)}")
+    assert offenders == [], f"PythonQt Q_PROPERTY called as method: {offenders}"
+
+
+def test_scan_error_log_delta_accepts_int_property_and_callable_rowcount() -> None:
+    for row_count in (2, lambda: 2):
+        log_model = NS(
+            rowCount=row_count,
+            index=lambda r, c: (r, c),
+            data=lambda idx: {
+                1: "WARNING" if idx[0] == 0 else "ERROR",
+                2: "VTK" if idx[0] == 1 else "Qt",
+                3: "Synthetic test message",
+            }[idx[1]],
+        )
+        runner = object.__new__(dqa._InSlicerDoctorQARunner)
+        runner.slicer = NS(app=NS(errorLogModel=lambda m=log_model: m))
+        runner.auditor = dqa.PhiF06UiAuditor()
+        runner._error_log_cursor = 0
+        runner.error_counters = {
+            "qt_warning_count": 0,
+            "qt_critical_count": 0,
+            "vtk_error_count": 0,
+            "python_traceback_count": 0,
+            "unexpected_modal_count": 0,
+            "sanitized_error_samples": [],
+        }
+        runner._scan_error_log_delta()
+        assert runner.error_counters["qt_warning_count"] == 1
+        assert runner.error_counters["vtk_error_count"] == 1
+        assert runner._error_log_cursor == 2
+
+
+# ---------------------------------------------------------------------------
+# (b) main_shell status sanitization — zero duplicate 'file file'
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (
+            "không có file config/catalogs/real_catalog.local.json",
+            "không có file cấu hình catalog hãng tại máy",
+        ),
+        (
+            "không có file  config/catalogs/real_catalog.local.json",
+            "không có file cấu hình catalog hãng tại máy",
+        ),
+        (
+            "File config/catalogs/real_catalog.local.json không tồn tại",
+            "File cấu hình catalog hãng tại máy không tồn tại",
+        ),
+        (
+            "Thiếu config/catalogs/real_catalog.local.json",
+            "Thiếu file cấu hình catalog hãng tại máy",
+        ),
+        (
+            "Thiếu catalog implant tại máy: config/catalogs/real_catalog.local.json",
+            "Thiếu catalog implant thật tại máy (cần nạp file cấu hình catalog hãng)",
+        ),
+        (
+            "thiếu profile config/catalogs/real_catalog.local.json",
+            "thiếu profile file cấu hình catalog hãng tại máy",
+        ),
+    ],
+)
+def test_main_shell_catalog_sanitization_never_duplicates_file(raw: str, expected: str) -> None:
+    from ImplantVNLib.ui import main_shell as ms
+
+    cleaned = ms._sanitize_catalog_path_note(raw)
+    assert cleaned == expected
+    assert re.search(r"\bfile\s+file\b", cleaned, re.IGNORECASE) is None
+    assert "config/catalogs/real_catalog.local.json" not in cleaned
+    assert not has_explicit_phi_text(cleaned)
+
+    # _format_clinician_missing_note path
+    missing_cleaned = ms._format_clinician_missing_note(7, raw)
+    assert missing_cleaned == "Thiếu để dùng đầy đủ: " + expected
+    assert re.search(r"\bfile\s+file\b", missing_cleaned, re.IGNORECASE) is None
+
+    # ImplantVNShellView._set_status path
+    shell = object.__new__(ms.ImplantVNShellView)
+    shell._status_label = _FakeLabel()
+    shell.chairside = NS(show_message=Mock())
+    shell._set_status(raw)
+    assert shell._status_label.text == expected
+    assert shell._status_label.tooltip == expected
+    assert re.search(r"\bfile\s+file\b", shell._status_label.text, re.IGNORECASE) is None
+    shell.chairside.show_message.assert_called_once_with(expected)
+
+
+# ---------------------------------------------------------------------------
+# (c) multi_papilla_qc & multi_bridge_qc busy/progress indicator visibility
+# ---------------------------------------------------------------------------
+def test_multi_papilla_busy_label_set_and_cleaned_across_lifecycle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ImplantVNLib.logic import multi_implant_step as multi_step
+    from ImplantVNLib.logic import papilla_platform_step as papilla_step
+    from ImplantVNLib.ui import multi_implant_panel as multi_ui
+
+    panel = _bare_multi_panel()
+    bone_lm = NS(
+        array=np.ones((2, 2, 2), dtype=np.uint8),
+        ijk_to_lps=np.eye(4, dtype=np.float64),
+        spacing_mm=(1.0, 1.0, 1.0),
+    )
+    monkeypatch.setattr(multi_step, "anatomy", lambda _b, _c: NS(bone=bone_lm))
+    futures = []
+
+    def fake_submit(_fn, *_args):
+        fut: Future = Future()
+        futures.append(fut)
+        return fut
+
+    monkeypatch.setattr(multi_ui._PAPILLA_EXECUTOR, "submit", fake_submit)
+
+    # 1. Start sets visible Vietnamese busy label; None result restores previous idle label.
+    panel.papilla_label.setText("Nhãn trước")
+    panel._start_papilla_qc(object())
+    assert panel.papilla_label.text == "Đang tính..."
+    futures[-1].set_result(None)
+    panel._publish_papilla()
+    assert panel.papilla_label.text == "Nhãn trước"
+    assert panel._papilla_prev_label_text is None
+
+    # 2. Explicit cancel clears busy label to "" (never leaves busy text or stale PASS).
+    panel.papilla_label.setText("QC cũ: PASS")
+    panel._start_papilla_qc(object())
+    assert panel.papilla_label.text == "Đang tính..."
+    panel._cancel_papilla()
+    assert panel.papilla_label.text == ""
+    assert panel._papilla_prev_label_text is None
+
+    # 3. Worker exception replaces busy label with QC_UNAVAILABLE (fail closed, not stuck).
+    panel._start_papilla_qc(object())
+    assert panel.papilla_label.text == "Đang tính..."
+    futures[-1].set_exception(RuntimeError("boom"))
+    panel._publish_papilla()
+    assert panel.papilla_label.text == papilla_step.format_papilla_platform_qc_status(
+        None, error_code="QC_UNAVAILABLE"
+    )
+    assert "Đang tính" not in panel.papilla_label.text
+
+    # 4. Success replaces busy label with formatted QC status.
+    monkeypatch.setattr(
+        papilla_step,
+        "attach_papilla_platform_qc_diagnostics",
+        lambda worker_bundle, **_kw: worker_bundle,
+    )
+    monkeypatch.setattr(
+        papilla_step,
+        "format_papilla_platform_qc_status",
+        lambda bundle, error_code=None: "QC_UNKNOWN" if error_code else f"QC gai nướu: {bundle['status']}",
+    )
+    panel._start_papilla_qc(object())
+    assert panel.papilla_label.text == "Đang tính..."
+    futures[-1].set_result({"status": "PASS"})
+    panel._publish_papilla()
+    assert panel.papilla_label.text == "QC gai nướu: PASS"
+    assert panel._papilla_prev_label_text is None
+
+    # 5. Cancelled event detected in _publish_papilla clears busy text instead of sticking.
+    panel._start_papilla_qc(object())
+    assert panel.papilla_label.text == "Đang tính..."
+    panel._papilla_cancel.set()
+    futures[-1].set_result({"status": "PASS"})
+    panel._publish_papilla()
+    assert panel.papilla_label.text == ""
+
+    # 6. Synchronous submit error clears busy state and shows QC_UNAVAILABLE.
+    monkeypatch.setattr(
+        multi_ui._PAPILLA_EXECUTOR,
+        "submit",
+        Mock(side_effect=RuntimeError("executor down")),
+    )
+    panel._start_papilla_qc(object())
+    assert panel._papilla_future is None
+    assert panel._papilla_prev_label_text is None
+    assert panel.papilla_label.text == "QC_UNKNOWN"
+
+
+def test_multi_allonx_busy_label_set_and_cleaned_across_lifecycle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ImplantVNLib.ui import multi_implant_panel as multi_ui
+
+    panel = _bare_multi_panel()
+    futures = []
+
+    def fake_submit(_fn, *_args):
+        fut: Future = Future()
+        futures.append(fut)
+        return fut
+
+    monkeypatch.setattr(multi_ui._ALLONX_EXECUTOR, "submit", fake_submit)
+
+    # 1. Start sets "Đang tính..."; empty {} restores idle text.
+    panel._start_allonx_qc()
+    assert panel.allonx_label.text == "Đang tính..."
+    futures[-1].set_result({})
+    panel._publish_allonx()
+    assert panel.allonx_label.text == ""
+
+    # 2. Dict with unrecognized keys clears stuck "Đang tính..." instead of hanging forever.
+    panel._start_allonx_qc()
+    assert panel.allonx_label.text == "Đang tính..."
+    futures[-1].set_result({"unrecognized_key": {"status": "UNKNOWN"}})
+    panel._publish_allonx()
+    assert panel.allonx_label.text == ""
+
+    # 3. Worker exception shows UNKNOWN status (fail closed, not stuck on "Đang tính...").
+    panel._start_allonx_qc()
+    assert panel.allonx_label.text == "Đang tính..."
+    futures[-1].set_exception(RuntimeError("boom"))
+    panel._publish_allonx()
+    assert "UNKNOWN" in panel.allonx_label.text
+    assert "Đang tính" not in panel.allonx_label.text
+
+    # 4. Stale generation clears busy text cleanly and never applies stale result.
+    panel._start_allonx_qc()
+    assert panel.allonx_label.text == "Đang tính..."
+    old_gen = panel._allonx_submitted_gen
+    panel._allonx_generation += 1
+    futures[-1].set_result({"passive_fit": {"error": "QC_UNAVAILABLE"}})
+    panel._allonx_submitted_gen = old_gen
+    panel._publish_allonx()
+    assert panel.allonx_label.text == ""
+
+    # 5. Valid result replaces busy label with formatted summary badge.
+    panel._start_allonx_qc()
+    assert panel.allonx_label.text == "Đang tính..."
+    futures[-1].set_result({"passive_fit": {"error": "QC_UNAVAILABLE"}})
+    panel._publish_allonx()
+    assert "QC đa trụ" in panel.allonx_label.text
+    assert "Đang tính" not in panel.allonx_label.text
+
+    # 6. Cancel clears busy text cleanly.
+    panel._start_allonx_qc()
+    assert panel.allonx_label.text == "Đang tính..."
+    panel._cancel_allonx()
+    assert panel.allonx_label.text == ""
+
+
+def test_doctor_qa_progress_indicator_detects_multi_panel_and_avoids_false_freeze() -> None:
+    def _runner_with_multi(status_text="", papilla_text="", allonx_text="", callable_text=False):
+        def _lbl(txt: str):
+            return NS(text=(lambda t=txt: t)) if callable_text else NS(text=txt)
+
+        mp = NS(
+            status=_lbl(status_text),
+            papilla_label=_lbl(papilla_text),
+            allonx_label=_lbl(allonx_text),
+        )
+        shell = NS(
+            chairside=NS(cancel_btn=NS(visible=False)),
+            _status_label=NS(text=""),
+            guide_export_panel=None,
+            prosthetic_panel=None,
+            implant_edit_panel=NS(autoplan_label=NS(text=""), multi_panel=mp),
+        )
+        runner = object.__new__(dqa._InSlicerDoctorQARunner)
+        runner.cw = NS(shell=shell)
+        return runner
+
+    assert _runner_with_multi()._has_progress_indicator() is False
+    assert _runner_with_multi(status_text="Đang đánh giá · An toàn UNKNOWN")._has_progress_indicator() is True
+    assert _runner_with_multi(papilla_text="Đang tính...")._has_progress_indicator() is True
+    assert _runner_with_multi(allonx_text="Đang tính...")._has_progress_indicator() is True
+    assert _runner_with_multi(papilla_text="Đang tính...", callable_text=True)._has_progress_indicator() is True
+
+    # FreezeDetector matches live timings from Doctor-QA #222 (8.3s papilla, 16.8s bridge).
+    fd = dqa.FreezeDetector()
+    ev_pap_busy = fd.record(
+        action_id="persona_a.real_lower.multi_papilla_qc",
+        persona="persona_a",
+        case_key="real_lower",
+        wall_elapsed_ms=8300.0,
+        main_thread_sync_block_ms=29.9,
+        progress_indicator_visible=_runner_with_multi(papilla_text="Đang tính...")._has_progress_indicator(),
+    )
+    ev_bridge_busy = fd.record(
+        action_id="persona_a.real_lower.multi_bridge_qc",
+        persona="persona_a",
+        case_key="real_lower",
+        wall_elapsed_ms=16800.0,
+        main_thread_sync_block_ms=6.7,
+        progress_indicator_visible=_runner_with_multi(
+            status_text="Đang đánh giá · An toàn UNKNOWN", allonx_text="Đang tính..."
+        )._has_progress_indicator(),
+    )
+    assert ev_pap_busy.ui_freeze_alert is False
+    assert ev_bridge_busy.ui_freeze_alert is False
+    assert fd.alerts == []
+
+    # Without busy indicator, >3000ms wall wait MUST still raise async_wait_unannounced!
+    ev_silent = fd.record(
+        action_id="persona_a.real_lower.multi_papilla_qc",
+        persona="persona_a",
+        case_key="real_lower",
+        wall_elapsed_ms=8300.0,
+        main_thread_sync_block_ms=29.9,
+        progress_indicator_visible=_runner_with_multi()._has_progress_indicator(),
+    )
+    assert ev_silent.ui_freeze_alert is True
+    assert fd.alerts[-1]["reason"] == "async_wait_unannounced"
