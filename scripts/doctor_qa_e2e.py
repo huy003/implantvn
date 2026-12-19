@@ -16,6 +16,7 @@ import argparse
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
+import logging
 import math
 import os
 from pathlib import Path
@@ -35,6 +36,9 @@ SCRIPTS_DIR = ROOT / "scripts"
 
 SCHEMA_ID = "dibix.doctor_qa_telemetry.v1"
 RUBRIC_REL_PATH = "docs/qa/DOCTOR_QA_RUBRIC.md"
+GIT_SHA_ENV = "IVN_DOCTOR_QA_GIT_SHA"
+_GIT_SHA_RE = re.compile(r"[0-9a-fA-F]{4,40}")
+_LOGGER = logging.getLogger(__name__)
 
 DEFAULT_CASES: Tuple[str, ...] = ("real_lower", "real_upper")
 PHANTOM_CASES: Tuple[str, ...] = ("r46", "r16")
@@ -103,6 +107,15 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _validate_git_sha(value: Any) -> Optional[str]:
+    if type(value) is not str:
+        return None
+    sha = value.strip()
+    if _GIT_SHA_RE.fullmatch(sha):
+        return sha
+    return None
+
+
 def _git_short_sha(root: Path = ROOT) -> str:
     try:
         res = subprocess.run(
@@ -116,12 +129,20 @@ def _git_short_sha(root: Path = ROOT) -> str:
             check=False,
             env={**os.environ, "PYTHONUTF8": "1"},
         )
-        sha = (res.stdout or "").strip()
-        if res.returncode == 0 and re.fullmatch(r"[0-9a-fA-F]{4,40}", sha):
+        sha = _validate_git_sha(res.stdout or "")
+        if res.returncode == 0 and sha is not None:
             return sha
     except (OSError, subprocess.SubprocessError):
         pass
     return "nogit"
+
+
+def _resolve_runner_git_sha(root: Path = ROOT, env: Optional[Dict[str, str]] = None) -> str:
+    local_sha = _git_short_sha(root)
+    if local_sha != "nogit":
+        return local_sha
+    source_env = os.environ if env is None else env
+    return _validate_git_sha(source_env.get(GIT_SHA_ENV)) or "nogit"
 
 
 def _safe_run_id(out_dir: Path, git_sha: str) -> str:
@@ -684,6 +705,7 @@ def build_slicer_env(
     phantom: bool = False,
     root: Path = ROOT,
     base_env: Optional[Dict[str, str]] = None,
+    git_sha: Optional[str] = None,
 ) -> Dict[str, str]:
     launcher = _import_launcher()
     child_env = launcher.build_environment(root, env=base_env, bundle_dir=bundle_dir)
@@ -697,6 +719,11 @@ def build_slicer_env(
         child_env["IVN_SHOW_PHANTOM"] = "1"
     else:
         child_env.pop("IVN_SHOW_PHANTOM", None)
+    valid_sha = _validate_git_sha(git_sha)
+    if valid_sha is not None:
+        child_env[GIT_SHA_ENV] = valid_sha
+    else:
+        child_env.pop(GIT_SHA_ENV, None)
     return child_env
 
 
@@ -756,8 +783,12 @@ def reconcile_host_telemetry(
     out_dir: Path,
     max_width: int,
     auditor: PhiF06UiAuditor,
+    host_git_sha: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Post-exit host cross-check: tracebacks in stdout, PNG IHDR cap, degraded capture."""
+    valid_host_sha = _validate_git_sha(host_git_sha)
+    if telemetry.get("git_sha") in (None, "", "nogit") and valid_host_sha is not None:
+        telemetry["git_sha"] = valid_host_sha
     errs = telemetry.setdefault(
         "error_counters",
         {
@@ -1127,8 +1158,8 @@ def _collect_visible_ui_strings(cw: Any, qt_mod: Any, auditor: PhiF06UiAuditor) 
                 if cls is not None:
                     try:
                         widgets.extend(find_children(cls))
-                    except Exception:
-                        pass
+                    except Exception as exc:  # noqa: BLE001
+                        _LOGGER.debug("collect_visible_ui_strings: findChildren skipped (%s)", type(exc).__name__)
         for w in widgets:
             try:
                 if hasattr(w, "visible") and not w.visible:
@@ -1167,7 +1198,7 @@ class _InSlicerDoctorQARunner:
         self.out_dir = out_dir
         self.shots_dir = out_dir / "screenshots"
         self.shots_dir.mkdir(parents=True, exist_ok=True)
-        self.git_sha = _git_short_sha(ROOT)
+        self.git_sha = _resolve_runner_git_sha(ROOT, os.environ)
         self.run_id = _safe_run_id(out_dir, self.git_sha)
         self.auditor = PhiF06UiAuditor()
         self.freeze = FreezeDetector(threshold_ms=FREEZE_THRESHOLD_MS)
@@ -1310,8 +1341,8 @@ class _InSlicerDoctorQARunner:
             if callable(fn):
                 try:
                     fn()
-                except Exception:
-                    pass
+                except Exception as exc:  # noqa: BLE001
+                    _LOGGER.debug("on_modal_watchdog_tick: dismiss skipped (%s)", type(exc).__name__)
 
     def _capture(self, filename: str, *, emergency: bool = False) -> Optional[Dict[str, Any]]:
         if self.cw is None or not self.shots.can_add(emergency=emergency):
@@ -1534,9 +1565,28 @@ class _InSlicerDoctorQARunner:
             ),
         )
         self._confirm_l8_seed(pose)
+        rg_before_step7 = (
+            len(shell.session.gate.graph.log),
+            {aid: (art.state, art.version) for aid, art in shell.session.gate.graph.a.items()},
+        )
+        self._click_step(7)
+        editor = shell.implant_edit_panel.editor
+        rg_after_step7 = (
+            len(shell.session.gate.graph.log),
+            {aid: (art.state, art.version) for aid, art in shell.session.gate.graph.a.items()},
+        )
+        # S2-1: Demo mode keeps a non-mutating preview_only=True editor even after L8 seed confirm.
+        demo_preview_ok = (not shell.session.demo_mode) or (
+            editor is not None
+            and editor.preview_only is True
+            and rg_after_step7 == rg_before_step7
+        )
         # DQA-04: editor.current_pose.catalog_ref (NOT editor.catalog_ref)
         checks["l8_seed_unlocked_editor"] = bool(
-            (not editor.preview_only) and (editor.current_pose.catalog_ref is None)
+            shell.session.real_seed is not None
+            and editor is not None
+            and editor.current_pose.catalog_ref is None
+            and demo_preview_ok
         )
 
         # Step 5 MPR follow & F06 GV profile
@@ -1634,9 +1684,16 @@ class _InSlicerDoctorQARunner:
         if key == "real_lower":
             self._click_step(7)
             saved_pose = ie.editor.current_pose
-            ie.multi_box.collapsed = False
+            if hasattr(ie, "open_multi"):
+                opened = ie.open_multi()
+            else:
+                ie.multi_box.collapsed = False
+                opened = ie.multi_panel is not None
             _pump(self.slicer, cycles=2)
             mp = ie.multi_panel
+            if not opened or mp is None:
+                raise AssertionError("MultiImplantPanel failed to open in Step 7")
+            checks["multi_implant_opened"] = True
             temp_nodes: List[Any] = []
             try:
                 rows, points, surfaces, values = multi_inputs(shell.session.demo_bundle)
@@ -1785,11 +1842,42 @@ class _InSlicerDoctorQARunner:
         )
         checks["draft_pdf_without_auto_approval"] = bool(pdf_ok and no_auto_approve)
 
+        qc_btn = getattr(chrome.topbar, "qc_btn", None)
+        qc_btn_clicked = False
+        if qc_btn is not None and getattr(qc_btn, "enabled", False):
+            self._run_timed(f"persona_a.{key}.open_qc_dashboard", qc_btn.click)
+            qc_btn_clicked = True
+            _pump(self.slicer, cycles=2)
         if hasattr(shell, "_tabs") and shell._tabs is not None and shell._tabs.count >= 2:
-            shell._tabs.setCurrentIndex(1)
-            _pump(self.slicer, cycles=1)
+            qc_dash_obj = getattr(shell, "qc_dashboard", None) or getattr(chrome, "qc_dashboard", None)
+            dash_w = getattr(qc_dash_obj, "widget", None)
+            is_win_fn = getattr(dash_w, "isWindow", None) if dash_w is not None else None
+            dash_standalone = bool(
+                dash_w is not None
+                and callable(is_win_fn)
+                and is_win_fn()
+                and getattr(dash_w, "visible", False)
+            )
+            if (not qc_btn_clicked or shell._tabs.currentIndex != 1) and not dash_standalone:
+                shell._tabs.setCurrentIndex(1)
+                _pump(self.slicer, cycles=1)
+            if dash_w is None and hasattr(shell.root_widget, "findChild") and hasattr(self.qt, "QFrame"):
+                dash_w = shell.root_widget.findChild(self.qt.QFrame, "DibixCaseQcDashboard")
+            dash_visible = bool(dash_w is not None and getattr(dash_w, "visible", False))
+            if qc_btn_clicked:
+                checks["qc_dashboard_topbar_visible"] = dash_visible
+            badge_lbl = getattr(qc_dash_obj, "overall_badge", None)
+            if badge_lbl is None and dash_w is not None and hasattr(dash_w, "findChild") and hasattr(self.qt, "QLabel"):
+                badge_lbl = dash_w.findChild(self.qt.QLabel, "dibixQcOverallBadge")
+            if badge_lbl is not None:
+                self._record_qc("qc_dashboard_widget", key, str(getattr(badge_lbl, "text", "") or ""))
+            elif qc_btn_clicked:
+                self._record_qc("qc_dashboard_widget", key, "ESTIMATED" if dash_visible else "UNKNOWN")
             if key == "real_lower":
                 self._capture("10_persona_a_real_lower_step9_draft_report_and_audit_tab.png")
+            if dash_standalone and dash_w is not None and getattr(dash_w, "visible", False):
+                dash_w.close()
+                _pump(self.slicer, cycles=1)
             shell._tabs.setCurrentIndex(0)
             _pump(self.slicer, cycles=1)
         dash = build_case_qc_dashboard_state(
@@ -1798,6 +1886,97 @@ class _InSlicerDoctorQARunner:
             drilling_sequence_provider=shell._provide_drilling_sequence,
         )
         self.dashboard_7domain[key] = str(dash.overall_status)
+
+        # DoD #7: Save -> clear -> reopen -> wait_auto -> verify seed/pose -> nudge +0.3 mm -> zero auto-approval
+        if key == "real_lower":
+            import numpy as np
+
+            sess_path = self.work_root / "dod7_roundtrip.ivnsess.json"
+            dod7_ok = False
+            try:
+                self._click_step(7)
+                pre_save_seed = shell.session.real_seed
+                pre_save_pose = shell.session.current_real_pose()
+                saved_path = Path(
+                    self._run_timed(
+                        f"persona_a.{key}.dod7_save_session",
+                        lambda: shell.session_panel.save(sess_path),
+                    )
+                )
+                saved_json_obj = (
+                    json.loads(saved_path.read_text(encoding="utf-8-sig"))
+                    if saved_path.is_file()
+                    else None
+                )
+                saved_ok = isinstance(saved_json_obj, dict)
+
+                self.slicer.mrmlScene.Clear(0)
+                _pump(self.slicer, cycles=3)
+
+                self._run_timed(
+                    f"persona_a.{key}.dod7_reopen_session",
+                    lambda: shell.session_panel.open(saved_path),
+                )
+                _pump(self.slicer, cycles=3)
+                reg_after = shell.reg_panel
+                if getattr(reg_after, "auto_busy", False) and hasattr(reg_after, "wait_auto"):
+                    reg_after.wait_auto()
+                    _pump(self.slicer, cycles=2)
+
+                reopened_case_ok = bool(
+                    getattr(shell.session.demo_bundle, "case_key", None) == key
+                    and shell.session.demo_mode is True
+                )
+                reopened_seed = shell.session.real_seed
+                reopened_pose = shell.session.current_real_pose()
+                pose_restored_ok = bool(
+                    pre_save_seed is not None
+                    and reopened_seed is not None
+                    and pre_save_pose is not None
+                    and reopened_pose is not None
+                    and np.allclose(reopened_seed.platform_lps, pre_save_seed.platform_lps, atol=1e-4)
+                    and np.allclose(reopened_seed.axis_lps, pre_save_seed.axis_lps, atol=1e-4)
+                    and np.allclose(reopened_pose.platform_lps, pre_save_pose.platform_lps, atol=1e-4)
+                    and np.allclose(reopened_pose.axis_lps, pre_save_pose.axis_lps, atol=1e-4)
+                )
+
+                self._click_step(7)
+                edit_editor = shell.implant_edit_panel.editor
+                pose_edited_ok = False
+                if edit_editor is not None and reopened_pose is not None:
+                    base_plat = np.asarray(edit_editor.current_pose.platform_lps, dtype=float)
+                    target_plat = base_plat + np.array([0.3, 0.0, 0.0], dtype=float)
+                    edit_editor.set_platform(target_plat.tolist())
+                    edit_editor.flush()
+                    _pump(self.slicer, cycles=2)
+                    updated_pose = edit_editor.current_pose
+                    delta_x = float(updated_pose.platform_lps[0] - base_plat[0])
+                    pose_edited_ok = bool(
+                        np.allclose(updated_pose.platform_lps, target_plat, atol=1e-3)
+                        and abs(delta_x - 0.3) <= 1e-2
+                    )
+                no_auto_approve_after_edit = (not shell.session.gate.can_export_report()) and all(
+                    shell.session.gate.step_status(i).state != "approved" for i in range(1, 10)
+                )
+                dod7_ok = bool(
+                    saved_ok
+                    and reopened_case_ok
+                    and pose_restored_ok
+                    and pose_edited_ok
+                    and no_auto_approve_after_edit
+                )
+                self._record_qc("session_roundtrip_dod7", key, "PASS" if dod7_ok else "FAIL")
+            except Exception as exc:  # noqa: BLE001
+                dod7_ok = False
+                self._record_qc("session_roundtrip_dod7", key, f"FAIL:{type(exc).__name__}")
+                _LOGGER.debug("persona_a.dod7_roundtrip failed (%s)", type(exc).__name__)
+            finally:
+                try:
+                    if sess_path.is_file():
+                        sess_path.unlink()
+                except OSError as exc:
+                    _LOGGER.debug("persona_a.dod7_roundtrip cleanup skipped (%s)", type(exc).__name__)
+            checks["dod7_session_save_reopen_edit"] = dod7_ok
         return checks
 
     def _run_persona_b(self, key: str) -> None:
@@ -1932,11 +2111,14 @@ class _InSlicerDoctorQARunner:
         self._click_step(7)
         ie = shell.implant_edit_panel
         editor = ie.editor
-        if editor is not None and editor.preview_only:
+        if shell.session.real_seed is None:
             pose = _drag_pose(shell, shell.reg_panel._model)
             _wait_until(self.slicer, lambda: (not editor.pending) and bool(editor.report_is_current), "pc pose", 60.0)
             self._confirm_l8_seed(pose)
             self._click_step(7)
+            editor = ie.editor
+        if editor is None:
+            raise AssertionError("Persona C: editor missing after Step 7")
 
         if ie.last_primary_stability_qc is None and ie.stability_btn.enabled:
             ie.torque_edit.setText("38,5")
@@ -2003,23 +2185,88 @@ class _InSlicerDoctorQARunner:
 
         self._capture("14_persona_c_indecisive_pose_drag_invalidates_qc.png")
 
-        # Undo x2 / Redo x2 pose round-trip
+        # Undo / Redo check:
+        # - Non-preview (audit) mode: CADCommandStack owns Undo x2 + Redo x2 -> exact round-trip to edited_pose.
+        # - S2-1 Demo preview_only mode: edits stay local to PlacementEditor (never pushed to CADCommandStack
+        #   or ReviewGraph) and PlacementEditor provides Undo only (no Redo), so verify Undo reverts pose
+        #   with zero ReviewGraph mutation and Redo stays inactive.
         undo_redo_ok = True
         try:
-            for _ in range(2):
-                if not chrome.dispatch_shortcut("Ctrl+Z"):
-                    shell.chairside.trigger_session_action("undo")
-                _pump(self.slicer, cycles=1)
-            for _ in range(2):
-                if not chrome.dispatch_shortcut("Ctrl+Y"):
-                    shell.chairside.trigger_session_action("redo")
-                _pump(self.slicer, cycles=1)
-            restored = shell.session.current_real_pose()
-            undo_redo_ok = bool(
-                restored is not None
-                and np.allclose(restored.platform_lps, edited_pose.platform_lps, atol=1e-6)
+            active_editor = shell.implant_edit_panel.editor
+            is_preview = bool(active_editor is not None and getattr(active_editor, "preview_only", False))
+            rg_before_undo = (
+                len(shell.session.gate.graph.log),
+                {aid: (art.state, art.version) for aid, art in shell.session.gate.graph.a.items()},
             )
-        except Exception:
+            if is_preview:
+                hist_len_before = len(getattr(active_editor, "_history", ()))
+                undo_hits = 0
+                for _ in range(2):
+                    if chrome.dispatch_shortcut("Ctrl+Z") or shell.chairside.trigger_session_action("undo"):
+                        undo_hits += 1
+                    _pump(self.slicer, cycles=1)
+                active_editor = shell.implant_edit_panel.editor
+                after_undo = (
+                    active_editor.current_pose
+                    if active_editor is not None
+                    else shell.session.current_real_pose()
+                )
+                rg_after_undo = (
+                    len(shell.session.gate.graph.log),
+                    {aid: (art.state, art.version) for aid, art in shell.session.gate.graph.a.items()},
+                )
+                pose_changed = bool(
+                    after_undo is not None
+                    and (
+                        not np.allclose(after_undo.platform_lps, edited_pose.platform_lps, atol=1e-6)
+                        or abs(float(after_undo.diameter_mm) - float(edited_pose.diameter_mm)) > 1e-6
+                        or abs(float(after_undo.length_mm) - float(edited_pose.length_mm)) > 1e-6
+                    )
+                )
+                draft_pose = getattr(shell.session, "draft_implant_pose", None)
+                draft_synced = bool(
+                    draft_pose is not None
+                    and after_undo is not None
+                    and np.allclose(draft_pose.platform_lps, after_undo.platform_lps, atol=1e-6)
+                )
+                redo_ran = bool(
+                    chrome.dispatch_shortcut("Ctrl+Y") or shell.chairside.trigger_session_action("redo")
+                )
+                _pump(self.slicer, cycles=1)
+                rg_after_redo = (
+                    len(shell.session.gate.graph.log),
+                    {aid: (art.state, art.version) for aid, art in shell.session.gate.graph.a.items()},
+                )
+                undo_redo_ok = bool(
+                    undo_hits >= 1
+                    and hist_len_before >= 2
+                    and pose_changed
+                    and draft_synced
+                    and (not redo_ran)
+                    and rg_after_undo == rg_before_undo
+                    and rg_after_redo == rg_before_undo
+                )
+            else:
+                for _ in range(2):
+                    if not chrome.dispatch_shortcut("Ctrl+Z"):
+                        shell.chairside.trigger_session_action("undo")
+                    _pump(self.slicer, cycles=1)
+                for _ in range(2):
+                    if not chrome.dispatch_shortcut("Ctrl+Y"):
+                        shell.chairside.trigger_session_action("redo")
+                    _pump(self.slicer, cycles=1)
+                active_editor = shell.implant_edit_panel.editor
+                restored = (
+                    active_editor.current_pose
+                    if active_editor is not None
+                    else shell.session.current_real_pose()
+                )
+                undo_redo_ok = bool(
+                    restored is not None
+                    and np.allclose(restored.platform_lps, edited_pose.platform_lps, atol=1e-6)
+                )
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.debug("persona_c.undo_redo failed (%s)", type(exc).__name__)
             undo_redo_ok = False
 
         # T3 trimmed storm: 1 Basic<->Full cycle, 1 reverse pass over DEMO_STEPS, 1 Ortho round-trip
@@ -2139,8 +2386,8 @@ class _InSlicerDoctorQARunner:
             if self._watchdog_timer is not None:
                 try:
                     self._watchdog_timer.stop()
-                except Exception:
-                    pass
+                except Exception as exc:  # noqa: BLE001
+                    _LOGGER.debug("run.finally: watchdog stop skipped (%s)", type(exc).__name__)
                 self._watchdog_timer = None
             try:
                 self.work_tmp.cleanup()
@@ -2215,6 +2462,7 @@ def run_host_supervisor(args: argparse.Namespace) -> int:
             bundle_dir=args.bundle_dir,
             phantom=bool(args.phantom),
             root=ROOT,
+            git_sha=git_sha,
         )
         bundle_folder = Path(child_env[launcher.BUNDLE_ENV]) if launcher.BUNDLE_ENV in child_env else None
         for key in args.cases_tuple:
@@ -2312,6 +2560,7 @@ def run_host_supervisor(args: argparse.Namespace) -> int:
         out_dir=out_dir,
         max_width=args.max_width,
         auditor=auditor,
+        host_git_sha=git_sha,
     )
     atomic_write_json(telemetry_path, telemetry)
     prompt_text = generate_vision_review_prompt(telemetry, rel_out)
