@@ -650,6 +650,86 @@ def test_deadband_z_eq_eps_se3_1500mm_and_fail_closed():
     assert "vloc" not in inspect.signature(ins._face_undercut_area).parameters
 
 
+def test_preaudit_hardening_nonfinite_huge_coords_uint64_and_star_grid():
+    import warnings
+
+    v_b, f_b = box((4.0, 4.0, 2.0))
+    # Direct uint64 faces (incl. empty array guard and out-of-range uint64)
+    ins._check_closed_outward(v_b, f_b.astype(np.uint64))
+    with pytest.raises(ins.InsertionError):
+        ins._check_closed_outward(v_b, np.empty((0, 3), dtype=np.uint64))
+    f_bad_u64 = f_b.astype(np.uint64)
+    f_bad_u64[0, 0] = np.uint64(2**63 + 1)
+    with pytest.raises(ins.InsertionError):
+        ins._check_closed_outward(v_b, f_bad_u64)
+
+    # _Grid2D rejects non-finite bounds/sort_zmax and overflowed span
+    with pytest.raises(ins.InsertionError):
+        ins._Grid2D(
+            np.array([0.0, math.nan]), np.array([1.0, 1.0]),
+            np.array([0.0, 0.0]), np.array([1.0, 1.0]),
+        )
+    with pytest.raises(ins.InsertionError):
+        ins._Grid2D(
+            np.array([0.0, 1.0]), np.array([0.5, 2.0]),
+            np.array([0.0, 0.0]), np.array([1.0, 1.0]),
+            sort_zmax=np.array([1.0, math.inf]),
+        )
+    with pytest.raises(ins.InsertionError):
+        ins._Grid2D(
+            np.array([-1e308, 1e308]), np.array([-1e308, 1e308]),
+            np.array([0.0, 0.0]), np.array([1.0, 1.0]),
+        )
+
+    # _Grid2D ULP > 1e-9*span regression: item at x=1e9+1e-3 must still be returned
+    g_far = ins._Grid2D(
+        np.array([1e9, 1e9 + 1e-3]), np.array([1e9, 1e9 + 1e-3]),
+        np.array([0.0, 0.0]), np.array([1.0, 1.0]),
+    )
+    assert 1 in g_far.query_box(1e9 + 1e-3, 1e9 + 1e-3, 0.5, 0.5)
+
+    # _Grid2D all-large branch (every box spans > 64 cells; cell_items empty)
+    k_all = 100
+    zm = np.linspace(1.0, 10.0, k_all)
+    g_all = ins._Grid2D(
+        np.full(k_all, -100.0), np.full(k_all, 100.0),
+        np.full(k_all, -100.0), np.full(k_all, 100.0),
+        sort_zmax=zm,
+    )
+    assert g_all.cell_items.size == 0 and len(g_all.large) == k_all
+    assert set(g_all.query_box_above_z(0.0, 1.0, 0.0, 1.0, 5.0, zm.tolist())) == {
+        i for i in range(k_all) if zm[i] > 5.0
+    }
+
+    # point_hit fails closed on NaN/Inf and handles huge finite ±1e30 without int64 cast warnings
+    sh = ins._ShadowMesh2D(v_b, f_b, np.array([0.0, 0.0, 1.0]), 0.05)
+    for bad_pt in (
+        [[math.nan, 0.0, 0.0]],
+        [[0.0, math.inf, 0.0]],
+        [[0.0, 0.0, -math.inf]],
+    ):
+        with pytest.raises(ins.InsertionError):
+            sh.point_hit(np.asarray(bad_pt, dtype=np.float64))
+    with warnings.catch_warnings(record=True) as rec:
+        warnings.simplefilter("always", RuntimeWarning)
+        huge_hits = sh.point_hit(np.array([[1e30, 0.0, 0.0], [-1e30, -1e30, 0.0]], dtype=np.float64))
+    assert not np.any(huge_hits)
+    assert not [w for w in rec if issubclass(w.category, RuntimeWarning)]
+
+    # Concave >16-piece star footprint exercises fp_grid use_grid=True cleanly
+    v_arch, f_arch = _make_multi_tooth_arch()
+    star = [
+        ((4.5 if i % 2 == 0 else 1.5) * math.cos(2.0 * math.pi * i / 28),
+         (4.5 if i % 2 == 0 else 1.5) * math.sin(2.0 * math.pi * i / 28))
+        for i in range(28)
+    ]
+    fp_star = FootprintSpec(star, (0.0, 0.0, 2.0), (0.0, 0.0, -1.0), -3.0, 6.0)
+    chk_star = ins.insertion_direction_check_ratio_only(
+        (v_arch, f_arch), (0.0, 0.0, -1.0), eps=0.05, max_undercut_fraction=1.0, footprint=fp_star, backend="numpy"
+    )
+    assert math.isfinite(chk_star.fraction) and 0.0 <= chk_star.fraction <= 1.0
+
+
 # ---------------------------------------------------------------------------
 # 6. Optional real-bundle parity & speed guard (skipped if env unset)
 # ---------------------------------------------------------------------------

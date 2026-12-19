@@ -152,6 +152,11 @@ def _check_closed_outward(V: np.ndarray, F: np.ndarray) -> None:
     hi = np.concatenate((np.maximum(f0, f1), np.maximum(f1, f2), np.maximum(f2, f0)))
     n_v = len(V)
     if n_v <= 2_000_000_000:
+        if lo.dtype == np.uint64 and lo.size:
+            if int(hi.max()) >= n_v:
+                raise InsertionError("faces: chỉ số ngoài phạm vi")
+            lo = lo.astype(np.int64)
+            hi = hi.astype(np.int64)
         keys = lo * np.int64(n_v) + hi
         keys.sort()
         if np.any(keys[0::2] != keys[1::2]) or np.any(keys[1:-1:2] == keys[2::2]):
@@ -678,6 +683,15 @@ class _Grid2D:
         self._epoch: int = 0
         if k == 0:
             return
+        if not (
+            np.all(np.isfinite(bx0))
+            and np.all(np.isfinite(bx1))
+            and np.all(np.isfinite(by0))
+            and np.all(np.isfinite(by1))
+        ):
+            raise InsertionError("lưới 2D: tọa độ hộp bao không hữu hạn")
+        if sort_zmax is not None and not np.all(np.isfinite(sort_zmax)):
+            raise InsertionError("lưới 2D: sort_zmax không hữu hạn")
         if domain is None:
             gx0, gx1 = float(bx0.min()), float(bx1.max())
             gy0, gy1 = float(by0.min()), float(by1.max())
@@ -685,13 +699,24 @@ class _Grid2D:
             gx0, gx1, gy0, gy1 = domain
         span_x = max(gx1 - gx0, 1e-9)
         span_y = max(gy1 - gy0, 1e-9)
-        pad = 1e-9 * max(span_x, span_y, 1.0)
+        pad = 1e-9 * max(span_x, span_y, abs(gx0), abs(gx1), abs(gy0), abs(gy1), 1.0)
         gx0 -= pad
         gx1 += pad
         gy0 -= pad
         gy1 += pad
         span_x = gx1 - gx0
         span_y = gy1 - gy0
+        if not (
+            math.isfinite(gx0)
+            and math.isfinite(gx1)
+            and math.isfinite(gy0)
+            and math.isfinite(gy1)
+            and math.isfinite(span_x)
+            and math.isfinite(span_y)
+            and span_x > 0.0
+            and span_y > 0.0
+        ):
+            raise InsertionError("lưới 2D: miền lưới không hữu hạn")
         target_cells = max(16, min(65536, k))
         aspect = span_x / span_y if span_y > 0.0 else 1.0
         nx = max(1, min(256, int(round(math.sqrt(target_cells * max(0.05, min(20.0, aspect)))))))
@@ -704,10 +729,10 @@ class _Grid2D:
         self.inv_cy = ny / span_y
         n_cells = nx * ny
 
-        ix0 = np.clip(np.floor((bx0 - gx0) * self.inv_cx).astype(np.int64), 0, nx - 1)
-        ix1 = np.clip(np.floor((bx1 - gx0) * self.inv_cx).astype(np.int64), 0, nx - 1)
-        iy0 = np.clip(np.floor((by0 - gy0) * self.inv_cy).astype(np.int64), 0, ny - 1)
-        iy1 = np.clip(np.floor((by1 - gy0) * self.inv_cy).astype(np.int64), 0, ny - 1)
+        ix0 = np.clip(np.floor((bx0 - gx0) * self.inv_cx), 0.0, float(nx - 1)).astype(np.int64)
+        ix1 = np.clip(np.floor((bx1 - gx0) * self.inv_cx), 0.0, float(nx - 1)).astype(np.int64)
+        iy0 = np.clip(np.floor((by0 - gy0) * self.inv_cy), 0.0, float(ny - 1)).astype(np.int64)
+        iy1 = np.clip(np.floor((by1 - gy0) * self.inv_cy), 0.0, float(ny - 1)).astype(np.int64)
         counts = (ix1 - ix0 + 1) * (iy1 - iy0 + 1)
 
         large_arr = np.nonzero(counts > 64)[0]
@@ -1183,6 +1208,8 @@ class _ShadowMesh2D:
         pu = Pc @ self.u
         pv = Pc @ self.v
         pz = Pc @ self.r
+        if not (np.all(np.isfinite(pu)) and np.all(np.isfinite(pv)) and np.all(np.isfinite(pz))):
+            raise InsertionError("điểm truy vấn tia chứa NaN hoặc Inf")
         eps = self.eps
         tol_z = self.tol_z
         tol_box = 1e-12 * max(self.scale, 1.0)
@@ -1191,15 +1218,15 @@ class _ShadowMesh2D:
         g = self.grid
         nx, ny = g.nx, g.ny
         gx0, gy0, inv_cx, inv_cy = g.gx0, g.gy0, g.inv_cx, g.inv_cy
-        ix0 = np.floor((pu - tol_box - gx0) * inv_cx).astype(np.int64)
-        ix1 = np.floor((pu + tol_box - gx0) * inv_cx).astype(np.int64)
-        iy0 = np.floor((pv - tol_box - gy0) * inv_cy).astype(np.int64)
-        iy1 = np.floor((pv + tol_box - gy0) * inv_cy).astype(np.int64)
-        in_grid = (ix1 >= 0) & (ix0 < nx) & (iy1 >= 0) & (iy0 < ny)
-        ix0 = np.clip(ix0, 0, nx - 1)
-        ix1 = np.clip(ix1, 0, nx - 1)
-        iy0 = np.clip(iy0, 0, ny - 1)
-        iy1 = np.clip(iy1, 0, ny - 1)
+        fx0 = np.floor((pu - tol_box - gx0) * inv_cx)
+        fx1 = np.floor((pu + tol_box - gx0) * inv_cx)
+        fy0 = np.floor((pv - tol_box - gy0) * inv_cy)
+        fy1 = np.floor((pv + tol_box - gy0) * inv_cy)
+        in_grid = (fx1 >= 0.0) & (fx0 < float(nx)) & (fy1 >= 0.0) & (fy0 < float(ny))
+        ix0 = np.clip(fx0, 0.0, float(nx - 1)).astype(np.int64)
+        ix1 = np.clip(fx1, 0.0, float(nx - 1)).astype(np.int64)
+        iy0 = np.clip(fy0, 0.0, float(ny - 1)).astype(np.int64)
+        iy1 = np.clip(fy1, 0.0, float(ny - 1)).astype(np.int64)
 
         # Fast vectorized single-cell path (covers ~99.9%+ of queries)
         single = in_grid & (ix0 == ix1) & (iy0 == iy1)
@@ -2931,15 +2958,15 @@ def _face_undercut_area(
             g = sh.grid
             nx, ny = g.nx, g.ny
             gx0, gy0, inv_cx, inv_cy = g.gx0, g.gy0, g.inv_cx, g.inv_cy
-            ix0 = np.floor((tu0_b - tol_2d - gx0) * inv_cx).astype(np.int64)
-            ix1 = np.floor((tu1_b + tol_2d - gx0) * inv_cx).astype(np.int64)
-            iy0 = np.floor((tv0_b - tol_2d - gy0) * inv_cy).astype(np.int64)
-            iy1 = np.floor((tv1_b + tol_2d - gy0) * inv_cy).astype(np.int64)
-            in_grid = (ix1 >= 0) & (ix0 < nx) & (iy1 >= 0) & (iy0 < ny)
-            ix0 = np.clip(ix0, 0, nx - 1)
-            ix1 = np.clip(ix1, 0, nx - 1)
-            iy0 = np.clip(iy0, 0, ny - 1)
-            iy1 = np.clip(iy1, 0, ny - 1)
+            fx0 = np.floor((tu0_b - tol_2d - gx0) * inv_cx)
+            fx1 = np.floor((tu1_b + tol_2d - gx0) * inv_cx)
+            fy0 = np.floor((tv0_b - tol_2d - gy0) * inv_cy)
+            fy1 = np.floor((tv1_b + tol_2d - gy0) * inv_cy)
+            in_grid = (fx1 >= 0.0) & (fx0 < float(nx)) & (fy1 >= 0.0) & (fy0 < float(ny))
+            ix0 = np.clip(fx0, 0.0, float(nx - 1)).astype(np.int64)
+            ix1 = np.clip(fx1, 0.0, float(nx - 1)).astype(np.int64)
+            iy0 = np.clip(fy0, 0.0, float(ny - 1)).astype(np.int64)
+            iy1 = np.clip(fy1, 0.0, float(ny - 1)).astype(np.int64)
             c_counts = (ix1 - ix0 + 1) * (iy1 - iy0 + 1)
 
             sc_parts_s: List[np.ndarray] = []
