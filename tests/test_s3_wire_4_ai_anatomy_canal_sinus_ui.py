@@ -38,6 +38,12 @@ from ivn.geom.grid import LabelMap
 from ivn.review import Artifact, ReviewGraph
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
+_EXT_DIR = _REPO_ROOT / "slicer" / "ImplantVN"
+_SCRIPTS_DIR = _REPO_ROOT / "scripts"
+for _p in (str(_REPO_ROOT), str(_EXT_DIR), str(_SCRIPTS_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
 _CANAL_PANEL_PATH = _REPO_ROOT / "slicer" / "ImplantVN" / "ImplantVNLib" / "ui" / "canal_panel.py"
 _SINUS_PANEL_PATH = _REPO_ROOT / "slicer" / "ImplantVN" / "ImplantVNLib" / "ui" / "sinus_panel.py"
 _EXACT_CANAL_AI_BTN = "AI tự trích xuất ống thần kinh IAN & vòng lặp trước (Nháp)"
@@ -102,11 +108,30 @@ class _FakeSignal:
             cb(*args)
 
 
+class _FakeCollapsibleButton:
+    def __init__(self, text: str = "") -> None:
+        self.text = str(text)
+        self.collapsed = False
+        self.enabled = True
+        self.visible = True
+        self.toggled = _FakeSignal()
+        self.destroyed = _FakeSignal()
+
+    def setEnabled(self, flag: bool) -> None:  # noqa: N802
+        self.enabled = bool(flag)
+
+    def setVisible(self, flag: bool) -> None:  # noqa: N802
+        self.visible = bool(flag)
+
+
 class _FakeLayout:
+    WrapAllRows = "WrapAllRows"
+
     def __init__(self, _parent: Any = None) -> None:
         self.widgets: List[Any] = []
         self.rows: List[Any] = []
         self.layouts: List[Any] = []
+        self.row_wrap_policy: Any = None
 
     def addWidget(self, w: Any) -> None:  # noqa: N802
         self.widgets.append(w)
@@ -119,6 +144,9 @@ class _FakeLayout:
 
     def setContentsMargins(self, *_args: Any) -> None:  # noqa: N802
         pass
+
+    def setRowWrapPolicy(self, policy: Any) -> None:  # noqa: N802
+        self.row_wrap_policy = policy
 
 
 class _FakeGroupBox:
@@ -196,11 +224,23 @@ class _FakeButton:
 class _FakeCheckBox:
     def __init__(self, text: str = "", *, method_style: bool = False) -> None:
         self.text = text
+        self.tooltip = ""
+        self.min_width: Optional[int] = None
+        self.size_policy: Optional[Tuple[Any, Any]] = None
         self._checked = False
         self._blocked = False
         self._method_style = method_style
         self.enabled = True
         self.toggled = _FakeSignal()
+
+    def setToolTip(self, tip: str) -> None:  # noqa: N802
+        self.tooltip = str(tip)
+
+    def setMinimumWidth(self, width: int) -> None:  # noqa: N802
+        self.min_width = int(width)
+
+    def setSizePolicy(self, h: Any, v: Any) -> None:  # noqa: N802
+        self.size_policy = (h, v)
 
     if True:
         @property
@@ -249,12 +289,18 @@ class _FakeLineEdit:
 
 
 class _FakeComboBox:
+    AdjustToMinimumContentsLengthWithIcon = "AdjustToMinimumContentsLengthWithIcon"
+
     def __init__(self, *, method_style: bool = False) -> None:
         self.items: List[str] = []
         self._idx = -1
         self._blocked = False
         self._method_style = method_style
         self.enabled = True
+        self.tooltip = ""
+        self.min_width: Optional[int] = None
+        self.size_policy: Optional[Tuple[Any, Any]] = None
+        self.size_adjust_policy: Any = None
         self.currentIndexChanged = _FakeSignal()
 
     @property
@@ -262,6 +308,18 @@ class _FakeComboBox:
         if self._method_style:
             return lambda: self._idx
         return self._idx
+
+    def setToolTip(self, tip: str) -> None:  # noqa: N802
+        self.tooltip = str(tip)
+
+    def setMinimumWidth(self, width: int) -> None:  # noqa: N802
+        self.min_width = int(width)
+
+    def setSizePolicy(self, h: Any, v: Any) -> None:  # noqa: N802
+        self.size_policy = (h, v)
+
+    def setSizeAdjustPolicy(self, policy: Any) -> None:  # noqa: N802
+        self.size_adjust_policy = policy
 
     def addItems(self, items: List[str]) -> None:  # noqa: N802
         self.items.extend(items)
@@ -290,14 +348,27 @@ class _FakeComboBox:
 
 
 class _FakeListWidget:
-    def __init__(self) -> None:
+    def __init__(self, *, method_style: bool = False) -> None:
         self.items: List[str] = []
-        self.currentRow = -1
+        self._row = -1
+        self._method_style = method_style
         self.currentRowChanged = _FakeSignal()
         self.enabled = True
 
     @property
-    def count(self) -> int:
+    def currentRow(self) -> Any:  # noqa: N802
+        if self._method_style:
+            return lambda: self._row
+        return self._row
+
+    @currentRow.setter
+    def currentRow(self, val: int) -> None:  # noqa: N802
+        self._row = int(val)
+
+    @property
+    def count(self) -> Any:
+        if self._method_style:
+            return lambda: len(self.items)
         return len(self.items)
 
     def setMaximumHeight(self, _h: int) -> None:  # noqa: N802
@@ -308,13 +379,13 @@ class _FakeListWidget:
 
     def clear(self) -> None:
         self.items.clear()
-        self.currentRow = -1
+        self._row = -1
 
     def addItem(self, text: str) -> None:  # noqa: N802
         self.items.append(str(text))
 
     def setCurrentRow(self, row: int) -> None:  # noqa: N802
-        self.currentRow = int(row)
+        self._row = int(row)
 
 
 class _FakeSpinBox:
@@ -363,9 +434,16 @@ class _FakeSpinBox:
 
 
 class _FakePlaceWidget:
-    def __init__(self) -> None:
-        self.currentNodeActive = False
+    def __init__(self, *, method_style: bool = False) -> None:
+        self._active = False
+        self._method_style = method_style
         self.activeMarkupsPlaceModeChanged = _FakeSignal()
+
+    @property
+    def currentNodeActive(self) -> Any:  # noqa: N802
+        if self._method_style:
+            return lambda: self._active
+        return self._active
 
     def setMRMLScene(self, _scene: Any) -> None:  # noqa: N802
         pass
@@ -380,7 +458,7 @@ class _FakePlaceWidget:
         pass
 
     def setCurrentNodeActive(self, flag: bool) -> None:  # noqa: N802
-        self.currentNodeActive = bool(flag)
+        self._active = bool(flag)
 
     def setCurrentNode(self, _node: Any) -> None:  # noqa: N802
         pass
@@ -423,6 +501,12 @@ class _FakeMarkups:
     def SetAttribute(self, key: str, val: str) -> None:  # noqa: N802
         self.attrs[key] = str(val)
 
+    def GetAttribute(self, key: str) -> Optional[str]:  # noqa: N802
+        return self.attrs.get(key)
+
+    def RemoveAttribute(self, key: str) -> None:  # noqa: N802
+        self.attrs.pop(key, None)
+
 
 class _FakeCanalScene:
     def __init__(
@@ -435,7 +519,12 @@ class _FakeCanalScene:
         self.volume_node = volume_node
         self.affine_lps = affine_lps
         self.markups = _FakeMarkups()
-        self.model = NS(attrs={}, SetAttribute=lambda k, v: self.model.attrs.__setitem__(k, str(v)))
+        self.model = NS(
+            attrs={},
+            SetAttribute=lambda k, v: self.model.attrs.__setitem__(k, str(v)),
+            GetAttribute=lambda k: self.model.attrs.get(k),
+            RemoveAttribute=lambda k: self.model.attrs.pop(k, None),
+        )
         self.draft: Any = None
         self.error: Optional[str] = None
         self._on_change = on_change
@@ -563,6 +652,7 @@ def _install_qt_slicer(
     *,
     method_style: bool = False,
     minimal_sinus_qt: bool = False,
+    with_ctk: bool = False,
 ) -> _FakeScene:
     scene = _FakeScene()
     qt_attrs: Dict[str, Any] = {
@@ -580,7 +670,7 @@ def _install_qt_slicer(
         qt_attrs.update(
             {
                 "QVBoxLayout": _FakeLayout,
-                "QListWidget": _FakeListWidget,
+                "QListWidget": lambda: _FakeListWidget(method_style=method_style),
                 "QDoubleSpinBox": lambda: _FakeSpinBox(method_style=method_style),
                 "QCheckBox": lambda text="": _FakeCheckBox(text, method_style=method_style),
                 "QTimer": NS(singleShot=lambda _delay, cb: cb()),
@@ -589,7 +679,7 @@ def _install_qt_slicer(
         )
     slicer_mod = NS(
         mrmlScene=scene,
-        qSlicerMarkupsPlaceWidget=_FakePlaceWidget,
+        qSlicerMarkupsPlaceWidget=lambda: _FakePlaceWidget(method_style=method_style),
         app=NS(
             applicationLogic=lambda: NS(
                 GetSelectionNode=lambda: NS(GetActivePlaceNodeID=lambda: None),
@@ -599,7 +689,11 @@ def _install_qt_slicer(
     )
     monkeypatch.setitem(sys.modules, "qt", NS(**qt_attrs))
     monkeypatch.setitem(sys.modules, "slicer", slicer_mod)
-    monkeypatch.setitem(sys.modules, "ctk", None)
+    monkeypatch.setitem(
+        sys.modules,
+        "ctk",
+        NS(ctkCollapsibleButton=_FakeCollapsibleButton) if with_ctk else None,
+    )
     return scene
 
 
@@ -1176,3 +1270,270 @@ def test_s3_wire_4_py39_ast_zero_bare_except_and_no_coord_flip() -> None:
         assert bare == [], f"bare except in {path}: {bare}"
         if path != Path(__file__):
             assert "* -1" not in src and "*-1" not in src, f"forbidden '* -1' in {path}"
+
+
+def test_canal_panel_collapsible_reset_failed_draft_rollback_and_sanitization(
+    _ui_modules: NS,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cp_mod = _ui_modules.canal_panel
+    scene = _install_qt_slicer(monkeypatch, method_style=True, with_ctk=True)
+    monkeypatch.setattr(cp_mod, "SlicerCanalScene", _FakeCanalScene)
+    import ImplantVNLib.logic.implant_edit as imp_edit
+
+    monkeypatch.setattr(imp_edit, "sync_clinician_canal", lambda _s: None)
+
+    bundle, aff = _make_canal_bundle(with_loop=True, with_speck=False, radius_mm=1.6)
+    session = _make_gate_and_session(None, bundle, scene)
+    panel = cp_mod.CanalPanel(session, lambda: "DR-ADV-01")
+
+    # 1) Default-collapsed ctkCollapsibleButton & 374px wrap-safe combo/checkbox
+    assert isinstance(panel._ai_box, _FakeCollapsibleButton)
+    assert panel._ai_box.collapsed is True
+    assert panel._ai_side_combo.min_width == 0
+    assert panel._ai_side_combo.size_policy == ("Ignored", "Fixed")
+    assert panel._ai_side_combo.size_adjust_policy == "AdjustToMinimumContentsLengthWithIcon"
+    assert panel._ai_confirm_check.min_width == 0
+    assert panel._ai_confirm_check.size_policy == ("Ignored", "Fixed")
+
+    # Expand -> extract -> confirm -> unselected combo index (-1) MUST fail closed
+    panel._ai_box.collapsed = False
+    rep = panel.extract_ai_canal()
+    assert rep is not None
+    assert "bán kính trung vị" in panel._ai_status.text
+    assert "bán kính TB" not in panel._ai_status.text
+    panel._ai_side_combo.setCurrentIndex(-1)
+    assert panel._selected_ai_canal() is None
+    panel._ai_confirm_check.setChecked(True)
+    assert panel.apply_ai_canal_draft() is False
+
+    # 2) If SlicerCanalScene.update() returns draft=None + error without raising,
+    #    apply_ai_canal_draft() MUST fail closed, roll back points + attributes + list,
+    #    and NEVER claim edited_by_clinician!
+    panel._ai_side_combo.setCurrentIndex(0)
+    panel._scene = _FakeCanalScene(session.demo_scene.volume_node, bundle.volume_affine_lps, 1.5, lambda *_: None)
+    orig_pts = [([1.0, 2.0, 3.0], "ORIG 1"), ([4.0, 5.0, 6.0], "ORIG 2")]
+    panel._scene.markups.points = list(orig_pts)
+    assert panel._scene.update(1.5) is True
+    orig_draft = panel._scene.draft
+    assert orig_draft is not None
+    panel._points.clear()
+    panel._points.addItem("1 · ORIG 1")
+    panel._points.addItem("2 · ORIG 2")
+
+    real_update = panel._scene.update
+    call_counter = {"n": 0}
+
+    def _fail_first_update(rad: float) -> bool:
+        call_counter["n"] += 1
+        if call_counter["n"] == 1:
+            panel._scene.draft = None
+            panel._scene.error = "Lỗi đường cong /Users/alice/patient/cbct.nii.gz PatientName=NGUYEN^VAN^A 450 HU"
+            return True
+        return real_update(rad)
+
+    panel._scene.update = _fail_first_update
+    panel._ai_confirm_check.setChecked(True)
+    assert panel.apply_ai_canal_draft() is False
+    assert "BLOCKED" in panel._ai_status.text
+    assert "ĐÃ ÁP DỤNG" not in panel._ai_status.text
+    assert "/Users/alice" not in panel._ai_status.text
+    assert "NGUYEN^VAN^A" not in panel._ai_status.text
+    assert "450 HU" not in panel._ai_status.text
+    assert panel._scene.markups.points == orig_pts
+    assert "ImplantVN.ai_draft_applied" not in panel._scene.markups.attrs
+    assert "ImplantVN.draft_ai" not in panel._scene.markups.attrs
+    assert "ImplantVN.ai_draft_applied" not in panel._scene.model.attrs
+    assert panel._scene.draft is not None
+    assert panel._points.items == ["1 · ORIG 1", "2 · ORIG 2"]
+    assert session.gate.graph.a["anatomy_canal"].state == "draft_ai"
+
+    # 3) _unpack_bundle_mask rejects boolean and complex affines
+    assert cp_mod._unpack_bundle_mask(
+        NS(data=np.ones((2, 2, 2), dtype=bool), affine_ijk_to_lps=np.eye(4, dtype=bool)),
+        bundle,
+    ) is None
+    assert cp_mod._unpack_bundle_mask(
+        np.ones((2, 2, 2), dtype=bool),
+        NS(volume_affine_lps=np.eye(4, dtype=np.complex128)),
+    ) is None
+
+    # 4) Case switch re-collapses ctkCollapsibleButton and clears AI draft
+    bundle2, _ = _make_canal_bundle(with_loop=False, with_speck=False)
+    session.demo_bundle = bundle2
+    panel.refresh()
+    assert panel._ai_box.collapsed is True
+    assert panel.last_ai_canal_report is None
+
+    # 5) Empty radii in status formatting never crashes
+    empty_rad_canal = IANCanalResult(
+        side="left",
+        component_id=1,
+        voxel_count=20,
+        centerline_lps=((1.0, 2.0, 3.0), (4.0, 5.0, 6.0)),
+        radii_mm=(),
+        arc_length_mm=(0.0, 5.0),
+        total_length_mm=5.0,
+        posterior_foramen_lps=(1.0, 2.0, 3.0),
+        mental_foramen_lps=(4.0, 5.0, 6.0),
+        mental_foramen_exit_tangent_lps=(1.0, 0.0, 0.0),
+        anterior_loop_apex_lps=None,
+        anterior_loop_length_mm=0.0,
+        anterior_loop_present=False,
+    )
+    empty_rep = IANExtractionReport(
+        canals=(empty_rad_canal,),
+        left_canal=empty_rad_canal,
+        right_canal=None,
+        rejected_components=0,
+        rejected_voxels=0,
+        voxel_spacing_mm=(0.5, 0.5, 0.5),
+        step_mm=0.5,
+        anterior_loop_threshold_mm=1.0,
+        min_voxels=20,
+    )
+    assert "Đường kính: UNKNOWN" in panel._format_ai_canal_status(empty_rep, empty_rad_canal)
+    assert aff.shape == (4, 4)
+
+
+def test_sinus_panel_collapsible_full_floor_hazards_stale_and_bad_implant_inputs(
+    _ui_modules: NS,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sp_mod = _ui_modules.sinus_panel
+    scene = _install_qt_slicer(monkeypatch, with_ctk=True)
+    vol = _FakeVolumeNode(scene)
+
+    # Construct a maxilla where the sinus right above the implant station (x=10) sits HIGH (z=20 mm),
+    # while the contralateral sinus (x=30) dips LOW (z=10 mm). Full-arch bone reduction at z=6 mm
+    # MUST fail against the lower z=10 mm floor instead of falsely passing against z=20 mm!
+    spacing = 0.5
+    aff = _make_affine((spacing, spacing, spacing), (0.0, 0.0, 0.0))
+    shape = (80, 40, 80)  # z: 0..39.5, y: 0..19.5, x: 0..39.5
+    bone = np.zeros(shape, dtype=bool)
+    sinus = np.zeros(shape, dtype=bool)
+    bone[8:40, 10:30, 8:72] = True  # crest z=4.0 mm
+    sinus[40:64, 10:30, 10:30] = True  # right side (x=5..15) floor high at z=20.0 mm
+    sinus[20:64, 10:30, 50:70] = True  # left side (x=25..35) floor low at z=10.0 mm
+    # Extraction socket at right implant site
+    kk, jj, ii = np.meshgrid(
+        np.arange(shape[0], dtype=np.float64),
+        np.arange(shape[1], dtype=np.float64),
+        np.arange(shape[2], dtype=np.float64),
+        indexing="ij",
+    )
+    socket = (kk * spacing >= 4.0) & (kk * spacing <= 14.0) & (
+        (ii * spacing - 10.0) ** 2 + (jj * spacing - 10.0) ** 2 <= 4.0 ** 2
+    )
+    implant = NS(
+        platform_lps=(10.0, 10.0, 4.0),
+        axis_lps=(0.0, 0.0, 1.0),
+        diameter_mm=3.5,
+        length_mm=10.0,
+    )
+    bundle = NS(
+        pathway="both",
+        masks={"maxilla_skull": bone, "maxillary_sinus": sinus, "extraction_socket": socket},
+        volume_affine_lps=aff,
+        selected_implant=implant,
+    )
+    session = NS(
+        demo_bundle=bundle,
+        demo_scene=NS(volume_node=vol),
+        gate=NS(graph=ReviewGraph(), is_intake_blocked=False),
+        layers=NS(mode="clinician"),
+        current_step=3,
+        step_available=lambda idx: idx == 3,
+        is_real_case=lambda: True,
+        current_real_pose=lambda: implant,
+        plan_edit=None,
+        real_inputs={},
+    )
+    panel = sp_mod.register_sinus_step(session, _FakeLayout())
+
+    # 1) Default-collapsed ctkCollapsibleButton with escaped mnemonic & wrap-safe combo
+    assert isinstance(panel._ai_sinus_box, _FakeCollapsibleButton)
+    assert isinstance(panel._ai_graft_box, _FakeCollapsibleButton)
+    assert panel._ai_sinus_box.text == "AI sàn xoang && RBH (Nháp)"
+    assert panel._ai_sinus_box.collapsed is True
+    assert panel._ai_graft_box.collapsed is True
+    assert panel._ai_graft_profile.min_width == 0
+    assert panel._ai_graft_profile.size_policy == ("Ignored", "Fixed")
+
+    panel._ai_sinus_box.collapsed = False
+    panel._ai_graft_box.collapsed = False
+    profile = panel.run_ai_sinus_rbh()
+    assert profile is not None
+    # Right station sees ~16 mm RBH (standard), NOT the lower left dip (z=10 mm)!
+    assert profile.stations[0].rbh_mm is not None and profile.stations[0].rbh_mm >= 14.0
+
+    # Bone reduction plane at z=6.0 mm MUST FAIL against the contralateral floor at z=10.0 mm
+    # AND warn that pathway="both" has not checked IAN canal
+    # AND disclose cylindrical apex_diam assumption when left blank.
+    panel._ai_reduction_depth.setText("2")
+    out = panel.run_bone_graft_reduction_sim()
+    red = out["bone_reduction"]
+    assert red is not None
+    assert red.status == "FAIL"
+    assert red.min_height_to_hazard_mm is not None and red.min_height_to_hazard_mm <= 5.0
+    assert "INSUFFICIENT_RESIDUAL_BONE" in red.flags
+    assert "CHƯA kiểm tra ống thần kinh IAN" in panel._ai_graft_sim_status.text
+    assert "giả định trụ đều" in panel._ai_graft_sim_status.text
+
+    # 2) Direct stale clinician sinus mask blocks bone reduction step 3 too
+    panel._sinus_stale = ("Ảnh CBCT đã thay đổi.", vol)
+    out_stale = panel.run_bone_graft_reduction_sim()
+    assert out_stale["bone_reduction"] is None
+    assert any("Hạ mào xương BLOCKED" in e for e in out_stale["errors"])
+    panel._sinus_stale = None
+
+    # 3) Invalid dome profile combo index (-1) fails closed instead of defaulting to ellipsoid
+    panel._ai_graft_elevation.setText("5")
+    panel._ai_graft_radius.setText("4")
+    panel._ai_graft_profile.setCurrentIndex(-1)
+    out_bad_prof = panel.run_bone_graft_reduction_sim()
+    assert out_bad_prof["sinus_graft_dome"] is None
+    assert any("Vòm ghép xoang BLOCKED" in e for e in out_bad_prof["errors"])
+    panel._ai_graft_profile.setCurrentIndex(0)
+
+    # 4) Malformed complex / None implant fields fail closed cleanly (no TypeError crash)
+    bad_implant = NS(
+        platform_lps=(10.0 + 1j, 10.0, 4.0),
+        axis_lps=(0.0, 0.0, 1.0),
+        diameter_mm=None,
+        length_mm=1.0 + 2j,
+    )
+    session.current_real_pose = lambda: bad_implant
+    out_bad_imp = panel.run_bone_graft_reduction_sim()
+    assert out_bad_imp["sinus_graft_dome"] is None
+    assert out_bad_imp["socket_jumping_gap"] is None
+    assert out_bad_imp["bone_reduction"] is None
+    assert len(out_bad_imp["errors"]) == 3
+
+    # 5) _mask_from_bundle rejects boolean/complex affines
+    assert sp_mod._mask_from_bundle(
+        NS(masks={"maxillary_sinus": np.ones((2, 2, 2), dtype=bool)}, volume_affine_lps=np.eye(4, dtype=bool)),
+        ("maxillary_sinus",),
+    ) is None
+    assert sp_mod._mask_from_bundle(
+        NS(masks={"maxillary_sinus": NS(data=np.ones((2, 2, 2), dtype=bool), affine_ijk_to_lps=np.eye(4, dtype=np.complex128))}, volume_affine_lps=aff),
+        ("maxillary_sinus",),
+    ) is None
+
+    # 6) Volume switch re-collapses all collapsible sections
+    session.current_real_pose = lambda: implant
+    panel._ai_sinus_box.collapsed = False
+    panel._ai_graft_box.collapsed = False
+    vol2 = _FakeVolumeNode(scene)
+    session.demo_scene = NS(volume_node=vol2)
+    panel.refresh()
+    assert panel._ai_sinus_box.collapsed is True
+    assert panel._ai_graft_box.collapsed is True
+    assert panel.last_ai_sinus_rbh_profile is None
+
+    # 7) dispose() re-collapses too
+    panel._ai_sinus_box.collapsed = False
+    panel._ai_graft_box.collapsed = False
+    panel.dispose()
+    assert panel._ai_sinus_box.collapsed is True
+    assert panel._ai_graft_box.collapsed is True
