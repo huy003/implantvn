@@ -18,12 +18,16 @@ from .mesh_io_panel import (
     IMPORT_FILTER,
     PREFLIGHT_SECTION_TITLE,
     _PREFLIGHT_CARD_STYLE,
+    _PREFLIGHT_SECURITY_BLOCK_CODES,
     _PREFLIGHT_VERDICT_STYLES,
     IntakePreflightVerdict,
-    _qt_call_or_prop,
+    _qt_combo_current_data,
+    _qt_configure_compact_combo,
     _qt_connect_signal,
+    _qt_safe_call,
     _qt_set_collapsed,
     _safe_candidate_line_vi,
+    _safe_series_uid_hash_for_data,
     format_intake_block_verdict,
     format_ios_preflight_verdict,
     idle_preflight_verdict,
@@ -806,6 +810,7 @@ class RealSetupDialog:
         if combo_cls is not None:
             self.preflight_series_combo = combo_cls()
             self.preflight_series_combo.setObjectName("ivnPreflightSeriesCombo")
+            _qt_configure_compact_combo(self.preflight_series_combo, qt)
             self.preflight_series_combo.setVisible(False)
             _qt_connect_signal(self.preflight_series_combo, "currentIndexChanged", self._on_preflight_series_changed)
             body_lay.addWidget(self.preflight_series_combo)
@@ -859,21 +864,20 @@ class RealSetupDialog:
         pf_box = getattr(self, "preflight_box", None)
         toggle = getattr(self, "preflight_toggle_button", None)
         body = getattr(self, "preflight_body", None)
-        if toggle is not None and callable(getattr(toggle, "setText", None)):
+        if toggle is not None:
             glyph = "▾" if self.preflight_expanded else "▸"
-            toggle.setText(f"{glyph} {PREFLIGHT_SECTION_TITLE}")
+            _qt_safe_call(toggle, "setText", f"{glyph} {PREFLIGHT_SECTION_TITLE}")
         elif pf_box is not None:
             _qt_set_collapsed(pf_box, not self.preflight_expanded)
-        if body is not None and body is not pf_box and callable(getattr(body, "setVisible", None)):
-            body.setVisible(self.preflight_expanded)
+        if body is not None and body is not pf_box:
+            _qt_safe_call(body, "setVisible", self.preflight_expanded)
         inline_ws = getattr(self, "_preflight_inline_widgets", ())
         for w in inline_ws:
             if w is getattr(self, "preflight_series_combo", None):
                 show_combo = self.preflight_expanded and len(getattr(self, "_preflight_series_candidates", ())) >= 2
-                if callable(getattr(w, "setVisible", None)):
-                    w.setVisible(show_combo)
-            elif callable(getattr(w, "setVisible", None)):
-                w.setVisible(self.preflight_expanded)
+                _qt_safe_call(w, "setVisible", show_combo)
+            else:
+                _qt_safe_call(w, "setVisible", self.preflight_expanded)
 
     def _sync_preflight_view(self) -> None:
         badge = getattr(self, "preflight_badge_label", None)
@@ -882,12 +886,14 @@ class RealSetupDialog:
             return
         verdict = getattr(self, "last_preflight_verdict", None) or idle_preflight_verdict()
         if badge is not None:
-            if callable(getattr(badge, "setText", None)):
-                badge.setText(verdict.format_badge_text())
-            if callable(getattr(badge, "setStyleSheet", None)):
-                badge.setStyleSheet(_PREFLIGHT_VERDICT_STYLES.get(verdict.verdict, _PREFLIGHT_VERDICT_STYLES["IDLE"]))
-        if summary is not None and callable(getattr(summary, "setText", None)):
-            summary.setText(verdict.format_card_text())
+            _qt_safe_call(badge, "setText", verdict.format_badge_text())
+            _qt_safe_call(
+                badge,
+                "setStyleSheet",
+                _PREFLIGHT_VERDICT_STYLES.get(verdict.verdict, _PREFLIGHT_VERDICT_STYLES["BLOCK"]),
+            )
+        if summary is not None:
+            _qt_safe_call(summary, "setText", verdict.format_card_text())
 
         cands = tuple(getattr(self, "_preflight_series_candidates", ()) or ())
         selected_hash = getattr(self, "_preflight_selected_series_hash", None)
@@ -896,46 +902,39 @@ class RealSetupDialog:
             show_combo = len(cands) >= 2 and (
                 getattr(self, "preflight_body", None) is not None or bool(getattr(self, "preflight_expanded", False))
             )
-            block_fn = getattr(combo, "blockSignals", None)
-            if callable(block_fn):
-                block_fn(True)
+            _qt_safe_call(combo, "blockSignals", True)
             try:
-                if callable(getattr(combo, "clear", None)):
-                    combo.clear()
+                _qt_safe_call(combo, "clear")
                 active_idx = -1
                 if len(cands) >= 2:
                     for idx, cand in enumerate(cands):
-                        uh = getattr(cand, "series_uid_hash", None)
+                        uh = _safe_series_uid_hash_for_data(getattr(cand, "series_uid_hash", None))
                         label = _safe_candidate_line_vi(cand, selected_hash=selected_hash)
-                        if callable(getattr(combo, "addItem", None)):
-                            combo.addItem(label, uh)
+                        _qt_safe_call(combo, "addItem", label, uh)
                         if uh and uh == selected_hash:
                             active_idx = idx
-                if callable(getattr(combo, "setCurrentIndex", None)):
-                    combo.setCurrentIndex(active_idx)
-                if callable(getattr(combo, "setVisible", None)):
-                    combo.setVisible(show_combo)
+                _qt_safe_call(combo, "setCurrentIndex", active_idx)
+                _qt_safe_call(combo, "setVisible", show_combo)
             finally:
-                if callable(block_fn):
-                    block_fn(False)
+                _qt_safe_call(combo, "blockSignals", False)
 
         apply_btn = getattr(self, "preflight_apply_repair_button", None)
-        if apply_btn is not None and callable(getattr(apply_btn, "setEnabled", None)):
-            apply_btn.setEnabled(getattr(self, "_preflight_preview", None) is not None)
+        if apply_btn is not None:
+            _qt_safe_call(apply_btn, "setEnabled", getattr(self, "_preflight_preview", None) is not None)
         revert_btn = getattr(self, "preflight_revert_repair_button", None)
-        if revert_btn is not None and callable(getattr(revert_btn, "setEnabled", None)):
+        if revert_btn is not None:
             has_any = (
                 getattr(self, "_preflight_preview", None) is not None
                 or getattr(self, "last_repaired_mesh", None) is not None
                 or verdict.verdict != "IDLE"
             )
-            revert_btn.setEnabled(has_any)
+            _qt_safe_call(revert_btn, "setEnabled", has_any)
 
     def _on_preflight_series_changed(self, _index: int = -1) -> None:
         combo = getattr(self, "preflight_series_combo", None)
         if combo is None:
             return
-        uh = _qt_call_or_prop(combo, "currentData", None)
+        uh = _qt_combo_current_data(combo, None)
         if isinstance(uh, str) and uh and uh != getattr(self, "_preflight_selected_series_hash", None):
             self.select_preflight_series(uh)
 
@@ -950,6 +949,10 @@ class RealSetupDialog:
             return None
         self._preflight_selected_series_hash = series_uid_hash
         verdict, report = preflight_dicom_headers(headers, selected_series_uid_hash=series_uid_hash)
+        if verdict.verdict == "BLOCK" and verdict.reason_code in _PREFLIGHT_SECURITY_BLOCK_CODES:
+            self._preflight_series_headers = None
+            self._preflight_series_candidates = ()
+            self._preflight_selected_series_hash = None
         self.last_preflight_verdict = verdict
         self.last_cbct_preflight = report
         self.last_ios_preflight = None
@@ -1003,9 +1006,14 @@ class RealSetupDialog:
             if callable(provider):
                 chosen = provider()
             else:
-                import qt
-
-                chosen = qt.QFileDialog.getExistingDirectory(self.widget, "Chọn thư mục DICOM (CBCT)")
+                try:
+                    import qt  # type: ignore
+                except ImportError:
+                    return None
+                qfd = getattr(qt, "QFileDialog", None)
+                if qfd is None:
+                    return None
+                chosen = _qt_safe_call(qfd, "getExistingDirectory", self.widget, "Chọn thư mục DICOM (CBCT)")
         if not chosen:
             return None
         self._preflight_preview = None
@@ -1068,9 +1076,16 @@ class RealSetupDialog:
             if callable(provider):
                 chosen = provider()
             else:
-                import qt
-
-                chosen = qt.QFileDialog.getOpenFileName(
+                try:
+                    import qt  # type: ignore
+                except ImportError:
+                    return None
+                qfd = getattr(qt, "QFileDialog", None)
+                if qfd is None:
+                    return None
+                chosen = _qt_safe_call(
+                    qfd,
+                    "getOpenFileName",
                     self.widget,
                     "Chọn tệp lưới IOS để kiểm preflight",
                     "",

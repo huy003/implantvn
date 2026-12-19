@@ -494,23 +494,40 @@ def test_sanitize_preflight_display_text_zero_phi_and_preserves_geometry_warning
     dirty_cases = [
         (f"Error reading {posix_secret}", ("secret_doc", "patient_cbct.dcm")),
         (f"Error reading {win_secret}", ("secret_doc", "scan.stl")),
+        ("Lỗi đọc /" + "Users/My Clinic Alpha/file.dcm", ("My Clinic", "Clinic", "Alpha", "file.dcm")),
+        ("Lỗi đọc C:" + chr(92) + "My Secret Clinic" + chr(92) + "scan 01.dcm", ("Secret", "Clinic", "01.dcm")),
+        ("Lỗi đọc " + chr(92) * 2 + "SERVER" + chr(92) + "Patient Share" + chr(92) + "a b" + chr(92) + "c.dcm", ("SERVER", "Share", "c.dcm")),
+        ("Lỗi đọc " + chr(92) * 2 + "?" + chr(92) + "C:" + chr(92) + "Clinic Data" + chr(92) + "scan 1.stl", ("Clinic", "Data", "scan 1.stl")),
+        ("file://" + "/".join(("", "Users", "Dr%20Huy", "My%20Scan.dcm")), ("Dr%20Huy", "My%20Scan.dcm")),
+        ("file://" + "/".join(("", "C:", "Clinic Data", "scan.stl")), ("Clinic", "Data", "scan.stl")),
+        ("~" + "/".join(("", "My Secret Folder", "scan.dcm")), ("Secret", "Folder", "scan.dcm")),
+        ("Error: /secret_root/john smith/scan.bin", ("secret_root", "john", "scan.bin")),
+        ("Bare file: patient_scan_01.dcm", ("patient_scan_01.dcm",)),
         (f"UID={raw_uid}", (raw_uid,)),
         ("Bệnh nhân: Nguyễn Văn An", ("Nguyễn Văn An",)),
+        ("Bidi \u202eNguyen^Van^An", ("\u202e", "Nguyen^Van^An")),
         ("Tag (0010,0010) PatientName=Smith^John", ("Smith^John", "(0010,0010)")),
+        ("StudyDescription=Tran^Thi^Bich (0008,1030)", ("Tran^Thi^Bich", "(0008,1030)")),
         ("CCCD: 079090012345 · SĐT: 0912345678", ("079090012345", "0912345678")),
         ("Email: leaked@clinic.vn", ("leaked@clinic.vn",)),
         ("Measured bone density 450 HU Misch D2", ("450 HU", "Misch D2")),
+        ("H.U. 600 GV=350 xương loại D2 mật độ xương", ("H.U.", "GV=350", "xương loại D2", "mật độ xương")),
     ]
     for raw, secrets in dirty_cases:
         cleaned = ui_mods.sanitize_preflight_display_text(raw)
         for sec in secrets:
             assert sec not in cleaned, f"Leaked {sec!r} in {cleaned!r}"
 
-    # Benign technical geometry warnings must stay readable
-    benign = "Đã loại bỏ 2 mặt suy biến (trùng đỉnh: 1, diện tích=0: 1)."
-    assert ui_mods.sanitize_preflight_display_text(benign) == benign
-    benign_nm = "Phát hiện 3 cạnh non-manifold (>2 mặt dùng chung cạnh)."
-    assert ui_mods.sanitize_preflight_display_text(benign_nm) == benign_nm
+    # Benign technical geometry warnings must stay readable (no <tệp đã chọn> mangling)
+    for benign in (
+        "Đã loại bỏ 2 mặt suy biến (trùng đỉnh: 1, diện tích=0: 1).",
+        "Phát hiện 3 cạnh non-manifold (>2 mặt dùng chung cạnh).",
+        "RescaleSlope/RescaleIntercept thay đổi giữa các lát cắt trong series.",
+        "Đã loại bỏ 2 đỉnh và 1 mặt chứa NaN/Inf.",
+        "Kích thước voxel ngoài miền CBCT/CT thường gặp [0.05, 5] mm.",
+        "Đã hàn 4 đỉnh trùng/gần trùng (phổ biến với tệp STL rời cạnh).",
+    ):
+        assert ui_mods.sanitize_preflight_display_text(benign) == benign
 
 
 # ---------------------------------------------------------------------------
@@ -814,6 +831,247 @@ def test_real_setup_dialog_preflight_minimal_fake_qt_and_keeps_unlock_locked(
     assert dlg.last_preflight_verdict is not None and dlg.last_preflight_verdict.verdict == "IDLE"
     assert dlg.preflight_apply_repair_button.enabled is False
     assert dlg.save_button.enabled is False
+
+
+# ---------------------------------------------------------------------------
+# 3b. Adversarial pre-audit regressions (PHI closure, fail-open, PythonQt, revert)
+# ---------------------------------------------------------------------------
+def test_adversarial_zero_echo_fail_closed_and_warning_alignment(
+    ui_mods: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mip = ui_mods.mesh_io_panel
+
+    # 1) Unlisted ClinicIntakeError code/message MUST stay closed zero-echo
+    secret_exc = cih.ClinicIntakeError(
+        "C_SECRET_TOKEN",
+        "PatientName=Nguyen^Van^An /" + "Users/Dr Secret/patient_cbct.dcm",
+    )
+    blk = mip.format_intake_block_verdict(secret_exc, kind="dicom")
+    assert blk.verdict == "BLOCK"
+    assert blk.reason_code == "INTAKE_ERROR"
+    for leak in ("C_SECRET_TOKEN", "Nguyen", "Dr Secret", "patient_cbct.dcm"):
+        assert leak not in blk.format_card_text()
+
+    # 2) Unknown verdict string fails closed to BLOCK (never IDLE)
+    bogus_v = mip.IntakePreflightVerdict(
+        verdict="BOGUS_STATUS",
+        kind="ios",
+        headline_vi="x",
+        metrics_lines=(),
+        warnings_vi=(),
+        warning_codes=(),
+        f06_note_vi="",
+    )
+    assert "CHẶN (BLOCK)" in bogus_v.format_badge_text()
+
+    # 3) _safe_warning_codes_aligned keeps 1:1 alignment & never drops invalid codes
+    aligned, had_unknown = mip._safe_warning_codes_aligned(
+        ("PatientName=Alice", "F06_CBCT_GRAYSCALE_UNCALIBRATED", 123)
+    )
+    assert had_unknown is True
+    assert aligned == ("UNKNOWN_WARNING", "F06_CBCT_GRAYSCALE_UNCALIBRATED", "UNKNOWN_WARNING")
+    w_lines = mip._format_warning_vi_lines(aligned, ("msg0", "info_msg", "msg2"))
+    assert len(w_lines) == 1 and "UNKNOWN_WARNING" in w_lines[0]
+    assert "Alice" not in w_lines[0]
+
+    # 4) Anisotropic CBCT warning MUST remain readable (never <PHI đã ẩn> false positive)
+    aniso_headers = _make_cbct_headers(6, dz=0.9, spacing=(0.25, 0.25))
+    v_aniso, r_aniso = mip.preflight_dicom_headers(aniso_headers)
+    assert r_aniso is not None and v_aniso.verdict == "WARN"
+    assert "ANISOTROPIC_SPACING_WARNING" in v_aniso.warning_codes
+    aniso_txt = v_aniso.format_card_text()
+    assert "<PHI đã ẩn>" not in aniso_txt
+    assert "bất đẳng hướng" in aniso_txt
+
+    # 5) Tampered CBCT report (hu_calibrated=True or NaN spacing) -> BLOCK
+    tampered_cbct = copy.deepcopy(r_aniso)
+    object.__setattr__(tampered_cbct, "hu_calibrated", True)
+    assert mip.format_cbct_preflight_verdict(tampered_cbct).verdict == "BLOCK"
+
+    tampered_sp = copy.deepcopy(r_aniso)
+    object.__setattr__(tampered_sp, "spacing_mm", (float("nan"), 0.3, 0.3))
+    assert mip.format_cbct_preflight_verdict(tampered_sp).verdict == "BLOCK"
+
+    # 6) Tampered IOS report (unknown status, empty output, forged PASS with si=None) -> BLOCK/WARN
+    bv, bf = _analytic_box(40.0, 30.0, 20.0)
+    v_ok, r_ios, _rv, _rf = mip.preflight_ios_mesh_arrays(bv, bf)
+    assert v_ok.verdict == "PASS" and r_ios is not None
+
+    bad_status_ios = copy.deepcopy(r_ios)
+    object.__setattr__(bad_status_ios, "status", "UNKNOWN")
+    bv_bad = mip.format_ios_preflight_verdict(bad_status_ios)
+    assert bv_bad.verdict == "BLOCK" and bv_bad.can_apply_repair is False
+
+    empty_ios = copy.deepcopy(r_ios)
+    object.__setattr__(empty_ios, "output_faces", 0)
+    bv_empty = mip.format_ios_preflight_verdict(empty_ios)
+    assert bv_empty.verdict == "BLOCK" and bv_empty.can_apply_repair is False
+
+    forged_pass = copy.deepcopy(r_ios)
+    object.__setattr__(forged_pass, "self_intersection_count", None)
+    assert mip.format_ios_preflight_verdict(forged_pass).verdict == "WARN"
+
+    # Empty & non-finite IOS arrays -> BLOCK
+    assert mip.preflight_ios_mesh_arrays(np.zeros((0, 3)), np.zeros((0, 3), dtype=np.int64))[0].verdict == "BLOCK"
+    nan_v = bv.copy()
+    nan_v[:, 0] = np.nan
+    assert mip.preflight_ios_mesh_arrays(nan_v, bf)[0].verdict == "BLOCK"
+
+    # 7) Corrupt DICOM / missing-IPP DICOM in folder -> WARN (never silently PASS!)
+    dcm_dir = tmp_path / "dcm_mixed"
+    dcm_dir.mkdir()
+    for i in range(4):
+        _write_synthetic_dicom_slice(
+            dcm_dir / f"slice_{i:02d}.dcm",
+            instance_number=i + 1,
+            z_mm=i * 0.3,
+            sop_uid_suffix=i + 1,
+        )
+    (dcm_dir / "corrupt_slice.dcm").write_bytes(b"NOT_A_VALID_DICOM_PAYLOAD")
+    v_corrupt, _r_c, _h_c = mip.preflight_dicom_folder(dcm_dir)
+    assert v_corrupt.verdict == "WARN"
+    assert "MALFORMED_DICOM_SKIPPED" in v_corrupt.warning_codes
+
+    # Adversarial PHI injected inside Manufacturer tag -> BLOCK, zero echo
+    adv_dir = tmp_path / "dcm_adv_mfr"
+    adv_dir.mkdir()
+    for i in range(3):
+        _write_synthetic_dicom_slice(
+            adv_dir / f"slice_{i:02d}.dcm",
+            instance_number=i + 1,
+            z_mm=i * 0.3,
+            sop_uid_suffix=10 + i,
+            manufacturer="Nguyen^Van^An",
+        )
+    v_adv, _r_a, h_a = mip.preflight_dicom_folder(adv_dir)
+    assert v_adv.verdict == "BLOCK" and h_a == []
+    assert v_adv.reason_code == "PHI_FIELD_REJECTED"
+    assert "Nguyen" not in v_adv.format_card_text()
+
+    # Uncollapsed sym/../real_dir symlink bypass rejected on DICOM dir and IOS file
+    if hasattr(os, "symlink"):
+        real_sub = tmp_path / "real_target_dir"
+        real_sub.mkdir()
+        obj_file = real_sub / "mesh.obj"
+        write_mesh(obj_file, bv, bf, strict=False)
+        sym_parent = tmp_path / "sym_parent"
+        os.symlink(real_sub, sym_parent)
+        traversal_ios = Path(str(sym_parent) + os.sep + ".." + os.sep + "real_target_dir" + os.sep + "mesh.obj")
+        with pytest.raises(cih.ClinicIntakeError) as exc_info:
+            mip.load_ios_mesh_for_preflight(traversal_ios)
+        assert exc_info.value.reason_code == "SYMLINK_OR_REPARSE_POINT_REJECTED"
+
+        traversal_dir = Path(str(sym_parent) + os.sep + ".." + os.sep + "dcm_mixed")
+        v_trav, _rt, h_trav = mip.preflight_dicom_folder(traversal_dir)
+        assert v_trav.verdict == "BLOCK" and h_trav == []
+        assert v_trav.reason_code == "SYMLINK_OR_REPARSE_POINT_REJECTED"
+
+    # Control/bidi char path & unsupported extension & missing-IPP DICOM -> fail closed
+    assert mip.preflight_dicom_folder(str(dcm_dir) + "\u202e")[0].reason_code == "UNSAFE_PATH_REJECTED"
+    bad_ext = tmp_path / "not_a_mesh.txt"
+    bad_ext.write_text("hello", encoding="utf-8")
+    with pytest.raises(cih.ClinicIntakeError) as ext_exc:
+        mip.load_ios_mesh_for_preflight(bad_ext)
+    assert ext_exc.value.reason_code == "MESH_LOAD_FAILED"
+
+    # Missing IPP slice -> WARN (never silently PASS)
+    pydicom = pytest.importorskip("pydicom")
+    ipp_dir = tmp_path / "dcm_missing_ipp"
+    ipp_dir.mkdir()
+    for i in range(4):
+        _write_synthetic_dicom_slice(
+            ipp_dir / f"s_{i:02d}.dcm",
+            instance_number=i + 1,
+            z_mm=i * 0.3,
+            sop_uid_suffix=20 + i,
+        )
+    ds_no_ipp = pydicom.dcmread(str(ipp_dir / "s_00.dcm"))
+    del ds_no_ipp.ImagePositionPatient
+    pydicom.dcmwrite(str(ipp_dir / "scout_no_ipp.dcm"), ds_no_ipp, enforce_file_format=True)
+    v_no_ipp, _rn, _hn = mip.preflight_dicom_folder(ipp_dir)
+    assert v_no_ipp.verdict == "WARN"
+    assert "MISSING_IPP_DICOM_SKIPPED" in v_no_ipp.warning_codes
+
+    # Destroyed PythonQt object & itemData fallback safety
+    class _DeadWidget:
+        def __getattr__(self, _name: str) -> Any:
+            raise RuntimeError("Internal C++ object already deleted")
+
+    dead = _DeadWidget()
+    assert mip._qt_call_or_prop(dead, "text", "safe") == "safe"
+    assert mip._qt_safe_call(dead, "setText", "x", default="ok") == "ok"
+    assert mip._qt_read_checked(dead, True) is True
+    assert mip._qt_combo_current_data(dead, "none") == "none"
+    mip._qt_set_collapsed(dead, True)
+    mip._qt_connect_signal(dead, "clicked", lambda: None)
+
+    itemdata_combo = NS(currentIndex=1, itemData=lambda idx: f"hash_{idx}")
+    assert mip._qt_combo_current_data(itemdata_combo) == "hash_1"
+
+    # Slicer-mode apply/revert removes repaired MRML node & restores original selection
+    fake_scene_nodes: List[Any] = []
+    orig_node = NS(name="Orig")
+
+    class _FakeScene:
+        def IsNodePresent(self, n: Any) -> bool:
+            return n in fake_scene_nodes
+
+        def RemoveNode(self, n: Any) -> None:
+            if n in fake_scene_nodes:
+                fake_scene_nodes.remove(n)
+
+    fake_scene_nodes.append(orig_node)
+    repaired_node = NS(name="Repaired")
+
+    def _fake_mesh_to_node(_v: Any, _f: Any, name: str = "", save_with_scene: bool = False) -> Any:
+        fake_scene_nodes.append(repaired_node)
+        return repaired_node
+
+    fake_selector_state = {"cur": orig_node}
+
+    class _FakeSelector:
+        def currentNode(self) -> Any:
+            return fake_selector_state["cur"]
+
+        def setCurrentNode(self, n: Any) -> None:
+            fake_selector_state["cur"] = n
+
+        def blockSignals(self, _f: bool) -> None:
+            pass
+
+    monkeypatch.setattr(mip, "qt", None)
+    monkeypatch.setattr(mip, "slicer", NS(mrmlScene=_FakeScene()))
+    monkeypatch.setattr(mip, "mesh_to_mrml_model_node", _fake_mesh_to_node)
+
+    panel = mip.MeshIOPanel(session=None)
+    panel.model_selector = _FakeSelector()
+    # Multi-series DICOM combo cleared when switching to IOS preview
+    h_a = cih.hash_series_uid("1.2.826.0.1.3680043.8.498.5001")
+    h_b = cih.hash_series_uid("1.2.826.0.1.3680043.8.498.5002")
+    assert panel.run_dicom_headers_preflight(
+        _make_cbct_headers(3, series_uid_hash=h_a) + _make_cbct_headers(3, series_uid_hash=h_b)
+    ).verdict == "WARN"
+    assert len(panel._preflight_series_candidates) == 2
+    assert panel.on_preview_ios_repair_clicked(vertices_lps=bv, faces=bf) is not None
+    assert panel._preflight_series_candidates == ()
+    assert panel.on_apply_ios_repair_clicked() is True
+    assert repaired_node in fake_scene_nodes
+    assert fake_selector_state["cur"] is repaired_node
+    assert panel.on_revert_ios_repair_clicked() is True
+    assert repaired_node not in fake_scene_nodes
+    assert fake_selector_state["cur"] is orig_node
+
+    # Stale unapplied IOS preview cleared when switching to DICOM preflight
+    assert panel.on_preview_ios_repair_clicked(vertices_lps=bv, faces=bf) is not None
+    assert panel._preflight_preview is not None
+    assert panel.run_dicom_headers_preflight(_make_cbct_headers(4)).verdict == "PASS"
+    assert panel._preflight_preview is None
+
+    panel.dispose()
+    panel.set_preflight_expanded(True)
+    assert panel.preflight_expanded is False
 
 
 # ---------------------------------------------------------------------------

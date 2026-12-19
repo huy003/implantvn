@@ -14,12 +14,14 @@ Hoạt động gắn gọn trong ngăn tùy chọn gập sẵn của shell 3D Sl
 """
 from __future__ import annotations
 
+import dataclasses
 import io
 import math
 import os
 import re
 import stat
 import sys
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -138,25 +140,87 @@ _PREFLIGHT_REASON_VI: Dict[str, str] = {
     "MESH_LOAD_FAILED": "Không nạp được tệp lưới IOS (.stl / .ply / .obj) để kiểm preflight.",
     "INTAKE_ERROR": "Kiểm tra tiền lâm sàng thất bại (fail-closed).",
 }
+_PREFLIGHT_WARNING_VI: Dict[str, str] = {
+    "ANISOTROPIC_SPACING_WARNING": "Voxel bất đẳng hướng cao — cần lưu ý sai số tái tạo đa mặt phẳng.",
+    "CLOSED_MESH_WINDING_FLIPPED": "Lưới kín có thể tích âm — đã tự động đảo chiều pháp tuyến hướng ra ngoài.",
+    "DEGENERATE_FACES_REMOVED": "Đã loại bỏ mặt tam giác suy biến (trùng đỉnh hoặc diện tích bằng 0).",
+    "DEGENERATE_FLAT_BBOX_WARNING": "Lưới bị dẹt 2D (một chiều hộp bao <= 1e-6 mm) — kiểm tra dữ liệu scan.",
+    "DEGENERATE_ZERO_VOLUME_WARNING": "Lưới kín có thể tích có dấu <= 0 sau kiểm tra — cần bác sĩ kiểm tra.",
+    "DUPLICATE_FACES_DETECTED": "Phát hiện các cặp mặt tam giác trùng lặp trên cùng bộ đỉnh.",
+    "DUPLICATE_VERTICES_WELDED": "Đã hàn các đỉnh trùng hoặc gần trùng (phổ biến với tệp STL rời cạnh).",
+    "F06_CBCT_GRAYSCALE_UNCALIBRATED": _PREFLIGHT_F06_LOCK_NOTE_VI,
+    "GANTRY_TILT_TAG_GEOMETRY_MISMATCH": "GantryDetectorTilt khác 0 nhưng độ trượt IPP quan sát được thấp hơn nhiều.",
+    "HIGH_MEMORY_VOLUME_WARNING": "Ước lượng bộ nhớ volume float32 > 2 GiB; cân nhắc cắt ROI trước khi nạp toàn bộ.",
+    "INCONSISTENT_WINDING_DETECTED": "Phát hiện cạnh có hướng mặt mâu thuẫn.",
+    "INSTANCE_NUMBER_NON_UNIQUE_OR_MISSING": "InstanceNumber bị thiếu hoặc trùng; đã sắp lát thuần theo tọa độ IPP.",
+    "INSTANCE_NUMBER_ORDER_MISMATCH": "InstanceNumber không khớp thứ tự Z vật lý; đã bỏ qua và sắp theo tọa độ IPP.",
+    "LOSSY_COMPRESSION": "Phát hiện nén lossy trên ít nhất một lát cắt DICOM — cần thận trọng khi đo lường.",
+    "MALFORMED_DICOM_SKIPPED": "Phát hiện tệp không đọc được hoặc hỏng trong thư mục DICOM — cần bác sĩ kiểm tra.",
+    "MINOR_SPACING_JITTER_WARNING": "Khoảng cách lát có dao động nhỏ; cần kiểm tra khi đo.",
+    "MISSING_IPP_DICOM_SKIPPED": "Phát hiện tệp DICOM thiếu ImagePositionPatient đã bị bỏ qua — cần bác sĩ kiểm tra.",
+    "MISSING_RESCALE_TAGS": "Thiếu RescaleSlope hoặc RescaleIntercept trên ít nhất một lát cắt.",
+    "MIXED_MANUFACTURERS_DETECTED": "Phát hiện trộn lẫn nhiều nhà sản xuất máy quét — khóa toàn bộ series về GV chưa hiệu chuẩn.",
+    "MONOCHROME1_DISPLAY_INVERTED": "Ảnh có PhotometricInterpretation=MONOCHROME1 (hiển thị đảo; không đảo giá trị đo).",
+    "NONFINITE_ELEMENTS_REMOVED": "Đã loại bỏ đỉnh hoặc mặt chứa tọa độ NaN hoặc vô cực.",
+    "NON_ASCII_MANUFACTURER_UNVERIFIED": "Tên nhà sản xuất hoặc model chứa ký tự non-ASCII chưa xác minh — khóa về GV chưa hiệu chuẩn.",
+    "NON_HU_OR_MIXED_RESCALE_TYPE": "RescaleType không đồng nhất hoặc không đạt chuẩn hiệu chuẩn — khóa về GV chưa hiệu chuẩn.",
+    "NON_MANIFOLD_EDGES_DETECTED": "Phát hiện cạnh non-manifold (>2 mặt dùng chung cạnh).",
+    "NON_MANIFOLD_VERTICES_DETECTED": "Phát hiện đỉnh non-manifold (pinch vertex).",
+    "NON_REGULAR_ENTRY_SKIPPED": "Phát hiện mục không phải tệp thường trong thư mục DICOM — đã bỏ qua và cảnh báo.",
+    "OPEN_MESH_BOUNDARY_LOOPS": "Lưới IOS đang hở — cần đóng đế trước khi xuất máng.",
+    "PARTIAL_SLICE_THICKNESS_MISSING": "Thiếu SliceThickness trên một số lát cắt trong series.",
+    "PHANTOM_VERIFICATION_REQUIRED": _PREFLIGHT_F06_LOCK_NOTE_VI,
+    "SCAN_DEPTH_LIMIT_REACHED": "Đã chạm giới hạn độ sâu quét thư mục DICOM — có thể còn lát cắt chưa kiểm tra.",
+    "SELF_INTERSECTIONS_DETECTED": "Phát hiện các cặp tam giác tự giao cắt.",
+    "SELF_INTERSECTION_CHECK_FAILED": "Không kiểm tra được tự giao lưới (fail-closed: si=None).",
+    "SELF_INTERSECTION_CHECK_SKIPPED": "Chưa kiểm tra tự giao lưới (si=None).",
+    "SLICES_REORDERED_BY_PROJECTED_Z": "Đã sắp xếp lại thứ tự lát cắt theo vị trí vật lý chiếu lên pháp tuyến row×col.",
+    "SLICE_THICKNESS_SPACING_MISMATCH": "SliceThickness khác biệt >25% so với bước lát vật lý đo được từ IPP.",
+    "STRAY_FRAGMENTS_REMOVED": "Đã tách các mảnh rời nhỏ và giữ lại cung răng chính.",
+    "UNKNOWN_WARNING": "Cảnh báo kỹ thuật chưa xác định — cần bác sĩ kiểm tra.",
+    "VARIABLE_RESCALE_TAGS": "RescaleSlope hoặc RescaleIntercept thay đổi giữa các lát cắt trong series.",
+    "VARIABLE_SLICE_THICKNESS_WARNING": "SliceThickness thay đổi giữa các lát cắt trong cùng series.",
+    "VOXEL_SPACING_OUT_OF_TYPICAL_BOUNDS": "Kích thước voxel ngoài miền CBCT thường gặp [0.05, 5] mm — kiểm tra lại đơn vị DICOM.",
+}
+_PREFLIGHT_SECURITY_BLOCK_CODES = frozenset(
+    {
+        "PHI_FIELD_REJECTED",
+        "SYMLINK_OR_REPARSE_POINT_REJECTED",
+        "UNSAFE_PATH_REJECTED",
+        "INVARIANT_VIOLATION",
+        "F06_VIOLATION",
+    }
+)
+_PREFLIGHT_FORBIDDEN_UNICODE_CATS = frozenset({"Cc", "Cf", "Zl", "Zp", "Cs", "Co", "Cn", "Mc", "Me"})
 _PREFLIGHT_REPARSE_ATTR = int(getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400))
 _PREFLIGHT_HEX64_RE = re.compile(r"\A[0-9a-fA-F]{64}\Z")
 _PREFLIGHT_DOTTED_UID_RE = re.compile(r"(?<![A-Za-z0-9])\d+(?:\.\d+){3,}(?![A-Za-z0-9])")
-_PREFLIGHT_HOST_PATH_RE = re.compile(
+_PREFLIGHT_HOST_PATH_PREFIX_RE = re.compile(
     r"(?:"
-    r"file://[^\s\"']+"
-    r"|\\\\[A-Za-z0-9._-]+\\[^\s\"']*"
-    r"|(?<![A-Za-z0-9_])[A-Za-z]:[/\\][^\s\"']*"
-    r"|(?<!\w)~[/\\][^\s\"']*"
-    r"|[/](?:Users|home|Volumes|var|tmp|private|mnt|media|srv|opt|etc)[/][^\s\"']*"
+    r"file:[/]{2,}"
+    r"|\\\\[?.]\\"
+    r"|//\?/"
+    r"|\\\\[A-Za-z0-9._-]+\\"
+    r"|(?<![A-Za-z0-9_])[A-Za-z]:[/\\]"
+    r"|(?<!\w)~[/\\]"
+    r"|(?<![A-Za-z0-9_])[/](?:Users|home|Volumes|var|tmp|private|mnt|media|srv|opt|etc|System|data|root|Library|Applications)(?=[/\\]|$)"
+    r"|(?<![A-Za-z0-9_])[/][A-Za-z0-9_.\u00C0-\u024F\u1E00-\u1EFF-]+[/]"
+    r"|\\"
     r")",
+    re.IGNORECASE,
+)
+_PREFLIGHT_FILE_NAME_RE = re.compile(
+    r"(?<![A-Za-z0-9_])[A-Za-z0-9_-]+\.(?:dcm|dicom|stl|ply|obj|nii|nrrd|vtk|vtp|mrml|pdf|zip|7z|csv|json|txt)\b",
     re.IGNORECASE,
 )
 _PREFLIGHT_F06_CLAIM_RE = re.compile(
     r"(?:"
-    r"(?<![A-Za-z0-9_])[-+]?\d+(?:\.\d+)?\s*HU\b"
-    r"|\bHU\s*[:=~]\s*[-+]?\d+(?:\.\d+)?"
+    r"(?<![A-Za-z0-9_])[-+]?\d+(?:\.\d+)?\s*(?:HU|H\.U\.|GV|G\.V\.)(?![A-Za-z0-9_])(?:\s*[:=~]\s*[-+]?\d+(?:\.\d+)?)?"
+    r"|(?<![A-Za-z0-9_])(?:HU|H\.U\.|GV|G\.V\.)\s*[:=~]?\s*[-+]?\d+(?:\.\d+)?(?![A-Za-z0-9_])"
     r"|\bHounsfield(?:\s+units?)?(?:\s*[:=~]?\s*[-+]?\d+(?:\.\d+)?)?\b"
     r"|\b(?:Misch(?:\s*[-:]?\s*D[1-4])?|Lekholm(?:\s*[-&/]\s*Zarb)?)\b"
+    r"|\b(?:xương\s+loại|loại\s+xương|bone\s+type|bone\s+class|density\s+class)\s*[:=]?\s*D[1-4]\b"
+    r"|\bmật\s+độ\s+xương\b"
     r")",
     re.IGNORECASE,
 )
@@ -167,24 +231,76 @@ _ERROR_STYLE = "background-color: #fee2e2; color: #991b1b; font-weight: bold; pa
 _OK_STYLE = "background-color: #dcfce7; color: #166534; padding: 4px;"
 
 
+def _qt_safe_call(obj: Any, method_name: str, *args: Any, default: Any = None) -> Any:
+    """Safely invoke a Qt method while tolerating missing attrs or destroyed C++ widgets."""
+    if obj is None:
+        return default
+    try:
+        fn = getattr(obj, method_name, None)
+        if callable(fn):
+            return fn(*args)
+    except (RuntimeError, ValueError, AttributeError):
+        return default
+    return default
+
+
 def _qt_call_or_prop(obj: Any, attr: str, default: Any = None) -> Any:
     """Safely read a Qt member whether PythonQt exposes a property or callable method."""
     if obj is None:
         return default
-    raw = getattr(obj, attr, default)
-    if callable(raw):
-        return raw()
-    return raw
+    try:
+        raw = getattr(obj, attr, default)
+        if callable(raw):
+            return raw()
+        return raw
+    except (RuntimeError, ValueError, AttributeError):
+        return default
+
+
+def _qt_combo_current_data(combo: Any, default: Any = None) -> Any:
+    """Read active QComboBox user data across PythonQt properties, PyQt methods, and itemData."""
+    if combo is None:
+        return default
+    try:
+        raw = getattr(combo, "currentData", None)
+        if raw is not None:
+            return raw() if callable(raw) else raw
+    except (RuntimeError, ValueError, AttributeError):
+        return default
+    idx = _qt_call_or_prop(combo, "currentIndex", -1)
+    if isinstance(idx, int) and not isinstance(idx, bool) and idx >= 0:
+        return _qt_safe_call(combo, "itemData", idx, default=default)
+    return default
+
+
+def _qt_configure_compact_combo(combo: Any, qt_mod: Any = None) -> None:
+    """Keep QComboBox inside a 374px dock width instead of expanding to longest label text."""
+    if combo is None:
+        return
+    qcb = getattr(qt_mod, "QComboBox", None) if qt_mod is not None else None
+    policy_val = getattr(qcb, "AdjustToMinimumContentsLengthWithIcon", None) if qcb is not None else None
+    if policy_val is not None:
+        _qt_safe_call(combo, "setSizeAdjustPolicy", policy_val)
+    _qt_safe_call(combo, "setMinimumContentsLength", 10)
+    sp_cls = getattr(qt_mod, "QSizePolicy", None) if qt_mod is not None else None
+    if sp_cls is not None:
+        ignored = getattr(sp_cls, "Ignored", None)
+        fixed = getattr(sp_cls, "Fixed", None)
+        if ignored is not None and fixed is not None:
+            _qt_safe_call(combo, "setSizePolicy", ignored, fixed)
 
 
 def _qt_read_checked(widget: Any, default: bool = False) -> bool:
     """Safely read a checkbox/toggle state across PyQt methods and PythonQt bool properties."""
     if widget is None:
         return default
-    if hasattr(widget, "isChecked"):
-        return bool(_qt_call_or_prop(widget, "isChecked", default))
-    if hasattr(widget, "checked"):
-        return bool(_qt_call_or_prop(widget, "checked", default))
+    try:
+        if hasattr(widget, "isChecked"):
+            return bool(_qt_call_or_prop(widget, "isChecked", default))
+        if hasattr(widget, "checked"):
+            return bool(_qt_call_or_prop(widget, "checked", default))
+    except (RuntimeError, ValueError, AttributeError):
+        return default
     return default
 
 
@@ -193,39 +309,69 @@ def _qt_set_collapsed(box: Any, collapsed: bool) -> None:
     if box is None:
         return
     target = bool(collapsed)
-    if hasattr(box, "setCollapsed") and callable(getattr(box, "setCollapsed")):
-        cur = _qt_call_or_prop(box, "collapsed", None)
-        if cur is None or bool(cur) != target:
-            box.setCollapsed(target)
-    elif hasattr(box, "collapsed"):
-        try:
+    try:
+        set_col = getattr(box, "setCollapsed", None)
+        if callable(set_col):
+            cur = _qt_call_or_prop(box, "collapsed", None)
+            if cur is None or bool(cur) != target:
+                set_col(target)
+            return
+        if hasattr(box, "collapsed"):
             if bool(box.collapsed) != target:
                 box.collapsed = target
-        except AttributeError:
-            pass
-    elif hasattr(box, "setChecked") and callable(getattr(box, "setChecked")):
-        cur_chk = _qt_read_checked(box, target)
-        if cur_chk != (not target):
-            box.setChecked(not target)
+            return
+        set_chk = getattr(box, "setChecked", None)
+        if callable(set_chk):
+            cur_chk = _qt_read_checked(box, target)
+            if cur_chk != (not target):
+                set_chk(not target)
+    except (RuntimeError, ValueError, AttributeError):
+        return
 
 
 def _qt_connect_signal(widget: Any, signal_name: str, slot: Callable[..., Any]) -> None:
     """Connect a Qt signal cleanly across PythonQt, PyQt, and minimal fake Qt widgets."""
     if widget is None:
         return
-    sig = getattr(widget, signal_name, None)
-    if sig is not None and callable(getattr(sig, "connect", None)):
-        sig.connect(slot)
+    try:
+        sig = getattr(widget, signal_name, None)
+        if sig is not None and callable(getattr(sig, "connect", None)):
+            sig.connect(slot)
+            return
+        connect_fn = getattr(widget, "connect", None)
+        if callable(connect_fn):
+            sig_spec = {
+                "clicked": "clicked()",
+                "toggled": "toggled(bool)",
+                "currentIndexChanged": "currentIndexChanged(int)",
+            }.get(signal_name)
+            if sig_spec:
+                connect_fn(sig_spec, slot)
+    except (RuntimeError, ValueError, AttributeError):
         return
-    connect_fn = getattr(widget, "connect", None)
-    if callable(connect_fn):
-        sig_spec = {
-            "clicked": "clicked()",
-            "toggled": "toggled(bool)",
-            "currentIndexChanged": "currentIndexChanged(int)",
-        }.get(signal_name)
-        if sig_spec:
-            connect_fn(sig_spec, slot)
+
+
+def _has_preflight_forbidden_unicode(text: str) -> bool:
+    for ch in text:
+        code = ord(ch)
+        if code < 32 or code == 127 or unicodedata.category(ch) in _PREFLIGHT_FORBIDDEN_UNICODE_CATS:
+            return True
+        if (0xFE00 <= code <= 0xFE0F) or (0xE0100 <= code <= 0xE01EF):
+            return True
+    return False
+
+
+def _strip_preflight_control_chars(text: str) -> str:
+    out: List[str] = []
+    for ch in text:
+        code = ord(ch)
+        if ch in ("\r", "\n", "\t"):
+            out.append(" ")
+            continue
+        if code < 32 or code == 127 or unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp", "Cs"):
+            continue
+        out.append(ch)
+    return "".join(out).strip()
 
 
 def _safe_reason_code(raw_code: Any) -> str:
@@ -249,26 +395,59 @@ def _safe_hash_prefix(uid_hash: Any) -> str:
     return ""
 
 
+def _safe_series_uid_hash_for_data(uid_hash: Any) -> Optional[str]:
+    if type(uid_hash) is not str or not uid_hash:
+        return None
+    if _PREFLIGHT_HEX64_RE.fullmatch(uid_hash):
+        return uid_hash.lower()
+    try:
+        return phi_f06_guard.validate_pseudonymous_id(
+            uid_hash,
+            field_name="series_uid_hash",
+            max_len=128,
+            allow_dot=False,
+        )
+    except phi_f06_guard.PhiF06GuardError:
+        return None
+
+
 def sanitize_preflight_display_text(text: Any) -> str:
     """Sanitize dynamic preflight text using ``ivn.phi_f06_guard`` (zero PHI/path/UID echo)."""
     if text is None:
         return ""
-    raw = str(text).replace("\r", " ").replace("\n", " ").strip()
+    if type(text) is not str:
+        try:
+            raw = _strip_preflight_control_chars(str(text))
+        except Exception:
+            return "<PHI đã ẩn>"
+    else:
+        raw = _strip_preflight_control_chars(text)
     if not raw:
         return ""
-    raw = _PREFLIGHT_HOST_PATH_RE.sub("<đường dẫn đã ẩn>", raw)
+    # Fail closed on ANY explicit host path / UNC / URI / backslash / absolute path (zero spaced-path leak).
+    if _PREFLIGHT_HOST_PATH_PREFIX_RE.search(raw):
+        return "<đường dẫn đã ẩn>"
+    raw = _PREFLIGHT_FILE_NAME_RE.sub("<đường dẫn đã ẩn>", raw)
     raw = _PREFLIGHT_DOTTED_UID_RE.sub("<UID đã ẩn>", raw)
-    raw = sanitize_error_text(raw)
     raw = _PREFLIGHT_F06_CLAIM_RE.sub("<F06 đã ẩn>", raw)
     if phi_f06_guard.has_explicit_phi_text(raw) or phi_f06_guard.has_dicom_numeric_tag(raw):
         return "<PHI đã ẩn>"
     return raw
 
 
-def _safe_warning_codes(raw_codes: Sequence[Any]) -> Tuple[str, ...]:
-    out: List[str] = []
+def _safe_warning_codes_aligned(raw_codes: Sequence[Any]) -> Tuple[Tuple[str, ...], bool]:
+    """Sanitize warning codes while keeping 1:1 alignment (never silently drops invalid codes)."""
+    if not isinstance(raw_codes, Sequence) or isinstance(raw_codes, (str, bytes, bytearray)):
+        return (("UNKNOWN_WARNING",), True) if raw_codes else ((), False)
+    aligned: List[str] = []
+    had_unknown = False
     for code in raw_codes:
         if type(code) is not str:
+            aligned.append("UNKNOWN_WARNING")
+            had_unknown = True
+            continue
+        if code in _PREFLIGHT_WARNING_VI:
+            aligned.append(code)
             continue
         try:
             clean = phi_f06_guard.validate_clean_identifier(
@@ -279,21 +458,41 @@ def _safe_warning_codes(raw_codes: Sequence[Any]) -> Tuple[str, ...]:
                 allow_dicom_geometry_keys=False,
             )
         except phi_f06_guard.PhiF06GuardError:
+            aligned.append("UNKNOWN_WARNING")
+            had_unknown = True
             continue
-        if clean not in out:
-            out.append(clean)
+        aligned.append(clean)
+    return tuple(aligned), had_unknown
+
+
+def _safe_warning_codes(raw_codes: Sequence[Any]) -> Tuple[str, ...]:
+    aligned, _had_unknown = _safe_warning_codes_aligned(raw_codes)
+    out: List[str] = []
+    for code in aligned:
+        if code not in out:
+            out.append(code)
     return tuple(out)
 
 
-def _format_warning_vi_lines(codes: Sequence[str], texts_vi: Sequence[Any]) -> Tuple[str, ...]:
+def _format_warning_vi_lines(aligned_codes: Sequence[str], texts_vi: Sequence[Any]) -> Tuple[str, ...]:
     lines: List[str] = []
-    for idx, raw_vi in enumerate(texts_vi):
-        code = codes[idx] if idx < len(codes) else ""
+    safe_texts: Sequence[Any] = (
+        texts_vi if (isinstance(texts_vi, Sequence) and not isinstance(texts_vi, (str, bytes, bytearray))) else ()
+    )
+    total = max(len(aligned_codes), len(safe_texts))
+    for idx in range(total):
+        code = aligned_codes[idx] if idx < len(aligned_codes) else ""
         if code in _F06_INFO_ONLY_WARNINGS:
             continue
-        cleaned = sanitize_preflight_display_text(raw_vi)
+        closed_vi = _PREFLIGHT_WARNING_VI.get(code) if code else None
+        if closed_vi is not None:
+            cleaned = closed_vi
+        elif idx < len(safe_texts) and type(safe_texts[idx]) is str:
+            cleaned = sanitize_preflight_display_text(safe_texts[idx])
+        else:
+            cleaned = _PREFLIGHT_WARNING_VI["UNKNOWN_WARNING"]
         if not cleaned:
-            continue
+            cleaned = _PREFLIGHT_WARNING_VI["UNKNOWN_WARNING"]
         line = f"• [{code}] {cleaned}" if code else f"• {cleaned}"
         if line not in lines:
             lines.append(line)
@@ -330,7 +529,7 @@ class IntakePreflightVerdict:
     selected_series_uid_hash: Optional[str] = None
 
     def format_badge_text(self) -> str:
-        lbl = _PREFLIGHT_VERDICT_LABELS_VI.get(self.verdict, "CHƯA KIỂM TRA")
+        lbl = _PREFLIGHT_VERDICT_LABELS_VI.get(self.verdict, _PREFLIGHT_VERDICT_LABELS_VI["BLOCK"])
         kind_tag = {"dicom": "CBCT/DICOM", "ios": "IOS/Lưới"}.get(self.kind, "Tiền lâm sàng")
         return f"Preflight {kind_tag}: {lbl}"
 
@@ -359,14 +558,13 @@ def idle_preflight_verdict() -> IntakePreflightVerdict:
 
 
 def format_intake_block_verdict(exc: Exception, *, kind: str = "none") -> IntakePreflightVerdict:
-    """Convert a ``ClinicIntakeError`` or load error into a zero-PHI ``BLOCK`` verdict."""
+    """Convert a ``ClinicIntakeError`` or load error into a zero-PHI closed ``BLOCK`` verdict."""
     if isinstance(exc, cih.ClinicIntakeError):
-        code = _safe_reason_code(exc.reason_code)
+        raw_code = _safe_reason_code(exc.reason_code)
+        code = raw_code if raw_code in _PREFLIGHT_REASON_VI else "INTAKE_ERROR"
     else:
         code = "MESH_LOAD_FAILED" if kind == "ios" else "INTAKE_ERROR"
-    detail_vi = _PREFLIGHT_REASON_VI.get(code)
-    if detail_vi is None:
-        detail_vi = sanitize_preflight_display_text(exc) or _PREFLIGHT_REASON_VI["INTAKE_ERROR"]
+    detail_vi = _PREFLIGHT_REASON_VI[code]
     safe_kind = kind if kind in ("dicom", "ios") else "none"
     return IntakePreflightVerdict(
         verdict="BLOCK",
@@ -381,18 +579,116 @@ def format_intake_block_verdict(exc: Exception, *, kind: str = "none") -> Intake
     )
 
 
+def _finite_float_or_none(value: Any) -> Optional[float]:
+    if isinstance(value, bool) or not isinstance(value, (int, float, np.integer, np.floating)):
+        return None
+    try:
+        fval = float(value)
+    except (OverflowError, TypeError, ValueError):
+        return None
+    return fval if math.isfinite(fval) else None
+
+
 def format_cbct_preflight_verdict(
     report: cih.CbctSeriesPreflightReport,
     *,
     series_candidates: Sequence[Any] = (),
 ) -> IntakePreflightVerdict:
-    """Format a ``CbctSeriesPreflightReport`` into a zero-PHI UI verdict."""
-    codes = _safe_warning_codes(report.warnings)
-    actionable_codes = tuple(c for c in codes if c not in _F06_INFO_ONLY_WARNINGS)
-    warnings_vi = _format_warning_vi_lines(codes, report.warnings_vi)
-    verdict = "WARN" if actionable_codes else "PASS"
+    """Format a ``CbctSeriesPreflightReport`` into a zero-PHI UI verdict (fail-closed)."""
+    if not isinstance(report, cih.CbctSeriesPreflightReport):
+        return format_intake_block_verdict(
+            cih.ClinicIntakeError("INVARIANT_VIOLATION", "Báo cáo CBCT sai kiểu"),
+            kind="dicom",
+        )
+    try:
+        report.__post_init__()
+    except cih.ClinicIntakeError as exc:
+        return format_intake_block_verdict(exc, kind="dicom")
+    except (TypeError, ValueError, AttributeError):
+        return format_intake_block_verdict(
+            cih.ClinicIntakeError("INVARIANT_VIOLATION", "Báo cáo CBCT lỗi bất biến"),
+            kind="dicom",
+        )
 
-    sx, sy, sz = report.spacing_mm
+    if report.hu_calibrated is not False or report.f06_block_quantitative_hu is not True:
+        return format_intake_block_verdict(
+            cih.ClinicIntakeError("F06_VIOLATION", "Vi phạm khóa F06"),
+            kind="dicom",
+        )
+
+    if (
+        isinstance(report.n_slices, bool)
+        or not isinstance(report.n_slices, int)
+        or report.n_slices < 2
+        or isinstance(report.rows, bool)
+        or not isinstance(report.rows, int)
+        or report.rows < 1
+        or isinstance(report.cols, bool)
+        or not isinstance(report.cols, int)
+        or report.cols < 1
+    ):
+        return format_intake_block_verdict(
+            cih.ClinicIntakeError("INVARIANT_VIOLATION", "Kích thước series không hợp lệ"),
+            kind="dicom",
+        )
+
+    if not isinstance(report.spacing_mm, (tuple, list)) or len(report.spacing_mm) != 3:
+        return format_intake_block_verdict(
+            cih.ClinicIntakeError("INVALID_PIXEL_SPACING", "spacing_mm thiếu hoặc sai"),
+            kind="dicom",
+        )
+    sp_vals = tuple(_finite_float_or_none(v) for v in report.spacing_mm)
+    if any(v is None or v <= 0.0 for v in sp_vals):
+        return format_intake_block_verdict(
+            cih.ClinicIntakeError("INVALID_PIXEL_SPACING", "spacing_mm không hợp lệ"),
+            kind="dicom",
+        )
+    sx, sy, sz = float(sp_vals[0]), float(sp_vals[1]), float(sp_vals[2])  # type: ignore[arg-type]
+    min_dz = _finite_float_or_none(report.min_dz_mm)
+    max_dz = _finite_float_or_none(report.max_dz_mm)
+    jitter = _finite_float_or_none(report.spacing_rel_jitter)
+    gap_ratio = _finite_float_or_none(report.max_gap_ratio)
+    aniso = _finite_float_or_none(report.anisotropy_ratio)
+    tilt = _finite_float_or_none(report.gantry_tilt_deg)
+    shear = _finite_float_or_none(report.max_shear_cos)
+    ortho_err = _finite_float_or_none(report.max_orthonormality_error)
+    if (
+        min_dz is None
+        or max_dz is None
+        or min_dz <= 0.0
+        or max_dz <= 0.0
+        or jitter is None
+        or jitter < 0.0
+        or gap_ratio is None
+        or gap_ratio <= 0.0
+        or aniso is None
+        or aniso < 1.0
+        or tilt is None
+        or shear is None
+        or shear < 0.0
+        or ortho_err is None
+        or ortho_err < 0.0
+    ):
+        return format_intake_block_verdict(
+            cih.ClinicIntakeError("NON_FINITE_GEOMETRY", "Chỉ số hình học CBCT không hợp lệ"),
+            kind="dicom",
+        )
+
+    aligned_codes, had_unknown = _safe_warning_codes_aligned(report.warnings)
+    raw_texts_vi = (
+        report.warnings_vi
+        if (isinstance(report.warnings_vi, Sequence) and not isinstance(report.warnings_vi, (str, bytes, bytearray)))
+        else ()
+    )
+    codes = tuple(dict.fromkeys(aligned_codes))
+    actionable_codes = tuple(c for c in aligned_codes if c not in _F06_INFO_ONLY_WARNINGS)
+    extra_texts = len(raw_texts_vi) > len(aligned_codes)
+    warnings_vi = _format_warning_vi_lines(aligned_codes, raw_texts_vi)
+    verdict = "WARN" if (actionable_codes or had_unknown or extra_texts) else "PASS"
+
+    safe_mod = _safe_reason_code(report.modality)
+    safe_vfam = _safe_reason_code(report.vendor_family)
+    safe_cal = _safe_reason_code(report.intensity_calibration_status)
     uid_prefix = _safe_hash_prefix(report.series_uid_hash)
     hdr_suffix = f" · series #{uid_prefix}" if uid_prefix else ""
     order_txt = (
@@ -401,15 +697,15 @@ def format_cbct_preflight_verdict(
         else ("đã sắp lại theo Z vật lý" if report.was_reordered else "đúng thứ tự Z")
     )
     headline = (
-        f"CBCT/DICOM {report.modality}/{report.vendor_family}: {report.n_slices} lát "
+        f"CBCT/DICOM {safe_mod}/{safe_vfam}: {report.n_slices} lát "
         f"({report.rows}×{report.cols}){hdr_suffix}"
     )
     metrics = (
-        f"Spacing (LPS): {sx:.3f} × {sy:.3f} × {sz:.3f} mm (dz {report.min_dz_mm:.3f}–{report.max_dz_mm:.3f} mm)",
-        f"Đều lát: jitter {report.spacing_rel_jitter * 100.0:.1f}% · gap ratio {report.max_gap_ratio:.3f} · bất đẳng hướng {report.anisotropy_ratio:.2f}×",
-        f"Gantry tilt: {report.gantry_tilt_deg:.2f}° · shear cos {report.max_shear_cos:.4g}",
-        f"Hướng (CBCT_LPS): sai số trực chuẩn {report.max_orthonormality_error:.2e} · thứ tự: {order_txt}",
-        f"Rescale đầy đủ: {'Có' if report.rescale_present_all_slices else 'Thiếu'} · hiệu chuẩn: {report.intensity_calibration_status}",
+        f"Spacing (LPS): {sx:.3f} × {sy:.3f} × {sz:.3f} mm (dz {min_dz:.3f}–{max_dz:.3f} mm)",
+        f"Đều lát: jitter {jitter * 100.0:.1f}% · gap ratio {gap_ratio:.3f} · bất đẳng hướng {aniso:.2f}×",
+        f"Gantry tilt: {tilt:.2f}° · shear cos {shear:.4g}",
+        f"Hướng (CBCT_LPS): sai số trực chuẩn {ortho_err:.2e} · thứ tự: {order_txt}",
+        f"Rescale đầy đủ: {'Có' if report.rescale_present_all_slices else 'Thiếu'} · hiệu chuẩn: {safe_cal}",
     )
     return IntakePreflightVerdict(
         verdict=verdict,
@@ -422,7 +718,7 @@ def format_cbct_preflight_verdict(
         reason_code="",
         can_apply_repair=False,
         series_candidates=tuple(series_candidates),
-        selected_series_uid_hash=report.series_uid_hash,
+        selected_series_uid_hash=_safe_series_uid_hash_for_data(report.series_uid_hash),
     )
 
 
@@ -432,11 +728,94 @@ def format_ios_preflight_verdict(
     applied: bool = False,
     is_preview: bool = True,
 ) -> IntakePreflightVerdict:
-    """Format an ``IosPreflightReport`` into a zero-PHI UI verdict with before/after metrics."""
-    codes = _safe_warning_codes(report.warnings)
-    warnings_vi = _format_warning_vi_lines(codes, report.warnings_vi)
-    verdict = "PASS" if report.status == "PASS" else "WARN"
-    dx, dy, dz = report.bbox_size_mm
+    """Format an ``IosPreflightReport`` into a zero-PHI UI verdict (fail-closed on invalid/unknown)."""
+    if not isinstance(report, cih.IosPreflightReport):
+        return format_intake_block_verdict(
+            cih.ClinicIntakeError("INVARIANT_VIOLATION", "Báo cáo IOS sai kiểu"),
+            kind="ios",
+        )
+    try:
+        report.__post_init__()
+    except cih.ClinicIntakeError as exc:
+        return format_intake_block_verdict(exc, kind="ios")
+    except (TypeError, ValueError, AttributeError):
+        return format_intake_block_verdict(
+            cih.ClinicIntakeError("INVARIANT_VIOLATION", "Báo cáo IOS lỗi bất biến"),
+            kind="ios",
+        )
+
+    if report.status not in ("PASS", "WARN"):
+        return format_intake_block_verdict(
+            cih.ClinicIntakeError("INVARIANT_VIOLATION", "Trạng thái báo cáo IOS không hợp lệ"),
+            kind="ios",
+        )
+    if (
+        isinstance(report.output_vertices, bool)
+        or not isinstance(report.output_vertices, int)
+        or report.output_vertices < 1
+        or isinstance(report.output_faces, bool)
+        or not isinstance(report.output_faces, int)
+        or report.output_faces < 1
+    ):
+        return format_intake_block_verdict(
+            cih.ClinicIntakeError("EMPTY_REPAIRED_MESH", "Lưới IOS rỗng sau xử lý"),
+            kind="ios",
+        )
+    if not isinstance(report.bbox_size_mm, (tuple, list)) or len(report.bbox_size_mm) != 3:
+        return format_intake_block_verdict(
+            cih.ClinicIntakeError("NON_FINITE_GEOMETRY", "bbox_size_mm không hợp lệ"),
+            kind="ios",
+        )
+    bbox_vals = tuple(_finite_float_or_none(v) for v in report.bbox_size_mm)
+    area = _finite_float_or_none(report.surface_area_mm2)
+    rm_ratio = _finite_float_or_none(report.removed_area_ratio)
+    vol: Optional[float] = None
+    if report.signed_volume_mm3 is not None:
+        vol = _finite_float_or_none(report.signed_volume_mm3)
+        if vol is None:
+            return format_intake_block_verdict(
+                cih.ClinicIntakeError("NON_FINITE_GEOMETRY", "signed_volume_mm3 không hữu hạn"),
+                kind="ios",
+            )
+    if (
+        any(v is None or v < 0.0 for v in bbox_vals)
+        or max(float(v) for v in bbox_vals) <= 0.0  # type: ignore[arg-type]
+        or area is None
+        or area <= 0.0
+        or rm_ratio is None
+        or not (0.0 <= rm_ratio <= 1.0)
+    ):
+        return format_intake_block_verdict(
+            cih.ClinicIntakeError("NON_FINITE_GEOMETRY", "Thông số hình học IOS không hợp lệ"),
+            kind="ios",
+        )
+
+    aligned_codes, had_unknown = _safe_warning_codes_aligned(report.warnings)
+    raw_texts_vi = (
+        report.warnings_vi
+        if (isinstance(report.warnings_vi, Sequence) and not isinstance(report.warnings_vi, (str, bytes, bytearray)))
+        else ()
+    )
+    codes = tuple(dict.fromkeys(aligned_codes))
+    warnings_vi = _format_warning_vi_lines(aligned_codes, raw_texts_vi)
+    extra_texts = len(raw_texts_vi) > len(aligned_codes)
+    si_val = report.self_intersection_count
+    si_clean = isinstance(si_val, int) and not isinstance(si_val, bool) and si_val == 0
+    pass_consistent = (
+        report.status == "PASS"
+        and not aligned_codes
+        and not had_unknown
+        and not extra_texts
+        and bool(report.is_watertight)
+        and bool(report.is_oriented)
+        and report.non_manifold_edges == 0
+        and report.inconsistent_edges == 0
+        and vol is not None
+        and vol > 0.0
+        and si_clean
+    )
+    verdict = "PASS" if pass_consistent else "WARN"
+    dx, dy, dz = float(bbox_vals[0]), float(bbox_vals[1]), float(bbox_vals[2])  # type: ignore[arg-type]
     if applied:
         mode_tag = "ĐÃ ÁP DỤNG BẢN SỬA (không phá hủy)"
     elif is_preview:
@@ -445,21 +824,17 @@ def format_ios_preflight_verdict(
         mode_tag = "Kết quả kiểm preflight"
     si_txt = (
         "chưa kiểm / không xác định (None)"
-        if report.self_intersection_count is None
-        else str(int(report.self_intersection_count))
+        if si_val is None or isinstance(si_val, bool)
+        else str(int(si_val))
     )
-    vol_txt = (
-        "—"
-        if report.signed_volume_mm3 is None
-        else f"{report.signed_volume_mm3:.2f} mm³"
-    )
+    vol_txt = "—" if vol is None else f"{vol:.2f} mm³"
     wt_txt = "Kín" if report.is_watertight else f"Hở ({report.n_boundary_loops} vòng biên, {report.n_boundary_edges} cạnh)"
     flip_txt = "Có (đã đảo chiều lưới kín)" if report.winding_flipped else "Không"
     metrics = (
         f"Đỉnh/Mặt: V {report.input_vertices}→{report.output_vertices} · F {report.input_faces}→{report.output_faces}",
-        f"Hộp bao (mm): {dx:.2f} × {dy:.2f} × {dz:.2f} mm · Diện tích: {report.surface_area_mm2:.2f} mm²",
+        f"Hộp bao (mm): {dx:.2f} × {dy:.2f} × {dz:.2f} mm · Diện tích: {area:.2f} mm²",
         f"Loại lỗi: NaN V={report.removed_nonfinite_vertices}, F={report.removed_nonfinite_faces} · suy biến={report.removed_degenerate_faces} (trùng={report.removed_repeated_vertex_faces}, S=0={report.removed_zero_area_faces})",
-        f"Mảnh rời đã tách: {report.removed_fragments_count}/{report.n_components_initial} ({report.removed_area_ratio * 100.0:.2f}% diện tích)",
+        f"Mảnh rời đã tách: {report.removed_fragments_count}/{report.n_components_initial} ({rm_ratio * 100.0:.2f}% diện tích)",
         f"Tô-pô: {wt_txt} · cạnh non-manifold={report.non_manifold_edges} · mâu thuẫn hướng={report.inconsistent_edges}",
         f"Tự giao: {si_txt} · đảo pháp tuyến={flip_txt} · V={vol_txt}",
     )
@@ -503,22 +878,47 @@ def _path_is_symlink_or_reparse(path: Path) -> bool:
     return bool(attrs & _PREFLIGHT_REPARSE_ATTR) or stat.S_ISLNK(st.st_mode)
 
 
+def _assert_no_symlink_or_reparse_prefixes(candidate: Path, error_msg: str) -> None:
+    """Reject symlinks/reparse points on every uncollapsed path prefix (catches ``sym/../target``)."""
+    bases = [candidate]
+    if not candidate.is_absolute():
+        bases.append(Path.cwd() / candidate)
+    for base in bases:
+        parts = base.parts
+        if not parts:
+            continue
+        cur = Path(parts[0])
+        is_abs = base.is_absolute()
+        if not is_abs and cur not in (Path("."), Path("..")) and _path_is_symlink_or_reparse(cur):
+            raise cih.ClinicIntakeError("SYMLINK_OR_REPARSE_POINT_REJECTED", error_msg)
+        for idx, seg in enumerate(parts[1:], start=1):
+            cur = cur / seg
+            if seg in (".", ".."):
+                continue
+            if is_abs and idx == 1 and _is_macos_system_alias(cur):
+                continue
+            if _path_is_symlink_or_reparse(cur):
+                raise cih.ClinicIntakeError("SYMLINK_OR_REPARSE_POINT_REJECTED", error_msg)
+
+
 def _assert_safe_dicom_dir(raw_dir: Any) -> Path:
     try:
         raw = os.fspath(raw_dir)
     except TypeError:
         raise cih.ClinicIntakeError("UNSAFE_PATH_REJECTED", "Đường dẫn thư mục DICOM không hợp lệ") from None
-    if isinstance(raw, bytes) or type(raw) is not str or not raw.strip() or "\x00" in raw:
+    if (
+        isinstance(raw, bytes)
+        or type(raw) is not str
+        or not raw.strip()
+        or "\x00" in raw
+        or _has_preflight_forbidden_unicode(raw)
+    ):
         raise cih.ClinicIntakeError("UNSAFE_PATH_REJECTED", "Đường dẫn thư mục DICOM rỗng hoặc sai kiểu")
     candidate = Path(raw)
-    for node in (candidate, *candidate.parents):
-        if node in (Path("."), Path("..")) or _is_macos_system_alias(node):
-            continue
-        if _path_is_symlink_or_reparse(node):
-            raise cih.ClinicIntakeError(
-                "SYMLINK_OR_REPARSE_POINT_REJECTED",
-                "Từ chối quét thư mục DICOM chứa symlink hoặc reparse point",
-            )
+    _assert_no_symlink_or_reparse_prefixes(
+        candidate,
+        "Từ chối quét thư mục DICOM chứa symlink hoặc reparse point",
+    )
     try:
         st = os.lstat(candidate)
     except FileNotFoundError:
@@ -527,6 +927,11 @@ def _assert_safe_dicom_dir(raw_dir: Any) -> Path:
         raise cih.ClinicIntakeError("FILE_ACCESS_DENIED", "Không có quyền truy cập thư mục DICOM") from None
     except OSError:
         raise cih.ClinicIntakeError("UNSAFE_PATH_REJECTED", "Không truy cập được thư mục DICOM") from None
+    if stat.S_ISLNK(st.st_mode) or (int(getattr(st, "st_file_attributes", 0) or 0) & _PREFLIGHT_REPARSE_ATTR):
+        raise cih.ClinicIntakeError(
+            "SYMLINK_OR_REPARSE_POINT_REJECTED",
+            "Từ chối quét thư mục DICOM chứa symlink hoặc reparse point",
+        )
     if not stat.S_ISDIR(st.st_mode):
         raise cih.ClinicIntakeError("UNSAFE_PATH_REJECTED", "Đường dẫn đã chọn không phải thư mục")
     return candidate
@@ -576,6 +981,8 @@ def preflight_dicom_folder(
     """Safely scan a local DICOM folder (no symlink follow, zero path/PHI echo, header-only read)."""
     headers: List[cih.DicomSliceHeader] = []
     try:
+        if isinstance(max_slices, bool) or type(max_slices) is not int or max_slices < 1:
+            raise cih.ClinicIntakeError("INVALID_PARAMETER", "max_slices phải là số nguyên dương")
         root_dir = _assert_safe_dicom_dir(folder_path)
         try:
             import pydicom  # type: ignore
@@ -585,6 +992,10 @@ def preflight_dicom_folder(
 
         stack: List[Tuple[Path, int]] = [(root_dir, 0)]
         scanned_files = 0
+        skipped_malformed = 0
+        skipped_missing_ipp = 0
+        skipped_non_regular = 0
+        depth_limit_hit = False
         while stack:
             cur_dir, depth = stack.pop()
             try:
@@ -605,8 +1016,11 @@ def preflight_dicom_folder(
                 if entry.is_dir(follow_symlinks=False):
                     if depth < _PREFLIGHT_MAX_DICOM_SCAN_DEPTH:
                         subdirs.append((entry_path, depth + 1))
+                    else:
+                        depth_limit_hit = True
                     continue
                 if not entry.is_file(follow_symlinks=False):
+                    skipped_non_regular += 1
                     continue
                 low_name = entry.name.lower()
                 if low_name in ("dicomdir", ".ds_store", "thumbs.db", "desktop.ini"):
@@ -617,9 +1031,20 @@ def preflight_dicom_folder(
                 raw_bytes = cih.read_dicom_bytes_safe(entry_path)
                 try:
                     ds = pydicom.dcmread(io.BytesIO(raw_bytes), stop_before_pixels=True)
-                except (InvalidDicomError, EOFError, ValueError, TypeError):
+                except (
+                    InvalidDicomError,
+                    EOFError,
+                    ValueError,
+                    TypeError,
+                    KeyError,
+                    AttributeError,
+                    NotImplementedError,
+                    OSError,
+                ):
+                    skipped_malformed += 1
                     continue
                 if ds.get("ImagePositionPatient", None) is None:
+                    skipped_missing_ipp += 1
                     continue
                 headers.append(cih.slice_header_from_pydicom(ds))
             stack.extend(reversed(subdirs))
@@ -630,9 +1055,43 @@ def preflight_dicom_folder(
             headers,
             selected_series_uid_hash=selected_series_uid_hash,
         )
+        if verdict.verdict == "BLOCK":
+            return verdict, None, []
+
+        extra_codes: List[str] = []
+        extra_lines: List[str] = []
+        if skipped_malformed > 0:
+            extra_codes.append("MALFORMED_DICOM_SKIPPED")
+            extra_lines.append(
+                f"• [MALFORMED_DICOM_SKIPPED] Đã bỏ qua {skipped_malformed} tệp không đọc được hoặc hỏng — cần bác sĩ kiểm tra."
+            )
+        if skipped_missing_ipp > 0:
+            extra_codes.append("MISSING_IPP_DICOM_SKIPPED")
+            extra_lines.append(
+                f"• [MISSING_IPP_DICOM_SKIPPED] Đã bỏ qua {skipped_missing_ipp} tệp DICOM thiếu ImagePositionPatient — cần bác sĩ kiểm tra."
+            )
+        if skipped_non_regular > 0:
+            extra_codes.append("NON_REGULAR_ENTRY_SKIPPED")
+            extra_lines.append(
+                f"• [NON_REGULAR_ENTRY_SKIPPED] Đã bỏ qua {skipped_non_regular} mục không phải tệp thường trong thư mục."
+            )
+        if depth_limit_hit:
+            extra_codes.append("SCAN_DEPTH_LIMIT_REACHED")
+            extra_lines.append(
+                f"• [SCAN_DEPTH_LIMIT_REACHED] Đã chạm giới hạn độ sâu quét ({_PREFLIGHT_MAX_DICOM_SCAN_DEPTH} cấp) — có thể còn lát cắt chưa kiểm tra."
+            )
+        if extra_codes:
+            merged_codes = tuple(dict.fromkeys((*verdict.warning_codes, *extra_codes)))
+            merged_lines = tuple(dict.fromkeys((*verdict.warnings_vi, *extra_lines)))
+            verdict = dataclasses.replace(
+                verdict,
+                verdict="WARN" if verdict.verdict == "PASS" else verdict.verdict,
+                warning_codes=merged_codes,
+                warnings_vi=merged_lines,
+            )
         return verdict, report, headers
     except cih.ClinicIntakeError as exc:
-        return format_intake_block_verdict(exc, kind="dicom"), None, headers
+        return format_intake_block_verdict(exc, kind="dicom"), None, []
 
 
 def preflight_ios_mesh_arrays(
@@ -655,36 +1114,36 @@ def preflight_ios_mesh_arrays(
             check_self_intersections=bool(check_self_intersections),
         )
         verdict = format_ios_preflight_verdict(report, applied=False, is_preview=is_preview)
+        if verdict.verdict == "BLOCK":
+            return verdict, None, None, None
         return verdict, report, rep_v, rep_f
     except cih.ClinicIntakeError as exc:
         return format_intake_block_verdict(exc, kind="ios"), None, None, None
-    except (ValueError, TypeError, OverflowError) as exc:
+    except (ValueError, TypeError, OverflowError, IndexError, np.linalg.LinAlgError) as exc:
         return format_intake_block_verdict(exc, kind="ios"), None, None, None
 
 
 def _assert_safe_ios_file(raw_path: Any) -> Path:
-    """Reject symlinks, reparse points, directories, and non-regular IOS files with zero path echo."""
+    """Reject symlinks, reparse points, dirs, oversized, and non-regular IOS files with zero path echo."""
     try:
         raw = os.fspath(raw_path)
     except TypeError:
         raise cih.ClinicIntakeError("UNSAFE_PATH_REJECTED", "Đường dẫn tệp lưới IOS không hợp lệ") from None
-    if isinstance(raw, bytes) or type(raw) is not str or not raw.strip() or "\x00" in raw:
+    if (
+        isinstance(raw, bytes)
+        or type(raw) is not str
+        or not raw.strip()
+        or "\x00" in raw
+        or _has_preflight_forbidden_unicode(raw)
+    ):
         raise cih.ClinicIntakeError("UNSAFE_PATH_REJECTED", "Đường dẫn tệp lưới IOS rỗng hoặc sai kiểu")
     if raw.endswith(("/", "\\")):
         raise cih.ClinicIntakeError("UNSAFE_PATH_REJECTED", "Đường dẫn đã chọn không phải tệp thường")
     candidate = Path(raw)
-    to_check = [candidate]
-    if not candidate.is_absolute():
-        to_check.append(Path.cwd() / candidate)
-    for base in to_check:
-        for node in (base, *base.parents):
-            if node in (Path("."), Path("..")) or _is_macos_system_alias(node):
-                continue
-            if _path_is_symlink_or_reparse(node):
-                raise cih.ClinicIntakeError(
-                    "SYMLINK_OR_REPARSE_POINT_REJECTED",
-                    "Từ chối đọc tệp lưới IOS qua symlink hoặc reparse point",
-                )
+    _assert_no_symlink_or_reparse_prefixes(
+        candidate,
+        "Từ chối đọc tệp lưới IOS qua symlink hoặc reparse point",
+    )
     try:
         st = os.lstat(candidate)
     except FileNotFoundError:
@@ -700,6 +1159,10 @@ def _assert_safe_ios_file(raw_path: Any) -> Path:
         )
     if not stat.S_ISREG(st.st_mode):
         raise cih.ClinicIntakeError("UNSAFE_PATH_REJECTED", "Đường dẫn tệp lưới IOS không phải tệp thường")
+    if st.st_size > cih.DEFAULT_MAX_DICOM_READ_BYTES:
+        raise cih.ClinicIntakeError("FILE_TOO_LARGE", "Kích thước tệp lưới IOS vượt giới hạn an toàn")
+    if candidate.suffix.lower() not in SUPPORTED_FORMATS:
+        raise cih.ClinicIntakeError("MESH_LOAD_FAILED", "Đuôi tệp lưới IOS không được hỗ trợ")
     return candidate
 
 
@@ -721,14 +1184,9 @@ def load_ios_mesh_for_preflight(path: Any) -> Tuple[np.ndarray, np.ndarray]:
         raise cih.ClinicIntakeError("MESH_LOAD_FAILED", "Không nạp được tệp lưới IOS") from None
     except PermissionError:
         raise cih.ClinicIntakeError("FILE_ACCESS_DENIED", "Không có quyền đọc tệp lưới IOS") from None
-    except OSError:
+    except (OSError, ValueError, TypeError, OverflowError):
         raise cih.ClinicIntakeError("MESH_LOAD_FAILED", "Lỗi đọc tệp lưới IOS") from None
     return np.array(verts, dtype=np.float64, copy=True), np.array(faces, dtype=np.int64, copy=True)
-
-
-_BANNER_STYLE = "background-color: #92400e; color: #ffffff; font-weight: bold; padding: 4px;"
-_ERROR_STYLE = "background-color: #fee2e2; color: #991b1b; font-weight: bold; padding: 4px;"
-_OK_STYLE = "background-color: #dcfce7; color: #166534; padding: 4px;"
 
 
 def _session_case_token(session: Any) -> Optional[Tuple[Any, ...]]:
@@ -781,6 +1239,8 @@ class MeshIOPanel:
         self._prefer_last_import: bool = False
         self._prefer_repaired_mesh: bool = False
         self._repaired_case_token: Optional[Tuple[Any, ...]] = None
+        self._repaired_mrml_node: Any = None
+        self._pre_repair_mrml_node: Any = None
         self._disposed: bool = False
         init_meshes = getattr(getattr(session, "demo_bundle", None), "meshes", None) or []
         self._selected_bundle_index: Optional[int] = 0 if init_meshes else None
@@ -974,6 +1434,7 @@ class MeshIOPanel:
 
         self.preflight_series_combo = qt.QComboBox()
         self.preflight_series_combo.setObjectName("ivnMeshIOPreflightSeriesCombo")
+        _qt_configure_compact_combo(self.preflight_series_combo, qt)
         self.preflight_series_combo.setVisible(False)
         _qt_connect_signal(self.preflight_series_combo, "currentIndexChanged", self._on_preflight_series_changed)
         body_lay.addWidget(self.preflight_series_combo)
@@ -1131,7 +1592,29 @@ class MeshIOPanel:
             self.qc_table.setItem(row_idx, 0, qt.QTableWidgetItem(str(key)))
             self.qc_table.setItem(row_idx, 1, qt.QTableWidgetItem(str(val)))
 
-    def _clear_repair_state(self) -> None:
+    def _clear_repair_state(self, *, restore_selection: bool = False) -> None:
+        repaired_node = self._repaired_mrml_node
+        prev_node = self._pre_repair_mrml_node
+        self._repaired_mrml_node = None
+        self._pre_repair_mrml_node = None
+        if repaired_node is not None:
+            if _slicer_scene_available() and slicer.mrmlScene.IsNodePresent(repaired_node):
+                slicer.mrmlScene.RemoveNode(repaired_node)
+            self._imported_nodes = [n for n in self._imported_nodes if n is not repaired_node]
+        if restore_selection and self.model_selector is not None and not self._disposed:
+            target_node = (
+                prev_node
+                if (prev_node is not None and _slicer_scene_available() and slicer.mrmlScene.IsNodePresent(prev_node))
+                else None
+            )
+            block_fn = getattr(self.model_selector, "blockSignals", None)
+            if callable(block_fn):
+                _qt_safe_call(self.model_selector, "blockSignals", True)
+            try:
+                _qt_safe_call(self.model_selector, "setCurrentNode", target_node)
+            finally:
+                if callable(block_fn):
+                    _qt_safe_call(self.model_selector, "blockSignals", False)
         self._preflight_preview = None
         self.last_repaired_mesh = None
         self._prefer_repaired_mesh = False
@@ -1149,6 +1632,8 @@ class MeshIOPanel:
         self._preflight_selected_series_hash = None
         self._prefer_repaired_mesh = False
         self._repaired_case_token = None
+        self._repaired_mrml_node = None
+        self._pre_repair_mrml_node = None
         self._render_preflight_view()
 
     def _clear_after_failed_import(self) -> None:
@@ -1549,56 +2034,51 @@ class MeshIOPanel:
 
     # ------------------------------------------------- preflight (DoD #1 UI)
     def set_preflight_expanded(self, expanded: bool) -> None:
+        if self._disposed:
+            return
         self.preflight_expanded = bool(expanded)
         if self.preflight_box is not None:
             _qt_set_collapsed(self.preflight_box, not self.preflight_expanded)
         if self.preflight_body is not None and self.preflight_body is not self.preflight_box:
-            if callable(getattr(self.preflight_body, "setVisible", None)):
-                self.preflight_body.setVisible(self.preflight_expanded)
+            _qt_safe_call(self.preflight_body, "setVisible", self.preflight_expanded)
 
     def _render_preflight_view(self) -> None:
+        if self._disposed:
+            return
         verdict = self.last_preflight_verdict or idle_preflight_verdict()
         if self.preflight_badge_label is not None:
-            if callable(getattr(self.preflight_badge_label, "setText", None)):
-                self.preflight_badge_label.setText(verdict.format_badge_text())
-            if callable(getattr(self.preflight_badge_label, "setStyleSheet", None)):
-                self.preflight_badge_label.setStyleSheet(
-                    _PREFLIGHT_VERDICT_STYLES.get(verdict.verdict, _PREFLIGHT_VERDICT_STYLES["IDLE"])
-                )
+            _qt_safe_call(self.preflight_badge_label, "setText", verdict.format_badge_text())
+            _qt_safe_call(
+                self.preflight_badge_label,
+                "setStyleSheet",
+                _PREFLIGHT_VERDICT_STYLES.get(verdict.verdict, _PREFLIGHT_VERDICT_STYLES["BLOCK"]),
+            )
         if self.preflight_summary_label is not None:
-            if callable(getattr(self.preflight_summary_label, "setText", None)):
-                self.preflight_summary_label.setText(verdict.format_card_text())
+            _qt_safe_call(self.preflight_summary_label, "setText", verdict.format_card_text())
         combo = self.preflight_series_combo
         if combo is not None:
             cands = tuple(self._preflight_series_candidates or ())
             show_combo = len(cands) >= 2
-            block_fn = getattr(combo, "blockSignals", None)
-            if callable(block_fn):
-                block_fn(True)
+            _qt_safe_call(combo, "blockSignals", True)
             try:
-                if callable(getattr(combo, "clear", None)):
-                    combo.clear()
+                _qt_safe_call(combo, "clear")
                 active_idx = -1
                 if show_combo:
                     for idx, cand in enumerate(cands):
-                        uh = getattr(cand, "series_uid_hash", None)
+                        uh = _safe_series_uid_hash_for_data(getattr(cand, "series_uid_hash", None))
                         label = _safe_candidate_line_vi(cand, selected_hash=self._preflight_selected_series_hash)
-                        if callable(getattr(combo, "addItem", None)):
-                            combo.addItem(label, uh)
+                        _qt_safe_call(combo, "addItem", label, uh)
                         if uh and uh == self._preflight_selected_series_hash:
                             active_idx = idx
-                if callable(getattr(combo, "setCurrentIndex", None)):
-                    combo.setCurrentIndex(active_idx)
-                if callable(getattr(combo, "setVisible", None)):
-                    combo.setVisible(show_combo)
+                _qt_safe_call(combo, "setCurrentIndex", active_idx)
+                _qt_safe_call(combo, "setVisible", show_combo)
             finally:
-                if callable(block_fn):
-                    block_fn(False)
+                _qt_safe_call(combo, "blockSignals", False)
 
     def _on_preflight_series_changed(self, _index: int = -1) -> None:
         if self._disposed or self.preflight_series_combo is None:
             return
-        uh = _qt_call_or_prop(self.preflight_series_combo, "currentData", None)
+        uh = _qt_combo_current_data(self.preflight_series_combo, None)
         if isinstance(uh, str) and uh and uh != self._preflight_selected_series_hash:
             self.select_preflight_series(uh)
 
@@ -1616,6 +2096,10 @@ class MeshIOPanel:
             self._preflight_series_headers,
             selected_series_uid_hash=series_uid_hash,
         )
+        if verdict.verdict == "BLOCK" and verdict.reason_code in _PREFLIGHT_SECURITY_BLOCK_CODES:
+            self._preflight_series_headers = None
+            self._preflight_series_candidates = ()
+            self._preflight_selected_series_hash = None
         self.last_preflight_verdict = verdict
         self.last_cbct_preflight = report
         self.last_ios_preflight = None
@@ -1648,6 +2132,7 @@ class MeshIOPanel:
             self.last_cbct_preflight = None
             self._render_preflight_view()
             return verdict
+        self._preflight_preview = None
         verdict, report = preflight_dicom_headers(
             headers,
             selected_series_uid_hash=selected_series_uid_hash,
@@ -1688,10 +2173,11 @@ class MeshIOPanel:
         if chosen is None:
             if self.dicom_folder_provider is not None:
                 chosen = self.dicom_folder_provider()
-            elif _qt_available():
+            elif _qt_available() and hasattr(qt, "QFileDialog"):
                 chosen = qt.QFileDialog.getExistingDirectory(self.widget, "Chọn thư mục DICOM (CBCT)")
         if not chosen:
             return None
+        self._preflight_preview = None
         verdict, report, headers = preflight_dicom_folder(
             chosen,
             selected_series_uid_hash=selected_series_uid_hash,
@@ -1728,11 +2214,18 @@ class MeshIOPanel:
                 kind="ios",
             )
             self._preflight_preview = None
+            self._preflight_series_headers = None
+            self._preflight_series_candidates = ()
+            self._preflight_selected_series_hash = None
             self.last_preflight_verdict = verdict
+            self.last_cbct_preflight = None
             self.last_ios_preflight = None
             self._render_preflight_view()
             self._sync_controls()
             return verdict
+        self._preflight_series_headers = None
+        self._preflight_series_candidates = ()
+        self._preflight_selected_series_hash = None
         try:
             if vertices_lps is not None and faces is not None:
                 v_src, f_src = vertices_lps, faces
@@ -1742,6 +2235,7 @@ class MeshIOPanel:
             verdict = format_intake_block_verdict(exc, kind="ios")
             self._preflight_preview = None
             self.last_preflight_verdict = verdict
+            self.last_cbct_preflight = None
             self.last_ios_preflight = None
             self._render_preflight_view()
             self._sync_controls()
@@ -1780,25 +2274,36 @@ class MeshIOPanel:
 
         v_copy = np.array(rep_v, dtype=np.float64, copy=True)
         f_copy = np.array(rep_f, dtype=np.int64, copy=True)
+        self._preflight_series_headers = None
+        self._preflight_series_candidates = ()
+        self._preflight_selected_series_hash = None
         if _slicer_scene_available():
             try:
+                old_repaired = self._repaired_mrml_node
+                prev_node = (
+                    _qt_call_or_prop(self.model_selector, "currentNode", None)
+                    if self.model_selector is not None
+                    else None
+                )
+                if self._pre_repair_mrml_node is None and prev_node is not old_repaired:
+                    self._pre_repair_mrml_node = prev_node
                 node = mesh_to_mrml_model_node(
                     v_copy,
                     f_copy,
                     name="ImplantVN_IOS_Repaired_ESTIMATED",
                     save_with_scene=False,
                 )
+                if old_repaired is not None and slicer.mrmlScene.IsNodePresent(old_repaired):
+                    slicer.mrmlScene.RemoveNode(old_repaired)
+                    self._imported_nodes = [n for n in self._imported_nodes if n is not old_repaired]
+                self._repaired_mrml_node = node
                 self._imported_nodes.append(node)
                 if self.model_selector is not None:
-                    block_fn = getattr(self.model_selector, "blockSignals", None)
-                    if callable(block_fn):
-                        block_fn(True)
+                    _qt_safe_call(self.model_selector, "blockSignals", True)
                     try:
-                        if callable(getattr(self.model_selector, "setCurrentNode", None)):
-                            self.model_selector.setCurrentNode(node)
+                        _qt_safe_call(self.model_selector, "setCurrentNode", node)
                     finally:
-                        if callable(block_fn):
-                            block_fn(False)
+                        _qt_safe_call(self.model_selector, "blockSignals", False)
             except Exception as exc:
                 self.last_preflight_verdict = format_intake_block_verdict(exc, kind="ios")
                 self._render_preflight_view()
@@ -1809,6 +2314,7 @@ class MeshIOPanel:
         self._repaired_case_token = _session_case_token(self.session)
         self._prefer_repaired_mesh = self.model_selector is None
         self.last_ios_preflight = report
+        self.last_cbct_preflight = None
         self.last_preflight_verdict = format_ios_preflight_verdict(report, applied=True, is_preview=False)
         self._render_preflight_view()
         self._sync_controls()
@@ -1820,8 +2326,12 @@ class MeshIOPanel:
         """Drop the non-destructive repaired copy and return to the original mesh source."""
         if self._disposed:
             return False
-        had_repair = self.last_repaired_mesh is not None or self._preflight_preview is not None
-        self._clear_repair_state()
+        had_repair = (
+            self.last_repaired_mesh is not None
+            or self._preflight_preview is not None
+            or self._repaired_mrml_node is not None
+        )
+        self._clear_repair_state(restore_selection=True)
         if had_repair:
             self.last_preflight_verdict = idle_preflight_verdict()
             self.last_ios_preflight = None
