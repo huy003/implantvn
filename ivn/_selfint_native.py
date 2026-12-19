@@ -28,7 +28,9 @@ __all__ = [
     "candidate_library_paths",
     "load_selfint_library",
     "selfint_available",
+    "selfint_subset_available",
     "detect_self_intersections",
+    "detect_self_intersections_subset",
 ]
 
 KIND_PROPER = 1
@@ -44,12 +46,12 @@ _MAX_WITNESSES_CAP = 1 << 24
 _FILE_ATTRIBUTE_REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
 
 _ERROR_MESSAGES = {
-    1: "null buffer passed to ivn_selfint_detect",
+    1: "null buffer passed to ivn_selfint",
     2: "invalid array dimensions, check_patch flag, or negative n_threads/max_witnesses",
     3: "eps must be finite and >= 0",
     4: "vertices contain non-finite values (NaN/Inf)",
-    5: "faces contain out-of-range vertex indices",
-    6: "mesh or witness array exceeds native index capacity",
+    5: "faces or query contain out-of-range indices",
+    6: "mesh, query, or witness array exceeds native index capacity",
     7: "native self-intersection kernel encountered an internal error",
 }
 
@@ -111,6 +113,26 @@ def _configure_library(lib: ctypes.CDLL) -> ctypes.CDLL:
         ctypes.c_int32,
     ]
     fn.restype = ctypes.c_int32
+    subset_fn = getattr(lib, "ivn_selfint_detect_subset", None)
+    if subset_fn is not None:
+        subset_fn.argtypes = [
+            ctypes.POINTER(ctypes.c_double),
+            ctypes.c_int64,
+            ctypes.POINTER(ctypes.c_int64),
+            ctypes.c_int64,
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.c_int64,
+            ctypes.c_double,
+            ctypes.c_int32,
+            ctypes.c_int64,
+            ctypes.POINTER(ctypes.c_int64),
+            ctypes.POINTER(ctypes.c_int64),
+            ctypes.POINTER(ctypes.c_int64),
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.POINTER(ctypes.c_int64),
+            ctypes.c_int32,
+        ]
+        subset_fn.restype = ctypes.c_int32
     return lib
 
 
@@ -230,6 +252,15 @@ def selfint_available(lib_path: Optional[_PathLike] = None) -> bool:
     return True
 
 
+def selfint_subset_available(lib_path: Optional[_PathLike] = None) -> bool:
+    """Return True if the loaded ivn_selfint library exports ``ivn_selfint_detect_subset``."""
+    try:
+        lib = load_selfint_library(lib_path=lib_path)
+    except (SelfIntUnavailableError, OSError):
+        return False
+    return getattr(lib, "ivn_selfint_detect_subset", None) is not None
+
+
 def _validate_nonneg_int(name: str, value: Any, upper: int) -> int:
     if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)):
         raise ValueError(f"{name} must be a non-negative integer, got {value!r}")
@@ -304,6 +335,67 @@ def _validate_inputs(
 
     eps_val = _validate_eps(eps, v)
     return v, f, eps_val, check_patch, mw, nt
+
+
+def _validate_query(query_face_indices: Any, n_faces: int) -> np.ndarray:
+    q_raw = np.asarray(query_face_indices)
+    if q_raw.dtype == bool or q_raw.dtype.kind not in "iu":
+        raise ValueError(
+            f"query_face_indices must have integer dtype, got {q_raw.dtype}"
+        )
+    if q_raw.ndim != 1:
+        raise ValueError(
+            f"query_face_indices must be 1D, got shape {q_raw.shape}"
+        )
+    if q_raw.size == 0:
+        return np.empty((0,), dtype=np.int32)
+    q_min = int(q_raw.min())
+    q_max = int(q_raw.max())
+    if q_min < 0 or q_max >= n_faces or q_max > _C_INT32_MAX:
+        raise ValueError(
+            f"query_face_indices contain index outside [0, {max(n_faces - 1, -1)}] "
+            f"(min={q_min}, max={q_max})"
+        )
+    return _as_aligned_contiguous(q_raw, np.int32)
+
+
+def _finalize_result(
+    fn_name: str,
+    rc: int,
+    out_n_hits: ctypes.c_int64,
+    out_n_cop: ctypes.c_int64,
+    out_n_wit: ctypes.c_int64,
+    wit_pairs_buf: np.ndarray,
+    wit_kinds_buf: np.ndarray,
+    mw_arg: int,
+) -> SelfIntResult:
+    if rc != 0:
+        msg = _ERROR_MESSAGES.get(rc, f"unknown native error code {rc}")
+        if rc == 7:
+            raise RuntimeError(f"{fn_name} failed: {msg}")
+        raise ValueError(f"{fn_name} failed: {msg}")
+
+    n_hits = int(out_n_hits.value)
+    n_cop = int(out_n_cop.value)
+    n_wit = int(out_n_wit.value)
+    if n_hits < 0 or n_cop < 0 or n_wit < 0 or n_wit > mw_arg or n_wit > n_hits:
+        raise RuntimeError(
+            f"{fn_name} returned invalid counts: "
+            f"n_hits={n_hits}, n_coplanar={n_cop}, n_witnesses={n_wit}, max_witnesses={mw_arg}"
+        )
+    if n_wit > 0:
+        pairs_out = np.ascontiguousarray(wit_pairs_buf[:n_wit], dtype=np.int64)
+        kinds_out = np.ascontiguousarray(wit_kinds_buf[:n_wit], dtype=np.int32)
+    else:
+        pairs_out = np.empty((0, 2), dtype=np.int64)
+        kinds_out = np.empty((0,), dtype=np.int32)
+
+    return SelfIntResult(
+        n_hits=n_hits,
+        n_coplanar=n_cop,
+        witness_pairs=pairs_out,
+        witness_kinds=kinds_out,
+    )
 
 
 def detect_self_intersections(
@@ -391,30 +483,98 @@ def detect_self_intersections(
             ctypes.c_int32(nt),
         )
     )
-    if rc != 0:
-        msg = _ERROR_MESSAGES.get(rc, f"unknown native error code {rc}")
-        if rc == 7:
-            raise RuntimeError(f"ivn_selfint_detect failed: {msg}")
-        raise ValueError(f"ivn_selfint_detect failed: {msg}")
+    return _finalize_result(
+        "ivn_selfint_detect",
+        rc,
+        out_n_hits,
+        out_n_cop,
+        out_n_wit,
+        wit_pairs_buf,
+        wit_kinds_buf,
+        mw_arg,
+    )
 
-    n_hits = int(out_n_hits.value)
-    n_cop = int(out_n_cop.value)
-    n_wit = int(out_n_wit.value)
-    if n_hits < 0 or n_cop < 0 or n_wit < 0 or n_wit > mw_arg or n_wit > n_hits:
-        raise RuntimeError(
-            "ivn_selfint_detect returned invalid counts: "
-            f"n_hits={n_hits}, n_coplanar={n_cop}, n_witnesses={n_wit}, max_witnesses={mw_arg}"
+
+def detect_self_intersections_subset(
+    vertices: Any,
+    faces: Any,
+    query_face_indices: Any,
+    *,
+    eps: Optional[float] = None,
+    check_patch: bool = True,
+    max_witnesses: int = 256,
+    n_threads: int = 0,
+    lib_path: Optional[_PathLike] = None,
+) -> SelfIntResult:
+    """Detect triangle-triangle intersections involving at least one face in ``query_face_indices``.
+
+    Accepts duplicate or unsorted 1D integer indices (cast to ``int32`` for the C ABI
+    after bounds validation) and returns canonical sorted ``(i < j, kind)`` witness pairs
+    with exact parity vs ``ivn.mesh_selfint.self_intersections(..., query=...)``.
+    """
+    v, f, eps_val, cp, mw, nt = _validate_inputs(
+        vertices, faces, eps, check_patch, max_witnesses, n_threads
+    )
+    n_faces = int(f.shape[0])
+    q = _validate_query(query_face_indices, n_faces)
+    lib = load_selfint_library(lib_path=lib_path)
+    subset_fn = getattr(lib, "ivn_selfint_detect_subset", None)
+    if subset_fn is None:
+        raise SelfIntUnavailableError(
+            "Loaded library does not export 'ivn_selfint_detect_subset'"
         )
-    if n_wit > 0:
-        pairs_out = np.ascontiguousarray(wit_pairs_buf[:n_wit], dtype=np.int64)
-        kinds_out = np.ascontiguousarray(wit_kinds_buf[:n_wit], dtype=np.int32)
-    else:
-        pairs_out = np.empty((0, 2), dtype=np.int64)
-        kinds_out = np.empty((0,), dtype=np.int32)
 
-    return SelfIntResult(
-        n_hits=n_hits,
-        n_coplanar=n_cop,
-        witness_pairs=pairs_out,
-        witness_kinds=kinds_out,
+    n_query = int(q.shape[0])
+    dbl_ptr = ctypes.POINTER(ctypes.c_double)
+    i64_ptr = ctypes.POINTER(ctypes.c_int64)
+    i32_ptr = ctypes.POINTER(ctypes.c_int32)
+
+    out_n_hits = ctypes.c_int64(0)
+    out_n_cop = ctypes.c_int64(0)
+    out_n_wit = ctypes.c_int64(0)
+
+    if mw > 0 and n_faces > 1 and n_query > 0:
+        wit_pairs_buf = np.empty((mw, 2), dtype=np.int64)
+        wit_kinds_buf = np.empty((mw,), dtype=np.int32)
+        wp_arg = wit_pairs_buf.ctypes.data_as(i64_ptr)
+        wk_arg = wit_kinds_buf.ctypes.data_as(i32_ptr)
+        mw_arg = mw
+    else:
+        wit_pairs_buf = np.empty((0, 2), dtype=np.int64)
+        wit_kinds_buf = np.empty((0,), dtype=np.int32)
+        wp_arg = ctypes.cast(None, i64_ptr)
+        wk_arg = ctypes.cast(None, i32_ptr)
+        mw_arg = 0
+
+    f_arg = f.ctypes.data_as(i64_ptr) if n_faces > 0 else ctypes.cast(None, i64_ptr)
+    q_arg = q.ctypes.data_as(i32_ptr) if n_query > 0 else ctypes.cast(None, i32_ptr)
+
+    rc = int(
+        subset_fn(
+            v.ctypes.data_as(dbl_ptr),
+            ctypes.c_int64(int(v.shape[0])),
+            f_arg,
+            ctypes.c_int64(n_faces),
+            q_arg,
+            ctypes.c_int64(n_query),
+            ctypes.c_double(eps_val),
+            ctypes.c_int32(1 if cp else 0),
+            ctypes.c_int64(mw_arg),
+            ctypes.byref(out_n_hits),
+            ctypes.byref(out_n_cop),
+            wp_arg,
+            wk_arg,
+            ctypes.byref(out_n_wit),
+            ctypes.c_int32(nt),
+        )
+    )
+    return _finalize_result(
+        "ivn_selfint_detect_subset",
+        rc,
+        out_n_hits,
+        out_n_cop,
+        out_n_wit,
+        wit_pairs_buf,
+        wit_kinds_buf,
+        mw_arg,
     )

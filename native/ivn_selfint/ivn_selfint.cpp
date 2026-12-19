@@ -27,13 +27,13 @@
 //   2: exact coplanar positive-area overlap
 //   3: near-coplanar (<= 4 ulp) positive-area overlap (check_patch != 0 only)
 //
-// Error codes returned by ivn_selfint_detect:
+// Error codes returned by ivn_selfint_detect / ivn_selfint_detect_subset:
 //   0: success
 //   1: null pointer for required buffer
 //   2: invalid array dimensions, invalid check_patch, or negative n_threads/max_witnesses
 //   3: invalid eps (NaN/Inf or < 0)
 //   4: non-finite vertex coordinate (NaN/Inf)
-//   5: out-of-range face index
+//   5: out-of-range face index (or out-of-range query face index)
 //   6: input size exceeds index capacity (n_faces > 2^30 or overflow)
 //   7: internal failure (e.g. stack guard or out of memory)
 
@@ -268,6 +268,17 @@ inline bool tribox_overlap_zero(const TriBox& a, const TriBox& b) noexcept {
 inline bool tribox_overlap_eps(const TriBox& a, const TriBox& b, double eps) noexcept {
     if (is_zero_d(eps)) {
         return tribox_overlap_zero(a, b);
+    }
+    return (a.min_x <= b.max_x + eps) && (b.min_x <= a.max_x + eps) &&
+           (a.min_y <= b.max_y + eps) && (b.min_y <= a.max_y + eps) &&
+           (a.min_z <= b.max_z + eps) && (b.min_z <= a.max_z + eps);
+}
+
+inline bool tribox_node_overlap_eps(const TriBox& a, const BvhNode& b, double eps) noexcept {
+    if (is_zero_d(eps)) {
+        return (a.min_x <= b.max_x) && (b.min_x <= a.max_x) &&
+               (a.min_y <= b.max_y) && (b.min_y <= a.max_y) &&
+               (a.min_z <= b.max_z) && (b.min_z <= a.max_z);
     }
     return (a.min_x <= b.max_x + eps) && (b.min_x <= a.max_x + eps) &&
            (a.min_y <= b.max_y + eps) && (b.min_y <= a.max_y + eps) &&
@@ -2355,10 +2366,12 @@ inline void record_witness(std::vector<Witness>& vec, size_t max_witnesses, int6
     }
 }
 
+template <bool HasQueryMask>
 inline void test_leaf_self(
     const BvhNode& node,
     const TriBox* tri_boxes,
     const TriData* tris,
+    const uint8_t* tri_is_q,
     double eps,
     bool check_patch,
     size_t max_witnesses,
@@ -2369,6 +2382,11 @@ inline void test_leaf_self(
         const TriBox& b1 = tri_boxes[k1];
         const TriData& t1 = tris[k1];
         for (uint32_t k2 = k1 + 1; k2 < end; ++k2) {
+            if constexpr (HasQueryMask) {
+                if (tri_is_q[k1] == 0U && tri_is_q[k2] == 0U) {
+                    continue;
+                }
+            }
             const TriBox& b2 = tri_boxes[k2];
             if (!tribox_overlap_eps(b1, b2, eps)) {
                 continue;
@@ -2390,11 +2408,13 @@ inline void test_leaf_self(
     }
 }
 
+template <bool HasQueryMask>
 inline void test_leaf_pair(
     const BvhNode& na,
     const BvhNode& nb,
     const TriBox* tri_boxes,
     const TriData* tris,
+    const uint8_t* tri_is_q,
     double eps,
     bool check_patch,
     size_t max_witnesses,
@@ -2406,6 +2426,11 @@ inline void test_leaf_pair(
         const TriBox& b1 = tri_boxes[k1];
         const TriData& t1 = tris[k1];
         for (uint32_t k2 = nb.first; k2 < end_b; ++k2) {
+            if constexpr (HasQueryMask) {
+                if (tri_is_q[k1] == 0U && tri_is_q[k2] == 0U) {
+                    continue;
+                }
+            }
             const TriBox& b2 = tri_boxes[k2];
             if (!tribox_overlap_eps(b1, b2, eps)) {
                 continue;
@@ -2432,13 +2457,20 @@ inline PairTask canonical_pair(uint32_t a, uint32_t b) noexcept {
 }
 
 // Expand root deterministically into independent PairTasks for balanced work-stealing.
+template <bool HasQueryMask>
 void build_frontier(
     const BvhNode* nodes,
+    const uint8_t* node_has_q,
     double eps,
     size_t target_min,
     std::vector<PairTask>& frontier
 ) {
     frontier.clear();
+    if constexpr (HasQueryMask) {
+        if (node_has_q[0] == 0U) {
+            return;
+        }
+    }
     frontier.push_back(PairTask{0, 0});
 
     size_t cursor = 0;
@@ -2454,10 +2486,26 @@ void build_frontier(
             }
             const uint32_t L = na.first;
             const uint32_t R = L + 1;
-            frontier[cursor] = PairTask{L, L};
-            frontier.push_back(PairTask{R, R});
-            if (aabb_overlap_eps(nodes[L], nodes[R], eps)) {
-                frontier.push_back(PairTask{L, R});
+            PairTask kids[3];
+            int n_kids = 0;
+            if (!HasQueryMask || node_has_q[L] != 0U) {
+                kids[n_kids++] = PairTask{L, L};
+            }
+            if (!HasQueryMask || node_has_q[R] != 0U) {
+                kids[n_kids++] = PairTask{R, R};
+            }
+            if ((!HasQueryMask || (node_has_q[L] | node_has_q[R]) != 0U) &&
+                aabb_overlap_eps(nodes[L], nodes[R], eps)) {
+                kids[n_kids++] = PairTask{L, R};
+            }
+            if (n_kids == 0) {
+                frontier[cursor] = frontier.back();
+                frontier.pop_back();
+            } else {
+                frontier[cursor] = kids[0];
+                for (int i = 1; i < n_kids; ++i) {
+                    frontier.push_back(kids[i]);
+                }
             }
             continue;
         }
@@ -2480,8 +2528,10 @@ void build_frontier(
         if (split_a) {
             const uint32_t L = na.first;
             const uint32_t R = L + 1;
-            const bool ovL = aabb_overlap_eps(nodes[L], nb, eps);
-            const bool ovR = aabb_overlap_eps(nodes[R], nb, eps);
+            const bool ovL = (!HasQueryMask || (node_has_q[L] | node_has_q[task.b]) != 0U) &&
+                             aabb_overlap_eps(nodes[L], nb, eps);
+            const bool ovR = (!HasQueryMask || (node_has_q[R] | node_has_q[task.b]) != 0U) &&
+                             aabb_overlap_eps(nodes[R], nb, eps);
             if (ovL && ovR) {
                 frontier[cursor] = canonical_pair(L, task.b);
                 frontier.push_back(canonical_pair(R, task.b));
@@ -2496,8 +2546,10 @@ void build_frontier(
         } else {
             const uint32_t L = nb.first;
             const uint32_t R = L + 1;
-            const bool ovL = aabb_overlap_eps(na, nodes[L], eps);
-            const bool ovR = aabb_overlap_eps(na, nodes[R], eps);
+            const bool ovL = (!HasQueryMask || (node_has_q[task.a] | node_has_q[L]) != 0U) &&
+                             aabb_overlap_eps(na, nodes[L], eps);
+            const bool ovR = (!HasQueryMask || (node_has_q[task.a] | node_has_q[R]) != 0U) &&
+                             aabb_overlap_eps(na, nodes[R], eps);
             if (ovL && ovR) {
                 frontier[cursor] = canonical_pair(task.a, L);
                 frontier.push_back(canonical_pair(task.a, R));
@@ -2513,11 +2565,14 @@ void build_frontier(
     }
 }
 
+template <bool HasQueryMask>
 void traverse_task(
     PairTask root_task,
     const BvhNode* nodes,
     const TriBox* tri_boxes,
     const TriData* tris,
+    const uint8_t* node_has_q,
+    const uint8_t* tri_is_q,
     double eps,
     bool check_patch,
     size_t max_witnesses,
@@ -2533,8 +2588,13 @@ void traverse_task(
         const BvhNode& nb = nodes[task.b];
 
         if (task.a == task.b) {
+            if constexpr (HasQueryMask) {
+                if (node_has_q[task.a] == 0U) {
+                    continue;
+                }
+            }
             if (na.count > 0) {
-                test_leaf_self(na, tri_boxes, tris, eps, check_patch, max_witnesses, out);
+                test_leaf_self<HasQueryMask>(na, tri_boxes, tris, tri_is_q, eps, check_patch, max_witnesses, out);
                 continue;
             }
             if (sp + 3 > kMaxStackDepth) {
@@ -2543,20 +2603,30 @@ void traverse_task(
             }
             const uint32_t L = na.first;
             const uint32_t R = L + 1;
-            if (aabb_overlap_eps(nodes[L], nodes[R], eps)) {
+            if ((!HasQueryMask || (node_has_q[L] | node_has_q[R]) != 0U) &&
+                aabb_overlap_eps(nodes[L], nodes[R], eps)) {
                 stack[sp++] = PairTask{L, R};
             }
-            stack[sp++] = PairTask{L, L};
-            stack[sp++] = PairTask{R, R};
+            if (!HasQueryMask || node_has_q[L] != 0U) {
+                stack[sp++] = PairTask{L, L};
+            }
+            if (!HasQueryMask || node_has_q[R] != 0U) {
+                stack[sp++] = PairTask{R, R};
+            }
             continue;
         }
 
+        if constexpr (HasQueryMask) {
+            if ((node_has_q[task.a] | node_has_q[task.b]) == 0U) {
+                continue;
+            }
+        }
         if (!aabb_overlap_eps(na, nb, eps)) {
             continue;
         }
 
         if (na.count > 0 && nb.count > 0) {
-            test_leaf_pair(na, nb, tri_boxes, tris, eps, check_patch, max_witnesses, out);
+            test_leaf_pair<HasQueryMask>(na, nb, tri_boxes, tris, tri_is_q, eps, check_patch, max_witnesses, out);
             continue;
         }
 
@@ -2577,25 +2647,30 @@ void traverse_task(
         if (split_a) {
             const uint32_t L = na.first;
             const uint32_t R = L + 1;
-            if (aabb_overlap_eps(nodes[L], nb, eps)) {
+            if ((!HasQueryMask || (node_has_q[L] | node_has_q[task.b]) != 0U) &&
+                aabb_overlap_eps(nodes[L], nb, eps)) {
                 stack[sp++] = canonical_pair(L, task.b);
             }
-            if (aabb_overlap_eps(nodes[R], nb, eps)) {
+            if ((!HasQueryMask || (node_has_q[R] | node_has_q[task.b]) != 0U) &&
+                aabb_overlap_eps(nodes[R], nb, eps)) {
                 stack[sp++] = canonical_pair(R, task.b);
             }
         } else {
             const uint32_t L = nb.first;
             const uint32_t R = L + 1;
-            if (aabb_overlap_eps(na, nodes[L], eps)) {
+            if ((!HasQueryMask || (node_has_q[task.a] | node_has_q[L]) != 0U) &&
+                aabb_overlap_eps(na, nodes[L], eps)) {
                 stack[sp++] = canonical_pair(task.a, L);
             }
-            if (aabb_overlap_eps(na, nodes[R], eps)) {
+            if ((!HasQueryMask || (node_has_q[task.a] | node_has_q[R]) != 0U) &&
+                aabb_overlap_eps(na, nodes[R], eps)) {
                 stack[sp++] = canonical_pair(task.a, R);
             }
         }
     }
 }
 
+template <bool HasQueryMask>
 void worker_run(
     const PairTask* tasks,
     size_t n_tasks,
@@ -2603,6 +2678,8 @@ void worker_run(
     const BvhNode* nodes,
     const TriBox* tri_boxes,
     const TriData* tris,
+    const uint8_t* node_has_q,
+    const uint8_t* tri_is_q,
     double eps,
     bool check_patch,
     size_t max_witnesses,
@@ -2614,16 +2691,136 @@ void worker_run(
             if (idx >= n_tasks || out->rc != 0) {
                 break;
             }
-            traverse_task(tasks[idx], nodes, tri_boxes, tris, eps, check_patch, max_witnesses, *out);
+            traverse_task<HasQueryMask>(
+                tasks[idx], nodes, tri_boxes, tris, node_has_q, tri_is_q,
+                eps, check_patch, max_witnesses, *out
+            );
         }
     } catch (...) {
         out->rc = 7;
     }
 }
 
-}  // namespace
+void traverse_query_tri(
+    uint32_t k1,
+    const BvhNode* nodes,
+    const TriBox* tri_boxes,
+    const TriData* tris,
+    const uint8_t* tri_is_q,
+    double eps,
+    bool check_patch,
+    size_t max_witnesses,
+    WorkerResult& out
+) {
+    const TriBox& b1 = tri_boxes[k1];
+    if (!tribox_node_overlap_eps(b1, nodes[0], eps)) {
+        return;
+    }
+    const TriData& t1 = tris[k1];
+    uint32_t stack[kMaxStackDepth];
+    int sp = 0;
+    stack[sp++] = 0U;
 
-extern "C" IVN_SELFINT_API int32_t ivn_selfint_detect(
+    while (sp > 0) {
+        const uint32_t ni = stack[--sp];
+        const BvhNode& node = nodes[ni];
+        if (node.count > 0) {
+            const uint32_t end = node.first + node.count;
+            for (uint32_t k2 = node.first; k2 < end; ++k2) {
+                if (k2 == k1) {
+                    continue;
+                }
+                if (tri_is_q[k2] != 0U && k2 < k1) {
+                    continue;
+                }
+                const TriBox& b2 = tri_boxes[k2];
+                if (!tribox_overlap_eps(b1, b2, eps)) {
+                    continue;
+                }
+                const bool ov0 = tribox_overlap_zero(b1, b2);
+                const PairVerdict v = eval_pair(t1, tris[k2], ov0, check_patch);
+                if (v.cop) {
+                    ++out.n_cop;
+                }
+                if (v.hit) {
+                    ++out.n_hits;
+                    record_witness(out.witnesses, max_witnesses,
+                                   static_cast<int64_t>(t1.face_id),
+                                   static_cast<int64_t>(tris[k2].face_id),
+                                   v.kind);
+                }
+            }
+            continue;
+        }
+        if (sp + 2 > kMaxStackDepth) {
+            out.rc = 7;
+            return;
+        }
+        const uint32_t L = node.first;
+        const uint32_t R = L + 1U;
+        if (tribox_node_overlap_eps(b1, nodes[R], eps)) {
+            stack[sp++] = R;
+        }
+        if (tribox_node_overlap_eps(b1, nodes[L], eps)) {
+            stack[sp++] = L;
+        }
+    }
+}
+
+void subset_worker_run(
+    const uint32_t* q_bvh_indices,
+    size_t n_q,
+    size_t chunk_size,
+    std::atomic<size_t>* next_idx,
+    const BvhNode* nodes,
+    const TriBox* tri_boxes,
+    const TriData* tris,
+    const uint8_t* tri_is_q,
+    double eps,
+    bool check_patch,
+    size_t max_witnesses,
+    WorkerResult* out
+) noexcept {
+    try {
+        for (;;) {
+            const size_t start = next_idx->fetch_add(chunk_size, std::memory_order_relaxed);
+            if (start >= n_q || out->rc != 0) {
+                break;
+            }
+            const size_t end = std::min(n_q, start + chunk_size);
+            for (size_t i = start; i < end; ++i) {
+                traverse_query_tri(
+                    q_bvh_indices[i], nodes, tri_boxes, tris, tri_is_q,
+                    eps, check_patch, max_witnesses, *out
+                );
+                if (out->rc != 0) {
+                    return;
+                }
+            }
+        }
+    } catch (...) {
+        out->rc = 7;
+    }
+}
+
+constexpr int64_t kSubsetParallelMinQueries = 256;
+
+inline int64_t resolve_eff_threads(int32_t n_threads, int64_t work_size, int64_t parallel_min) noexcept {
+    const unsigned hw = std::thread::hardware_concurrency();
+    const int64_t hw_threads = (hw > 0U) ? static_cast<int64_t>(hw) : 1;
+    const int64_t max_threads = std::max<int64_t>(hw_threads, 256);
+
+    int64_t eff_threads = n_threads;
+    if (eff_threads == 0) {
+        eff_threads = (work_size < parallel_min) ? 1 : hw_threads;
+    }
+    if (eff_threads > max_threads) {
+        eff_threads = max_threads;
+    }
+    return eff_threads;
+}
+
+inline int32_t validate_common_inputs(
     const double* vertices,
     int64_t n_vertices,
     const int64_t* faces,
@@ -2631,13 +2828,13 @@ extern "C" IVN_SELFINT_API int32_t ivn_selfint_detect(
     double eps,
     int32_t check_patch,
     int64_t max_witnesses,
-    int64_t* out_n_hits,
-    int64_t* out_n_coplanar,
-    int64_t* out_witness_pairs,
-    int32_t* out_witness_kinds,
-    int64_t* out_n_witnesses,
+    const int64_t* out_n_hits,
+    const int64_t* out_n_coplanar,
+    const int64_t* out_witness_pairs,
+    const int32_t* out_witness_kinds,
+    const int64_t* out_n_witnesses,
     int32_t n_threads
-) {
+) noexcept {
     if (n_vertices <= 0 || n_faces < 0 || n_threads < 0 || max_witnesses < 0) {
         return 2;
     }
@@ -2683,6 +2880,182 @@ extern "C" IVN_SELFINT_API int32_t ivn_selfint_detect(
             return 5;
         }
     }
+    return 0;
+}
+
+template <bool HasQueryMask>
+int32_t run_dual_tree(
+    const std::vector<BvhNode>& nodes,
+    const std::vector<TriBox>& tri_boxes,
+    const std::vector<TriData>& tris,
+    const uint8_t* node_has_q,
+    const uint8_t* tri_is_q,
+    double eps,
+    bool cp,
+    size_t max_w,
+    int64_t eff_threads,
+    int64_t& total_hits,
+    int64_t& total_cop,
+    std::vector<Witness>& merged
+) {
+    if (eff_threads <= 1) {
+        WorkerResult res;
+        traverse_task<HasQueryMask>(
+            PairTask{0, 0},
+            nodes.data(),
+            tri_boxes.data(),
+            tris.data(),
+            node_has_q,
+            tri_is_q,
+            eps,
+            cp,
+            max_w,
+            res
+        );
+        if (res.rc != 0) {
+            return res.rc;
+        }
+        total_hits = res.n_hits;
+        total_cop = res.n_cop;
+        merged = std::move(res.witnesses);
+        return 0;
+    }
+
+    const size_t target_min = std::max<size_t>(
+        kTargetFrontierMin,
+        static_cast<size_t>(eff_threads) * 16
+    );
+    std::vector<PairTask> frontier;
+    build_frontier<HasQueryMask>(nodes.data(), node_has_q, eps, target_min, frontier);
+    const size_t n_tasks = frontier.size();
+    const size_t n_workers = std::min<size_t>(static_cast<size_t>(eff_threads), n_tasks);
+
+    if (n_workers <= 1) {
+        WorkerResult res;
+        for (size_t i = 0; i < n_tasks; ++i) {
+            traverse_task<HasQueryMask>(
+                frontier[i],
+                nodes.data(),
+                tri_boxes.data(),
+                tris.data(),
+                node_has_q,
+                tri_is_q,
+                eps,
+                cp,
+                max_w,
+                res
+            );
+            if (res.rc != 0) {
+                return res.rc;
+            }
+        }
+        total_hits = res.n_hits;
+        total_cop = res.n_cop;
+        merged = std::move(res.witnesses);
+        return 0;
+    }
+
+    std::vector<WorkerResult> results(n_workers);
+    std::atomic<size_t> next_task{0};
+    {
+        std::vector<std::thread> workers;
+        ThreadJoinGuard join_guard{workers};
+        workers.reserve(n_workers);
+        for (size_t t = 0; t < n_workers; ++t) {
+            workers.emplace_back(
+                worker_run<HasQueryMask>,
+                frontier.data(),
+                n_tasks,
+                &next_task,
+                nodes.data(),
+                tri_boxes.data(),
+                tris.data(),
+                node_has_q,
+                tri_is_q,
+                eps,
+                cp,
+                max_w,
+                &results[t]
+            );
+        }
+    }
+    for (size_t t = 0; t < n_workers; ++t) {
+        if (results[t].rc != 0) {
+            return results[t].rc;
+        }
+        total_hits += results[t].n_hits;
+        total_cop += results[t].n_cop;
+        if (max_w > 0 && !results[t].witnesses.empty()) {
+            merged.insert(
+                merged.end(),
+                results[t].witnesses.begin(),
+                results[t].witnesses.end()
+            );
+        }
+    }
+    return 0;
+}
+
+inline void emit_results(
+    int64_t total_hits,
+    int64_t total_cop,
+    std::vector<Witness>& merged,
+    size_t max_w,
+    int64_t* out_n_hits,
+    int64_t* out_n_coplanar,
+    int64_t* out_witness_pairs,
+    int32_t* out_witness_kinds,
+    int64_t* out_n_witnesses
+) {
+    const size_t n_emit = std::min<size_t>(merged.size(), max_w);
+    if (n_emit > 0) {
+        if (merged.size() > n_emit) {
+            std::nth_element(
+                merged.begin(),
+                merged.begin() + static_cast<std::ptrdiff_t>(n_emit),
+                merged.end(),
+                witness_less
+            );
+            merged.resize(n_emit);
+        }
+        std::sort(merged.begin(), merged.end(), witness_less);
+        for (size_t k = 0; k < n_emit; ++k) {
+            out_witness_pairs[k * 2 + 0] = merged[k].i;
+            out_witness_pairs[k * 2 + 1] = merged[k].j;
+            out_witness_kinds[k] = merged[k].kind;
+        }
+    }
+
+    *out_n_hits = total_hits;
+    *out_n_coplanar = total_cop;
+    *out_n_witnesses = static_cast<int64_t>(n_emit);
+}
+
+}  // namespace
+
+extern "C" IVN_SELFINT_API int32_t ivn_selfint_detect(
+    const double* vertices,
+    int64_t n_vertices,
+    const int64_t* faces,
+    int64_t n_faces,
+    double eps,
+    int32_t check_patch,
+    int64_t max_witnesses,
+    int64_t* out_n_hits,
+    int64_t* out_n_coplanar,
+    int64_t* out_witness_pairs,
+    int32_t* out_witness_kinds,
+    int64_t* out_n_witnesses,
+    int32_t n_threads
+) {
+    const int32_t vrc = validate_common_inputs(
+        vertices, n_vertices, faces, n_faces, eps, check_patch, max_witnesses,
+        out_n_hits, out_n_coplanar, out_witness_pairs, out_witness_kinds,
+        out_n_witnesses, n_threads
+    );
+    if (vrc != 0) {
+        return vrc;
+    }
 
     if (n_faces <= 1) {
         *out_n_hits = 0;
@@ -2697,17 +3070,98 @@ extern "C" IVN_SELFINT_API int32_t ivn_selfint_detect(
         std::vector<TriData> tris;
         build_bvh(vertices, faces, static_cast<uint32_t>(n_faces), nodes, tri_boxes, tris);
 
-        const unsigned hw = std::thread::hardware_concurrency();
-        const int64_t hw_threads = (hw > 0) ? static_cast<int64_t>(hw) : 1;
-        const int64_t max_threads = std::max<int64_t>(hw_threads, 256);
+        const int64_t eff_threads = resolve_eff_threads(n_threads, n_faces, kParallelMinFaces);
+        const bool cp = (check_patch != 0);
+        const size_t max_w = static_cast<size_t>(max_witnesses);
 
-        int64_t eff_threads = n_threads;
-        if (eff_threads == 0) {
-            eff_threads = (n_faces < kParallelMinFaces) ? 1 : hw_threads;
+        int64_t total_hits = 0;
+        int64_t total_cop = 0;
+        std::vector<Witness> merged;
+
+        const int32_t rc = run_dual_tree<false>(
+            nodes, tri_boxes, tris, nullptr, nullptr, eps, cp, max_w,
+            eff_threads, total_hits, total_cop, merged
+        );
+        if (rc != 0) {
+            return rc;
         }
-        if (eff_threads > max_threads) {
-            eff_threads = max_threads;
+        emit_results(
+            total_hits, total_cop, merged, max_w,
+            out_n_hits, out_n_coplanar, out_witness_pairs, out_witness_kinds, out_n_witnesses
+        );
+        return 0;
+    } catch (...) {
+        return 7;
+    }
+}
+
+extern "C" IVN_SELFINT_API int32_t ivn_selfint_detect_subset(
+    const double* vertices,
+    int64_t n_vertices,
+    const int64_t* faces,
+    int64_t n_faces,
+    const int32_t* query_face_indices,
+    int64_t n_query,
+    double eps,
+    int32_t check_patch,
+    int64_t max_witnesses,
+    int64_t* out_n_hits,
+    int64_t* out_n_coplanar,
+    int64_t* out_witness_pairs,
+    int32_t* out_witness_kinds,
+    int64_t* out_n_witnesses,
+    int32_t n_threads
+) {
+    if (n_query < 0) {
+        return 2;
+    }
+    if (n_query > 0 && query_face_indices == nullptr) {
+        return 1;
+    }
+    const int32_t vrc = validate_common_inputs(
+        vertices, n_vertices, faces, n_faces, eps, check_patch, max_witnesses,
+        out_n_hits, out_n_coplanar, out_witness_pairs, out_witness_kinds,
+        out_n_witnesses, n_threads
+    );
+    if (vrc != 0) {
+        return vrc;
+    }
+    const size_t max_size_t = std::numeric_limits<size_t>::max();
+    const uint64_t max_ptrdiff = static_cast<uint64_t>(std::numeric_limits<std::ptrdiff_t>::max());
+    if (static_cast<uint64_t>(n_query) > max_size_t / sizeof(int32_t) ||
+        static_cast<uint64_t>(n_query) > max_ptrdiff) {
+        return 6;
+    }
+
+    for (int64_t i = 0; i < n_query; ++i) {
+        const int64_t qidx = static_cast<int64_t>(query_face_indices[i]);
+        if (qidx < 0 || qidx >= n_faces) {
+            return 5;
         }
+    }
+
+    if (n_faces <= 1 || n_query == 0) {
+        *out_n_hits = 0;
+        *out_n_coplanar = 0;
+        *out_n_witnesses = 0;
+        return 0;
+    }
+
+    try {
+        std::vector<uint8_t> face_is_q(static_cast<size_t>(n_faces), 0U);
+        size_t n_unique_q = 0;
+        for (int64_t i = 0; i < n_query; ++i) {
+            const size_t qf = static_cast<size_t>(query_face_indices[i]);
+            if (face_is_q[qf] == 0U) {
+                face_is_q[qf] = 1U;
+                ++n_unique_q;
+            }
+        }
+
+        std::vector<BvhNode> nodes;
+        std::vector<TriBox> tri_boxes;
+        std::vector<TriData> tris;
+        build_bvh(vertices, faces, static_cast<uint32_t>(n_faces), nodes, tri_boxes, tris);
 
         const bool cp = (check_patch != 0);
         const size_t max_w = static_cast<size_t>(max_witnesses);
@@ -2716,116 +3170,123 @@ extern "C" IVN_SELFINT_API int32_t ivn_selfint_detect(
         int64_t total_cop = 0;
         std::vector<Witness> merged;
 
-        if (eff_threads <= 1) {
-            WorkerResult res;
-            traverse_task(
-                PairTask{0, 0},
-                nodes.data(),
-                tri_boxes.data(),
-                tris.data(),
-                eps,
-                cp,
-                max_w,
-                res
+        if (n_unique_q == static_cast<size_t>(n_faces)) {
+            const int64_t eff_threads = resolve_eff_threads(n_threads, n_faces, kParallelMinFaces);
+            const int32_t rc = run_dual_tree<false>(
+                nodes, tri_boxes, tris, nullptr, nullptr, eps, cp, max_w,
+                eff_threads, total_hits, total_cop, merged
             );
-            if (res.rc != 0) {
-                return res.rc;
+            if (rc != 0) {
+                return rc;
             }
-            total_hits = res.n_hits;
-            total_cop = res.n_cop;
-            merged = std::move(res.witnesses);
         } else {
-            const size_t target_min = std::max<size_t>(
-                kTargetFrontierMin,
-                static_cast<size_t>(eff_threads) * 16
-            );
-            std::vector<PairTask> frontier;
-            build_frontier(nodes.data(), eps, target_min, frontier);
-            const size_t n_tasks = frontier.size();
-            const size_t n_workers = std::min<size_t>(static_cast<size_t>(eff_threads), n_tasks);
-
-            if (n_workers <= 1) {
-                WorkerResult res;
-                for (size_t i = 0; i < n_tasks; ++i) {
-                    traverse_task(
-                        frontier[i],
-                        nodes.data(),
-                        tri_boxes.data(),
-                        tris.data(),
-                        eps,
-                        cp,
-                        max_w,
-                        res
-                    );
-                    if (res.rc != 0) {
-                        return res.rc;
-                    }
-                }
-                total_hits = res.n_hits;
-                total_cop = res.n_cop;
-                merged = std::move(res.witnesses);
-            } else {
-                std::vector<WorkerResult> results(n_workers);
-                std::atomic<size_t> next_task{0};
-                {
-                    std::vector<std::thread> workers;
-                    ThreadJoinGuard join_guard{workers};
-                    workers.reserve(n_workers);
-                    for (size_t t = 0; t < n_workers; ++t) {
-                        workers.emplace_back(
-                            worker_run,
-                            frontier.data(),
-                            n_tasks,
-                            &next_task,
-                            nodes.data(),
-                            tri_boxes.data(),
-                            tris.data(),
-                            eps,
-                            cp,
-                            max_w,
-                            &results[t]
-                        );
-                    }
-                }
-                for (size_t t = 0; t < n_workers; ++t) {
-                    if (results[t].rc != 0) {
-                        return results[t].rc;
-                    }
-                    total_hits += results[t].n_hits;
-                    total_cop += results[t].n_cop;
-                    if (max_w > 0 && !results[t].witnesses.empty()) {
-                        merged.insert(
-                            merged.end(),
-                            results[t].witnesses.begin(),
-                            results[t].witnesses.end()
-                        );
-                    }
+            std::vector<uint8_t> tri_is_q(static_cast<size_t>(n_faces), 0U);
+            std::vector<uint32_t> q_bvh_indices;
+            q_bvh_indices.reserve(n_unique_q);
+            for (uint32_t k = 0; k < static_cast<uint32_t>(n_faces); ++k) {
+                if (face_is_q[tris[k].face_id] != 0U) {
+                    tri_is_q[k] = 1U;
+                    q_bvh_indices.push_back(k);
                 }
             }
-        }
 
-        const size_t n_emit = std::min<size_t>(merged.size(), max_w);
-        if (n_emit > 0) {
-            if (merged.size() > n_emit) {
-                std::nth_element(
-                    merged.begin(),
-                    merged.begin() + static_cast<std::ptrdiff_t>(n_emit),
-                    merged.end(),
-                    witness_less
+            if (static_cast<uint64_t>(n_unique_q) * 4ULL <= static_cast<uint64_t>(n_faces)) {
+                const int64_t eff_threads = resolve_eff_threads(
+                    n_threads, static_cast<int64_t>(n_unique_q), kSubsetParallelMinQueries
                 );
-                merged.resize(n_emit);
-            }
-            std::sort(merged.begin(), merged.end(), witness_less);
-            for (size_t k = 0; k < n_emit; ++k) {
-                out_witness_pairs[k * 2 + 0] = merged[k].i;
-                out_witness_pairs[k * 2 + 1] = merged[k].j;
-                out_witness_kinds[k] = merged[k].kind;
+                const size_t n_workers = std::min<size_t>(
+                    static_cast<size_t>(eff_threads), q_bvh_indices.size()
+                );
+                if (n_workers <= 1) {
+                    WorkerResult res;
+                    for (uint32_t k1 : q_bvh_indices) {
+                        traverse_query_tri(
+                            k1, nodes.data(), tri_boxes.data(), tris.data(),
+                            tri_is_q.data(), eps, cp, max_w, res
+                        );
+                        if (res.rc != 0) {
+                            return res.rc;
+                        }
+                    }
+                    total_hits = res.n_hits;
+                    total_cop = res.n_cop;
+                    merged = std::move(res.witnesses);
+                } else {
+                    const size_t chunk_size = std::clamp<size_t>(
+                        q_bvh_indices.size() / (n_workers * 16ULL), 1ULL, 64ULL
+                    );
+                    std::vector<WorkerResult> results(n_workers);
+                    std::atomic<size_t> next_idx{0};
+                    {
+                        std::vector<std::thread> workers;
+                        ThreadJoinGuard join_guard{workers};
+                        workers.reserve(n_workers);
+                        for (size_t t = 0; t < n_workers; ++t) {
+                            workers.emplace_back(
+                                subset_worker_run,
+                                q_bvh_indices.data(),
+                                q_bvh_indices.size(),
+                                chunk_size,
+                                &next_idx,
+                                nodes.data(),
+                                tri_boxes.data(),
+                                tris.data(),
+                                tri_is_q.data(),
+                                eps,
+                                cp,
+                                max_w,
+                                &results[t]
+                            );
+                        }
+                    }
+                    for (size_t t = 0; t < n_workers; ++t) {
+                        if (results[t].rc != 0) {
+                            return results[t].rc;
+                        }
+                        total_hits += results[t].n_hits;
+                        total_cop += results[t].n_cop;
+                        if (max_w > 0 && !results[t].witnesses.empty()) {
+                            merged.insert(
+                                merged.end(),
+                                results[t].witnesses.begin(),
+                                results[t].witnesses.end()
+                            );
+                        }
+                    }
+                }
+            } else {
+                // Large query subset (> 25% of faces): dual-tree BVH with subtree query flags
+                // avoids repeating top-down walks per query face while skipping non-query regions.
+                std::vector<uint8_t> node_has_q(nodes.size(), 0U);
+                for (size_t ni = nodes.size(); ni-- > 0;) {
+                    const BvhNode& node = nodes[ni];
+                    if (node.count > 0) {
+                        uint8_t hq = 0U;
+                        const uint32_t end = node.first + node.count;
+                        for (uint32_t k = node.first; k < end; ++k) {
+                            hq |= tri_is_q[k];
+                        }
+                        node_has_q[ni] = hq;
+                    } else {
+                        const uint32_t L = node.first;
+                        node_has_q[ni] = static_cast<uint8_t>(node_has_q[L] | node_has_q[L + 1U]);
+                    }
+                }
+                const int64_t eff_threads = resolve_eff_threads(n_threads, n_faces, kParallelMinFaces);
+                const int32_t rc = run_dual_tree<true>(
+                    nodes, tri_boxes, tris, node_has_q.data(), tri_is_q.data(), eps, cp, max_w,
+                    eff_threads, total_hits, total_cop, merged
+                );
+                if (rc != 0) {
+                    return rc;
+                }
             }
         }
 
-        *out_n_hits = total_hits;
-        *out_n_coplanar = total_cop;
-        *out_n_witnesses = static_cast<int64_t>(n_emit);
+        emit_results(
+            total_hits, total_cop, merged, max_w,
+            out_n_hits, out_n_coplanar, out_witness_pairs, out_witness_kinds, out_n_witnesses
+        );
         return 0;
     } catch (...) {
         return 7;

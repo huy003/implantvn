@@ -393,10 +393,12 @@ def test_invalid_and_symlink_overrides_fail_closed(
     _clear_wiring_caches(monkeypatch)
     monkeypatch.setenv("IVN_USE_NATIVE_CPP", "1")
     monkeypatch.setenv("IVN_SELFINT_LIB", str(si_lib))
-    with pytest.raises(ValueError, match="query"):
-        ms.self_intersections(v, f, query=np.array([0]), backend="cpp")
-    with pytest.raises(ValueError, match="query"):
-        ms.self_intersections(v, f, query=np.empty(0, dtype=np.int64), backend="cpp")
+    ref_q = ms.self_intersections(v, f, query=np.array([0]), backend="numpy", check_patch=True, return_pairs=True)
+    got_q = ms.self_intersections(v, f, query=np.array([0]), backend="cpp", check_patch=True, return_pairs=True)
+    assert got_q[:2] == ref_q[:2] and np.array_equal(_sort_pairs(got_q[2]), _sort_pairs(ref_q[2]))
+    ref_qe = ms.self_intersections(v, f, query=np.empty(0, dtype=np.int64), backend="numpy", check_patch=True, return_pairs=True)
+    got_qe = ms.self_intersections(v, f, query=np.empty(0, dtype=np.int64), backend="cpp", check_patch=True, return_pairs=True)
+    assert got_qe[:2] == ref_qe[:2] and np.array_equal(_sort_pairs(got_qe[2]), _sort_pairs(ref_qe[2]))
 
     # Relative-path override must not stay cached as available after cwd changes
     rel_dir = tmp_path / "rel_override"
@@ -655,12 +657,18 @@ def test_mesh_selfint_native_parity_and_retry(
     def _forbid_native(*_args, **_kwargs):
         raise AssertionError("native selfint must not be called for explicit numpy/bvh")
 
+    orig_sub = _selfint_native.detect_self_intersections_subset
     monkeypatch.setattr(_selfint_native, "detect_self_intersections", _forbid_native)
+    monkeypatch.setattr(_selfint_native, "detect_self_intersections_subset", _forbid_native)
     assert ms.self_intersections(v_cross, f_cross, backend="numpy", check_patch=True) == (1, 0)
     assert ms.self_intersections(v_cross, f_cross, backend="bvh", check_patch=True) == (1, 0)
-    # Subset query with backend="auto" also stays on Python/VTK
-    assert ms.self_intersections(v_cross, f_cross, query=np.array([0]), backend="auto", check_patch=True) == (1, 0)
+    assert ms.self_intersections(v_cross, f_cross, query=np.array([0]), backend="numpy", check_patch=True) == (1, 0)
+    assert ms.self_intersections(v_cross, f_cross, query=np.array([0]), backend="bvh", check_patch=True) == (1, 0)
     monkeypatch.setattr(_selfint_native, "detect_self_intersections", orig_det)
+    # Subset query with backend="auto" / "cpp" matches pure Python oracle via native subset kernel
+    monkeypatch.setattr(_selfint_native, "detect_self_intersections_subset", orig_sub)
+    assert ms.self_intersections(v_cross, f_cross, query=np.array([0]), backend="auto", check_patch=True) == (1, 0)
+    assert ms.self_intersections(v_cross, f_cross, query=np.array([0]), backend="cpp", check_patch=True) == (1, 0)
 
 
 # ---------------------------------------------------------------------------
