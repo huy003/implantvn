@@ -47,6 +47,8 @@ import numpy as np
 from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import connected_components
 
+from ivn.mesh_selfint import self_intersections
+
 __all__ = [
     "VirtualWaxupError",
     "FdiCrownPrior",
@@ -79,10 +81,15 @@ _DEFAULT_N_LON: int = 48
 _MIN_VECTOR_NORM: float = 1e-9
 _COLLINEAR_SIN_TOL: float = 1e-6
 _DEGEN_AREA_TOL_MM2: float = 1e-12
+_CROSS_ROUNDOFF_FACTOR: float = 64.0 * float(np.finfo(np.float64).eps)
 _MIN_SIGNED_VOLUME_MM3: float = 1e-12
 _RAY_BARY_TOL: float = 1e-9
-_ANGLE_ULP_TOL_DEG: float = 1e-11
+_LABIAL_NORMAL_TOL: float = 1e-6
+_ANGLE_ULP_TOL_DEG: float = 1e-12
 _NON_ORTHO_WARN_DEG: float = 10.0
+_ANTERIOR_PALATAL_FRACS: Tuple[float, ...] = (
+    1.0, 1.15, 1.30, 1.45, 1.60, 1.75, 1.90, 0.85, 0.70, 0.55, 0.40, 0.25
+)
 
 
 @dataclass(frozen=True)
@@ -450,32 +457,32 @@ def _validate_mesh_arrays(vertices: Any, faces: Any, *, name: str = "mesh") -> T
     return v, f
 
 
-def verify_watertight_manifold(vertices: Any, faces: Any, *, name: str = "mesh") -> float:
-    """Verify closed, watertight, manifold, genus-0 outward-oriented mesh topology.
-
-    Checks:
-    - Finite float64 vertices ``(N>=4, 3)`` and integer faces ``(M>=4, 3)`` in bounds
-    - Zero degenerate (zero-area) triangles
-    - Every undirected edge shared by exactly 2 triangles
-    - Zero duplicate directed half-edges (consistent orientation)
-    - Zero pinched / non-manifold vertices (each vertex link is one cycle)
-    - Single face-connected component with Euler characteristic ``V - E + F == 2``
-    - Strictly positive translation-stabilized enclosed signed volume (``> 0``)
-
-    Returns the positive enclosed signed volume in mm^3, or raises
-    :class:`VirtualWaxupError` (fail closed) on any violation.
-    """
+def _verify_watertight_manifold_checked(
+    vertices: Any, faces: Any, *, name: str = "mesh"
+) -> Tuple[np.ndarray, np.ndarray, float]:
+    """Validate and verify closed watertight genus-0 outward non-self-intersecting mesh."""
     v, f = _validate_mesh_arrays(vertices, faces, name=name)
-    n_verts = int(v.shape[0])
     n_faces = int(f.shape[0])
+    used_verts = np.unique(f)
+    n_used_verts = int(used_verts.shape[0])
 
-    # Triangle area check (translation-invariant edge vectors).
+    # Triangle area & SE(3)-invariant collinearity check (translation-invariant edge vectors).
     e1 = v[f[:, 1]] - v[f[:, 0]]
     e2 = v[f[:, 2]] - v[f[:, 0]]
     n2 = np.cross(e1, e2)
-    areas = 0.5 * np.linalg.norm(n2, axis=1)
-    if not np.all(np.isfinite(areas)) or bool(np.any(areas <= _DEGEN_AREA_TOL_MM2)):
-        n_bad = int(np.sum(~np.isfinite(areas) | (areas <= _DEGEN_AREA_TOL_MM2)))
+    n2_norms = np.linalg.norm(n2, axis=1)
+    areas = 0.5 * n2_norms
+    e1_norms = np.linalg.norm(e1, axis=1)
+    e2_norms = np.linalg.norm(e2, axis=1)
+    rel_tol = _CROSS_ROUNDOFF_FACTOR * e1_norms * e2_norms
+    bad_tri = (
+        ~np.isfinite(areas)
+        | ~np.isfinite(rel_tol)
+        | (areas <= _DEGEN_AREA_TOL_MM2)
+        | (n2_norms <= rel_tol)
+    )
+    if bool(np.any(bad_tri)):
+        n_bad = int(np.sum(bad_tri))
         raise VirtualWaxupError(f"{name}: detected {n_bad} degenerate zero-area triangle(s)")
 
     # Directed half-edges and undirected edges.
@@ -485,7 +492,7 @@ def verify_watertight_manifold(vertices: Any, faces: Any, *, name: str = "mesh")
     directed = np.concatenate((e01, e12, e20), axis=0)
     undirected = np.sort(directed, axis=1)
 
-    if n_verts < (1 << 32):
+    if int(v.shape[0]) < (1 << 32):
         d_keys = (directed[:, 0].astype(np.uint64) << np.uint64(32)) | directed[:, 1].astype(np.uint64)
         u_keys = (undirected[:, 0].astype(np.uint64) << np.uint64(32)) | undirected[:, 1].astype(np.uint64)
         n_d_uniq = int(np.unique(d_keys).shape[0])
@@ -537,7 +544,6 @@ def verify_watertight_manifold(vertices: Any, faces: Any, *, name: str = "mesh")
         if steps != deg:
             raise VirtualWaxupError(f"{name}: pinched / non-manifold vertex at index {v_idx}")
 
-    n_used_verts = int(np.unique(f).shape[0])
     n_edges = int(u_counts.shape[0])
     euler = n_used_verts - n_edges + n_faces
     if euler != 2:
@@ -548,7 +554,36 @@ def verify_watertight_manifold(vertices: Any, faces: Any, *, name: str = "mesh")
         raise VirtualWaxupError(
             f"{name}: signed volume must be strictly positive (outward normals), got {vol:.6g}"
         )
-    return _clean_zero(vol)
+
+    # Pure-NumPy Möller + coplanar patch self-intersection gate (zero VTK/Qt imports).
+    try:
+        n_si, _ = self_intersections(v, f, check_patch=True, backend="numpy")
+    except ValueError as exc:
+        raise VirtualWaxupError(f"{name}: self-intersection check failed: {exc}") from exc
+    if n_si > 0:
+        raise VirtualWaxupError(f"{name}: detected {n_si} self-intersecting triangle pair(s)")
+
+    return v, f, _clean_zero(vol)
+
+
+def verify_watertight_manifold(vertices: Any, faces: Any, *, name: str = "mesh") -> float:
+    """Verify closed, watertight, manifold, genus-0 outward-oriented non-self-intersecting mesh.
+
+    Checks:
+    - Finite float64 vertices ``(N>=4, 3)`` and integer faces ``(M>=4, 3)`` in bounds
+    - Zero degenerate (zero-area or SE(3)-collinear) triangles
+    - Every undirected edge shared by exactly 2 triangles
+    - Zero duplicate directed half-edges (consistent orientation)
+    - Zero pinched / non-manifold vertices (each vertex link is one cycle)
+    - Single face-connected component with Euler characteristic ``V - E + F == 2``
+    - Strictly positive translation-stabilized enclosed signed volume (``> 0``)
+    - Zero self-intersecting or coplanar-overlapping triangle pairs (``check_patch=True``)
+
+    Returns the positive enclosed signed volume in mm^3, or raises
+    :class:`VirtualWaxupError` (fail closed) on any violation.
+    """
+    _, _, vol = _verify_watertight_manifold_checked(vertices, faces, name=name)
+    return vol
 
 
 # ---------------------------------------------------------------------------
@@ -711,9 +746,9 @@ def _mirror_and_fit_contralateral(
     if not isinstance(contralateral_mesh, (tuple, list)) or len(contralateral_mesh) != 2:
         raise VirtualWaxupError("contralateral_mesh must be a (vertices_mm, faces) tuple")
     v_raw, f_raw = contralateral_mesh
-    verify_watertight_manifold(v_raw, f_raw, name="contralateral_mesh")
-    v_c = np.ascontiguousarray(v_raw, dtype=np.float64)
-    f_c = np.ascontiguousarray(f_raw, dtype=np.int64)
+    v_c, f_c, _ = _verify_watertight_manifold_checked(v_raw, f_raw, name="contralateral_mesh")
+    if int(v_c.shape[0]) > int(np.iinfo(np.int32).max):
+        raise VirtualWaxupError("contralateral_mesh exceeds int32 face-index capacity")
 
     p0 = _validate_vec3(plane_origin_lps_mm, "plane_origin_lps_mm")
     n_hat = _validate_unit_vec3(plane_normal_lps, "plane_normal_lps")
@@ -724,19 +759,23 @@ def _mirror_and_fit_contralateral(
     # Flip triangle winding (0, 2, 1) to restore outward normals and positive signed volume.
     f_ref = np.ascontiguousarray(f_c[:, [0, 2, 1]], dtype=np.int32)
 
-    # Compute bounding-box center in the SE(3)-covariant site frame and align to site_center.
+    # Compute bounding-box center over referenced vertices only in the SE(3)-covariant site frame.
+    used_idx = np.unique(f_ref)
     rel = v_ref - site_center
     ct = rel @ t_hat
     cb = rel @ b_hat
     cu = rel @ u_hat
-    mid_t = 0.5 * (float(np.min(ct)) + float(np.max(ct)))
-    mid_b = 0.5 * (float(np.min(cb)) + float(np.max(cb)))
-    mid_u = 0.5 * (float(np.min(cu)) + float(np.max(cu)))
+    ct_u = ct[used_idx]
+    cb_u = cb[used_idx]
+    cu_u = cu[used_idx]
+    mid_t = 0.5 * (float(np.min(ct_u)) + float(np.max(ct_u)))
+    mid_b = 0.5 * (float(np.min(cb_u)) + float(np.max(cb_u)))
+    mid_u = 0.5 * (float(np.min(cu_u)) + float(np.max(cu_u)))
     ct -= mid_t
     cb -= mid_b
     cu -= mid_u
 
-    raw_md = float(np.max(ct) - np.min(ct))
+    raw_md = float(np.max(ct[used_idx]) - np.min(ct[used_idx]))
     if not math.isfinite(raw_md) or raw_md <= _MIN_VECTOR_NORM:
         raise VirtualWaxupError("Reflected contralateral mesh has degenerate mesiodistal width")
 
@@ -778,13 +817,13 @@ def _mirror_and_fit_contralateral(
     ct_scaled = ct * scale_md
     if lo_bound is not None and hi_bound is None:
         # Single adjacent tooth on negative side: translate only if needed to maintain clearance.
-        cur_min = float(np.min(ct_scaled))
+        cur_min = float(np.min(ct_scaled[used_idx]))
         min_allowed = lo_bound + target_contact_clearance_mm
         if cur_min < min_allowed:
             shift_t = min_allowed - cur_min
     elif hi_bound is not None and lo_bound is None:
         # Single adjacent tooth on positive side: translate only if needed to maintain clearance.
-        cur_max = float(np.max(ct_scaled))
+        cur_max = float(np.max(ct_scaled[used_idx]))
         max_allowed = hi_bound - target_contact_clearance_mm
         if cur_max > max_allowed:
             shift_t = max_allowed - cur_max
@@ -961,7 +1000,7 @@ def _sculpt_local_crown_coords(
         x_raw = (r_lat / denom) * sx * taper
         y_raw = (r_lat / denom) * sy * taper
         w_top = _smoothstep(0.42, 0.92, u)
-        # 4 symmetric cusps (MB > DB > ML > DL) surrounding a smooth central fossa basin at (0, 0).
+        # 4 cusps with distinct heights (MB > DB > ML > DL) surrounding a smooth central fossa basin at (0, 0).
         c_mb = 0.26 * np.exp(-(((x_raw + 0.58) / 0.30) ** 2 + ((y_raw - 0.56) / 0.30) ** 2))
         c_db = 0.24 * np.exp(-(((x_raw - 0.58) / 0.30) ** 2 + ((y_raw - 0.56) / 0.30) ** 2))
         c_ml = 0.22 * np.exp(-(((x_raw + 0.58) / 0.30) ** 2 + ((y_raw + 0.56) / 0.30) ** 2))
@@ -1034,11 +1073,11 @@ def _synthesize_parametric_crown(
             warnings.append(
                 "Khoảng gần-xa rộng vượt giới hạn phóng đại 1.25x; cần bác sĩ đánh giá tỷ lệ mão hoặc khe thưa."
             )
-    elif lo_bound is not None:
+    if lo_bound is not None and hi_bound is None:
         min_allowed = lo_bound + target_contact_clearance_mm
         if -0.5 * md_target < min_allowed:
             shift_t = min_allowed + 0.5 * md_target
-    elif hi_bound is not None:
+    elif hi_bound is not None and lo_bound is None:
         max_allowed = hi_bound - target_contact_clearance_mm
         if 0.5 * md_target > max_allowed:
             shift_t = max_allowed - 0.5 * md_target
@@ -1089,8 +1128,8 @@ def _synthesize_parametric_crown(
 
     local_v, faces = _sculpt_local_crown_coords(prior.tooth_class, md_target, bl_target, h_target)
 
-    # Guarantee right-handed mapping into LPS: use e_md = b_hat x u_hat (det([e_md, b_hat, u_hat]) == +1).
-    # Anterior/posterior tooth shaping is symmetric in x_md, preserving buccal (+b_hat) & occlusal (+u_hat) exactly.
+    # Guarantee right-handed mapping into LPS: e_md = b_hat x u_hat (det([e_md, b_hat, u_hat]) == +1),
+    # preserving positive volume, buccal (+b_hat), occlusal (+u_hat), and SE(3) covariance.
     e_md = np.cross(b_hat, u_hat)
     e_md /= float(np.linalg.norm(e_md))
     center_mapped = site_center + shift_t * t_hat + shift_u * u_hat
@@ -1179,50 +1218,24 @@ def _classify_restoration_mode(angulation_deg: float) -> Tuple[str, List[str]]:
     ]
 
 
-def compute_prosthetic_target_axis(
-    fdi: int,
-    vertices_mm: Any,
-    faces: Any,
-    site_center_lps_mm: Any,
-    arch_tangent_lps: Any,
-    buccal_normal_lps: Any,
-    occlusal_normal_lps: Any,
-    bone_axis_lps: Any = None,
+def _compute_prosthetic_target_axis_checked(
+    prior: FdiCrownPrior,
+    v: np.ndarray,
+    f: np.ndarray,
+    site_center: np.ndarray,
+    t_hat: np.ndarray,
+    b_hat: np.ndarray,
+    u_hat: np.ndarray,
+    frame_warnings: Sequence[str],
+    bone_axis_lps: Any,
     *,
-    antagonist_points_lps_mm: Any = None,
-    mesial_points_lps_mm: Any = None,
-    distal_points_lps_mm: Any = None,
-    target_contact_clearance_mm: float = DEFAULT_TARGET_CONTACT_CLEARANCE_MM,
-    occlusal_clearance_mm: float = DEFAULT_OCCLUSAL_CLEARANCE_MM,
+    antag_pts: Optional[np.ndarray],
+    mes_pts: Optional[np.ndarray],
+    dis_pts: Optional[np.ndarray],
+    req_contact: float,
+    req_occl: float,
 ) -> ProstheticAxisAnalysis:
-    """Compute ideal prosthetic screw-channel target axis and feasibility analysis.
-
-    Posterior teeth (``premolar``, ``molar``) exit at the central occlusal fossa
-    (``buccal_offset = 0``). Anterior teeth (``incisor``, ``canine``) shift the
-    screw exit palatally/lingually along ``-buccal_normal_lps`` into the
-    cingulum zone so the screw hole never perforates the labial esthetic surface.
-
-    ``prosthetic_axis_lps`` points coronally (compatible with
-    ``ivn.asc_emergence_qc.AscImplantSiteSpec.implant_axis_lps``).
-    ``bone_axis_lps`` is treated as an undirected ridge line oriented into the
-    coronal half-space (``dot(bone_hat, occlusal_normal_lps) >= 0``), so either
-    apical (``ivn.crown``) or coronal (``ivn.asc_emergence_qc``) conventions yield
-    the same ``angulation_vs_bone_deg`` in ``[0, 90]``.
-    """
-    prior = get_fdi_prior(fdi)
-    verify_watertight_manifold(vertices_mm, faces, name="crown_mesh")
-    v = np.ascontiguousarray(vertices_mm, dtype=np.float64)
-    f = np.ascontiguousarray(faces, dtype=np.int64)
-
-    site_center = _validate_vec3(site_center_lps_mm, "site_center_lps_mm")
-    t_hat, b_hat, u_hat, warnings = _build_site_frame(arch_tangent_lps, buccal_normal_lps, occlusal_normal_lps)
-    req_contact = _validate_real(target_contact_clearance_mm, "target_contact_clearance_mm", min_value=0.0)
-    req_occl = _validate_real(occlusal_clearance_mm, "occlusal_clearance_mm", min_value=0.0)
-
-    antag_pts = None if antagonist_points_lps_mm is None else _validate_points_nx3(antagonist_points_lps_mm, "antagonist_points_lps_mm")
-    mes_pts = None if mesial_points_lps_mm is None else _validate_points_nx3(mesial_points_lps_mm, "mesial_points_lps_mm")
-    dis_pts = None if distal_points_lps_mm is None else _validate_points_nx3(distal_points_lps_mm, "distal_points_lps_mm")
-
+    warnings: List[str] = list(frame_warnings)
     if bone_axis_lps is None:
         bone_hat = u_hat.copy()
     else:
@@ -1230,19 +1243,24 @@ def compute_prosthetic_target_axis(
         if float(np.dot(bone_hat, u_hat)) < 0.0:
             bone_hat = -bone_hat
 
-    # Express crown in SE(3)-invariant site-aligned local frame centered at crown bbox midpoint.
+    # Express crown in SE(3)-invariant site-aligned local frame centered at referenced crown bbox midpoint.
+    used_idx = np.unique(f)
+    used_v = v[used_idx]
     rel = v - site_center
     ct = rel @ t_hat
     cb = rel @ b_hat
     cu = rel @ u_hat
-    mid_t = 0.5 * (float(np.min(ct)) + float(np.max(ct)))
-    mid_b = 0.5 * (float(np.min(cb)) + float(np.max(cb)))
-    mid_u = 0.5 * (float(np.min(cu)) + float(np.max(cu)))
+    ct_u = ct[used_idx]
+    cb_u = cb[used_idx]
+    cu_u = cu[used_idx]
+    mid_t = 0.5 * (float(np.min(ct_u)) + float(np.max(ct_u)))
+    mid_b = 0.5 * (float(np.min(cb_u)) + float(np.max(cb_u)))
+    mid_u = 0.5 * (float(np.min(cu_u)) + float(np.max(cu_u)))
     local_v = np.column_stack((ct - mid_t, cb - mid_b, cu - mid_u))
 
     crown_center_lps = site_center + mid_t * t_hat + mid_b * b_hat + mid_u * u_hat
-    bl_width = float(np.max(cb) - np.min(cb))
-    min_u_local = float(np.min(local_v[:, 2]))
+    bl_width = float(np.max(cb_u) - np.min(cb_u))
+    min_u_local = float(np.min(local_v[used_idx, 2]))
 
     # Posterior: central occlusal fossa (0, 0). Anterior: palatal/lingual cingulum (-offset).
     target_t = 0.0
@@ -1250,15 +1268,38 @@ def compute_prosthetic_target_axis(
         desired_b = -prior.screw_lingual_offset_ratio * (0.5 * bl_width)
         hit: Optional[Tuple[float, np.ndarray]] = None
         chosen_b = desired_b
-        for frac in (1.0, 0.85, 0.70, 0.55, 0.40, 0.25):
+        neutral_hit: Optional[Tuple[float, np.ndarray]] = None
+        neutral_b = desired_b
+        saw_labial = False
+        for frac in _ANTERIOR_PALATAL_FRACS:
             cand_b = desired_b * frac
             cand_hit = _ray_vertical_top_hit(local_v, f, target_t, cand_b)
-            if cand_hit is not None:
+            if cand_hit is None:
+                continue
+            cand_u, cand_n = cand_hit
+            if cand_u <= min_u_local + _MIN_VECTOR_NORM:
+                continue
+            n_b = float(cand_n[1])
+            if n_b < -_LABIAL_NORMAL_TOL:
                 hit = cand_hit
                 chosen_b = cand_b
                 break
+            if n_b <= _LABIAL_NORMAL_TOL:
+                if neutral_hit is None:
+                    neutral_hit = cand_hit
+                    neutral_b = cand_b
+            else:
+                saw_labial = True
         if hit is None:
-            raise VirtualWaxupError("Failed to intersect palatal/lingual screw-channel exit on anterior crown")
+            if neutral_hit is not None:
+                hit = neutral_hit
+                chosen_b = neutral_b
+            elif saw_labial:
+                raise VirtualWaxupError(
+                    "Anterior screw-channel exit would emerge labially (no palatal/lingual cingulum exit found)"
+                )
+            else:
+                raise VirtualWaxupError("Failed to intersect palatal/lingual screw-channel exit on anterior crown")
         exit_u, exit_n_local = hit
         target_b = chosen_b
     else:
@@ -1287,15 +1328,15 @@ def compute_prosthetic_target_axis(
     cervical_lps = crown_center_lps + _to_lps_vec(cervical_local)
     screw_exit_lps = crown_center_lps + _to_lps_vec(exit_local)
 
-    # Exact atan2 angle between undirected bone axis line and coronal prosthetic axis.
+    # Exact undirected line-axis angle in [0, 90] (continuous across dot == 0 and bone_hat sign flips).
     cross_norm = float(np.linalg.norm(np.cross(bone_hat, prosthetic_hat)))
-    dot_val = float(np.dot(bone_hat, prosthetic_hat))
+    dot_val = abs(float(np.dot(bone_hat, prosthetic_hat)))
     angulation_deg = _clean_zero(math.degrees(math.atan2(cross_norm, dot_val)))
     restoration_mode, mode_warnings = _classify_restoration_mode(angulation_deg)
     warnings.extend(mode_warnings)
 
     # Clearances against optional antagonist and adjacent tooth clouds.
-    measured_occl = _measure_occlusal_clearance(v, site_center, t_hat, b_hat, u_hat, antag_pts)
+    measured_occl = _measure_occlusal_clearance(used_v, site_center, t_hat, b_hat, u_hat, antag_pts)
     if antag_pts is not None:
         if measured_occl is None:
             warnings.append(
@@ -1306,7 +1347,7 @@ def compute_prosthetic_target_axis(
                 "Khoảng hở khớp cắn với răng đối diện không đủ hoặc bị va chạm; cần điều chỉnh vị trí/chiều cao mão."
             )
 
-    mes_clr, dis_clr, min_md_clr = _measure_proximal_clearances(v, site_center, t_hat, mes_pts, dis_pts)
+    mes_clr, dis_clr, min_md_clr = _measure_proximal_clearances(used_v, site_center, t_hat, mes_pts, dis_pts)
     if min_md_clr is not None and min_md_clr < req_contact - 1e-6:
         warnings.append(
             "Khoảng hở gần-xa nhỏ hơn mức an toàn hoặc có xâm lấn răng kế cận; cần điều chỉnh trước khi duyệt."
@@ -1327,6 +1368,70 @@ def compute_prosthetic_target_axis(
         distal_clearance_mm=dis_clr,
         mesial_distal_clearance_mm=min_md_clr,
         warnings_vi=tuple(warnings),
+    )
+
+
+def compute_prosthetic_target_axis(
+    fdi: int,
+    vertices_mm: Any,
+    faces: Any,
+    site_center_lps_mm: Any,
+    arch_tangent_lps: Any,
+    buccal_normal_lps: Any,
+    occlusal_normal_lps: Any,
+    bone_axis_lps: Any = None,
+    *,
+    antagonist_points_lps_mm: Any = None,
+    mesial_points_lps_mm: Any = None,
+    distal_points_lps_mm: Any = None,
+    target_contact_clearance_mm: float = DEFAULT_TARGET_CONTACT_CLEARANCE_MM,
+    occlusal_clearance_mm: float = DEFAULT_OCCLUSAL_CLEARANCE_MM,
+) -> ProstheticAxisAnalysis:
+    """Compute ideal prosthetic screw-channel target axis and feasibility analysis.
+
+    Posterior teeth (``premolar``, ``molar``) exit at the central occlusal fossa
+    (``buccal_offset = 0``). Anterior teeth (``incisor``, ``canine``) shift the
+    screw exit palatally/lingually along ``-buccal_normal_lps`` into the
+    cingulum zone so the screw hole never perforates the labial esthetic surface.
+
+    ``prosthetic_axis_lps`` points coronally (compatible with
+    ``ivn.asc_emergence_qc.AscImplantSiteSpec.implant_axis_lps``).
+    ``bone_axis_lps`` is treated as an undirected ridge line, so either apical
+    (``ivn.crown``) or coronal (``ivn.asc_emergence_qc``) conventions yield the
+    same continuous ``angulation_vs_bone_deg`` in ``[0, 90]``.
+    """
+    prior = get_fdi_prior(fdi)
+    v, f, _ = _verify_watertight_manifold_checked(vertices_mm, faces, name="crown_mesh")
+    site_center = _validate_vec3(site_center_lps_mm, "site_center_lps_mm")
+    t_hat, b_hat, u_hat, frame_warnings = _build_site_frame(
+        arch_tangent_lps, buccal_normal_lps, occlusal_normal_lps
+    )
+    req_contact = _validate_real(target_contact_clearance_mm, "target_contact_clearance_mm", min_value=0.0)
+    req_occl = _validate_real(occlusal_clearance_mm, "occlusal_clearance_mm", min_value=0.0)
+
+    antag_pts = (
+        None
+        if antagonist_points_lps_mm is None
+        else _validate_points_nx3(antagonist_points_lps_mm, "antagonist_points_lps_mm")
+    )
+    mes_pts = None if mesial_points_lps_mm is None else _validate_points_nx3(mesial_points_lps_mm, "mesial_points_lps_mm")
+    dis_pts = None if distal_points_lps_mm is None else _validate_points_nx3(distal_points_lps_mm, "distal_points_lps_mm")
+
+    return _compute_prosthetic_target_axis_checked(
+        prior,
+        v,
+        f,
+        site_center,
+        t_hat,
+        b_hat,
+        u_hat,
+        frame_warnings,
+        bone_axis_lps,
+        antag_pts=antag_pts,
+        mes_pts=mes_pts,
+        dis_pts=dis_pts,
+        req_contact=req_contact,
+        req_occl=req_occl,
     )
 
 
@@ -1457,29 +1562,32 @@ def propose_virtual_waxup(
         md_scale = 1.0
         warnings.extend(mode_warnings)
 
-    # Fail-closed topology verification on every output mesh.
-    signed_vol = verify_watertight_manifold(vertices_mm, faces, name=f"waxup_{source}_{prior.fdi}")
+    # Fail-closed topology + self-intersection verification on every output mesh (run once).
+    v_chk, f_chk, signed_vol = _verify_watertight_manifold_checked(
+        vertices_mm, faces, name=f"waxup_{source}_{prior.fdi}"
+    )
 
-    # Exact measured bounding extents in the site frame (SE(3)-invariant).
-    rel_out = vertices_mm - site_center
+    # Exact measured bounding extents over referenced vertices in the site frame (SE(3)-invariant).
+    rel_out = v_chk[np.unique(f_chk)] - site_center
     md_width = _clean_zero(float(np.max(rel_out @ t_hat) - np.min(rel_out @ t_hat)))
     bl_width = _clean_zero(float(np.max(rel_out @ b_hat) - np.min(rel_out @ b_hat)))
     crown_height = _clean_zero(float(np.max(rel_out @ u_hat) - np.min(rel_out @ u_hat)))
 
-    axis_info = compute_prosthetic_target_axis(
-        prior.fdi,
-        vertices_mm,
-        faces,
+    axis_info = _compute_prosthetic_target_axis_checked(
+        prior,
+        v_chk,
+        f_chk,
         site_center,
         t_hat,
         b_hat,
         u_hat,
-        bone_axis_lps=bone_axis_lps,
-        antagonist_points_lps_mm=antag_pts,
-        mesial_points_lps_mm=mes_pts,
-        distal_points_lps_mm=dis_pts,
-        target_contact_clearance_mm=contact_clr,
-        occlusal_clearance_mm=occl_clr,
+        (),
+        bone_axis_lps,
+        antag_pts=antag_pts,
+        mes_pts=mes_pts,
+        dis_pts=dis_pts,
+        req_contact=contact_clr,
+        req_occl=occl_clr,
     )
     for msg in axis_info.warnings_vi:
         if msg not in warnings:

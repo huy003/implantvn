@@ -197,6 +197,20 @@ def test_mode_b_all_32_fdi_watertight_manifold_and_dimensions() -> None:
         vol = verify_watertight_manifold(prop.vertices_mm, prop.faces)
         assert vol == pytest.approx(prop.signed_volume_mm3, rel=1e-12)
 
+        # Anterior teeth must always exit palatally/lingually, never labially.
+        if prior.tooth_class in ("incisor", "canine"):
+            ax = compute_prosthetic_target_axis(
+                fdi,
+                prop.vertices_mm,
+                prop.faces,
+                (10.0, -5.0, 2.0),
+                (1.0, 0.0, 0.0),
+                (0.0, 1.0, 0.0),
+                (0.0, 0.0, 1.0),
+            )
+            assert ax.exit_buccal_offset_mm < -0.5
+            assert ax.exit_normal_lps[1] < -0.5
+
         # Cross-check with repo's canonical mesh QC and topology report.
         assert check_mesh(prop.vertices_mm, prop.faces)["ok"] is True
         topo = mesh_topology_report(prop.vertices_mm, prop.faces)
@@ -366,14 +380,30 @@ def test_mode_a_mirror_preserves_volume_flips_winding_and_normal_sign_invariant(
     np.testing.assert_allclose(p_pos.vertices_mm, p_neg.vertices_mm, atol=1e-12)
     np.testing.assert_array_equal(p_pos.faces, p_neg.faces)
 
-    # Check chirality was genuinely mirrored across x = 0 (offset along x reversed sign).
+    # Check chirality was genuinely mirrored across x = 0 (offset along x reversed sign)
+    # and triangle winding was flipped (0, 2, 1) with outward face normals preserved.
+    np.testing.assert_array_equal(p_pos.faces, f_c[:, [0, 2, 1]])
     v_ref_expected = v_c.copy()
     v_ref_expected[:, 0] *= -1.0
     # Center alignment shifts reflected bbox center to (-25, 10, 3).
     bbox_mid = 0.5 * (v_ref_expected.min(axis=0) + v_ref_expected.max(axis=0))
     v_ref_expected += np.array([-25.0, 10.0, 3.0]) - bbox_mid
     np.testing.assert_allclose(p_pos.vertices_mm, v_ref_expected, atol=1e-12)
+    src_n = np.cross(
+        v_c[f_c[:, 1]] - v_c[f_c[:, 0]],
+        v_c[f_c[:, 2]] - v_c[f_c[:, 0]],
+    )
+    src_n /= np.linalg.norm(src_n, axis=1, keepdims=True)
+    src_n_mir = src_n.copy()
+    src_n_mir[:, 0] *= -1.0
+    out_n = np.cross(
+        p_pos.vertices_mm[p_pos.faces[:, 1]] - p_pos.vertices_mm[p_pos.faces[:, 0]],
+        p_pos.vertices_mm[p_pos.faces[:, 2]] - p_pos.vertices_mm[p_pos.faces[:, 0]],
+    )
+    out_n /= np.linalg.norm(out_n, axis=1, keepdims=True)
+    np.testing.assert_allclose(out_n, src_n_mir, atol=1e-12)
     assert verify_watertight_manifold(p_pos.vertices_mm, p_pos.faces) > 0.0
+    assert self_intersections(p_pos.vertices_mm, p_pos.faces, check_patch=True)[0] == 0
 
 
 def test_mode_a_md_scaling_and_clamping_bounds() -> None:
@@ -456,6 +486,55 @@ def test_mode_a_single_side_free_end_shift() -> None:
     assert prop.distal_clearance_mm is None
     assert prop.mesial_distal_clearance_mm == pytest.approx(0.05, abs=1e-12)
 
+    # Mode B single adjacent tooth + mesiodistal_span_mm must also shift cleanly (no collision).
+    p_mb_neg = propose_virtual_waxup(
+        fdi=46,
+        site_center_lps_mm=(0.0, 0.0, 0.0),
+        arch_tangent_lps=(1.0, 0.0, 0.0),
+        buccal_normal_lps=(0.0, 1.0, 0.0),
+        occlusal_normal_lps=(0.0, 0.0, 1.0),
+        mesiodistal_span_mm=8.0,
+        mesial_points_lps_mm=np.array([[-3.0, 0.0, 0.0]]),
+        target_contact_clearance_mm=0.05,
+    )
+    assert p_mb_neg.md_width_mm == pytest.approx(7.9, abs=1e-12)
+    assert p_mb_neg.mesial_clearance_mm == pytest.approx(0.05, abs=1e-12)
+
+    p_mb_pos = propose_virtual_waxup(
+        fdi=46,
+        site_center_lps_mm=(0.0, 0.0, 0.0),
+        arch_tangent_lps=(1.0, 0.0, 0.0),
+        buccal_normal_lps=(0.0, 1.0, 0.0),
+        occlusal_normal_lps=(0.0, 0.0, 1.0),
+        mesiodistal_span_mm=8.0,
+        distal_points_lps_mm=np.array([[3.0, 0.0, 0.0]]),
+        target_contact_clearance_mm=0.05,
+    )
+    assert p_mb_pos.md_width_mm == pytest.approx(7.9, abs=1e-12)
+    assert p_mb_pos.distal_clearance_mm == pytest.approx(0.05, abs=1e-12)
+
+    # Stray unreferenced vertex in contralateral_mesh must not skew bbox, scale, volume, or clearances.
+    v_stray = np.vstack((v_c, [[999.0, -999.0, 999.0]]))
+    p_stray = propose_virtual_waxup(
+        fdi=46,
+        site_center_lps_mm=(-20.0, 0.0, 0.0),
+        arch_tangent_lps=(1.0, 0.0, 0.0),
+        buccal_normal_lps=(0.0, 1.0, 0.0),
+        occlusal_normal_lps=(0.0, 0.0, 1.0),
+        contralateral_mesh=(v_stray, f_c),
+        plane_origin_lps_mm=(0.0, 0.0, 0.0),
+        plane_normal_lps=(1.0, 0.0, 0.0),
+        mesial_points_lps_mm=np.array([[-24.0, 0.0, 0.0]]),
+        target_contact_clearance_mm=0.05,
+    )
+    assert p_stray.md_width_mm == pytest.approx(prop.md_width_mm, abs=1e-12)
+    assert p_stray.bl_width_mm == pytest.approx(prop.bl_width_mm, abs=1e-12)
+    assert p_stray.crown_height_mm == pytest.approx(prop.crown_height_mm, abs=1e-12)
+    assert p_stray.md_scale_factor == pytest.approx(prop.md_scale_factor, abs=1e-12)
+    assert p_stray.signed_volume_mm3 == pytest.approx(prop.signed_volume_mm3, rel=1e-12)
+    assert p_stray.mesial_clearance_mm == pytest.approx(0.05, abs=1e-12)
+    np.testing.assert_allclose(p_stray.screw_exit_lps_mm, prop.screw_exit_lps_mm, atol=1e-12)
+
 
 # ---------------------------------------------------------------------------
 # 4. Prosthetic Screw-Channel Target Axis & ASC Integration
@@ -467,10 +546,12 @@ def test_mode_a_single_side_free_end_shift() -> None:
     [
         (0.0, "straight_screw_retained", False),
         (5.0, "straight_screw_retained", False),
+        (5.0 + 1e-11, "angulated_screw_channel_asc", True),
         (5.0001, "angulated_screw_channel_asc", True),
         (5.01, "angulated_screw_channel_asc", True),
         (15.0, "angulated_screw_channel_asc", True),
         (25.0, "angulated_screw_channel_asc", True),
+        (25.0 + 1e-11, "cement_or_custom_abutment_required", True),
         (25.0001, "cement_or_custom_abutment_required", True),
         (25.01, "cement_or_custom_abutment_required", True),
         (38.0, "cement_or_custom_abutment_required", True),
@@ -526,6 +607,32 @@ def test_anterior_incisor_screw_axis_exits_palatal_and_matches_asc_qc() -> None:
     assert 5.0 < ax_inc.angulation_vs_bone_deg <= 25.0
     assert ax_inc.restoration_mode == "angulated_screw_channel_asc"
 
+    # Cross-module ASC QC on anterior incisor 11 confirms non-labial palatal emergence.
+    spec_inc = AscImplantSiteSpec(
+        site_id="SITE_11",
+        platform_lps=ax_inc.cervical_anchor_lps_mm,
+        implant_axis_lps=ax_inc.prosthetic_axis_lps,
+        facial_normal_lps=(0.0, -1.0, 0.0),
+        screw_channel_radius_mm=1.0,
+        pivot_offset_coronal_mm=1.0,
+        asc_angle_deg=0.0,
+        is_esthetic_zone=True,
+    )
+    thr_inc = AscEmergenceThresholds(
+        max_allowed_asc_angle_deg=25.0,
+        min_facial_margin_from_incisal_mm=1.0,
+        min_ceramic_wall_thickness_mm=0.4,
+        max_exit_facial_cos=0.0,
+        min_channel_length_mm=2.0,
+    )
+    qc_inc = evaluate_asc_emergence_qc(
+        spec_inc, prop_inc.vertices_mm, prop_inc.faces, thresholds=thr_inc, case_id="CASE_SYN_11"
+    )
+    assert qc_inc.mesh_topology_valid is True
+    assert qc_inc.channel_exits_crown is True
+    assert qc_inc.exit_facial_cos is not None and qc_inc.exit_facial_cos < -0.5
+    assert "FACIAL_ESTHETIC_EXIT_VIOLATION" not in qc_inc.failure_reasons
+
     # Cross-module compatibility with ivn.asc_emergence_qc on synthesized molar 46 crown.
     prop_mol = propose_virtual_waxup(
         fdi=46,
@@ -571,6 +678,53 @@ def test_anterior_incisor_screw_axis_exits_palatal_and_matches_asc_qc() -> None:
         "MESH_TOPOLOGY_INVALID",
     ):
         assert forbidden not in qc.failure_reasons
+
+
+def test_anterior_retroclined_never_labial_and_bone_axis_continuous() -> None:
+    base = propose_virtual_waxup(
+        11, (0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)
+    )
+    # Retrocline incisal edge palatally (-y) so naive vertical ray at cingulum hits labial face.
+    for tilt_deg in (15.0, 20.0, 25.0, 30.0):
+        th = math.radians(tilt_deg)
+        rx = np.array(
+            [[1.0, 0.0, 0.0], [0.0, math.cos(th), -math.sin(th)], [0.0, math.sin(th), math.cos(th)]],
+            dtype=np.float64,
+        )
+        v_retro = base.vertices_mm @ rx.T
+        ax = compute_prosthetic_target_axis(
+            11, v_retro, base.faces, (0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)
+        )
+        assert ax.exit_buccal_offset_mm < 0.0
+        assert ax.exit_normal_lps[1] < 0.0
+
+    # Extreme retroclination where no palatal vertical exit exists must fail closed.
+    th40 = math.radians(40.0)
+    rx40 = np.array(
+        [[1.0, 0.0, 0.0], [0.0, math.cos(th40), -math.sin(th40)], [0.0, math.sin(th40), math.cos(th40)]],
+        dtype=np.float64,
+    )
+    with pytest.raises(VirtualWaxupError, match="labially"):
+        compute_prosthetic_target_axis(
+            11, base.vertices_mm @ rx40.T, base.faces, (0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)
+        )
+
+    # Undirected bone ridge line angle stays continuous in [0, 90] across dot(bone, occlusal) == 0.
+    vals = []
+    for deg in (89.0, 89.99, 90.01, 91.0):
+        rad = math.radians(deg)
+        bone_pos = (0.0, math.sin(rad), math.cos(rad))
+        bone_neg = (0.0, -math.sin(rad), -math.cos(rad))
+        ax_p = compute_prosthetic_target_axis(
+            11, base.vertices_mm, base.faces, (0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0), bone_pos
+        )
+        ax_n = compute_prosthetic_target_axis(
+            11, base.vertices_mm, base.faces, (0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0), bone_neg
+        )
+        assert 0.0 <= ax_p.angulation_vs_bone_deg <= 90.0
+        assert ax_p.angulation_vs_bone_deg == pytest.approx(ax_n.angulation_vs_bone_deg, abs=1e-12)
+        vals.append(ax_p.angulation_vs_bone_deg)
+    assert abs(vals[1] - vals[2]) < 0.05
 
 
 # ---------------------------------------------------------------------------
@@ -631,7 +785,8 @@ def test_se3_invariance_mode_a_contralateral_mirror(seed: int) -> None:
     rot, t, _ = _random_se3(seed, trans_scale_mm=1000.0)
     v_c, f_c = _make_asymmetric_crown_mesh(center=(25.0, 10.0, 3.0))
     plane_o = np.array([1.0, 2.0, -3.0], dtype=np.float64)
-    plane_n = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+    plane_n = np.array([0.8, 0.5, -0.3], dtype=np.float64)
+    plane_n /= np.linalg.norm(plane_n)
     c0 = np.array([-23.0, 10.0, 3.0], dtype=np.float64)
     t0 = np.array([0.0, 1.0, 0.0], dtype=np.float64)
     b0 = np.array([-1.0, 0.0, 0.0], dtype=np.float64)
@@ -664,6 +819,7 @@ def test_se3_invariance_mode_a_contralateral_mirror(seed: int) -> None:
     )
     np.testing.assert_allclose(p1.vertices_mm, _xform_pts(p0.vertices_mm, rot, t), atol=1e-9)
     np.testing.assert_array_equal(p1.faces, p0.faces)
+    np.testing.assert_array_equal(p1.faces, f_c[:, [0, 2, 1]])
     np.testing.assert_allclose(
         p1.screw_exit_lps_mm, _xform_pts(np.asarray(p0.screw_exit_lps_mm)[None, :], rot, t)[0], atol=1e-9
     )
@@ -672,6 +828,7 @@ def test_se3_invariance_mode_a_contralateral_mirror(seed: int) -> None:
     assert p1.md_scale_factor == pytest.approx(p0.md_scale_factor, rel=1e-9)
     assert p1.occlusal_clearance_mm == pytest.approx(p0.occlusal_clearance_mm, abs=1e-9)
     assert p1.mesial_distal_clearance_mm == pytest.approx(p0.mesial_distal_clearance_mm, abs=1e-9)
+    assert verify_watertight_manifold(p1.vertices_mm, p1.faces) > 0.0
 
 
 # ---------------------------------------------------------------------------
@@ -783,11 +940,39 @@ def test_verify_watertight_manifold_rejects_all_bad_topologies() -> None:
     with pytest.raises(VirtualWaxupError, match="connected"):
         verify_watertight_manifold(np.vstack((v, v2)), np.vstack((f, f2 + len(v))))
 
-    # Degenerate zero-area triangle
+    # Degenerate zero-area triangle (including collinear triangle on large mesh after SE(3) 1000 mm)
     v_deg = v.copy()
     v_deg[1] = 0.5 * (v_deg[0] + v_deg[2])
     with pytest.raises(VirtualWaxupError, match="degenerate"):
         verify_watertight_manifold(v_deg, f)
+    v_big, f_big = _make_box_mesh(dims=(100.0, 100.0, 100.0))
+    v_big[1] = 0.5 * (v_big[0] + v_big[2])
+    rot_b, t_b, _ = _random_se3(7, trans_scale_mm=1000.0)
+    with pytest.raises(VirtualWaxupError, match="degenerate"):
+        verify_watertight_manifold(_xform_pts(v_big, rot_b, t_b), f_big)
+
+    # Self-intersecting closed genus-0 box (corner pushed through opposite face)
+    v_si = v.copy()
+    v_si[6] = [0.0, 0.0, -10.0]
+    with pytest.raises(VirtualWaxupError, match="self-intersecting"):
+        verify_watertight_manifold(v_si, f)
+    with pytest.raises(VirtualWaxupError, match="self-intersecting"):
+        propose_virtual_waxup(
+            46, (0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0),
+            contralateral_mesh=(v_si, f),
+            plane_origin_lps_mm=(0.0, 0.0, 0.0),
+            plane_normal_lps=(1.0, 0.0, 0.0),
+        )
+    with pytest.raises(VirtualWaxupError, match="self-intersecting"):
+        compute_prosthetic_target_axis(
+            46, v_si, f, (0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)
+        )
+
+    # Coplanar folded-corner closed genus-0 box
+    v_cop = v.copy()
+    v_cop[6] = [0.0, 0.0, -3.75]
+    with pytest.raises(VirtualWaxupError, match="self-intersecting"):
+        verify_watertight_manifold(v_cop, f)
 
     # Non-finite vertex, out-of-range face, duplicate index, float faces
     v_nan = v.copy()
@@ -873,7 +1058,11 @@ def test_adversarial_parameters_fail_closed() -> None:
 
 def test_python39_ast_and_static_hygiene() -> None:
     root = Path(__file__).resolve().parents[1]
-    forbidden_imports = {"urllib", "requests", "httpx", "socket", "http", "ftplib", "smtplib"}
+    forbidden_imports = {
+        "urllib", "requests", "httpx", "socket", "http", "ftplib", "smtplib",
+        "qt", "PyQt5", "PyQt6", "PySide2", "PySide6", "qtpy",
+        "vtk", "vtkmodules", "slicer", "pydicom", "nibabel", "SimpleITK", "subprocess",
+    }
     for rel in ("ivn/ai_virtual_waxup.py", "tests/test_s3_ai_8_virtual_waxup.py"):
         src = (root / rel).read_text(encoding="utf-8")
         tree = ast.parse(src, filename=rel, feature_version=(3, 9))
