@@ -1,0 +1,3617 @@
+"""S3-DOD5: Full-Arch Stackable Surgical Guide Multi-Tier CAD & Fixation-Pin Planner (CBCT_LPS, mm).
+
+RESEARCH ONLY — NOT FOR CLINICAL USE.
+
+Pure Python / NumPy / SciPy geometric planning engine (Python 3.9+ AST clean, zero Qt/VTK/network
+imports) aligned with ``ivn.stackable_guide_qc``, ``ivn.fixation_pin_qc``, ``ivn.bone_reduction_qc``,
+``ivn.frames``, and ``ivn.guide`` conventions in ``CBCT_LPS`` (mm):
+
+1. :func:`plan_fixation_anchor_pins` — Deterministic, SE(3)-invariant buccal fixation anchor-pin
+   placement planner maximizing tripod/quadrilateral stabilization span across anterior midline and
+   bilateral canine/premolar stations while enforcing exact 3D cylinder-to-cylinder clearance against
+   every planned implant and exact 3D clearance against every anatomical hazard (IAN / mental
+   foramen / sinus floor / root). Fails closed (``status="INFEASIBLE"``) if fewer than 3
+   collision-free pins can be placed.
+2. :func:`design_stackable_guide_assembly` — Full-arch 4-tier stackable guide assembly generator
+   along a single common passive seating axis (``seating_axis_lps``):
+   - Tier 1 (``base_foundation_tier``): Pin-retained bone/mucosa foundation base carrying ``>= 3``
+     fixation pin sleeves and ``>= 3`` keyed precision interlock sockets with asymmetric anti-rotation
+     layout and oversized index key lug.
+   - Tier 2 (``bone_reduction_tier``, optional): Mates onto Tier 1 defining the exact horizontal
+     osteotomy cut window at ``reduction_plane_origin_lps`` / ``reduction_plane_z``.
+   - Tier 3 (``implant_drilling_tier``): Mates onto Tier 1 carrying all planned implant guide sleeves
+     (aligned with ``ivn.guide`` platform->apex convention) with exact 3D sleeve-to-lug and
+     sleeve-to-pin-sleeve clearance verification.
+   - Tier 4 (``prosthetic_pickup_tier``, optional): Mates onto Tier 1 for immediate interim
+     prosthesis conversion pickup with vertical occlusal stop pins.
+3. :func:`verify_anti_rotation_key` — Exact SE(3)-invariant permutation-matching proof verifying
+   that rotating mating lugs by 180° (and standard non-identity symmetry angles or mirror flips)
+   cannot seat into the base sockets within passive press-fit tolerance.
+
+Governance:
+- All outputs strictly carry ``draft_ai=True``, ``clinician_approval_required=True``,
+  ``requires_doctor_confirmation=True``, ``evidence_tier="ESTIMATED"``, ``review_mode="draft_ai"``,
+  ``not_for_clinical_use=True``, and ``phi_free=True``.
+- Zero clinical approval transitions; preset defaults mirror ``config/presets/guide_bsr_observed.json``
+  explicitly labeled ``preset_source="bsr_observed"``.
+- Reuses canonical zero-echo guards from ``ivn.phi_f06_guard`` bound at module load.
+"""
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence as AbcSequence
+from dataclasses import dataclass
+import itertools
+import json
+import math
+from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
+
+import numpy as np
+from scipy.optimize import linear_sum_assignment
+
+from ivn.fixation_pin_qc import (
+    FixationPinError,
+    FixationPinQC,
+    FixationPinSpec as FixationPinQCSpec,
+    FixationPinThresholds,
+    PlannedImplantObstacleSpec,
+    VitalPolylineObstacleSpec,
+    evaluate_fixation_pin_qc,
+)
+from ivn.phi_f06_guard import (
+    DICOM_GEOMETRY_ALLOWLIST_KEYS,
+    PhiF06GuardError,
+    validate_clean_identifier,
+    validate_clean_nested_payload,
+    validate_closed_failure_reasons,
+)
+from ivn.stackable_guide_qc import (
+    ALLOWED_COUPLING_KIND_SET,
+    BoneReductionPlaneSpec,
+    IndexingAnchorSpec,
+    StackableGuideAssemblyQC,
+    StackableGuideError,
+    StackableGuideThresholds,
+    evaluate_stackable_guide_assembly_qc,
+)
+
+__all__ = [
+    "StackableGuideCADError",
+    "ALLOWED_SUPPORT_MODES",
+    "FIXATION_PIN_PLAN_FAILURE_REASONS",
+    "STACKABLE_ASSEMBLY_FAILURE_REASONS",
+    "ImplantSolidSpec",
+    "PlannedFixationPin",
+    "FixationPinPlanResult",
+    "PinSleeveSpec",
+    "InterlockSocketSpec",
+    "InterlockLugSpec",
+    "AntiRotationKeyProof",
+    "BaseFoundationTierSpec",
+    "BoneReductionTierSpec",
+    "ImplantGuideSleeveSpec",
+    "ImplantDrillingTierSpec",
+    "PickupPortSpec",
+    "OcclusalStopPinSpec",
+    "ProstheticPickupTierSpec",
+    "StackableGuideDesignConfig",
+    "StackableGuideAssembly",
+    "cylinder_pair_distance_mm",
+    "cylinder_to_point_distance_mm",
+    "cylinder_to_segment_distance_mm",
+    "verify_anti_rotation_key",
+    "plan_fixation_anchor_pins",
+    "design_stackable_guide_assembly",
+]
+
+# Bound canonical zero-echo guard references at import time so post-import
+# attribute monkeypatching on ivn.phi_f06_guard cannot weaken checks.
+_validate_clean_identifier = validate_clean_identifier
+_validate_clean_nested_payload = validate_clean_nested_payload
+_validate_closed_failure_reasons = validate_closed_failure_reasons
+_DICOM_GEOMETRY_KEYS: FrozenSet[str] = frozenset(DICOM_GEOMETRY_ALLOWLIST_KEYS)
+
+Vec3 = Tuple[float, float, float]
+
+ALLOWED_SUPPORT_MODES: FrozenSet[str] = frozenset(
+    {
+        "bone_supported",
+        "mucosa_supported",
+        "bone_mucosa_hybrid",
+    }
+)
+
+FIXATION_PIN_PLAN_FAILURE_REASONS: Tuple[str, ...] = (
+    "INFEASIBLE",
+    "INSUFFICIENT_CORRIDOR_SPACE",
+    "IMPLANT_CLEARANCE_BLOCKED",
+    "HAZARD_CLEARANCE_BLOCKED",
+    "INTER_PIN_SPACING_BLOCKED",
+    "TRIPOD_SPAN_INSUFFICIENT",
+    "TRIPOD_AREA_INSUFFICIENT",
+)
+_FIXATION_PIN_PLAN_FAILURE_SET: FrozenSet[str] = frozenset(FIXATION_PIN_PLAN_FAILURE_REASONS)
+
+STACKABLE_ASSEMBLY_FAILURE_REASONS: Tuple[str, ...] = (
+    "PIN_PLAN_INFEASIBLE",
+    "INTERLOCK_CLEARANCE_OUT_OF_RANGE",
+    "INTERLOCK_LAYOUT_INFEASIBLE",
+    "SLEEVE_TO_LUG_COLLISION",
+    "SLEEVE_TO_PIN_SLEEVE_COLLISION",
+    "SOCKET_TO_PIN_SLEEVE_COLLISION",
+    "ANTI_ROTATION_KEY_FAILED",
+    "STACK_HEIGHT_BUDGET_EXCEEDED",
+    "BONE_REDUCTION_CLEARANCE_VIOLATION",
+    "STACKABLE_QC_FAILED",
+    "FIXATION_PIN_QC_FAILED",
+)
+_STACKABLE_ASSEMBLY_FAILURE_SET: FrozenSet[str] = frozenset(STACKABLE_ASSEMBLY_FAILURE_REASONS)
+
+_ALLOWED_REAL_TYPES = (
+    int,
+    float,
+    np.int8,
+    np.int16,
+    np.int32,
+    np.int64,
+    np.uint8,
+    np.uint16,
+    np.uint32,
+    np.uint64,
+    np.float16,
+    np.float32,
+    np.float64,
+)
+_ALLOWED_INT_TYPES = (
+    int,
+    np.int8,
+    np.int16,
+    np.int32,
+    np.int64,
+    np.uint8,
+    np.uint16,
+    np.uint32,
+    np.uint64,
+)
+
+_MAX_COORD_MM = 1.0e6
+_MAX_LENGTH_MM = 1.0e4
+_MAX_ARCH_POINTS = 4096
+_MAX_IMPLANTS = 64
+_MAX_HAZARD_POINTS = 2048
+_MAX_HAZARD_POLYLINES = 128
+_MAX_REQUESTED_PINS = 12
+_BOUNDARY_REL_EPS = 1.0e-9
+_CONTACT_TOL_MM = 1.0e-12
+_GJK_EXACT_ERR_MM = 1.0e-13
+_GJK_MAX_ITER = 256
+_NON_IDENTITY_CHECK_ANGLES_DEG: Tuple[float, ...] = (60.0, 90.0, 120.0, 180.0, 240.0, 270.0)
+
+
+class StackableGuideCADError(ValueError):
+    """Fail-closed zero-echo domain error for stackable guide CAD and pin planning."""
+
+
+# =============================================================================
+# Strict Scalar, Vector & Identifier Helpers (Zero Echo, Scale-Safe)
+# =============================================================================
+
+
+def _clean_zero(value: float) -> float:
+    return 0.0 if value == 0.0 else float(value)
+
+
+def _boundary_tol(threshold: float) -> float:
+    return _BOUNDARY_REL_EPS * max(1.0, abs(threshold))
+
+
+def _guard_id(value: object, field_name: str) -> str:
+    try:
+        cleaned = _validate_clean_identifier(
+            value,
+            field_name=field_name,
+            ascii_only=False,
+            max_len=128,
+            allow_iso_utc=False,
+        )
+    except PhiF06GuardError as exc:
+        raise StackableGuideCADError(str(exc)) from None
+    if cleaned in _DICOM_GEOMETRY_KEYS:
+        raise StackableGuideCADError(f"{field_name}: PHI_MARKER_DETECTED") from None
+    return cleaned
+
+
+def _coerce_float(
+    value: object,
+    label: str,
+    *,
+    positive: bool = False,
+    non_negative: bool = False,
+    max_abs: float = _MAX_COORD_MM,
+) -> float:
+    vtype = type(value)
+    if vtype is bool or vtype is np.bool_ or vtype not in _ALLOWED_REAL_TYPES:
+        raise StackableGuideCADError(f"{label}: INVALID_NUMERIC_TYPE") from None
+    try:
+        out = float(value)  # type: ignore[arg-type]
+    except (OverflowError, TypeError, ValueError):
+        raise StackableGuideCADError(f"{label}: NUMERIC_OVERFLOW_OR_INVALID") from None
+    if not math.isfinite(out) or abs(out) > max_abs:
+        raise StackableGuideCADError(f"{label}: NON_FINITE_OR_OUT_OF_RANGE") from None
+    if positive and out <= 0.0:
+        raise StackableGuideCADError(f"{label}: MUST_BE_POSITIVE") from None
+    if non_negative and out < 0.0:
+        raise StackableGuideCADError(f"{label}: MUST_BE_NON_NEGATIVE") from None
+    return _clean_zero(out)
+
+
+def _coerce_int(
+    value: object,
+    label: str,
+    *,
+    min_val: int,
+    max_val: int,
+) -> int:
+    vtype = type(value)
+    if vtype is bool or vtype is np.bool_ or vtype not in _ALLOWED_INT_TYPES:
+        raise StackableGuideCADError(f"{label}: INVALID_INT_TYPE") from None
+    out = int(value)  # type: ignore[arg-type]
+    if out < min_val or out > max_val:
+        raise StackableGuideCADError(f"{label}: INT_OUT_OF_RANGE") from None
+    return out
+
+
+def _coerce_bool(value: object, label: str) -> bool:
+    if type(value) is not bool:
+        raise StackableGuideCADError(f"{label}: INVALID_BOOL_TYPE") from None
+    return value
+
+
+def _coerce_vec3(value: object, label: str, *, max_abs: float = _MAX_COORD_MM) -> Vec3:
+    vtype = type(value)
+    if vtype is tuple or vtype is list:
+        if len(value) != 3:  # type: ignore[arg-type]
+            raise StackableGuideCADError(f"{label}: VEC3_LENGTH_INVALID") from None
+        return (
+            _coerce_float(value[0], f"{label}[0]", max_abs=max_abs),  # type: ignore[index]
+            _coerce_float(value[1], f"{label}[1]", max_abs=max_abs),  # type: ignore[index]
+            _coerce_float(value[2], f"{label}[2]", max_abs=max_abs),  # type: ignore[index]
+        )
+    if vtype is np.ndarray:
+        arr = value
+        if (
+            arr.ndim != 1  # type: ignore[union-attr]
+            or arr.shape[0] != 3  # type: ignore[union-attr]
+            or arr.dtype == np.bool_  # type: ignore[union-attr]
+            or arr.dtype.kind not in "fiu"  # type: ignore[union-attr]
+        ):
+            raise StackableGuideCADError(f"{label}: VEC3_ARRAY_INVALID") from None
+        return (
+            _coerce_float(arr[0], f"{label}[0]", max_abs=max_abs),  # type: ignore[index]
+            _coerce_float(arr[1], f"{label}[1]", max_abs=max_abs),  # type: ignore[index]
+            _coerce_float(arr[2], f"{label}[2]", max_abs=max_abs),  # type: ignore[index]
+        )
+    raise StackableGuideCADError(f"{label}: VEC3_CONTAINER_INVALID") from None
+
+
+def _safe_unit_vec3(vec: Sequence[float], label: str) -> Vec3:
+    """Scale-safe unit normalization immune to 1e200 overflow and 1e-320 underflow."""
+    x = float(vec[0])
+    y = float(vec[1])
+    z = float(vec[2])
+    scale = max(abs(x), abs(y), abs(z))
+    if not math.isfinite(scale) or scale == 0.0:
+        raise StackableGuideCADError(f"{label}: ZERO_OR_NONFINITE_DIRECTION") from None
+    sx = x / scale
+    sy = y / scale
+    sz = z / scale
+    norm = math.hypot(sx, sy, sz)
+    if not math.isfinite(norm) or norm == 0.0:
+        raise StackableGuideCADError(f"{label}: ZERO_OR_NONFINITE_DIRECTION") from None
+    ux = _clean_zero(sx / norm)
+    uy = _clean_zero(sy / norm)
+    uz = _clean_zero(sz / norm)
+    if not (math.isfinite(ux) and math.isfinite(uy) and math.isfinite(uz)):
+        raise StackableGuideCADError(f"{label}: ZERO_OR_NONFINITE_DIRECTION") from None
+    return (ux, uy, uz)
+
+
+def _coerce_points_nx3(
+    value: object,
+    label: str,
+    *,
+    min_rows: int = 0,
+    max_rows: int = _MAX_ARCH_POINTS,
+    max_abs: float = _MAX_COORD_MM,
+) -> np.ndarray:
+    if value is None:
+        if min_rows > 0:
+            raise StackableGuideCADError(f"{label}: REQUIRED_POINTS_ARRAY") from None
+        return np.empty((0, 3), dtype=np.float64)
+    vtype = type(value)
+    if vtype is np.ndarray:
+        arr = value
+        if arr.ndim != 2 or arr.shape[1] != 3:  # type: ignore[union-attr]
+            raise StackableGuideCADError(f"{label}: POINTS_SHAPE_INVALID") from None
+        if arr.dtype == np.bool_ or arr.dtype.kind == "b":  # type: ignore[union-attr]
+            raise StackableGuideCADError(f"{label}: BOOL_DTYPE_FORBIDDEN") from None
+        n_rows = int(arr.shape[0])  # type: ignore[union-attr]
+        if n_rows < min_rows or n_rows > max_rows:
+            raise StackableGuideCADError(f"{label}: POINTS_COUNT_OUT_OF_RANGE") from None
+        if n_rows == 0:
+            return np.empty((0, 3), dtype=np.float64)
+        if arr.dtype == object:  # type: ignore[union-attr]
+            rows = [
+                _coerce_vec3(
+                    [arr[i, 0], arr[i, 1], arr[i, 2]],  # type: ignore[index]
+                    f"{label}[{i}]",
+                    max_abs=max_abs,
+                )
+                for i in range(n_rows)
+            ]
+            return np.asarray(rows, dtype=np.float64)
+        if arr.dtype.kind not in "fiu":  # type: ignore[union-attr]
+            raise StackableGuideCADError(f"{label}: POINTS_DTYPE_INVALID") from None
+        with np.errstate(over="ignore", invalid="ignore"):
+            out = np.asarray(arr, dtype=np.float64).copy()
+        if not np.all(np.isfinite(out)) or float(np.max(np.abs(out))) > max_abs:
+            raise StackableGuideCADError(f"{label}: NON_FINITE_OR_OUT_OF_RANGE") from None
+        return out
+    if vtype is list or vtype is tuple:
+        n_rows = len(value)  # type: ignore[arg-type]
+        if n_rows < min_rows or n_rows > max_rows:
+            raise StackableGuideCADError(f"{label}: POINTS_COUNT_OUT_OF_RANGE") from None
+        if n_rows == 0:
+            return np.empty((0, 3), dtype=np.float64)
+        rows = [
+            _coerce_vec3(value[i], f"{label}[{i}]", max_abs=max_abs)  # type: ignore[index]
+            for i in range(n_rows)
+        ]
+        return np.asarray(rows, dtype=np.float64)
+    raise StackableGuideCADError(f"{label}: POINTS_CONTAINER_INVALID") from None
+
+
+def _coerce_radii_1d(value: object, n_items: int, label: str) -> np.ndarray:
+    if n_items == 0:
+        if value is None:
+            return np.empty((0,), dtype=np.float64)
+        if type(value) in _ALLOWED_REAL_TYPES:
+            _coerce_float(value, label, non_negative=True, max_abs=_MAX_LENGTH_MM)
+            return np.empty((0,), dtype=np.float64)
+        if type(value) in (list, tuple) and len(value) == 0:  # type: ignore[arg-type]
+            return np.empty((0,), dtype=np.float64)
+        if type(value) is np.ndarray and value.ndim == 1 and value.shape[0] == 0:  # type: ignore[union-attr]
+            return np.empty((0,), dtype=np.float64)
+        raise StackableGuideCADError(f"{label}: LENGTH_MISMATCH") from None
+    if value is None:
+        return np.zeros((n_items,), dtype=np.float64)
+    if type(value) in _ALLOWED_REAL_TYPES:
+        r = _coerce_float(value, label, non_negative=True, max_abs=_MAX_LENGTH_MM)
+        return np.full((n_items,), r, dtype=np.float64)
+    if type(value) is np.ndarray:
+        arr = value
+        if arr.ndim != 1 or arr.shape[0] != n_items or arr.dtype == np.bool_ or arr.dtype.kind == "b":  # type: ignore[union-attr]
+            raise StackableGuideCADError(f"{label}: RADII_ARRAY_INVALID") from None
+        vals = [
+            _coerce_float(arr[i], f"{label}[{i}]", non_negative=True, max_abs=_MAX_LENGTH_MM)  # type: ignore[index]
+            for i in range(n_items)
+        ]
+        return np.asarray(vals, dtype=np.float64)
+    if type(value) in (list, tuple) and len(value) == n_items:  # type: ignore[arg-type]
+        vals = [
+            _coerce_float(value[i], f"{label}[{i}]", non_negative=True, max_abs=_MAX_LENGTH_MM)  # type: ignore[index]
+            for i in range(n_items)
+        ]
+        return np.asarray(vals, dtype=np.float64)
+    raise StackableGuideCADError(f"{label}: RADII_INVALID") from None
+
+
+def _dot3(a: Vec3, b: Vec3) -> float:
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+
+
+def _cross3(a: Vec3, b: Vec3) -> Vec3:
+    return (
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    )
+
+
+def _to_vec3_tuple(arr: np.ndarray) -> Vec3:
+    return (_clean_zero(float(arr[0])), _clean_zero(float(arr[1])), _clean_zero(float(arr[2])))
+
+
+def _orthonormal_plane_basis(axis_unit: Vec3) -> Tuple[np.ndarray, np.ndarray]:
+    """Deterministic right-handed basis (e1, e2) orthogonal to unit vector ``axis_unit``."""
+    ax, ay, az = abs(axis_unit[0]), abs(axis_unit[1]), abs(axis_unit[2])
+    if ax <= ay and ax <= az:
+        helper = (1.0, 0.0, 0.0)
+    elif ay <= az:
+        helper = (0.0, 1.0, 0.0)
+    else:
+        helper = (0.0, 0.0, 1.0)
+    e1 = np.asarray(_safe_unit_vec3(_cross3(helper, axis_unit), "basis_e1"), dtype=np.float64)
+    w = np.asarray(axis_unit, dtype=np.float64)
+    e2 = np.asarray(_safe_unit_vec3(tuple(np.cross(w, e1)), "basis_e2"), dtype=np.float64)
+    return e1, e2
+
+
+def _convex_hull_area_2d(pts_2d: Sequence[Tuple[float, float]]) -> float:
+    """Exact 2D convex-hull area via Andrew's monotone chain (SE(3)-invariant)."""
+    if len(pts_2d) < 3:
+        return 0.0
+    sorted_pts = sorted(pts_2d)
+    max_coord = max(max(abs(p[0]), abs(p[1])) for p in sorted_pts)
+    if max_coord == 0.0:
+        return 0.0
+    eps = 1.0e-13 * max(1.0, max_coord)
+    uniq: List[Tuple[float, float]] = [sorted_pts[0]]
+    for pt in sorted_pts[1:]:
+        if math.hypot(pt[0] - uniq[-1][0], pt[1] - uniq[-1][1]) > eps:
+            uniq.append(pt)
+    if len(uniq) < 3:
+        return 0.0
+
+    def _c2(o: Tuple[float, float], a: Tuple[float, float], b: Tuple[float, float]) -> float:
+        return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+
+    lower: List[Tuple[float, float]] = []
+    for pt in uniq:
+        while len(lower) >= 2 and _c2(lower[-2], lower[-1], pt) <= 0.0:
+            lower.pop()
+        lower.append(pt)
+    upper: List[Tuple[float, float]] = []
+    for pt in reversed(uniq):
+        while len(upper) >= 2 and _c2(upper[-2], upper[-1], pt) <= 0.0:
+            upper.pop()
+        upper.append(pt)
+    hull = lower[:-1] + upper[:-1]
+    if len(hull) < 3:
+        return 0.0
+    h0 = hull[0]
+    area = 0.5 * abs(math.fsum(_c2(h0, hull[i], hull[i + 1]) for i in range(1, len(hull) - 1)))
+    return _clean_zero(area)
+
+
+def _planar_span_and_area(pts: Sequence[Vec3], normal_unit: Vec3) -> Tuple[float, float, float]:
+    """Return exact SE(3)-invariant ``(max_span_mm, min_pair_dist_mm, convex_hull_area_mm2)``."""
+    n = len(pts)
+    if n < 2:
+        return 0.0, 0.0, 0.0
+    w = np.asarray(normal_unit, dtype=np.float64)
+    arr = np.asarray(pts, dtype=np.float64)
+    c0 = np.mean(arr, axis=0, dtype=np.float64)
+    c = c0 + np.mean(arr - c0, axis=0, dtype=np.float64)
+    rel = arr - c
+    max_span = 0.0
+    min_pair = float("inf")
+    for i in range(n):
+        for j in range(i + 1, n):
+            d = rel[j] - rel[i]
+            d_perp = float(np.linalg.norm(np.cross(d, w)))
+            if d_perp > max_span:
+                max_span = d_perp
+            if d_perp < min_pair:
+                min_pair = d_perp
+    if n < 3:
+        return _clean_zero(max_span), _clean_zero(min_pair), 0.0
+    e1, e2 = _orthonormal_plane_basis(normal_unit)
+    pts_2d = [(float(rel[i] @ e1), float(rel[i] @ e2)) for i in range(n)]
+    area = _convex_hull_area_2d(pts_2d)
+    return _clean_zero(max_span), _clean_zero(min_pair), area
+
+
+def _json_clean_payload(payload: Dict[str, Any], label: str) -> Dict[str, Any]:
+    """Validate zero-PHI / F06 compliance and strict ``allow_nan=False`` JSON roundtrip."""
+    try:
+        _validate_clean_nested_payload(payload)
+    except PhiF06GuardError as exc:
+        raise StackableGuideCADError(f"{label}: {exc}") from None
+    try:
+        encoded = json.dumps(payload, allow_nan=False, sort_keys=True)
+    except (TypeError, ValueError):
+        raise StackableGuideCADError(f"{label}: JSON_SERIALIZATION_FAILED") from None
+    return json.loads(encoded)
+
+
+# =============================================================================
+# Exact SE(3)-Invariant 3D Finite Cylinder Distance Core
+# =============================================================================
+
+
+def _cylinder_signed_distance_local(
+    pt: np.ndarray,
+    u: np.ndarray,
+    length_mm: float,
+    radius_mm: float,
+) -> float:
+    t = float(pt @ u)
+    perp = pt - t * u
+    rho = float(np.linalg.norm(perp))
+    d_side = rho - radius_mm
+    d_cap = max(-t, t - length_mm)
+    if d_side <= 0.0 and d_cap <= 0.0:
+        return max(d_side, d_cap)
+    return math.hypot(max(0.0, d_side), max(0.0, d_cap))
+
+
+def _project_point_onto_cylinder_local(
+    pt: np.ndarray,
+    u: np.ndarray,
+    length_mm: float,
+    radius_mm: float,
+) -> np.ndarray:
+    t = float(pt @ u)
+    perp = pt - t * u
+    rho = float(np.linalg.norm(perp))
+    t_c = min(max(t, 0.0), length_mm)
+    if rho <= radius_mm:
+        return t_c * u + perp
+    return t_c * u + (radius_mm / rho) * perp
+
+
+def _cylinder_support_local(
+    d: np.ndarray,
+    u: np.ndarray,
+    length_mm: float,
+    radius_mm: float,
+) -> np.ndarray:
+    du = float(d @ u)
+    dp = d - du * u
+    npp = float(np.linalg.norm(dp))
+    base = length_mm * u if du > 0.0 else np.zeros(3, dtype=np.float64)
+    dn = float(np.linalg.norm(d))
+    if dn == 0.0 or npp <= 1.0e-14 * dn:
+        return base
+    return base + (radius_mm / npp) * dp
+
+
+def _cp_segment_origin(a: np.ndarray, b: np.ndarray) -> Tuple[np.ndarray, List[int], List[float]]:
+    ab = b - a
+    den = float(ab @ ab)
+    if den <= 0.0:
+        return a, [0], [1.0]
+    t = -float(a @ ab) / den
+    if t <= 0.0:
+        return a, [0], [1.0]
+    if t >= 1.0:
+        return b, [1], [1.0]
+    return a + t * ab, [0, 1], [1.0 - t, t]
+
+
+def _cp_triangle_origin(
+    a: np.ndarray, b: np.ndarray, c: np.ndarray
+) -> Tuple[np.ndarray, List[int], List[float]]:
+    ab, ac, ao = b - a, c - a, -a
+    d1, d2 = float(ab @ ao), float(ac @ ao)
+    if d1 <= 0.0 and d2 <= 0.0:
+        return a, [0], [1.0]
+    bo = -b
+    d3, d4 = float(ab @ bo), float(ac @ bo)
+    if d3 >= 0.0 and d4 <= d3:
+        return b, [1], [1.0]
+    vc = d1 * d4 - d3 * d2
+    if vc <= 0.0 and d1 >= 0.0 and d3 <= 0.0 and d1 > d3:
+        w = d1 / (d1 - d3)
+        return a + w * ab, [0, 1], [1.0 - w, w]
+    co = -c
+    d5, d6 = float(ab @ co), float(ac @ co)
+    if d6 >= 0.0 and d5 <= d6:
+        return c, [2], [1.0]
+    vb = d5 * d2 - d1 * d6
+    if vb <= 0.0 and d2 >= 0.0 and d6 <= 0.0 and d2 > d6:
+        w = d2 / (d2 - d6)
+        return a + w * ac, [0, 2], [1.0 - w, w]
+    va = d3 * d6 - d5 * d4
+    if va <= 0.0 and (d4 - d3) >= 0.0 and (d5 - d6) >= 0.0 and (d4 - d3 + d5 - d6) > 0.0:
+        w = (d4 - d3) / ((d4 - d3) + (d5 - d6))
+        return b + w * (c - b), [1, 2], [1.0 - w, w]
+    if va + vb + vc <= 0.0:
+        edges = []
+        pts = (a, b, c)
+        for i, j in ((0, 1), (0, 2), (1, 2)):
+            p, keep, weights = _cp_segment_origin(pts[i], pts[j])
+            edges.append((p, [(i, j)[k] for k in keep], weights))
+        return min(edges, key=lambda edge: float(edge[0] @ edge[0]))
+    denom = 1.0 / (va + vb + vc)
+    weights = [va * denom, vb * denom, vc * denom]
+    return a + ab * weights[1] + ac * weights[2], [0, 1, 2], weights
+
+
+def _cp_tetra_origin(
+    pts: List[np.ndarray],
+) -> Tuple[Optional[np.ndarray], List[int], List[float]]:
+    a, b, c, d = pts[0], pts[1], pts[2], pts[3]
+    best_v: Optional[np.ndarray] = None
+    best_vv = float("inf")
+    best_keep = [0, 1, 2, 3]
+    best_weights: List[float] = []
+    volumes = [0.0] * 4
+    outside = False
+    for i0, i1, i2, opp in ((0, 1, 2, d), (0, 3, 1, c), (0, 2, 3, b), (1, 3, 2, a)):
+        p0, p1, p2 = pts[i0], pts[i1], pts[i2]
+        n = np.cross(p1 - p0, p2 - p0)
+        if float(n @ (opp - p0)) > 0.0:
+            n = -n
+        volumes[6 - i0 - i1 - i2] = float(n @ p0)
+        if float(n @ -p0) > 0.0 or float(n @ (opp - p0)) == 0.0:
+            outside = True
+            vf, kl, weights = _cp_triangle_origin(p0, p1, p2)
+            vv = float(vf @ vf)
+            if vv < best_vv:
+                best_vv, best_v = vv, vf
+                imap = (i0, i1, i2)
+                best_keep = [imap[k] for k in kl]
+                best_weights = weights
+    if outside:
+        return best_v, best_keep, best_weights
+    total = math.fsum(volumes)
+    return None, [0, 1, 2, 3], [v / total for v in volumes]
+
+
+def _closest_axis_pair(
+    u: np.ndarray,
+    length: float,
+    rel: np.ndarray,
+    v: np.ndarray,
+    other_length: float,
+) -> Tuple[np.ndarray, np.ndarray]:
+    pairs: List[Tuple[np.ndarray, np.ndarray]] = []
+    for s in (0.0, length):
+        t = min(other_length, max(0.0, float((s * u - rel) @ v)))
+        pairs.append((s * u, rel + t * v))
+    for t in (0.0, other_length):
+        s = min(length, max(0.0, float((rel + t * v) @ u)))
+        pairs.append((s * u, rel + t * v))
+    n = np.cross(u, v)
+    denom = float(n @ n)
+    if denom > 0.0:
+        s = float(np.cross(rel, v) @ n) / denom
+        t = float(np.cross(rel, u) @ n) / denom
+        if 0.0 <= s <= length and 0.0 <= t <= other_length:
+            pairs.append((s * u, rel + t * v))
+    return min(pairs, key=lambda pair: float(np.linalg.norm(pair[0] - pair[1])))
+
+
+def _brent_minimize_1d(fn: Any, a: float, b: float, tol: float = 1.0e-14, max_iter: int = 80) -> float:
+    cg = 0.3819660112501051
+    x = w = v = a + cg * (b - a)
+    fx = fw = fv = fn(x)
+    d = 0.0
+    e = 0.0
+    for _ in range(max_iter):
+        xm = 0.5 * (a + b)
+        tol1 = tol * abs(x) + 1.0e-15
+        tol2 = 2.0 * tol1
+        if abs(x - xm) <= (tol2 - 0.5 * (b - a)):
+            break
+        use_golden = True
+        if abs(e) > tol1:
+            r = (x - w) * (fx - fv)
+            q = (x - v) * (fx - fw)
+            p = (x - v) * q - (x - w) * r
+            q = 2.0 * (q - r)
+            if q > 0.0:
+                p = -p
+            q = abs(q)
+            etemp = e
+            e = d
+            if abs(p) < abs(0.5 * q * etemp) and p > q * (a - x) and p < q * (b - x):
+                d = p / q
+                u_pt = x + d
+                if (u_pt - a) < tol2 or (b - u_pt) < tol2:
+                    d = tol1 if xm >= x else -tol1
+                use_golden = False
+        if use_golden:
+            e = (a - x) if x >= xm else (b - x)
+            d = cg * e
+        u_pt = (x + d) if abs(d) >= tol1 else (x + (tol1 if d > 0.0 else -tol1))
+        fu = fn(u_pt)
+        if fu <= fx:
+            if u_pt >= x:
+                a = x
+            else:
+                b = x
+            v, fv = w, fw
+            w, fw = x, fx
+            x, fx = u_pt, fu
+        else:
+            if u_pt < x:
+                a = u_pt
+            else:
+                b = u_pt
+            if fu <= fw or w == x:
+                v, fv = w, fw
+                w, fw = u_pt, fu
+            elif fu <= fv or v == x or v == w:
+                v, fv = u_pt, fu
+    return min(fx, fn(a), fn(b))
+
+
+def cylinder_pair_distance_mm(
+    p1_lps: Sequence[float],
+    axis1_lps: Sequence[float],
+    length1_mm: float,
+    radius1_mm: float,
+    p2_lps: Sequence[float],
+    axis2_lps: Sequence[float],
+    length2_mm: float,
+    radius2_mm: float,
+) -> float:
+    """Exact SE(3)-invariant 3D Euclidean surface distance (``0.0`` if touching/overlapping)
+    between two closed finite right circular cylinders in ``CBCT_LPS`` (mm).
+    """
+    p1 = np.asarray(_coerce_vec3(p1_lps, "p1_lps"), dtype=np.float64)
+    p2 = np.asarray(_coerce_vec3(p2_lps, "p2_lps"), dtype=np.float64)
+    u1 = np.asarray(_safe_unit_vec3(_coerce_vec3(axis1_lps, "axis1_lps"), "axis1_lps"), dtype=np.float64)
+    u2 = np.asarray(_safe_unit_vec3(_coerce_vec3(axis2_lps, "axis2_lps"), "axis2_lps"), dtype=np.float64)
+    l1 = _coerce_float(length1_mm, "length1_mm", positive=True, max_abs=_MAX_LENGTH_MM)
+    l2 = _coerce_float(length2_mm, "length2_mm", positive=True, max_abs=_MAX_LENGTH_MM)
+    r1 = _coerce_float(radius1_mm, "radius1_mm", positive=True, max_abs=_MAX_LENGTH_MM)
+    r2 = _coerce_float(radius2_mm, "radius2_mm", positive=True, max_abs=_MAX_LENGTH_MM)
+    return _cyl_pair_dist_fast(p1, u1, l1, r1, p2, u2, l2, r2)
+
+
+def _cyl_pair_dist_fast(
+    p1: np.ndarray,
+    u1: np.ndarray,
+    l1: float,
+    r1: float,
+    p2: np.ndarray,
+    u2: np.ndarray,
+    l2: float,
+    r2: float,
+) -> float:
+    """Internal exact finite cylinder-to-cylinder distance on pre-validated float64 vectors."""
+    rel = p2 - p1
+
+    # Closed-form parallel / antiparallel branch (exact axial-radial rectangle distance).
+    if float(np.linalg.norm(np.cross(u1, u2))) <= 1.0e-12:
+        sgn = 1.0 if float(u1 @ u2) >= 0.0 else -1.0
+        s0 = float(rel @ u1)
+        d_perp = float(np.linalg.norm(rel - s0 * u1))
+        lo2 = min(s0, s0 + sgn * l2)
+        hi2 = max(s0, s0 + sgn * l2)
+        axial_gap = max(0.0, max(lo2 - l1, -hi2))
+        radial_gap = max(0.0, d_perp - (r1 + r2))
+        dist = math.hypot(axial_gap, radial_gap)
+        return 0.0 if dist <= _CONTACT_TOL_MM else _clean_zero(dist)
+
+    def sup_pair(d: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        qa = _cylinder_support_local(d, u1, l1, r1)
+        qb = rel + _cylinder_support_local(-d, u2, l2, r2)
+        return qa - qb, qa, qb
+
+    d0 = (0.5 * l1 * u1) - (rel + 0.5 * l2 * u2)
+    if float(np.linalg.norm(d0)) < 1.0e-12:
+        d0 = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+    w0, pa0, pb0 = sup_pair(d0)
+    simplex: List[np.ndarray] = [w0]
+    p1_list: List[np.ndarray] = [pa0]
+    p2_list: List[np.ndarray] = [pb0]
+    lambdas = [1.0]
+    v = w0.copy()
+    prev_vv = float("inf")
+    for _ in range(_GJK_MAX_ITER):
+        vv = float(v @ v)
+        if vv <= 1.0e-24:
+            return 0.0
+        nv = math.sqrt(vv)
+        w, pa, pb = sup_pair(-v)
+        gap = vv + float(w @ -v)
+        if gap < -1.0e-12 * nv:
+            break
+        if gap / nv <= _GJK_EXACT_ERR_MM:
+            p_a = _project_point_onto_cylinder_local(np.dot(lambdas, p1_list), u1, l1, r1)
+            p_b = rel + _project_point_onto_cylinder_local(np.dot(lambdas, p2_list) - rel, u2, l2, r2)
+            dist_w = float(np.linalg.norm(p_a - p_b))
+            if abs(dist_w - nv) <= 1.0e-12 * max(1.0, dist_w):
+                return 0.0 if dist_w <= _CONTACT_TOL_MM else _clean_zero(dist_w)
+            break
+        if vv >= prev_vv * (1.0 - 1.0e-15) or any(float((w - s_) @ (w - s_)) <= 1.0e-28 for s_ in simplex):
+            break
+        prev_vv = vv
+        simplex.append(w)
+        p1_list.append(pa)
+        p2_list.append(pb)
+        n = len(simplex)
+        if n == 2:
+            v, keep, lambdas = _cp_segment_origin(simplex[0], simplex[1])
+        elif n == 3:
+            v, keep, lambdas = _cp_triangle_origin(simplex[0], simplex[1], simplex[2])
+        else:
+            vq, keep, lambdas = _cp_tetra_origin(simplex)
+            if vq is None:
+                return 0.0
+            v = vq
+        simplex = [simplex[i] for i in keep]
+        p1_list = [p1_list[i] for i in keep]
+        p2_list = [p2_list[i] for i in keep]
+
+    # Guard against degenerate-simplex cancellation in GJK weights by projecting witnesses onto C1/C2.
+    gjk_raw_1 = np.dot(lambdas, p1_list)
+    gjk_raw_2 = np.dot(lambdas, p2_list)
+    gjk_pair = (
+        _project_point_onto_cylinder_local(gjk_raw_1, u1, l1, r1),
+        rel + _project_point_onto_cylinder_local(gjk_raw_2 - rel, u2, l2, r2),
+    )
+    axis_pair = _closest_axis_pair(u1, l1, rel, u2, l2)
+    brent1_seed: List[Any] = [float("inf"), axis_pair[0], axis_pair[1]]
+
+    def _sd_along_1(s: float) -> float:
+        q2 = rel + _project_point_onto_cylinder_local(s * u1 - rel, u2, l2, r2)
+        sd = _cylinder_signed_distance_local(q2, u1, l1, r1)
+        if sd < brent1_seed[0]:
+            brent1_seed[0] = sd
+            brent1_seed[1] = _project_point_onto_cylinder_local(q2, u1, l1, r1)
+            brent1_seed[2] = q2
+        return sd
+
+    rmax = 2.0 * (r1 + r2)
+    t1_a = float(rel @ u1)
+    t1_b = float((rel + l2 * u2) @ u1)
+    bps1 = sorted(
+        {
+            0.0,
+            l1,
+            min(l1, max(0.0, min(t1_a, t1_b) - rmax)),
+            min(l1, max(0.0, max(t1_a, t1_b) + rmax)),
+            min(l1, max(0.0, t1_a)),
+            min(l1, max(0.0, t1_b)),
+            min(l1, max(0.0, float(axis_pair[0] @ u1))),
+        }
+    )
+    if _brent_minimize_1d(_sd_along_1, 0.0, l1) <= _CONTACT_TOL_MM:
+        return 0.0
+    for a_seg, b_seg in zip(bps1, bps1[1:]):
+        if b_seg > a_seg and _brent_minimize_1d(_sd_along_1, a_seg, b_seg) <= _CONTACT_TOL_MM:
+            return 0.0
+
+    brent2_seed: List[Any] = [float("inf"), axis_pair[0], axis_pair[1]]
+
+    def _sd_along_2(s: float) -> float:
+        q1 = _project_point_onto_cylinder_local(rel + s * u2, u1, l1, r1)
+        sd = _cylinder_signed_distance_local(q1 - rel, u2, l2, r2)
+        if sd < brent2_seed[0]:
+            brent2_seed[0] = sd
+            brent2_seed[1] = q1
+            brent2_seed[2] = rel + _project_point_onto_cylinder_local(q1 - rel, u2, l2, r2)
+        return sd
+
+    t2_a = float((-rel) @ u2)
+    t2_b = float((l1 * u1 - rel) @ u2)
+    bps2 = sorted(
+        {
+            0.0,
+            l2,
+            min(l2, max(0.0, min(t2_a, t2_b) - rmax)),
+            min(l2, max(0.0, max(t2_a, t2_b) + rmax)),
+            min(l2, max(0.0, t2_a)),
+            min(l2, max(0.0, t2_b)),
+            min(l2, max(0.0, float((axis_pair[1] - rel) @ u2))),
+        }
+    )
+    if _brent_minimize_1d(_sd_along_2, 0.0, l2) <= _CONTACT_TOL_MM:
+        return 0.0
+    for a_seg, b_seg in zip(bps2, bps2[1:]):
+        if b_seg > a_seg and _brent_minimize_1d(_sd_along_2, a_seg, b_seg) <= _CONTACT_TOL_MM:
+            return 0.0
+
+    seeds = (
+        (brent1_seed[1], brent1_seed[2]),
+        (brent2_seed[1], brent2_seed[2]),
+        axis_pair,
+        gjk_pair,
+    )
+    best_dist = min(float(np.linalg.norm(pa_s - pb_s)) for pa_s, pb_s in seeds)
+    if best_dist <= _CONTACT_TOL_MM:
+        return 0.0
+    for cur_p1, cur_p2 in seeds:
+        for _ in range(256):
+            nxt_p2 = rel + _project_point_onto_cylinder_local(cur_p1 - rel, u2, l2, r2)
+            nxt_p1 = _project_point_onto_cylinder_local(nxt_p2, u1, l1, r1)
+            diff = nxt_p1 - nxt_p2
+            dist = float(np.linalg.norm(diff))
+            if dist <= _CONTACT_TOL_MM:
+                return 0.0
+            if dist < best_dist:
+                best_dist = dist
+            d_dir = diff / dist
+            w_sup, _, _ = sup_pair(-d_dir)
+            if dist - float(w_sup @ d_dir) <= _GJK_EXACT_ERR_MM:
+                break
+            step1, step2 = nxt_p1 - cur_p1, nxt_p2 - cur_p2
+            if float(step1 @ step1) + float(step2 @ step2) <= 1.0e-30:
+                break
+            cur_p1, cur_p2 = nxt_p1, nxt_p2
+    return 0.0 if best_dist <= _CONTACT_TOL_MM else _clean_zero(max(0.0, best_dist))
+
+
+def cylinder_to_point_distance_mm(
+    p0_lps: Sequence[float],
+    axis_lps: Sequence[float],
+    length_mm: float,
+    radius_mm: float,
+    point_lps: Sequence[float],
+    point_radius_mm: float = 0.0,
+) -> float:
+    """Exact closed-form distance from a closed finite cylinder to a point (or hazard sphere)."""
+    p0 = np.asarray(_coerce_vec3(p0_lps, "p0_lps"), dtype=np.float64)
+    u = np.asarray(_safe_unit_vec3(_coerce_vec3(axis_lps, "axis_lps"), "axis_lps"), dtype=np.float64)
+    length = _coerce_float(length_mm, "length_mm", positive=True, max_abs=_MAX_LENGTH_MM)
+    radius = _coerce_float(radius_mm, "radius_mm", positive=True, max_abs=_MAX_LENGTH_MM)
+    pt = np.asarray(_coerce_vec3(point_lps, "point_lps"), dtype=np.float64)
+    prad = _coerce_float(point_radius_mm, "point_radius_mm", non_negative=True, max_abs=_MAX_LENGTH_MM)
+    sd = _cylinder_signed_distance_local(pt - p0, u, length, radius) - prad
+    return 0.0 if sd <= _CONTACT_TOL_MM else _clean_zero(sd)
+
+
+def _segment_hits_cylinder_local(
+    q0: np.ndarray,
+    q1: np.ndarray,
+    u: np.ndarray,
+    length_mm: float,
+    radius_mm: float,
+) -> bool:
+    dq = q1 - q0
+    t0 = float(q0 @ u)
+    dt = float(dq @ u)
+    s_lo, s_hi = 0.0, 1.0
+    if abs(dt) <= 1.0e-15:
+        if t0 < -1.0e-12 or t0 > length_mm + 1.0e-12:
+            return False
+    else:
+        a = -t0 / dt
+        b = (length_mm - t0) / dt
+        if a > b:
+            a, b = b, a
+        s_lo = max(s_lo, a)
+        s_hi = min(s_hi, b)
+        if s_lo > s_hi + 1.0e-12:
+            return False
+        if s_lo > s_hi:
+            s_lo = s_hi = 0.5 * (s_lo + s_hi)
+    p0 = q0 - t0 * u
+    dp = dq - dt * u
+    qa = float(dp @ dp)
+    qb = float(p0 @ dp)
+    s_min = s_lo if qa <= 1.0e-24 else min(max(-qb / qa, s_lo), s_hi)
+    v_min = p0 + s_min * dp
+    return float(v_min @ v_min) <= (radius_mm + _CONTACT_TOL_MM) ** 2
+
+
+def cylinder_to_segment_distance_mm(
+    p0_lps: Sequence[float],
+    axis_lps: Sequence[float],
+    length_mm: float,
+    radius_mm: float,
+    seg_a_lps: Sequence[float],
+    seg_b_lps: Sequence[float],
+    safety_radius_mm: float = 0.0,
+) -> float:
+    """Exact distance from a closed finite cylinder to a 3D segment (minus safety radius)."""
+    p0 = np.asarray(_coerce_vec3(p0_lps, "p0_lps"), dtype=np.float64)
+    u = np.asarray(_safe_unit_vec3(_coerce_vec3(axis_lps, "axis_lps"), "axis_lps"), dtype=np.float64)
+    length = _coerce_float(length_mm, "length_mm", positive=True, max_abs=_MAX_LENGTH_MM)
+    radius = _coerce_float(radius_mm, "radius_mm", positive=True, max_abs=_MAX_LENGTH_MM)
+    sa = np.asarray(_coerce_vec3(seg_a_lps, "seg_a_lps"), dtype=np.float64)
+    sb = np.asarray(_coerce_vec3(seg_b_lps, "seg_b_lps"), dtype=np.float64)
+    srad = _coerce_float(safety_radius_mm, "safety_radius_mm", non_negative=True, max_abs=_MAX_LENGTH_MM)
+    return _cyl_seg_dist_fast(p0, u, length, radius, sa, sb, srad)
+
+
+def _cyl_seg_dist_fast(
+    p0: np.ndarray,
+    u: np.ndarray,
+    length: float,
+    radius: float,
+    seg_a: np.ndarray,
+    seg_b: np.ndarray,
+    safety_radius: float,
+) -> float:
+    qa = seg_a - p0
+    qb = seg_b - p0
+    if _segment_hits_cylinder_local(qa, qb, u, length, radius):
+        return 0.0
+    edge = qb - qa
+    if float(edge @ edge) <= 1.0e-24:
+        sd = _cylinder_signed_distance_local(qa, u, length, radius) - safety_radius
+        return 0.0 if sd <= _CONTACT_TOL_MM else _clean_zero(sd)
+
+    def _fn(s: float) -> float:
+        return _cylinder_signed_distance_local(qa + s * edge, u, length, radius)
+
+    dist = _brent_minimize_1d(_fn, 0.0, 1.0, tol=1.0e-14) - safety_radius
+    return 0.0 if dist <= _CONTACT_TOL_MM else _clean_zero(max(0.0, dist))
+
+
+# =============================================================================
+# Public Frozen Dataclasses (Zero Clinical Approval, JSON-Serializable)
+# =============================================================================
+
+
+@dataclass(frozen=True)
+class ImplantSolidSpec:
+    """Planned dental implant solid in ``CBCT_LPS`` (mm).
+
+    ``axis_lps`` follows ``ivn.guide`` convention: unit vector pointing platform -> apex.
+    """
+
+    site_id: str
+    platform_lps: Vec3
+    axis_lps: Vec3
+    diameter_mm: float
+    length_mm: float
+
+    def __post_init__(self) -> None:
+        sid = _guard_id(self.site_id, "site_id")
+        plat = _coerce_vec3(self.platform_lps, "platform_lps")
+        axis = _safe_unit_vec3(_coerce_vec3(self.axis_lps, "axis_lps"), "axis_lps")
+        diam = _coerce_float(self.diameter_mm, "diameter_mm", positive=True, max_abs=50.0)
+        length = _coerce_float(self.length_mm, "length_mm", positive=True, max_abs=100.0)
+        object.__setattr__(self, "site_id", sid)
+        object.__setattr__(self, "platform_lps", plat)
+        object.__setattr__(self, "axis_lps", axis)
+        object.__setattr__(self, "diameter_mm", diam)
+        object.__setattr__(self, "length_mm", length)
+
+    @property
+    def radius_mm(self) -> float:
+        return self.diameter_mm / 2.0
+
+    @property
+    def apex_lps(self) -> Vec3:
+        return (
+            _clean_zero(self.platform_lps[0] + self.length_mm * self.axis_lps[0]),
+            _clean_zero(self.platform_lps[1] + self.length_mm * self.axis_lps[1]),
+            _clean_zero(self.platform_lps[2] + self.length_mm * self.axis_lps[2]),
+        )
+
+    def to_implant_obstacle_spec(self) -> PlannedImplantObstacleSpec:
+        return PlannedImplantObstacleSpec(
+            site_id=self.site_id,
+            coronal_center_lps=self.platform_lps,
+            apical_center_lps=self.apex_lps,
+            coronal_radius_mm=self.radius_mm,
+            apical_radius_mm=self.radius_mm,
+        )
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "site_id": self.site_id,
+            "platform_lps": list(self.platform_lps),
+            "axis_lps": list(self.axis_lps),
+            "apex_lps": list(self.apex_lps),
+            "diameter_mm": self.diameter_mm,
+            "length_mm": self.length_mm,
+        }
+
+
+@dataclass(frozen=True)
+class PlannedFixationPin:
+    """Single buccal fixation anchor-pin trajectory proposed in ``CBCT_LPS`` (mm)."""
+
+    pin_id: str
+    station_label: str
+    station_u: float
+    apical_offset_mm: float
+    bone_entry_lps: Vec3
+    entry_point_lps: Vec3
+    tip_point_lps: Vec3
+    axis_entry_to_tip_lps: Vec3
+    pin_diameter_mm: float
+    pin_length_mm: float
+    sleeve_to_bone_offset_mm: float
+    drill_tip_overextend_mm: float
+    min_implant_clearance_mm: Optional[float]
+    min_hazard_clearance_mm: Optional[float]
+
+    def to_fixation_pin_qc_spec(self) -> FixationPinQCSpec:
+        return FixationPinQCSpec(
+            pin_id=self.pin_id,
+            entry_point_lps=self.entry_point_lps,
+            axis_entry_to_tip_lps=self.axis_entry_to_tip_lps,
+            pin_radius_mm=self.pin_diameter_mm / 2.0,
+            sleeve_to_bone_offset_mm=self.sleeve_to_bone_offset_mm,
+            drilling_depth_mm=self.pin_length_mm,
+            drill_tip_overextend_mm=self.drill_tip_overextend_mm,
+        )
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "pin_id": self.pin_id,
+            "station_label": self.station_label,
+            "station_u": self.station_u,
+            "apical_offset_mm": self.apical_offset_mm,
+            "bone_entry_lps": list(self.bone_entry_lps),
+            "entry_point_lps": list(self.entry_point_lps),
+            "tip_point_lps": list(self.tip_point_lps),
+            "axis_entry_to_tip_lps": list(self.axis_entry_to_tip_lps),
+            "pin_diameter_mm": self.pin_diameter_mm,
+            "pin_length_mm": self.pin_length_mm,
+            "sleeve_to_bone_offset_mm": self.sleeve_to_bone_offset_mm,
+            "drill_tip_overextend_mm": self.drill_tip_overextend_mm,
+            "min_implant_clearance_mm": self.min_implant_clearance_mm,
+            "min_hazard_clearance_mm": self.min_hazard_clearance_mm,
+        }
+
+
+@dataclass(frozen=True)
+class FixationPinPlanResult:
+    """Result of automatic bilateral buccal fixation anchor-pin placement planning."""
+
+    case_id: str
+    status: str  # "FEASIBLE" | "INFEASIBLE"
+    feasible: bool
+    requested_pin_count: int
+    n_pins: int
+    pins: Tuple[PlannedFixationPin, ...]
+    min_implant_clearance_mm: Optional[float]
+    min_hazard_clearance_mm: Optional[float]
+    min_inter_pin_clearance_mm: Optional[float]
+    tripod_span_mm: Optional[float]
+    tripod_area_mm2: Optional[float]
+    required_implant_clearance_mm: float
+    required_hazard_clearance_mm: float
+    required_inter_pin_clearance_mm: float
+    n_candidates_evaluated: int
+    n_candidates_feasible: int
+    failure_reasons: Tuple[str, ...]
+    warnings: Tuple[str, ...]
+    frame: str = "CBCT_LPS"
+    units: str = "mm"
+    evidence_tier: str = "ESTIMATED"
+    review_mode: str = "draft_ai"
+    draft_ai: bool = True
+    clinician_approval_required: bool = True
+    requires_doctor_confirmation: bool = True
+    not_for_clinical_use: bool = True
+    phi_free: bool = True
+
+    def to_dict(self) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {
+            "case_id": self.case_id,
+            "status": self.status,
+            "feasible": self.feasible,
+            "requested_pin_count": self.requested_pin_count,
+            "n_pins": self.n_pins,
+            "pins": [p.to_dict() for p in self.pins],
+            "min_implant_clearance_mm": self.min_implant_clearance_mm,
+            "min_hazard_clearance_mm": self.min_hazard_clearance_mm,
+            "min_inter_pin_clearance_mm": self.min_inter_pin_clearance_mm,
+            "tripod_span_mm": self.tripod_span_mm,
+            "tripod_area_mm2": self.tripod_area_mm2,
+            "required_implant_clearance_mm": self.required_implant_clearance_mm,
+            "required_hazard_clearance_mm": self.required_hazard_clearance_mm,
+            "required_inter_pin_clearance_mm": self.required_inter_pin_clearance_mm,
+            "n_candidates_evaluated": self.n_candidates_evaluated,
+            "n_candidates_feasible": self.n_candidates_feasible,
+            "failure_reasons": list(self.failure_reasons),
+            "warnings": list(self.warnings),
+            "frame": self.frame,
+            "units": self.units,
+            "evidence_tier": self.evidence_tier,
+            "review_mode": self.review_mode,
+            "draft_ai": self.draft_ai,
+            "clinician_approval_required": self.clinician_approval_required,
+            "requires_doctor_confirmation": self.requires_doctor_confirmation,
+            "not_for_clinical_use": self.not_for_clinical_use,
+            "phi_free": self.phi_free,
+        }
+        return _json_clean_payload(payload, "fixation_pin_plan")
+
+
+@dataclass(frozen=True)
+class PinSleeveSpec:
+    """Fixation pin sleeve geometry mounted on Tier 1 base foundation."""
+
+    sleeve_id: str
+    pin_id: str
+    entry_lps: Vec3
+    bone_face_lps: Vec3
+    axis_entry_to_tip_lps: Vec3
+    inner_diameter_mm: float
+    outer_diameter_mm: float
+    height_mm: float
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "sleeve_id": self.sleeve_id,
+            "pin_id": self.pin_id,
+            "entry_lps": list(self.entry_lps),
+            "bone_face_lps": list(self.bone_face_lps),
+            "axis_entry_to_tip_lps": list(self.axis_entry_to_tip_lps),
+            "inner_diameter_mm": self.inner_diameter_mm,
+            "outer_diameter_mm": self.outer_diameter_mm,
+            "height_mm": self.height_mm,
+        }
+
+
+@dataclass(frozen=True)
+class InterlockSocketSpec:
+    """Precision keyed interlock socket on Tier 1 base foundation."""
+
+    socket_id: str
+    station_u: float
+    coupling_kind: str
+    socket_center_lps: Vec3  # Center on Tier 1 mating datum plane
+    socket_base_lps: Vec3  # Bottom of socket bore along -seating_axis
+    axis_lps: Vec3  # Common seating axis (pointing coronally)
+    socket_inner_diameter_mm: float
+    socket_outer_diameter_mm: float
+    lug_diameter_mm: float
+    radial_clearance_mm: float
+    socket_depth_mm: float
+    is_index_key: bool
+    polarity_tag: str
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "socket_id": self.socket_id,
+            "station_u": self.station_u,
+            "coupling_kind": self.coupling_kind,
+            "socket_center_lps": list(self.socket_center_lps),
+            "socket_base_lps": list(self.socket_base_lps),
+            "axis_lps": list(self.axis_lps),
+            "socket_inner_diameter_mm": self.socket_inner_diameter_mm,
+            "socket_outer_diameter_mm": self.socket_outer_diameter_mm,
+            "lug_diameter_mm": self.lug_diameter_mm,
+            "radial_clearance_mm": self.radial_clearance_mm,
+            "socket_depth_mm": self.socket_depth_mm,
+            "is_index_key": self.is_index_key,
+            "polarity_tag": self.polarity_tag,
+        }
+
+
+@dataclass(frozen=True)
+class InterlockLugSpec:
+    """Mating keyed interlock lug on Tiers 2, 3, or 4 engaging a Tier 1 socket."""
+
+    lug_id: str
+    socket_id: str
+    tier_index: int
+    coupling_kind: str
+    lug_center_lps: Vec3  # Center on mating datum plane
+    lug_base_lps: Vec3  # Apical insertion tip inside socket
+    lug_top_lps: Vec3  # Top of structural lug boss on upper tier
+    axis_lps: Vec3
+    lug_diameter_mm: float
+    radial_clearance_mm: float
+    insertion_depth_mm: float
+    boss_height_mm: float
+    is_index_key: bool
+    polarity_tag: str
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "lug_id": self.lug_id,
+            "socket_id": self.socket_id,
+            "tier_index": self.tier_index,
+            "coupling_kind": self.coupling_kind,
+            "lug_center_lps": list(self.lug_center_lps),
+            "lug_base_lps": list(self.lug_base_lps),
+            "lug_top_lps": list(self.lug_top_lps),
+            "axis_lps": list(self.axis_lps),
+            "lug_diameter_mm": self.lug_diameter_mm,
+            "radial_clearance_mm": self.radial_clearance_mm,
+            "insertion_depth_mm": self.insertion_depth_mm,
+            "boss_height_mm": self.boss_height_mm,
+            "is_index_key": self.is_index_key,
+            "polarity_tag": self.polarity_tag,
+        }
+
+
+@dataclass(frozen=True)
+class AntiRotationKeyProof:
+    """SE(3)-invariant proof that keyed interlock lugs cannot seat rotated or mirrored."""
+
+    n_interlocks: int
+    has_size_index_key: bool
+    key_socket_id: Optional[str]
+    key_diameter_delta_mm: float
+    tolerance_mm: float
+    rotation_180_min_max_mismatch_mm: float
+    rotation_180_size_key_mismatch_mm: Optional[float]  # None when size key makes all matches impossible
+    rotation_180_blocked: bool
+    geometry_blocks_180: bool
+    size_key_blocks_180: bool
+    blocked_rotation_angles_deg: Tuple[float, ...]
+    unblocked_rotation_angles_deg: Tuple[float, ...]
+    mirror_min_max_mismatch_mm: float
+    mirror_reflection_blocked: bool
+    anti_rotation_verified: bool
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "n_interlocks": self.n_interlocks,
+            "has_size_index_key": self.has_size_index_key,
+            "key_socket_id": self.key_socket_id,
+            "key_diameter_delta_mm": self.key_diameter_delta_mm,
+            "tolerance_mm": self.tolerance_mm,
+            "rotation_180_min_max_mismatch_mm": self.rotation_180_min_max_mismatch_mm,
+            "rotation_180_size_key_mismatch_mm": self.rotation_180_size_key_mismatch_mm,
+            "rotation_180_blocked": self.rotation_180_blocked,
+            "geometry_blocks_180": self.geometry_blocks_180,
+            "size_key_blocks_180": self.size_key_blocks_180,
+            "blocked_rotation_angles_deg": list(self.blocked_rotation_angles_deg),
+            "unblocked_rotation_angles_deg": list(self.unblocked_rotation_angles_deg),
+            "mirror_min_max_mismatch_mm": self.mirror_min_max_mismatch_mm,
+            "mirror_reflection_blocked": self.mirror_reflection_blocked,
+            "anti_rotation_verified": self.anti_rotation_verified,
+        }
+
+
+@dataclass(frozen=True)
+class BaseFoundationTierSpec:
+    """Tier 1: Pin-retained bone/mucosa foundation base with pin sleeves and interlock sockets."""
+
+    tier_id: str
+    tier_index: int
+    support_mode: str
+    seating_axis_lps: Vec3
+    foundation_height_mm: float
+    base_bottom_origin_lps: Vec3
+    mating_datum_origin_lps: Vec3
+    wall_thickness_mm: float
+    fixation_pins: Tuple[PlannedFixationPin, ...]
+    pin_sleeves: Tuple[PinSleeveSpec, ...]
+    interlock_sockets: Tuple[InterlockSocketSpec, ...]
+    arch_band_inner_lps: Tuple[Vec3, ...]
+    arch_band_outer_lps: Tuple[Vec3, ...]
+    min_socket_to_pin_sleeve_clearance_mm: float
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "tier_id": self.tier_id,
+            "tier_index": self.tier_index,
+            "support_mode": self.support_mode,
+            "seating_axis_lps": list(self.seating_axis_lps),
+            "foundation_height_mm": self.foundation_height_mm,
+            "base_bottom_origin_lps": list(self.base_bottom_origin_lps),
+            "mating_datum_origin_lps": list(self.mating_datum_origin_lps),
+            "wall_thickness_mm": self.wall_thickness_mm,
+            "fixation_pins": [p.to_dict() for p in self.fixation_pins],
+            "pin_sleeves": [s.to_dict() for s in self.pin_sleeves],
+            "interlock_sockets": [k.to_dict() for k in self.interlock_sockets],
+            "arch_band_inner_lps": [list(p) for p in self.arch_band_inner_lps],
+            "arch_band_outer_lps": [list(p) for p in self.arch_band_outer_lps],
+            "min_socket_to_pin_sleeve_clearance_mm": self.min_socket_to_pin_sleeve_clearance_mm,
+        }
+
+
+@dataclass(frozen=True)
+class BoneReductionTierSpec:
+    """Tier 2 (optional): Osteotomy guide defining the horizontal bone-reduction cut window."""
+
+    tier_id: str
+    tier_index: int
+    enabled: bool
+    seating_axis_lps: Vec3
+    mating_lugs: Tuple[InterlockLugSpec, ...]
+    reduction_plane_origin_lps: Vec3
+    occlusal_normal_lps: Vec3
+    reduction_plane_z_mm: float
+    cut_window_height_mm: float
+    cut_window_offset_from_datum_mm: float
+    cut_window_inner_lps: Tuple[Vec3, ...]
+    cut_window_outer_lps: Tuple[Vec3, ...]
+    tier_height_mm: float
+    stack_top_offset_mm: float
+    per_platform_reduction_clearance_mm: Tuple[float, ...]
+    min_platform_reduction_clearance_mm: float
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "tier_id": self.tier_id,
+            "tier_index": self.tier_index,
+            "enabled": self.enabled,
+            "seating_axis_lps": list(self.seating_axis_lps),
+            "mating_lugs": [lg.to_dict() for lg in self.mating_lugs],
+            "reduction_plane_origin_lps": list(self.reduction_plane_origin_lps),
+            "occlusal_normal_lps": list(self.occlusal_normal_lps),
+            "reduction_plane_z_mm": self.reduction_plane_z_mm,
+            "cut_window_height_mm": self.cut_window_height_mm,
+            "cut_window_offset_from_datum_mm": self.cut_window_offset_from_datum_mm,
+            "cut_window_inner_lps": [list(p) for p in self.cut_window_inner_lps],
+            "cut_window_outer_lps": [list(p) for p in self.cut_window_outer_lps],
+            "tier_height_mm": self.tier_height_mm,
+            "stack_top_offset_mm": self.stack_top_offset_mm,
+            "per_platform_reduction_clearance_mm": list(self.per_platform_reduction_clearance_mm),
+            "min_platform_reduction_clearance_mm": self.min_platform_reduction_clearance_mm,
+        }
+
+
+@dataclass(frozen=True)
+class ImplantGuideSleeveSpec:
+    """Single planned implant guide sleeve aligned with ``ivn.guide`` conventions."""
+
+    site_id: str
+    platform_lps: Vec3
+    axis_lps: Vec3  # platform -> apex
+    bottom_center_lps: Vec3
+    center_lps: Vec3
+    top_center_lps: Vec3
+    reference_point_lps: Vec3
+    inner_diameter_mm: float
+    outer_diameter_mm: float
+    height_mm: float
+    offset_mm: float
+    lip_diameter_mm: Optional[float]
+    lip_height_mm: float
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "site_id": self.site_id,
+            "platform_lps": list(self.platform_lps),
+            "axis_lps": list(self.axis_lps),
+            "bottom_center_lps": list(self.bottom_center_lps),
+            "center_lps": list(self.center_lps),
+            "top_center_lps": list(self.top_center_lps),
+            "reference_point_lps": list(self.reference_point_lps),
+            "inner_diameter_mm": self.inner_diameter_mm,
+            "outer_diameter_mm": self.outer_diameter_mm,
+            "height_mm": self.height_mm,
+            "offset_mm": self.offset_mm,
+            "lip_diameter_mm": self.lip_diameter_mm,
+            "lip_height_mm": self.lip_height_mm,
+        }
+
+
+@dataclass(frozen=True)
+class ImplantDrillingTierSpec:
+    """Tier 3: Implant drilling guide carrying all planned implant sleeves and mating lugs."""
+
+    tier_id: str
+    tier_index: int
+    seating_axis_lps: Vec3
+    mating_lugs: Tuple[InterlockLugSpec, ...]
+    implant_sleeves: Tuple[ImplantGuideSleeveSpec, ...]
+    sleeve_centers_lps: Tuple[Vec3, ...]
+    sleeve_axes_lps: Tuple[Vec3, ...]
+    sleeve_outer_diameters_mm: Tuple[float, ...]
+    sleeve_inner_diameters_mm: Tuple[float, ...]
+    sleeve_heights_mm: Tuple[float, ...]
+    min_sleeve_to_lug_clearance_mm: float
+    min_sleeve_to_pin_sleeve_clearance_mm: float
+    min_sleeve_to_sleeve_clearance_mm: Optional[float]
+    tier_height_mm: float
+    stack_top_offset_mm: float
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "tier_id": self.tier_id,
+            "tier_index": self.tier_index,
+            "seating_axis_lps": list(self.seating_axis_lps),
+            "mating_lugs": [lg.to_dict() for lg in self.mating_lugs],
+            "implant_sleeves": [s.to_dict() for s in self.implant_sleeves],
+            "sleeve_centers_lps": [list(p) for p in self.sleeve_centers_lps],
+            "sleeve_axes_lps": [list(a) for a in self.sleeve_axes_lps],
+            "sleeve_outer_diameters_mm": list(self.sleeve_outer_diameters_mm),
+            "sleeve_inner_diameters_mm": list(self.sleeve_inner_diameters_mm),
+            "sleeve_heights_mm": list(self.sleeve_heights_mm),
+            "min_sleeve_to_lug_clearance_mm": self.min_sleeve_to_lug_clearance_mm,
+            "min_sleeve_to_pin_sleeve_clearance_mm": self.min_sleeve_to_pin_sleeve_clearance_mm,
+            "min_sleeve_to_sleeve_clearance_mm": self.min_sleeve_to_sleeve_clearance_mm,
+            "tier_height_mm": self.tier_height_mm,
+            "stack_top_offset_mm": self.stack_top_offset_mm,
+        }
+
+
+@dataclass(frozen=True)
+class PickupPortSpec:
+    """Prosthetic conversion pickup port opening aligned coronally above an implant platform."""
+
+    port_id: str
+    site_id: str
+    port_center_lps: Vec3
+    axis_lps: Vec3  # Coronal emergence direction (-implant_axis)
+    port_diameter_mm: float
+    port_height_mm: float
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "port_id": self.port_id,
+            "site_id": self.site_id,
+            "port_center_lps": list(self.port_center_lps),
+            "axis_lps": list(self.axis_lps),
+            "port_diameter_mm": self.port_diameter_mm,
+            "port_height_mm": self.port_height_mm,
+        }
+
+
+@dataclass(frozen=True)
+class OcclusalStopPinSpec:
+    """Vertical occlusal stop pin seating immediate interim prosthesis at exact VDO."""
+
+    stop_id: str
+    station_u: float
+    base_lps: Vec3
+    tip_lps: Vec3
+    axis_lps: Vec3
+    diameter_mm: float
+    height_mm: float
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "stop_id": self.stop_id,
+            "station_u": self.station_u,
+            "base_lps": list(self.base_lps),
+            "tip_lps": list(self.tip_lps),
+            "axis_lps": list(self.axis_lps),
+            "diameter_mm": self.diameter_mm,
+            "height_mm": self.height_mm,
+        }
+
+
+@dataclass(frozen=True)
+class ProstheticPickupTierSpec:
+    """Tier 4 (optional): Immediate interim prosthesis pickup tier with vertical occlusal stop pins."""
+
+    tier_id: str
+    tier_index: int
+    enabled: bool
+    seating_axis_lps: Vec3
+    mating_lugs: Tuple[InterlockLugSpec, ...]
+    pickup_ports: Tuple[PickupPortSpec, ...]
+    occlusal_stop_pins: Tuple[OcclusalStopPinSpec, ...]
+    tier_height_mm: float
+    stack_top_offset_mm: float
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "tier_id": self.tier_id,
+            "tier_index": self.tier_index,
+            "enabled": self.enabled,
+            "seating_axis_lps": list(self.seating_axis_lps),
+            "mating_lugs": [lg.to_dict() for lg in self.mating_lugs],
+            "pickup_ports": [p.to_dict() for p in self.pickup_ports],
+            "occlusal_stop_pins": [s.to_dict() for s in self.occlusal_stop_pins],
+            "tier_height_mm": self.tier_height_mm,
+            "stack_top_offset_mm": self.stack_top_offset_mm,
+        }
+
+
+@dataclass(frozen=True)
+class StackableGuideDesignConfig:
+    """Transparent configurable design parameters for full-arch stackable guide CAD.
+
+    Defaults for guide wall and common sleeve dimensions mirror
+    ``config/presets/guide_bsr_observed.json`` (``preset_source="bsr_observed"``) and always
+    require clinician confirmation before any clinical approval.
+    """
+
+    preset_source: str = "bsr_observed"
+    support_mode: str = "bone_supported"
+    coupling_kind: str = "magnet_socket"
+    # Fixation pins
+    pin_diameter_mm: float = 2.0
+    pin_length_mm: float = 10.0
+    buccal_surface_offset_mm: float = 0.0
+    pin_sleeve_to_bone_offset_mm: float = 2.0
+    pin_sleeve_wall_mm: float = 1.0
+    pin_sleeve_clearance_mm: float = 0.10
+    pin_drill_tip_overextend_mm: float = 0.0
+    min_pin_implant_clearance_mm: float = 2.0
+    min_pin_hazard_clearance_mm: float = 2.0
+    min_inter_pin_clearance_mm: float = 3.0
+    candidate_apical_offsets_mm: Tuple[float, ...] = (0.0,)
+    # Tier 1 base & interlocks
+    base_wall_thickness_mm: float = 3.0
+    base_flange_margin_mm: float = 1.5
+    interlock_count: int = 3
+    interlock_lug_diameter_mm: float = 4.0
+    interlock_key_diameter_delta_mm: float = 1.0
+    interlock_clearance_mm: float = 0.10
+    min_interlock_clearance_mm: float = 0.05
+    max_interlock_clearance_mm: float = 0.15
+    interlock_socket_depth_mm: float = 5.0
+    interlock_socket_wall_mm: float = 1.5
+    interlock_lug_boss_height_mm: float = 4.0
+    interlock_buccal_offset_mm: float = 8.5
+    interlock_max_buccal_offset_mm: float = 20.0
+    interlock_buccal_step_mm: float = 0.5
+    # Inter-tier alignment QC limits
+    max_anchor_position_mismatch_mm: float = 0.15
+    max_anchor_axis_divergence_deg: float = 1.0
+    min_anchor_tripod_span_mm: float = 15.0
+    min_anchor_tripod_area_mm2: float = 25.0
+    max_seating_gap_mm: float = 0.20
+    # Tier 2 bone reduction
+    reduction_cut_window_height_mm: float = 2.5
+    reduction_cut_window_margin_mm: float = 4.0
+    min_reduction_plane_clearance_mm: float = 0.0
+    target_restorative_space_mm: float = 15.0
+    # Tier 3 implant sleeves (guide_bsr_observed defaults: id=4.95, od=6.95, h=4.0, offset=9.0)
+    sleeve_inner_diameter_mm: float = 4.95
+    sleeve_outer_diameter_mm: float = 6.95
+    sleeve_height_mm: float = 4.0
+    sleeve_offset_mm: float = 9.0
+    sleeve_lip_diameter_mm: Optional[float] = None
+    sleeve_lip_height_mm: float = 0.0
+    min_sleeve_to_lug_clearance_mm: float = 2.0
+    min_sleeve_to_pin_sleeve_clearance_mm: float = 1.0
+    # Tier 4 prosthetic pickup
+    pickup_port_diameter_mm: float = 6.0
+    pickup_port_height_mm: float = 8.0
+    pickup_port_offset_mm: float = 2.0
+    occlusal_stop_count: int = 3
+    occlusal_stop_diameter_mm: float = 3.0
+    occlusal_stop_height_mm: float = 10.0
+    # Overall intraoperative stack-height budget
+    max_total_stack_height_mm: float = 40.0
+
+    def __post_init__(self) -> None:
+        _guard_id(self.preset_source, "preset_source")
+        if type(self.support_mode) is not str or self.support_mode not in ALLOWED_SUPPORT_MODES:
+            raise StackableGuideCADError("support_mode: INVALID_SUPPORT_MODE") from None
+        if type(self.coupling_kind) is not str or self.coupling_kind not in ALLOWED_COUPLING_KIND_SET:
+            raise StackableGuideCADError("coupling_kind: INVALID_COUPLING_KIND") from None
+        for name in (
+            "pin_diameter_mm",
+            "pin_length_mm",
+            "pin_sleeve_wall_mm",
+            "pin_sleeve_clearance_mm",
+            "base_wall_thickness_mm",
+            "base_flange_margin_mm",
+            "interlock_lug_diameter_mm",
+            "interlock_key_diameter_delta_mm",
+            "interlock_clearance_mm",
+            "min_interlock_clearance_mm",
+            "max_interlock_clearance_mm",
+            "interlock_socket_depth_mm",
+            "interlock_socket_wall_mm",
+            "interlock_lug_boss_height_mm",
+            "interlock_buccal_offset_mm",
+            "interlock_max_buccal_offset_mm",
+            "interlock_buccal_step_mm",
+            "min_anchor_tripod_span_mm",
+            "min_anchor_tripod_area_mm2",
+            "reduction_cut_window_height_mm",
+            "reduction_cut_window_margin_mm",
+            "target_restorative_space_mm",
+            "sleeve_inner_diameter_mm",
+            "sleeve_outer_diameter_mm",
+            "sleeve_height_mm",
+            "pickup_port_diameter_mm",
+            "pickup_port_height_mm",
+            "occlusal_stop_diameter_mm",
+            "occlusal_stop_height_mm",
+            "max_total_stack_height_mm",
+        ):
+            val = _coerce_float(getattr(self, name), name, positive=True, max_abs=500.0)
+            object.__setattr__(self, name, val)
+        for name in (
+            "buccal_surface_offset_mm",
+            "pin_sleeve_to_bone_offset_mm",
+            "pin_drill_tip_overextend_mm",
+            "min_pin_implant_clearance_mm",
+            "min_pin_hazard_clearance_mm",
+            "min_inter_pin_clearance_mm",
+            "max_anchor_position_mismatch_mm",
+            "max_seating_gap_mm",
+            "min_reduction_plane_clearance_mm",
+            "sleeve_offset_mm",
+            "sleeve_lip_height_mm",
+            "min_sleeve_to_lug_clearance_mm",
+            "min_sleeve_to_pin_sleeve_clearance_mm",
+            "pickup_port_offset_mm",
+        ):
+            val = _coerce_float(getattr(self, name), name, non_negative=True, max_abs=500.0)
+            object.__setattr__(self, name, val)
+        div_deg = _coerce_float(self.max_anchor_axis_divergence_deg, "max_anchor_axis_divergence_deg", non_negative=True, max_abs=180.0)
+        object.__setattr__(self, "max_anchor_axis_divergence_deg", div_deg)
+        object.__setattr__(self, "interlock_count", _coerce_int(self.interlock_count, "interlock_count", min_val=3, max_val=8))
+        object.__setattr__(self, "occlusal_stop_count", _coerce_int(self.occlusal_stop_count, "occlusal_stop_count", min_val=3, max_val=8))
+        if self.min_interlock_clearance_mm > self.max_interlock_clearance_mm:
+            raise StackableGuideCADError("interlock_clearance_bounds: MIN_EXCEEDS_MAX") from None
+        if self.interlock_max_buccal_offset_mm < self.interlock_buccal_offset_mm:
+            raise StackableGuideCADError("interlock_buccal_offset: MAX_LT_MIN") from None
+        if self.sleeve_outer_diameter_mm <= self.sleeve_inner_diameter_mm:
+            raise StackableGuideCADError("sleeve_outer_diameter_mm: MUST_EXCEED_INNER") from None
+        if self.sleeve_lip_diameter_mm is not None:
+            lip_d = _coerce_float(self.sleeve_lip_diameter_mm, "sleeve_lip_diameter_mm", positive=True, max_abs=100.0)
+            if lip_d <= self.sleeve_outer_diameter_mm:
+                raise StackableGuideCADError("sleeve_lip_diameter_mm: MUST_EXCEED_OUTER") from None
+            if self.sleeve_lip_height_mm <= 0.0:
+                raise StackableGuideCADError("sleeve_lip_height_mm: MUST_BE_POSITIVE_WITH_LIP") from None
+            object.__setattr__(self, "sleeve_lip_diameter_mm", lip_d)
+        elif self.sleeve_lip_height_mm != 0.0:
+            raise StackableGuideCADError("sleeve_lip_height_mm: MUST_BE_ZERO_WITHOUT_LIP") from None
+        if type(self.candidate_apical_offsets_mm) not in (tuple, list) or len(self.candidate_apical_offsets_mm) == 0:
+            raise StackableGuideCADError("candidate_apical_offsets_mm: EMPTY_OR_INVALID") from None
+        offsets = tuple(
+            _coerce_float(x, f"candidate_apical_offsets_mm[{i}]", max_abs=50.0)
+            for i, x in enumerate(self.candidate_apical_offsets_mm)
+        )
+        object.__setattr__(self, "candidate_apical_offsets_mm", offsets)
+
+
+@dataclass(frozen=True)
+class StackableGuideAssembly:
+    """Complete 4-tier full-arch stackable surgical guide assembly & cross-contract QC summary."""
+
+    assembly_id: str
+    status: str  # "PASS" | "FAIL"
+    passed: bool
+    preset_source: str
+    seating_axis_lps: Vec3
+    occlusal_normal_lps: Vec3
+    interlock_seating_clearance_mm: float
+    interlock_clearance_in_spec: bool
+    anti_rotation_proof: Optional[AntiRotationKeyProof]
+    base_foundation_tier: Optional[BaseFoundationTierSpec]
+    bone_reduction_tier: Optional[BoneReductionTierSpec]
+    implant_drilling_tier: Optional[ImplantDrillingTierSpec]
+    prosthetic_pickup_tier: Optional[ProstheticPickupTierSpec]
+    phase_stack_heights_mm: Dict[str, float]
+    total_stack_height_mm: float
+    max_total_stack_height_mm: float
+    stackable_guide_qc_status: Optional[str]
+    stackable_guide_qc_passed: Optional[bool]
+    stackable_guide_qc_reasons: Tuple[str, ...]
+    stackable_guide_qc_summary: Optional[Dict[str, Any]]
+    fixation_pin_qc_status: str  # "PASS" | "FAIL" | "NOT_RUN_NO_BONE_MESH"
+    fixation_pin_qc_passed: Optional[bool]
+    fixation_pin_qc_reasons: Tuple[str, ...]
+    fixation_pin_qc_summary: Optional[Dict[str, Any]]
+    pin_plan: FixationPinPlanResult
+    reduction_plane_source: str
+    failure_reasons: Tuple[str, ...]
+    warnings: Tuple[str, ...]
+    frame: str = "CBCT_LPS"
+    units: str = "mm"
+    evidence_tier: str = "ESTIMATED"
+    review_mode: str = "draft_ai"
+    draft_ai: bool = True
+    clinician_approval_required: bool = True
+    requires_doctor_confirmation: bool = True
+    not_for_clinical_use: bool = True
+    phi_free: bool = True
+
+    def to_dict(self) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {
+            "assembly_id": self.assembly_id,
+            "status": self.status,
+            "passed": self.passed,
+            "preset_source": self.preset_source,
+            "seating_axis_lps": list(self.seating_axis_lps),
+            "occlusal_normal_lps": list(self.occlusal_normal_lps),
+            "interlock_seating_clearance_mm": self.interlock_seating_clearance_mm,
+            "interlock_clearance_in_spec": self.interlock_clearance_in_spec,
+            "anti_rotation_proof": (
+                None if self.anti_rotation_proof is None else self.anti_rotation_proof.to_dict()
+            ),
+            "base_foundation_tier": (
+                None if self.base_foundation_tier is None else self.base_foundation_tier.to_dict()
+            ),
+            "bone_reduction_tier": (
+                None if self.bone_reduction_tier is None else self.bone_reduction_tier.to_dict()
+            ),
+            "implant_drilling_tier": (
+                None if self.implant_drilling_tier is None else self.implant_drilling_tier.to_dict()
+            ),
+            "prosthetic_pickup_tier": (
+                None if self.prosthetic_pickup_tier is None else self.prosthetic_pickup_tier.to_dict()
+            ),
+            "phase_stack_heights_mm": dict(self.phase_stack_heights_mm),
+            "total_stack_height_mm": self.total_stack_height_mm,
+            "max_total_stack_height_mm": self.max_total_stack_height_mm,
+            "stackable_guide_qc_status": self.stackable_guide_qc_status,
+            "stackable_guide_qc_passed": self.stackable_guide_qc_passed,
+            "stackable_guide_qc_reasons": list(self.stackable_guide_qc_reasons),
+            "stackable_guide_qc_summary": self.stackable_guide_qc_summary,
+            "fixation_pin_qc_status": self.fixation_pin_qc_status,
+            "fixation_pin_qc_passed": self.fixation_pin_qc_passed,
+            "fixation_pin_qc_reasons": list(self.fixation_pin_qc_reasons),
+            "fixation_pin_qc_summary": self.fixation_pin_qc_summary,
+            "pin_plan": self.pin_plan.to_dict(),
+            "reduction_plane_source": self.reduction_plane_source,
+            "failure_reasons": list(self.failure_reasons),
+            "warnings": list(self.warnings),
+            "frame": self.frame,
+            "units": self.units,
+            "evidence_tier": self.evidence_tier,
+            "review_mode": self.review_mode,
+            "draft_ai": self.draft_ai,
+            "clinician_approval_required": self.clinician_approval_required,
+            "requires_doctor_confirmation": self.requires_doctor_confirmation,
+            "not_for_clinical_use": self.not_for_clinical_use,
+            "phi_free": self.phi_free,
+        }
+        return _json_clean_payload(payload, "stackable_guide_assembly")
+
+
+# =============================================================================
+# Arch Centerline Parameterization & Input Coercion Helpers (SE(3)-Invariant)
+# =============================================================================
+
+
+class _ArchCurve:
+    """Arc-length parameterized dental arch curve with orthogonalized buccal outward normals."""
+
+    def __init__(
+        self,
+        points: np.ndarray,
+        buccal_normals: np.ndarray,
+        occlusal_normal: Vec3,
+    ) -> None:
+        if points.shape != buccal_normals.shape or points.shape[0] < 3:
+            raise StackableGuideCADError("arch_centerline_lps: SHAPE_MISMATCH_OR_TOO_FEW_POINTS") from None
+        n = int(points.shape[0])
+        seg_vecs = np.diff(points, axis=0)
+        seg_lens = np.linalg.norm(seg_vecs, axis=1)
+        if not np.all(np.isfinite(seg_lens)) or np.any(seg_lens <= 1.0e-9):
+            raise StackableGuideCADError("arch_centerline_lps: DEGENERATE_SEGMENT") from None
+        arc_s = np.concatenate([[0.0], np.cumsum(seg_lens)])
+        total_len = float(arc_s[-1])
+        if not math.isfinite(total_len) or total_len <= 1.0e-6:
+            raise StackableGuideCADError("arch_centerline_lps: ZERO_ARC_LENGTH") from None
+
+        occ = np.asarray(occlusal_normal, dtype=np.float64)
+        buccal_unit = np.empty_like(buccal_normals)
+        for i in range(n):
+            raw_b = np.asarray(_safe_unit_vec3(buccal_normals[i], f"buccal_normals_lps[{i}]"), dtype=np.float64)
+            perp_b = raw_b - float(raw_b @ occ) * occ
+            if float(np.linalg.norm(perp_b)) <= 1.0e-6:
+                raise StackableGuideCADError(f"buccal_normals_lps[{i}]: COLLINEAR_WITH_OCCLUSAL_NORMAL") from None
+            buccal_unit[i] = np.asarray(
+                _safe_unit_vec3(tuple(perp_b), f"buccal_normals_lps[{i}]"),
+                dtype=np.float64,
+            )
+
+        self.points = points
+        self.buccal_unit = buccal_unit
+        self.occlusal = occ
+        self.arc_s = arc_s
+        self.arc_u = arc_s / total_len
+        self.total_length = total_len
+
+    def sample(self, u: float) -> Tuple[np.ndarray, np.ndarray]:
+        u_c = min(1.0, max(0.0, float(u)))
+        s = u_c * self.total_length
+        idx = int(np.searchsorted(self.arc_s, s, side="right")) - 1
+        idx = max(0, min(len(self.points) - 2, idx))
+        s0 = float(self.arc_s[idx])
+        s1 = float(self.arc_s[idx + 1])
+        alpha = 0.0 if s1 <= s0 else (s - s0) / (s1 - s0)
+        pt = (1.0 - alpha) * self.points[idx] + alpha * self.points[idx + 1]
+        b_mix = (1.0 - alpha) * self.buccal_unit[idx] + alpha * self.buccal_unit[idx + 1]
+        b_perp = b_mix - float(b_mix @ self.occlusal) * self.occlusal
+        if float(np.linalg.norm(b_perp)) <= 1.0e-6:
+            b_perp = self.buccal_unit[idx]
+        b_hat = np.asarray(_safe_unit_vec3(tuple(b_perp), "arch_buccal_interp"), dtype=np.float64)
+        return pt, b_hat
+
+    def project_point_to_u(self, point: np.ndarray) -> float:
+        """SE(3)-invariant closest-point projection onto the arch polyline returning normalized u."""
+        best_d2 = float("inf")
+        best_u = 0.5
+        for i in range(len(self.points) - 1):
+            a = self.points[i]
+            b = self.points[i + 1]
+            ab = b - a
+            den = float(ab @ ab)
+            t = 0.0 if den <= 0.0 else min(1.0, max(0.0, float((point - a) @ ab) / den))
+            proj = a + t * ab
+            diff = point - proj
+            d2 = float(diff @ diff)
+            if d2 < best_d2:
+                best_d2 = d2
+                s = float(self.arc_s[i]) + t * float(self.arc_s[i + 1] - self.arc_s[i])
+                best_u = s / self.total_length
+        return best_u
+
+    def centroid(self) -> np.ndarray:
+        c0 = np.mean(self.points, axis=0, dtype=np.float64)
+        return c0 + np.mean(self.points - c0, axis=0, dtype=np.float64)
+
+
+def _coerce_implants(planned_implants: object) -> Tuple[ImplantSolidSpec, ...]:
+    if isinstance(planned_implants, (str, bytes, bytearray, Mapping)) or not isinstance(planned_implants, AbcSequence):
+        raise StackableGuideCADError("planned_implants: INVALID_SEQUENCE") from None
+    if len(planned_implants) > _MAX_IMPLANTS:
+        raise StackableGuideCADError("planned_implants: EXCEEDS_MAX_COUNT") from None
+    specs: List[ImplantSolidSpec] = []
+    seen_ids: Set[str] = set()
+    for idx, item in enumerate(planned_implants):
+        if isinstance(item, ImplantSolidSpec):
+            spec = item
+        elif isinstance(item, Mapping):
+            has_p1 = "platform" in item
+            has_p2 = "platform_lps" in item
+            if has_p1 == has_p2:
+                raise StackableGuideCADError(f"planned_implants[{idx}]: NEED_EXACTLY_ONE_PLATFORM_KEY") from None
+            has_a1 = "axis" in item
+            has_a2 = "axis_lps" in item
+            if has_a1 == has_a2:
+                raise StackableGuideCADError(f"planned_implants[{idx}]: NEED_EXACTLY_ONE_AXIS_KEY") from None
+            has_d1 = "diameter" in item
+            has_d2 = "diameter_mm" in item
+            if has_d1 == has_d2:
+                raise StackableGuideCADError(f"planned_implants[{idx}]: NEED_EXACTLY_ONE_DIAMETER_KEY") from None
+            has_l1 = "length" in item
+            has_l2 = "length_mm" in item
+            if has_l1 == has_l2:
+                raise StackableGuideCADError(f"planned_implants[{idx}]: NEED_EXACTLY_ONE_LENGTH_KEY") from None
+            raw_id = item.get("site_id", item.get("id", f"IMP-{idx + 1}"))
+            spec = ImplantSolidSpec(
+                site_id=_guard_id(raw_id, f"planned_implants[{idx}].site_id"),
+                platform_lps=item["platform"] if has_p1 else item["platform_lps"],  # type: ignore[arg-type]
+                axis_lps=item["axis"] if has_a1 else item["axis_lps"],  # type: ignore[arg-type]
+                diameter_mm=item["diameter"] if has_d1 else item["diameter_mm"],  # type: ignore[arg-type]
+                length_mm=item["length"] if has_l1 else item["length_mm"],  # type: ignore[arg-type]
+            )
+        elif (
+            hasattr(item, "platform_lps")
+            and hasattr(item, "axis_lps")
+            and hasattr(item, "diameter_mm")
+            and hasattr(item, "length_mm")
+        ):
+            raw_id = getattr(item, "site_id", getattr(item, "id", f"IMP-{idx + 1}"))
+            spec = ImplantSolidSpec(
+                site_id=_guard_id(raw_id, f"planned_implants[{idx}].site_id"),
+                platform_lps=getattr(item, "platform_lps"),
+                axis_lps=getattr(item, "axis_lps"),
+                diameter_mm=getattr(item, "diameter_mm"),
+                length_mm=getattr(item, "length_mm"),
+            )
+        else:
+            raise StackableGuideCADError(f"planned_implants[{idx}]: INVALID_IMPLANT_SPEC") from None
+        if spec.site_id in seen_ids:
+            raise StackableGuideCADError("planned_implants: DUPLICATE_SITE_ID") from None
+        seen_ids.add(spec.site_id)
+        specs.append(spec)
+    return tuple(specs)
+
+
+def _coerce_hazard_polylines(hazard_polylines: object) -> Tuple[VitalPolylineObstacleSpec, ...]:
+    if hazard_polylines is None:
+        return ()
+    if isinstance(hazard_polylines, (str, bytes, bytearray, Mapping)) or not isinstance(hazard_polylines, AbcSequence):
+        raise StackableGuideCADError("hazard_polylines: INVALID_SEQUENCE") from None
+    if len(hazard_polylines) > _MAX_HAZARD_POLYLINES:
+        raise StackableGuideCADError("hazard_polylines: EXCEEDS_MAX_COUNT") from None
+    out: List[VitalPolylineObstacleSpec] = []
+    seen: Set[str] = set()
+    for idx, item in enumerate(hazard_polylines):
+        if isinstance(item, VitalPolylineObstacleSpec):
+            spec = item
+        elif type(item) is tuple and len(item) == 2:
+            pts_arr = _coerce_points_nx3(item[0], f"hazard_polylines[{idx}].points", min_rows=2, max_rows=4096)
+            srad = _coerce_float(item[1], f"hazard_polylines[{idx}].safety_radius_mm", non_negative=True, max_abs=50.0)
+            try:
+                spec = VitalPolylineObstacleSpec(
+                    structure_id=f"HAZ-{idx + 1}",
+                    structure_kind="ian_canal",
+                    points_lps=tuple(_to_vec3_tuple(pts_arr[k]) for k in range(len(pts_arr))),
+                    safety_radius_mm=srad,
+                )
+            except FixationPinError as exc:
+                raise StackableGuideCADError(str(exc)) from None
+        else:
+            raise StackableGuideCADError(f"hazard_polylines[{idx}]: INVALID_POLYLINE_SPEC") from None
+        if spec.structure_id in seen:
+            raise StackableGuideCADError("hazard_polylines: DUPLICATE_STRUCTURE_ID") from None
+        seen.add(spec.structure_id)
+        out.append(spec)
+    return tuple(out)
+
+
+def _station_label_from_u(u: float) -> str:
+    if abs(u - 0.5) <= 0.14:
+        return "anterior_midline"
+    if u < 0.25:
+        return "right_posterior_premolar"
+    if u < 0.36:
+        return "right_canine"
+    if u > 0.75:
+        return "left_posterior_premolar"
+    return "left_canine"
+
+
+# =============================================================================
+# Anti-Rotation Key Proof (SE(3)-Invariant Bipartite Matching)
+# =============================================================================
+
+
+def _rotate_2d_about_axis(
+    points: np.ndarray,
+    centroid: np.ndarray,
+    axis_unit: np.ndarray,
+    angle_deg: float,
+) -> np.ndarray:
+    """Rotate 3D points rigidly around ``centroid`` about ``axis_unit`` by ``angle_deg`` (Rodrigues)."""
+    theta = math.radians(angle_deg)
+    c = math.cos(theta)
+    s = math.sin(theta)
+    rel = points - centroid
+    dot_ax = (rel @ axis_unit)[:, None] * axis_unit
+    cross_ax = np.cross(axis_unit[None, :], rel)
+    return centroid + rel * c + cross_ax * s + dot_ax * (1.0 - c)
+
+
+def _mirror_in_plane(
+    points: np.ndarray,
+    centroid: np.ndarray,
+    e1: np.ndarray,
+) -> np.ndarray:
+    """Reflect 3D points across the plane perpendicular to ``e1`` passing through ``centroid``."""
+    rel = points - centroid
+    return centroid + rel - 2.0 * (rel @ e1)[:, None] * e1
+
+
+def _min_max_assignment_mm(
+    cost_matrix: np.ndarray,
+    size_compatible: Optional[np.ndarray] = None,
+) -> Optional[float]:
+    """Return exact minimum over permutations pi of max_i cost_matrix[i, pi(i)],
+    or ``None`` if no size-compatible bijection exists.
+    """
+    n = int(cost_matrix.shape[0])
+    if n == 0:
+        return None
+    if n <= 7:
+        best = float("inf")
+        found = False
+        for perm in itertools.permutations(range(n)):
+            if size_compatible is not None and not all(bool(size_compatible[i, perm[i]]) for i in range(n)):
+                continue
+            found = True
+            mm = max(float(cost_matrix[i, perm[i]]) for i in range(n))
+            if mm < best:
+                best = mm
+        return _clean_zero(best) if found else None
+
+    # Bottleneck assignment via sorted threshold binary search + Hungarian feasibility check.
+    if size_compatible is not None:
+        valid_vals = sorted({float(cost_matrix[i, j]) for i in range(n) for j in range(n) if size_compatible[i, j]})
+    else:
+        valid_vals = sorted({float(cost_matrix[i, j]) for i in range(n) for j in range(n)})
+    if not valid_vals:
+        return None
+
+    big = 1.0e6
+    lo, hi = 0, len(valid_vals) - 1
+    best_idx: Optional[int] = None
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        thr = valid_vals[mid]
+        mat = np.where(cost_matrix <= thr, 0.0, big)
+        if size_compatible is not None:
+            mat = np.where(size_compatible, mat, big)
+        row_ind, col_ind = linear_sum_assignment(mat)
+        if float(mat[row_ind, col_ind].max()) < big * 0.5:
+            best_idx = mid
+            hi = mid - 1
+        else:
+            lo = mid + 1
+    return None if best_idx is None else _clean_zero(valid_vals[best_idx])
+
+
+def verify_anti_rotation_key(
+    socket_centers_lps: Sequence[Sequence[float]],
+    socket_inner_diameters_mm: Sequence[float],
+    lug_diameters_mm: Sequence[float],
+    seating_axis_lps: Sequence[float],
+    *,
+    tolerance_mm: float,
+    socket_ids: Optional[Sequence[str]] = None,
+    check_angles_deg: Sequence[float] = _NON_IDENTITY_CHECK_ANGLES_DEG,
+) -> AntiRotationKeyProof:
+    """Prove that rotating mating lugs by 180° (and symmetry check angles / mirror flip)
+    fails to seat into the Tier 1 interlock sockets within passive tolerance.
+    """
+    pts = _coerce_points_nx3(socket_centers_lps, "socket_centers_lps", min_rows=3, max_rows=32)
+    n = int(pts.shape[0])
+    if len(socket_inner_diameters_mm) != n or len(lug_diameters_mm) != n:
+        raise StackableGuideCADError("verify_anti_rotation_key: DIAMETER_LENGTH_MISMATCH") from None
+    sock_d = np.asarray(
+        [_coerce_float(d, f"socket_inner_diameters_mm[{i}]", positive=True, max_abs=100.0) for i, d in enumerate(socket_inner_diameters_mm)],
+        dtype=np.float64,
+    )
+    lug_d = np.asarray(
+        [_coerce_float(d, f"lug_diameters_mm[{i}]", positive=True, max_abs=100.0) for i, d in enumerate(lug_diameters_mm)],
+        dtype=np.float64,
+    )
+    tol = _coerce_float(tolerance_mm, "tolerance_mm", non_negative=True, max_abs=10.0)
+    axis_t = _safe_unit_vec3(_coerce_vec3(seating_axis_lps, "seating_axis_lps"), "seating_axis_lps")
+    axis = np.asarray(axis_t, dtype=np.float64)
+
+    if socket_ids is not None:
+        if len(socket_ids) != n:
+            raise StackableGuideCADError("verify_anti_rotation_key: SOCKET_IDS_LENGTH_MISMATCH") from None
+        ids = [_guard_id(sid, f"socket_ids[{i}]") for i, sid in enumerate(socket_ids)]
+    else:
+        ids = [f"SOCK-{i + 1}" for i in range(n)]
+
+    key_delta = float(np.max(lug_d) - np.min(lug_d))
+    has_size_key = key_delta > tol + _boundary_tol(tol)
+    key_idx = int(np.argmax(lug_d)) if has_size_key else None
+    key_sid = ids[key_idx] if key_idx is not None else None
+
+    # Size compatibility matrix: lug i physically enters socket j iff lug_d[i] <= sock_d[j] + eps.
+    size_compat = lug_d[:, None] <= (sock_d[None, :] + _boundary_tol(tol))
+
+    c0 = np.mean(pts, axis=0, dtype=np.float64)
+    centroid = c0 + np.mean(pts - c0, axis=0, dtype=np.float64)
+
+    def _eval_transformed(pts_t: np.ndarray) -> Tuple[float, Optional[float], bool, bool, bool]:
+        diff = pts_t[:, None, :] - pts[None, :, :]
+        cost = np.linalg.norm(diff, axis=2)
+        geom_mm = _min_max_assignment_mm(cost, size_compatible=None)
+        size_mm = _min_max_assignment_mm(cost, size_compatible=size_compat)
+        assert geom_mm is not None
+        geom_blocks = geom_mm > tol + _boundary_tol(tol)
+        size_blocks = (size_mm is None) or (size_mm > tol + _boundary_tol(tol))
+        # Physical block occurs if position OR diameter key prevents simultaneous seating.
+        blocked = geom_blocks or size_blocks
+        return geom_mm, size_mm, blocked, geom_blocks, size_blocks
+
+    pts_180 = _rotate_2d_about_axis(pts, centroid, axis, 180.0)
+    mm_180, size_mm_180, blk_180, geom_blk_180, size_blk_180 = _eval_transformed(pts_180)
+    size_only_blocks_180 = (not geom_blk_180) and size_blk_180
+    # Also flag size_key_blocks_180 True when the key lug alone would violate size compatibility
+    # under any non-identity position pairing for the key lug (even if geometry already blocks).
+    if key_idx is not None:
+        other_fit = any(bool(size_compat[key_idx, j]) for j in range(n) if j != key_idx)
+        size_key_blocks_180 = (not other_fit) or size_only_blocks_180 or (size_mm_180 is None) or (
+            size_mm_180 > mm_180 + _boundary_tol(tol)
+        )
+    else:
+        size_key_blocks_180 = False
+
+    blocked_angles: List[float] = []
+    unblocked_angles: List[float] = []
+    for ang_raw in check_angles_deg:
+        ang = _coerce_float(ang_raw, "check_angles_deg", max_abs=360.0)
+        if abs((ang % 360.0)) <= 1.0e-9:
+            continue
+        pts_rot = _rotate_2d_about_axis(pts, centroid, axis, ang)
+        _, _, is_blk, _, _ = _eval_transformed(pts_rot)
+        if is_blk:
+            blocked_angles.append(_clean_zero(ang))
+        else:
+            unblocked_angles.append(_clean_zero(ang))
+
+    # Mirror-plane reflection check: optimize over in-plane reflection angles to find worst-case
+    # (minimum) mirror mismatch — 100% SE(3)-invariant!
+    e1, e2 = _orthonormal_plane_basis(axis_t)
+    best_mirror_mm = float("inf")
+    best_mirror_blocked = True
+    for phi_deg in range(0, 180, 15):
+        phi = math.radians(float(phi_deg))
+        n_ref = math.cos(phi) * e1 + math.sin(phi) * e2
+        pts_mir = _mirror_in_plane(pts, centroid, n_ref)
+        mir_mm, _, mir_blk, _, _ = _eval_transformed(pts_mir)
+        if mir_mm < best_mirror_mm:
+            best_mirror_mm = mir_mm
+        if not mir_blk:
+            best_mirror_blocked = False
+    # Exact reflection across line joining key lug (or first lug) and centroid (catches symmetric U-arch).
+    anchor_rel = pts - centroid
+    for i in range(n):
+        v_i = anchor_rel[i] - float(anchor_rel[i] @ axis) * axis
+        if float(np.linalg.norm(v_i)) <= 1.0e-9:
+            continue
+        u_i = v_i / float(np.linalg.norm(v_i))
+        n_perp = np.cross(axis, u_i)
+        n_perp = n_perp / float(np.linalg.norm(n_perp))
+        pts_mir = _mirror_in_plane(pts, centroid, n_perp)
+        mir_mm, _, mir_blk, _, _ = _eval_transformed(pts_mir)
+        if mir_mm < best_mirror_mm:
+            best_mirror_mm = mir_mm
+        if not mir_blk:
+            best_mirror_blocked = False
+
+    # Note: for a symmetric arch with an off-axis key lug, an exact mirror across the arch midline
+    # is caught by size_compat (if key lug is off midline) OR by stackable_guide_qc reflection check.
+    verified = blk_180 and (len(unblocked_angles) == 0)
+    return AntiRotationKeyProof(
+        n_interlocks=n,
+        has_size_index_key=has_size_key,
+        key_socket_id=key_sid,
+        key_diameter_delta_mm=_clean_zero(key_delta),
+        tolerance_mm=tol,
+        rotation_180_min_max_mismatch_mm=_clean_zero(mm_180),
+        rotation_180_size_key_mismatch_mm=(None if size_mm_180 is None else _clean_zero(size_mm_180)),
+        rotation_180_blocked=blk_180,
+        geometry_blocks_180=geom_blk_180,
+        size_key_blocks_180=size_key_blocks_180,
+        blocked_rotation_angles_deg=tuple(blocked_angles),
+        unblocked_rotation_angles_deg=tuple(unblocked_angles),
+        mirror_min_max_mismatch_mm=_clean_zero(best_mirror_mm),
+        mirror_reflection_blocked=best_mirror_blocked,
+        anti_rotation_verified=verified,
+    )
+
+
+# =============================================================================
+# 1. Fixation Anchor-Pin Placement Planner
+# =============================================================================
+
+
+@dataclass
+class _PinCandidate:
+    u: float
+    apical_offset_mm: float
+    bone_entry: np.ndarray
+    entry_point: np.ndarray
+    tip_point: np.ndarray
+    axis_inward: np.ndarray
+    total_len: float
+    pin_radius: float
+    min_implant_clr: Optional[float]
+    min_hazard_clr: Optional[float]
+    min_safety_margin: float
+
+
+def _score_pin_subset(
+    chosen: Sequence[_PinCandidate],
+    occlusal_unit: Vec3,
+    *,
+    min_inter_pin_entry_spacing: float,
+) -> float:
+    entries = [_to_vec3_tuple(c.bone_entry) for c in chosen]
+    span, min_pair, area = _planar_span_and_area(entries, occlusal_unit)
+    mean_u_err = abs(math.fsum(c.u for c in chosen) / float(len(chosen)) - 0.5)
+    min_margin = min(c.min_safety_margin for c in chosen)
+    capped_margin = min(max(0.0, min_margin), 3.0)
+    apical_pen = math.fsum(abs(c.apical_offset_mm) for c in chosen)
+    spacing_term = min_pair if min_pair >= min_inter_pin_entry_spacing else min_pair * 0.25
+    return area + 4.0 * spacing_term + 2.0 * span + 1.5 * capped_margin - 5.0 * mean_u_err - 0.5 * apical_pen
+
+
+def _select_diverse_pool(
+    candidates: Sequence[_PinCandidate],
+    max_pool: int,
+) -> List[_PinCandidate]:
+    """Deterministically retain every contiguous feasible corridor's extremes and best-margin anchor."""
+    if len(candidates) <= max_pool:
+        return list(candidates)
+    # Sort strictly by SE(3)-invariant (apical_offset_mm, u).
+    ordered = sorted(candidates, key=lambda c: (abs(c.apical_offset_mm), c.apical_offset_mm, c.u))
+    picked: List[_PinCandidate] = []
+    used_idx: Set[int] = set()
+
+    # Group contiguous corridors per apical offset.
+    by_off: Dict[float, List[Tuple[int, _PinCandidate]]] = {}
+    for idx, cand in enumerate(ordered):
+        by_off.setdefault(cand.apical_offset_mm, []).append((idx, cand))
+
+    for off_key in sorted(by_off.keys(), key=lambda v: (abs(v), v)):
+        group = sorted(by_off[off_key], key=lambda item: item[1].u)
+        corridors: List[List[Tuple[int, _PinCandidate]]] = [[group[0]]]
+        for item in group[1:]:
+            if item[1].u - corridors[-1][-1][1].u <= 0.045:
+                corridors[-1].append(item)
+            else:
+                corridors.append([item])
+        for corr in corridors:
+            best_item = max(corr, key=lambda it: (it[1].min_safety_margin, -abs(it[1].u - 0.5), -it[1].u))
+            for pick in (corr[0], corr[-1], best_item):
+                if pick[0] not in used_idx and len(picked) < max_pool:
+                    used_idx.add(pick[0])
+                    picked.append(pick[1])
+
+    # Fill remaining slots maximizing arc-length coverage across all candidates.
+    remaining = [(i, c) for i, c in enumerate(ordered) if i not in used_idx]
+    while len(picked) < max_pool and remaining:
+        best_pos = 0
+        best_key = (-1.0, -1.0, -1.0)
+        for pos, (_, cand) in enumerate(remaining):
+            min_du = min(abs(cand.u - p.u) + 0.02 * abs(cand.apical_offset_mm - p.apical_offset_mm) for p in picked)
+            key = (min_du, cand.min_safety_margin, -abs(cand.u - 0.5))
+            if key > best_key:
+                best_key = key
+                best_pos = pos
+        idx_sel, cand_sel = remaining.pop(best_pos)
+        used_idx.add(idx_sel)
+        picked.append(cand_sel)
+
+    return sorted(picked, key=lambda c: (c.u, c.apical_offset_mm))
+
+
+def _greedy_compatible_subset(
+    candidates: Sequence[_PinCandidate],
+    k: int,
+    compat_fn: Any,
+    occlusal_unit: Vec3,
+    min_entry_spacing: float,
+) -> List[_PinCandidate]:
+    """Deterministic SE(3)-invariant greedy selection maximizing stabilization span."""
+    if not candidates:
+        return []
+    n = len(candidates)
+    # Seed with the farthest mutually compatible pair (breaking ties by safety margin and arch symmetry).
+    best_pair: Optional[Tuple[int, int]] = None
+    best_pair_key = (-1.0, -1.0, -1.0, 0.0)
+    w = np.asarray(occlusal_unit, dtype=np.float64)
+    for i in range(n):
+        for j in range(i + 1, n):
+            if not compat_fn(candidates[i], candidates[j]):
+                continue
+            d_perp = float(np.linalg.norm(np.cross(candidates[j].bone_entry - candidates[i].bone_entry, w)))
+            margin = min(candidates[i].min_safety_margin, candidates[j].min_safety_margin)
+            sym = -abs(0.5 * (candidates[i].u + candidates[j].u) - 0.5)
+            key = (d_perp, min(margin, 3.0), sym, -candidates[i].u)
+            if key > best_pair_key:
+                best_pair_key = key
+                best_pair = (i, j)
+    if best_pair is None:
+        return [max(candidates, key=lambda c: (c.min_safety_margin, -abs(c.u - 0.5), -c.u))]
+
+    chosen_idx = [best_pair[0], best_pair[1]]
+    while len(chosen_idx) < k:
+        best_next: Optional[int] = None
+        best_score = -float("inf")
+        for i in range(n):
+            if i in chosen_idx:
+                continue
+            if all(compat_fn(candidates[i], candidates[j]) for j in chosen_idx):
+                sc = _score_pin_subset(
+                    [candidates[m] for m in chosen_idx] + [candidates[i]],
+                    occlusal_unit,
+                    min_inter_pin_entry_spacing=min_entry_spacing,
+                )
+                if sc > best_score:
+                    best_score = sc
+                    best_next = i
+        if best_next is None:
+            break
+        chosen_idx.append(best_next)
+
+    # Deterministic 1-opt coordinate swap polish when k pins were obtained.
+    if len(chosen_idx) == k:
+        cur_score = _score_pin_subset(
+            [candidates[m] for m in chosen_idx],
+            occlusal_unit,
+            min_inter_pin_entry_spacing=min_entry_spacing,
+        )
+        for _ in range(3):
+            improved = False
+            for slot in range(k):
+                others = [chosen_idx[m] for m in range(k) if m != slot]
+                for i in range(n):
+                    if i in chosen_idx:
+                        continue
+                    if not all(compat_fn(candidates[i], candidates[j]) for j in others):
+                        continue
+                    trial = [candidates[m] for m in others] + [candidates[i]]
+                    sc = _score_pin_subset(trial, occlusal_unit, min_inter_pin_entry_spacing=min_entry_spacing)
+                    if sc > cur_score + 1.0e-9:
+                        chosen_idx[slot] = i
+                        cur_score = sc
+                        improved = True
+                        break
+            if not improved:
+                break
+
+    return [candidates[m] for m in chosen_idx]
+
+
+def plan_fixation_anchor_pins(
+    arch_centerline_lps: Any,
+    buccal_normals_lps: Any,
+    occlusal_normal_lps: Any,
+    planned_implants: Sequence[Any],
+    hazard_points_lps: Any = (),
+    *,
+    requested_pin_count: int = 3,
+    pin_diameter_mm: float = 2.0,
+    pin_length_mm: float = 10.0,
+    buccal_surface_offset_mm: float = 0.0,
+    sleeve_to_bone_offset_mm: float = 2.0,
+    drill_tip_overextend_mm: float = 0.0,
+    min_implant_clearance_mm: float = 2.0,
+    min_hazard_clearance_mm: float = 2.0,
+    min_inter_pin_clearance_mm: float = 3.0,
+    min_inter_pin_entry_spacing_mm: Optional[float] = None,
+    min_tripod_span_mm: float = 10.0,
+    min_tripod_area_mm2: float = 0.0,
+    hazard_radii_mm: Any = 0.0,
+    hazard_polylines: Sequence[Any] = (),
+    candidate_apical_offsets_mm: Sequence[float] = (0.0,),
+    n_arch_samples: int = 61,
+    case_id: str = "PIN-PLAN",
+) -> FixationPinPlanResult:
+    """Automatically propose ``>= 3`` well-distributed buccal fixation anchor-pin trajectories
+    in ``CBCT_LPS`` (mm), maximizing tripod/quadrilateral stabilization span while enforcing
+    exact 3D cylinder-to-cylinder clearance to every planned implant and every anatomical hazard.
+
+    Fails closed (``status="INFEASIBLE"``, ``feasible=False``, ``pins=()``) whenever fewer than
+    3 collision-free pins can be placed or tripod stabilization constraints cannot be satisfied.
+    """
+    clean_case_id = _guard_id(case_id, "case_id")
+    req_k = _coerce_int(requested_pin_count, "requested_pin_count", min_val=3, max_val=_MAX_REQUESTED_PINS)
+    pin_d = _coerce_float(pin_diameter_mm, "pin_diameter_mm", positive=True, max_abs=20.0)
+    pin_l = _coerce_float(pin_length_mm, "pin_length_mm", positive=True, max_abs=60.0)
+    buc_off = _coerce_float(buccal_surface_offset_mm, "buccal_surface_offset_mm", non_negative=True, max_abs=30.0)
+    slv_off = _coerce_float(sleeve_to_bone_offset_mm, "sleeve_to_bone_offset_mm", non_negative=True, max_abs=30.0)
+    tip_over = _coerce_float(drill_tip_overextend_mm, "drill_tip_overextend_mm", non_negative=True, max_abs=20.0)
+    req_imp_clr = _coerce_float(min_implant_clearance_mm, "min_implant_clearance_mm", non_negative=True, max_abs=50.0)
+    req_haz_clr = _coerce_float(min_hazard_clearance_mm, "min_hazard_clearance_mm", non_negative=True, max_abs=50.0)
+    req_pin_clr = _coerce_float(min_inter_pin_clearance_mm, "min_inter_pin_clearance_mm", non_negative=True, max_abs=50.0)
+    if min_inter_pin_entry_spacing_mm is None:
+        req_entry_spacing = max(req_pin_clr + pin_d, 5.0)
+    else:
+        req_entry_spacing = _coerce_float(
+            min_inter_pin_entry_spacing_mm, "min_inter_pin_entry_spacing_mm", non_negative=True, max_abs=100.0
+        )
+    req_span = _coerce_float(min_tripod_span_mm, "min_tripod_span_mm", non_negative=True, max_abs=200.0)
+    req_area = _coerce_float(min_tripod_area_mm2, "min_tripod_area_mm2", non_negative=True, max_abs=10000.0)
+    n_samples = _coerce_int(n_arch_samples, "n_arch_samples", min_val=9, max_val=241)
+
+    if type(candidate_apical_offsets_mm) not in (tuple, list) or len(candidate_apical_offsets_mm) == 0:
+        raise StackableGuideCADError("candidate_apical_offsets_mm: EMPTY_OR_INVALID") from None
+    apical_offsets = tuple(
+        _coerce_float(x, f"candidate_apical_offsets_mm[{i}]", max_abs=50.0)
+        for i, x in enumerate(candidate_apical_offsets_mm)
+    )
+
+    arch_pts = _coerce_points_nx3(arch_centerline_lps, "arch_centerline_lps", min_rows=3, max_rows=_MAX_ARCH_POINTS)
+    buccal_raw = _coerce_points_nx3(buccal_normals_lps, "buccal_normals_lps", min_rows=3, max_rows=_MAX_ARCH_POINTS)
+    occ_unit = _safe_unit_vec3(_coerce_vec3(occlusal_normal_lps, "occlusal_normal_lps"), "occlusal_normal_lps")
+    arch = _ArchCurve(arch_pts, buccal_raw, occ_unit)
+
+    implants = _coerce_implants(planned_implants)
+    imp_cyls = [
+        (
+            np.asarray(imp.platform_lps, dtype=np.float64),
+            np.asarray(imp.axis_lps, dtype=np.float64),
+            imp.length_mm,
+            imp.radius_mm,
+        )
+        for imp in implants
+    ]
+
+    haz_pts = _coerce_points_nx3(hazard_points_lps, "hazard_points_lps", min_rows=0, max_rows=_MAX_HAZARD_POINTS)
+    haz_radii = _coerce_radii_1d(hazard_radii_mm, int(haz_pts.shape[0]), "hazard_radii_mm")
+    haz_polys = _coerce_hazard_polylines(hazard_polylines)
+    poly_arrays = [
+        (np.asarray(hp.points_lps, dtype=np.float64), float(hp.safety_radius_mm))
+        for hp in haz_polys
+    ]
+    has_hazards = (len(haz_pts) > 0) or (len(poly_arrays) > 0)
+
+    # Build deterministic SE(3)-invariant candidate stations u in [0.02, 0.98], enriched with
+    # exact midline (0.5) and midpoints between consecutive projected implants.
+    u_set: List[float] = [0.02 + 0.96 * (i / float(n_samples - 1)) for i in range(n_samples)]
+    u_set.append(0.5)
+    if len(implants) >= 2:
+        imp_us = sorted(arch.project_point_to_u(np.asarray(imp.platform_lps, dtype=np.float64)) for imp in implants)
+        for a_u, b_u in zip(imp_us, imp_us[1:]):
+            u_set.append(0.5 * (a_u + b_u))
+        if imp_us[0] > 0.04:
+            u_set.append(0.5 * imp_us[0])
+        if imp_us[-1] < 0.96:
+            u_set.append(0.5 * (imp_us[-1] + 1.0))
+
+    u_set.sort()
+    u_unique: List[float] = [u_set[0]]
+    for u_val in u_set[1:]:
+        if u_val - u_unique[-1] > 1.0e-4:
+            u_unique.append(u_val)
+
+    pin_radius = pin_d / 2.0
+    total_pin_len = slv_off + pin_l + tip_over
+    occ_vec = np.asarray(occ_unit, dtype=np.float64)
+
+    n_evaluated = 0
+    blocked_by_implant = 0
+    blocked_by_hazard = 0
+    feasible_cands: List[_PinCandidate] = []
+
+    for ap_off in apical_offsets:
+        for u_val in u_unique:
+            n_evaluated += 1
+            c_pt, b_hat = arch.sample(u_val)
+            bone_entry = c_pt + buc_off * b_hat - ap_off * occ_vec
+            entry_pt = bone_entry + slv_off * b_hat
+            u_inward = -b_hat
+            tip_pt = entry_pt + total_pin_len * u_inward
+
+            # Check exact 3D cylinder-to-cylinder clearance against EVERY planned implant.
+            min_imp_clr: Optional[float] = None
+            imp_ok = True
+            for p_imp, a_imp, l_imp, r_imp in imp_cyls:
+                d_clr = _cyl_pair_dist_fast(entry_pt, u_inward, total_pin_len, pin_radius, p_imp, a_imp, l_imp, r_imp)
+                if min_imp_clr is None or d_clr < min_imp_clr:
+                    min_imp_clr = d_clr
+                if d_clr < req_imp_clr - _boundary_tol(req_imp_clr):
+                    imp_ok = False
+                    break
+            if not imp_ok:
+                blocked_by_implant += 1
+                continue
+
+            # Check exact 3D clearance against EVERY hazard point and polyline.
+            min_haz_clr: Optional[float] = None
+            haz_ok = True
+            for hi in range(len(haz_pts)):
+                d_h = _cylinder_signed_distance_local(haz_pts[hi] - entry_pt, u_inward, total_pin_len, pin_radius) - float(haz_radii[hi])
+                d_h = 0.0 if d_h <= _CONTACT_TOL_MM else _clean_zero(d_h)
+                if min_haz_clr is None or d_h < min_haz_clr:
+                    min_haz_clr = d_h
+                if d_h < req_haz_clr - _boundary_tol(req_haz_clr):
+                    haz_ok = False
+                    break
+            if haz_ok:
+                for poly_arr, srad in poly_arrays:
+                    for m in range(len(poly_arr) - 1):
+                        d_seg = _cyl_seg_dist_fast(
+                            entry_pt, u_inward, total_pin_len, pin_radius, poly_arr[m], poly_arr[m + 1], srad
+                        )
+                        if min_haz_clr is None or d_seg < min_haz_clr:
+                            min_haz_clr = d_seg
+                        if d_seg < req_haz_clr - _boundary_tol(req_haz_clr):
+                            haz_ok = False
+                            break
+                    if not haz_ok:
+                        break
+            if not haz_ok:
+                blocked_by_hazard += 1
+                continue
+
+            margins: List[float] = []
+            if min_imp_clr is not None:
+                margins.append(min_imp_clr - req_imp_clr)
+            if min_haz_clr is not None:
+                margins.append(min_haz_clr - req_haz_clr)
+            min_margin = min(margins) if margins else 3.0
+
+            feasible_cands.append(
+                _PinCandidate(
+                    u=u_val,
+                    apical_offset_mm=ap_off,
+                    bone_entry=bone_entry,
+                    entry_point=entry_pt,
+                    tip_point=tip_pt,
+                    axis_inward=u_inward,
+                    total_len=total_pin_len,
+                    pin_radius=pin_radius,
+                    min_implant_clr=(None if min_imp_clr is None else _clean_zero(min_imp_clr)),
+                    min_hazard_clr=(None if min_haz_clr is None else _clean_zero(min_haz_clr)),
+                    min_safety_margin=_clean_zero(min_margin),
+                )
+            )
+
+    def _infeasible_result(reasons: List[str]) -> FixationPinPlanResult:
+        ordered_reasons = tuple(r for r in FIXATION_PIN_PLAN_FAILURE_REASONS if r in set(reasons))
+        return FixationPinPlanResult(
+            case_id=clean_case_id,
+            status="INFEASIBLE",
+            feasible=False,
+            requested_pin_count=req_k,
+            n_pins=0,
+            pins=(),
+            min_implant_clearance_mm=None,
+            min_hazard_clearance_mm=None,
+            min_inter_pin_clearance_mm=None,
+            tripod_span_mm=None,
+            tripod_area_mm2=None,
+            required_implant_clearance_mm=req_imp_clr,
+            required_hazard_clearance_mm=req_haz_clr,
+            required_inter_pin_clearance_mm=req_pin_clr,
+            n_candidates_evaluated=n_evaluated,
+            n_candidates_feasible=len(feasible_cands),
+            failure_reasons=ordered_reasons,
+            warnings=(),
+        )
+
+    if len(feasible_cands) < 3:
+        fail_reasons = ["INFEASIBLE", "INSUFFICIENT_CORRIDOR_SPACE"]
+        if blocked_by_implant > 0:
+            fail_reasons.append("IMPLANT_CLEARANCE_BLOCKED")
+        if blocked_by_hazard > 0:
+            fail_reasons.append("HAZARD_CLEARANCE_BLOCKED")
+        return _infeasible_result(fail_reasons)
+
+    # Compatibility cache for mutual inter-pin clearance & bone-entry spacing.
+    pair_cache: Dict[Tuple[int, int], bool] = {}
+    cand_id = {id(c): idx for idx, c in enumerate(feasible_cands)}
+
+    def _compat(a: _PinCandidate, b: _PinCandidate) -> bool:
+        ia, ib = cand_id[id(a)], cand_id[id(b)]
+        if ia == ib:
+            return False
+        key = (ia, ib) if ia < ib else (ib, ia)
+        hit = pair_cache.get(key)
+        if hit is not None:
+            return hit
+        entry_dist = float(np.linalg.norm(b.bone_entry - a.bone_entry))
+        if entry_dist < req_entry_spacing - _boundary_tol(req_entry_spacing):
+            pair_cache[key] = False
+            return False
+        d_pair = _cyl_pair_dist_fast(
+            a.entry_point, a.axis_inward, a.total_len, a.pin_radius,
+            b.entry_point, b.axis_inward, b.total_len, b.pin_radius,
+        )
+        ok = d_pair >= req_pin_clr - _boundary_tol(req_pin_clr)
+        pair_cache[key] = ok
+        return ok
+
+    # Try target pin count req_k first, stepping down cleanly only to >= 3 if needed.
+    chosen: List[_PinCandidate] = []
+    warnings: List[str] = []
+    for target_k in range(min(req_k, len(feasible_cands)), 2, -1):
+        best_subset: Optional[List[_PinCandidate]] = None
+        best_score = -float("inf")
+        if target_k == 3:
+            pool = _select_diverse_pool(feasible_cands, 24)
+            m = len(pool)
+            for i in range(m):
+                for j in range(i + 1, m):
+                    if not _compat(pool[i], pool[j]):
+                        continue
+                    for l_idx in range(j + 1, m):
+                        if not (_compat(pool[i], pool[l_idx]) and _compat(pool[j], pool[l_idx])):
+                            continue
+                        sub = [pool[i], pool[j], pool[l_idx]]
+                        sc = _score_pin_subset(sub, occ_unit, min_inter_pin_entry_spacing=req_entry_spacing)
+                        if sc > best_score:
+                            best_score = sc
+                            best_subset = sub
+        elif target_k == 4:
+            pool = _select_diverse_pool(feasible_cands, 18)
+            m = len(pool)
+            for i in range(m):
+                for j in range(i + 1, m):
+                    if not _compat(pool[i], pool[j]):
+                        continue
+                    for l_idx in range(j + 1, m):
+                        if not (_compat(pool[i], pool[l_idx]) and _compat(pool[j], pool[l_idx])):
+                            continue
+                        for q_idx in range(l_idx + 1, m):
+                            if not (
+                                _compat(pool[i], pool[q_idx])
+                                and _compat(pool[j], pool[q_idx])
+                                and _compat(pool[l_idx], pool[q_idx])
+                            ):
+                                continue
+                            sub = [pool[i], pool[j], pool[l_idx], pool[q_idx]]
+                            sc = _score_pin_subset(sub, occ_unit, min_inter_pin_entry_spacing=req_entry_spacing)
+                            if sc > best_score:
+                                best_score = sc
+                                best_subset = sub
+
+        # Fallback full-pool greedy pass ensures pruning never drops a valid clique.
+        greedy_sub = _greedy_compatible_subset(feasible_cands, target_k, _compat, occ_unit, req_entry_spacing)
+        if len(greedy_sub) == target_k:
+            sc_g = _score_pin_subset(greedy_sub, occ_unit, min_inter_pin_entry_spacing=req_entry_spacing)
+            if best_subset is None or sc_g > best_score:
+                best_subset = greedy_sub
+
+        if best_subset is not None and len(best_subset) == target_k:
+            chosen = sorted(best_subset, key=lambda c: (c.u, c.apical_offset_mm))
+            break
+
+    if len(chosen) < 3:
+        fail_reasons = ["INFEASIBLE", "INTER_PIN_SPACING_BLOCKED"]
+        if blocked_by_implant > 0:
+            fail_reasons.append("IMPLANT_CLEARANCE_BLOCKED")
+        if blocked_by_hazard > 0:
+            fail_reasons.append("HAZARD_CLEARANCE_BLOCKED")
+        return _infeasible_result(fail_reasons)
+
+    if len(chosen) < req_k:
+        warnings.append("REQUESTED_PIN_COUNT_REDUCED")
+
+    # Compute exact final tripod/quadrilateral metrics and enforce span/area bounds.
+    entries = [_to_vec3_tuple(c.bone_entry) for c in chosen]
+    span_mm, _, area_mm2 = _planar_span_and_area(entries, occ_unit)
+
+    min_pair_clr = float("inf")
+    for i in range(len(chosen)):
+        for j in range(i + 1, len(chosen)):
+            d_ij = _cyl_pair_dist_fast(
+                chosen[i].entry_point, chosen[i].axis_inward, chosen[i].total_len, chosen[i].pin_radius,
+                chosen[j].entry_point, chosen[j].axis_inward, chosen[j].total_len, chosen[j].pin_radius,
+            )
+            if d_ij < min_pair_clr:
+                min_pair_clr = d_ij
+
+    span_area_fails: List[str] = []
+    if span_mm < req_span - _boundary_tol(req_span):
+        span_area_fails.append("TRIPOD_SPAN_INSUFFICIENT")
+    if area_mm2 < req_area - _boundary_tol(req_area):
+        span_area_fails.append("TRIPOD_AREA_INSUFFICIENT")
+    if span_area_fails:
+        return _infeasible_result(["INFEASIBLE"] + span_area_fails)
+
+    if area_mm2 <= 1.0e-6:
+        warnings.append("COLLINEAR_PIN_TRIPOD")
+
+    planned_pins = tuple(
+        PlannedFixationPin(
+            pin_id=f"PIN-{idx + 1}",
+            station_label=_station_label_from_u(cand.u),
+            station_u=_clean_zero(cand.u),
+            apical_offset_mm=_clean_zero(cand.apical_offset_mm),
+            bone_entry_lps=_to_vec3_tuple(cand.bone_entry),
+            entry_point_lps=_to_vec3_tuple(cand.entry_point),
+            tip_point_lps=_to_vec3_tuple(cand.tip_point),
+            axis_entry_to_tip_lps=_to_vec3_tuple(cand.axis_inward),
+            pin_diameter_mm=pin_d,
+            pin_length_mm=pin_l,
+            sleeve_to_bone_offset_mm=slv_off,
+            drill_tip_overextend_mm=tip_over,
+            min_implant_clearance_mm=cand.min_implant_clr,
+            min_hazard_clearance_mm=cand.min_hazard_clr,
+        )
+        for idx, cand in enumerate(chosen)
+    )
+
+    min_imp_all: Optional[float] = None
+    if implants:
+        min_imp_all = _clean_zero(
+            min(p.min_implant_clearance_mm for p in planned_pins if p.min_implant_clearance_mm is not None)
+        )
+    min_haz_all: Optional[float] = None
+    if has_hazards:
+        min_haz_all = _clean_zero(
+            min(p.min_hazard_clearance_mm for p in planned_pins if p.min_hazard_clearance_mm is not None)
+        )
+
+    return FixationPinPlanResult(
+        case_id=clean_case_id,
+        status="FEASIBLE",
+        feasible=True,
+        requested_pin_count=req_k,
+        n_pins=len(planned_pins),
+        pins=planned_pins,
+        min_implant_clearance_mm=min_imp_all,
+        min_hazard_clearance_mm=min_haz_all,
+        min_inter_pin_clearance_mm=_clean_zero(min_pair_clr),
+        tripod_span_mm=span_mm,
+        tripod_area_mm2=area_mm2,
+        required_implant_clearance_mm=req_imp_clr,
+        required_hazard_clearance_mm=req_haz_clr,
+        required_inter_pin_clearance_mm=req_pin_clr,
+        n_candidates_evaluated=n_evaluated,
+        n_candidates_feasible=len(feasible_cands),
+        failure_reasons=(),
+        warnings=tuple(warnings),
+    )
+
+
+# =============================================================================
+# 2. Multi-Tier Stackable Guide Assembly CAD Engine
+# =============================================================================
+
+
+def _asymmetric_interlock_us(count: int) -> Tuple[float, ...]:
+    """Return strongly asymmetric, non-centrosymmetric normalized arc stations ``u in (0, 1)``."""
+    if count == 3:
+        return (0.14, 0.40, 0.86)
+    if count == 4:
+        return (0.12, 0.36, 0.69, 0.88)
+    # Deterministic asymmetric progression for 5..8 interlocks (avoids uniform 1/k spacing).
+    raw = [0.10 + 0.80 * ((i / float(count - 1)) ** 1.18) for i in range(count)]
+    return tuple(round(v, 4) for v in raw)
+
+
+def _sleeve_cylinders_for_clearance(sleeve: ImplantGuideSleeveSpec) -> List[Tuple[np.ndarray, np.ndarray, float, float]]:
+    """Return (origin, coronal_up_unit, height, radius) solid cylinders for body + optional lip."""
+    bot = np.asarray(sleeve.bottom_center_lps, dtype=np.float64)
+    up = -np.asarray(sleeve.axis_lps, dtype=np.float64)
+    cyls = [(bot, up, sleeve.height_mm, sleeve.outer_diameter_mm / 2.0)]
+    if sleeve.lip_diameter_mm is not None and sleeve.lip_height_mm > 0.0:
+        top = np.asarray(sleeve.top_center_lps, dtype=np.float64)
+        cyls.append((top, up, sleeve.lip_height_mm, sleeve.lip_diameter_mm / 2.0))
+    return cyls
+
+
+def _build_band_polylines(
+    arch: _ArchCurve,
+    elev_s: float,
+    ref_origin: np.ndarray,
+    seat_vec: np.ndarray,
+    inner_offset_mm: float,
+    outer_offset_mm: float,
+    n_pts: int = 25,
+) -> Tuple[Tuple[Vec3, ...], Tuple[Vec3, ...]]:
+    inner: List[Vec3] = []
+    outer: List[Vec3] = []
+    for i in range(n_pts):
+        u = i / float(n_pts - 1)
+        pt, b_hat = arch.sample(u)
+        cur_s = float((pt - ref_origin) @ seat_vec)
+        base_pt = pt + (elev_s - cur_s) * seat_vec
+        inner.append(_to_vec3_tuple(base_pt - inner_offset_mm * b_hat))
+        outer.append(_to_vec3_tuple(base_pt + outer_offset_mm * b_hat))
+    return tuple(inner), tuple(outer)
+
+
+def _make_mating_lugs(
+    sockets: Sequence[InterlockSocketSpec],
+    *,
+    tier_index: int,
+    tier_tag: str,
+    seat_vec: np.ndarray,
+    boss_height_mm: float,
+) -> Tuple[InterlockLugSpec, ...]:
+    lugs: List[InterlockLugSpec] = []
+    for idx, sock in enumerate(sockets):
+        center = np.asarray(sock.socket_center_lps, dtype=np.float64)
+        base = center - sock.socket_depth_mm * seat_vec
+        top = center + boss_height_mm * seat_vec
+        lugs.append(
+            InterlockLugSpec(
+                lug_id=f"{tier_tag}-LUG-{idx + 1}",
+                socket_id=sock.socket_id,
+                tier_index=tier_index,
+                coupling_kind=sock.coupling_kind,
+                lug_center_lps=sock.socket_center_lps,
+                lug_base_lps=_to_vec3_tuple(base),
+                lug_top_lps=_to_vec3_tuple(top),
+                axis_lps=sock.axis_lps,
+                lug_diameter_mm=sock.lug_diameter_mm,
+                radial_clearance_mm=sock.radial_clearance_mm,
+                insertion_depth_mm=sock.socket_depth_mm,
+                boss_height_mm=boss_height_mm,
+                is_index_key=sock.is_index_key,
+                polarity_tag=sock.polarity_tag,
+            )
+        )
+    return tuple(lugs)
+
+
+def design_stackable_guide_assembly(
+    arch_centerline_lps: Any,
+    buccal_normals_lps: Any,
+    occlusal_normal_lps: Any,
+    planned_implants: Sequence[Any],
+    hazard_points_lps: Any = (),
+    *,
+    seating_axis_lps: Optional[Any] = None,
+    reduction_plane_z: Optional[float] = None,
+    reduction_plane_origin_lps: Optional[Any] = None,
+    include_bone_reduction_tier: Optional[bool] = None,
+    include_prosthetic_pickup_tier: bool = False,
+    fixation_pin_plan: Optional[FixationPinPlanResult] = None,
+    requested_pin_count: int = 3,
+    config: Optional[StackableGuideDesignConfig] = None,
+    hazard_radii_mm: Any = 0.0,
+    hazard_polylines: Sequence[Any] = (),
+    bone_vertices_lps: Optional[Any] = None,
+    bone_faces: Optional[Any] = None,
+    fixation_pin_thresholds: Optional[FixationPinThresholds] = None,
+    assembly_id: str = "STK-FULL-ARCH",
+) -> StackableGuideAssembly:
+    """Design a 4-tier full-arch stackable surgical guide assembly in ``CBCT_LPS`` (mm).
+
+    Cross-checks directly against ``ivn.stackable_guide_qc.evaluate_stackable_guide_assembly_qc``
+    (including Wave20 SG-1 tilted-platform rim clearance) and, when ``bone_vertices_lps`` +
+    ``bone_faces`` are provided, against ``ivn.fixation_pin_qc.evaluate_fixation_pin_qc``.
+    """
+    clean_assembly_id = _guard_id(assembly_id, "assembly_id")
+    cfg = StackableGuideDesignConfig() if config is None else config
+    if type(cfg) is not StackableGuideDesignConfig:
+        raise StackableGuideCADError("config: MUST_BE_STACKABLE_GUIDE_DESIGN_CONFIG") from None
+    req_k = _coerce_int(requested_pin_count, "requested_pin_count", min_val=3, max_val=_MAX_REQUESTED_PINS)
+    inc_pickup = _coerce_bool(include_prosthetic_pickup_tier, "include_prosthetic_pickup_tier")
+
+    if (bone_vertices_lps is None) != (bone_faces is None):
+        raise StackableGuideCADError("bone_mesh: VERTICES_AND_FACES_MUST_BE_SUPPLIED_TOGETHER") from None
+
+    if reduction_plane_z is not None and reduction_plane_origin_lps is not None:
+        raise StackableGuideCADError("reduction_plane: SUPPLY_EITHER_Z_OR_ORIGIN_NOT_BOTH") from None
+
+    has_plane_arg = (reduction_plane_z is not None) or (reduction_plane_origin_lps is not None)
+    if include_bone_reduction_tier is None:
+        inc_reduction = has_plane_arg
+    else:
+        inc_reduction = _coerce_bool(include_bone_reduction_tier, "include_bone_reduction_tier")
+        if inc_reduction and not has_plane_arg:
+            raise StackableGuideCADError("bone_reduction_tier: REDUCTION_PLANE_REQUIRED") from None
+        if not inc_reduction and has_plane_arg:
+            raise StackableGuideCADError("bone_reduction_tier: PLANE_SUPPLIED_WHILE_DISABLED") from None
+
+    arch_pts = _coerce_points_nx3(arch_centerline_lps, "arch_centerline_lps", min_rows=3, max_rows=_MAX_ARCH_POINTS)
+    buccal_raw = _coerce_points_nx3(buccal_normals_lps, "buccal_normals_lps", min_rows=3, max_rows=_MAX_ARCH_POINTS)
+    occ_unit = _safe_unit_vec3(_coerce_vec3(occlusal_normal_lps, "occlusal_normal_lps"), "occlusal_normal_lps")
+    arch = _ArchCurve(arch_pts, buccal_raw, occ_unit)
+
+    if seating_axis_lps is None:
+        seat_unit = occ_unit
+    else:
+        seat_unit = _safe_unit_vec3(_coerce_vec3(seating_axis_lps, "seating_axis_lps"), "seating_axis_lps")
+        if _dot3(seat_unit, occ_unit) <= 1.0e-6:
+            raise StackableGuideCADError("seating_axis_lps: MUST_POINT_IN_CORONAL_HEMISPHERE") from None
+
+    implants = _coerce_implants(planned_implants)
+    if len(implants) == 0:
+        raise StackableGuideCADError("planned_implants: AT_LEAST_ONE_IMPLANT_REQUIRED") from None
+
+    haz_polys = _coerce_hazard_polylines(hazard_polylines)
+    seat_vec = np.asarray(seat_unit, dtype=np.float64)
+    occ_vec = np.asarray(occ_unit, dtype=np.float64)
+    arch_ref = arch.centroid()
+
+    # Validate passive press-fit interlock clearance strictly against configured bounds (0.05..0.15 mm default).
+    interlock_clr = cfg.interlock_clearance_mm
+    clr_in_spec = (
+        cfg.min_interlock_clearance_mm - _boundary_tol(cfg.min_interlock_clearance_mm)
+        <= interlock_clr
+        <= cfg.max_interlock_clearance_mm + _boundary_tol(cfg.max_interlock_clearance_mm)
+    )
+    failure_set: Set[str] = set()
+    warnings: List[str] = []
+    if not clr_in_spec:
+        failure_set.add("INTERLOCK_CLEARANCE_OUT_OF_RANGE")
+
+    # Resolve bone reduction plane origin (explicit 3D origin preferred for full SE(3) invariance).
+    red_plane_origin: Optional[np.ndarray] = None
+    red_plane_source = "derived_platform_tangent_no_tier2"
+    if inc_reduction:
+        if reduction_plane_origin_lps is not None:
+            red_plane_origin = np.asarray(
+                _coerce_vec3(reduction_plane_origin_lps, "reduction_plane_origin_lps"), dtype=np.float64
+            )
+            red_plane_source = "caller_plane_origin_lps"
+        else:
+            rz = _coerce_float(reduction_plane_z, "reduction_plane_z", max_abs=_MAX_COORD_MM)
+            red_plane_origin = np.array([float(arch_ref[0]), float(arch_ref[1]), rz], dtype=np.float64)
+            red_plane_source = "caller_reduction_plane_z"
+
+    # Step 1: Plan or validate buccal fixation anchor pins.
+    if fixation_pin_plan is None:
+        pin_plan = plan_fixation_anchor_pins(
+            arch_pts,
+            buccal_raw,
+            occ_unit,
+            implants,
+            hazard_points_lps,
+            requested_pin_count=req_k,
+            pin_diameter_mm=cfg.pin_diameter_mm,
+            pin_length_mm=cfg.pin_length_mm,
+            buccal_surface_offset_mm=cfg.buccal_surface_offset_mm,
+            sleeve_to_bone_offset_mm=cfg.pin_sleeve_to_bone_offset_mm,
+            drill_tip_overextend_mm=cfg.pin_drill_tip_overextend_mm,
+            min_implant_clearance_mm=cfg.min_pin_implant_clearance_mm,
+            min_hazard_clearance_mm=cfg.min_pin_hazard_clearance_mm,
+            min_inter_pin_clearance_mm=cfg.min_inter_pin_clearance_mm,
+            min_tripod_span_mm=cfg.min_anchor_tripod_span_mm,
+            hazard_radii_mm=hazard_radii_mm,
+            hazard_polylines=haz_polys,
+            candidate_apical_offsets_mm=cfg.candidate_apical_offsets_mm,
+            case_id=f"{clean_assembly_id}-PINS",
+        )
+    else:
+        if type(fixation_pin_plan) is not FixationPinPlanResult:
+            raise StackableGuideCADError("fixation_pin_plan: INVALID_RESULT_TYPE") from None
+        pin_plan = fixation_pin_plan
+        # Re-verify caller-supplied pins still clear every planned implant by required margin.
+        if pin_plan.feasible and pin_plan.n_pins >= 3:
+            for p_item in pin_plan.pins:
+                p_o = np.asarray(p_item.entry_point_lps, dtype=np.float64)
+                p_u = np.asarray(p_item.axis_entry_to_tip_lps, dtype=np.float64)
+                p_l = p_item.sleeve_to_bone_offset_mm + p_item.pin_length_mm + p_item.drill_tip_overextend_mm
+                p_r = p_item.pin_diameter_mm / 2.0
+                for imp in implants:
+                    d_pi = _cyl_pair_dist_fast(
+                        p_o, p_u, p_l, p_r,
+                        np.asarray(imp.platform_lps, dtype=np.float64),
+                        np.asarray(imp.axis_lps, dtype=np.float64),
+                        imp.length_mm,
+                        imp.radius_mm,
+                    )
+                    if d_pi < cfg.min_pin_implant_clearance_mm - _boundary_tol(cfg.min_pin_implant_clearance_mm):
+                        failure_set.add("PIN_PLAN_INFEASIBLE")
+                        break
+
+    warnings.extend(pin_plan.warnings)
+    if (not pin_plan.feasible) or pin_plan.n_pins < 3 or ("PIN_PLAN_INFEASIBLE" in failure_set):
+        failure_set.add("PIN_PLAN_INFEASIBLE")
+        ordered_fail = tuple(r for r in STACKABLE_ASSEMBLY_FAILURE_REASONS if r in failure_set)
+        return StackableGuideAssembly(
+            assembly_id=clean_assembly_id,
+            status="FAIL",
+            passed=False,
+            preset_source=cfg.preset_source,
+            seating_axis_lps=seat_unit,
+            occlusal_normal_lps=occ_unit,
+            interlock_seating_clearance_mm=interlock_clr,
+            interlock_clearance_in_spec=clr_in_spec,
+            anti_rotation_proof=None,
+            base_foundation_tier=None,
+            bone_reduction_tier=None,
+            implant_drilling_tier=None,
+            prosthetic_pickup_tier=None,
+            phase_stack_heights_mm={},
+            total_stack_height_mm=0.0,
+            max_total_stack_height_mm=cfg.max_total_stack_height_mm,
+            stackable_guide_qc_status=None,
+            stackable_guide_qc_passed=None,
+            stackable_guide_qc_reasons=(),
+            stackable_guide_qc_summary=None,
+            fixation_pin_qc_status="NOT_RUN_NO_BONE_MESH" if bone_vertices_lps is None else "FAIL",
+            fixation_pin_qc_passed=None if bone_vertices_lps is None else False,
+            fixation_pin_qc_reasons=(),
+            fixation_pin_qc_summary=None,
+            pin_plan=pin_plan,
+            reduction_plane_source=red_plane_source,
+            failure_reasons=ordered_fail,
+            warnings=tuple(warnings),
+        )
+
+    # Step 2: Construct Tier 3 implant guide sleeve geometry (aligned with ivn.guide).
+    implant_sleeves: List[ImplantGuideSleeveSpec] = []
+    for imp in implants:
+        p = np.asarray(imp.platform_lps, dtype=np.float64)
+        a = np.asarray(imp.axis_lps, dtype=np.float64)
+        bot = p - cfg.sleeve_offset_mm * a
+        top = p - (cfg.sleeve_offset_mm + cfg.sleeve_height_mm) * a
+        mid = 0.5 * (bot + top)
+        ref_pt = p - (cfg.sleeve_offset_mm + cfg.sleeve_height_mm + cfg.sleeve_lip_height_mm) * a
+        implant_sleeves.append(
+            ImplantGuideSleeveSpec(
+                site_id=imp.site_id,
+                platform_lps=imp.platform_lps,
+                axis_lps=imp.axis_lps,
+                bottom_center_lps=_to_vec3_tuple(bot),
+                center_lps=_to_vec3_tuple(mid),
+                top_center_lps=_to_vec3_tuple(top),
+                reference_point_lps=_to_vec3_tuple(ref_pt),
+                inner_diameter_mm=cfg.sleeve_inner_diameter_mm,
+                outer_diameter_mm=cfg.sleeve_outer_diameter_mm,
+                height_mm=cfg.sleeve_height_mm,
+                offset_mm=cfg.sleeve_offset_mm,
+                lip_diameter_mm=cfg.sleeve_lip_diameter_mm,
+                lip_height_mm=cfg.sleeve_lip_height_mm,
+            )
+        )
+
+    # Compute Tier 1 vertical elevation span around fixation pin sleeves along seating axis.
+    pin_sleeve_id = cfg.pin_diameter_mm + 2.0 * cfg.pin_sleeve_clearance_mm
+    pin_sleeve_od = pin_sleeve_id + 2.0 * cfg.pin_sleeve_wall_mm
+    pin_sleeve_r = pin_sleeve_od / 2.0
+
+    pin_sleeves: List[PinSleeveSpec] = []
+    pin_sleeve_cyls: List[Tuple[np.ndarray, np.ndarray, float, float]] = []
+    pin_elevs: List[float] = []
+    for idx, pin in enumerate(pin_plan.pins):
+        entry = np.asarray(pin.entry_point_lps, dtype=np.float64)
+        bone_face = np.asarray(pin.bone_entry_lps, dtype=np.float64)
+        u_in = np.asarray(pin.axis_entry_to_tip_lps, dtype=np.float64)
+        slv_h = max(pin.sleeve_to_bone_offset_mm, 1.5)
+        # If sleeve_to_bone_offset_mm < 1.5 mm, sleeve collar extends slightly outward for rigidity.
+        outer_face = bone_face - slv_h * u_in
+        pin_sleeves.append(
+            PinSleeveSpec(
+                sleeve_id=f"PSLV-{idx + 1}",
+                pin_id=pin.pin_id,
+                entry_lps=_to_vec3_tuple(outer_face),
+                bone_face_lps=pin.bone_entry_lps,
+                axis_entry_to_tip_lps=pin.axis_entry_to_tip_lps,
+                inner_diameter_mm=pin_sleeve_id,
+                outer_diameter_mm=pin_sleeve_od,
+                height_mm=slv_h,
+            )
+        )
+        pin_sleeve_cyls.append((outer_face, u_in, slv_h, pin_sleeve_r))
+        pin_elevs.append(float((bone_face - arch_ref) @ seat_vec))
+        pin_elevs.append(float((outer_face - arch_ref) @ seat_vec))
+
+    s_base_bot = min(pin_elevs) - pin_sleeve_r - cfg.base_flange_margin_mm
+    s_datum = max(pin_elevs) + pin_sleeve_r + cfg.base_flange_margin_mm
+    foundation_h = max(s_datum - s_base_bot, cfg.interlock_socket_depth_mm + 1.0)
+    s_datum = s_base_bot + foundation_h
+
+    base_bot_origin = arch_ref + s_base_bot * seat_vec
+    datum_origin = arch_ref + s_datum * seat_vec
+
+    # Tier 3 vertical envelope along seating axis.
+    sleeve_top_elevs = [
+        float((np.asarray(slv.reference_point_lps, dtype=np.float64) - arch_ref) @ seat_vec)
+        for slv in implant_sleeves
+    ]
+    s_t3_top = max(max(sleeve_top_elevs), s_datum + cfg.interlock_lug_boss_height_mm)
+    t3_height = max(s_t3_top - s_datum, cfg.base_wall_thickness_mm)
+    s_t3_top = s_datum + t3_height
+
+    # Precompute implant guide sleeve solid cylinders for exact 3D collision checks.
+    all_imp_sleeve_cyls: List[Tuple[np.ndarray, np.ndarray, float, float]] = []
+    for slv in implant_sleeves:
+        all_imp_sleeve_cyls.extend(_sleeve_cylinders_for_clearance(slv))
+
+    # Step 3: Place >= 3 strongly asymmetric keyed interlock sockets/lugs with adaptive buccal offset.
+    n_interlocks = cfg.interlock_count
+    lug_us = _asymmetric_interlock_us(n_interlocks)
+    # Place the oversized anti-rotation index key off-midline (index 1 for 3..4 lugs, index 2 otherwise).
+    key_idx = 1 if n_interlocks <= 4 else 2
+
+    std_lug_d = cfg.interlock_lug_diameter_mm
+    key_lug_d = std_lug_d + cfg.interlock_key_diameter_delta_mm
+    lug_diameters = [key_lug_d if i == key_idx else std_lug_d for i in range(n_interlocks)]
+    sock_inner_diameters = [d + 2.0 * interlock_clr for d in lug_diameters]
+    sock_outer_diameters = [d + 2.0 * cfg.interlock_socket_wall_mm for d in sock_inner_diameters]
+
+    lug_col_lo = s_datum - cfg.interlock_socket_depth_mm
+    lug_col_len = cfg.interlock_socket_depth_mm + max(cfg.interlock_lug_boss_height_mm, 1.0)
+    full_t3_lug_len = cfg.interlock_socket_depth_mm + t3_height
+    sock_len = cfg.interlock_socket_depth_mm
+
+    chosen_offset = cfg.interlock_buccal_offset_mm
+    chosen_sockets: List[InterlockSocketSpec] = []
+    best_min_slv_lug = -1.0
+    best_min_sock_pslv = -1.0
+    layout_found = False
+
+    n_steps = int(
+        math.floor((cfg.interlock_max_buccal_offset_mm - cfg.interlock_buccal_offset_mm) / cfg.interlock_buccal_step_mm)
+    ) + 1
+    for step_i in range(max(1, n_steps)):
+        cand_off = min(
+            cfg.interlock_max_buccal_offset_mm,
+            cfg.interlock_buccal_offset_mm + step_i * cfg.interlock_buccal_step_mm,
+        )
+        cand_sockets: List[InterlockSocketSpec] = []
+        min_slv_lug = float("inf")
+        min_sock_pslv = float("inf")
+
+        for i, u_val in enumerate(lug_us):
+            pt, b_hat = arch.sample(u_val)
+            b_plane = b_hat - float(b_hat @ seat_vec) * seat_vec
+            if float(np.linalg.norm(b_plane)) <= 1.0e-6:
+                raise StackableGuideCADError("seating_axis_lps: BUCCAL_NORMAL_COLLINEAR_WITH_SEATING_AXIS") from None
+            b_plane = b_plane / float(np.linalg.norm(b_plane))
+            cur_s = float((pt - arch_ref) @ seat_vec)
+            datum_pt = pt + (s_datum - cur_s) * seat_vec + cand_off * b_plane
+            sock_base = datum_pt - sock_len * seat_vec
+            lug_r = lug_diameters[i] / 2.0
+            sock_r_out = sock_outer_diameters[i] / 2.0
+
+            # Check exact 3D cylinder clearance against EVERY implant sleeve (+ lip) across full Tier 3 lug span.
+            for p_slv, u_slv, h_slv, r_slv in all_imp_sleeve_cyls:
+                d_sl = _cyl_pair_dist_fast(
+                    sock_base, seat_vec, max(lug_col_len, full_t3_lug_len), lug_r,
+                    p_slv, u_slv, h_slv, r_slv,
+                )
+                if d_sl < min_slv_lug:
+                    min_slv_lug = d_sl
+
+            # Check exact 3D cylinder clearance between Tier 1 socket housing and every fixation pin sleeve.
+            for p_ps, u_ps, h_ps, r_ps in pin_sleeve_cyls:
+                d_sp = _cyl_pair_dist_fast(
+                    sock_base, seat_vec, sock_len, sock_r_out,
+                    p_ps, u_ps, h_ps, r_ps,
+                )
+                if d_sp < min_sock_pslv:
+                    min_sock_pslv = d_sp
+
+            is_key = i == key_idx
+            cand_sockets.append(
+                InterlockSocketSpec(
+                    socket_id=f"SOCK-{i + 1}",
+                    station_u=_clean_zero(u_val),
+                    coupling_kind=cfg.coupling_kind,
+                    socket_center_lps=_to_vec3_tuple(datum_pt),
+                    socket_base_lps=_to_vec3_tuple(sock_base),
+                    axis_lps=seat_unit,
+                    socket_inner_diameter_mm=_clean_zero(sock_inner_diameters[i]),
+                    socket_outer_diameter_mm=_clean_zero(sock_outer_diameters[i]),
+                    lug_diameter_mm=_clean_zero(lug_diameters[i]),
+                    radial_clearance_mm=interlock_clr,
+                    socket_depth_mm=cfg.interlock_socket_depth_mm,
+                    is_index_key=is_key,
+                    polarity_tag="index_key_large" if is_key else "standard",
+                )
+            )
+
+        # Keep best candidate encountered (for diagnostic reporting even on fail).
+        if min(min_slv_lug, min_sock_pslv) > min(best_min_slv_lug, best_min_sock_pslv):
+            best_min_slv_lug = min_slv_lug
+            best_min_sock_pslv = min_sock_pslv
+            chosen_sockets = cand_sockets
+            chosen_offset = cand_off
+
+        if (
+            min_slv_lug >= cfg.min_sleeve_to_lug_clearance_mm - _boundary_tol(cfg.min_sleeve_to_lug_clearance_mm)
+            and min_sock_pslv > _CONTACT_TOL_MM
+        ):
+            layout_found = True
+            best_min_slv_lug = min_slv_lug
+            best_min_sock_pslv = min_sock_pslv
+            chosen_sockets = cand_sockets
+            chosen_offset = cand_off
+            break
+
+    if not layout_found:
+        if best_min_slv_lug < cfg.min_sleeve_to_lug_clearance_mm - _boundary_tol(cfg.min_sleeve_to_lug_clearance_mm):
+            failure_set.add("SLEEVE_TO_LUG_COLLISION")
+        if best_min_sock_pslv <= _CONTACT_TOL_MM:
+            failure_set.add("SOCKET_TO_PIN_SLEEVE_COLLISION")
+        failure_set.add("INTERLOCK_LAYOUT_INFEASIBLE")
+
+    # Check implant sleeve vs fixation pin sleeve clearance.
+    min_slv_pslv = float("inf")
+    for p_slv, u_slv, h_slv, r_slv in all_imp_sleeve_cyls:
+        for p_ps, u_ps, h_ps, r_ps in pin_sleeve_cyls:
+            d_ip = _cyl_pair_dist_fast(p_slv, u_slv, h_slv, r_slv, p_ps, u_ps, h_ps, r_ps)
+            if d_ip < min_slv_pslv:
+                min_slv_pslv = d_ip
+    if min_slv_pslv < cfg.min_sleeve_to_pin_sleeve_clearance_mm - _boundary_tol(cfg.min_sleeve_to_pin_sleeve_clearance_mm):
+        failure_set.add("SLEEVE_TO_PIN_SLEEVE_COLLISION")
+
+    # Pairwise implant sleeve-to-sleeve clearance telemetry.
+    min_slv_slv: Optional[float] = None
+    if len(implant_sleeves) >= 2:
+        best_ss = float("inf")
+        for i in range(len(implant_sleeves)):
+            cyls_i = _sleeve_cylinders_for_clearance(implant_sleeves[i])
+            for j in range(i + 1, len(implant_sleeves)):
+                cyls_j = _sleeve_cylinders_for_clearance(implant_sleeves[j])
+                for pi, ui, hi, ri in cyls_i:
+                    for pj, uj, hj, rj in cyls_j:
+                        d_ss = _cyl_pair_dist_fast(pi, ui, hi, ri, pj, uj, hj, rj)
+                        if d_ss < best_ss:
+                            best_ss = d_ss
+        min_slv_slv = _clean_zero(best_ss)
+
+    # Step 4: Verify asymmetric anti-rotation index key proof.
+    anti_rot = verify_anti_rotation_key(
+        [s.socket_center_lps for s in chosen_sockets],
+        [s.socket_inner_diameter_mm for s in chosen_sockets],
+        [s.lug_diameter_mm for s in chosen_sockets],
+        seat_unit,
+        tolerance_mm=interlock_clr,
+        socket_ids=[s.socket_id for s in chosen_sockets],
+    )
+    if not anti_rot.anti_rotation_verified:
+        failure_set.add("ANTI_ROTATION_KEY_FAILED")
+
+    # Step 5: Assemble Tier 1, optional Tier 2, Tier 3, and optional Tier 4.
+    base_inner, base_outer = _build_band_polylines(
+        arch,
+        s_base_bot + 0.5 * foundation_h,
+        arch_ref,
+        seat_vec,
+        inner_offset_mm=cfg.base_wall_thickness_mm,
+        outer_offset_mm=chosen_offset + cfg.interlock_socket_wall_mm,
+    )
+    tier1 = BaseFoundationTierSpec(
+        tier_id="tier1_base_foundation",
+        tier_index=1,
+        support_mode=cfg.support_mode,
+        seating_axis_lps=seat_unit,
+        foundation_height_mm=_clean_zero(foundation_h),
+        base_bottom_origin_lps=_to_vec3_tuple(base_bot_origin),
+        mating_datum_origin_lps=_to_vec3_tuple(datum_origin),
+        wall_thickness_mm=cfg.base_wall_thickness_mm,
+        fixation_pins=pin_plan.pins,
+        pin_sleeves=tuple(pin_sleeves),
+        interlock_sockets=tuple(chosen_sockets),
+        arch_band_inner_lps=base_inner,
+        arch_band_outer_lps=base_outer,
+        min_socket_to_pin_sleeve_clearance_mm=_clean_zero(max(0.0, best_min_sock_pslv)) if best_min_sock_pslv != float("inf") else 0.0,
+    )
+
+    phase_heights: Dict[str, float] = {"base_only": _clean_zero(foundation_h)}
+
+    # Prepare BoneReductionPlaneSpec for cross-contract stackable_guide_qc.
+    plat_tuples = tuple(imp.platform_lps for imp in implants)
+    plat_axes = tuple(imp.axis_lps for imp in implants)
+    plat_radii = tuple(imp.radius_mm for imp in implants)
+
+    if inc_reduction:
+        assert red_plane_origin is not None
+        qc_plane_origin = _to_vec3_tuple(red_plane_origin)
+    else:
+        # Derive reference tangent plane at highest tilted implant rim along occlusal normal.
+        highest_rim_s = max(
+            float((np.asarray(imp.platform_lps, dtype=np.float64) - arch_ref) @ occ_vec)
+            + imp.radius_mm * min(1.0, float(np.linalg.norm(np.cross(np.asarray(imp.axis_lps, dtype=np.float64), occ_vec))))
+            for imp in implants
+        )
+        qc_plane_origin = _to_vec3_tuple(arch_ref + (highest_rim_s + cfg.min_reduction_plane_clearance_mm) * occ_vec)
+
+    red_plane_spec = BoneReductionPlaneSpec(
+        plane_point_lps=qc_plane_origin,
+        occlusal_normal_lps=occ_unit,
+        target_restorative_space_mm=cfg.target_restorative_space_mm,
+    )
+
+    # Tier 3 (mandatory implant drilling tier).
+    t3_lugs = _make_mating_lugs(
+        chosen_sockets,
+        tier_index=3,
+        tier_tag="T3",
+        seat_vec=seat_vec,
+        boss_height_mm=cfg.interlock_lug_boss_height_mm,
+    )
+    t3_stack_h = _clean_zero(foundation_h + t3_height)
+    phase_heights["with_implant_drilling"] = t3_stack_h
+    tier3 = ImplantDrillingTierSpec(
+        tier_id="tier3_implant_drilling",
+        tier_index=3,
+        seating_axis_lps=seat_unit,
+        mating_lugs=t3_lugs,
+        implant_sleeves=tuple(implant_sleeves),
+        sleeve_centers_lps=tuple(s.center_lps for s in implant_sleeves),
+        sleeve_axes_lps=tuple(s.axis_lps for s in implant_sleeves),
+        sleeve_outer_diameters_mm=tuple(s.outer_diameter_mm for s in implant_sleeves),
+        sleeve_inner_diameters_mm=tuple(s.inner_diameter_mm for s in implant_sleeves),
+        sleeve_heights_mm=tuple(s.height_mm for s in implant_sleeves),
+        min_sleeve_to_lug_clearance_mm=_clean_zero(best_min_slv_lug),
+        min_sleeve_to_pin_sleeve_clearance_mm=_clean_zero(min_slv_pslv),
+        min_sleeve_to_sleeve_clearance_mm=min_slv_slv,
+        tier_height_mm=_clean_zero(t3_height),
+        stack_top_offset_mm=t3_stack_h,
+    )
+
+    # Tier 4 (optional prosthetic pickup tier).
+    tier4: Optional[ProstheticPickupTierSpec] = None
+    if inc_pickup:
+        t4_lugs = _make_mating_lugs(
+            chosen_sockets,
+            tier_index=4,
+            tier_tag="T4",
+            seat_vec=seat_vec,
+            boss_height_mm=cfg.interlock_lug_boss_height_mm,
+        )
+        ports: List[PickupPortSpec] = []
+        port_tops: List[float] = []
+        for idx, imp in enumerate(implants):
+            p = np.asarray(imp.platform_lps, dtype=np.float64)
+            coronal_ax = -np.asarray(imp.axis_lps, dtype=np.float64)
+            port_base = p + cfg.pickup_port_offset_mm * coronal_ax
+            port_ctr = port_base + 0.5 * cfg.pickup_port_height_mm * coronal_ax
+            port_top = port_base + cfg.pickup_port_height_mm * coronal_ax
+            port_tops.append(float((port_top - arch_ref) @ seat_vec))
+            ports.append(
+                PickupPortSpec(
+                    port_id=f"PORT-{idx + 1}",
+                    site_id=imp.site_id,
+                    port_center_lps=_to_vec3_tuple(port_ctr),
+                    axis_lps=_to_vec3_tuple(coronal_ax),
+                    port_diameter_mm=cfg.pickup_port_diameter_mm,
+                    port_height_mm=cfg.pickup_port_height_mm,
+                )
+            )
+        stop_us = (0.15, 0.50, 0.85) if cfg.occlusal_stop_count == 3 else _asymmetric_interlock_us(cfg.occlusal_stop_count)
+        stops: List[OcclusalStopPinSpec] = []
+        stop_tops: List[float] = []
+        for idx, su in enumerate(stop_us):
+            pt, b_hat = arch.sample(su)
+            cur_s = float((pt - arch_ref) @ seat_vec)
+            stop_base = pt + (s_datum - cur_s) * seat_vec + (cfg.base_wall_thickness_mm + 1.5) * b_hat
+            stop_tip = stop_base + cfg.occlusal_stop_height_mm * seat_vec
+            stop_tops.append(float((stop_tip - arch_ref) @ seat_vec))
+            stops.append(
+                OcclusalStopPinSpec(
+                    stop_id=f"STOP-{idx + 1}",
+                    station_u=_clean_zero(su),
+                    base_lps=_to_vec3_tuple(stop_base),
+                    tip_lps=_to_vec3_tuple(stop_tip),
+                    axis_lps=seat_unit,
+                    diameter_mm=cfg.occlusal_stop_diameter_mm,
+                    height_mm=cfg.occlusal_stop_height_mm,
+                )
+            )
+        s_t4_top = max(max(port_tops), max(stop_tops), s_datum + cfg.occlusal_stop_height_mm)
+        t4_height = max(s_t4_top - s_datum, cfg.interlock_lug_boss_height_mm)
+        t4_stack_h = _clean_zero(foundation_h + t4_height)
+        phase_heights["with_prosthetic_pickup"] = t4_stack_h
+        tier4 = ProstheticPickupTierSpec(
+            tier_id="tier4_prosthetic_pickup",
+            tier_index=4,
+            enabled=True,
+            seating_axis_lps=seat_unit,
+            mating_lugs=t4_lugs,
+            pickup_ports=tuple(ports),
+            occlusal_stop_pins=tuple(stops),
+            tier_height_mm=_clean_zero(t4_height),
+            stack_top_offset_mm=t4_stack_h,
+        )
+
+    # Precompute Tier 2 height if enabled so total_stack_height_mm includes all active phases.
+    t2_offset_from_datum = 0.0
+    t2_height = 0.0
+    if inc_reduction:
+        assert red_plane_origin is not None
+        s_red = float((red_plane_origin - arch_ref) @ seat_vec)
+        t2_offset_from_datum = s_red - s_datum
+        t2_height = max(
+            t2_offset_from_datum + cfg.reduction_cut_window_height_mm,
+            cfg.interlock_lug_boss_height_mm,
+            cfg.reduction_cut_window_height_mm,
+        )
+        phase_heights["with_bone_reduction"] = _clean_zero(foundation_h + t2_height)
+
+    total_stack_h = _clean_zero(max(phase_heights.values()))
+    if total_stack_h > cfg.max_total_stack_height_mm + _boundary_tol(cfg.max_total_stack_height_mm):
+        failure_set.add("STACK_HEIGHT_BUDGET_EXCEEDED")
+
+    # Step 6: Cross-contract QC via ivn.stackable_guide_qc (with Wave20 SG-1 tilted-rim check!).
+    qc_anchors = tuple(
+        IndexingAnchorSpec(
+            anchor_id=sock.socket_id,
+            base_point_lps=sock.socket_center_lps,
+            carrier_point_lps=lug.lug_center_lps,
+            axis_lps=seat_unit,
+            nominal_radius_mm=lug.lug_diameter_mm / 2.0,
+            coupling_kind=sock.coupling_kind,
+        )
+        for sock, lug in zip(chosen_sockets, t3_lugs)
+    )
+    sqc_thresholds = StackableGuideThresholds(
+        min_indexing_anchors=3,
+        max_anchor_position_mismatch_mm=cfg.max_anchor_position_mismatch_mm,
+        max_anchor_axis_divergence_deg=cfg.max_anchor_axis_divergence_deg,
+        min_anchor_tripod_span_mm=cfg.min_anchor_tripod_span_mm,
+        min_anchor_tripod_area_mm2=cfg.min_anchor_tripod_area_mm2,
+        min_reduction_plane_clearance_mm=cfg.min_reduction_plane_clearance_mm,
+        max_total_stack_height_mm=cfg.max_total_stack_height_mm,
+        max_seating_gap_mm=cfg.max_seating_gap_mm,
+    )
+    try:
+        sqc: StackableGuideAssemblyQC = evaluate_stackable_guide_assembly_qc(
+            qc_anchors,
+            reduction_plane=red_plane_spec,
+            implant_platforms_lps=plat_tuples,
+            total_stack_height_mm=total_stack_h,
+            inter_tier_seating_gap_mm=interlock_clr,
+            thresholds=sqc_thresholds,
+            assembly_id=clean_assembly_id,
+            implant_platform_axes_lps=plat_axes,
+            implant_platform_radii_mm=plat_radii,
+        )
+    except StackableGuideError as exc:
+        raise StackableGuideCADError(f"stackable_guide_qc: {exc}") from None
+
+    sqc_summary: Dict[str, Any] = {
+        "status": sqc.status,
+        "passed": sqc.passed,
+        "failure_reasons": list(sqc.failure_reasons),
+        "n_anchors": sqc.n_anchors,
+        "max_anchor_position_mismatch_mm": sqc.max_anchor_position_mismatch_mm,
+        "kabsch_rms_mm": sqc.kabsch_rms_mm,
+        "improper_reflection_detected": sqc.improper_reflection_detected,
+        "max_anchor_axis_divergence_deg": sqc.max_anchor_axis_divergence_deg,
+        "anchor_tripod_span_mm": sqc.anchor_tripod_span_mm,
+        "anchor_tripod_area_mm2": sqc.anchor_tripod_area_mm2,
+        "min_reduction_plane_clearance_mm": sqc.min_reduction_plane_clearance_mm,
+        "min_prosthetic_conversion_space_mm": sqc.min_prosthetic_conversion_space_mm,
+        "platform_rim_clearance_checked": sqc.platform_rim_clearance_checked,
+    }
+    if not sqc.passed:
+        failure_set.add("STACKABLE_QC_FAILED")
+        if "BONE_REDUCTION_CLEARANCE_VIOLATION" in sqc.failure_reasons:
+            failure_set.add("BONE_REDUCTION_CLEARANCE_VIOLATION")
+
+    # Build Tier 2 now using exact Wave20 SG-1 rim clearances from stackable_guide_qc.
+    tier2: Optional[BoneReductionTierSpec] = None
+    if inc_reduction:
+        assert red_plane_origin is not None
+        s_red = float((red_plane_origin - arch_ref) @ seat_vec)
+        t2_lugs = _make_mating_lugs(
+            chosen_sockets,
+            tier_index=2,
+            tier_tag="T2",
+            seat_vec=seat_vec,
+            boss_height_mm=cfg.interlock_lug_boss_height_mm,
+        )
+        cut_inner, cut_outer = _build_band_polylines(
+            arch,
+            0.0,
+            red_plane_origin,
+            occ_vec,
+            inner_offset_mm=cfg.reduction_cut_window_margin_mm,
+            outer_offset_mm=cfg.reduction_cut_window_margin_mm + cfg.base_wall_thickness_mm,
+        )
+        tier2 = BoneReductionTierSpec(
+            tier_id="tier2_bone_reduction",
+            tier_index=2,
+            enabled=True,
+            seating_axis_lps=seat_unit,
+            mating_lugs=t2_lugs,
+            reduction_plane_origin_lps=_to_vec3_tuple(red_plane_origin),
+            occlusal_normal_lps=occ_unit,
+            reduction_plane_z_mm=_clean_zero(float(red_plane_origin[2])),
+            cut_window_height_mm=cfg.reduction_cut_window_height_mm,
+            cut_window_offset_from_datum_mm=_clean_zero(t2_offset_from_datum),
+            cut_window_inner_lps=cut_inner,
+            cut_window_outer_lps=cut_outer,
+            tier_height_mm=_clean_zero(t2_height),
+            stack_top_offset_mm=_clean_zero(foundation_h + t2_height),
+            per_platform_reduction_clearance_mm=sqc.per_platform_reduction_clearance_mm,
+            min_platform_reduction_clearance_mm=sqc.min_reduction_plane_clearance_mm,
+        )
+
+    # Step 7: Optional cross-contract QC via ivn.fixation_pin_qc when closed bone mesh is supplied.
+    fp_qc_status = "NOT_RUN_NO_BONE_MESH"
+    fp_qc_passed: Optional[bool] = None
+    fp_qc_reasons: Tuple[str, ...] = ()
+    fp_qc_summary: Optional[Dict[str, Any]] = None
+
+    if bone_vertices_lps is not None and bone_faces is not None:
+        if fixation_pin_thresholds is None:
+            fp_th = FixationPinThresholds(
+                min_pin_count=3,
+                min_bone_engagement_mm=2.0,
+                max_lingual_protrusion_mm=2.0,
+                max_entry_skive_angle_deg=45.0,
+                min_implant_clearance_mm=cfg.min_pin_implant_clearance_mm,
+                min_vital_structure_clearance_mm=cfg.min_pin_hazard_clearance_mm,
+                min_inter_pin_clearance_mm=cfg.min_inter_pin_clearance_mm,
+                min_pin_spread_span_mm=cfg.min_anchor_tripod_span_mm,
+            )
+            th_source = "config_derived_draft_ai"
+        else:
+            if type(fixation_pin_thresholds) is not FixationPinThresholds:
+                raise StackableGuideCADError("fixation_pin_thresholds: INVALID_TYPE") from None
+            fp_th = fixation_pin_thresholds
+            th_source = "caller"
+        try:
+            fp_qc: FixationPinQC = evaluate_fixation_pin_qc(
+                tuple(p.to_fixation_pin_qc_spec() for p in pin_plan.pins),
+                bone_vertices_lps=bone_vertices_lps,
+                bone_faces=bone_faces,
+                planned_implants=tuple(imp.to_implant_obstacle_spec() for imp in implants),
+                vital_structures=haz_polys,
+                thresholds=fp_th,
+                case_id=f"{clean_assembly_id}-FQC",
+            )
+        except FixationPinError as exc:
+            raise StackableGuideCADError(f"fixation_pin_qc: {exc}") from None
+        fp_qc_status = fp_qc.status
+        fp_qc_passed = fp_qc.passed
+        fp_qc_reasons = fp_qc.failure_reasons
+        fp_qc_summary = {
+            "status": fp_qc.status,
+            "passed": fp_qc.passed,
+            "failure_reasons": list(fp_qc.failure_reasons),
+            "thresholds_source": th_source,
+            "bone_mesh_valid": fp_qc.bone_mesh_valid,
+            "n_pins": fp_qc.n_pins,
+            "min_bone_engagement_mm": fp_qc.min_bone_engagement_mm,
+            "max_lingual_protrusion_mm": fp_qc.max_lingual_protrusion_mm,
+            "max_entry_skive_angle_deg": fp_qc.max_entry_skive_angle_deg,
+            "min_implant_clearance_mm": fp_qc.min_implant_clearance_mm,
+            "min_vital_structure_clearance_mm": fp_qc.min_vital_structure_clearance_mm,
+            "min_inter_pin_clearance_mm": fp_qc.min_inter_pin_clearance_mm,
+            "pin_spread_span_mm": fp_qc.pin_spread_span_mm,
+        }
+        if not fp_qc.passed:
+            failure_set.add("FIXATION_PIN_QC_FAILED")
+
+    ordered_failures = tuple(r for r in STACKABLE_ASSEMBLY_FAILURE_REASONS if r in failure_set)
+    try:
+        _validate_closed_failure_reasons(
+            ordered_failures, _STACKABLE_ASSEMBLY_FAILURE_SET, field_name="failure_reasons"
+        )
+    except PhiF06GuardError as exc:
+        raise StackableGuideCADError(str(exc)) from None
+
+    passed = len(ordered_failures) == 0
+    return StackableGuideAssembly(
+        assembly_id=clean_assembly_id,
+        status="PASS" if passed else "FAIL",
+        passed=passed,
+        preset_source=cfg.preset_source,
+        seating_axis_lps=seat_unit,
+        occlusal_normal_lps=occ_unit,
+        interlock_seating_clearance_mm=interlock_clr,
+        interlock_clearance_in_spec=clr_in_spec,
+        anti_rotation_proof=anti_rot,
+        base_foundation_tier=tier1,
+        bone_reduction_tier=tier2,
+        implant_drilling_tier=tier3,
+        prosthetic_pickup_tier=tier4,
+        phase_stack_heights_mm=phase_heights,
+        total_stack_height_mm=total_stack_h,
+        max_total_stack_height_mm=cfg.max_total_stack_height_mm,
+        stackable_guide_qc_status=sqc.status,
+        stackable_guide_qc_passed=sqc.passed,
+        stackable_guide_qc_reasons=sqc.failure_reasons,
+        stackable_guide_qc_summary=sqc_summary,
+        fixation_pin_qc_status=fp_qc_status,
+        fixation_pin_qc_passed=fp_qc_passed,
+        fixation_pin_qc_reasons=fp_qc_reasons,
+        fixation_pin_qc_summary=fp_qc_summary,
+        pin_plan=pin_plan,
+        reduction_plane_source=red_plane_source,
+        failure_reasons=ordered_failures,
+        warnings=tuple(warnings),
+    )
