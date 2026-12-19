@@ -1715,6 +1715,25 @@ def _project_point_onto_frustum(pt: np.ndarray, u: np.ndarray, length_mm: float,
     )
 
 
+def _cross3_exact_dir_and_norm(
+    ax: float, ay: float, az: float, bx: float, by: float, bz: float
+) -> Tuple[float, float, float, float]:
+    """Exact cross-product unit direction and norm, avoiding cancellation near parallel."""
+    fax, fay, faz = Fraction(ax), Fraction(ay), Fraction(az)
+    fbx, fby, fbz = Fraction(bx), Fraction(by), Fraction(bz)
+    cx = fay * fbz - faz * fby
+    cy = faz * fbx - fax * fbz
+    cz = fax * fby - fay * fbx
+    sc = max(abs(cx), abs(cy), abs(cz))
+    if sc == 0:
+        return 0.0, 0.0, 0.0, 0.0
+    scx, scy, scz = float(cx / sc), float(cy / sc), float(cz / sc)
+    sn = math.hypot(scx, scy, scz)
+    if sn == 0.0:
+        return 0.0, 0.0, 0.0, 0.0
+    return scx / sn, scy / sn, scz / sn, float(sc) * sn
+
+
 def _frustum_support_local(d: np.ndarray, u: np.ndarray, length_mm: float, r0: float, r1: float) -> np.ndarray:
     dx, dy, dz = float(d[0]), float(d[1]), float(d[2])
     ux, uy, uz = float(u[0]), float(u[1]), float(u[2])
@@ -1722,13 +1741,17 @@ def _frustum_support_local(d: np.ndarray, u: np.ndarray, length_mm: float, r0: f
     du = dx * ux + dy * uy + dz * uz
     if dn == 0.0:
         return u * length_mm if du > 0.0 else np.zeros(3, dtype=np.float64)
-    # Cross product avoids catastrophic cancellation in d - (d.u)*u near +-u
-    # and keeps the radial direction orthogonal to u.
+    # Cross product avoids catastrophic cancellation in d - (d.u)*u near +-u;
+    # fall back to exact rational cross when nearly parallel to avoid radial drift.
     cx, cy, cz = _cross3(dx, dy, dz, ux, uy, uz)
     npp = math.hypot(cx, cy, cz)
-    if npp <= 1e-15 * dn:
-        return u * length_mm if du > 0.0 else np.zeros(3, dtype=np.float64)
-    rx, ry, rz = _cross3(ux, uy, uz, cx, cy, cz)
+    if npp <= 1e-2 * dn:
+        ex, ey, ez, npp = _cross3_exact_dir_and_norm(dx, dy, dz, ux, uy, uz)
+        if npp == 0.0:
+            return u * length_mm if du > 0.0 else np.zeros(3, dtype=np.float64)
+        rx, ry, rz = _cross3(ux, uy, uz, ex, ey, ez)
+    else:
+        rx, ry, rz = _cross3(ux, uy, uz, cx, cy, cz)
     ndp = math.hypot(rx, ry, rz)
     if ndp == 0.0:
         return u * length_mm if du > 0.0 else np.zeros(3, dtype=np.float64)
@@ -1779,9 +1802,13 @@ def _frustum_dual_lb(
     u2x, u2y, u2z = float(u2[0]), float(u2[1]), float(u2[2])
     du1 = -(nx * u1x + ny * u1y + nz * u1z)
     np1 = math.hypot(*_cross3(nx, ny, nz, u1x, u1y, u1z))
+    if np1 <= 1e-2:
+        _, _, _, np1 = _cross3_exact_dir_and_norm(nx, ny, nz, u1x, u1y, u1z)
     h1 = max(r10 * np1, L1 * du1 + r11 * np1)
     du2 = nx * u2x + ny * u2y + nz * u2z
     np2 = math.hypot(*_cross3(nx, ny, nz, u2x, u2y, u2z))
+    if np2 <= 1e-2:
+        _, _, _, np2 = _cross3_exact_dir_and_norm(nx, ny, nz, u2x, u2y, u2z)
     n_rel = nx * float(rel[0]) + ny * float(rel[1]) + nz * float(rel[2])
     h2 = n_rel + max(r20 * np2, L2 * du2 + r21 * np2)
     return -(h1 + h2)
@@ -2001,13 +2028,131 @@ def _closest_axis_pair(
     return min(pairs, key=lambda pair: float(np.linalg.norm(pair[0] - pair[1])))
 
 
-def _pt_seg_dist_2d(px: float, py: float, ax: float, ay: float, bx: float, by: float) -> float:
+def _frac_sqrt_bounds(q: Fraction, prec_bits: int = 128) -> Tuple[Fraction, Fraction]:
+    """Exact rational enclosure (lo, hi) with lo <= sqrt(q) <= hi and rel width <= 2^-prec_bits."""
+    if q <= 0:
+        z = Fraction(0)
+        return z, z
+    n, d = q.numerator, q.denominator
+    shift = max(0, prec_bits - (n.bit_length() - d.bit_length()) // 2)
+    m = (n * d) << (2 * shift)
+    denom = d << shift
+    r = math.isqrt(m)
+    lo = Fraction(r, denom)
+    if r * r == m:
+        return lo, lo
+    return lo, Fraction(r + 1, denom)
+
+
+def _pt_seg_dist2_frac(
+    px: Fraction, py: Fraction, ax: Fraction, ay: Fraction, bx: Fraction, by: Fraction
+) -> Fraction:
+    zero = Fraction(0)
     dx, dy = bx - ax, by - ay
     den = dx * dx + dy * dy
-    if den <= 0.0:
-        return math.hypot(px - ax, py - ay)
-    t = min(max(((px - ax) * dx + (py - ay) * dy) / den, 0.0), 1.0)
-    return math.hypot(px - (ax + t * dx), py - (ay + t * dy))
+    if den <= zero:
+        ex, ey = px - ax, py - ay
+        return ex * ex + ey * ey
+    pax, pay = px - ax, py - ay
+    num = pax * dx + pay * dy
+    if num <= zero:
+        return pax * pax + pay * pay
+    if num >= den:
+        pbx, pby = px - bx, py - by
+        return pbx * pbx + pby * pby
+    cross = pax * dy - pay * dx
+    return (cross * cross) / den
+
+
+def _parallel_frustum_distance_exact(
+    rx: float,
+    ry: float,
+    rz: float,
+    u1x: float,
+    u1y: float,
+    u1z: float,
+    L1: float,
+    r10: float,
+    r11: float,
+    L2: float,
+    r20: float,
+    r21: float,
+    sgn: float,
+) -> Tuple[float, bool]:
+    """Exact rational 2D trapezoid overlap and distance for parallel/antiparallel frustums."""
+    zero = Fraction(0)
+    frx, fry, frz = Fraction(rx), Fraction(ry), Fraction(rz)
+    fu1x, fu1y, fu1z = Fraction(u1x), Fraction(u1y), Fraction(u1z)
+    fL1, fr10, fr11 = Fraction(L1), Fraction(r10), Fraction(r11)
+    fL2, fr20, fr21 = Fraction(L2), Fraction(r20), Fraction(r21)
+    tol_f = Fraction(_CONTACT_TOL_MM)
+    tol_sq = tol_f * tol_f
+
+    dot_u = frx * fu1x + fry * fu1y + frz * fu1z
+    u_sq = fu1x * fu1x + fu1y * fu1y + fu1z * fu1z
+    cx = fry * fu1z - frz * fu1y
+    cy = frz * fu1x - frx * fu1z
+    cz = frx * fu1y - fry * fu1x
+    cross_sq = cx * cx + cy * cy + cz * cz
+
+    u_lo, u_hi = _frac_sqrt_bounds(u_sq, 192)
+    if dot_u >= zero:
+        s0_lo, s0_hi = dot_u / u_hi, dot_u / u_lo
+    else:
+        s0_lo, s0_hi = dot_u / u_lo, dot_u / u_hi
+    s0 = (s0_lo + s0_hi) / 2
+    c_lo, c_hi = _frac_sqrt_bounds(cross_sq, 192)
+    d_perp = (c_lo / u_hi + c_hi / u_lo) / 2
+
+    if sgn > 0.0:
+        lo2, hi2, ra2, rb2 = s0, s0 + fL2, fr20, fr21
+    else:
+        lo2, hi2, ra2, rb2 = s0 - fL2, s0, fr21, fr20
+
+    def _rad_at(
+        t_val: Fraction,
+        lo_v: Fraction,
+        hi_v: Fraction,
+        len_v: Fraction,
+        ra_v: Fraction,
+        rb_v: Fraction,
+    ) -> Fraction:
+        if t_val == lo_v:
+            return ra_v
+        if t_val == hi_v:
+            return rb_v
+        if len_v <= zero:
+            return ra_v if ra_v >= rb_v else rb_v
+        return ra_v + (rb_v - ra_v) * ((t_val - lo_v) / len_v)
+
+    ov_lo = zero if zero >= lo2 else lo2
+    ov_hi = fL1 if fL1 <= hi2 else hi2
+    if ov_lo <= ov_hi:
+        for tc in (ov_lo, ov_hi):
+            rr1 = _rad_at(tc, zero, fL1, fL1, fr10, fr11)
+            rr2 = _rad_at(tc, lo2, hi2, fL2, ra2, rb2)
+            if d_perp <= rr1 + rr2 + tol_f:
+                return 0.0, True
+
+    poly1 = ((zero, -fr10), (zero, fr10), (fL1, fr11), (fL1, -fr11))
+    poly2 = ((lo2, d_perp - ra2), (lo2, d_perp + ra2), (hi2, d_perp + rb2), (hi2, d_perp - rb2))
+    best_d2: Optional[Fraction] = None
+    for px, py in poly1:
+        for k in range(4):
+            nk = (k + 1) & 3
+            d2 = _pt_seg_dist2_frac(px, py, poly2[k][0], poly2[k][1], poly2[nk][0], poly2[nk][1])
+            if best_d2 is None or d2 < best_d2:
+                best_d2 = d2
+    for px, py in poly2:
+        for k in range(4):
+            nk = (k + 1) & 3
+            d2 = _pt_seg_dist2_frac(px, py, poly1[k][0], poly1[k][1], poly1[nk][0], poly1[nk][1])
+            if best_d2 is None or d2 < best_d2:
+                best_d2 = d2
+    if best_d2 is None or best_d2 <= tol_sq:
+        return 0.0, True
+    d_lo, d_hi = _frac_sqrt_bounds(best_d2, 64)
+    return _clean_zero(float((d_lo + d_hi) / 2)), False
 
 
 def _frustum_pair_distance(
@@ -2033,39 +2178,9 @@ def _frustum_pair_distance(
     if math.hypot(cux, cuy, cuz) * max_dim <= 1e-13:
         sgn = 1.0 if (u1x * u2x + u1y * u2y + u1z * u2z) >= 0.0 else -1.0
         rx, ry, rz = float(rel[0]), float(rel[1]), float(rel[2])
-        s0 = rx * u1x + ry * u1y + rz * u1z
-        d_perp = math.hypot(*_cross3(rx, ry, rz, u1x, u1y, u1z))
-        t2_a, t2_b = s0, s0 + sgn * L2
-        if t2_a <= t2_b:
-            lo2, hi2, ra2, rb2 = t2_a, t2_b, r20, r21
-        else:
-            lo2, hi2, ra2, rb2 = t2_b, t2_a, r21, r20
-        ov_lo, ov_hi = max(0.0, lo2), min(L1, hi2)
-        if ov_lo <= ov_hi:
-            for tc in (ov_lo, ov_hi):
-                rr1 = r10 + (r11 - r10) * (tc / L1) if L1 > 0.0 else max(r10, r11)
-                frac2 = min(1.0, max(0.0, (tc - lo2) / L2)) if L2 > 0.0 else 0.0
-                rr2 = ra2 + (rb2 - ra2) * frac2
-                if d_perp <= rr1 + rr2 + _CONTACT_TOL_MM:
-                    return 0.0, True
-        poly1 = ((0.0, -r10), (0.0, r10), (L1, r11), (L1, -r11))
-        poly2 = ((lo2, d_perp - ra2), (lo2, d_perp + ra2), (hi2, d_perp + rb2), (hi2, d_perp - rb2))
-        best = float("inf")
-        for px, py in poly1:
-            for k in range(4):
-                nk = (k + 1) & 3
-                d_e = _pt_seg_dist_2d(px, py, poly2[k][0], poly2[k][1], poly2[nk][0], poly2[nk][1])
-                if d_e < best:
-                    best = d_e
-        for px, py in poly2:
-            for k in range(4):
-                nk = (k + 1) & 3
-                d_e = _pt_seg_dist_2d(px, py, poly1[k][0], poly1[k][1], poly1[nk][0], poly1[nk][1])
-                if d_e < best:
-                    best = d_e
-        if best <= _CONTACT_TOL_MM:
-            return 0.0, True
-        return _clean_zero(best), False
+        return _parallel_frustum_distance_exact(
+            rx, ry, rz, u1x, u1y, u1z, L1, r10, r11, L2, r20, r21, sgn
+        )
 
     scale = max(max_dim, float(np.linalg.norm(rel)))
     err_lb = 64.0 * math.ulp(scale)
@@ -2091,6 +2206,9 @@ def _frustum_pair_distance(
             unit_n = _unit_dir_safe(direction)
             if unit_n is not None:
                 best_n = unit_n
+                a_s = _frustum_support_local(-unit_n, u1, L1, r10, r11)
+                b_s = rel + _frustum_support_local(unit_n, u2, L2, r20, r21)
+                _update_ub(a_s, b_s)
         return lb_val
 
     def _update_lb_pair(pa_pt: np.ndarray, pb_pt: np.ndarray) -> None:
@@ -2111,16 +2229,210 @@ def _frustum_pair_distance(
             _update_lb(-gn)
         n1 = _frustum_cone_normal(pa_pt, u1, L1, r10, r11)
         if n1 is not None:
-            _update_lb(n1)
+            _update_lb(-n1)
         n2 = _frustum_cone_normal(pb_pt - rel, u2, L2, r20, r21)
         if n2 is not None:
-            _update_lb(-n2)
+            _update_lb(n2)
 
     def _certified() -> Optional[Tuple[float, bool]]:
-        if best_ub <= _CONTACT_TOL_MM:
+        if best_ub <= _CONTACT_TOL_MM and best_lb <= _CONTACT_TOL_MM + err_lb:
             return 0.0, True
         if best_lb > _CONTACT_TOL_MM + err_lb and (best_ub - best_lb) <= gap_tol:
             return _clean_zero(best_ub), False
+        return None
+
+    def _probe_facing_caps_dual() -> Optional[Tuple[float, bool]]:
+        # Bounded spherical 2-circle intersection fixed-point search for nearly parallel
+        # facing cap rims (closes tiny-tilt rim-to-rim gaps to gap_tol in O(1)).
+        zero3 = np.zeros(3, dtype=np.float64)
+        caps1 = ((zero3, -u1, r10), (L1 * u1, u1, r11))
+        caps2 = ((rel, -u2, r20), (rel + L2 * u2, u2, r21))
+        for c1, n1_out, r1_cap in caps1:
+            for c2, n2_out, r2_cap in caps2:
+                d1 = -n1_out
+                d2 = n2_out
+                d1x, d1y, d1z = float(d1[0]), float(d1[1]), float(d1[2])
+                d2x, d2y, d2z = float(d2[0]), float(d2[1]), float(d2[2])
+                if d1x * d2x + d1y * d2y + d1z * d2z < 0.9:
+                    continue
+                n0 = _unit_dir_safe(d1 + d2)
+                if n0 is None:
+                    continue
+                _update_lb(n0)
+                cert_c = _certified()
+                if cert_c is not None:
+                    return cert_c
+                n0x, n0y, n0z = float(n0[0]), float(n0[1]), float(n0[2])
+                ax, ay, az = abs(n0x), abs(n0y), abs(n0z)
+                if ax <= ay and ax <= az:
+                    ref_x, ref_y, ref_z = 1.0, 0.0, 0.0
+                elif ay <= az:
+                    ref_x, ref_y, ref_z = 0.0, 1.0, 0.0
+                else:
+                    ref_x, ref_y, ref_z = 0.0, 0.0, 1.0
+                e1_raw = _cross3(n0x, n0y, n0z, ref_x, ref_y, ref_z)
+                e1_n = math.hypot(*e1_raw)
+                if e1_n == 0.0:
+                    continue
+                e1x, e1y, e1z = e1_raw[0] / e1_n, e1_raw[1] / e1_n, e1_raw[2] / e1_n
+                e2x, e2y, e2z = _cross3(n0x, n0y, n0z, e1x, e1y, e1z)
+                # d1 - d2 avoids O(1) cancellation when d1 and d2 are nearly identical.
+                ddx, ddy, ddz = d1x - d2x, d1y - d2y, d1z - d2z
+                a1x = 0.5 * (ddx * e1x + ddy * e1y + ddz * e1z)
+                a1y = 0.5 * (ddx * e2x + ddy * e2y + ddz * e2z)
+                a2x, a2y = -a1x, -a1y
+                z1 = d1x * n0x + d1y * n0y + d1z * n0z
+                z2 = d2x * n0x + d2y * n0y + d2z * n0z
+                if z1 <= 0.0 or z2 <= 0.0:
+                    continue
+                wx = float(c1[0] - c2[0])
+                wy = float(c1[1] - c2[1])
+                wz = float(c1[2] - c2[2])
+                w0 = wx * n0x + wy * n0y + wz * n0z
+                wpx = wx * e1x + wy * e1y + wz * e1z
+                wpy = wx * e2x + wy * e2y + wz * e2z
+
+                cur_x, cur_y = 0.0, 0.0
+                we_x, we_y = wpx, wpy
+                ae1x, ae1y, ae2x, ae2y = a1x, a1y, a2x, a2y
+                r1_eff, r2_eff = r1_cap, r2_cap
+                for _ in range(12):
+                    if r1_eff <= 0.0 or r2_eff <= 0.0:
+                        break
+                    wlen = math.hypot(we_x, we_y)
+                    if wlen <= abs(r1_eff - r2_eff) or wlen >= r1_eff + r2_eff:
+                        break
+                    ewx, ewy = we_x / wlen, we_y / wlen
+                    epx, epy = -ewy, ewx
+                    cos1 = (r1_eff * r1_eff + wlen * wlen - r2_eff * r2_eff) / (2.0 * r1_eff * wlen)
+                    if cos1 > 1.0:
+                        cos1 = 1.0
+                    elif cos1 < -1.0:
+                        cos1 = -1.0
+                    sin1 = math.sqrt(max(0.0, 1.0 - cos1 * cos1))
+                    dax, day = ae2x - ae1x, ae2y - ae1y
+                    best_step: Optional[Tuple[float, float, np.ndarray, float]] = None
+                    for sgn_c in (1.0, -1.0):
+                        v1x = cos1 * ewx + sgn_c * sin1 * epx
+                        v1y = cos1 * ewy + sgn_c * sin1 * epy
+                        v2x = (we_x - r1_eff * v1x) / r2_eff
+                        v2y = (we_y - r1_eff * v1y) / r2_eff
+                        det = -v1x * v2y + v1y * v2x
+                        if abs(det) <= 1e-18:
+                            continue
+                        t1 = (-dax * v2y + day * v2x) / det
+                        t2 = (v1x * day - v1y * dax) / det
+                        if t1 < -1e-15 or t2 < -1e-15:
+                            continue
+                        nx_p = ae1x + (t1 if t1 > 0.0 else 0.0) * v1x
+                        ny_p = ae1y + (t1 if t1 > 0.0 else 0.0) * v1y
+                        x_sq = nx_p * nx_p + ny_p * ny_p
+                        if x_sq >= 0.95:
+                            continue
+                        z_p = math.sqrt(max(1e-30, 1.0 - x_sq))
+                        n_cand = np.array(
+                            [
+                                z_p * n0x + nx_p * e1x + ny_p * e2x,
+                                z_p * n0y + nx_p * e1y + ny_p * e2y,
+                                z_p * n0z + nx_p * e1z + ny_p * e2z,
+                            ],
+                            dtype=np.float64,
+                        )
+                        n_unit = _unit_dir_safe(n_cand)
+                        if n_unit is None:
+                            continue
+                        # Evaluate primal rim witnesses directly from the O(1)-conditioned
+                        # unit vectors (v1, v2) so tiny-tilt float rounding in n_unit cannot
+                        # drift along either rim by eps / sin(theta).
+                        v1_3x = -(v1x * e1x + v1y * e2x)
+                        v1_3y = -(v1x * e1y + v1y * e2y)
+                        v1_3z = -(v1x * e1z + v1y * e2z)
+                        c1_r = _cross3(v1_3x, v1_3y, v1_3z, float(u1[0]), float(u1[1]), float(u1[2]))
+                        q1_r = _cross3(float(u1[0]), float(u1[1]), float(u1[2]), c1_r[0], c1_r[1], c1_r[2])
+                        q1_n = math.hypot(*q1_r)
+                        v2_3x = v2x * e1x + v2y * e2x
+                        v2_3y = v2x * e1y + v2y * e2y
+                        v2_3z = v2x * e1z + v2y * e2z
+                        c2_r = _cross3(v2_3x, v2_3y, v2_3z, float(u2[0]), float(u2[1]), float(u2[2]))
+                        q2_r = _cross3(float(u2[0]), float(u2[1]), float(u2[2]), c2_r[0], c2_r[1], c2_r[2])
+                        q2_n = math.hypot(*q2_r)
+                        if q1_n > 0.0 and q2_n > 0.0:
+                            a_rim = np.array(
+                                [
+                                    float(c1[0]) + r1_cap * (q1_r[0] / q1_n),
+                                    float(c1[1]) + r1_cap * (q1_r[1] / q1_n),
+                                    float(c1[2]) + r1_cap * (q1_r[2] / q1_n),
+                                ],
+                                dtype=np.float64,
+                            )
+                            b_rim = np.array(
+                                [
+                                    float(c2[0]) + r2_cap * (q2_r[0] / q2_n),
+                                    float(c2[1]) + r2_cap * (q2_r[1] / q2_n),
+                                    float(c2[2]) + r2_cap * (q2_r[2] / q2_n),
+                                ],
+                                dtype=np.float64,
+                            )
+                            _update_ub(a_rim, b_rim)
+                            b_from_a = rel + _project_point_onto_frustum(a_rim - rel, u2, L2, r20, r21)
+                            _update_ub(a_rim, b_from_a)
+                            a_from_b = _project_point_onto_frustum(b_rim, u1, L1, r10, r11)
+                            _update_ub(a_from_b, b_rim)
+                        lb_c = _update_lb(n_unit)
+                        if q1_n > 0.0 and q2_n > 0.0 and lb_c <= _CONTACT_TOL_MM + err_lb:
+                            # Crossing point on steeply tapered rims can sit just outside the
+                            # opposite cone slope; nudge slightly toward the 2D lens center.
+                            w_cap_len = math.hypot(wpx, wpy)
+                            if 0.0 < w_cap_len < r1_cap + r2_cap:
+                                ew_x, ew_y = -wpx / w_cap_len, -wpy / w_cap_len
+                                ew3x = ew_x * e1x + ew_y * e2x
+                                ew3y = ew_x * e1y + ew_y * e2y
+                                ew3z = ew_x * e1z + ew_y * e2z
+                                s_mid = 0.5 * (
+                                    max(-r1_cap, w_cap_len - r2_cap) + min(r1_cap, w_cap_len + r2_cap)
+                                )
+                                lens_mid = np.array(
+                                    [
+                                        float(c1[0]) + s_mid * ew3x,
+                                        float(c1[1]) + s_mid * ew3y,
+                                        float(c1[2]) + s_mid * ew3z,
+                                    ],
+                                    dtype=np.float64,
+                                )
+                                for base_pt in (a_rim, b_rim):
+                                    for alpha in (1e-3, 1e-2, 0.1):
+                                        cand_in = base_pt + alpha * (lens_mid - base_pt)
+                                        p1_in = _project_point_onto_frustum(cand_in, u1, L1, r10, r11)
+                                        p2_in = rel + _project_point_onto_frustum(cand_in - rel, u2, L2, r20, r21)
+                                        _update_ub(p1_in, p2_in)
+                        cert_c = _certified()
+                        if cert_c is not None:
+                            return cert_c
+                        if best_step is None or lb_c > best_step[3]:
+                            best_step = (nx_p, ny_p, n_unit, lb_c)
+                    if best_step is None:
+                        break
+                    nxt_x, nxt_y, n_cur, _ = best_step
+                    if math.hypot(nxt_x - cur_x, nxt_y - cur_y) <= 1e-15:
+                        break
+                    cur_x, cur_y = nxt_x, nxt_y
+                    z_c = math.sqrt(max(1e-30, 1.0 - (cur_x * cur_x + cur_y * cur_y)))
+                    we_x = wpx - (w0 / z_c) * cur_x
+                    we_y = wpy - (w0 / z_c) * cur_y
+                    ae1x, ae1y = (z_c / z1) * a1x, (z_c / z1) * a1y
+                    ae2x, ae2y = (z_c / z2) * a2x, (z_c / z2) * a2y
+                    q1x, q1y = (z1 / z_c) * cur_x - a1x, (z1 / z_c) * cur_y - a1y
+                    q2x, q2y = (z2 / z_c) * cur_x - a2x, (z2 / z_c) * cur_y - a2y
+                    nq1, nq2 = math.hypot(q1x, q1y), math.hypot(q2x, q2y)
+                    ncx, ncy, ncz = float(n_cur[0]), float(n_cur[1]), float(n_cur[2])
+                    s1 = math.hypot(*_cross3(ncx, ncy, ncz, d1x, d1y, d1z))
+                    s2 = math.hypot(*_cross3(ncx, ncy, ncz, d2x, d2y, d2z))
+                    c1_d = ncx * d1x + ncy * d1y + ncz * d1z
+                    c2_d = ncx * d2x + ncy * d2y + ncz * d2z
+                    if c1_d <= 0.0 or c2_d <= 0.0:
+                        break
+                    r1_eff = r1_cap * c1_d * (nq1 / s1) if s1 > 1e-15 else r1_cap * c1_d / z_c
+                    r2_eff = r2_cap * c2_d * (nq2 / s2) if s2 > 1e-15 else r2_cap * c2_d / z_c
         return None
 
     def sup_pair(d: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -2209,6 +2521,9 @@ def _frustum_pair_distance(
         _update_ub(a_p, b_s)
         cap_seeds.append((a_p, b_s))
     cert = _certified()
+    if cert is not None:
+        return cert
+    cert = _probe_facing_caps_dual()
     if cert is not None:
         return cert
 
@@ -2336,7 +2651,65 @@ def _frustum_pair_distance(
             x_cur = nxt_p1
             cur_p1, cur_p2 = nxt_p1, nxt_p2
 
-    # Rare stall recovery: restart GJK from best primal/dual directions.
+    # Rare stall recovery: cone-normal primal-dual snaps (closes slant-to-rim kisses)
+    # and GJK restarts from best primal/dual directions.
+    snap_p1, snap_p2 = best_pair
+    for _ in range(32):
+        progressed = False
+        n1_s = _frustum_cone_normal(snap_p1, u1, L1, r10, r11)
+        if n1_s is not None:
+            _update_lb(-n1_s)
+            b_snap = rel + _frustum_support_local(-n1_s, u2, L2, r20, r21)
+            a_snap = _project_point_onto_frustum(b_snap, u1, L1, r10, r11)
+            prev_best = best_ub
+            if _update_ub(a_snap, b_snap) < prev_best:
+                snap_p1, snap_p2 = a_snap, b_snap
+                progressed = True
+            elif float(np.dot(b_snap - snap_p2, b_snap - snap_p2)) > 1e-30:
+                def _line_sd2(
+                    t_l: float, _p0: np.ndarray = snap_p2, _dp: np.ndarray = b_snap - snap_p2
+                ) -> float:
+                    q2_l = rel + _project_point_onto_frustum(_p0 + t_l * _dp - rel, u2, L2, r20, r21)
+                    q1_l = _project_point_onto_frustum(q2_l, u1, L1, r10, r11)
+                    _update_ub(q1_l, q2_l)
+                    return _frustum_sd_single(q2_l, u1, L1, r10, r11)
+
+                _brent_minimize_1d(_line_sd2, 0.0, 1.0, max_iter=40)
+                if best_ub < prev_best:
+                    snap_p1, snap_p2 = best_pair
+                    progressed = True
+            _update_lb_pair(a_snap, b_snap)
+            cert = _certified()
+            if cert is not None:
+                return cert
+        n2_s = _frustum_cone_normal(snap_p2 - rel, u2, L2, r20, r21)
+        if n2_s is not None:
+            _update_lb(n2_s)
+            a_snap = _frustum_support_local(-n2_s, u1, L1, r10, r11)
+            b_snap = rel + _project_point_onto_frustum(a_snap - rel, u2, L2, r20, r21)
+            prev_best = best_ub
+            if _update_ub(a_snap, b_snap) < prev_best:
+                snap_p1, snap_p2 = a_snap, b_snap
+                progressed = True
+            elif float(np.dot(a_snap - snap_p1, a_snap - snap_p1)) > 1e-30:
+                def _line_sd1(
+                    t_l: float, _p0: np.ndarray = snap_p1, _dp: np.ndarray = a_snap - snap_p1
+                ) -> float:
+                    q1_l = _project_point_onto_frustum(_p0 + t_l * _dp, u1, L1, r10, r11)
+                    q2_l = rel + _project_point_onto_frustum(q1_l - rel, u2, L2, r20, r21)
+                    _update_ub(q1_l, q2_l)
+                    return _frustum_sd_single(q1_l - rel, u2, L2, r20, r21)
+
+                _brent_minimize_1d(_line_sd1, 0.0, 1.0, max_iter=40)
+                if best_ub < prev_best:
+                    snap_p1, snap_p2 = best_pair
+                    progressed = True
+            _update_lb_pair(a_snap, b_snap)
+            cert = _certified()
+            if cert is not None:
+                return cert
+        if not progressed:
+            break
     _update_lb_pair(best_pair[0], best_pair[1])
     for restart_dir in (best_pair[0] - best_pair[1], best_n if best_n is not None else d_mid):
         _run_gjk(restart_dir)
@@ -2344,12 +2717,12 @@ def _frustum_pair_distance(
         if cert is not None:
             return cert
 
-    if best_ub <= _CONTACT_TOL_MM:
+    if best_ub <= _CONTACT_TOL_MM and best_lb <= _CONTACT_TOL_MM + err_lb:
         return 0.0, True
-    if best_lb > _CONTACT_TOL_MM + err_lb:
+    if best_lb > _CONTACT_TOL_MM + err_lb and (best_ub - best_lb) <= gap_tol:
         return _clean_zero(best_ub), False
-    # Fail closed if separation above contact tolerance cannot be certified.
-    return 0.0, True
+    # Fail closed explicitly if neither contact nor a tight positive bracket can be certified.
+    raise FixationPinError("frustum_pair_distance: UNCERTIFIED_SEPARATION")
 
 
 def _brent_minimize_1d(fn, a: float, b: float, tol: float = 1e-14, max_iter: int = 80) -> float:
