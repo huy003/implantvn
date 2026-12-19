@@ -2185,23 +2185,88 @@ class _InSlicerDoctorQARunner:
 
         self._capture("14_persona_c_indecisive_pose_drag_invalidates_qc.png")
 
-        # Undo x2 / Redo x2 pose round-trip
+        # Undo / Redo check:
+        # - Non-preview (audit) mode: CADCommandStack owns Undo x2 + Redo x2 -> exact round-trip to edited_pose.
+        # - S2-1 Demo preview_only mode: edits stay local to PlacementEditor (never pushed to CADCommandStack
+        #   or ReviewGraph) and PlacementEditor provides Undo only (no Redo), so verify Undo reverts pose
+        #   with zero ReviewGraph mutation and Redo stays inactive.
         undo_redo_ok = True
         try:
-            for _ in range(2):
-                if not chrome.dispatch_shortcut("Ctrl+Z"):
-                    shell.chairside.trigger_session_action("undo")
-                _pump(self.slicer, cycles=1)
-            for _ in range(2):
-                if not chrome.dispatch_shortcut("Ctrl+Y"):
-                    shell.chairside.trigger_session_action("redo")
-                _pump(self.slicer, cycles=1)
-            restored = shell.session.current_real_pose()
-            undo_redo_ok = bool(
-                restored is not None
-                and np.allclose(restored.platform_lps, edited_pose.platform_lps, atol=1e-6)
+            active_editor = shell.implant_edit_panel.editor
+            is_preview = bool(active_editor is not None and getattr(active_editor, "preview_only", False))
+            rg_before_undo = (
+                len(shell.session.gate.graph.log),
+                {aid: (art.state, art.version) for aid, art in shell.session.gate.graph.a.items()},
             )
-        except Exception:
+            if is_preview:
+                hist_len_before = len(getattr(active_editor, "_history", ()))
+                undo_hits = 0
+                for _ in range(2):
+                    if chrome.dispatch_shortcut("Ctrl+Z") or shell.chairside.trigger_session_action("undo"):
+                        undo_hits += 1
+                    _pump(self.slicer, cycles=1)
+                active_editor = shell.implant_edit_panel.editor
+                after_undo = (
+                    active_editor.current_pose
+                    if active_editor is not None
+                    else shell.session.current_real_pose()
+                )
+                rg_after_undo = (
+                    len(shell.session.gate.graph.log),
+                    {aid: (art.state, art.version) for aid, art in shell.session.gate.graph.a.items()},
+                )
+                pose_changed = bool(
+                    after_undo is not None
+                    and (
+                        not np.allclose(after_undo.platform_lps, edited_pose.platform_lps, atol=1e-6)
+                        or abs(float(after_undo.diameter_mm) - float(edited_pose.diameter_mm)) > 1e-6
+                        or abs(float(after_undo.length_mm) - float(edited_pose.length_mm)) > 1e-6
+                    )
+                )
+                draft_pose = getattr(shell.session, "draft_implant_pose", None)
+                draft_synced = bool(
+                    draft_pose is not None
+                    and after_undo is not None
+                    and np.allclose(draft_pose.platform_lps, after_undo.platform_lps, atol=1e-6)
+                )
+                redo_ran = bool(
+                    chrome.dispatch_shortcut("Ctrl+Y") or shell.chairside.trigger_session_action("redo")
+                )
+                _pump(self.slicer, cycles=1)
+                rg_after_redo = (
+                    len(shell.session.gate.graph.log),
+                    {aid: (art.state, art.version) for aid, art in shell.session.gate.graph.a.items()},
+                )
+                undo_redo_ok = bool(
+                    undo_hits >= 1
+                    and hist_len_before >= 2
+                    and pose_changed
+                    and draft_synced
+                    and (not redo_ran)
+                    and rg_after_undo == rg_before_undo
+                    and rg_after_redo == rg_before_undo
+                )
+            else:
+                for _ in range(2):
+                    if not chrome.dispatch_shortcut("Ctrl+Z"):
+                        shell.chairside.trigger_session_action("undo")
+                    _pump(self.slicer, cycles=1)
+                for _ in range(2):
+                    if not chrome.dispatch_shortcut("Ctrl+Y"):
+                        shell.chairside.trigger_session_action("redo")
+                    _pump(self.slicer, cycles=1)
+                active_editor = shell.implant_edit_panel.editor
+                restored = (
+                    active_editor.current_pose
+                    if active_editor is not None
+                    else shell.session.current_real_pose()
+                )
+                undo_redo_ok = bool(
+                    restored is not None
+                    and np.allclose(restored.platform_lps, edited_pose.platform_lps, atol=1e-6)
+                )
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.debug("persona_c.undo_redo failed (%s)", type(exc).__name__)
             undo_redo_ok = False
 
         # T3 trimmed storm: 1 Basic<->Full cycle, 1 reverse pass over DEMO_STEPS, 1 Ortho round-trip

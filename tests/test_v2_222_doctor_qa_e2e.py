@@ -518,7 +518,8 @@ def test_git_sha_propagation_and_injection_rejection(tmp_path: Path) -> None:
 def test_static_gates_ast39_rubric_and_gitignore() -> None:
     # 1. Python 3.9 AST compatibility & zero bare `except Exception: pass` on touched files
     reg_panel_path = ROOT / "slicer" / "ImplantVN" / "ImplantVNLib" / "ui" / "reg_panel.py"
-    for py_file in (SCRIPT_PATH, Path(__file__).resolve(), reg_panel_path):
+    implant_edit_path = ROOT / "slicer" / "ImplantVN" / "ImplantVNLib" / "ui" / "implant_edit.py"
+    for py_file in (SCRIPT_PATH, Path(__file__).resolve(), reg_panel_path, implant_edit_path):
         tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file), feature_version=(3, 9))
         for node in ast.walk(tree):
             if isinstance(node, ast.ExceptHandler):

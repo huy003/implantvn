@@ -727,11 +727,16 @@ class ImplantEditPanel:
     def _primary_stability_allowed(self, editor: Any) -> bool:
         if editor is None:
             return False
-        if bool(getattr(editor, "preview_only", False)):
-            return False
         session = getattr(self, "session", None)
         layers = getattr(session, "layers", None)
-        return getattr(layers, "mode", None) == "clinician"
+        if getattr(layers, "mode", None) != "clinician":
+            return False
+        if bool(getattr(editor, "preview_only", False)):
+            return (
+                bool(getattr(session, "demo_mode", False))
+                and getattr(session, "real_seed", None) is not None
+            )
+        return True
 
     def _live_review_graph(self) -> Optional[Any]:
         session = getattr(self, "session", None)
