@@ -80,9 +80,9 @@ def _make_verified_bundle(
                     "implant_ref": "ALPHA-IMP-4010",
                     "sleeve_ref": "ALPHA-SLV-50",
                     "steps": [
-                        {"drill_ref": "A-D1", "role": "pilot", "diameter_mm": 2.0},
-                        {"drill_ref": "A-D2", "role": "twist", "diameter_mm": 3.2},
-                        {"drill_ref": "A-D3", "role": "final", "diameter_mm": 4.0},
+                        {"drill_ref": "A-DRL-1", "role": "pilot", "diameter_mm": 2.0},
+                        {"drill_ref": "A-DRL-2", "role": "twist", "diameter_mm": 3.2},
+                        {"drill_ref": "A-DRL-3", "role": "final", "diameter_mm": 4.0},
                     ],
                 }
             ],
@@ -149,9 +149,9 @@ def _make_beta_bundle() -> Dict[str, Any]:
                     "implant_ref": "BETA-IMP-3812",
                     "sleeve_ref": "BETA-SLV-48",
                     "steps": [
-                        {"drill_ref": "B-D1", "role": "pilot", "diameter_mm": 2.0},
-                        {"drill_ref": "B-D2", "role": "twist", "diameter_mm": 3.0},
-                        {"drill_ref": "B-D3", "role": "final", "diameter_mm": 3.8},
+                        {"drill_ref": "B-DRL-1", "role": "pilot", "diameter_mm": 2.0},
+                        {"drill_ref": "B-DRL-2", "role": "twist", "diameter_mm": 3.0},
+                        {"drill_ref": "B-DRL-3", "role": "final", "diameter_mm": 3.8},
                     ],
                 }
             ],
@@ -275,9 +275,9 @@ def test_demo_only_mode_allows_synthetic_with_explicit_stamp_and_keeps_safety_ch
             "implant_ref": "SYN-IMP-2",
             "sleeve_ref": "ALPHA-SLV-50",
             "steps": [
-                {"drill_ref": "S-D1", "role": "pilot", "diameter_mm": 2.0},
-                {"drill_ref": "S-D2", "role": "cortical", "diameter_mm": 3.5},
-                {"drill_ref": "S-D3", "role": "final", "diameter_mm": 4.0},
+                {"drill_ref": "S-DRL-1", "role": "pilot", "diameter_mm": 2.0},
+                {"drill_ref": "S-DRL-2", "role": "cortical", "diameter_mm": 3.5},
+                {"drill_ref": "S-DRL-3", "role": "final", "diameter_mm": 4.0},
             ],
         }
     )
@@ -365,8 +365,8 @@ def test_explicit_universal_kit_allows_declared_cross_vendor_with_warning() -> N
                     "implant_ref": "ALPHA-IMP-4010",
                     "sleeve_ref": "BETA-SLV-48",
                     "steps": [
-                        {"drill_ref": "U-D1", "role": "pilot", "diameter_mm": 2.0},
-                        {"drill_ref": "U-D2", "role": "final", "diameter_mm": 3.8},
+                        {"drill_ref": "U-DRL-1", "role": "pilot", "diameter_mm": 2.0},
+                        {"drill_ref": "U-DRL-2", "role": "final", "diameter_mm": 3.8},
                     ],
                 }
             ],
@@ -417,8 +417,8 @@ def test_unlisted_same_vendor_and_version_mismatch_and_implicit_cross_vendor_blo
                     "implant_ref": "BETA-IMP-3812",
                     "sleeve_ref": "BETA-SLV-48",
                     "steps": [
-                        {"drill_ref": "I-D1", "role": "pilot", "diameter_mm": 2.0},
-                        {"drill_ref": "I-D2", "role": "final", "diameter_mm": 3.8},
+                        {"drill_ref": "I-DRL-1", "role": "pilot", "diameter_mm": 2.0},
+                        {"drill_ref": "I-DRL-2", "role": "final", "diameter_mm": 3.8},
                     ],
                 }
             ],
@@ -626,7 +626,8 @@ def test_vertical_stackup_exact_fraction_tip_lip_and_stop_tolerance() -> None:
     assert c.required_reach_with_tip_exact == "99/5"  # 19.8 exact
     assert c.matched_drill_length_exact == "20"
     assert c.stop_collar_height_exact == "1/5"  # 0.2 exact
-    assert c.total_vertical_clearance_exact == "69/2"  # 34.5 exact
+    assert c.total_vertical_clearance_exact == "174/5"  # 19.8 (incl. 0.3 tip) + 15.0 = 34.8 exact
+    assert c.actual_vertical_clearance_exact == "35"
     assert c.mouth_opening_feasibility == "CLEAR"
 
     # Zero under-drilling: 19.79 < 19.8 -> DRILL_LENGTH_INSUFFICIENT even with positive stop tolerance.
@@ -872,8 +873,8 @@ def test_dental_diameter_symbol_and_step_code_refs_and_lookup_validation() -> No
                     "implant_ref": "\u00d83.8-10",
                     "sleeve_ref": "ALPHA-SLV-50",
                     "steps": [
-                        {"drill_ref": "A-D1", "role": "pilot", "diameter_mm": 2.0},
-                        {"drill_ref": "A-D2", "role": "final", "diameter_mm": 3.8},
+                        {"drill_ref": "A-DRL-1", "role": "pilot", "diameter_mm": 2.0},
+                        {"drill_ref": "A-DRL-2", "role": "final", "diameter_mm": 3.8},
                     ],
                 }
             ],
@@ -922,5 +923,233 @@ def test_bsr_r20_r31_and_slicer_fsp_pin_separation() -> None:
     with pytest.raises(KitCompatibilityError) as exc_pin:
         build_kit_compatibility_matrix([b_pin])
     assert exc_pin.value.code == "INVALID_ITEM"
+
+
+# ---------------------------------------------------------------------------
+# 8. Adversarial pre-audit regressions (F06, bypasses, tip/actual opening, key/stop)
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize(
+    "mutator,secret_token",
+    [
+        (lambda b: b.update({"source_note": "Target 850 HU dense bone"}), "850 HU"),
+        (lambda b: b.update({"source_note": "Misch D2 site"}), "Misch D2"),
+        (lambda b: b.update({"bone_density_hu": 950}), "950"),
+        (lambda b: b["drill_kit"]["drill_protocol"][0]["steps"][0].update({"drill_ref": "A-D1"}), "A-D1"),
+        (lambda b: b["drill_kit"]["drill_protocol"][0]["steps"][1].update({"role": "cortical bone"}), "cortical bone"),
+        (lambda b: b["drill_kit"].update({"drill_roles": ["cortical bone"]}), "cortical bone"),
+        (lambda b: b.update({"source_note": "cortical density"}), "cortical density"),
+    ],
+)
+def test_f06_density_claims_blocked_zero_echo_even_in_demo_mode(mutator: Any, secret_token: str) -> None:
+    for req_verified in (True, False):
+        bundle = _make_verified_bundle()
+        mutator(bundle)
+        with pytest.raises(KitCompatibilityError) as exc_info:
+            build_kit_compatibility_matrix([bundle], require_verified_vendor=req_verified)
+        assert exc_info.value.code == "F06_DENSITY_CLAIM_DETECTED"
+        assert secret_token not in str(exc_info.value)
+
+    matrix = build_kit_compatibility_matrix([_make_verified_bundle()])
+    with pytest.raises(KitCompatibilityError) as exc_lookup:
+        matrix.lookup_compatible_kits("850 HU")
+    assert exc_lookup.value.code == "F06_DENSITY_CLAIM_DETECTED"
+    assert "850 HU" not in str(exc_lookup.value)
+
+
+@pytest.mark.parametrize(
+    "mutator",
+    [
+        lambda b: b["items"][0].update({"_note": "SYNTHETIC_BYPASS"}),
+        lambda b: b["drill_kit"].update({"_synthetic": True}),
+        lambda b: b["drill_kit"].update({"is_synthetic": True}),
+        lambda b: b["drill_kit"].update({"demo_only": True}),
+        lambda b: b["items"][0].update({"verification_status": "UNVERIFIED"}),
+        lambda b: b.update({"template_status": "TEMPLATE"}),
+        lambda b: b.update({"source_note": "MY_UNVERIFIED_CATALOG"}),
+        lambda b: b["provenance"].pop("verified_by"),
+        lambda b: b["provenance"].pop("verified_at"),
+        lambda b: (b.pop("provenance"), b.update({"human_verified": True})),
+        lambda b: b["provenance"].update({"verified_by": "DR-GPT4"}),
+        lambda b: b["provenance"].update({"verified_by": "DeepSeek-Bot"}),
+        lambda b: b["provenance"].update({"verified_by": "DR-AUDITOR\u200b"}),
+        lambda b: b["provenance"].update({"verified_at": "2026-12-19\u200b"}),
+    ],
+)
+def test_synthetic_catalog_bypass_vectors_blocked(mutator: Any) -> None:
+    bundle = _make_verified_bundle()
+    mutator(bundle)
+    with pytest.raises(KitCompatibilityError) as exc_info:
+        build_kit_compatibility_matrix([bundle])
+    assert exc_info.value.code == "SYNTHETIC_CATALOG_BLOCKED"
+
+
+def test_root_readme_dict_units_bypass_blocked() -> None:
+    bundle = _make_verified_bundle()
+    bundle["_README"] = {"units": "cm"}
+    with pytest.raises(KitCompatibilityError) as exc_info:
+        build_kit_compatibility_matrix([bundle])
+    assert exc_info.value.code == "INVALID_UNITS"
+
+
+def test_tip_length_and_actual_drill_length_enforce_mouth_opening() -> None:
+    # implant 10 + offset 5 + height 4 + lip 0.5 = 19.5; + tip 1.0 = 20.5; + hp 20.0 = 40.5 > 40.0
+    b_tip = _make_verified_bundle(
+        sleeves=[
+            {
+                "component": "sleeve",
+                "ref": "ALPHA-SLV-50",
+                "inner_diameter_mm": 5.0,
+                "outer_diameter_mm": 6.0,
+                "height_mm": 4.0,
+                "offset_mm": 5.0,
+                "lip": {"diameter_mm": 6.6, "height_mm": 0.5},
+            }
+        ],
+        drill_kit={
+            "kit_ref": "ALPHA-KIT-1",
+            "compatible_implant_refs": ["ALPHA-IMP-4010"],
+            "compatible_sleeve_refs": ["ALPHA-SLV-50"],
+            "available_drill_lengths_mm": [20.5],
+            "drill_tip_length_mm": 1.0,
+            "handpiece_head_height_mm": 20.0,
+            "key_od_mm": 4.8,
+            "final_drill_diameter_mm": 4.0,
+        },
+    )
+    c_tip = _find_combo(build_kit_compatibility_matrix([b_tip]), "ALPHA-IMP-4010", "ALPHA-SLV-50", "ALPHA-KIT-1")
+    assert c_tip.compatible is False
+    assert c_tip.total_vertical_clearance_exact == "81/2"  # 40.5 exact
+    assert c_tip.mouth_opening_feasibility == "INSUFFICIENT_OPENING"
+    assert "MOUTH_OPENING_INSUFFICIENT" in c_tip.reason_codes
+
+    # Nominal fits (19.5 + 20.0 = 39.5 <= 40.0), but shortest available drill 20.2 -> 40.2 > 40.0 blocks!
+    b_act = _make_verified_bundle(
+        drill_kit={
+            "kit_ref": "ALPHA-KIT-1",
+            "compatible_implant_refs": ["ALPHA-IMP-4010"],
+            "compatible_sleeve_refs": ["ALPHA-SLV-50"],
+            "available_drill_lengths_mm": [20.2],
+            "drill_tip_length_mm": 0.5,
+            "handpiece_head_height_mm": 20.0,
+            "key_od_mm": 4.8,
+            "final_drill_diameter_mm": 4.0,
+        }
+    )
+    c_act = _find_combo(
+        build_kit_compatibility_matrix([b_act], stop_tolerance_mm=1.0),
+        "ALPHA-IMP-4010",
+        "ALPHA-SLV-50",
+        "ALPHA-KIT-1",
+    )
+    assert c_act.compatible is False
+    assert c_act.total_vertical_clearance_exact == "79/2"  # 39.5
+    assert c_act.actual_vertical_clearance_exact == "201/5"  # 40.2
+    assert "SELECTED_DRILL_EXCEEDS_OPENING" in c_act.warning_codes
+    assert "MOUTH_OPENING_INSUFFICIENT" in c_act.reason_codes
+
+    # lookup_compatible_kits enforces actual_vertical_clearance_exact too.
+    m_cap = build_kit_compatibility_matrix([b_act], max_interincisal_opening_mm=42.0, stop_tolerance_mm=1.0)
+    assert m_cap.lookup_compatible_kits("ALPHA-IMP-4010", max_opening_mm=Fraction(401, 10)) == ()
+    assert len(m_cap.lookup_compatible_kits("ALPHA-IMP-4010", max_opening_mm=Fraction(201, 5))) == 1
+
+
+def test_drill_key_deviation_sum_keyless_od_guard_and_jam_returns_none() -> None:
+    # key-to-sleeve radial = (5.0 - 4.8)/2 = 0.1; drill-to-key radial = (4.2 - 4.0)/2 = 0.1.
+    # Total radial play = 0.2; free_dist = 15.0; sleeve_h = 4.0 -> 0.2 + 15.0 * (0.4 / 4.0) = 1.7 mm.
+    bundle = _make_verified_bundle()
+    c_key = _find_combo(build_kit_compatibility_matrix([bundle]), "ALPHA-IMP-4010", "ALPHA-SLV-50", "ALPHA-KIT-1")
+    assert c_key.compatible is True
+    assert c_key.max_apical_lateral_deviation_mm == pytest.approx(1.7, abs=1e-12)
+
+    # Without key_id_mm, drill >= key_od_mm is physically impossible -> DRILL_EXCEEDS_KEY_ID & deviation None.
+    b_keyless = _make_verified_bundle()
+    b_keyless["items"][0]["diameter_mm"] = 5.0
+    b_keyless["drill_kit"].pop("key_id_mm")
+    b_keyless["drill_kit"]["drill_protocol"][0]["steps"][-1]["diameter_mm"] = 4.8
+    c_keyless = _find_combo(build_kit_compatibility_matrix([b_keyless]), "ALPHA-IMP-4010", "ALPHA-SLV-50", "ALPHA-KIT-1")
+    assert c_keyless.compatible is False
+    assert "DRILL_EXCEEDS_KEY_ID" in c_keyless.reason_codes
+    assert c_keyless.max_apical_lateral_deviation_mm is None
+
+    # Direct drill line-to-line jam (5.0 == sleeve_id) -> deviation must be None, never 0.0.
+    b_jam = _make_verified_bundle(
+        implants=[{"component": "implant", "ref": "IMP-JAM", "diameter_mm": 5.5, "length_mm": 10.0}],
+        drill_kit={
+            "kit_ref": "KIT-JAM",
+            "compatible_implant_refs": ["IMP-JAM"],
+            "compatible_sleeve_refs": ["ALPHA-SLV-50"],
+            "available_drill_lengths_mm": [19.0],
+            "handpiece_head_height_mm": 12.0,
+            "final_drill_diameter_mm": 5.0,
+        },
+    )
+    c_jam = _find_combo(build_kit_compatibility_matrix([b_jam]), "IMP-JAM", "ALPHA-SLV-50", "KIT-JAM")
+    assert c_jam.compatible is False
+    assert "DRILL_EXCEEDS_SLEEVE_ID" in c_jam.reason_codes
+    assert c_jam.max_apical_lateral_deviation_mm is None
+
+
+def test_step_overlength_orphan_collar_handpiece_mismatch_and_catalog_ref_guards() -> None:
+    # Step working_length 25.0 is listed in available_drill_lengths_mm, yet exceeds required+stop_tolerance.
+    b_step = _make_verified_bundle()
+    b_step["drill_kit"]["available_drill_lengths_mm"] = [19.0, 25.0]
+    b_step["drill_kit"]["drill_protocol"][0]["steps"][-1]["working_length_mm"] = 25.0
+    c_step = _find_combo(build_kit_compatibility_matrix([b_step]), "ALPHA-IMP-4010", "ALPHA-SLV-50", "ALPHA-KIT-1")
+    assert "DRILL_LENGTH_OUT_OF_STOP_TOLERANCE" in c_step.reason_codes
+    assert c_step.actual_vertical_clearance_exact == "40"  # 25.0 + 15.0
+
+    # Orphan collar_height_mm without working_length_mm disagrees with matched stop_collar_h (0.0).
+    b_collar = _make_verified_bundle()
+    b_collar["drill_kit"]["drill_protocol"][0]["steps"][-1]["collar_height_mm"] = 0.4
+    c_collar = _find_combo(build_kit_compatibility_matrix([b_collar]), "ALPHA-IMP-4010", "ALPHA-SLV-50", "ALPHA-KIT-1")
+    assert "DRILL_PROTOCOL_INVALID" in c_collar.reason_codes
+
+    # Kit final_drill_diameter_mm smaller than protocol final drill -> DRILL_PROTOCOL_INVALID.
+    b_conflict_d = _make_verified_bundle()
+    b_conflict_d["drill_kit"]["final_drill_diameter_mm"] = 3.5
+    c_conflict_d = _find_combo(build_kit_compatibility_matrix([b_conflict_d]), "ALPHA-IMP-4010", "ALPHA-SLV-50", "ALPHA-KIT-1")
+    assert "DRILL_PROTOCOL_INVALID" in c_conflict_d.reason_codes
+
+    # Handpiece kit_ref mismatch -> INVALID_HANDPIECE.
+    b_hp_kit = _make_verified_bundle()
+    b_hp_kit["drill_kit"]["handpiece"] = {"kit_ref": "OTHER-KIT", "head_height_mm": 15.0}
+    with pytest.raises(KitCompatibilityError) as e_hpk:
+        build_kit_compatibility_matrix([b_hp_kit])
+    assert e_hpk.value.code == "INVALID_HANDPIECE"
+
+    # Conflicting handpiece head height declarations -> INVALID_HANDPIECE.
+    b_hp_diff = _make_verified_bundle()
+    b_hp_diff["drill_kit"]["handpiece"] = {"kit_ref": "ALPHA-KIT-1", "head_height_mm": 16.0}
+    with pytest.raises(KitCompatibilityError) as e_hpd:
+        build_kit_compatibility_matrix([b_hp_diff])
+    assert e_hpd.value.code == "INVALID_HANDPIECE"
+
+    # Item / component catalog_ref mismatch -> INVALID_ITEM / INVALID_COMPONENT.
+    b_icr = _make_verified_bundle()
+    b_icr["items"][0]["catalog_ref"] = "WRONG-REF"
+    with pytest.raises(KitCompatibilityError) as e_icr:
+        build_kit_compatibility_matrix([b_icr])
+    assert e_icr.value.code == "INVALID_ITEM"
+
+    b_ccr = _make_verified_bundle()
+    b_ccr["components"][0]["catalog_ref"] = "WRONG-SLV"
+    with pytest.raises(KitCompatibilityError) as e_ccr:
+        build_kit_compatibility_matrix([b_ccr])
+    assert e_ccr.value.code == "INVALID_COMPONENT"
+
+    # Same-vendor cross-bundle catalog_version mismatch -> CROSS_KIT_MISMATCH.
+    b_old = _make_verified_bundle(catalog_version="2025.0", drill_kits=[])
+    b_old.pop("drill_kit", None)
+    b_old["components"] = []
+    b_new = _make_verified_bundle(catalog_version="2026.1", implants=[])
+    m_ver = build_kit_compatibility_matrix([b_old, b_new])
+    c_ver = _find_combo(m_ver, "ALPHA-IMP-4010", "ALPHA-SLV-50", "ALPHA-KIT-1")
+    assert "CROSS_KIT_MISMATCH" in c_ver.reason_codes
+
+    # Overlong numeric string in lookup_compatible_kits fails closed.
+    with pytest.raises(KitCompatibilityError) as e_str:
+        m_ver.lookup_compatible_kits("ALPHA-IMP-4010", max_opening_mm="1/" + "9" * 80)
+    assert e_str.value.code == "NUMERIC_OUT_OF_RANGE"
 
 
