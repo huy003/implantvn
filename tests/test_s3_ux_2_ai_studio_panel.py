@@ -57,6 +57,10 @@ class _FakeSignal:
     def connect(self, fn: Any) -> None:
         self._cbs.append(fn)
 
+    def disconnect(self, fn: Any) -> None:
+        if fn in self._cbs:
+            self._cbs.remove(fn)
+
     def emit(self, *args: Any) -> None:
         for fn in list(self._cbs):
             fn(*args)
@@ -771,8 +775,8 @@ def test_virtual_waxup_parametric_asc_custom_and_mirror() -> None:
         bone_axis_lps=(math.sin(ang18), 0.0, math.cos(ang18)),
     )
     assert p_asc is not None
-    if p_asc.restoration_mode == "angulated_screw_channel_asc":
-        assert "ASC" in panel.waxup_mode_label.text
+    assert p_asc.restoration_mode == "angulated_screw_channel_asc"
+    assert "ASC" in panel.waxup_mode_label.text
 
     # Steep bone axis (~35 deg) -> custom abutment / cement required
     ang35 = math.radians(35.0)
@@ -1086,3 +1090,359 @@ def test_python39_ast_and_safety_hygiene() -> None:
             assert not re.search(r"[/]Us" + r"ers[/]|C:" + r"\\Us" + r"ers\\", node.value), f"Hardcoded path at line {node.lineno}"
     # Verify module exports expected symbol
     assert hasattr(asp, "AIStudioPanel")
+
+
+# ---------------------------------------------------------------------------
+# 8. Ruthless adversarial regression tests (governance, F06, PHI, dispose, contracts)
+# ---------------------------------------------------------------------------
+def test_adversarial_f06_uncal_bypasses_and_stale_display_clearing() -> None:
+    fake_qt, cb = _make_fake_qt()
+    panel = AIStudioPanel(qt_module=fake_qt)
+    assert "Misch" not in panel.bone_frame.text
+    assert "Misch" not in _collect_all_label_texts(panel)
+
+    vol, mask, affine = _make_bone_volume(hu_value=950.0, cortical_hu=1300.0)
+    # First run calibrated CT -> displays Misch D2/D3
+    prof_cal = panel.run_bone_profile(
+        vol,
+        affine,
+        site_center_lps_mm=(14.0, 14.0, 14.0),
+        arch_tangent_lps=(1.0, 0.0, 0.0),
+        buccal_normal_lps=(0.0, 1.0, 0.0),
+        occlusal_normal_lps=(0.0, 0.0, 1.0),
+        bone_mask=mask,
+        hu_calibrated=True,
+    )
+    assert prof_cal is not None and "Misch " in panel.misch_label.text
+
+    # Next run fails with invalid center -> stale Misch label & measurements MUST clear!
+    assert (
+        panel.run_bone_profile(
+            vol,
+            affine,
+            site_center_lps_mm=(999.0, 999.0, 999.0),
+            arch_tangent_lps=(1.0, 0.0, 0.0),
+            buccal_normal_lps=(0.0, 1.0, 0.0),
+            occlusal_normal_lps=(0.0, 0.0, 1.0),
+            bone_mask=mask,
+            hu_calibrated=False,
+        )
+        is None
+    )
+    assert panel.last_bone_profile is None
+    assert "Misch" not in panel.misch_label.text
+    assert re.search(r"\bD[1-4]\b", panel.misch_label.text) is None
+    assert "1 mm: N/A" in panel.ridge_widths_label.text
+    assert "N/A" in panel.bone_height_label.text
+
+    # Crafted uncalibrated warnings trying every bypass vector MUST be stripped
+    crafted = BoneSiteProfile(
+        **{
+            **prof_cal.__dict__,
+            "hu_calibrated": False,
+            "misch_class": NON_CALIBRATED_MISCH_CLASS,
+            "warnings_vi": (
+                "CBCT chưa hiệu chuẩn nhưng đo được 950 HU",
+                "CBCT chưa hiệu chuẩn, ước lượng 950 HU",
+                "Hounsfield = 850",
+                "Lekholm-Zarb Type II",
+                "BMD 1.2 g/cm3",
+                "950 H.U.",
+                "M\u0456sch \u04142",
+                "misch_d2",
+                "classD2",
+                "GV=1200",
+                "CT number 850",
+                "A" * 195 + " Misch D2",
+                "Không có mặt nạ xương khi CBCT chưa hiệu chuẩn: cần bác sĩ xác nhận trực tiếp.",
+            ),
+        }
+    )
+    panel.render_bone_profile(crafted)
+    warn_txt = panel.bone_warnings_label.text
+    for bad in ("950", "850", "Hounsfield", "Lekholm", "BMD", "H.U", "misch", "M\u0456sch", "D2", "GV=1200", "CT number"):
+        assert bad.lower() not in warn_txt.lower(), f"F06 leak in warnings: {bad} in {warn_txt!r}"
+    assert "cần bác sĩ xác nhận trực tiếp" in warn_txt
+    assert UNCALIBRATED_CBCT_LABEL_VI in panel.misch_label.text
+
+    # Truthy non-bool hu_calibrated=1 must fail closed as uncalibrated!
+    truthy_bad = BoneSiteProfile(**{**prof_cal.__dict__, "hu_calibrated": 1, "misch_class": "D2"})  # type: ignore[arg-type]
+    panel.render_bone_profile(truthy_bad)
+    assert UNCALIBRATED_CBCT_LABEL_VI in panel.misch_label.text
+    assert re.search(r"\bD[1-4]\b", panel.misch_label.text) is None
+    assert "UNCALIBRATED_CBCT" in json.dumps(panel.export_summary_dict(), ensure_ascii=False)
+    panel.copy_summary_btn.click()
+    assert "Misch" not in cb.text
+    panel.dispose()
+
+
+def test_adversarial_phi_truncation_control_chars_and_unsanitized_fields() -> None:
+    from ImplantVNLib.branding import BrandConfig
+    from ivn.ai_bone_site_analyzer import EdentulousSite
+
+    fake_qt, _ = _make_fake_qt()
+    secret_path = "/Us" + "ers/dr_secret/patient.dcm"
+    dirty_brand = BrandConfig(
+        studio_name=DEFAULT_BRAND.studio_name,
+        ai_module=f"Bad {secret_path}",
+    )
+    panel = AIStudioPanel(brand=dirty_brand, qt_module=fake_qt)
+    assert "dr_secret" not in panel.title_label.text
+    assert "patient.dcm" not in panel.title_label.text
+
+    # Truncation evasion: secret placed right past max_len MUST redact whole string!
+    assert asp._sanitize_text("A" * 355 + secret_path, max_len=360) == REDACTED_TOKEN
+    assert asp._sanitize_text("A" * 355 + " Nguyen Van A", max_len=360) == REDACTED_TOKEN
+    assert asp._sanitize_text("A" * 355 + " 0901234567", max_len=360) == REDACTED_TOKEN
+    # Control / bidi / NUL bytes and extra mesh/volume extensions
+    assert asp._sanitize_text("foo\x00bar") == REDACTED_TOKEN
+    assert asp._sanitize_text("ok\u202ebad") == REDACTED_TOKEN
+    assert asp._sanitize_text("mesh.vtk") == REDACTED_TOKEN
+    assert asp._sanitize_text("vol.mhd") == REDACTED_TOKEN
+    assert asp._sanitize_text("archive.7z") == REDACTED_TOKEN
+    assert asp._sanitize_text("~dr_secret/case.nrrd") == REDACTED_TOKEN
+
+    # Dirty site_id must be redacted on combo & summary label
+    dirty_site = EdentulousSite(
+        site_id=f"site_{secret_path}",
+        arch="lower",
+        missing_fdi=(46,),
+        site_kind="single_bounded",
+        center_lps_mm=(0.0, 0.0, 0.0),
+        arch_tangent_lps=(1.0, 0.0, 0.0),
+        buccal_normal_lps=(0.0, 1.0, 0.0),
+        occlusal_normal_lps=(0.0, 0.0, 1.0),
+        mesial_distal_span_mm=10.0,
+        mesial_fdi=45,
+        distal_fdi=47,
+        confidence_0_1=0.9,
+        warnings_vi=(),
+    )
+    panel.render_edentulous_sites((dirty_site,))
+    assert "dr_secret" not in panel.site_summary_label.text
+    assert "dr_secret" not in panel.site_combo.itemText(0)
+    assert REDACTED_TOKEN in panel.site_summary_label.text
+    panel.dispose()
+
+
+def test_adversarial_governance_tampering_bool_ids_and_hook_resets() -> None:
+    fake_qt, _ = _make_fake_qt()
+    # Non-callable hook must fail closed immediately
+    with pytest.raises(TypeError):
+        AIStudioPanel(on_run_registration="not_callable", qt_module=fake_qt)  # type: ignore[arg-type]
+
+    applied: List[AIStudioDraftProposal] = []
+    hook_return: List[Any] = [None]
+    panel = AIStudioPanel(
+        on_apply_proposal=applied.append,
+        on_run_proposals=lambda _m, _s: hook_return[0],
+        qt_module=fake_qt,
+    )
+
+    # Proposal kind <-> status mismatch rejected
+    with pytest.raises(ValueError):
+        AIStudioDraftProposal("single_implant", 1, "FEASIBLE", "t", "s", {}, None)
+    with pytest.raises(ValueError):
+        AIStudioDraftProposal("allonx_mua", 1, "SAFE_ESTIMATED", "t", "s", {}, None)
+
+    report = panel.run_single_site_proposals(**_make_single_site_kwargs(canal_z=-16.0))
+    assert report is not None and report.status == "ESTIMATED"
+    assert panel.set_confirmation_checked(True) is True
+
+    # Bool rank / bool tooth / bool label / bool s_mm MUST be rejected
+    assert panel.select_proposal(True) is None  # type: ignore[arg-type]
+    panel.set_hopeless_teeth({1: 1, 46: 46})
+    with pytest.raises(ValueError):
+        panel.toggle_hopeless_tooth(True, True)  # type: ignore[arg-type]
+    assert panel.run_virtual_extraction(np.zeros((4, 4, 4), dtype=np.int32), [True]) is None  # type: ignore[list-item]
+
+    # Ambiguous registration MUST immediately reset confirmation checkbox
+    assert panel.set_confirmation_checked(True) is True
+    ambig_reg = GlobalRegProposal(
+        consensus_status=STATUS_AMBIGUOUS_FAIL_CLOSED,
+        transform_4x4=None,
+        rotation_3x3=None,
+        translation_mm=None,
+        best_candidate_4x4=None,
+        inlier_rms_mm=0.1,
+        inlier_p95_mm=0.2,
+        inlier_fraction=0.9,
+        second_best_basin_rms_mm=0.105,
+        ambiguity_ratio=1.05,
+        det_rotation=1.0,
+        orthogonality_error=0.0,
+        n_starts_evaluated=8,
+        n_distinct_basins=2,
+        fine_iterations=5,
+        reasons=("ambiguous_competing_basin",),
+    )
+    panel.render_registration_proposal(ambig_reg)
+    assert panel.confirm_checkbox.isChecked() is False
+    assert panel.apply_btn.enabled is False
+    assert panel.apply_proposal() is False
+
+    # Injecting an unapproved / tampered selected_proposal NOT in draft_proposals MUST be blocked
+    injected = AIStudioDraftProposal(
+        "single_implant", 1, "SAFE_ESTIMATED", "Injected /Us" + "ers/x", "s", {}, None
+    )
+    panel.selected_proposal = injected
+    assert panel.set_confirmation_checked(True) is False
+    assert panel.apply_proposal() is False
+    assert applied == []
+
+    # Tampering embedded payload via object.__setattr__ MUST block apply
+    panel.select_proposal(1)
+    assert panel.selected_proposal is not None
+    orig_cand = panel.selected_proposal.payload
+    object.__setattr__(orig_cand, "status", "BLOCKED")
+    try:
+        assert panel.set_confirmation_checked(True) is False
+        assert panel.apply_proposal() is False
+        assert applied == []
+    finally:
+        object.__setattr__(orig_cand, "status", "SAFE_ESTIMATED")
+
+    # _handle_proposals_run_click returning None MUST clear stale proposals & confirmation
+    assert panel.set_confirmation_checked(True) is True
+    hook_return[0] = None
+    panel.propose_run_btn.click()
+    assert panel.draft_proposals == ()
+    assert panel.selected_proposal is None
+    assert panel.confirm_checkbox.isChecked() is False
+    assert panel.apply_btn.enabled is False
+    assert panel.apply_proposal() is False
+
+    # Cross-clear: failed run_single_site_proposals clears stale last_allonx_result
+    cl = _make_allonx_centerline(33)
+    req_ok = AllOnXRequest(
+        arch="lower",
+        protocol="all_on_4",
+        ridge_centerline_lps_mm=cl,
+        occlusal_normal_lps=np.array([0.0, 0.0, 1.0]),
+        ridge_bone_height_mm=np.full(len(cl), 16.0),
+        ridge_bone_width_mm=np.full(len(cl), 8.0),
+        candidate_lengths_mm=(10.0, 11.5),
+        candidate_diameters_mm=(3.5, 4.0),
+    )
+    assert panel.run_allonx_proposals(req_ok) is not None
+    assert panel.last_allonx_result is not None
+    assert panel.run_single_site_proposals(site_center_lps=[0.0, 0.0, 0.0]) is None
+    assert panel.last_allonx_result is None
+    panel.dispose()
+
+
+def test_adversarial_dispose_signals_reentrancy_and_coplanar_cross_section() -> None:
+    fake_qt, _ = _make_fake_qt()
+    holder: List[AIStudioPanel] = []
+
+    def _reentrant_apply(_prop: AIStudioDraftProposal) -> None:
+        # Simulates caller tearing down panel inside apply callback
+        holder[0].dispose()
+
+    panel = AIStudioPanel(on_apply_proposal=_reentrant_apply, qt_module=fake_qt)
+    holder.append(panel)
+    panel.set_hopeless_teeth({45: 45, 46: 46})
+    old_cb = panel.extraction_checkboxes[46]
+    panel.set_hopeless_teeth({47: 47})
+    assert old_cb.toggled._cbs == []  # old checkbox signal disconnected!
+
+    # Load cross-section and verify bool s_mm rejected & mismatched canal_projections rejected
+    ctrl = _make_allonx_centerline(11)
+    xsec = panel.load_cross_section_arch(control_points_lps=ctrl, occlusal_up_lps=(0.0, 0.0, 1.0))
+    assert xsec is not None
+    with pytest.raises(ValueError):
+        panel.set_station_s_mm(True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        panel.attach_cross_sections(xsec, canal_projections=((),))
+
+    # Failed load_cross_section_arch clears stale implant/slider/orientation state
+    assert panel.load_cross_section_arch(control_points_lps=np.zeros((2, 3))) is None
+    assert panel.cross_sections is None
+    assert panel.station_slider.maximum() == 0
+    assert panel.station_slider.enabled is False
+    assert "N/A" in panel.station_value_label.text
+    assert "N/A" in panel.orientation_label.text
+
+    # Re-entrant dispose inside on_apply_proposal does not crash and disconnects all signals
+    assert panel.run_single_site_proposals(**_make_single_site_kwargs(canal_z=-16.0)) is not None
+    assert panel.set_confirmation_checked(True) is True
+    assert panel.apply_proposal() is True
+    assert panel.is_disposed is True
+    assert panel.apply_btn.clicked._cbs == []
+    assert panel.confirm_checkbox.toggled._cbs == []
+    assert panel.station_slider.valueChanged._cbs == []
+    assert panel.reg_run_btn.clicked._cbs == []
+    assert panel.extraction_checkboxes == {}
+
+    # Calling dispose() when a widget raises RuntimeError (destroyed C++ QObject) must NOT crash
+    p2 = AIStudioPanel(qt_module=fake_qt)
+    p2.set_hopeless_teeth({46: 46})
+
+    def _boom_set_enabled(_flag: bool) -> None:
+        raise RuntimeError("Internal C++ object already deleted")
+
+    p2.apply_btn.setEnabled = _boom_set_enabled  # type: ignore[method-assign]
+    p2.dispose()
+    p2.dispose()  # idempotent
+    assert p2.is_disposed is True
+
+    # Replacing a running background task isolates cancellation per task
+    p3 = AIStudioPanel(qt_module=fake_qt)
+    with pytest.raises(TypeError):
+        p3.submit_background_task(lambda: 1, on_result="bad")  # type: ignore[arg-type]
+    gate = threading.Event()
+    started = threading.Event()
+    out: List[int] = []
+
+    def _slow() -> int:
+        started.set()
+        gate.wait(timeout=1.0)
+        return 1
+
+    f1 = p3.submit_background_task(_slow, on_result=out.append)
+    assert f1 is not None and started.wait(timeout=1.0)
+    f2 = p3.submit_background_task(lambda: 2, on_result=out.append)
+    assert f2 is not None
+    gate.set()
+    f1.result(timeout=2.0)
+    assert f2.result(timeout=2.0) == 2
+    assert p3.poll_background() is True
+    assert out == [2]
+    p3.dispose()
+
+    # Exact coplanar IAN segment distance to arch center (0, 0)
+    p4 = AIStudioPanel(qt_module=fake_qt)
+    from ivn.arch_cross_section import CanalCrossSectionHit, PolylineCrossSectionProjection
+
+    x4 = p4.load_cross_section_arch(control_points_lps=ctrl, occlusal_up_lps=(0.0, 0.0, 1.0))
+    assert x4 is not None
+    pl0 = x4.planes[0]
+    coplanar_hit = CanalCrossSectionHit(
+        segment_index=0,
+        segment_t=0.5,
+        u_buccal_mm=10.0,
+        v_vertical_mm=0.0,
+        point_lps=pl0.origin_lps,
+        piercing_angle_deg=0.0,
+        angle_from_normal_deg=90.0,
+        in_plane_bounds=True,
+        is_coplanar_segment=True,
+        coplanar_start_uv_mm=(-4.0, 3.0),
+        coplanar_end_uv_mm=(4.0, 3.0),
+        canal_radius_mm=1.0,
+        safety_radius_mm=3.0,
+    )
+    proj0 = PolylineCrossSectionProjection(
+        polyline_id="ian_test",
+        plane_index=pl0.index,
+        s_mm=pl0.s_mm,
+        hits=(coplanar_hit,),
+        canal_radius_mm=1.0,
+        safety_margin_mm=2.0,
+    )
+    per_plane = tuple((proj0,) if i == 0 else () for i in range(len(x4.planes)))
+    p4.attach_cross_sections(x4, canal_projections=per_plane)
+    assert p4.last_station_event is not None
+    assert p4.last_station_event.min_ian_distance_mm is not None
+    assert abs(p4.last_station_event.min_ian_distance_mm - 3.0) < 1e-9
+    p4.dispose()
