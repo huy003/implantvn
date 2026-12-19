@@ -25,5 +25,8 @@ dev = [
 [tool.setuptools.packages.find]
 include = ["ivn*"]
 
+[tool.setuptools.package-data]
+ivn = ["schema/*.json"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]

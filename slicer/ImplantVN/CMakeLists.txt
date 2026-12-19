@@ -9,6 +9,7 @@ set(MODULE_PYTHON_SCRIPTS
   ImplantVNLib/decision_panel.py
   ImplantVNLib/logic/__init__.py
   ImplantVNLib/logic/ap_spread_step.py
+  ImplantVNLib/logic/app_paths.py
   ImplantVNLib/logic/asc_emergence_step.py
   ImplantVNLib/logic/bar_framework_step.py
   ImplantVNLib/logic/bone_reduction_step.py

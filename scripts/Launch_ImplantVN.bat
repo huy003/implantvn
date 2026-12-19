@@ -103,6 +103,7 @@ set "SAFE_CHECK=%~2"
 call :validate_safe_path
 if errorlevel 1 goto invalid_args
 call :trim_trailing_backslash
+if not defined SAFE_CHECK goto invalid_args
 set "ARG_BUNDLE_DIR=%SAFE_CHECK%"
 shift
 shift
@@ -114,6 +115,7 @@ if not defined SAFE_CHECK goto invalid_args
 call :validate_safe_path
 if errorlevel 1 goto invalid_args
 call :trim_trailing_backslash
+if not defined SAFE_CHECK goto invalid_args
 set "ARG_BUNDLE_DIR=%SAFE_CHECK%"
 shift
 goto parse_args
@@ -124,11 +126,19 @@ if defined ARG_CASE set "SAFE_ARGS=%SAFE_ARGS% --case %ARG_CASE%"
 if defined ARG_MODE set "SAFE_ARGS=%SAFE_ARGS% --mode %ARG_MODE%"
 if defined ARG_SMOKE set "SAFE_ARGS=%SAFE_ARGS% --headless-smoke"
 set "EXE="
+if not exist "%IMPLANTVN_ROOT%\slicer-runtime\Slicer.exe" goto probe_overrides
+if exist "%IMPLANTVN_ROOT%\slicer-runtime\Slicer.exe\*" goto probe_overrides
+set "SAFE_CHECK=%IMPLANTVN_ROOT%\slicer-runtime\Slicer.exe"
+call :validate_safe_path
+if errorlevel 1 goto probe_overrides
+set "EXE=%IMPLANTVN_ROOT%\slicer-runtime\Slicer.exe"
+goto prepare_launch
+
+:probe_overrides
 if defined IMPLANTVN_SLICER_EXE set "IMPLANTVN_SLICER_EXE=%IMPLANTVN_SLICER_EXE:"=%"
 if defined SLICER_EXE set "SLICER_EXE=%SLICER_EXE:"=%"
 if defined IMPLANTVN_SLICER_EXE if exist "%IMPLANTVN_SLICER_EXE%" if not exist "%IMPLANTVN_SLICER_EXE%\*" set "EXE=%IMPLANTVN_SLICER_EXE%"
 if not defined EXE if defined SLICER_EXE if exist "%SLICER_EXE%" if not exist "%SLICER_EXE%\*" set "EXE=%SLICER_EXE%"
-if not defined EXE if exist "%IMPLANTVN_ROOT%\slicer-runtime\Slicer.exe" if not exist "%IMPLANTVN_ROOT%\slicer-runtime\Slicer.exe\*" set "EXE=%IMPLANTVN_ROOT%\slicer-runtime\Slicer.exe"
 if defined EXE goto prepare_launch
 set "BEST_MINOR=-1"
 set "BEST_PATCH=-1"
@@ -304,14 +314,46 @@ echo [DIBIX Studio] Run scripts\clinic_preflight.py or scripts\windows_smoke_bun
 exit /b %EXIT_CODE%
 
 :prepare_launch
+set "LAUNCH_LOG="
+if not defined DIBIX_LOG_DIR goto dispatch_launch
+set "SAFE_CHECK=%DIBIX_LOG_DIR:"=%"
+if not defined SAFE_CHECK goto dispatch_launch
+call :validate_safe_path
+if errorlevel 1 goto dispatch_launch
+:trim_log_dir
+if not defined SAFE_CHECK goto dispatch_launch
+if not "%SAFE_CHECK:~-1%"=="\" goto log_dir_ready
+if "%SAFE_CHECK:~-2%"==":\" goto log_dir_drive_root
+set "SAFE_CHECK=%SAFE_CHECK:~0,-1%"
+goto trim_log_dir
+:log_dir_drive_root
+set "SAFE_CHECK=%SAFE_CHECK%."
+:log_dir_ready
+if not exist "%SAFE_CHECK%\*" mkdir "%SAFE_CHECK%" >nul 2>nul
+if not exist "%SAFE_CHECK%\*" goto dispatch_launch
+set "LAUNCH_LOG=%SAFE_CHECK%\launch_%RANDOM%_%RANDOM%.log"
+
+:dispatch_launch
+if defined LAUNCH_LOG goto dispatch_logged
 if defined ARG_BUNDLE_DIR goto launch_with_bundle
 
 :launch
-"%EXE%" --no-splash --no-main-window --additional-module-paths "%IMPLANTVN_ROOT%\slicer\ImplantVN" --python-script "%~dp0launch_implantvn_chairside.py" -- %SAFE_ARGS% >nul 2>nul
+"%EXE%" --no-splash --no-main-window --ignore-slicerrc --disable-settings --additional-module-paths "%IMPLANTVN_ROOT%\slicer\ImplantVN" --python-script "%~dp0launch_implantvn_chairside.py" -- %SAFE_ARGS% >nul 2>nul
 goto after_launch
 
 :launch_with_bundle
-"%EXE%" --no-splash --no-main-window --additional-module-paths "%IMPLANTVN_ROOT%\slicer\ImplantVN" --python-script "%~dp0launch_implantvn_chairside.py" -- %SAFE_ARGS% --bundle-dir "%ARG_BUNDLE_DIR%" >nul 2>nul
+"%EXE%" --no-splash --no-main-window --ignore-slicerrc --disable-settings --additional-module-paths "%IMPLANTVN_ROOT%\slicer\ImplantVN" --python-script "%~dp0launch_implantvn_chairside.py" -- %SAFE_ARGS% --bundle-dir "%ARG_BUNDLE_DIR%" >nul 2>nul
+goto after_launch
+
+:dispatch_logged
+if defined ARG_BUNDLE_DIR goto launch_with_bundle_logged
+
+:launch_logged
+"%EXE%" --no-splash --no-main-window --ignore-slicerrc --disable-settings --additional-module-paths "%IMPLANTVN_ROOT%\slicer\ImplantVN" --python-script "%~dp0launch_implantvn_chairside.py" -- %SAFE_ARGS% >"%LAUNCH_LOG%" 2>&1
+goto after_launch
+
+:launch_with_bundle_logged
+"%EXE%" --no-splash --no-main-window --ignore-slicerrc --disable-settings --additional-module-paths "%IMPLANTVN_ROOT%\slicer\ImplantVN" --python-script "%~dp0launch_implantvn_chairside.py" -- %SAFE_ARGS% --bundle-dir "%ARG_BUNDLE_DIR%" >"%LAUNCH_LOG%" 2>&1
 
 :after_launch
 set "EXIT_CODE=%ERRORLEVEL%"

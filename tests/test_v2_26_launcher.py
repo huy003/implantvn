@@ -78,14 +78,17 @@ def test_command_round_trip_and_rejected_arguments(tmp_path, capsys):
     exe = tmp_path / "Slicer App"
     cmd = launcher.build_command(exe, tmp_path, case="real_upper", mode="audit", bundle_dir=folder,
                                  headless_smoke=True)
-    assert cmd[:8] == [str(exe), "--no-splash", "--no-main-window", "--additional-module-paths",
-                       str(tmp_path / "slicer" / "ImplantVN"), "--python-script",
-                       str(tmp_path / "scripts" / "launch_implantvn_chairside.py"), "--"]
-    for options in (cmd[7:], cmd[8:]):
+    assert cmd[:10] == [str(exe), "--no-splash", "--no-main-window",
+                        "--ignore-slicerrc", "--disable-settings",
+                        "--additional-module-paths",
+                        str(tmp_path / "slicer" / "ImplantVN"), "--python-script",
+                        str(tmp_path / "scripts" / "launch_implantvn_chairside.py"), "--"]
+    assert "--ignore-slicerrc" in cmd and "--disable-settings" in cmd
+    for options in (cmd[9:], cmd[10:]):
         args = launcher.parse_args(options)
         assert (args.case, args.mode, args.bundle_dir, args.headless_smoke) == ("real_upper", "audit", folder, True)
     assert launcher.parse_args([]).mode == "demo"
-    assert launcher.build_command(exe, tmp_path) == cmd[:7]
+    assert launcher.build_command(exe, tmp_path) == cmd[:9]
     with pytest.raises(SystemExit):
         launcher.parse_args(["--case", "PRIVATE_CASE"])
     with pytest.raises(ValueError):

@@ -271,6 +271,7 @@ def build_command(executable, root=ROOT, *, case=None, mode=None, bundle_dir=Non
         raise ValueError("Invalid Chairside case or mode")
     root = Path(root).resolve()
     command = [str(executable), "--no-splash", "--no-main-window",
+               "--ignore-slicerrc", "--disable-settings",
                "--additional-module-paths", str(root / "slicer" / "ImplantVN"),
                "--python-script", str(root / "scripts" / "launch_implantvn_chairside.py")]
     options = []

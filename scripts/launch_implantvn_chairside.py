@@ -3,19 +3,27 @@ from __future__ import annotations
 
 import ctypes
 from datetime import datetime, timezone
+import importlib.util
 import itertools
 import json
 import os
 from pathlib import Path
 import re
 import sys
+import threading
 from typing import Any, Callable, Optional, Union
 
 APP_USER_MODEL_ID: str = "DITHABI.DIBIXStudio.Implant"
 LOG_DIR_ENV: str = "DIBIX_LOG_DIR"
 _CRASH_SUMMARY_SCHEMA: str = "dibix.crash_summary/1"
-_MAX_CRASH_MESSAGE_LEN: int = 512
+_MAX_CRASH_FRAMES: int = 64
+_MAX_CRASH_FILES_KEPT: int = 10
+_MAX_CRASH_FILES_PER_PROCESS: int = 50
+_MAX_IDENT_LEN: int = 64
 _CRASH_SEQ = itertools.count(1)
+_CRASH_LOCK = threading.Lock()
+_CRASH_FILES_WRITTEN: int = 0
+_HOOK_STATE = threading.local()
 
 _WINDOW_ICON_REL_PATHS = (
     Path("packaging") / "windows" / "assets" / "dibix_studio.ico",
@@ -32,6 +40,7 @@ _SAFE_GENERIC_TOKENS = frozenset(
         "home",
         "tmp",
         "temp",
+        "localhost",
         "dithabi",
         "dibix",
         "studio",
@@ -46,44 +55,51 @@ _SAFE_GENERIC_TOKENS = frozenset(
     }
 )
 
-# Regex patterns use character-class delimiters to stay clean under static portability checks.
-_QUOTED_ABS_PATH_RE = re.compile(
-    r"""(?:"(?:file://)?(?:[A-Za-z]:[\\/]|\\\\|[/])[^"\r\n]+"|'(?:file://)?(?:[A-Za-z]:[\\/]|\\\\|[/])[^'\r\n]+')"""
-)
-_UNQUOTED_ABS_PATH_RE = re.compile(
-    r"""(?<![A-Za-z0-9_])(?:file://)?(?:[A-Za-z]:[\\/]|\\\\|~[/]|[/](?=[A-Za-z0-9_.\u00C0-\u024F\u1E00-\u1EFF]))(?:(?!:\s)[^\r\n'"<>|;\]}])+"""
-)
-_UNQUOTED_REL_WIN_PATH_RE = re.compile(
-    r"""(?<![A-Za-z0-9_])(?:\.{1,3}|[A-Za-z0-9_.-]+)\\(?:(?!:\s)[^\r\n'"<>|;\]}])+"""
-)
-_DICOM_TAG_RE = re.compile(
-    r"\(\s*[0-9A-Fa-f]{4}\s*,\s*[0-9A-Fa-f]{4}\s*\)(?:\s*[:=]\s*[^\r\n,;)\]]+)?"
-)
-_PHI_KV_RE = re.compile(
-    r"\b(?:patient(?:_?(?:name|id|birth_?date|sex|age|address))?|"
-    r"other_?patient_?ids?|accession_?number|study_?instance_?uid|"
-    r"series_?instance_?uid|sop_?instance_?uid|institution_?name|"
-    r"referring_?physician_?name|performing_?physician_?name|operators_?name|"
-    r"dob|birth_?date|mrn|cccd|cmnd|phone|email)\s*[:=]\s*"
-    r"(?:\"[^\"\r\n]*\"|'[^'\r\n]*'|[^\r\n,;)\]]+)",
-    re.IGNORECASE,
-)
-_DICOM_PN_RE = re.compile(
-    r"\b[A-Za-z\u00C0-\u024F\u1E00-\u1EFF]+\^[A-Za-z\u00C0-\u024F\u1E00-\u1EFF^]+\b"
-)
-_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
-_DICOM_UID_RE = re.compile(r"\b\d+(?:\.\d+){3,}\b")
-_PHONE_OR_LONG_ID_RE = re.compile(
-    r"(?:\+\d{1,3}[\s.-]?)?(?:\(\d{2,4}\)|\d{2,4})[\s-]\d{3,4}[\s-]\d{3,4}|\b\d{8,}\b"
-)
-_NON_ASCII_NAME_RE = re.compile(
-    r"(?:[A-Z][a-z]+\s+)*[^\s\x00-\x7F]+(?:[\s-]+(?:[A-Z][a-z]*|[^\s\x00-\x7F]+))*"
-)
-_CONTROL_WS_RE = re.compile(r"[\r\n\t\x00-\x1f\x7f]+")
+_STRICT_EXC_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]*$")
+_UNSAFE_MOD_CHAR_RE = re.compile(r"[^A-Za-z0-9_.-]+")
+_UNSAFE_FUNC_CHAR_RE = re.compile(r"[^A-Za-z0-9_<>.-]+")
 
 
 def _repo_root() -> Path:
     return Path(globals().get("__file__", sys.argv[0])).resolve().parents[1]
+
+
+def _load_app_paths_module() -> Any:
+    """Load stdlib-only ``app_paths.py`` without importing ``ImplantVNLib.logic.__init__``."""
+    loaded = sys.modules.get("ImplantVNLib.logic.app_paths")
+    if loaded is not None:
+        return loaded
+    cached = sys.modules.get("_dibix_app_paths")
+    if cached is not None:
+        return cached
+    target = _repo_root() / "slicer" / "ImplantVN" / "ImplantVNLib" / "logic" / "app_paths.py"
+    if not target.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location("_dibix_app_paths", os.fspath(target))
+    if spec is None or spec.loader is None:
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["_dibix_app_paths"] = mod
+    try:
+        spec.loader.exec_module(mod)
+        return mod
+    except Exception:
+        sys.modules.pop("_dibix_app_paths", None)
+        raise
+
+
+def _bootstrap_app_paths(*, create_dirs: bool = False) -> Any:
+    """Apply ``DIBIX_DATA_ROOT`` env derivation once (no-op when unset)."""
+    mod = _load_app_paths_module()
+    if mod is None:
+        return None
+    apply_fn = getattr(mod, "apply_data_root_env", None)
+    if not callable(apply_fn):
+        return None
+    return apply_fn(create_dirs=create_dirs)
+
+
+_bootstrap_app_paths()
 
 
 _MAC_OS_ROOT_SYMLINKS = {
@@ -101,24 +117,27 @@ def _is_allowed_os_root_symlink(path: Path) -> bool:
         return False
     try:
         return str(os.readlink(path)).lstrip("/") == expected
-    except OSError:
+    except (OSError, ValueError):
         return False
 
 
 def _has_symlink_in_chain(path: Path) -> bool:
     """Return True if *path* or any existing parent in its chain is a symlink or junction."""
-    cur = Path(os.path.abspath(os.fspath(path)))
+    try:
+        cur = Path(os.path.abspath(os.fspath(path)))
+    except (OSError, TypeError, ValueError):
+        return True
     while True:
         parent = cur.parent
         if parent == cur:
             return False
         try:
             is_link = cur.is_symlink()
-            if not is_link and cur.exists():
+            if not is_link and os.path.lexists(os.fspath(cur)):
                 st = cur.lstat()
                 file_attrs = int(getattr(st, "st_file_attributes", 0) or 0)
                 is_link = bool(file_attrs & 0x0400)
-        except OSError:
+        except (OSError, ValueError):
             return True
         if is_link and not _is_allowed_os_root_symlink(cur):
             return True
@@ -157,7 +176,7 @@ def find_window_icon_path(root: Optional[Path] = None) -> Optional[Path]:
             if candidate.exists() and not candidate.is_symlink() and candidate.is_file():
                 if not _has_symlink_in_chain(candidate):
                     return candidate
-        except OSError:
+        except (OSError, ValueError):
             continue
     return None
 
@@ -186,148 +205,291 @@ def apply_window_icon(window: Any, qt: Any, root: Optional[Path] = None) -> bool
         return False
 
 
-def _collect_host_secrets() -> tuple[list[str], list[str]]:
-    """Collect active host home-path and username literals for explicit redaction."""
-    path_secrets: list[str] = []
-    user_secrets: list[str] = []
-
-    home_dir: Optional[Path] = None
+def _collect_user_tokens() -> list[str]:
+    tokens: list[str] = []
     try:
-        home_dir = Path.home()
+        home_name = Path.home().name.strip()
+        if len(home_name) >= 3 and home_name.lower() not in _SAFE_GENERIC_TOKENS:
+            tokens.append(home_name.lower())
     except (OSError, RuntimeError):
-        home_dir = None
-
-    if home_dir is not None:
-        for candidate in (str(home_dir), home_dir.as_posix()):
-            if len(candidate) >= 4 and candidate not in path_secrets:
-                path_secrets.append(candidate)
-        if len(home_dir.name) >= 3 and home_dir.name.lower() not in _SAFE_GENERIC_TOKENS:
-            user_secrets.append(home_dir.name)
-
-    for env_key in ("USER", "USERNAME", "LOGNAME"):
+        home_name = ""
+    for env_key in ("USER", "USERNAME", "LOGNAME", "COMPUTERNAME"):
         raw = (os.environ.get(env_key) or "").strip()
-        if len(raw) >= 3 and raw.lower() not in _SAFE_GENERIC_TOKENS and raw not in user_secrets:
-            user_secrets.append(raw)
-
-    path_secrets.sort(key=len, reverse=True)
-    user_secrets.sort(key=len, reverse=True)
-    return path_secrets, user_secrets
+        if len(raw) >= 3 and raw.lower() not in _SAFE_GENERIC_TOKENS and raw.lower() not in tokens:
+            tokens.append(raw.lower())
+    return tokens
 
 
-def sanitize_crash_message(text: str) -> str:
-    """Strip host paths, usernames, DICOM tags, and PHI from a crash message."""
-    raw = "" if text is None else str(text)
-    cleaned = _CONTROL_WS_RE.sub(" ", raw).strip()
-    if not cleaned:
-        return ""
+def _contains_host_token(text: str, user_tokens: list[str]) -> bool:
+    low = text.lower()
+    return any(tok in low for tok in user_tokens)
 
-    path_secrets, user_secrets = _collect_host_secrets()
-    for secret_path in path_secrets:
-        cleaned = re.sub(re.escape(secret_path), "<redacted_path>", cleaned, flags=re.IGNORECASE)
 
-    cleaned = _QUOTED_ABS_PATH_RE.sub("<redacted_path>", cleaned)
-    cleaned = _UNQUOTED_ABS_PATH_RE.sub("<redacted_path>", cleaned)
-    cleaned = _UNQUOTED_REL_WIN_PATH_RE.sub("<redacted_path>", cleaned)
-    cleaned = _DICOM_TAG_RE.sub("<redacted_phi>", cleaned)
-    cleaned = _PHI_KV_RE.sub("<redacted_phi>", cleaned)
-    cleaned = _DICOM_PN_RE.sub("<redacted_phi>", cleaned)
-    cleaned = _EMAIL_RE.sub("<redacted_phi>", cleaned)
-    cleaned = _DICOM_UID_RE.sub("<redacted_phi>", cleaned)
-    cleaned = _PHONE_OR_LONG_ID_RE.sub("<redacted_phi>", cleaned)
+def _safe_exc_name(exc_type: Any, exc_value: Any) -> str:
+    """Return a strict identifier-only exception class name (never leaks paths or PHI)."""
+    name: Any = None
+    try:
+        name = getattr(exc_type, "__name__", None)
+    except Exception:
+        name = None
+    if not isinstance(name, str) or not name:
+        try:
+            name = type(exc_value).__name__
+        except Exception:
+            return "Exception"
+    if not isinstance(name, str):
+        return "Exception"
+    name = name.strip()
+    if (
+        not name
+        or len(name) > _MAX_IDENT_LEN
+        or not _STRICT_EXC_NAME_RE.match(name)
+        or _contains_host_token(name, _collect_user_tokens())
+    ):
+        return "Exception"
+    return name
 
-    for user_token in user_secrets:
-        cleaned = re.sub(
-            rf"(?<![A-Za-z0-9_]){re.escape(user_token)}(?![A-Za-z0-9_])",
-            "<redacted_user>",
-            cleaned,
-            flags=re.IGNORECASE,
+
+def _extract_safe_frames(exc_tb: Any) -> list[str]:
+    """Extract ``module:function:lineno`` strings only — zero paths, zero locals, zero source lines."""
+    frames: list[str] = []
+    user_tokens = _collect_user_tokens()
+    tb = exc_tb
+    while tb is not None and len(frames) < _MAX_CRASH_FRAMES:
+        try:
+            frame = tb.tb_frame
+            raw_mod = frame.f_globals.get("__name__") if isinstance(frame.f_globals, dict) else None
+            if not isinstance(raw_mod, str) or not raw_mod.strip():
+                co_file = frame.f_code.co_filename
+                raw_mod = Path(co_file).stem if isinstance(co_file, str) and co_file else ""
+            raw_func = frame.f_code.co_name
+            lineno_val = tb.tb_lineno
+            tb = tb.tb_next
+        except Exception:
+            break
+
+        safe_mod = _UNSAFE_MOD_CHAR_RE.sub("_", str(raw_mod or "")).strip(".- ")[:_MAX_IDENT_LEN]
+        if not safe_mod or _contains_host_token(safe_mod, user_tokens):
+            safe_mod = "<module>"
+
+        safe_func = _UNSAFE_FUNC_CHAR_RE.sub("_", str(raw_func or "")).strip(".- ")[:_MAX_IDENT_LEN]
+        if not safe_func or _contains_host_token(safe_func, user_tokens):
+            safe_func = "<func>"
+
+        try:
+            lineno = max(0, int(lineno_val))
+        except (TypeError, ValueError):
+            lineno = 0
+
+        frames.append(f"{safe_mod}:{safe_func}:{lineno}")
+    return frames
+
+
+def _safe_stderr_write(message: str) -> None:
+    stream = sys.stderr
+    if stream is None:
+        return
+    try:
+        stream.write(message)
+        flush = getattr(stream, "flush", None)
+        if callable(flush):
+            flush()
+    except (AttributeError, OSError, TypeError, UnicodeError, ValueError):
+        return
+
+
+def _prepare_crash_log_dir(log_dir: Union[str, Path, None]) -> Optional[Path]:
+    if log_dir is None:
+        return None
+    try:
+        dir_str = str(log_dir).strip()
+        if not dir_str or "\x00" in dir_str:
+            return None
+        target_dir = Path(dir_str)
+        if _has_symlink_in_chain(target_dir):
+            return None
+        target_dir.mkdir(parents=True, exist_ok=True)
+        if _has_symlink_in_chain(target_dir) or not target_dir.is_dir():
+            return None
+        return target_dir
+    except (OSError, TypeError, ValueError):
+        return None
+
+
+def _build_crash_payload(
+    exc_type: Any,
+    exc_value: Any = None,
+    exc_tb: Any = None,
+) -> tuple[datetime, dict[str, Any]]:
+    now = datetime.now(timezone.utc)
+    tb = exc_tb
+    if tb is None and exc_value is not None:
+        try:
+            tb = getattr(exc_value, "__traceback__", None)
+        except Exception:
+            tb = None
+    payload: dict[str, Any] = {
+        "schema": _CRASH_SUMMARY_SCHEMA,
+        "timestamp_utc": now.strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+        "exception_type": _safe_exc_name(exc_type, exc_value),
+        "frames": _extract_safe_frames(tb),
+    }
+    return now, payload
+
+
+def _prune_old_crash_files(target_dir: Path) -> None:
+    """Keep only the ``_MAX_CRASH_FILES_KEPT`` newest ``dibix_crash_*.json`` files."""
+    try:
+        entries = sorted(
+            p
+            for p in target_dir.iterdir()
+            if p.name.startswith("dibix_crash_")
+            and p.name.endswith(".json")
+            and not p.is_symlink()
+            and p.is_file()
         )
+    except OSError:
+        return
+    if len(entries) <= _MAX_CRASH_FILES_KEPT:
+        return
+    for old_path in entries[:-_MAX_CRASH_FILES_KEPT]:
+        try:
+            os.unlink(os.fspath(old_path))
+        except OSError:
+            continue
 
-    cleaned = _NON_ASCII_NAME_RE.sub("<redacted_phi>", cleaned)
-    cleaned = re.sub(r"\s{2,}", " ", cleaned).strip()
-    if len(cleaned) > _MAX_CRASH_MESSAGE_LEN:
-        cleaned = cleaned[: _MAX_CRASH_MESSAGE_LEN - 3].rstrip() + "..."
-    return cleaned
+
+def _write_crash_payload(
+    log_dir: Union[str, Path],
+    now: datetime,
+    payload: dict[str, Any],
+    *,
+    enforce_cap: bool = False,
+) -> Optional[Path]:
+    global _CRASH_FILES_WRITTEN
+    with _CRASH_LOCK:
+        if enforce_cap and _CRASH_FILES_WRITTEN >= _MAX_CRASH_FILES_PER_PROCESS:
+            return None
+        target_dir = _prepare_crash_log_dir(log_dir)
+        if target_dir is None:
+            return None
+        seq = next(_CRASH_SEQ)
+        stamp = now.strftime("%Y%m%dT%H%M%S_%fZ")
+        out_path = target_dir / f"dibix_crash_{stamp}_{os.getpid()}_{seq:06d}.json"
+        if _has_symlink_in_chain(target_dir):
+            return None
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        encoded = (json.dumps(payload, indent=2, ensure_ascii=True, allow_nan=False) + "\n").encode("utf-8")
+        try:
+            fd = os.open(os.fspath(out_path), flags, 0o600)
+        except (OSError, ValueError):
+            return None
+        write_ok = False
+        try:
+            view = memoryview(encoded)
+            written = 0
+            while written < len(view):
+                n = os.write(fd, view[written:])
+                if n <= 0:
+                    raise OSError("Short write")
+                written += n
+            write_ok = True
+        except OSError:
+            return None
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                write_ok = False
+            if not write_ok:
+                try:
+                    os.unlink(os.fspath(out_path))
+                except OSError:
+                    write_ok = False
+        if not write_ok:
+            return None
+        if enforce_cap:
+            _CRASH_FILES_WRITTEN += 1
+        _prune_old_crash_files(target_dir)
+        return out_path
 
 
 def write_sanitized_crash_summary(
     log_dir: Union[str, Path],
     exc_type: Any,
-    exc_value: BaseException,
+    exc_value: Optional[BaseException] = None,
+    exc_tb: Any = None,
 ) -> Optional[Path]:
-    """Write a timestamped, zero-PHI, zero-host-path crash summary JSON file."""
-    dir_str = str(log_dir).strip() if log_dir is not None else ""
-    if not dir_str:
-        return None
-    target_dir = Path(dir_str)
-    if _has_symlink_in_chain(target_dir):
-        return None
-    try:
-        target_dir.mkdir(parents=True, exist_ok=True)
-    except OSError:
-        return None
-    if _has_symlink_in_chain(target_dir) or not target_dir.is_dir():
-        return None
-
-    now = datetime.now(timezone.utc)
-    exc_name = getattr(exc_type, "__name__", None)
-    if not isinstance(exc_name, str) or not exc_name:
-        exc_name = type(exc_value).__name__
-    payload = {
-        "schema": _CRASH_SUMMARY_SCHEMA,
-        "timestamp_utc": now.strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
-        "exception_type": sanitize_crash_message(exc_name) or "Exception",
-        "message": sanitize_crash_message(str(exc_value)),
-    }
-    stamp = now.strftime("%Y%m%dT%H%M%S_%fZ")
-    filename = f"dibix_crash_{stamp}_{os.getpid()}_{next(_CRASH_SEQ)}.json"
-    out_path = target_dir / filename
-    try:
-        out_path.write_text(
-            json.dumps(payload, indent=2, ensure_ascii=True, allow_nan=False) + "\n",
-            encoding="utf-8",
-        )
-        return out_path
-    except OSError:
-        return None
+    """Write a crash JSON containing only ``exception_type`` and ``module:function:lineno`` frames."""
+    now, payload = _build_crash_payload(exc_type, exc_value, exc_tb)
+    return _write_crash_payload(log_dir, now, payload, enforce_cap=False)
 
 
 def install_sanitized_excepthook(
     log_dir: Union[str, Path, None],
 ) -> Optional[Callable[[Any, BaseException, Any], None]]:
-    """Install a sanitized ``sys.excepthook`` writing crash summaries into *log_dir*."""
-    if log_dir is None:
-        return None
-    dir_str = str(log_dir).strip()
-    if not dir_str:
-        return None
-    target_dir = Path(dir_str)
-    if _has_symlink_in_chain(target_dir):
-        return None
-    try:
-        target_dir.mkdir(parents=True, exist_ok=True)
-    except OSError:
-        return None
-    if _has_symlink_in_chain(target_dir) or not target_dir.is_dir():
+    """Install sanitized ``sys.excepthook`` and ``threading.excepthook`` into *log_dir*."""
+    target_dir = _prepare_crash_log_dir(log_dir)
+    if target_dir is None:
         return None
 
-    previous_hook = sys.excepthook
+    with _CRASH_LOCK:
+        cur_sys = sys.excepthook
+        base_sys_hook = getattr(cur_sys, "_dibix_prev_hook", cur_sys)
+        cur_thread = threading.excepthook
+        base_thread_hook = getattr(cur_thread, "_dibix_prev_hook", cur_thread)
 
-    def _sanitized_excepthook(exc_type: Any, exc_value: BaseException, exc_tb: Any) -> None:
-        if isinstance(exc_type, type) and issubclass(exc_type, KeyboardInterrupt):
-            previous_hook(exc_type, exc_value, exc_tb)
-            return
-        write_sanitized_crash_summary(target_dir, exc_type, exc_value)
-        exc_name = getattr(exc_type, "__name__", type(exc_value).__name__)
-        safe_msg = sanitize_crash_message(str(exc_value))
-        try:
-            sys.stderr.write(f"[DIBIX Studio] Unhandled {exc_name}: {safe_msg}\n")
-            sys.stderr.flush()
-        except OSError:
-            return
+        def _handle_exception(
+            exc_type: Any,
+            exc_value: Any,
+            exc_tb: Any,
+            *,
+            delegate: Any = None,
+            ignore_system_exit: bool = False,
+        ) -> None:
+            if getattr(_HOOK_STATE, "active", False):
+                return
+            _HOOK_STATE.active = True
+            try:
+                is_kbd = isinstance(exc_type, type) and issubclass(exc_type, KeyboardInterrupt)
+                if is_kbd:
+                    if callable(delegate):
+                        delegate(exc_type, exc_value, exc_tb)
+                    return
+                if ignore_system_exit and isinstance(exc_type, type) and issubclass(exc_type, SystemExit):
+                    return
+                now, payload = _build_crash_payload(exc_type, exc_value, exc_tb)
+                _write_crash_payload(target_dir, now, payload, enforce_cap=True)
+                _safe_stderr_write(f"[DIBIX Studio] Unhandled {payload['exception_type']}\n")
+            except Exception:
+                _safe_stderr_write("[DIBIX Studio] Unhandled Exception\n")
+            finally:
+                _HOOK_STATE.active = False
 
-    sys.excepthook = _sanitized_excepthook
-    return _sanitized_excepthook
+        def _sanitized_excepthook(exc_type: Any, exc_value: BaseException, exc_tb: Any) -> None:
+            _handle_exception(exc_type, exc_value, exc_tb, delegate=base_sys_hook)
+
+        def _sanitized_threading_excepthook(args: Any) -> None:
+            try:
+                exc_type = getattr(args, "exc_type", Exception)
+                exc_value = getattr(args, "exc_value", None)
+                exc_tb = getattr(args, "exc_traceback", None)
+            except Exception:
+                _safe_stderr_write("[DIBIX Studio] Unhandled Exception\n")
+                return
+            _handle_exception(
+                exc_type,
+                exc_value,
+                exc_tb,
+                delegate=base_thread_hook,
+                ignore_system_exit=True,
+            )
+
+        _sanitized_excepthook._dibix_prev_hook = base_sys_hook  # type: ignore[attr-defined]
+        _sanitized_threading_excepthook._dibix_prev_hook = base_thread_hook  # type: ignore[attr-defined]
+        sys.excepthook = _sanitized_excepthook
+        threading.excepthook = _sanitized_threading_excepthook
+        return _sanitized_excepthook
 
 
 def _load_default_brand():
@@ -461,7 +623,7 @@ class ChairsideWindow:
         except Exception:
             status = 1
         if status:
-            print("Chairside startup or scene close failed. Check clinic_preflight.py.", file=sys.stderr)
+            _safe_stderr_write("Chairside startup or scene close failed. Check clinic_preflight.py.\n")
         else:
             print("Chairside scene closed OK", flush=True)
         self.slicer.util.exit(status)
@@ -471,10 +633,13 @@ def main(slicer, argv=None):
     global _chairside
     window = None
     log_dir = (os.environ.get(LOG_DIR_ENV) or "").strip() or None
-    if log_dir:
-        install_sanitized_excepthook(log_dir)
-    set_windows_app_user_model_id()
     try:
+        _bootstrap_app_paths(create_dirs=True)
+        log_dir = (os.environ.get(LOG_DIR_ENV) or "").strip() or None
+        if log_dir:
+            install_sanitized_excepthook(log_dir)
+        set_windows_app_user_model_id()
+
         import qt
 
         root = _repo_root()
@@ -508,8 +673,8 @@ def main(slicer, argv=None):
         slicer.util.exit(exc.code)
     except Exception as exc:
         if log_dir:
-            write_sanitized_crash_summary(log_dir, type(exc), exc)
-        print("Chairside initialization failed. Check Slicer and demo bundles.", file=sys.stderr)
+            write_sanitized_crash_summary(log_dir, type(exc), exc, exc.__traceback__)
+        _safe_stderr_write("Chairside initialization failed. Check Slicer and demo bundles.\n")
         if window:
             window.shutdown(1)
         else:
