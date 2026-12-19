@@ -40,7 +40,7 @@ from ivn.crown_tibase import TiBaseSeatingQC, load_crown_tibase_params
 from ivn.decision.model import DecisionError
 from ivn.fdi_assign import _ARCH_FDI
 from ivn.geom.grid import GeometryError, LabelMap
-from ivn.guide import DrillKitSpec, LipSpec, SleeveSpec
+from ivn.guide import DrillDepth, DrillKitSpec, LipSpec, SleeveSpec, drill_depth_mm
 from ivn.multi_implant import EXACT, CommonPathCheck, ImplantSite, check_common_insertion_path
 
 from .implant_edit import CLINICIAN_CANAL_INPUT, EditPose, _unit, clinician_canal_for, perpendicular_basis
@@ -514,7 +514,30 @@ def anatomy(bundle, ctx):
                                 maxillary_sinus=None if lower else mask("maxillary_sinus"))
 
 
-def local_catalog():
+def local_catalog_registry(registry_file: Optional[Path] = None) -> real_setup.CatalogRegistry:
+    """Load verified local multi-vendor catalog registry (or legacy single-file view)."""
+    return real_setup.load_catalog_registry(registry_file=registry_file)
+
+
+def local_catalogs_by_kit(registry_file: Optional[Path] = None) -> Dict[str, dict]:
+    """Return mapping ``kit_ref -> validated catalog`` from the local registry."""
+    registry = local_catalog_registry(registry_file=registry_file)
+    return {entry.kit_ref: entry.catalog for entry in registry.entries}
+
+
+def local_catalog(kit_ref: Optional[str] = None, *, registry_file: Optional[Path] = None) -> dict:
+    """Resolve one validated local catalog (multi-catalog registry or legacy single-file)."""
+    registry = real_setup.load_catalog_registry(registry_file=registry_file)
+    if kit_ref is not None:
+        return registry.get(kit_ref).catalog
+    if registry.count > 0:
+        if registry.active_kit_ref is not None:
+            return registry.get(registry.active_kit_ref).catalog
+        if registry.count == 1:
+            return registry.entries[0].catalog
+        raise ValueError("Nhiều catalog đã đăng ký — cần chọn rõ kit_ref hoạt động")
+    if registry_file is not None:
+        raise real_setup.SetupError("Sổ đăng ký catalog rỗng hoặc chưa tồn tại")
     return real_setup.validate_catalog(real_setup.read_json(real_setup.catalog_path()))
 
 
@@ -540,11 +563,136 @@ class Draft:
     sleeve_ref: str
 
 
-def checked_sites(rows, catalog, max_correction):
-    kit_data = catalog["drill_kit"]
-    kit = DrillKitSpec(**dict(kit_data, handpiece=HandpiecePreset(**kit_data["handpiece"])))
-    items = {i["ref"]: i for i in catalog["items"]}
-    sleeves = {s["ref"]: s for s in catalog["components"] if s["component"] == "sleeve"}
+@dataclass(frozen=True)
+class SiteKitT24Resolution:
+    """Verified per-site kit + T24 drill-tip depth & optional canal-margin calculation (R-CAT3-3)."""
+
+    fdi: int
+    kit_ref: str
+    drill_tip_length_mm: float
+    osteotomy_tip_depth_mm: float
+    drill_depth: DrillDepth
+    tip_canal_clearance_mm: Optional[float] = None
+    tip_canal_effective_mm: Optional[float] = None
+    selected_drill_canal_effective_mm: Optional[float] = None
+
+
+def _build_drill_kit_spec(kit_data: dict) -> DrillKitSpec:
+    hp = HandpiecePreset(**kit_data["handpiece"])
+    spec_kwargs = {
+        k: kit_data[k]
+        for k in real_setup._DRILL_KIT_SPEC_KEYS
+        if k in kit_data and k != "handpiece"
+    }
+    return DrillKitSpec(handpiece=hp, **spec_kwargs)
+
+
+def _is_single_catalog_dict(obj: Any) -> bool:
+    return isinstance(obj, dict) and isinstance(obj.get("drill_kit"), dict) and isinstance(obj.get("items"), list)
+
+
+def _resolve_catalog_source(
+    catalog: Any,
+    rows: Sequence[Draft],
+    *,
+    registered_catalog_count: Optional[int] = None,
+) -> Tuple[dict, int]:
+    """Resolve the active catalog from the bound ``kit_ref`` on *rows* (fail closed if unbound)."""
+    row_list = tuple(rows)
+    if not row_list:
+        raise ValueError("Cần ít nhất một trụ implant có kit_ref hợp lệ")
+    kit_refs: List[str] = []
+    for row in row_list:
+        kref = getattr(row, "kit_ref", None)
+        if not isinstance(kref, str) or not kref.strip() or kref != kref.strip():
+            raise ValueError(f"R{row.fdi}: thiếu kit_ref gắn với trụ implant")
+        kit_refs.append(kref)
+    unique_kits = set(kit_refs)
+    if len(unique_kits) != 1:
+        raise ValueError("Các trụ trong cùng một đánh giá phải gắn cùng một kit_ref")
+    active_kit_ref = kit_refs[0]
+
+    if isinstance(catalog, real_setup.CatalogRegistry):
+        reg_count = catalog.count if registered_catalog_count is None else registered_catalog_count
+        entry = catalog.get(active_kit_ref)
+        return entry.catalog, reg_count
+
+    if _is_single_catalog_dict(catalog):
+        reg_count = 1 if registered_catalog_count is None else registered_catalog_count
+        cat_kit_ref = catalog["drill_kit"].get("kit_ref")
+        if cat_kit_ref != active_kit_ref:
+            raise ValueError(f"R{row_list[0].fdi} không khớp kit, implant hoặc sleeve đã chọn")
+        return catalog, reg_count
+
+    if isinstance(catalog, dict):
+        reg_count = len(catalog) if registered_catalog_count is None else registered_catalog_count
+        matched = catalog.get(active_kit_ref)
+        if not _is_single_catalog_dict(matched):
+            raise ValueError(f"R{row_list[0].fdi}: kit_ref chưa được đăng ký trong sổ đăng ký catalog")
+        if matched["drill_kit"].get("kit_ref") != active_kit_ref:
+            raise ValueError(f"R{row_list[0].fdi}: kit_ref không khớp drill_kit của catalog đã đăng ký")
+        return matched, reg_count
+
+    raise ValueError("Catalog hoặc sổ đăng ký catalog không hợp lệ")
+
+
+def resolve_row_kit_and_t24(
+    row: Draft,
+    catalog: Any = None,
+    *,
+    unlock: Optional[dict] = None,
+    registry_file: Optional[Path] = None,
+    unlock_file: Optional[Path] = None,
+    registered_catalog_count: Optional[int] = None,
+) -> Tuple[dict, DrillKitSpec, float]:
+    """Resolve an implant row's bound catalog, ``DrillKitSpec``, and verified per-kit T24 (R-CAT3-3).
+
+    Fails closed when ``row.kit_ref`` is missing/unbound, when unlock has an unscoped T24
+    under >= 2 registered catalogs, or when the kit's T24 row is missing or mismatched.
+    """
+    source = local_catalog_registry(registry_file=registry_file) if catalog is None else catalog
+    active_catalog, reg_count = _resolve_catalog_source(
+        source,
+        (row,),
+        registered_catalog_count=registered_catalog_count,
+    )
+    if unlock is None:
+        u_path = Path(unlock_file) if unlock_file is not None else real_setup.unlock_path()
+        raw_bytes = real_setup._read_regular_file_bytes_no_symlink(u_path, label="cấu hình mở khóa")
+        unlock_doc = real_setup._parse_strict_json_bytes(raw_bytes)
+    else:
+        unlock_doc = unlock
+    real_setup.check_pair(active_catalog, unlock_doc, registered_catalog_count=reg_count)
+    t24_val = float(
+        real_setup.resolve_t24_for_kit(
+            unlock_doc,
+            row.kit_ref,
+            registered_catalog_count=reg_count,
+        )
+    )
+    kit = _build_drill_kit_spec(active_catalog["drill_kit"])
+    return active_catalog, kit, t24_val
+
+
+def checked_sites(
+    rows,
+    catalog,
+    max_correction,
+    *,
+    unlock: Optional[dict] = None,
+    registered_catalog_count: Optional[int] = None,
+):
+    active_catalog, reg_count = _resolve_catalog_source(
+        catalog,
+        rows,
+        registered_catalog_count=registered_catalog_count,
+    )
+    if unlock is not None:
+        real_setup.check_pair(active_catalog, unlock, registered_catalog_count=reg_count)
+    kit_data = active_catalog["drill_kit"]
+    kit = _build_drill_kit_spec(kit_data)
+    items = {i["ref"]: i for i in active_catalog["items"]}
+    sleeves = {s["ref"]: s for s in active_catalog["components"] if s["component"] == "sleeve"}
     components = []
     for row in rows:
         if row.kit_ref != kit.kit_ref or row.pose.catalog_ref not in items or row.sleeve_ref not in sleeves:
@@ -554,15 +702,98 @@ def checked_sites(rows, catalog, max_correction):
                  diameter_mm=row.pose.diameter_mm, length_mm=row.pose.length_mm),
             dict(sleeves[row.sleeve_ref], catalog_ref=row.sleeve_ref),
         ))
-    saved = dict(schema_version=11, catalog_version=catalog["catalog_version"], units="mm",
+    saved = dict(schema_version=11, catalog_version=active_catalog["catalog_version"], units="mm",
                  components=components, kit_ref=kit.kit_ref, handpiece=kit_data["handpiece"])
-    review = review_catalog(saved, catalog)
+    review = review_catalog(saved, active_catalog)
     review.require_match()
     sites = []
     for row, item in zip(rows, review.sleeves):
         sleeve = SleeveSpec(*item.dimensions, lip=LipSpec(*item.lip) if item.lip else None)
         sites.append(ImplantSite(row.fdi, row.pose.to_plan(), sleeve, max_correction))
     return tuple(sites), review, kit
+
+
+def resolve_site_drill_canal_margin(
+    row: Draft,
+    catalog: Any = None,
+    *,
+    unlock: Optional[dict] = None,
+    canal_path: Optional[CanalPath] = None,
+    error_budget_mm: float = 0.0,
+    registry_file: Optional[Path] = None,
+    unlock_file: Optional[Path] = None,
+    registered_catalog_count: Optional[int] = None,
+) -> SiteKitT24Resolution:
+    """Resolve active kit T24 for *row* and compute drill-tip depth + canal safety margin (R-CAT3-3)."""
+    source = local_catalog_registry(registry_file=registry_file) if catalog is None else catalog
+    if unlock is None and unlock_file is not None:
+        raw_bytes = real_setup._read_regular_file_bytes_no_symlink(Path(unlock_file), label="cấu hình mở khóa")
+        unlock_doc: Optional[dict] = real_setup._parse_strict_json_bytes(raw_bytes)
+    else:
+        unlock_doc = unlock
+    sites, review, kit = checked_sites(
+        (row,),
+        source,
+        0.0,
+        unlock=unlock_doc,
+        registered_catalog_count=registered_catalog_count,
+    )
+    site = sites[0]
+    dd = drill_depth_mm(site.plan, site.sleeve, kit)
+    osteotomy_tip_depth_mm = float(site.plan.length_mm) + float(kit.drill_tip_length_mm)
+
+    tip_clearance: Optional[float] = None
+    tip_effective: Optional[float] = None
+    selected_effective: Optional[float] = None
+    if canal_path is not None:
+        if not isinstance(canal_path, CanalPath):
+            raise ValueError("canal_path phải là CanalPath hợp lệ")
+        # Exact nominal osteotomy depth = implant.length_mm + kit.drill_tip_length_mm (T24).
+        nominal_kit = DrillKitSpec(
+            kit_ref=kit.kit_ref,
+            compatible_implant_refs=kit.compatible_implant_refs,
+            drill_tip_length_mm=kit.drill_tip_length_mm,
+            available_drill_lengths_mm=None,
+            handpiece=kit.handpiece,
+        )
+        cfg_tip = safety_link.SafetyLinkConfig(
+            canal=safety_link.CanalSafetyConfig(
+                canal_path,
+                drill=safety_link.DrillSafetyConfig(site.sleeve, nominal_kit),
+            ),
+            catalog_review=review,
+        )
+        m_tip = safety_link.measure_safety(site.plan, cfg_tip, error_budget_mm=error_budget_mm)
+        raw_clear = m_tip.metrics.get("clearance_drill_canal_mm")
+        raw_eff = m_tip.metrics.get("clearance_drill_canal_effective_mm")
+        if raw_clear is not None and math.isfinite(float(raw_clear)):
+            tip_clearance = float(raw_clear)
+        if raw_eff is not None and math.isfinite(float(raw_eff)):
+            tip_effective = float(raw_eff)
+
+        if kit.available_drill_lengths_mm is not None:
+            cfg_sel = safety_link.SafetyLinkConfig(
+                canal=safety_link.CanalSafetyConfig(
+                    canal_path,
+                    drill=safety_link.DrillSafetyConfig(site.sleeve, kit),
+                ),
+                catalog_review=review,
+            )
+            m_sel = safety_link.measure_safety(site.plan, cfg_sel, error_budget_mm=error_budget_mm)
+            sel_eff = m_sel.metrics.get("clearance_drill_canal_effective_mm")
+            if sel_eff is not None and math.isfinite(float(sel_eff)):
+                selected_effective = float(sel_eff)
+
+    return SiteKitT24Resolution(
+        fdi=row.fdi,
+        kit_ref=kit.kit_ref or row.kit_ref,
+        drill_tip_length_mm=float(kit.drill_tip_length_mm),
+        osteotomy_tip_depth_mm=osteotomy_tip_depth_mm,
+        drill_depth=dd,
+        tip_canal_clearance_mm=tip_clearance,
+        tip_canal_effective_mm=tip_effective,
+        selected_drill_canal_effective_mm=selected_effective,
+    )
 
 
 @dataclass(frozen=True)
@@ -625,11 +856,14 @@ class _Cancellable(Sequence):
 
 def _check_common_path_extended(
     rows: Tuple[Draft, ...],
-    catalog: dict,
+    catalog: Any,
     max_correction: float,
     frame: np.ndarray,
     limits: planner.MultiImplantLimits,
     cancel: Event,
+    *,
+    unlock: Optional[dict] = None,
+    registered_catalog_count: Optional[int] = None,
 ) -> CommonPathCheck:
     """Delegate 7..MAX_MULTI_SITES evaluation pairwise to unmodified ``check_common_insertion_path``."""
     n = len(rows)
@@ -646,7 +880,13 @@ def _check_common_path_extended(
         if cancel.is_set():
             raise CancelledError()
         pair_rows = (rows[i], rows[j])
-        pair_sites, pair_review, pair_kit = checked_sites(pair_rows, catalog, max_correction)
+        pair_sites, pair_review, pair_kit = checked_sites(
+            pair_rows,
+            catalog,
+            max_correction,
+            unlock=unlock,
+            registered_catalog_count=registered_catalog_count,
+        )
         sub = check_common_insertion_path(
             pair_sites,
             catalog_review=pair_review,
@@ -691,7 +931,7 @@ def _check_common_path_extended(
 class AssessmentRequest:
     pathway: str
     rows: Tuple[Draft, ...]
-    catalog: dict
+    catalog: Any
     frame: np.ndarray
     volume: planner.Volume
     masks: planner.AnatomyMasks
@@ -700,6 +940,8 @@ class AssessmentRequest:
     clinician_canal: Any = None
     clinician_canal_error: Optional[str] = None
     bridge_qc_preset_path: Optional[Path] = None
+    unlock: Optional[dict] = None
+    registered_catalog_count: Optional[int] = None
 
     @classmethod
     def for_session(
@@ -708,11 +950,13 @@ class AssessmentRequest:
         bundle: Any,
         ctx: Any,
         rows: Tuple[Draft, ...],
-        catalog: dict,
+        catalog: Any,
         frame: np.ndarray,
         values: dict,
         wax_up: Optional[WaxUp] = None,
         bridge_qc_preset_path: Optional[Path] = None,
+        unlock: Optional[dict] = None,
+        registered_catalog_count: Optional[int] = None,
     ) -> "AssessmentRequest":
         """Build a worker-safe request binding live Step-3 clinician canal from *session*/*ctx*."""
         masks = anatomy(bundle, ctx)
@@ -721,6 +965,8 @@ class AssessmentRequest:
             bundle.pathway, rows, catalog, frame, ctx.volume, masks, values, wax_up,
             clinician_canal=canal_path, clinician_canal_error=canal_error,
             bridge_qc_preset_path=bridge_qc_preset_path,
+            unlock=unlock,
+            registered_catalog_count=registered_catalog_count,
         )
 
     def evaluate(self, cancel):
@@ -730,10 +976,21 @@ class AssessmentRequest:
         fdis = tuple(r.fdi for r in self.rows)
         teeth = span(self.pathway, fdis)
         v = self.values
-        limits = planner.MultiImplantLimits("S7 · " + self.catalog["catalog_version"], v["surface"],
+        active_catalog, reg_count = _resolve_catalog_source(
+            self.catalog,
+            self.rows,
+            registered_catalog_count=self.registered_catalog_count,
+        )
+        limits = planner.MultiImplantLimits("S7 · " + active_catalog["catalog_version"], v["surface"],
                                             v["angle"], v["sleeve"], v["canal"], v["sinus"],
                                             v["bone"], v["budget"])
-        sites, review, kit = checked_sites(self.rows, self.catalog, v["correction"])
+        sites, review, kit = checked_sites(
+            self.rows,
+            active_catalog,
+            v["correction"],
+            unlock=self.unlock,
+            registered_catalog_count=reg_count,
+        )
         sites = _Cancellable(sites, cancel)
         args = dict(catalog_review=review, kit=kit, insertion_pose_lps=self.frame)
         if self.wax_up is None:
@@ -745,7 +1002,14 @@ class AssessmentRequest:
                                                    min_sleeve_gap_mm=limits.min_sleeve_gap_mm)
             else:
                 path = _check_common_path_extended(
-                    self.rows, self.catalog, v["correction"], self.frame, limits, cancel
+                    self.rows,
+                    active_catalog,
+                    v["correction"],
+                    self.frame,
+                    limits,
+                    cancel,
+                    unlock=self.unlock,
+                    registered_catalog_count=reg_count,
                 )
             if cancel.is_set():
                 raise CancelledError()

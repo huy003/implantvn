@@ -1,12 +1,14 @@
 """Validate and install clinic-supplied research settings. Never infer approvals."""
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
 import re
 import shutil
 import stat
+import sys
 import tempfile
 import unicodedata
 from contextlib import suppress
@@ -36,17 +38,31 @@ from .guide import DrillKitSpec, GuideError
 
 __all__ = [
     "APPROVED_SOURCE",
+    "CATALOG_REGISTRY_FILENAME",
+    "CATALOG_REGISTRY_SCHEMA_VERSION",
     "CONFIG",
+    "CatalogRegistry",
     "Check",
+    "ENV_CATALOG_DIR",
+    "RegisteredCatalog",
     "SetupError",
+    "T24_KEY",
     "TEMPLATE",
     "WARNING",
+    "catalog_dir",
     "catalog_path",
+    "catalog_registry_path",
     "check_pair",
+    "check_registry_unlock",
     "generate_commercial_catalog_template",
     "install",
+    "load_catalog_registry",
     "read_json",
+    "register_catalog",
+    "registered_catalog_count",
+    "resolve_t24_for_kit",
     "save_catalog",
+    "save_catalog_registry",
     "save_unlock",
     "unlock_checks",
     "unlock_path",
@@ -60,6 +76,22 @@ CONFIG = Path(__file__).resolve().parents[1] / "config"
 TEMPLATE = CONFIG / "presets" / "real_case_unlock_TEMPLATE.json"
 APPROVED_SOURCE = "REAL_CASE_UNLOCK_APPROVED"
 WARNING = "NGHIÊN CỨU — BÁC SĨ TỰ CHỊU TRÁCH NHIỆM PHÊ DUYỆT"
+ENV_CATALOG_DIR = "IVN_REAL_CATALOG_DIR"
+CATALOG_REGISTRY_FILENAME = "catalog_registry.local.json"
+CATALOG_REGISTRY_SCHEMA_VERSION = 1
+T24_KEY = "safety.drill_tip_length_mm"
+
+_FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
+_SHA256_HEX_RE = re.compile(r"\A[0-9a-f]{64}\Z")
+_FORBIDDEN_T24_SENTINELS = frozenset({
+    "per_catalog",
+    "all",
+    "*",
+    "default",
+    "global",
+    "auto",
+    "any",
+})
 
 
 class SetupError(ValueError):
@@ -71,9 +103,107 @@ def catalog_path() -> Path:
     return Path(override).expanduser() if override else CONFIG / "catalogs" / "real_catalog.local.json"
 
 
+def catalog_dir() -> Path:
+    override = os.environ.get(ENV_CATALOG_DIR, "").strip()
+    return Path(override).expanduser() if override else CONFIG / "catalogs" / "local"
+
+
+def catalog_registry_path() -> Path:
+    return catalog_dir() / CATALOG_REGISTRY_FILENAME
+
+
 def unlock_path() -> Path:
     override = os.environ.get("IVN_REAL_UNLOCK_FILE", "").strip()
     return Path(override).expanduser() if override else CONFIG / "real_case_unlock.local.json"
+
+
+def _is_symlink_or_junction(path: Path) -> bool:
+    is_junction = getattr(os.path, "isjunction", None)
+    try:
+        if callable(is_junction) and is_junction(os.fspath(path)):
+            return True
+    except OSError:
+        return True
+    try:
+        st = os.lstat(os.fspath(path))
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    file_attrs = int(getattr(st, "st_file_attributes", 0) or 0)
+    return bool(file_attrs & _FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def _is_os_root_symlink(p: Path) -> bool:
+    if len(p.parts) != 2 or p.parts[0] != "/":
+        return False
+    if sys.platform == "darwin":
+        return p.parts[1] in ("var", "tmp", "etc")
+    if sys.platform.startswith("linux"):
+        return p.parts[1] in ("bin", "sbin", "lib", "lib64")
+    return False
+
+
+def _has_symlink_in_chain(path: Path) -> bool:
+    p = Path(os.path.abspath(os.fspath(path)))
+    for cur in [p, *p.parents]:
+        if _is_os_root_symlink(cur):
+            continue
+        if _is_symlink_or_junction(cur):
+            return True
+    return False
+
+
+def _reject_symlink_or_junction(path: Path, label: str = "đường dẫn cấu hình") -> None:
+    if _is_symlink_or_junction(path) or _has_symlink_in_chain(path):
+        raise SetupError(f"Từ chối {label} đi qua liên kết tượng trưng (symlink/junction)")
+
+
+def _parse_strict_json_bytes(raw_bytes: bytes) -> dict:
+    try:
+        text = raw_bytes.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise SetupError(f"JSON UTF-8 không hợp lệ ({exc})") from exc
+    try:
+        data = json.loads(
+            text,
+            object_pairs_hook=_unique,
+            parse_constant=_finite_float,
+            parse_float=_finite_float,
+        )
+    except (ValueError, RecursionError) as exc:
+        raise SetupError(f"JSON UTF-8 không hợp lệ ({exc})") from exc
+    if not isinstance(data, dict):
+        raise SetupError("Cần một đối tượng JSON")
+    return data
+
+
+def _read_regular_file_bytes_no_symlink(path: Path, *, label: str = "tệp cấu hình") -> bytes:
+    _reject_symlink_or_junction(path, label=label)
+    if not path.is_file():
+        raise SetupError(f"Không tìm thấy {label} hợp lệ")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(os.fspath(path), flags)
+    except OSError as exc:
+        raise SetupError(f"Không mở được {label} ({type(exc).__name__})") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise SetupError(f"{label} phải là tệp thường")
+        chunks = []
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        return b"".join(chunks)
+    except OSError as exc:
+        raise SetupError(f"Không đọc được {label} ({type(exc).__name__})") from exc
+    finally:
+        os.close(fd)
 
 
 def _unique(pairs: list) -> dict:
@@ -414,16 +544,438 @@ def _scan_unlock_phi_f06(data: dict) -> None:
 
 
 @dataclass(frozen=True)
+class RegisteredCatalog:
+    """One verified vendor catalog registered in the local multi-catalog registry."""
+
+    kit_ref: str
+    path: Path
+    sha256: str
+    catalog: dict
+    manufacturer: str
+    system: str
+    catalog_version: str
+    provenance_revision: str = ""
+    provenance_pdf_sha256: str = ""
+
+
+@dataclass(frozen=True)
+class CatalogRegistry:
+    """Verified multi-vendor local catalog registry (or single-file legacy view)."""
+
+    entries: tuple[RegisteredCatalog, ...]
+    active_kit_ref: str | None
+    source_kind: str  # "registry" | "single_file" | "empty"
+    source_path: Path | None = None
+
+    @property
+    def count(self) -> int:
+        return len(self.entries)
+
+    @property
+    def by_kit_ref(self) -> dict[str, RegisteredCatalog]:
+        return {entry.kit_ref: entry for entry in self.entries}
+
+    def get(self, kit_ref: object) -> RegisteredCatalog:
+        if not _text(kit_ref):
+            raise SetupError("Thiếu kit_ref hợp lệ khi tra cứu sổ đăng ký catalog")
+        for entry in self.entries:
+            if entry.kit_ref == kit_ref:
+                return entry
+        raise SetupError("kit_ref chưa được đăng ký trong sổ đăng ký catalog cục bộ")
+
+
+def _extract_provenance_summary(catalog: dict) -> tuple[str, str]:
+    prov = catalog.get("provenance")
+    if not isinstance(prov, dict):
+        return "", ""
+    raw_rev = prov.get("revision")
+    rev = raw_rev.strip() if isinstance(raw_rev, str) and raw_rev.strip() else ""
+    raw_pdf = prov.get("pdf_sha256")
+    pdf_sha = raw_pdf.strip().lower() if isinstance(raw_pdf, str) and raw_pdf.strip() else ""
+    return rev, pdf_sha
+
+
+def _resolve_registry_entry_path(raw_path: Any, base_dir: Path) -> Path:
+    if not _text(raw_path) or "\x00" in raw_path:
+        raise SetupError("Đường dẫn tệp catalog trong sổ đăng ký không hợp lệ")
+    p = Path(raw_path)
+    if not p.is_absolute():
+        if ".." in p.parts:
+            raise SetupError("Đường dẫn tương đối trong sổ đăng ký không được chứa '..'")
+        candidate = base_dir / p
+    else:
+        candidate = p
+    _reject_symlink_or_junction(candidate, label="tệp catalog trong sổ đăng ký")
+    if not candidate.is_file():
+        raise SetupError("Không tìm thấy tệp catalog đã đăng ký")
+    return candidate
+
+
+def _load_single_catalog_entry(
+    cat_path: Path,
+    *,
+    expected_kit_ref: str | None = None,
+    expected_sha256: str | None = None,
+) -> RegisteredCatalog:
+    raw_bytes = _read_regular_file_bytes_no_symlink(cat_path, label="tệp catalog")
+    actual_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+    if expected_sha256 is not None:
+        if not isinstance(expected_sha256, str) or not _SHA256_HEX_RE.fullmatch(expected_sha256):
+            raise SetupError("Trường sha256 trong sổ đăng ký phải gồm đúng 64 ký tự hex thường")
+        if actual_sha256 != expected_sha256:
+            raise SetupError("SHA-256 của tệp catalog không khớp sổ đăng ký")
+    doc = _parse_strict_json_bytes(raw_bytes)
+    validated = validate_catalog(doc)
+    kit_ref = validated["drill_kit"]["kit_ref"]
+    if expected_kit_ref is not None and kit_ref != expected_kit_ref:
+        raise SetupError("kit_ref trong sổ đăng ký không khớp drill_kit.kit_ref của catalog")
+    prov_rev, prov_pdf_sha = _extract_provenance_summary(validated)
+    return RegisteredCatalog(
+        kit_ref=kit_ref,
+        path=cat_path,
+        sha256=actual_sha256,
+        catalog=validated,
+        manufacturer=validated["manufacturer"],
+        system=validated["system"],
+        catalog_version=validated["catalog_version"],
+        provenance_revision=prov_rev,
+        provenance_pdf_sha256=prov_pdf_sha,
+    )
+
+
+def load_catalog_registry(
+    *,
+    registry_file: Path | None = None,
+    catalog_file: Path | None = None,
+) -> CatalogRegistry:
+    """Load verified local multi-vendor catalog registry with single-file backward compatibility.
+
+    Resolution priority:
+    1. Explicit ``registry_file`` argument (strict registry mode).
+    2. Explicit ``catalog_file`` argument (strict single-file legacy mode).
+    3. ``IVN_REAL_CATALOG_DIR`` env var -> ``<dir>/catalog_registry.local.json``.
+    4. ``IVN_REAL_CATALOG_FILE`` env var (single-file legacy override).
+    5. Default ``config/catalogs/local/catalog_registry.local.json`` if present (or symlink),
+       else default single file ``config/catalogs/real_catalog.local.json``.
+
+    Symlinks and junctions are rejected fail-closed at every step; SHA-256 is verified
+    for every catalog listed in ``catalog_registry.local.json``.
+    """
+    if registry_file is not None and catalog_file is not None:
+        raise SetupError("Chỉ truyền registry_file hoặc catalog_file, không truyền đồng thời cả hai")
+
+    if registry_file is not None:
+        reg_path = Path(registry_file)
+        _reject_symlink_or_junction(reg_path, label="sổ đăng ký catalog")
+        if not reg_path.exists():
+            return CatalogRegistry(entries=(), active_kit_ref=None, source_kind="empty", source_path=reg_path)
+        return _parse_registry_file(reg_path)
+
+    if catalog_file is not None:
+        cat_path = Path(catalog_file)
+        _reject_symlink_or_junction(cat_path, label="tệp catalog cục bộ")
+        if not cat_path.exists():
+            return CatalogRegistry(entries=(), active_kit_ref=None, source_kind="empty", source_path=cat_path)
+        entry = _load_single_catalog_entry(cat_path)
+        return CatalogRegistry(
+            entries=(entry,),
+            active_kit_ref=entry.kit_ref,
+            source_kind="single_file",
+            source_path=cat_path,
+        )
+
+    env_dir = os.environ.get(ENV_CATALOG_DIR, "").strip()
+    env_file = os.environ.get("IVN_REAL_CATALOG_FILE", "").strip()
+
+    if env_dir:
+        reg_path = Path(env_dir).expanduser() / CATALOG_REGISTRY_FILENAME
+        _reject_symlink_or_junction(reg_path, label="sổ đăng ký catalog")
+        if reg_path.exists():
+            return _parse_registry_file(reg_path)
+        if env_file:
+            cat_path = Path(env_file).expanduser()
+            _reject_symlink_or_junction(cat_path, label="tệp catalog cục bộ")
+            if cat_path.exists():
+                entry = _load_single_catalog_entry(cat_path)
+                return CatalogRegistry(
+                    entries=(entry,),
+                    active_kit_ref=entry.kit_ref,
+                    source_kind="single_file",
+                    source_path=cat_path,
+                )
+        return CatalogRegistry(entries=(), active_kit_ref=None, source_kind="empty", source_path=reg_path)
+
+    if env_file:
+        cat_path = Path(env_file).expanduser()
+        _reject_symlink_or_junction(cat_path, label="tệp catalog cục bộ")
+        if not cat_path.exists():
+            return CatalogRegistry(entries=(), active_kit_ref=None, source_kind="empty", source_path=cat_path)
+        entry = _load_single_catalog_entry(cat_path)
+        return CatalogRegistry(
+            entries=(entry,),
+            active_kit_ref=entry.kit_ref,
+            source_kind="single_file",
+            source_path=cat_path,
+        )
+
+    default_reg = CONFIG / "catalogs" / "local" / CATALOG_REGISTRY_FILENAME
+    _reject_symlink_or_junction(default_reg, label="sổ đăng ký catalog")
+    if default_reg.exists():
+        return _parse_registry_file(default_reg)
+
+    default_single = CONFIG / "catalogs" / "real_catalog.local.json"
+    _reject_symlink_or_junction(default_single, label="tệp catalog cục bộ")
+    if default_single.exists():
+        entry = _load_single_catalog_entry(default_single)
+        return CatalogRegistry(
+            entries=(entry,),
+            active_kit_ref=entry.kit_ref,
+            source_kind="single_file",
+            source_path=default_single,
+        )
+    return CatalogRegistry(entries=(), active_kit_ref=None, source_kind="empty", source_path=default_reg)
+
+
+def _parse_registry_file(reg_path: Path) -> CatalogRegistry:
+    raw_bytes = _read_regular_file_bytes_no_symlink(reg_path, label="sổ đăng ký catalog")
+    data = _parse_strict_json_bytes(raw_bytes)
+    schema_ver = data.get("schema_version")
+    if type(schema_ver) is not int or schema_ver != CATALOG_REGISTRY_SCHEMA_VERSION:
+        raise SetupError(f"schema_version của sổ đăng ký catalog phải là {CATALOG_REGISTRY_SCHEMA_VERSION}")
+    raw_catalogs = data.get("catalogs")
+    if not isinstance(raw_catalogs, list):
+        raise SetupError("Sổ đăng ký catalog thiếu danh sách 'catalogs'")
+    entries: list[RegisteredCatalog] = []
+    seen_kits: set[str] = set()
+    base_dir = reg_path.parent
+    for idx, item in enumerate(raw_catalogs):
+        if not isinstance(item, dict):
+            raise SetupError(f"catalogs[{idx}] trong sổ đăng ký phải là đối tượng JSON")
+        kit_ref = item.get("kit_ref")
+        if not _text(kit_ref) or "synthetic" in kit_ref.casefold() or kit_ref.casefold() in _FORBIDDEN_T24_SENTINELS:
+            raise SetupError(f"catalogs[{idx}].kit_ref không hợp lệ trong sổ đăng ký")
+        if kit_ref in seen_kits:
+            raise SetupError("Trùng kit_ref trong sổ đăng ký catalog")
+        seen_kits.add(kit_ref)
+        expected_sha = item.get("sha256")
+        if not isinstance(expected_sha, str) or not _SHA256_HEX_RE.fullmatch(expected_sha):
+            raise SetupError(f"catalogs[{idx}].sha256 phải gồm đúng 64 ký tự hex thường")
+        cat_path = _resolve_registry_entry_path(item.get("path"), base_dir)
+        entry = _load_single_catalog_entry(
+            cat_path,
+            expected_kit_ref=kit_ref,
+            expected_sha256=expected_sha,
+        )
+        entries.append(entry)
+
+    active_kit_ref = data.get("active_kit_ref")
+    if active_kit_ref is not None:
+        if not _text(active_kit_ref):
+            raise SetupError("active_kit_ref trong sổ đăng ký phải là chuỗi không rỗng")
+        if active_kit_ref not in seen_kits:
+            raise SetupError("active_kit_ref không nằm trong danh sách catalog đã đăng ký")
+    elif len(entries) == 1:
+        active_kit_ref = entries[0].kit_ref
+
+    return CatalogRegistry(
+        entries=tuple(entries),
+        active_kit_ref=active_kit_ref,
+        source_kind="registry",
+        source_path=reg_path,
+    )
+
+
+def registered_catalog_count(
+    *,
+    registry_file: Path | None = None,
+    catalog_file: Path | None = None,
+) -> int:
+    return load_catalog_registry(registry_file=registry_file, catalog_file=catalog_file).count
+
+
+def save_catalog_registry(
+    entries: list[dict],
+    *,
+    registry_file: Path | None = None,
+    active_kit_ref: str | None = None,
+) -> Path:
+    """Validate and atomically write ``catalog_registry.local.json`` without symlinks/junctions."""
+    reg_path = Path(registry_file) if registry_file is not None else catalog_registry_path()
+    _reject_symlink_or_junction(reg_path, label="sổ đăng ký catalog")
+    if reg_path.exists() and reg_path.is_dir():
+        raise SetupError("Đường dẫn sổ đăng ký catalog không được là thư mục")
+    if CONFIG in Path(os.path.abspath(os.fspath(reg_path))).parents and not reg_path.name.endswith(".local.json"):
+        raise SetupError("Chỉ lưu sổ đăng ký *.local.json trong config để bảo vệ cấu hình mặc định")
+    if not isinstance(entries, list):
+        raise SetupError("Danh sách entries sổ đăng ký phải là list")
+
+    base_dir = reg_path.parent
+    seen_kits: set[str] = set()
+    normalized_entries: list[dict] = []
+    for idx, row in enumerate(entries):
+        if not isinstance(row, dict):
+            raise SetupError(f"entries[{idx}] phải là đối tượng JSON")
+        kit_ref = row.get("kit_ref")
+        if not _text(kit_ref) or "synthetic" in kit_ref.casefold() or kit_ref.casefold() in _FORBIDDEN_T24_SENTINELS:
+            raise SetupError(f"entries[{idx}].kit_ref không hợp lệ")
+        if kit_ref in seen_kits:
+            raise SetupError("Trùng kit_ref trong sổ đăng ký catalog")
+        seen_kits.add(kit_ref)
+        raw_path = row.get("path")
+        cat_path = _resolve_registry_entry_path(raw_path, base_dir)
+        expected_sha = row.get("sha256")
+        verified = _load_single_catalog_entry(
+            cat_path,
+            expected_kit_ref=kit_ref,
+            expected_sha256=expected_sha if expected_sha is not None else None,
+        )
+        normalized_entries.append(
+            {
+                "kit_ref": verified.kit_ref,
+                "path": str(raw_path),
+                "sha256": verified.sha256,
+            }
+        )
+
+    if active_kit_ref is not None:
+        if not _text(active_kit_ref) or active_kit_ref not in seen_kits:
+            raise SetupError("active_kit_ref không nằm trong danh sách catalog đã đăng ký")
+    elif len(normalized_entries) == 1:
+        active_kit_ref = normalized_entries[0]["kit_ref"]
+
+    payload: dict[str, Any] = {
+        "schema_version": CATALOG_REGISTRY_SCHEMA_VERSION,
+        "catalogs": normalized_entries,
+    }
+    if active_kit_ref is not None:
+        payload["active_kit_ref"] = active_kit_ref
+
+    reg_path.parent.mkdir(parents=True, exist_ok=True)
+    _reject_symlink_or_junction(reg_path, label="sổ đăng ký catalog")
+    _write_files([(reg_path, payload)])
+    return reg_path
+
+
+def register_catalog(
+    catalog: dict,
+    *,
+    catalog_file: Path | None = None,
+    registry_file: Path | None = None,
+    set_active: bool = False,
+) -> RegisteredCatalog:
+    """Validate, atomically save a vendor catalog JSON, and register its SHA-256 in the registry."""
+    validated = validate_catalog(catalog)
+    kit_ref = validated["drill_kit"]["kit_ref"]
+    if "synthetic" in kit_ref.casefold() or kit_ref.casefold() in _FORBIDDEN_T24_SENTINELS:
+        raise SetupError("kit_ref không hợp lệ để đăng ký catalog phòng khám")
+
+    reg_path = Path(registry_file) if registry_file is not None else catalog_registry_path()
+    _reject_symlink_or_junction(reg_path, label="sổ đăng ký catalog")
+    if CONFIG in Path(os.path.abspath(os.fspath(reg_path))).parents and not reg_path.name.endswith(".local.json"):
+        raise SetupError("Chỉ lưu sổ đăng ký *.local.json trong config để bảo vệ cấu hình mặc định")
+
+    if catalog_file is not None:
+        cat_path = Path(catalog_file)
+    else:
+        safe_slug = re.sub(r"[^A-Za-z0-9_.-]+", "_", kit_ref).strip("._-") or "kit"
+        cat_path = reg_path.parent / f"{safe_slug}.local.json"
+    _reject_symlink_or_junction(cat_path, label="tệp catalog")
+    if cat_path.exists() and cat_path.is_dir():
+        raise SetupError("Đường dẫn tệp catalog không được là thư mục")
+    if CONFIG in Path(os.path.abspath(os.fspath(cat_path))).parents and not cat_path.name.endswith(".local.json"):
+        raise SetupError("Chỉ lưu file *.local.json trong config để bảo vệ cấu hình mặc định")
+    if Path(os.path.abspath(os.fspath(cat_path))) == Path(os.path.abspath(os.fspath(reg_path))):
+        raise SetupError("Tệp catalog và sổ đăng ký catalog phải dùng hai file riêng")
+
+    existing_entries: list[dict] = []
+    existing_active: str | None = None
+    if reg_path.exists():
+        existing_reg = _parse_registry_file(reg_path)
+        existing_active = existing_reg.active_kit_ref
+        for entry in existing_reg.entries:
+            if entry.kit_ref == kit_ref:
+                continue
+            try:
+                rel = entry.path.relative_to(reg_path.parent)
+                entry_path_str = rel.as_posix()
+            except ValueError:
+                entry_path_str = os.fspath(entry.path)
+            existing_entries.append(
+                {
+                    "kit_ref": entry.kit_ref,
+                    "path": entry_path_str,
+                    "sha256": entry.sha256,
+                }
+            )
+
+    cat_payload_bytes = (json.dumps(validated, ensure_ascii=False, allow_nan=False, indent=2) + "\n").encode("utf-8")
+    cat_sha256 = hashlib.sha256(cat_payload_bytes).hexdigest()
+    try:
+        stored_path = cat_path.relative_to(reg_path.parent).as_posix()
+    except ValueError:
+        stored_path = os.fspath(cat_path)
+    existing_entries.append(
+        {
+            "kit_ref": kit_ref,
+            "path": stored_path,
+            "sha256": cat_sha256,
+        }
+    )
+
+    new_active = kit_ref if set_active else existing_active
+    if new_active is None and len(existing_entries) == 1:
+        new_active = kit_ref
+
+    reg_payload: dict[str, Any] = {
+        "schema_version": CATALOG_REGISTRY_SCHEMA_VERSION,
+        "catalogs": existing_entries,
+    }
+    if new_active is not None:
+        reg_payload["active_kit_ref"] = new_active
+
+    cat_path.parent.mkdir(parents=True, exist_ok=True)
+    reg_path.parent.mkdir(parents=True, exist_ok=True)
+    _reject_symlink_or_junction(cat_path, label="tệp catalog")
+    _reject_symlink_or_junction(reg_path, label="sổ đăng ký catalog")
+    _write_files([(cat_path, validated), (reg_path, reg_payload)])
+    return _load_single_catalog_entry(cat_path, expected_kit_ref=kit_ref, expected_sha256=cat_sha256)
+
+
+@dataclass(frozen=True)
 class Check:
     key: str
     status: str
     detail: str = ""
 
 
+def _validate_registered_catalog_count(registered_catalog_count: Any) -> int:
+    if type(registered_catalog_count) is not int or registered_catalog_count < 0:
+        raise SetupError("registered_catalog_count phải là số nguyên >= 0")
+    return registered_catalog_count
+
+
+def _validate_t24_scope(scope: Any) -> str:
+    if type(scope) is not dict:
+        raise SetupError("scope của T24 phải là đối tượng JSON chứa đúng khóa kit_ref")
+    if set(scope.keys()) != {"kit_ref"}:
+        raise SetupError("scope của T24 chỉ được chứa đúng khóa kit_ref")
+    kit_ref = scope.get("kit_ref")
+    if type(kit_ref) is not str or not _text(kit_ref):
+        raise SetupError("scope.kit_ref của T24 phải là chuỗi không rỗng")
+    low = kit_ref.casefold()
+    if low in _FORBIDDEN_T24_SENTINELS:
+        raise SetupError("Cấm dùng giá trị đại diện chung (như per_catalog/all/*) cho scope.kit_ref của T24")
+    if "synthetic" in low:
+        raise SetupError("scope.kit_ref không được mang nhãn SYNTHETIC")
+    return kit_ref
+
+
 def _check_threshold(key: str, entry: dict) -> Check:
     value, at = entry.get("approved_value"), entry.get("approved_at")
     if value is None:
         return Check(key, "Thiếu", "Cần approved_value do bác sĩ nhập")
+    if isinstance(value, str) and value.strip().casefold() in _FORBIDDEN_T24_SENTINELS:
+        return Check(key, "Lỗi", "Cấm dùng chuỗi đại diện như 'per_catalog'; phải nhập số thực do bác sĩ duyệt")
     if not _finite(value):
         return Check(key, "Lỗi", "approved_value phải là số hữu hạn")
     # T12/T13 are signed image intensities. Match real_unlock._KIND even
@@ -447,6 +999,8 @@ def _check_threshold(key: str, entry: dict) -> Check:
     reviewer = entry.get("approved_by")
     if reviewer is None or (isinstance(reviewer, str) and not reviewer.strip()):
         reviewer = "BAC-SI-TAI-MAY"
+    if isinstance(reviewer, str) and "synthetic" in reviewer.casefold():
+        return Check(key, "Lỗi", "approved_by không được mang nhãn SYNTHETIC cho mở khóa ca thật")
     try:
         _validate_reviewer(reviewer, err_cls=ValueError)
     except ValueError:
@@ -454,8 +1008,16 @@ def _check_threshold(key: str, entry: dict) -> Check:
     return Check(key, "Hợp lệ", f"{value} · {at} · {reviewer}")
 
 
-def unlock_checks(data: dict) -> list[Check]:
-    """Report every template key, including omissions, independently of input order."""
+def unlock_checks(data: dict, *, registered_catalog_count: int = 1) -> list[Check]:
+    """Report every template key, including omissions, independently of input order.
+
+    R-CAT3-1:
+    - ``safety.drill_tip_length_mm`` (T24) supports per-kit rows with
+      ``scope: {"kit_ref": "<kit_ref>"}``, each independently approved by a human reviewer.
+    - Legacy unscoped T24 is valid ONLY when ``registered_catalog_count <= 1``.
+      When ``registered_catalog_count >= 2``, an unscoped T24 row fails closed.
+    """
+    reg_count = _validate_registered_catalog_count(registered_catalog_count)
     specs = read_json(TEMPLATE)["thresholds"]
     expected = {row["key"]: row["unit"] for row in specs}
     if len(expected) != 29 or len(specs) != len(expected):
@@ -465,21 +1027,30 @@ def unlock_checks(data: dict) -> list[Check]:
     checks = []
     if data.get("preset_source") != APPROVED_SOURCE:
         checks.append(Check("preset_source", "Lỗi", f"Cần {APPROVED_SOURCE}"))
-    rows = {}
+    rows: dict[str, dict | None] = {}
+    t24_entries: list[dict] = []
     for i, entry in enumerate(data["thresholds"]):
         key = entry.get("key") if isinstance(entry, dict) else None
         if not isinstance(key, str) or key not in expected:
             checks.append(Check(f"thresholds[{i}]", "Lỗi", "Khóa ngoài mẫu"))
+        elif key == T24_KEY:
+            t24_entries.append(entry)
         elif key in rows:
             rows[key] = None
         else:
             rows[key] = entry
+
     for key, unit in expected.items():
+        if key == T24_KEY:
+            checks.extend(_check_t24_entries(t24_entries, unit=unit, registered_catalog_count=reg_count))
+            continue
         row = rows.get(key)
         if key not in rows:
             checks.append(Check(key, "Thiếu", "Chưa khai báo"))
         elif row is None:
             checks.append(Check(key, "Lỗi", "Trùng khóa"))
+        elif "scope" in row:
+            checks.append(Check(key, "Lỗi", "Chỉ khóa T24 safety.drill_tip_length_mm mới hỗ trợ scope.kit_ref"))
         elif row.get("unit", unit) != unit:
             checks.append(Check(key, "Lỗi", f"Đơn vị phải là {unit}"))
         else:
@@ -503,11 +1074,69 @@ def unlock_checks(data: dict) -> list[Check]:
     return checks
 
 
-def validate_unlock(data: dict) -> dict:
+def _check_t24_entries(
+    entries: list[dict],
+    *,
+    unit: str,
+    registered_catalog_count: int,
+) -> list[Check]:
+    if not entries:
+        return [Check(T24_KEY, "Thiếu", "Chưa khai báo")]
+    unscoped = [row for row in entries if "scope" not in row]
+    scoped = [row for row in entries if "scope" in row]
+    if unscoped and scoped:
+        return [
+            Check(
+                T24_KEY,
+                "Lỗi",
+                "Không được trộn dòng T24 không có scope với dòng T24 có scope.kit_ref",
+            )
+        ]
+    if unscoped:
+        if len(unscoped) > 1:
+            return [Check(T24_KEY, "Lỗi", "Trùng khóa")]
+        if registered_catalog_count >= 2:
+            return [
+                Check(
+                    T24_KEY,
+                    "Lỗi",
+                    "Khi đăng ký >= 2 catalog, T24 bắt buộc khai báo riêng theo scope.kit_ref cho từng kit",
+                )
+            ]
+        row = unscoped[0]
+        if row.get("unit", unit) != unit:
+            return [Check(T24_KEY, "Lỗi", f"Đơn vị phải là {unit}")]
+        return [_check_threshold(T24_KEY, row)]
+
+    results: list[Check] = []
+    seen_kit_refs: set[str] = set()
+    for row in scoped:
+        try:
+            kit_ref = _validate_t24_scope(row.get("scope"))
+        except SetupError as exc:
+            results.append(Check(T24_KEY, "Lỗi", str(exc)))
+            continue
+        if kit_ref in seen_kit_refs:
+            results.append(Check(T24_KEY, "Lỗi", "Trùng khóa T24 cho cùng một scope.kit_ref"))
+            continue
+        seen_kit_refs.add(kit_ref)
+        if row.get("unit", unit) != unit:
+            results.append(Check(T24_KEY, "Lỗi", f"Đơn vị phải là {unit}"))
+            continue
+        chk = _check_threshold(T24_KEY, row)
+        if chk.status == "Hợp lệ":
+            results.append(Check(T24_KEY, "Hợp lệ", f"[{kit_ref}] {chk.detail}"))
+        else:
+            results.append(chk)
+    return results
+
+
+def validate_unlock(data: dict, *, registered_catalog_count: int = 1) -> dict:
+    reg_count = _validate_registered_catalog_count(registered_catalog_count)
     if not isinstance(data, dict):
         raise SetupError("Cấu hình mở khóa phải là đối tượng JSON")
     _scan_unlock_phi_f06(data)
-    checks = unlock_checks(data)
+    checks = unlock_checks(data, registered_catalog_count=reg_count)
     errors = [f"{c.key} — {c.detail}" for c in checks if c.status != "Hợp lệ"]
     if errors:
         raise SetupError("\n".join(errors))
@@ -525,12 +1154,111 @@ def validate_unlock(data: dict) -> dict:
     return data
 
 
-def check_pair(catalog: dict, unlock: dict) -> None:
-    """Cross-check already validated documents, without deriving T24 from the kit."""
-    tip = next(row["approved_value"] for row in unlock["thresholds"]
-               if row["key"] == "safety.drill_tip_length_mm")
-    if catalog["drill_kit"]["drill_tip_length_mm"] != tip:
+def resolve_t24_for_kit(
+    unlock: dict,
+    kit_ref: Any,
+    *,
+    registered_catalog_count: int = 1,
+) -> float:
+    """Resolve the independently approved T24 drill tip length (mm) for *kit_ref*.
+
+    R-CAT3-1 & R-CAT3-2:
+    - Never accepts a ``"per_catalog"`` sentinel or catalog-derived fallback.
+    - Never falls back to another kit's T24 row.
+    - Legacy unscoped T24 is accepted ONLY when ``registered_catalog_count <= 1``.
+    - Each matched row must independently pass ``_check_threshold`` (including
+      ``_validate_reviewer`` and rejecting ``SYNTHETIC*`` / AI strings).
+    """
+    reg_count = _validate_registered_catalog_count(registered_catalog_count)
+    if type(kit_ref) is not str or not _text(kit_ref):
+        raise SetupError("Thiếu kit_ref hợp lệ khi tra cứu T24")
+    if kit_ref.casefold() in _FORBIDDEN_T24_SENTINELS or "synthetic" in kit_ref.casefold():
+        raise SetupError("kit_ref không hợp lệ khi tra cứu T24")
+    if not isinstance(unlock, dict) or not isinstance(unlock.get("thresholds"), list):
+        raise SetupError("Cấu hình mở khóa không hợp lệ khi tra cứu T24")
+    if unlock.get("preset_source") != APPROVED_SOURCE:
+        raise SetupError(f"Cấu hình mở khóa cần preset_source = {APPROVED_SOURCE}")
+
+    t24_rows = [
+        row for row in unlock["thresholds"]
+        if isinstance(row, dict) and row.get("key") == T24_KEY
+    ]
+    if not t24_rows:
+        raise SetupError("Thiếu ngưỡng T24 safety.drill_tip_length_mm trong cấu hình mở khóa")
+
+    unscoped = [row for row in t24_rows if "scope" not in row]
+    scoped = [row for row in t24_rows if "scope" in row]
+    if unscoped and scoped:
+        raise SetupError("Không được trộn dòng T24 không có scope với dòng T24 có scope.kit_ref")
+
+    if unscoped:
+        if len(unscoped) != 1:
+            raise SetupError("Trùng dòng T24 safety.drill_tip_length_mm")
+        if reg_count >= 2:
+            raise SetupError(
+                "Khi đăng ký >= 2 catalog, cấm dùng dòng T24 không có scope.kit_ref; "
+                "phải duyệt riêng từng kit"
+            )
+        row = unscoped[0]
+        if row.get("unit", "mm") != "mm":
+            raise SetupError("Đơn vị T24 safety.drill_tip_length_mm phải là mm")
+        chk = _check_threshold(T24_KEY, row)
+        if chk.status != "Hợp lệ":
+            raise SetupError(f"T24 không hợp lệ: {chk.detail}")
+        return row["approved_value"]
+
+    by_kit: dict[str, dict] = {}
+    for row in scoped:
+        row_kit = _validate_t24_scope(row.get("scope"))
+        if row_kit in by_kit:
+            raise SetupError("Trùng dòng T24 cho cùng một scope.kit_ref")
+        by_kit[row_kit] = row
+
+    matched = by_kit.get(kit_ref)
+    if matched is None:
+        raise SetupError(
+            "Thiếu dòng T24 safety.drill_tip_length_mm được bác sĩ duyệt riêng cho kit đã chọn"
+        )
+    if matched.get("unit", "mm") != "mm":
+        raise SetupError("Đơn vị T24 safety.drill_tip_length_mm phải là mm")
+    chk = _check_threshold(T24_KEY, matched)
+    if chk.status != "Hợp lệ":
+        raise SetupError(f"T24 theo kit không hợp lệ: {chk.detail}")
+    return matched["approved_value"]
+
+
+def check_pair(catalog: dict, unlock: dict, *, registered_catalog_count: int = 1) -> None:
+    """Cross-check already validated documents, without deriving T24 from the kit.
+
+    R-CAT3-1 & R-CAT3-2: resolves T24 for ``catalog["drill_kit"]["kit_ref"]`` using
+    exact comparison (``!=``); rejects unscoped T24 when ``registered_catalog_count >= 2``;
+    missing kit row raises ``SetupError`` with zero fallback.
+    """
+    reg_count = _validate_registered_catalog_count(registered_catalog_count)
+    if not isinstance(catalog, dict) or not isinstance(catalog.get("drill_kit"), dict):
+        raise SetupError("Thiếu drill_kit trong catalog khi đối chiếu T24")
+    kit = catalog["drill_kit"]
+    kit_tip = kit.get("drill_tip_length_mm")
+    if not _finite(kit_tip) or kit_tip <= 0:
+        raise SetupError("drill_kit.drill_tip_length_mm phải hữu hạn và > 0")
+    tip = resolve_t24_for_kit(
+        unlock,
+        kit.get("kit_ref"),
+        registered_catalog_count=reg_count,
+    )
+    if kit_tip != tip:
         raise SetupError("T24 safety.drill_tip_length_mm không khớp drill_kit của hãng")
+
+
+def check_registry_unlock(registry: CatalogRegistry, unlock: dict) -> None:
+    """Verify every registered catalog against its independent per-kit T24 row in *unlock*."""
+    if not isinstance(registry, CatalogRegistry):
+        raise SetupError("Cần đối tượng CatalogRegistry hợp lệ")
+    if registry.count == 0:
+        raise SetupError("Sổ đăng ký catalog rỗng; chưa có hệ thống hãng nào được đăng ký")
+    validate_unlock(unlock, registered_catalog_count=registry.count)
+    for entry in registry.entries:
+        check_pair(entry.catalog, unlock, registered_catalog_count=registry.count)
 
 
 def _stage(path: Path, payload: bytes, suffix: str = ".tmp") -> Path:
@@ -625,7 +1353,8 @@ def _write_files(pending: list[tuple[Path, dict]]) -> list[Path]:
 
 
 def install(*, catalog: dict | None = None, unlock: dict | None = None,
-            catalog_file: Path | None = None, unlock_file: Path | None = None) -> list[Path]:
+            catalog_file: Path | None = None, unlock_file: Path | None = None,
+            registered_catalog_count: int | None = None) -> list[Path]:
     """Validate and stage both files, rolling back earlier replacements on errors.
 
     Each rename is atomic. Concurrent readers and power loss between renames
@@ -646,19 +1375,36 @@ def install(*, catalog: dict | None = None, unlock: dict | None = None,
         if target.is_dir():
             raise SetupError(f"Đích là thư mục {target}")
 
+    active_registry: CatalogRegistry | None = None
+    if catalog is None and catalog_file is None and os.environ.get(ENV_CATALOG_DIR, "").strip():
+        candidate_reg = catalog_registry_path()
+        _reject_symlink_or_junction(candidate_reg, label="sổ đăng ký catalog")
+        if candidate_reg.exists():
+            active_registry = load_catalog_registry(registry_file=candidate_reg)
+
+    if registered_catalog_count is not None:
+        reg_count = _validate_registered_catalog_count(registered_catalog_count)
+    elif active_registry is not None and active_registry.count > 0:
+        reg_count = active_registry.count
+    else:
+        reg_count = 1
+
     pending = []
     if catalog is not None:
         catalog = validate_catalog(catalog)
         pending.append((cat, catalog))
-    elif cat.exists():
+    elif active_registry is None and cat.exists():
         catalog = validate_catalog(read_json(cat))
     if unlock is not None:
-        unlock = validate_unlock(unlock)
+        unlock = validate_unlock(unlock, registered_catalog_count=reg_count)
         pending.append((thresholds, unlock))
     elif thresholds.exists():
-        unlock = validate_unlock(read_json(thresholds))
-    if catalog is not None and unlock is not None:
-        check_pair(catalog, unlock)
+        unlock = validate_unlock(read_json(thresholds), registered_catalog_count=reg_count)
+    if unlock is not None:
+        if active_registry is not None and active_registry.count > 0:
+            check_registry_unlock(active_registry, unlock)
+        elif catalog is not None:
+            check_pair(catalog, unlock, registered_catalog_count=reg_count)
     return _write_files(pending)
 
 
