@@ -632,7 +632,7 @@ def test_verify_windows_native_dir_accepts_valid_pe64_and_rejects_tampering(
     _write_valid_prebuilt_dir(dyn_crt)
     (dyn_crt / "native" / "ivn_bvh" / "ivn_bvh.dll").write_bytes(
         _make_synthetic_pe_dll(
-            ("ivn_bvh_batch_unsigned_distance",),
+            builder.NATIVE_KERNELS[0].exported_symbols,
             imports=("KERNEL32.dll", "libwinpthread-1.dll"),
         )
     )
@@ -644,7 +644,7 @@ def test_verify_windows_native_dir_accepts_valid_pe64_and_rejects_tampering(
     os_imp = tmp_path / "os_imp"
     man_os = _write_valid_prebuilt_dir(os_imp)
     os_dll_bytes = _make_synthetic_pe_dll(
-        ("ivn_bvh_batch_unsigned_distance",),
+        builder.NATIVE_KERNELS[0].exported_symbols,
         imports=("KERNEL32.dll", "msvcrt.dll"),
     )
     (os_imp / "native" / "ivn_bvh" / "ivn_bvh.dll").write_bytes(os_dll_bytes)
