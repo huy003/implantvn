@@ -30,6 +30,15 @@ Design invariants:
   ``0x140b2ade0`` ``2.0 mm`` nerve safety margin).
   Euclidean distance and view-independent ``atan2`` ``[0, 180]`` deg angle follow
   R-08/R-14/R-32 (failing closed on degenerate vectors rather than returning 0).
+  Cross-checked against cloned MIT/Apache OSS references (clean-room math only,
+  no code copied): ``dentistry-implant-planner/dentistry/plan_safety.py``
+  (``SAFETY_MARGIN_MM=2.00``, ``ADJACENT_MARGIN_MM=1.50``, ``TIGHT_BAND_MM=0.50``),
+  ``dentistry/ridge.py`` (CBCT gain ``0.47x-2.60x``, fail-closed),
+  ``web/js/62-plan-ruler.js`` (metric cross-section only),
+  ``Dental-CBCT-Viewer/src/core/safety.ts`` (``distPointToSegment3``),
+  ``src/core/measureStats.ts`` (angle; upgraded to ``atan2`` + fail-closed), and
+  ``DentCraft/crates/dentcraft-design/src/crown.rs`` (``polyline_distance``;
+  guarded here against zero/subnormal segments).
   Default ``hazard_radius_mm`` stays ``0.0`` (centerline) unless the caller
   explicitly supplies a curve radius such as ``1.25 mm``; uncalibrated HU/GV
   density claims remain strictly rejected by :mod:`ivn.phi_f06_guard` (F06).
