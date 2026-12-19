@@ -39,6 +39,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from ivn import _bvh_native  # noqa: E402
 from ivn import atomic_io  # noqa: E402
+from ivn import frames  # noqa: E402
 from ivn import guide_pipeline as gp  # noqa: E402
 from ivn import ios_close  # noqa: E402
 from ivn import mesh_io  # noqa: E402
@@ -65,9 +66,10 @@ _FILE_ATTRIBUTE_REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x
 _TOKEN_CLEAN_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _EXPLICIT_PATH_SCAN_RE = re.compile(
     r"(?:"
-    r"[/](?:Users|home|Volumes|mnt|media|srv|private)[/]"
-    r"|(?<![A-Za-z])[A-Za-z]:\\"
-    r"|(?<![A-Za-z])[Cc]:[/]"
+    r"[/](?:Users|home|Volumes|mnt|media|srv|private|var|tmp|opt|etc|usr|bin|sbin|root)[/]"
+    r"|(?<![A-Za-z0-9_])~[/\\]"
+    r"|(?<![A-Za-z])[A-Za-z]:[/\\]"
+    r"|\\\\[A-Za-z0-9._-]+\\"
     r"|file:[/]{2,}"
     r")",
     re.IGNORECASE,
@@ -165,6 +167,8 @@ def _is_symlink_or_reparse(st: os.stat_result) -> bool:
         attrs = int(getattr(st, "st_file_attributes", 0))
         if attrs & _FILE_ATTRIBUTE_REPARSE_POINT:
             return True
+        if getattr(st, "st_reparse_tag", 0):
+            return True
     return False
 
 
@@ -183,28 +187,40 @@ def _is_darwin_system_symlink(path: Path) -> bool:
     return resolved == expected
 
 
-def _reject_symlink_file(path: Path) -> None:
-    try:
-        st = os.lstat(path)
-    except FileNotFoundError:
-        return
-    if _is_symlink_or_reparse(st):
-        raise ValueError(f"Refusing symlink or reparse-point output file: {path.name}")
-    if not stat.S_ISREG(st.st_mode):
-        raise ValueError(f"Output target exists and is not a regular file: {path.name}")
+def _has_dotdot(raw_str: str) -> bool:
+    if ".." in raw_str.replace("\\", "/").split("/"):
+        return True
+    return ".." in Path(raw_str).parts
 
 
-def validate_and_prepare_out_dir(raw_out_dir: Any) -> Path:
-    """Validate ``--out-dir`` refuses symlinks/reparse points and return the ready directory."""
-    raw_str = os.fspath(raw_out_dir)
-    if isinstance(raw_str, bytes):
-        raw_str = os.fsdecode(raw_str)
-    if not raw_str or not raw_str.strip() or "\x00" in raw_str:
+def _uncollapsed_lex_path(raw_path: Any, *, expand_user: bool) -> Path:
+    raw_val = os.fspath(raw_path)
+    raw_str = os.fsdecode(raw_val) if isinstance(raw_val, bytes) else raw_val
+    if not isinstance(raw_str, str) or not raw_str or not raw_str.strip() or "\x00" in raw_str:
         raise ValueError("Output directory must be a non-empty path without NUL bytes")
+    if _has_dotdot(raw_str):
+        raise ValueError("Refusing parent-traversal '..' segment in output path")
+    p = Path(raw_str)
+    if p.drive and not p.is_absolute():
+        raise ValueError("Refusing drive-relative output path")
+    if expand_user:
+        expanded = p.expanduser()
+        expanded_str = os.fspath(expanded)
+        if "\x00" in expanded_str or _has_dotdot(expanded_str):
+            raise ValueError("Refusing parent-traversal '..' segment in output path")
+        p = expanded
+    if p.is_absolute():
+        return p
+    cwd = Path.cwd()
+    if _has_dotdot(os.fspath(cwd)):
+        raise ValueError("Refusing parent-traversal '..' segment in working directory")
+    return cwd / p
 
-    abs_path = Path(os.path.abspath(os.fspath(Path(raw_str).expanduser())))
+
+def _reject_symlink_dir_chain(dir_path: Path, *, allow_missing: bool) -> None:
+    """Reject any symlink/reparse point or non-directory component along an uncollapsed chain."""
     ancestors: List[Path] = []
-    cur = abs_path
+    cur = dir_path
     while True:
         ancestors.append(cur)
         parent = cur.parent
@@ -217,34 +233,48 @@ def validate_and_prepare_out_dir(raw_out_dir: Any) -> Path:
         try:
             st = os.lstat(node)
         except FileNotFoundError:
-            continue
+            if allow_missing:
+                continue
+            raise ValueError("Output directory does not exist") from None
+        except NotADirectoryError:
+            raise ValueError("Output directory path component is not a directory") from None
         if _is_symlink_or_reparse(st):
-            if node == abs_path or not _is_darwin_system_symlink(node):
+            if node == dir_path or not _is_darwin_system_symlink(node):
                 raise ValueError("Refusing symlink or reparse point in output directory")
         elif not stat.S_ISDIR(st.st_mode):
             raise ValueError("Output directory path component is not a directory")
 
-    abs_path.mkdir(parents=True, exist_ok=True)
-    final_st = os.lstat(abs_path)
-    if _is_symlink_or_reparse(final_st) or not stat.S_ISDIR(final_st.st_mode):
-        raise ValueError("Refusing symlink or non-directory output target")
 
-    _reject_symlink_file(abs_path / JSON_FILENAME)
-    _reject_symlink_file(abs_path / MD_FILENAME)
-    return abs_path
+def _reject_symlink_file(path: Path) -> None:
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return
+    if _is_symlink_or_reparse(st):
+        raise ValueError(f"Refusing symlink or reparse-point output file: {path.name}")
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"Output target exists and is not a regular file: {path.name}")
 
 
-def atomic_write_text(dst_path: Path, content: str) -> Path:
-    """Atomically write UTF-8 text via temp file + fsync + Windows-safe retry replace."""
-    _reject_symlink_file(dst_path)
-    parent = dst_path.parent
+def validate_and_prepare_out_dir(raw_out_dir: Any) -> Path:
+    """Validate ``--out-dir`` refuses ``..``, symlinks, and reparse points; return ready directory."""
+    lex_path = _uncollapsed_lex_path(raw_out_dir, expand_user=True)
+    _reject_symlink_dir_chain(lex_path, allow_missing=True)
+    lex_path.mkdir(parents=True, exist_ok=True)
+    _reject_symlink_dir_chain(lex_path, allow_missing=False)
+    _reject_symlink_file(lex_path / JSON_FILENAME)
+    _reject_symlink_file(lex_path / MD_FILENAME)
+    return lex_path
+
+
+def _write_temp_utf8(parent: Path, dst_stem: str, content: str) -> Path:
     tmp_path: Optional[Path] = None
     try:
         with tempfile.NamedTemporaryFile(
             mode="w",
             encoding="utf-8",
             newline="\n",
-            prefix=f".{dst_path.stem}-",
+            prefix=f".{dst_stem}-",
             suffix=".tmp",
             dir=str(parent),
             delete=False,
@@ -253,12 +283,67 @@ def atomic_write_text(dst_path: Path, content: str) -> Path:
             handle.write(content)
             handle.flush()
             os.fsync(handle.fileno())
-        _reject_symlink_file(dst_path)
-        atomic_io.atomic_replace_with_retry(tmp_path, dst_path)
+        return tmp_path
+    except BaseException:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
+
+
+def atomic_write_text(dst_path: Path, content: str) -> Path:
+    """Atomically write UTF-8 text via temp file + fsync + Windows-safe retry replace."""
+    lex_dst = _uncollapsed_lex_path(dst_path, expand_user=False)
+    parent = lex_dst.parent
+    _reject_symlink_dir_chain(parent, allow_missing=False)
+    _reject_symlink_file(lex_dst)
+    tmp_path: Optional[Path] = _write_temp_utf8(parent, lex_dst.stem, content)
+    try:
+        _reject_symlink_dir_chain(parent, allow_missing=False)
+        _reject_symlink_file(lex_dst)
+        atomic_io.atomic_replace_with_retry(tmp_path, lex_dst)
         tmp_path = None
-        return dst_path
+        return lex_dst
     finally:
         if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _write_outputs_atomically(target_dir: Path, pairs: Sequence[Tuple[Path, str]]) -> List[Path]:
+    """Write all temp files and fsync before replacing targets so partial write failures preserve prior outputs."""
+    lex_dir = _uncollapsed_lex_path(target_dir, expand_user=False)
+    _reject_symlink_dir_chain(lex_dir, allow_missing=False)
+    staged: List[Tuple[Path, Path]] = []
+    try:
+        for dst, content in pairs:
+            lex_dst = _uncollapsed_lex_path(dst, expand_user=False)
+            _reject_symlink_dir_chain(lex_dst.parent, allow_missing=False)
+            _reject_symlink_file(lex_dst)
+            tmp_path = _write_temp_utf8(lex_dst.parent, lex_dst.stem, content)
+            staged.append((tmp_path, lex_dst))
+        _reject_symlink_dir_chain(lex_dir, allow_missing=False)
+        for _tmp_path, lex_dst in staged:
+            _reject_symlink_dir_chain(lex_dst.parent, allow_missing=False)
+            _reject_symlink_file(lex_dst)
+        written: List[Path] = []
+        remaining = list(staged)
+        while remaining:
+            tmp_path, lex_dst = remaining.pop(0)
+            try:
+                atomic_io.atomic_replace_with_retry(tmp_path, lex_dst)
+                written.append(lex_dst)
+            except BaseException:
+                staged = [(tmp_path, lex_dst), *remaining]
+                raise
+        staged = []
+        return written
+    finally:
+        for tmp_path, _lex_dst in staged:
             try:
                 tmp_path.unlink(missing_ok=True)
             except OSError:
@@ -284,7 +369,10 @@ def _detect_ram_gb() -> Optional[float]:
         try:
             mem = _MemoryStatusEx()
             mem.dwLength = ctypes.sizeof(_MemoryStatusEx)
-            ok = ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(mem))
+            global_mem_status = ctypes.windll.kernel32.GlobalMemoryStatusEx
+            global_mem_status.argtypes = [ctypes.c_void_p]
+            global_mem_status.restype = ctypes.c_int
+            ok = global_mem_status(ctypes.byref(mem))
             if ok and mem.ullTotalPhys > 0:
                 return round(float(mem.ullTotalPhys) / float(1024 ** 3), 2)
         except (AttributeError, OSError, ValueError, TypeError):
@@ -303,9 +391,18 @@ def _detect_ram_gb() -> Optional[float]:
     if sys.platform == "darwin":
         try:
             libc = ctypes.CDLL(None)
+            sysctlbyname = libc.sysctlbyname
+            sysctlbyname.argtypes = [
+                ctypes.c_char_p,
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_size_t),
+                ctypes.c_void_p,
+                ctypes.c_size_t,
+            ]
+            sysctlbyname.restype = ctypes.c_int
             mem_bytes = ctypes.c_uint64(0)
             size = ctypes.c_size_t(ctypes.sizeof(mem_bytes))
-            rc = libc.sysctlbyname(
+            rc = sysctlbyname(
                 b"hw.memsize",
                 ctypes.byref(mem_bytes),
                 ctypes.byref(size),
@@ -378,7 +475,9 @@ def resolve_evidence_tier(mode: str, os_name: str) -> str:
         return "REAL_BUNDLE_WINDOWS"
     if os_name == "macos":
         return "REAL_BUNDLE_MACOS_PYTHON"
-    return "REAL_BUNDLE_LINUX_PYTHON"
+    if os_name == "linux":
+        return "REAL_BUNDLE_LINUX_PYTHON"
+    return "REAL_BUNDLE_UNKNOWN_PYTHON"
 
 
 def resolve_bvh_backend(requested: str, available: bool) -> str:
@@ -418,7 +517,7 @@ def _parse_real_cases(raw_cases: str) -> List[str]:
     seen: List[str] = []
     for key in parts:
         if key not in ALLOWED_REAL_CASES:
-            raise ValueError(f"Unsupported case key {key!r}; expected one of {ALLOWED_REAL_CASES}")
+            raise ValueError(f"Unsupported case key; expected one of {ALLOWED_REAL_CASES}")
         if key not in seen:
             seen.append(key)
     return seen
@@ -501,6 +600,8 @@ def _run_bvh_distance_probe(
 ) -> float:
     """Time the active BVH/KDTree distance backend on deterministic mesh queries."""
     n_verts = int(len(vertices))
+    if n_verts == 0 or int(len(faces)) == 0:
+        raise ValueError("Empty mesh for BVH distance probe")
     stride = max(1, n_verts // max_queries)
     sample_idx = np.arange(0, n_verts, stride, dtype=np.int64)[:max_queries]
     queries = np.ascontiguousarray(vertices[sample_idx] + np.array([0.5, -0.25, 0.25], dtype=np.float64))
@@ -566,8 +667,18 @@ def _collect_guide_metrology(
             total_pipeline_s=time.perf_counter() - total_started,
         )
 
-    bvh_probe_s = _run_bvh_distance_probe(verts, faces, bvh_backend)
     total_pipeline_s = time.perf_counter() - total_started
+    bvh_probe_s: Optional[float]
+    if bvh_backend == "cpp_bvh":
+        try:
+            bvh_probe_s = round(float(_run_bvh_distance_probe(verts, faces, bvh_backend)), 6)
+        except Exception as exc:  # noqa: BLE001 - fail closed when native BVH is active
+            raise RuntimeError("NATIVE_CPP_BVH_PROBE_FAILED") from exc
+    else:
+        try:
+            bvh_probe_s = round(float(_run_bvh_distance_probe(verts, faces, bvh_backend)), 6)
+        except Exception:  # noqa: BLE001 - optional Python KDTree probe unavailable
+            bvh_probe_s = None
 
     md = result.metadata
     raw_timings = md.get("timings_s") if isinstance(md.get("timings_s"), dict) else {}
@@ -612,7 +723,7 @@ def _collect_guide_metrology(
             "pipeline_call_s": round(float(pipeline_call_s), 6),
             "insertion_check_s": _opt_float(raw_timings.get("insertion"), decimals=6),
             "sleeve_check_s": _opt_float(raw_timings.get("sleeve_model"), decimals=6),
-            "bvh_probe_s": round(float(bvh_probe_s), 6),
+            "bvh_probe_s": bvh_probe_s,
         },
         "metrology": {
             "guide_vertices": int(len(verts)),
@@ -795,7 +906,10 @@ def _run_real_case(
     try:
         from ImplantVNLib.logic import real_sample, reg_step
 
-        if not (real_sample.real_bundle_dir(case_key) / "manifest.json").is_file() and real_sample.external_samples_dir() is None:
+        ext_dir = real_sample.external_samples_dir()
+        if not (real_sample.real_bundle_dir(case_key) / "manifest.json").is_file() and (
+            ext_dir is None or not ext_dir.is_dir()
+        ):
             return _make_blocked_case_record(
                 case_key=case_key,
                 jaw=jaw_guess,
@@ -814,8 +928,10 @@ def _run_real_case(
         preset = reg_step.load_registration_preset()
         prop = reg_step.propose_auto_registration(bundle, idx, preset)
         pose = prop.transform_ios_to_cbct if prop.transform_ios_to_cbct is not None else prop.best_candidate
+        pose_arr = np.asarray(pose, dtype=np.float64)
+        frames.assert_rigid(pose_arr)
         mesh = bundle.meshes[idx]
-        verts = np.asarray(mesh.vertices_lps, dtype=np.float64) @ pose[:3, :3].T + pose[:3, 3]
+        verts = np.asarray(mesh.vertices_lps, dtype=np.float64) @ pose_arr[:3, :3].T + pose_arr[:3, 3]
         faces = np.asarray(mesh.faces, dtype=np.int64)
         teeth, _, _ = reg_step.teeth_target_from_bundle(bundle, preset)
         prm = gp.default_arch_site_params()
@@ -971,7 +1087,7 @@ def render_markdown(payload: Dict[str, Any]) -> str:
         f"- Cases total: `{summary['cases_total']}`",
         f"- Cases measured: `{summary['cases_measured']}`",
         f"- Cases blocked (fail-closed): `{summary['cases_blocked']}`",
-        f"- All measured watertight manifold: `{summary['all_measured_watertight_manifold']}`",
+        f"- All measured watertight manifold: `{_format_cell(summary['all_measured_watertight_manifold'], 'bool')}`",
         f"- Total wall time: `{summary['total_wall_s']:.3f} s`",
         "",
         "## Side-by-Side Comparison (DIBIX Measured vs Blue Sky Plan Live)",
@@ -1011,11 +1127,62 @@ def render_markdown(payload: Dict[str, Any]) -> str:
 
 _IDENTITY_STOPWORDS = frozenset(
     {
-        "auto", "case", "custom", "draft", "false", "frame", "guide", "linux",
-        "lower", "macos", "main", "none", "root", "test", "time", "true",
-        "unit", "units", "upper", "user", "windows",
+        "auto", "build", "case", "custom", "default", "draft", "export", "false",
+        "frame", "guide", "linux", "local", "lower", "macos", "main", "none",
+        "numpy", "preview", "python", "research", "root", "runner", "scipy",
+        "test", "time", "true", "unit", "units", "unknown", "upper", "user",
+        "windows",
     }
 )
+
+
+def _iter_payload_strings(obj: Any) -> List[str]:
+    out: List[str] = []
+    stack: List[Any] = [obj]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, str):
+            out.append(cur)
+        elif isinstance(cur, dict):
+            for k, v in cur.items():
+                if isinstance(k, str):
+                    out.append(k)
+                stack.append(v)
+        elif isinstance(cur, (list, tuple)):
+            stack.extend(cur)
+    return out
+
+
+def _safe_home_path_str() -> str:
+    try:
+        return str(Path.home()).strip()
+    except (RuntimeError, OSError):
+        return ""
+
+
+def _assert_honest_scorecard(payload: Dict[str, Any]) -> None:
+    """Fail closed if governance flags, BVH wiring claim, or BSR placeholders are altered."""
+    if (
+        payload.get("clinical_clearance") is not False
+        or payload.get("bsr_parity_verified") is not False
+        or payload.get("requires_doctor_confirmation") is not True
+        or payload.get("approval_implied") is not False
+        or payload.get("review_status") != "draft"
+    ):
+        raise ValueError("Scorecard governance flags must remain draft/non-clinical")
+    backend = payload.get("backend")
+    if not isinstance(backend, dict) or backend.get("guide_pipeline_bvh_wired") is not False:
+        raise ValueError("guide_pipeline_bvh_wired must honestly remain false")
+    cases = payload.get("cases")
+    if not isinstance(cases, list):
+        raise ValueError("Scorecard cases must be a list")
+    for rec in cases:
+        bsr = rec.get("bsr_comparison") if isinstance(rec, dict) else None
+        if not isinstance(bsr, dict) or bsr.get("status") != BSR_PENDING:
+            raise ValueError("Blue Sky Plan comparison status must remain PENDING_LIVE_BSR_RUN")
+        for field in BSR_COMPARISON_FIELDS:
+            if bsr.get(field) != BSR_PENDING:
+                raise ValueError("Blue Sky Plan comparison cells must remain PENDING_LIVE_BSR_RUN")
 
 
 def _assert_zero_phi_outputs(payload: Dict[str, Any], markdown: str) -> None:
@@ -1023,28 +1190,57 @@ def _assert_zero_phi_outputs(payload: Dict[str, Any], markdown: str) -> None:
     phi_f06_guard.validate_clean_nested_payload(payload, allow_iso_utc=True)
     if _EXPLICIT_PATH_SCAN_RE.search(markdown):
         raise phi_f06_guard.PhiF06GuardError("markdown: EXPLICIT_PATH_DETECTED")
-    serialized = json.dumps(payload, ensure_ascii=False, allow_nan=False)
-    home_str = str(Path.home())
-    if len(home_str) >= 4 and (home_str in serialized or home_str in markdown):
-        raise phi_f06_guard.PhiF06GuardError("output: LOCAL_IDENTITY_OR_PATH_DETECTED")
+    if phi_f06_guard.has_explicit_phi_text(markdown):
+        raise phi_f06_guard.PhiF06GuardError("markdown: PHI_MARKER_DETECTED")
 
-    candidates: List[str] = []
-    for env_key in ("USER", "USERNAME", "LOGNAME"):
+    texts_lower = [s.lower() for s in _iter_payload_strings(payload)]
+    texts_lower.append(markdown.lower())
+
+    home_str = _safe_home_path_str()
+    home_variants: List[str] = []
+    if len(home_str) >= 4:
+        for variant in (home_str, home_str.replace("\\", "/"), home_str.replace("/", "\\")):
+            vl = variant.lower()
+            if vl not in home_variants:
+                home_variants.append(vl)
+    for home_var in home_variants:
+        if any(home_var in text for text in texts_lower):
+            raise phi_f06_guard.PhiF06GuardError("output: LOCAL_IDENTITY_OR_PATH_DETECTED")
+
+    raw_candidates: List[str] = []
+    for env_key in ("USER", "USERNAME", "LOGNAME", "COMPUTERNAME", "HOSTNAME"):
         val = os.environ.get(env_key, "").strip()
         if val:
-            candidates.append(val)
+            raw_candidates.append(val)
     host = platform.node().strip()
     if host:
-        candidates.append(host)
+        raw_candidates.append(host)
+        if "." in host:
+            short_host = host.split(".", 1)[0].strip()
+            if short_host:
+                raw_candidates.append(short_host)
+    if len(home_str) >= 4:
+        home_name = Path(home_str).name.strip()
+        if home_name:
+            raw_candidates.append(home_name)
 
-    for token in candidates:
+    seen_tokens = set()
+    for token in raw_candidates:
+        tl = token.lower()
+        if not tl or tl in seen_tokens:
+            continue
+        seen_tokens.add(tl)
         for sep in ("/", "\\"):
-            frag = f"{sep}{token}{sep}"
-            if frag in serialized or frag in markdown:
+            frag = f"{sep}{tl}{sep}"
+            if any(frag in text for text in texts_lower):
                 raise phi_f06_guard.PhiF06GuardError("output: LOCAL_IDENTITY_OR_PATH_DETECTED")
-        if len(token) >= 5 and token.lower() not in _IDENTITY_STOPWORDS:
-            pat = re.compile(r"(?<![A-Za-z0-9_])" + re.escape(token) + r"(?![A-Za-z0-9_])")
-            if pat.search(serialized) or pat.search(markdown):
+        if len(tl) >= 4 and tl not in _IDENTITY_STOPWORDS:
+            word_pat = re.compile(r"(?<![a-z0-9_])" + re.escape(tl) + r"(?![a-z0-9_])")
+            if any(word_pat.search(text) for text in texts_lower):
+                raise phi_f06_guard.PhiF06GuardError("output: LOCAL_IDENTITY_OR_PATH_DETECTED")
+        elif len(tl) >= 3 and tl not in _IDENTITY_STOPWORDS:
+            trail_pat = re.compile(r"[/\\]" + re.escape(tl) + r"(?:$|[\s\"'`.,;:)\]}>/\\])")
+            if any(trail_pat.search(text) for text in texts_lower):
                 raise phi_f06_guard.PhiF06GuardError("output: LOCAL_IDENTITY_OR_PATH_DETECTED")
 
 
@@ -1058,10 +1254,9 @@ def run_benchmark(
 ) -> Tuple[int, Dict[str, Any], Path, Path]:
     """Execute the DoD #11 baseline benchmark and write JSON + MD atomically."""
     spacing = _validate_spacing_mm(spacing_mm)
-    target_dir = validate_and_prepare_out_dir(out_dir)
-
     env = collect_environment()
     bvh_backend = resolve_bvh_backend(native_cpp, bool(env["native_cpp_bvh_available"]))
+    target_dir = validate_and_prepare_out_dir(out_dir)
     mode = "synthetic" if synthetic else "real_bundles"
     evidence_tier = resolve_evidence_tier(mode, str(env["os_name"]))
     selfint_backend_expected = "numpy"  # mesh_selfint.self_intersections(..., backend="auto") uses numpy for full-mesh scans
@@ -1155,12 +1350,15 @@ def run_benchmark(
         },
     }
 
+    _assert_honest_scorecard(payload)
     markdown = render_markdown(payload)
     _assert_zero_phi_outputs(payload, markdown)
 
     json_text = json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
-    json_path = atomic_write_text(target_dir / JSON_FILENAME, json_text)
-    md_path = atomic_write_text(target_dir / MD_FILENAME, markdown)
+    json_path, md_path = _write_outputs_atomically(
+        target_dir,
+        [(target_dir / JSON_FILENAME, json_text), (target_dir / MD_FILENAME, markdown)],
+    )
 
     exit_code = 0 if not blocked else 1
     return exit_code, payload, json_path, md_path
@@ -1210,7 +1408,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 2
 
     try:
-        parsed_cases = [] if args.synthetic else _parse_real_cases(args.cases or ",".join(ALLOWED_REAL_CASES))
+        raw_cases = args.cases if args.cases is not None else ",".join(ALLOWED_REAL_CASES)
+        parsed_cases = [] if args.synthetic else _parse_real_cases(raw_cases)
         exit_code, payload, _, _ = run_benchmark(
             synthetic=bool(args.synthetic),
             cases=parsed_cases,
@@ -1218,8 +1417,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             native_cpp=args.native_cpp,
             out_dir=args.out_dir,
         )
-    except (ValueError, RuntimeError, phi_f06_guard.PhiF06GuardError, OSError) as exc:
+    except (ValueError, RuntimeError, phi_f06_guard.PhiF06GuardError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    except OSError as exc:
+        err_code = exc.errno if exc.errno is not None else "unknown"
+        print(f"ERROR: {type(exc).__name__} (errno={err_code})", file=sys.stderr)
         return 2
 
     summary = payload["summary"]

@@ -7,7 +7,6 @@ import importlib.util
 import json
 import os
 from pathlib import Path
-import platform
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -171,7 +170,9 @@ def test_python39_ast_and_no_forbidden_imports_or_bare_except() -> None:
                 elif isinstance(node, ast.ExceptHandler):
                     assert node.type is not None, "Bare except clause is forbidden"
                     if len(node.body) == 1 and isinstance(node.body[0], ast.Pass):
-                        assert not isinstance(node.type, ast.Name) or node.type.id != "Exception"
+                        caught = node.type.elts if isinstance(node.type, ast.Tuple) else [node.type]
+                        for item in caught:
+                            assert not (isinstance(item, ast.Name) and item.id in ("Exception", "BaseException"))
 
 
 def test_portability_and_windows_readiness_clean() -> None:
@@ -218,25 +219,61 @@ def test_out_dir_rejects_symlinks_reparse_and_bad_paths(tmp_path: Path, monkeypa
     with pytest.raises(ValueError, match="symlink|reparse"):
         runner.validate_and_prepare_out_dir(link_dir / "nested")
 
+    with pytest.raises(ValueError, match=r"parent-traversal|\.\."):
+        runner.validate_and_prepare_out_dir(str(link_dir) + "/../escaped")
+
+    for dotdot in ("..", "foo/../bar", "foo\\..\\bar", "~" + "/../bar"):
+        with pytest.raises(ValueError, match=r"parent-traversal|\.\."):
+            runner.validate_and_prepare_out_dir(dotdot)
+
     regular_file = tmp_path / "not_a_dir.txt"
     regular_file.write_text("x", encoding="utf-8")
     with pytest.raises(ValueError, match="not a directory"):
         runner.validate_and_prepare_out_dir(regular_file)
+    with pytest.raises(ValueError, match="not a directory"):
+        runner.validate_and_prepare_out_dir(regular_file / "nested")
 
     with pytest.raises(ValueError, match="non-empty|NUL"):
         runner.validate_and_prepare_out_dir("bad\x00path")
 
-    # Symlink target JSON file inside a valid directory must also be refused.
+    # Symlink target JSON/MD files, dangling symlinks, and directory targets must all be refused.
     json_target = tmp_path / "secret.json"
     json_target.write_text("{}", encoding="utf-8")
     (real_dir / runner.JSON_FILENAME).symlink_to(json_target)
     with pytest.raises(ValueError, match="symlink|reparse"):
         runner.validate_and_prepare_out_dir(real_dir)
+    (real_dir / runner.JSON_FILENAME).unlink()
 
-    # Simulated Windows FILE_ATTRIBUTE_REPARSE_POINT must be rejected.
+    (real_dir / runner.MD_FILENAME).symlink_to(tmp_path / "does_not_exist.md")
+    with pytest.raises(ValueError, match="symlink|reparse"):
+        runner.validate_and_prepare_out_dir(real_dir)
+    (real_dir / runner.MD_FILENAME).unlink()
+
+    (real_dir / runner.JSON_FILENAME).mkdir()
+    with pytest.raises(ValueError, match="not a regular file"):
+        runner.validate_and_prepare_out_dir(real_dir)
+    (real_dir / runner.JSON_FILENAME).rmdir()
+
+    # atomic_write_text must independently reject .., symlink parent dirs, and symlink target files.
+    with pytest.raises(ValueError, match=r"parent-traversal|\.\."):
+        runner.atomic_write_text(Path(str(real_dir) + "/../out.json"), "{}\n")
+    with pytest.raises(ValueError, match="symlink|reparse"):
+        runner.atomic_write_text(link_dir / "out.json", "{}\n")
+    sym_file = real_dir / "sym_out.json"
+    sym_file.symlink_to(json_target)
+    with pytest.raises(ValueError, match="symlink|reparse"):
+        runner.atomic_write_text(sym_file, "{}\n")
+
+    if sys.platform == "darwin" and Path("/tmp").is_symlink():
+        with pytest.raises(ValueError, match="symlink|reparse"):
+            runner.validate_and_prepare_out_dir("/tmp")
+
+    # Simulated Windows FILE_ATTRIBUTE_REPARSE_POINT and st_reparse_tag must both be rejected.
     fake_stat = SimpleNamespace(st_mode=0o040755, st_file_attributes=runner._FILE_ATTRIBUTE_REPARSE_POINT)
+    fake_tag_stat = SimpleNamespace(st_mode=0o040755, st_file_attributes=0, st_reparse_tag=0xA000000C)
     monkeypatch.setattr(runner.sys, "platform", "win32")
     assert runner._is_symlink_or_reparse(fake_stat) is True
+    assert runner._is_symlink_or_reparse(fake_tag_stat) is True
 
 
 def test_atomic_write_text_uses_retry_and_cleans_tmp_on_error(
@@ -265,8 +302,44 @@ def test_atomic_write_text_uses_retry_and_cleans_tmp_on_error(
     leftover_tmp = [p for p in tmp_path.iterdir() if p.suffix == ".tmp"]
     assert leftover_tmp == []
 
+    # 2-phase write preserves existing JSON if staging MD fails, leaving zero .tmp files.
+    out_json = tmp_path / runner.JSON_FILENAME
+    out_md = tmp_path / runner.MD_FILENAME
+    out_json.write_text('{"prev": true}\n', encoding="utf-8")
+    orig_write_tmp = runner._write_temp_utf8
+    seen = []
 
-def test_cli_validation_and_native_cpp_resolution(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def fail_second_tmp(parent: Path, stem: str, content: str) -> Path:
+        seen.append(stem)
+        if len(seen) == 2:
+            raise OSError("disk full on md")
+        return orig_write_tmp(parent, stem, content)
+
+    monkeypatch.setattr(runner, "_write_temp_utf8", fail_second_tmp)
+    with pytest.raises(OSError, match="disk full on md"):
+        runner._write_outputs_atomically(tmp_path, [(out_json, '{"new": true}\n'), (out_md, "# new\n")])
+    assert out_json.read_text(encoding="utf-8") == '{"prev": true}\n'
+    assert not out_md.exists()
+    assert [p for p in tmp_path.iterdir() if p.suffix == ".tmp"] == []
+
+    monkeypatch.setattr(runner, "_write_temp_utf8", orig_write_tmp)
+    replace_count = []
+
+    def fail_second_replace(src: Path, dst: Path, **kwargs: Any) -> Path:
+        replace_count.append(dst.name)
+        if len(replace_count) == 2:
+            raise OSError("simulated replace error")
+        return orig_replace(src, dst, **kwargs)
+
+    monkeypatch.setattr(runner.atomic_io, "atomic_replace_with_retry", fail_second_replace)
+    with pytest.raises(OSError, match="simulated replace error"):
+        runner._write_outputs_atomically(tmp_path, [(out_json, '{"v2": true}\n'), (out_md, "# v2\n")])
+    assert [p for p in tmp_path.iterdir() if p.suffix == ".tmp"] == []
+
+
+def test_cli_validation_and_native_cpp_resolution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     assert runner.resolve_bvh_backend("auto", True) == "cpp_bvh"
     assert runner.resolve_bvh_backend("auto", False) == "python_kdtree"
     assert runner.resolve_bvh_backend("off", True) == "python_kdtree"
@@ -278,27 +351,50 @@ def test_cli_validation_and_native_cpp_resolution(tmp_path: Path, monkeypatch: p
     assert runner.resolve_evidence_tier("real_bundles", "macos") == "REAL_BUNDLE_MACOS_PYTHON"
     assert runner.resolve_evidence_tier("real_bundles", "windows") == "REAL_BUNDLE_WINDOWS"
     assert runner.resolve_evidence_tier("real_bundles", "linux") == "REAL_BUNDLE_LINUX_PYTHON"
+    assert runner.resolve_evidence_tier("real_bundles", "unknown") == "REAL_BUNDLE_UNKNOWN_PYTHON"
 
     # Combining --synthetic and --cases fails closed.
     rc = runner.main(["--synthetic", "--cases", "real_lower", "--out-dir", str(tmp_path / "a")])
     assert rc == 2
 
-    # Invalid case key rejected.
+    # Explicit empty --cases must fail closed instead of defaulting to real_lower,real_upper.
+    rc = runner.main(["--cases", "", "--out-dir", str(tmp_path / "empty_cases")])
+    assert rc == 2
+
+    # Invalid case key rejected without echoing raw input.
+    capsys.readouterr()
     rc = runner.main(["--cases", "clinic_lower_0123", "--out-dir", str(tmp_path / "b")])
     assert rc == 2
+    assert "clinic_lower_0123" not in capsys.readouterr().err
 
     # Invalid spacings rejected.
     for bad_spacing in ("0", "-0.5", "nan", "inf", "5.0"):
         rc = runner.main(["--synthetic", "--spacing-mm", bad_spacing, "--out-dir", str(tmp_path / "c")])
         assert rc == 2
 
-    # --native-cpp on fails closed when native BVH library is unavailable.
+    # --native-cpp on fails closed when native BVH library is unavailable without creating out-dir.
     monkeypatch.setattr(runner._bvh_native, "bvh_available", lambda: False)
-    rc = runner.main(["--synthetic", "--native-cpp", "on", "--out-dir", str(tmp_path / "d")])
+    missing_out = tmp_path / "d_should_not_exist"
+    rc = runner.main(["--synthetic", "--native-cpp", "on", "--out-dir", str(missing_out)])
     assert rc == 2
+    assert not missing_out.exists()
+
+    # OSError in main() must not echo raw filesystem paths to stderr.
+    secret_path = "/" + "Users" + "/" + "secret_person" + "/" + "scan.json"
+
+    def boom_oserror(**kwargs: Any) -> Any:
+        raise PermissionError(13, "Permission denied", secret_path)
+
+    capsys.readouterr()
+    monkeypatch.setattr(runner, "run_benchmark", boom_oserror)
+    rc = runner.main(["--synthetic", "--out-dir", str(tmp_path / "e")])
+    assert rc == 2
+    err_text = capsys.readouterr().err
+    assert "secret_person" not in err_text
+    assert secret_path not in err_text
 
 
-def test_cpp_bvh_probe_calls_native_kernel_when_active(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_cpp_bvh_probe_calls_native_kernel_when_active(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     called = {}
 
     def fake_batch(v: np.ndarray, f: np.ndarray, q: np.ndarray, max_dist: float, *, n_threads: int = 0) -> np.ndarray:
@@ -316,42 +412,148 @@ def test_cpp_bvh_probe_calls_native_kernel_when_active(monkeypatch: pytest.Monke
     assert called["n_v"] == 8 and called["n_f"] == 12 and called["n_q"] == 8
     assert called["max_dist"] > 0.0
 
+    # If cpp_bvh fails at runtime inside _collect_guide_metrology, it fails closed (no KDTree fallback).
+    fake_stl = tmp_path / "probe.stl"
+    runner.mesh_io.write_stl_binary(fake_stl, v, f, note="ESTIMATED")
+    fake_result = SimpleNamespace(
+        guide=SimpleNamespace(body=SimpleNamespace(checks={"sdf_backend": "numpy", "iso_method": "marching_tets"})),
+        stl_path=fake_stl,
+        metadata={"min_thickness_mm": 2.0, "insertion": {"backend": "numpy"}, "sleeves": [{}], "timings_s": {}},
+    )
 
-def test_zero_phi_guard_and_pending_bsr_markdown() -> None:
+    def boom_probe(*args: Any, **kwargs: Any) -> float:
+        raise runner._bvh_native.BVHUnavailableError("native crash")
+
+    monkeypatch.setattr(runner, "_run_bvh_distance_probe", boom_probe)
+    with pytest.raises(RuntimeError, match="NATIVE_CPP_BVH_PROBE_FAILED"):
+        runner._collect_guide_metrology(
+            result=fake_result,
+            case_key="synthetic_box_arch",
+            jaw="upper",
+            evidence_tier="SYNTHETIC_UNIT",
+            spacing_mm=0.38,
+            bvh_backend="cpp_bvh",
+            selfint_backend_expected="numpy",
+            bundle_load_s=0.01,
+            pipeline_call_s=0.02,
+            total_started=0.0,
+        )
+
+    # For python_kdtree, a failed optional probe records None instead of crashing or fabricating 0.
+    rec = runner._collect_guide_metrology(
+        result=fake_result,
+        case_key="synthetic_box_arch",
+        jaw="upper",
+        evidence_tier="SYNTHETIC_UNIT",
+        spacing_mm=0.38,
+        bvh_backend="python_kdtree",
+        selfint_backend_expected="numpy",
+        bundle_load_s=0.01,
+        pipeline_call_s=0.02,
+        total_started=0.0,
+    )
+    assert rec["status"] == "MEASURED"
+    assert rec["timings_s"]["bvh_probe_s"] is None
+
+
+def test_zero_phi_guard_and_pending_bsr_markdown(monkeypatch: pytest.MonkeyPatch) -> None:
     payload = _sample_measured_payload()
+    runner._assert_honest_scorecard(payload)
     md = runner.render_markdown(payload)
     runner._assert_zero_phi_outputs(payload, md)
     assert runner.BSR_PENDING in md
     assert "Clinical clearance: `false`" in md
     assert "Blue Sky Plan parity verified: `false`" in md
     assert "`guide_pipeline` uses C++ BVH | `false`" in md
+    assert "All measured watertight manifold: `true`" in md
+
+    none_payload = _sample_measured_payload()
+    none_payload["summary"]["all_measured_watertight_manifold"] = None
+    assert "All measured watertight manifold: `UNKNOWN`" in runner.render_markdown(none_payload)
+
+    # Every allowed error code & evidence tier must pass markdown zero-PHI validation.
+    for tier in (
+        "SYNTHETIC_UNIT",
+        "REAL_BUNDLE_WINDOWS",
+        "REAL_BUNDLE_MACOS_PYTHON",
+        "REAL_BUNDLE_LINUX_PYTHON",
+        "REAL_BUNDLE_UNKNOWN_PYTHON",
+    ):
+        for err_code in sorted(runner._ALLOWED_ERROR_CODES):
+            bp = _sample_measured_payload(evidence_tier=tier)
+            bp["cases"][0] = runner._make_blocked_case_record(
+                case_key="real_lower",
+                jaw="lower",
+                evidence_tier=tier,
+                spacing_mm=0.38,
+                bvh_backend="python_kdtree",
+                selfint_backend="numpy",
+                error_code=err_code,
+                bundle_load_s=0.01,
+                total_pipeline_s=0.02,
+            )
+            runner._assert_zero_phi_outputs(bp, runner.render_markdown(bp))
 
     # Every BSR comparison slot must be strictly PENDING_LIVE_BSR_RUN (no guessed numbers).
     for key in runner.BSR_COMPARISON_FIELDS:
         assert payload["cases"][0]["bsr_comparison"][key] == runner.BSR_PENDING
 
-    # Home path leak rejected.
+    # Governance / BSR honesty guard rejects tampered flags or guessed numbers.
+    tampered_clin = _sample_measured_payload()
+    tampered_clin["clinical_clearance"] = True
+    with pytest.raises(ValueError, match="draft/non-clinical"):
+        runner._assert_honest_scorecard(tampered_clin)
+    tampered_bvh = _sample_measured_payload()
+    tampered_bvh["backend"]["guide_pipeline_bvh_wired"] = True
+    with pytest.raises(ValueError, match="guide_pipeline_bvh_wired"):
+        runner._assert_honest_scorecard(tampered_bvh)
+    tampered_bsr = _sample_measured_payload()
+    tampered_bsr["cases"][0]["bsr_comparison"]["total_pipeline_s"] = 12.3
+    with pytest.raises(ValueError, match="PENDING_LIVE_BSR_RUN"):
+        runner._assert_honest_scorecard(tampered_bsr)
+
+    # Home path leak rejected (including Windows backslash form).
     bad_home = _sample_measured_payload()
     bad_home["status_note"] = str(Path.home())
     with pytest.raises(runner.phi_f06_guard.PhiF06GuardError):
         runner._assert_zero_phi_outputs(bad_home, md)
 
-    # PHI/DICOM marker rejected.
+    fake_win_home = "C:" + "\\Users\\AliceSmith"
+    monkeypatch.setattr(runner, "_safe_home_path_str", lambda: fake_win_home)
+    win_leak_payload = _sample_measured_payload()
+    win_leak_payload["status_note"] = fake_win_home.lower()
+    with pytest.raises(runner.phi_f06_guard.PhiF06GuardError):
+        runner._assert_zero_phi_outputs(win_leak_payload, md)
+    monkeypatch.undo()
+
+    # PHI/DICOM marker rejected in JSON and Markdown.
     bad_phi = _sample_measured_payload()
     bad_phi["status_note"] = "PatientName John Doe"
     with pytest.raises(runner.phi_f06_guard.PhiF06GuardError):
         runner._assert_zero_phi_outputs(bad_phi, md)
-
-    # Hostname leak in markdown rejected.
-    host = platform.node().strip()
-    if len(host) >= 5 and host.lower() not in runner._IDENTITY_STOPWORDS:
-        with pytest.raises(runner.phi_f06_guard.PhiF06GuardError):
-            runner._assert_zero_phi_outputs(payload, md + f"\n{host}\n")
-
-    # Explicit filesystem path in markdown rejected.
-    bad_md = md + "\n" + "/" + "Users" + "/" + "someone" + "/" + "scan.dcm\n"
     with pytest.raises(runner.phi_f06_guard.PhiF06GuardError):
-        runner._assert_zero_phi_outputs(payload, bad_md)
+        runner._assert_zero_phi_outputs(payload, md + "\ncontact@clinic.org\n")
+    with pytest.raises(runner.phi_f06_guard.PhiF06GuardError):
+        runner._assert_zero_phi_outputs(payload, md + "\nPatientName Alice\n")
+
+    # Case-insensitive username, COMPUTERNAME, and FQDN short hostname leaks rejected.
+    monkeypatch.setenv("USER", "UniqueAuditUser")
+    monkeypatch.setenv("COMPUTERNAME", "CLINICWS99")
+    monkeypatch.setattr(runner.platform, "node", lambda: "DentalHost42.clinic.local")
+    for leaked in ("uniqueaudituser", "clinicws99", "dentalhost42"):
+        with pytest.raises(runner.phi_f06_guard.PhiF06GuardError):
+            runner._assert_zero_phi_outputs(payload, md + f"\n{leaked}\n")
+
+    # Explicit filesystem paths in markdown rejected (POSIX, drive, ~/, UNC).
+    for leaked_path in (
+        "/" + "Users" + "/" + "someone" + "/" + "scan.dcm",
+        "/" + "var" + "/" + "tmp" + "/" + "scan.stl",
+        "D:" + "/scans/lower.dcm",
+        "~" + "/scans/lower.dcm",
+        "\\\\fileserver\\share\\lower.dcm",
+    ):
+        with pytest.raises(runner.phi_f06_guard.PhiF06GuardError):
+            runner._assert_zero_phi_outputs(payload, md + f"\n{leaked_path}\n")
 
 
 def test_real_case_missing_bundle_fails_closed_honestly(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -382,6 +584,18 @@ def test_real_case_missing_bundle_fails_closed_honestly(tmp_path: Path, monkeypa
         assert rec["status"] == "BLOCKED_FAIL_CLOSED"
         assert rec["error_reason"] == "REAL_BUNDLE_UNAVAILABLE"
         assert rec["bsr_comparison"]["status"] == runner.BSR_PENDING
+
+    # Non-existent external_samples_dir must also yield REAL_BUNDLE_UNAVAILABLE.
+    monkeypatch.setattr(real_sample, "external_samples_dir", lambda: tmp_path / "nope")
+    rc2, payload2, _, _ = runner.run_benchmark(
+        synthetic=False,
+        cases=["real_lower"],
+        spacing_mm=0.38,
+        native_cpp="off",
+        out_dir=tmp_path / "out_missing_ext",
+    )
+    assert rc2 == 1
+    assert payload2["cases"][0]["error_reason"] == "REAL_BUNDLE_UNAVAILABLE"
 
 
 def test_real_case_mocked_pipeline_merges_research_prepare_timing(
@@ -467,6 +681,23 @@ def test_real_case_mocked_pipeline_merges_research_prepare_timing(
     assert rec["metrology"]["watertight_manifold_ok"] is True
     assert rec["metrology"]["sleeve_count"] == 1
     assert rec["metrology"]["volume_mm3"] == pytest.approx(64.0, abs=1e-3)
+
+    # Non-rigid registration matrix must fail closed via frames.assert_rigid.
+    monkeypatch.setattr(
+        reg_step,
+        "propose_auto_registration",
+        lambda b, idx, p: SimpleNamespace(transform_ios_to_cbct=2.0 * np.eye(4), best_candidate=np.eye(4)),
+    )
+    rc_nr, payload_nr, _, _ = runner.run_benchmark(
+        synthetic=False,
+        cases=["real_lower"],
+        spacing_mm=0.23,
+        native_cpp="off",
+        out_dir=tmp_path / "out_non_rigid",
+    )
+    assert rc_nr == 1
+    assert payload_nr["cases"][0]["status"] == "BLOCKED_FAIL_CLOSED"
+    assert payload_nr["cases"][0]["error_reason"] == "REAL_BUNDLE_LOAD_ERROR"
 
 
 def test_cli_synthetic_end_to_end_zero_phi(tmp_path: Path) -> None:
