@@ -1660,46 +1660,92 @@ def _build(vertices, faces, footprint, sleeves, thickness_mm, offset_mm, spacing
             raise GuideBodyError(f"lỗ khoan {i} bị giải phẫu chặn (đo liên tục trên mesh răng): khoảng cách tối thiểu "
                                  f"từ trục tới mesh trong đoạn sleeve {rm:.4f} mm < bán kính lỗ {bore_r[i]:.4f} mm")
     # hợp ống rồi trừ lỗ khoan (+ cửa sổ nếu truyền csg_windows)
-    def apply_housings(fld: np.ndarray, *, csg_windows: Optional[Sequence[Any]] = None) -> bool:
+    def apply_housings(
+        fld: np.ndarray,
+        *,
+        csg_windows: Optional[Sequence[Any]] = None,
+        local_housing_cap: bool = False,
+    ) -> bool:
         nonlocal native_vox, csg_backend_used, guide_vox_native_used
+        if local_housing_cap:
+            for sl, ft, _ in tubes:
+                np.minimum(fld[sl], ft, out=fld[sl])
         if native_vox is not None and all_uninflated and csg_full_specs:
-            try:
-                if not fld.flags.c_contiguous or not fld.flags.aligned or fld.dtype != np.float32:
-                    fld_c = np.ascontiguousarray(fld, dtype=np.float32)
-                    native_vox.eval_sleeve_csg(
-                        fld_c,
-                        (float(lo[0]), float(lo[1]), float(lo[2])),
-                        (float(s), float(s), float(s)),
-                        csg_full_specs,
-                        windows=csg_windows,
-                        n_threads=0,
-                        inplace=True,
+            if local_housing_cap and csg_windows is None:
+                # Match Python's narrow-band housing cap (ft <= 2*s inside each sleeve bbox)
+                # before _smooth_opening clips at +/-3*s, while keeping native bore/seat carving.
+                f_min = float(np.min(fld))
+                max_depth = max(
+                    max(
+                        0.5 * float(sp.sleeve.outer_diameter_mm),
+                        0.5 * float(sp.sleeve.lip.diameter_mm) if sp.sleeve.lip is not None else 0.0,
+                        float(sp.sleeve.total_height_mm),
                     )
-                    fld[...] = fld_c
-                else:
-                    native_vox.eval_sleeve_csg(
-                        fld,
-                        (float(lo[0]), float(lo[1]), float(lo[2])),
-                        (float(s), float(s), float(s)),
-                        csg_full_specs,
-                        windows=csg_windows,
-                        n_threads=0,
-                        inplace=True,
-                    )
-                csg_backend_used = "native_cpp"
-                guide_vox_native_used = True
-                return csg_windows is not None
-            except native_vox.GuideVoxUnavailableError:
-                native_vox = None
-            except (ValueError, RuntimeError) as exc:
-                raise GuideBodyError(f"eval_sleeve_csg thất bại: {exc}") from exc
-        for sl, ft, _ in tubes:
-            np.minimum(fld[sl], ft, out=fld[sl])
+                    for sp in sleeves
+                )
+                base_lo = min(f_min, -max_depth)
+                cand_lo = base_lo - max(1.0, abs(base_lo) * 1e-3)
+                if math.isfinite(cand_lo) and abs(cand_lo) < float(np.finfo(np.float32).max) * 0.5:
+                    lo_val = np.float32(cand_lo)
+                    if math.isfinite(float(lo_val)) and float(lo_val) < base_lo:
+                        try:
+                            hard_buf = np.full(fld.shape, lo_val, dtype=np.float32)
+                            native_vox.eval_sleeve_csg(
+                                hard_buf,
+                                (float(lo[0]), float(lo[1]), float(lo[2])),
+                                (float(s), float(s), float(s)),
+                                csg_full_specs,
+                                windows=None,
+                                n_threads=0,
+                                inplace=True,
+                            )
+                            np.maximum(fld, hard_buf, out=fld)
+                            csg_backend_used = "native_cpp"
+                            guide_vox_native_used = True
+                            return False
+                        except native_vox.GuideVoxUnavailableError:
+                            native_vox = None
+                        except (ValueError, RuntimeError) as exc:
+                            raise GuideBodyError(f"eval_sleeve_csg thất bại: {exc}") from exc
+            elif not local_housing_cap:
+                try:
+                    if not fld.flags.c_contiguous or not fld.flags.aligned or fld.dtype != np.float32:
+                        fld_c = np.ascontiguousarray(fld, dtype=np.float32)
+                        native_vox.eval_sleeve_csg(
+                            fld_c,
+                            (float(lo[0]), float(lo[1]), float(lo[2])),
+                            (float(s), float(s), float(s)),
+                            csg_full_specs,
+                            windows=csg_windows,
+                            n_threads=0,
+                            inplace=True,
+                        )
+                        fld[...] = fld_c
+                    else:
+                        native_vox.eval_sleeve_csg(
+                            fld,
+                            (float(lo[0]), float(lo[1]), float(lo[2])),
+                            (float(s), float(s), float(s)),
+                            csg_full_specs,
+                            windows=csg_windows,
+                            n_threads=0,
+                            inplace=True,
+                        )
+                    csg_backend_used = "native_cpp"
+                    guide_vox_native_used = True
+                    return csg_windows is not None
+                except native_vox.GuideVoxUnavailableError:
+                    native_vox = None
+                except (ValueError, RuntimeError) as exc:
+                    raise GuideBodyError(f"eval_sleeve_csg thất bại: {exc}") from exc
+        if not local_housing_cap:
+            for sl, ft, _ in tubes:
+                np.minimum(fld[sl], ft, out=fld[sl])
         carve_bores_and_seats(fld, with_seats=True)
         csg_backend_used = "python" if all_uninflated else "python_inflated"
         return False
 
-    apply_housings(Fld)
+    apply_housings(Fld, local_housing_cap=(opening_radius_mm is not None))
     tm["tubes_bores"] = time.perf_counter() - t0
     # --- cửa sổ: hộp có hướng trừ ở trường (BSR bước 2), chỉ tính trên hộp con bao cửa sổ + 3 ô (ngoài đó -sd < -3s
     # nên max(F, -sd) không đổi dấu tại bất kỳ cạnh lưới nào cắt mức 0)

@@ -338,7 +338,9 @@ def test_native_vs_python_multi_sleeve_lip_seat_window_parity(
 
     vol_py = float(py_res.checks["signed_volume_mm3"])
     vol_nat = float(nat_res.checks["signed_volume_mm3"])
-    assert abs(vol_nat - vol_py) / vol_py < 5e-3
+    assert nat_res.vertices.shape == py_res.vertices.shape
+    assert nat_res.faces.shape == py_res.faces.shape
+    assert abs(vol_nat - vol_py) / vol_py < 1e-5
     assert abs(nat_res.checks["min_gap_mm"] - py_res.checks["min_gap_mm"]) < 0.05
     assert abs(nat_res.checks["min_thickness_mm"] - py_res.checks["min_thickness_mm"]) < 0.05
     for r_n, r_p in zip(nat_res.checks["bore_rho_exact_min_mm"], py_res.checks["bore_rho_exact_min_mm"]):
@@ -346,6 +348,26 @@ def test_native_vs_python_multi_sleeve_lip_seat_window_parity(
     for s_n, s_p in zip(nat_res.checks["seats"], py_res.checks["seats"]):
         assert abs(s_n["seat_radius_min_mm"] - s_p["seat_radius_min_mm"]) < 0.05
     assert nat_res.checks["windows"][0]["min_signed_distance_mm"] >= -nat_res.checks["tolerance_mm"]
+
+    # Strict symmetric nearest-vertex and surface-to-surface parity regression gate
+    # (guards against missing local housing cap before _smooth_opening, which caused 0.1533 mm drift).
+    from scipy.spatial import cKDTree
+    from ivn.mesh_offset import unsigned_distance_to_mesh
+
+    sym_nn_max = float(
+        max(
+            cKDTree(py_res.vertices).query(nat_res.vertices)[0].max(),
+            cKDTree(nat_res.vertices).query(py_res.vertices)[0].max(),
+        )
+    )
+    sym_surf_max = float(
+        max(
+            unsigned_distance_to_mesh(py_res.vertices, py_res.faces, nat_res.vertices).max(),
+            unsigned_distance_to_mesh(nat_res.vertices, nat_res.faces, py_res.vertices).max(),
+        )
+    )
+    assert sym_nn_max < 1e-4, f"use_opening={use_opening}: sym_nn_max={sym_nn_max:.6e} mm"
+    assert sym_surf_max < 1e-4, f"use_opening={use_opening}: sym_surf_max={sym_surf_max:.6e} mm"
 
 
 def test_native_iso_with_inflated_unflanged_seat_matches_python(
