@@ -153,6 +153,53 @@ def _sanitize_status(text: str) -> str:
     return _sanitize_ui_status_text(text)
 
 
+def _is_ios_registration_error(message: Any) -> bool:
+    low = str(message or "").lower()
+    return (
+        "không có đỉnh ios quanh" in low
+        or "chưa có model ios đã ghép cbct" in low
+        or "cần kiểm tra lại lưới và phép ghép ios" in low
+        or "ghép ios–cbct ở bước 4" in low
+    )
+
+
+def _format_step7_blocked_status(exc: Any) -> str:
+    raw = str(exc or "").strip()
+    if raw.startswith("BLOCKED · Cần ghép IOS–CBCT ở Bước 4"):
+        return _sanitize_status(raw)
+    if _is_ios_registration_error(raw):
+        detail = raw
+        if detail.startswith("BLOCKED"):
+            for sep in (":", "·", "—", "-"):
+                idx = detail.find(sep)
+                if 7 <= idx <= 10:
+                    detail = detail[idx + 1:].strip()
+                    break
+        return _sanitize_status(f"BLOCKED · Cần ghép IOS–CBCT ở Bước 4 ({detail})")
+    if raw.startswith("BLOCKED"):
+        return _sanitize_status(raw)
+    return _sanitize_status(f"BLOCKED · {raw}")
+
+
+def _enforce_input_row_height(
+    widget: Any,
+    qt_mod: Any,
+    min_px: int = 26,
+    *,
+    expand_horiz: bool = False,
+) -> None:
+    if widget is None:
+        return
+    if callable(getattr(widget, "setMinimumHeight", None)):
+        widget.setMinimumHeight(int(min_px))
+    sp = getattr(qt_mod, "QSizePolicy", None)
+    if sp is not None and callable(getattr(widget, "setSizePolicy", None)):
+        horiz = getattr(sp, "Expanding" if expand_horiz else "Ignored", None)
+        vert = getattr(sp, "Minimum", getattr(sp, "Fixed", None))
+        if horiz is not None and vert is not None:
+            widget.setSizePolicy(horiz, vert)
+
+
 @dataclass(frozen=True, eq=False, repr=False)
 class _Identity:
     """Keep the input alive for the key's lifetime without comparing NumPy arrays."""
@@ -276,6 +323,7 @@ class GuideExportPanel:
         self._shrinkage_qc_preset_path = None
         self.step = register_guide_export_step(session)
         self.widget = qt.QGroupBox("Máng hướng dẫn")
+        _enforce_input_row_height(self.widget, qt, min_px=0, expand_horiz=False)
         layout = qt.QVBoxLayout(self.widget)
         banner = qt.QLabel(STATUS_TEXT)
         banner.setWordWrap(True)
@@ -298,6 +346,7 @@ class GuideExportPanel:
             combo.addEnabled = False
             combo.removeEnabled = False
             combo.setMRMLScene(slicer.mrmlScene)
+            _enforce_input_row_height(combo, qt, min_px=26)
             rows.addRow(label, combo)
             return combo
 
@@ -352,12 +401,14 @@ class GuideExportPanel:
             field = qt.QLineEdit()
             if hasattr(field, "setPlaceholderText") and callable(field.setPlaceholderText):
                 field.setPlaceholderText(field_placeholders[key])
+            _enforce_input_row_height(field, qt, min_px=26, expand_horiz=True)
             form.addRow(label, field)
             self.fields[key] = (field, label)
         # Splint CUndercutsRemovedModel, R-H §1.4: avoid ray self-hits.
         self.fields["eps"][0].setText("0.001")
         self.opening_side = qt.QComboBox()
         self.opening_side.addItems(["Chọn phía mở hốc", "Về phía miệng (coronal)", "Về phía chóp (apical)"])
+        _enforce_input_row_height(self.opening_side, qt, min_px=26)
         form.addRow("Phía mở hốc", self.opening_side)
 
         self.insertion_box = ctk.ctkCollapsibleButton()
@@ -368,6 +419,7 @@ class GuideExportPanel:
             directions.setRowWrapPolicy(qt.QFormLayout.WrapAllRows)
         self.insertion_mode = qt.QComboBox()
         self.insertion_mode.addItems(["Tự động theo trục implant", "Theo đường tham chiếu", "Tùy chỉnh vector LPS"])
+        _enforce_input_row_height(self.insertion_mode, qt, min_px=26)
         directions.addRow("Hướng từ miệng vào mô", self.insertion_mode)
         self.direction = picker("Đường tham chiếu", "vtkMRMLMarkupsLineNode", directions)
         self.direction_spins = (qt.QDoubleSpinBox(), qt.QDoubleSpinBox(), qt.QDoubleSpinBox())
@@ -377,9 +429,12 @@ class GuideExportPanel:
             spin.setRange(-_COMPONENT_BOUND, _COMPONENT_BOUND)
             spin.setToolTip("Nhập thành phần từ −1000 đến 1000, không gồm hai đầu. Có thể thu nhỏ cả vector.")
             spin.setSingleStep(.01)
+            _enforce_input_row_height(spin, qt, min_px=26, expand_horiz=True)
             spin.connect("valueChanged(double)", self._input_changed)
             directions.addRow(spin)
         self.insertion_button = qt.QPushButton("Kiểm hướng lắp && vùng lẹm")
+        if callable(getattr(self.insertion_button, "setMinimumHeight", None)):
+            self.insertion_button.setMinimumHeight(26)
         self.insertion_button.clicked.connect(self._check_insertion)
         directions.addRow(self.insertion_button)
         self.insertion_status = qt.QLabel()
@@ -391,6 +446,8 @@ class GuideExportPanel:
         self.undercut_heatmap_check.connect("toggled(bool)", self._sync_undercut_heatmap)
         directions.addRow(self.undercut_heatmap_check)
         self.sleeve_check_button = qt.QPushButton("Kiểm tra sleeve offset && khe hở ống dẫn")
+        if callable(getattr(self.sleeve_check_button, "setMinimumHeight", None)):
+            self.sleeve_check_button.setMinimumHeight(26)
         self.sleeve_check_button.clicked.connect(self._on_check_sleeve_offset)
         directions.addRow(self.sleeve_check_button)
         self.sleeve_check_status = qt.QLabel()
@@ -419,6 +476,7 @@ class GuideExportPanel:
         drill_layout.addWidget(warning)
         self.drill_kit = qt.QComboBox()
         self.drill_kit.addItems(["Mô phỏng V2-03 (sim-K)", "Chưa chọn kit"])
+        _enforce_input_row_height(self.drill_kit, qt, min_px=26)
         drill_layout.addWidget(self.drill_kit)
         self.drill_kit.connect("currentIndexChanged(int)", self._refresh_drill)
         self.drill_box.toggled.connect(self._refresh_drill)
@@ -443,6 +501,7 @@ class GuideExportPanel:
         for side, spin in zip(("má", "lưỡi"), self.margins):
             spin.setSuffix(" mm")
             spin.setSingleStep(.1)
+            _enforce_input_row_height(spin, qt, min_px=26, expand_horiz=True)
             details.addRow(f"Mở rộng phía {side}", spin)
             spin.connect("valueChanged(double)", self._input_changed)
         self.gingival_button = qt.QPushButton("Gợi ý đường nướu")
@@ -455,13 +514,21 @@ class GuideExportPanel:
             toggle.connect("toggled(bool)", self._input_changed)
 
         self.export_button = qt.QPushButton(EXPORT_BUTTON_TEXT)
+        if callable(getattr(self.export_button, "setToolTip", None)):
+            self.export_button.setToolTip(EXPORT_BUTTON_TEXT)
         self.export_button.clicked.connect(self._on_export)
         self.preview_button = qt.QPushButton("Xem trước nhanh (nháp)")
+        if callable(getattr(self.preview_button, "setToolTip", None)):
+            self.preview_button.setToolTip("Xem trước nhanh máng phẫu thuật (bản nháp, không dùng in STL)")
         self.preview_button.clicked.connect(self._on_preview)
-        buttons = qt.QHBoxLayout()
-        for button in (self.export_button, self.preview_button):
-            button.setSizePolicy(qt.QSizePolicy.Ignored, qt.QSizePolicy.Fixed)
-            buttons.addWidget(button, 1)
+        buttons = qt.QVBoxLayout()
+        if callable(getattr(buttons, "setSpacing", None)):
+            buttons.setSpacing(4)
+        for button in (self.preview_button, self.export_button):
+            if callable(getattr(button, "setMinimumHeight", None)):
+                button.setMinimumHeight(28)
+            button.setSizePolicy(qt.QSizePolicy.Expanding, qt.QSizePolicy.Fixed)
+            buttons.addWidget(button)
         layout.addLayout(buttons)
         self._preview_timer = qt.QTimer(self.widget)
         self._preview_timer.setInterval(75)
@@ -745,10 +812,10 @@ class GuideExportPanel:
             if hasattr(self, "sleeve_check_status"):
                 self.sleeve_check_status.setText(format_sleeve_diagnostic(diag))
             return diag
-        except (DecisionError, GuideError, MeshError, frames.FrameError, ValueError, RuntimeError, TypeError) as exc:
+        except (DecisionError, GuideError, MeshError, WorkflowGateError, frames.FrameError, ValueError, RuntimeError, TypeError) as exc:
             self.last_sleeve_check = None
             if hasattr(self, "sleeve_check_status"):
-                self.sleeve_check_status.setText(_sanitize_status(f"BLOCKED · {exc}"))
+                self.sleeve_check_status.setText(_format_step7_blocked_status(exc))
             return None
 
     def _clear_insertion_busy_status(self) -> None:
@@ -776,7 +843,7 @@ class GuideExportPanel:
             # The fitted occlusal normal is available in prepare_pose only.
             # Do not rebuild the teeth surface on each spin-box change.
             self._direction_override()
-        except (DecisionError, GuideError, frames.FrameError, ValueError, RuntimeError, TypeError) as exc:
+        except (DecisionError, GuideError, WorkflowGateError, frames.FrameError, ValueError, RuntimeError, TypeError) as exc:
             self._insertion_error = _sanitize_status(str(exc)) or "Hướng lắp không hợp lệ."
         context = getattr(self, "_context", None)
         missing_ios = context is not None and len(context) > 3 and context[3] is None
@@ -799,7 +866,7 @@ class GuideExportPanel:
                 )
             else:
                 self.sleeve_check_status.setText(
-                    "Chưa kiểm tra trực tiếp sleeve offset_mm & khe hở ống dẫn (ESTIMATED)."
+                    "Chưa kiểm tra trực tiếp độ lệch sleeve và khe hở ống dẫn (ESTIMATED)."
                 )
 
     @staticmethod
@@ -842,7 +909,7 @@ class GuideExportPanel:
         safe_reason = _sanitize_status(str(reason))
         self._insertion_error = safe_reason
         self._reset()
-        self.insertion_status.setText(f"BLOCKED · {safe_reason}")
+        self.insertion_status.setText(_format_step7_blocked_status(safe_reason))
 
     def _finish_insertion(self):
         job = self._insertion_job
@@ -2386,7 +2453,7 @@ class GuideExportPanel:
                     elif not has_pose:
                         s_tip = "Cần vị trí implant ở Bước 7 hoặc trục thủ công để kiểm tra sleeve offset."
                     else:
-                        s_tip = "Đo trực tiếp sleeve offset_mm và khe hở ống dẫn trên IOS đã ghép (chẩn đoán NHÁP)."
+                        s_tip = "Đo trực tiếp độ lệch sleeve và khe hở ống dẫn trên IOS đã ghép (chẩn đoán NHÁP)."
                     self.sleeve_check_button.setToolTip(s_tip)
             if hasattr(self, "undercut_heatmap_check"):
                 self.undercut_heatmap_check.setEnabled(allowed)
@@ -2517,7 +2584,12 @@ class GuideExportPanel:
             raise
         except (DecisionError, GuideError, ValueError, OSError, RuntimeError) as exc:
             self._clear_preview()
-            self.status.setText(_sanitize_status(f"{PREVIEW_LABEL}\nKhông dựng được máng: {exc}"))
+            msg = (
+                _format_step7_blocked_status(exc)
+                if _is_ios_registration_error(exc)
+                else _sanitize_status(f"Không dựng được máng: {exc}")
+            )
+            self.status.setText(f"{PREVIEW_LABEL}\n{msg}")
 
     def _finish_preview(self) -> None:
         if self._preview_future is None or not self._preview_future.done():
@@ -2579,7 +2651,12 @@ class GuideExportPanel:
             from .chairside_panel import _sanitize_ui_status_text
 
             self._clear_preview()
-            self.status.setText(_sanitize_ui_status_text(f"{PREVIEW_LABEL}\nKhông dựng được máng: {exc}"))
+            msg = (
+                _format_step7_blocked_status(exc)
+                if _is_ios_registration_error(exc)
+                else _sanitize_ui_status_text(f"Không dựng được máng: {exc}")
+            )
+            self.status.setText(f"{PREVIEW_LABEL}\n{msg}")
         finally:
             self.refresh()
             if getattr(self, "on_change", None):

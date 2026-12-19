@@ -736,12 +736,22 @@ class ChairsidePanel:
         if scroll is None:
             return
         try:
+            content_fn = getattr(scroll, "widget", None)
+            content = content_fn() if callable(content_fn) else None
+            layout_fn = getattr(content, "layout", None) if content is not None else None
+            content_layout = layout_fn() if callable(layout_fn) else None
+            activate_fn = getattr(content_layout, "activate", None) if content_layout is not None else None
+            if callable(activate_fn):
+                activate_fn()
             bar_fn = getattr(scroll, "verticalScrollBar", None)
             bar = bar_fn() if callable(bar_fn) else None
             set_val = getattr(bar, "setValue", None) if bar is not None else None
             if callable(set_val):
                 set_val(0)
-        except (RuntimeError, ValueError) as exc:
+            set_pos = getattr(bar, "setSliderPosition", None) if bar is not None else None
+            if callable(set_pos):
+                set_pos(0)
+        except (RuntimeError, ValueError, AttributeError) as exc:
             _LOGGER.debug("ChairsidePanel.reset_scroll skipped (%s)", type(exc).__name__)
 
     def _toggle(self, checked):
@@ -1518,19 +1528,28 @@ class ChairsidePanel:
         s, shell = self.session, self.shell
         step = s.current_step
         readonly = s.layers.mode != "clinician"
-        context = (id(s.gate), s.workflow_mode, s.layers.mode)
+        bundle = getattr(s, "demo_bundle", None)
+        context = (id(s.gate), id(bundle), s.workflow_mode, s.layers.mode)
+        need_reset_scroll = False
         if context != self._context:
             self.cancel()
             self.technical_step(step)
             self._context = context
+            need_reset_scroll = True
         if step not in PAGE_STEPS[self.page - 1] and step != self.tool:
             self.technical_step(step)
+            need_reset_scroll = True
         if self.tool is not None and self.page in (3, 4) and (
                 s.gate.is_intake_blocked is not False or not s.step_available(self.tool)):
             self.technical_step(step)
+            need_reset_scroll = True
         expanded = self.advanced.checked
         inline = self.tool is not None and not expanded
         compact = not inline and not expanded
+        view_mode = (expanded, inline, self.page, self.tool, step)
+        if view_mode != getattr(self, "_last_view_mode", None):
+            self._last_view_mode = view_mode
+            need_reset_scroll = True
         self.case.setText("Tư vấn · chỉ đọc" if readonly else case_line(s))
         self.body.setVisible(compact and not readonly)
         self.body.setEnabled(not readonly and not shell._loading)
@@ -1567,6 +1586,8 @@ class ChairsidePanel:
         for widget in (edit.catalog_title, edit.catalog_combo):
             widget.setVisible(not sizing or edit.catalog_combo.count > 1)
         if not compact or readonly:
+            if need_reset_scroll:
+                self.reset_scroll()
             return
         self.summary.setText(self._summary())
         if sizing:
@@ -1650,3 +1671,5 @@ class ChairsidePanel:
                 title = "Xem lại máng trước khi xuất"
         self.primary.setText(title)
         self.primary.setAccessibleName(title)
+        if need_reset_scroll:
+            self.reset_scroll()

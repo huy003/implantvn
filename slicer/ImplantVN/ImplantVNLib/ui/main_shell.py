@@ -378,7 +378,7 @@ QLabel#ivnHint { font-size: 11px; }
 QLabel#ivnStepTitle { font-weight: bold; }
 QLabel#ivnMissing { background-color: #fef3c7; color: #78350f; padding: 3px; border-radius: 3px; }
 QPushButton { min-height: 24px; padding: 2px 6px; }
-QPushButton#ivnStep { text-align: left; min-height: 22px; padding: 2px 8px; }
+QPushButton#ivnStep { text-align: left; min-height: 22px; font-size: 11px; padding: 2px 6px; }
 QPushButton#ivnStep:checked { background-color: #1d4ed8; color: #ffffff; font-weight: bold; }
 """
 
@@ -406,9 +406,99 @@ _CATALOG_PATH_WITH_FILE_RE = re.compile(
     re.IGNORECASE,
 )
 
+_CLINICAL_THRESHOLD_LABELS_VI: Tuple[Tuple[str, str], ...] = (
+    ("registration.max_heldout_tre_mm", "sai số đích kiểm tra đăng ký tối đa (mm)"),
+    ("registration.max_surface_rms_mm", "sai số bề mặt đăng ký tối đa (mm)"),
+    ("registration.min_icp_fitness", "độ khớp bề mặt đăng ký tối thiểu"),
+    ("registration.max_landmark_drift_mm", "độ lệch mốc đăng ký tối đa (mm)"),
+    ("registration.min_landmark_pairs", "số cặp mốc đăng ký tối thiểu"),
+    ("registration.min_landmark_spread_ratio", "độ phân bố mốc đăng ký tối thiểu"),
+    ("registration.max_scale_deviation", "độ lệch tỷ lệ đăng ký tối đa"),
+    ("registration.min_reference_teeth", "số răng tham chiếu tối thiểu"),
+    ("stability.max_dispersion_translation_mm", "độ phân tán tịnh tiến tối đa (mm)"),
+    ("stability.max_dispersion_rotation_deg", "độ phân tán góc xoay tối đa (độ)"),
+    ("canal.radius_mm", "bán kính ống thần kinh (mm)"),
+    ("sinus.air_threshold", "ngưỡng khí xoang hàm"),
+    ("sinus.bone_threshold", "ngưỡng xương sàn xoang"),
+    ("sinus.error_budget_mm", "ngân sách sai số đo xoang (mm)"),
+    ("measurement.error_budget_mm", "ngân sách sai số đo xương (mm)"),
+    ("measurement.min_wall_mm", "bề dày thành xương tối thiểu (mm)"),
+    ("prosthetic.cement_spacer_mm", "khoảng hở xi măng mão sứ (mm)"),
+    ("prosthetic.screw_channel_diameter_mm", "đường kính lỗ vít mão (mm)"),
+    ("crown_tibase.min_thickness_mm", "độ dày tối thiểu mão trên Ti-base (mm)"),
+    ("safety.min_implant_nerve_distance_mm", "khoảng cách an toàn implant – ống thần kinh (mm)"),
+    ("safety.min_implant_implant_distance_mm", "khoảng cách tối thiểu giữa hai implant (mm)"),
+    ("safety.max_implant_axis_angle_deg", "góc nghiêng trục implant tối đa (độ)"),
+    ("safety.min_adjacent_tooth_distance_mm", "khoảng cách an toàn implant – răng kế cận (mm)"),
+    ("safety.drill_tip_length_mm", "chiều dài đầu mũi khoan (mm)"),
+    ("layers.safety_margin_mm", "biên an toàn hiển thị (mm)"),
+    ("decision.min_bone_wall_effective_mm", "bề dày thành xương hiệu dụng tối thiểu (mm)"),
+    ("decision.bone_containment_ratio_min", "tỷ lệ ôm xương tối thiểu"),
+    ("plan_tolerance.position_mm", "dung sai vị trí kế hoạch (mm)"),
+    ("plan_tolerance.angle_deg", "dung sai góc kế hoạch (độ)"),
+)
+
+_THRESHOLD_KEY_PATTERNS: Tuple[Tuple[re.Pattern[str], str], ...] = tuple(
+    (
+        re.compile(rf"(?:\bT\d{{2}}\s+)?{re.escape(key)}(?:\s*\([^)]*\))?", re.IGNORECASE),
+        label_vi,
+    )
+    for key, label_vi in _CLINICAL_THRESHOLD_LABELS_VI
+)
+
+_AUDIT_STATE_BADGE_SHORT_VI: Dict[str, str] = {
+    "Bị khóa": "Khóa",
+    "Bản nháp AI": "AI",
+    "AI tạo": "AI",
+    "Đang rà soát": "Rà soát",
+    "Bác sĩ đã sửa": "Đã sửa",
+    "Đã chỉnh": "Đã sửa",
+    "Đã duyệt": "Duyệt",
+    "Từ chối": "Từ chối",
+    "Bị từ chối": "Từ chối",
+    "Cần rà soát lại": "Xem lại",
+    "Lỗi thời": "Xem lại",
+}
+
+_AUDIT_LOG_STATE_VI: Dict[str, str] = {
+    "": "Khởi tạo",
+    "None": "Khởi tạo",
+    "draft_ai": "Bản nháp AI",
+    "in_review": "Đang rà soát",
+    "clinician_edited": "Bác sĩ đã chỉnh",
+    "approved": "Đã duyệt",
+    "rejected": "Đã từ chối",
+    "superseded": "Cần rà soát lại",
+}
+
+_AUDIT_ARTIFACT_VI: Dict[str, str] = {
+    "cbct": "Dữ liệu CBCT",
+    "ios": "Dữ liệu IOS",
+    "segmentation": "Phân đoạn giải phẫu",
+    "fdi": "Vị trí răng FDI",
+    "canal": "Ống thần kinh",
+    "sinus": "Xoang hàm",
+    "registration": "Ghép IOS–CBCT",
+    "bone_measure": "Đo xương",
+    "prosthetic": "Phục hình / mão ảo",
+    "implant_candidates": "Ứng viên implant",
+    "guide": "Máng hướng dẫn",
+    "decision": "Quyết định lâm sàng",
+    "report": "Báo cáo tổng hợp",
+}
+
+_AUDIT_NOTE_VI: Dict[str, str] = {
+    "create": "tạo mới",
+    "begin_review": "bắt đầu rà soát",
+    "clinician_edit": "bác sĩ chỉnh sửa",
+    "approve": "phê duyệt",
+    "reject": "từ chối",
+    "supersede": "cần rà soát lại",
+}
+
 
 def _sanitize_catalog_path_note(text: str) -> str:
-    """Replace raw local catalog paths with Vietnamese copy without duplicating ``file``."""
+    """Replace raw local config paths & dotted threshold keys with clean Vietnamese copy."""
     out = text.replace(
         "Thiếu catalog implant tại máy: config/catalogs/real_catalog.local.json",
         "Thiếu catalog implant thật tại máy (cần nạp file cấu hình catalog hãng)",
@@ -421,11 +511,40 @@ def _sanitize_catalog_path_note(text: str) -> str:
         "config/catalogs/real_catalog.local.json",
         "file cấu hình catalog hãng tại máy",
     )
+    out = out.replace(
+        "File giá trị đã duyệt: Chưa có file giá trị đã duyệt: real_case_unlock.local.json",
+        "Chưa có bộ ngưỡng lâm sàng được bác sĩ duyệt",
+    )
+    out = out.replace(
+        "Chưa có file giá trị đã duyệt: real_case_unlock.local.json",
+        "Chưa có bộ ngưỡng lâm sàng được bác sĩ duyệt",
+    )
+    out = out.replace(
+        "File giá trị đã duyệt: Chưa có file giá trị đã duyệt:",
+        "Chưa có bộ ngưỡng lâm sàng được bác sĩ duyệt:",
+    )
+    for raw_path, clean_vi in (
+        ("config/catalogs/catalog_registry.local.json", "danh bạ catalog hãng tại máy"),
+        ("config\\catalogs\\catalog_registry.local.json", "danh bạ catalog hãng tại máy"),
+        ("catalog_registry.local.json", "danh bạ catalog hãng tại máy"),
+        ("config/catalogs/real_catalog.local.json", "file cấu hình catalog hãng tại máy"),
+        ("config\\catalogs\\real_catalog.local.json", "file cấu hình catalog hãng tại máy"),
+        ("config/real_case_unlock.local.json", "bộ ngưỡng lâm sàng đã duyệt tại máy"),
+        ("config\\real_case_unlock.local.json", "bộ ngưỡng lâm sàng đã duyệt tại máy"),
+        ("real_case_unlock.local.json", "bộ ngưỡng lâm sàng đã duyệt tại máy"),
+        ("config/real_price_list.local.json", "bảng giá tại máy"),
+        ("config\\real_price_list.local.json", "bảng giá tại máy"),
+        ("real_price_list.local.json", "bảng giá tại máy"),
+        ("real_catalog.local.json", "cấu hình catalog hãng tại máy"),
+    ):
+        out = out.replace(raw_path, clean_vi)
+    for pat, label_vi in _THRESHOLD_KEY_PATTERNS:
+        out = pat.sub(label_vi, out)
     return out
 
 
 def _format_clinician_missing_note(step_idx: int, note: str) -> str:
-    """Sanitize raw catalog paths and deduplicate nested ``Bước X đang khóa`` prefixes."""
+    """Sanitize raw config paths/keys, deduplicate nested prefixes, and bullet multi-item lists."""
     text = str(note or "").strip()
     if not text:
         return ""
@@ -435,7 +554,58 @@ def _format_clinician_missing_note(step_idx: int, note: str) -> str:
         rest = text[len(dup_prefix):].strip()
         if rest.startswith(f"Bước {step_idx}"):
             text = rest
+    if "; " in text:
+        marker = "còn thiếu: "
+        if marker in text:
+            head, tail = text.split(marker, 1)
+            items = [item.strip() for item in tail.split(";") if item.strip()]
+            if len(items) >= 2:
+                text = f"{head}{marker}\n• " + "\n• ".join(items)
+        else:
+            items = [item.strip() for item in text.split(";") if item.strip()]
+            if len(items) >= 2:
+                text = "\n• " + "\n• ".join(items)
     return "Thiếu để dùng đầy đủ: " + text
+
+
+def _format_audit_step_button_text(status: Any, available: bool) -> Tuple[str, str]:
+    """Return compact button text + full tooltip for Audit-mode step buttons."""
+    lock_prefix = "🔓" if available else "🔒"
+    raw_title = str(getattr(status, "title_vi", "") or "").strip()
+    short_title = raw_title if len(raw_title) <= 24 else raw_title[:23].rstrip() + "…"
+    state_label = str(getattr(status, "state_label_vi", "") or "").strip()
+    short_badge = _AUDIT_STATE_BADGE_SHORT_VI.get(state_label, state_label)
+    if not available and short_badge not in ("Khóa", "Từ chối"):
+        short_badge = "Khóa"
+    provenance = str(getattr(status, "provenance_badge", "") or "").strip()
+    btn_text = _mn(f"{lock_prefix} {status.index}. {short_title} [{short_badge}]")
+    tooltip = f"{status.index}. {raw_title} — [{state_label}] {provenance}".strip()
+    return btn_text, tooltip
+
+
+def _format_audit_log_entry_vi(ev: Any) -> str:
+    """Format a ReviewGraph log event as readable clinician Vietnamese."""
+    if not isinstance(ev, dict):
+        return str(ev or "")
+    ts = str(ev.get("t", "") or "")
+    art_raw = str(ev.get("artifact", "") or "")
+    art_vi = _AUDIT_ARTIFACT_VI.get(art_raw, art_raw)
+    src_raw = "" if ev.get("from") is None else str(ev.get("from"))
+    dst_raw = "" if ev.get("to") is None else str(ev.get("to"))
+    src_vi = _AUDIT_LOG_STATE_VI.get(src_raw, src_raw)
+    dst_vi = _AUDIT_LOG_STATE_VI.get(dst_raw, dst_raw)
+    actor_raw = str(ev.get("by", "") or "")
+    actor_vi = "Hệ thống" if actor_raw == "system" else (
+        _sanitize_ui_status_text(_sanitize_catalog_path_note(actor_raw)) if actor_raw else "Chưa rõ"
+    )
+    note_raw = str(ev.get("note", "") or "")
+    note_vi = _AUDIT_NOTE_VI.get(note_raw, note_raw)
+    if note_vi and note_raw not in _AUDIT_NOTE_VI:
+        note_vi = _sanitize_ui_status_text(_sanitize_catalog_path_note(note_vi))
+    parts = [p for p in (ts, art_vi, f"{src_vi} → {dst_vi}", f"Người thực hiện: {actor_vi}") if p]
+    if note_vi:
+        parts.append(note_vi)
+    return " | ".join(parts)
 
 
 def _visible_fit_meshes(scene: Any) -> List[Any]:
@@ -544,6 +714,8 @@ class ImplantVNShellView:
         self._clinician_input: Any = None
         self._banner_label: Any = None
         self._status_label: Any = None
+        self._busy_progress: Any = None
+        self._busy_cursor_active: bool = False
         self._next_step_label: Any = None
         self._real_fdi_box: Any = None
         self._real_fdi_label: Any = None
@@ -680,6 +852,17 @@ class ImplantVNShellView:
         self._status_label.setObjectName("ivnStatus")
         self._status_label.setAlignment(qt.Qt.AlignTop | qt.Qt.AlignLeft)
         advanced.addWidget(self._status_label)
+        self._busy_progress = None
+        if hasattr(qt, "QProgressBar"):
+            busy_bar = qt.QProgressBar()
+            busy_bar.setObjectName("ivnBusyProgress")
+            busy_bar.setRange(0, 0)
+            busy_bar.setTextVisible(False)
+            if hasattr(busy_bar, "setMaximumHeight") and callable(busy_bar.setMaximumHeight):
+                busy_bar.setMaximumHeight(6)
+            busy_bar.setVisible(False)
+            advanced.addWidget(busy_bar)
+            self._busy_progress = busy_bar
 
         # 3. Hai tab: Quy trình | Kiểm định / Audit
         self._tabs = qt.QTabWidget()
@@ -775,9 +958,11 @@ class ImplantVNShellView:
             on_navigate_step=self.go_step,
             on_refresh_requested=self._refresh_case_qc_dashboard,
             qt_module=qt,
+            max_height=460,
+            compact=True,
         )
         audit_layout.addWidget(self.case_qc_dashboard.widget)
-        audit_layout.addWidget(qt.QLabel("Lịch sử phiên bản & Audit (ivn.review):"))
+        audit_layout.addWidget(qt.QLabel("Lịch sử phiên bản & kiểm định:"))
         self._audit_text = qt.QPlainTextEdit()
         self._audit_text.setReadOnly(True)
         self._audit_text.setMinimumHeight(160)
@@ -938,7 +1123,7 @@ class ImplantVNShellView:
             layout.addWidget(self.prosthetic_panel.widget)
 
         # Rà soát/duyệt: chỉ cho chế độ "Kiểm định chặt" (ẩn trong chế độ Trải nghiệm).
-        rbox = self._collapsible("Rà soát & duyệt bước (Kiểm định chặt)", collapsed=False)
+        rbox = self._collapsible(_mn("Rà soát & duyệt bước (Kiểm định chặt)"), collapsed=False)
         grid = qt.QGridLayout()
         review_btn = qt.QPushButton("Bắt đầu rà soát")
         edit_btn = qt.QPushButton("Đánh dấu đã sửa")
@@ -1869,11 +2054,7 @@ class ImplantVNShellView:
             return
         if self._tabs is not None and self._tabs.currentIndex != 1:
             return  # chỉ dựng nhật ký khi tab Audit đang mở (giảm giật)
-        lines = [
-            f"{ev.get('t', '')} | {ev.get('artifact', '')} | "
-            f"{ev.get('from')} -> {ev.get('to')} | by={ev.get('by')} | {ev.get('note', '')}"
-            for ev in self.session.gate.graph.log
-        ]
+        lines = [_format_audit_log_entry_vi(ev) for ev in self.session.gate.graph.log]
         text = "\n".join(lines)
         if self._text_cache.get(-1) != text:
             self._text_cache[-1] = text
@@ -1965,11 +2146,17 @@ class ImplantVNShellView:
             return False
         if self.chairside is not None and not self.chairside.advanced.checked:
             self.chairside.open_tool(step_idx)
-            return self.session.current_step == step_idx
+            ok = self.session.current_step == step_idx
+            if ok and callable(getattr(self.chairside, "reset_scroll", None)):
+                self.chairside.reset_scroll()
+            return ok
         if self._tabs is not None and hasattr(self._tabs, "setCurrentIndex"):
             self._tabs.setCurrentIndex(0)
         self._on_select_step(step_idx)
-        return self.session.current_step == step_idx
+        ok = self.session.current_step == step_idx
+        if ok and self.chairside is not None and callable(getattr(self.chairside, "reset_scroll", None)):
+            self.chairside.reset_scroll()
+        return ok
 
     def select_demo_case(self, key: str) -> None:
         """Đặt ô chọn ca theo mã ca (``r46``/``r16``) mà không kích hoạt nạp."""
@@ -2103,7 +2290,11 @@ class ImplantVNShellView:
         validate_clinic_identity(bundle)
         self._loading = True
         scene = None
+        loaded = False
+        self._set_busy_indicator(True, "Đang nạp ca phòng khám…")
         try:
+            if self._closing:
+                return
             self._before_case_change(opening_clinic=True)
             scene = self._scene_loader(bundle) if self._scene_loader else None
             self.session.load_real_bundle(bundle, scene)
@@ -2111,7 +2302,7 @@ class ImplantVNShellView:
             self._bind_session_case()
             if scene is not None and self._scene_sync is not None:
                 self._scene_sync(scene)
-                fit_views(scene.volume_node, _visible_fit_meshes(scene))
+            loaded = True
             self._set_status(f"Đã nạp ca phòng khám. {bundle.disclaimer_vi}")
         except Exception:
             # stageBundleScene may already have removed the previous volume.
@@ -2124,16 +2315,84 @@ class ImplantVNShellView:
             self._set_status("Không dựng được cảnh CBCT và IOS. Cần mở lại ca.")
         finally:
             self._loading = False
+            self._set_busy_indicator(False)
         self.refresh()
+        if loaded and scene is not None and getattr(scene, "volume_node", None) is not None and self._scene_sync is not None:
+            self._flush_ui_events()
+            if not self._closing:
+                fit_views(scene.volume_node, _visible_fit_meshes(scene))
+        if loaded and self.chairside is not None:
+            if callable(getattr(self.chairside, "reset_scroll", None)):
+                self.chairside.reset_scroll()
         if self.chairside is not None and self.session.demo_bundle is bundle:
             self.chairside.prepare_masks()
 
+    def _set_busy_indicator(self, active: bool, message: Optional[str] = None) -> None:
+        if active and getattr(self, "_closing", False):
+            return
+        bar = getattr(self, "_busy_progress", None)
+        if bar is not None and callable(getattr(bar, "setVisible", None)):
+            try:
+                bar.setVisible(bool(active))
+            except (RuntimeError, ValueError) as exc:
+                _LOGGER.debug("ImplantVNShellView._set_busy_indicator: setVisible skipped (%s)", type(exc).__name__)
+        if active and message:
+            self._set_status(message)
+        app = getattr(qt, "QApplication", None) if qt is not None else None
+        qt_ns = getattr(qt, "Qt", None) if qt is not None else None
+        if active:
+            wait_cursor = getattr(qt_ns, "WaitCursor", None)
+            set_cursor = getattr(app, "setOverrideCursor", None)
+            if not getattr(self, "_busy_cursor_active", False) and wait_cursor is not None and callable(set_cursor):
+                cursor_arg = wait_cursor
+                qcursor_cls = getattr(qt, "QCursor", None)
+                if callable(qcursor_cls):
+                    try:
+                        cursor_arg = qcursor_cls(wait_cursor)
+                    except (RuntimeError, TypeError, ValueError):
+                        cursor_arg = wait_cursor
+                try:
+                    set_cursor(cursor_arg)
+                    self._busy_cursor_active = True
+                except (RuntimeError, TypeError, ValueError, AttributeError) as exc:
+                    _LOGGER.debug("ImplantVNShellView._set_busy_indicator: setOverrideCursor skipped (%s)", type(exc).__name__)
+            self._flush_ui_events()
+        else:
+            restore_cursor = getattr(app, "restoreOverrideCursor", None)
+            if getattr(self, "_busy_cursor_active", False) and callable(restore_cursor):
+                try:
+                    restore_cursor()
+                except (RuntimeError, TypeError, ValueError, AttributeError) as exc:
+                    _LOGGER.debug("ImplantVNShellView._set_busy_indicator: restoreOverrideCursor skipped (%s)", type(exc).__name__)
+                self._busy_cursor_active = False
+
     def _flush_ui_events(self) -> None:
-        if self._status_label is not None and callable(getattr(self._status_label, "repaint", None)):
-            self._status_label.repaint()
+        status_label = getattr(self, "_status_label", None)
+        if status_label is not None and callable(getattr(status_label, "repaint", None)):
+            status_label.repaint()
+        chair = getattr(self, "chairside", None)
+        aux_targets = (
+            getattr(self, "_busy_progress", None),
+            getattr(chair, "message", None) if chair is not None else None,
+            getattr(chair, "inline_status", None) if chair is not None else None,
+        )
+        for widget in aux_targets:
+            if widget is not None and callable(getattr(widget, "repaint", None)):
+                try:
+                    widget.repaint()
+                except (RuntimeError, ValueError) as exc:
+                    _LOGGER.debug("ImplantVNShellView._flush_ui_events: repaint skipped (%s)", type(exc).__name__)
         app = getattr(qt, "QApplication", None) if qt is not None else None
         proc = getattr(app, "processEvents", None) if app is not None else None
         if callable(proc):
+            event_loop = getattr(qt, "QEventLoop", None) if qt is not None else None
+            flags = getattr(event_loop, "ExcludeUserInputEvents", None) if event_loop is not None else None
+            if flags is not None:
+                try:
+                    proc(flags)
+                    return
+                except (TypeError, ValueError) as exc:
+                    _LOGGER.debug("ImplantVNShellView._flush_ui_events: processEvents(flags) skipped (%s)", type(exc).__name__)
             proc()
 
     def _on_load_demo(self) -> None:
@@ -2144,22 +2403,15 @@ class ImplantVNShellView:
             return
         key = self._demo_case_combo.currentData
         self._loading = True
-        self._set_status(f"Đang nạp ca {str(key).upper()} (~10-20 giây)...")
         loaded = False
+        scene = None
         try:
-            self._flush_ui_events()
+            self._set_busy_indicator(True, f"Đang nạp ca {str(key).upper()}… (~10–20 giây)")
             if self._closing:
                 return
             self._before_case_change()
             self.demo_loader(key)
             scene = getattr(self.session, "demo_scene", None)
-            if scene is not None and getattr(scene, "volume_node", None) is not None:
-                from ..logic.view_fit import fit_views
-
-                try:
-                    fit_views(scene.volume_node, _visible_fit_meshes(scene))
-                except ImportError as exc:
-                    _LOGGER.debug("ImplantVNShellView._on_load_demo: fit_views skipped (%s)", type(exc).__name__)
             self.decision_panel.clear()  # ca mới: bỏ bảng quyết định của ca cũ
             self._bind_session_case()  # A11-09: lịch sử Hoàn tác mới cho ca vừa nạp
             loaded = True
@@ -2176,8 +2428,20 @@ class ImplantVNShellView:
             self._set_status(f"BLOCKED: không nạp được ca demo: {exc}")
         finally:
             self._loading = False
+            self._set_busy_indicator(False)
         self.refresh()
+        if loaded and scene is not None and getattr(scene, "volume_node", None) is not None:
+            from ..logic.view_fit import fit_views
+
+            try:
+                self._flush_ui_events()
+                if not self._closing:
+                    fit_views(scene.volume_node, _visible_fit_meshes(scene))
+            except ImportError as exc:
+                _LOGGER.debug("ImplantVNShellView._on_load_demo: fit_views skipped (%s)", type(exc).__name__)
         if loaded and self.chairside is not None:
+            if callable(getattr(self.chairside, "reset_scroll", None)):
+                self.chairside.reset_scroll()
             self.chairside.prepare_masks()
 
     def _export_blocked_text(self, exc: Exception) -> str:
@@ -2218,14 +2482,22 @@ class ImplantVNShellView:
         return True
 
     def _on_export_pdf(self) -> Optional[Path]:
+        if getattr(self, "_loading", False) or getattr(self, "_closing", False):
+            return None
         if (
             self.session.layers.mode != "clinician"
             or getattr(self.session.gate, "is_intake_blocked", None) is not False
         ):
             self._set_status("BLOCKED: Cần chế độ bác sĩ và hồ sơ không bị khóa QC để xuất PDF.")
             return None
+        is_draft_pdf = bool(self.session.demo_mode and self.session.is_real_case() and not self.session.is_clinic_case())
+        busy_msg = "Đang xử lý xuất PDF nháp…" if is_draft_pdf else "Đang xử lý xuất báo cáo PDF…"
+        self._loading = True
         try:
-            if self.session.demo_mode and self.session.is_real_case() and not self.session.is_clinic_case():
+            self._set_busy_indicator(True, busy_msg)
+            if getattr(self, "_closing", False):
+                return None
+            if is_draft_pdf:
                 out = self.session.export_draft_report(self.pdf_output_dir)
                 self._set_status(f"Đã xuất PDF Nháp (Trải nghiệm): {Path(out).name}")
                 return out
@@ -2247,6 +2519,9 @@ class ImplantVNShellView:
         except Exception as exc:  # noqa: BLE001
             self._set_status(self._export_blocked_text(exc))
             return None
+        finally:
+            self._loading = False
+            self._set_busy_indicator(False)
 
     def _on_export_xnav(self) -> None:
         if (
@@ -2556,12 +2831,12 @@ class ImplantVNShellView:
                 btn.setText(_mn(f"{icon} {status.index}. {status.title_vi}"))
                 btn.setToolTip(f"[{status.state_label_vi}] {status.provenance_badge}")
             else:
-                lock_prefix = "🔓" if self.session.step_available(status.index) else "🔒"
-                btn.setText(_mn(
-                    f"{lock_prefix} {status.index}. {status.title_vi} "
-                    f"[{status.state_label_vi}] {status.provenance_badge}"
-                ))
-                btn.setToolTip("")
+                btn_text, btn_tip = _format_audit_step_button_text(
+                    status,
+                    bool(self.session.step_available(status.index)),
+                )
+                btn.setText(btn_text)
+                btn.setToolTip(btn_tip)
             btn.setEnabled(not is_patient)  # bước khóa vẫn bấm được để hiện lý do; select_step vẫn từ chối
             self._set_step_button_checked(status.index, status.index == self.session.current_step)
             lab = self._missing_labels.get(status.index)
@@ -2641,11 +2916,11 @@ class ImplantVNShellView:
             margin = self.session.layers.safety_margin_mm
             if margin is None:
                 self._margin_status_label.setText(
-                    "Vùng an toàn (safety_margin): THAM_SO_MO — ẩn cho tới khi nạp config được duyệt."
+                    "Vùng an toàn: Chưa cấu hình — ẩn cho tới khi bác sĩ duyệt bộ ngưỡng lâm sàng."
                 )
             else:
                 self._margin_status_label.setText(
-                    f"Vùng an toàn (safety_margin): {margin:.2f} mm ({self.session.layers.safety_margin_status})"
+                    f"Vùng an toàn: {margin:.2f} mm ({self.session.layers.safety_margin_status})"
                 )
 
         effective = self.session.effective_layers()

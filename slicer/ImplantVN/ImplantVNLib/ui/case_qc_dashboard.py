@@ -2348,6 +2348,8 @@ class StudioCaseQcDashboard:
         on_navigate_step: Optional[Callable[[int], None]] = None,
         on_refresh_requested: Optional[Callable[[], None]] = None,
         qt_module: Any = None,
+        max_height: int = 180,
+        compact: bool = False,
     ) -> None:
         q = _require_qt(qt_module)
         self._qt = q
@@ -2355,27 +2357,32 @@ class StudioCaseQcDashboard:
         self._on_navigate_step = on_navigate_step
         self._on_refresh_requested = on_refresh_requested
         self._disposed = False
+        self._compact = bool(compact)
+        self._max_height = int(max_height)
         self._last_state: Optional[CaseQcDashboardState] = None
 
         self.widget = q.QFrame()
         self.widget.setObjectName("DibixCaseQcDashboard")
         if hasattr(self.widget, "setMaximumHeight") and callable(self.widget.setMaximumHeight):
-            self.widget.setMaximumHeight(180)
+            self.widget.setMaximumHeight(self._max_height)
         root_layout = q.QVBoxLayout(self.widget)
-        root_layout.setContentsMargins(12, 8, 12, 8)
-        root_layout.setSpacing(4)
+        root_layout.setContentsMargins(10, 6, 10, 6)
+        root_layout.setSpacing(3)
 
-        header_row = q.QHBoxLayout()
-        header_row.setSpacing(8)
+        header_row = q.QVBoxLayout() if self._compact else q.QHBoxLayout()
+        header_row.setSpacing(4 if self._compact else 8)
         self.title_label = q.QLabel(f"{brand.studio_name} — Bảng kiểm tra QC 7 phân hệ")
         self.title_label.setObjectName("dibixQcDashboardTitle")
+        self.title_label.setWordWrap(True)
         header_row.addWidget(self.title_label)
 
         self.overall_badge = q.QLabel("QC: CHƯA ĐỦ DỮ LIỆU (0/7) · ESTIMATED")
         self.overall_badge.setObjectName("dibixQcOverallBadge")
+        self.overall_badge.setWordWrap(True)
         header_row.addWidget(self.overall_badge)
 
-        header_row.addStretch(1)
+        if not self._compact:
+            header_row.addStretch(1)
 
         self.refresh_btn = q.QPushButton("Làm mới QC")
         self.refresh_btn.setObjectName("dibixActionBtn")
@@ -2404,7 +2411,7 @@ class StudioCaseQcDashboard:
             ):
                 scroll.setFrameShape(q.QFrame.NoFrame)
             if hasattr(scroll, "setMinimumHeight") and callable(scroll.setMinimumHeight):
-                scroll.setMinimumHeight(0)
+                scroll.setMinimumHeight(180 if self._compact and self._max_height >= 300 else 0)
             if hasattr(scroll, "setStyleSheet") and callable(scroll.setStyleSheet):
                 scroll.setStyleSheet(
                     "QScrollArea#dibixQcCardsScroll, "
@@ -2419,7 +2426,7 @@ class StudioCaseQcDashboard:
                 cards_container.setAutoFillBackground(False)
             cards_layout = q.QVBoxLayout(cards_container)
             cards_layout.setContentsMargins(0, 0, 0, 0)
-            cards_layout.setSpacing(4)
+            cards_layout.setSpacing(3)
             if hasattr(scroll, "setWidget") and callable(scroll.setWidget):
                 scroll.setWidget(cards_container)
             root_layout.addWidget(scroll, 1)
@@ -2430,26 +2437,38 @@ class StudioCaseQcDashboard:
             step_id = QC_DOMAIN_STEP_MAP[domain_key]
             row_frame = q.QFrame()
             row_frame.setObjectName(f"dibixQcRow_{domain_key}")
-            row_layout = q.QHBoxLayout(row_frame)
-            row_layout.setContentsMargins(8, 4, 8, 4)
-            row_layout.setSpacing(6)
-
             domain_label = q.QLabel(QC_DOMAIN_TITLES_VI[domain_key])
             domain_label.setObjectName(f"dibixQcDomain_{domain_key}")
-            row_layout.addWidget(domain_label)
+            domain_label.setWordWrap(True)
 
             status_label = q.QLabel("CHƯA ĐỦ DỮ LIỆU")
             status_label.setObjectName(f"dibixQcStatus_{domain_key}")
             status_label.setWordWrap(True)
-            row_layout.addWidget(status_label)
-
-            row_layout.addStretch(1)
 
             nav_btn = q.QPushButton(f"Bước {step_id}")
             nav_btn.setObjectName("dibixActionBtn")
             nav_btn.setToolTip(f"Chuyển tới Bước {step_id} để kiểm tra phân hệ {QC_DOMAIN_TITLES_VI[domain_key]}.")
             nav_btn.clicked.connect(lambda _checked=False, dk=domain_key: self.navigate_to_domain(dk))
-            row_layout.addWidget(nav_btn)
+
+            if self._compact:
+                row_layout = q.QVBoxLayout(row_frame)
+                row_layout.setContentsMargins(6, 3, 6, 3)
+                row_layout.setSpacing(2)
+                top_row = q.QHBoxLayout()
+                top_row.setSpacing(6)
+                top_row.addWidget(domain_label)
+                top_row.addStretch(1)
+                top_row.addWidget(nav_btn)
+                row_layout.addLayout(top_row)
+                row_layout.addWidget(status_label)
+            else:
+                row_layout = q.QHBoxLayout(row_frame)
+                row_layout.setContentsMargins(8, 2, 8, 2)
+                row_layout.setSpacing(6)
+                row_layout.addWidget(domain_label)
+                row_layout.addWidget(status_label)
+                row_layout.addStretch(1)
+                row_layout.addWidget(nav_btn)
 
             cards_layout.addWidget(row_frame)
             self.card_rows[domain_key] = {
