@@ -38,11 +38,21 @@ def _sanitize_status(text: str) -> str:
     return _sanitize_ui_status_text(text)
 
 # Allowlisted demo/phantom case keys -> safe non-PHI display labels.
+# Note: ``real_lower`` / ``real_upper`` status strings remain pinned for legacy
+# V2-55 top-bar/window-title assertions; use ``_CLINICIAN_CASE_LABELS`` /
+# ``format_case_clinician_label`` for clean Vietnamese clinician labels.
 _KNOWN_CASE_LABELS: Dict[str, str] = {
     "real_lower": "real_lower · Hàm dưới",
     "real_upper": "real_upper · Hàm trên",
-    "r46": "R46 · Phantom",
-    "r16": "R16 · Phantom",
+    "r46": "Ca mô phỏng R46",
+    "r16": "Ca mô phỏng R16",
+}
+
+_CLINICIAN_CASE_LABELS: Dict[str, str] = {
+    "real_lower": "Ca mẫu hàm dưới",
+    "real_upper": "Ca mẫu hàm trên",
+    "r46": "Ca mô phỏng R46",
+    "r16": "Ca mô phỏng R16",
 }
 
 _PATHWAY_LABELS: Dict[str, str] = {
@@ -121,21 +131,21 @@ STUDIO_SHORTCUTS: Tuple[StudioShortcutSpec, ...] = (
         action_id="layout_fourup",
         label_vi="Bố cục 4-ô MPR+3D",
         category="layout",
-        tooltip_vi="Chuyển nhanh sang bố cục 4 khung 3D + 3 lát cắt MPR (FourUp).",
+        tooltip_vi="Chuyển nhanh sang bố cục 4 khung 3D và 3 lát cắt MPR.",
     ),
     StudioShortcutSpec(
         key_seq="Ctrl+2",
         action_id="layout_oneup3d",
         label_vi="Bố cục 3D lớn",
         category="layout",
-        tooltip_vi="Phóng lớn khung 3D toàn màn hình (OneUp3D).",
+        tooltip_vi="Phóng lớn khung 3D toàn màn hình.",
     ),
     StudioShortcutSpec(
         key_seq="Ctrl+3",
         action_id="layout_conventional",
         label_vi="Bố cục 3D + MPR ngang",
         category="layout",
-        tooltip_vi="Chuyển sang bố cục 3D trên và 3 lát MPR ngang phía dưới (Conventional).",
+        tooltip_vi="Chuyển sang bố cục 3D phía trên và 3 lát MPR ngang phía dưới.",
     ),
     StudioShortcutSpec(
         key_seq="Ctrl+Z",
@@ -156,21 +166,21 @@ STUDIO_SHORTCUTS: Tuple[StudioShortcutSpec, ...] = (
         action_id="save_session",
         label_vi="Lưu phiên (.ivnsess.json)",
         category="session",
-        tooltip_vi="Lưu trạng thái phiên ca (.ivnsess.json) qua cổng an toàn hiện có.",
+        tooltip_vi="Lưu phiên ca (.ivnsess.json) qua cổng hiện có.",
     ),
     StudioShortcutSpec(
         key_seq="Ctrl+D",
         action_id="open_drill",
         label_vi="Mở nhanh Bảng khoan",
         category="clinical",
-        tooltip_vi="Mở bảng trình tự mũi khoan & cữ 3D (Bước 7) qua cổng StudioChrome.",
+        tooltip_vi="Mở bảng trình tự mũi khoan & cữ 3D (Bước 7) qua thanh công cụ.",
     ),
     StudioShortcutSpec(
         key_seq="Ctrl+P",
         action_id="export_pdf",
         label_vi="Xuất báo cáo PDF",
         category="clinical",
-        tooltip_vi="Xuất báo cáo PDF qua cổng CS-2 fail-closed (StudioChrome.export_pdf).",
+        tooltip_vi="Xuất báo cáo PDF qua cổng kiểm định CS-2.",
     ),
 )
 
@@ -320,6 +330,7 @@ class ChromeState:
     pdf_block_reason: str = ""
     hud_status: str = ""
     shortcut_hint: str = ""
+    case_display_label: str = ""
 
 
 def is_slicer_module_installed(slicer_module: Any, module_key: str) -> Optional[bool]:
@@ -546,7 +557,7 @@ def compute_pdf_action_state(
         return PdfActionState(
             enabled=True,
             label_vi="Xuất PDF nháp",
-            tooltip_vi="Xuất báo cáo PDF nháp (Trải nghiệm · ESTIMATED) qua cổng MainShell.",
+            tooltip_vi="Xuất báo cáo PDF nháp (Trải nghiệm · ESTIMATED) qua cổng xuất an toàn.",
         )
 
     # CS-2 mandatory approval path: clinic case (demo or audit), audit mode, or phantom.
@@ -715,9 +726,37 @@ def format_case_status(session: Any) -> str:
     return "Ca phòng khám"
 
 
+def format_case_clinician_label(session: Any) -> str:
+    """Return a strictly PHI-safe Vietnamese clinician label for the active case.
+
+    Maps allowlisted sample/simulated keys to clean Vietnamese labels with zero
+    raw internal keys (``real_lower`` / ``real_upper``) or English tokens. Never
+    echoes arbitrary ``case_id``, folder names, DICOM tags, or unknown keys.
+    """
+    if session is None:
+        return "Chưa mở ca"
+    bundle = getattr(session, "demo_bundle", None)
+    if bundle is None:
+        return "Chưa mở ca"
+
+    is_clinic_fn = getattr(session, "is_clinic_case", None)
+    is_clinic = bool(is_clinic_fn()) if callable(is_clinic_fn) else bool(getattr(bundle, "is_clinic", False))
+    if is_clinic:
+        raw_pathway = getattr(bundle, "pathway", "")
+        jaw = _PATHWAY_LABELS.get(str.__str__(raw_pathway) if isinstance(raw_pathway, str) else "")
+        return f"Ca phòng khám · {jaw}" if jaw else "Ca phòng khám"
+
+    case_key = getattr(bundle, "case_key", None)
+    if isinstance(case_key, str):
+        safe_key = str.__str__(case_key)
+        if safe_key in _CLINICIAN_CASE_LABELS:
+            return _CLINICIAN_CASE_LABELS[safe_key]
+    return "Ca phòng khám"
+
+
 def format_mode_button_text(advanced: bool) -> str:
-    """Return the toggle label between 4-step Basic and 9-step Full modes."""
-    return "Chế độ: Đầy đủ (9 bước)" if advanced else "Chế độ: Cơ bản (4 bước)"
+    """Return the toggle label between 4-step Basic and 9-step Full UI layouts."""
+    return "Giao diện: Đầy đủ (9 bước)" if advanced else "Giao diện: Cơ bản (4 bước)"
 
 
 def should_show_welcome(session: Any) -> bool:
@@ -820,7 +859,7 @@ def compute_chrome_state(
         case_status=case_status,
         mode_label=format_mode_button_text(advanced),
         research_badge=brand.research_badge_vi,
-        footer_left=f"{brand.footer_title} (Engine: {brand.internal_engine})",
+        footer_left=f"{brand.footer_title} (Nền tảng: {brand.internal_engine})",
         footer_right=f"Bố cục: {preset.label_vi} · Chỉ dùng nghiên cứu (ESTIMATED)",
         active_layout=preset.key,
         show_welcome=show_welcome,
@@ -835,6 +874,7 @@ def compute_chrome_state(
         pdf_block_reason=pdf_state.block_reason_vi,
         hud_status=hud_status,
         shortcut_hint=shortcut_hint,
+        case_display_label=format_case_clinician_label(session),
     )
 
 
@@ -1199,6 +1239,9 @@ class StudioTopBar:
 
         self.case_status_label = q.QLabel("Chưa mở ca")
         self.case_status_label.setObjectName("dibixCaseStatus")
+        self.case_status_label.setToolTip(
+            "Chưa mở ca: chọn ca mẫu hoặc mở thư mục ca phòng khám DICOM + IOS."
+        )
         row.addWidget(self.case_status_label)
 
         row.addStretch(1)
@@ -1246,7 +1289,10 @@ class StudioTopBar:
         self.mode_toggle_btn = q.QPushButton(format_mode_button_text(False))
         self.mode_toggle_btn.setObjectName("dibixModeToggle")
         self.mode_toggle_btn.setCheckable(True)
-        self.mode_toggle_btn.setToolTip("Chuyển giữa chế độ Cơ bản (4 bước) và Đầy đủ (9 bước nâng cao).")
+        self.mode_toggle_btn.setToolTip(
+            "Chuyển giữa giao diện Cơ bản (4 bước) và Đầy đủ (9 bước nâng cao) — "
+            "tách biệt với chế độ kiểm định duyệt bước."
+        )
         self.mode_toggle_btn.toggled.connect(self._handle_mode_toggled)
         row.addWidget(self.mode_toggle_btn)
 
@@ -1317,6 +1363,15 @@ class StudioTopBar:
         try:
             self.brand_label.setText(state.topbar_title)
             self.case_status_label.setText(state.case_status)
+            case_tip = state.case_display_label or state.case_status
+            if case_tip == "Chưa mở ca":
+                self.case_status_label.setToolTip(
+                    "Chưa mở ca: chọn ca mẫu hoặc mở thư mục ca phòng khám DICOM + IOS."
+                )
+            else:
+                self.case_status_label.setToolTip(
+                    f"Ca đang mở: {case_tip} (nhãn ẩn danh nội bộ)."
+                )
             self.research_badge.setText(state.research_badge)
             self.mode_toggle_btn.setChecked(state.advanced_mode)
             self.mode_toggle_btn.setText(state.mode_label)
@@ -1437,13 +1492,19 @@ class StudioWelcomeBanner:
         actions = q.QHBoxLayout()
         actions.setSpacing(8)
 
-        self.open_lower_btn = q.QPushButton("Mở ca mẫu Hàm dưới (real_lower)")
+        self.open_lower_btn = q.QPushButton("Mở ca mẫu hàm dưới")
         self.open_lower_btn.setObjectName("dibixWelcomePrimary")
+        self.open_lower_btn.setToolTip(
+            "Mở ca mẫu hàm dưới (dữ liệu kiểm thử nội bộ tại máy, chỉ dùng nghiên cứu)."
+        )
         self.open_lower_btn.clicked.connect(lambda _c=False: self._trigger_sample("real_lower"))
         actions.addWidget(self.open_lower_btn)
 
-        self.open_upper_btn = q.QPushButton("Mở ca mẫu Hàm trên (real_upper)")
+        self.open_upper_btn = q.QPushButton("Mở ca mẫu hàm trên")
         self.open_upper_btn.setObjectName("dibixWelcomePrimary")
+        self.open_upper_btn.setToolTip(
+            "Mở ca mẫu hàm trên (dữ liệu kiểm thử nội bộ tại máy, chỉ dùng nghiên cứu)."
+        )
         self.open_upper_btn.clicked.connect(lambda _c=False: self._trigger_sample("real_upper"))
         actions.addWidget(self.open_upper_btn)
 
@@ -1490,7 +1551,7 @@ class StudioFooter:
         row.setContentsMargins(10, 2, 10, 2)
         row.setSpacing(8)
 
-        self.left_label = q.QLabel(f"{brand.footer_title} (Engine: {brand.internal_engine})")
+        self.left_label = q.QLabel(f"{brand.footer_title} (Nền tảng: {brand.internal_engine})")
         self.left_label.setObjectName("dibixFooterLeft")
         row.addWidget(self.left_label)
 
@@ -2076,6 +2137,7 @@ __all__ = [
     "compute_chrome_state",
     "compute_pdf_action_state",
     "dispatch_shortcut",
+    "format_case_clinician_label",
     "format_case_status",
     "format_hud_status",
     "format_mode_button_text",
