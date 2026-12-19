@@ -87,13 +87,26 @@ _DRILL_TABLE_ROW_HEIGHT_PX = 26
 _DRILL_TABLE_MIN_SECTION_PX = 38
 
 _DRILL_DISPLAY_TOKEN_VI: Tuple[Tuple[str, str], ...] = (
+    ("EMPTY_SEQUENCE", "chưa có bước khoan nào"),
+    ("NON_MONOTONIC_DIAMETER", "đường kính mũi khoan không tăng dần"),
+    ("DIAMETER_STEP_JUMP_EXCEEDED", "bước nhảy đường kính vượt ngưỡng"),
+    ("FINAL_DIAMETER_OUT_OF_RANGE", "đường kính mũi cuối ngoài phạm vi"),
+    ("TARGET_DEPTH_EXCEEDS_IMPLANT_BUDGET", "độ sâu khoan vượt giới hạn chiều dài implant"),
+    ("SLEEVE_INTERFERENCE", "mũi khoan va chạm ống dẫn"),
+    ("SLEEVE_EXCESSIVE_PLAY", "độ rơ giữa mũi khoan và ống dẫn quá lớn"),
+    ("IRRIGATION_MISSING_OR_BLOCKED", "thiếu hoặc bị cản trở tưới nguội"),
+    ("RPM_EXCEEDED", "tốc độ quay vượt ngưỡng"),
+    ("DUPLICATE_STEP_INDEX", "trùng chỉ số bước khoan"),
     ("ivn_estimated_no_bsr_formula", "ước lượng nội bộ ImplantVN"),
     ("bsr_observed", "tham khảo BSR"),
+    ("draft_ai", "bản nháp chưa duyệt"),
     ("V2-03 synthetic", "dữ liệu tổng hợp mô phỏng"),
     ("sim-K", "bộ khoan mô phỏng"),
     ("sim-I", "implant mô phỏng"),
     ("sim-S", "ống dẫn mô phỏng"),
     ("sim-kit", "bộ khoan mô phỏng"),
+    ("ΔØ_max", "ΔØ lớn nhất"),
+    ("Ø_cuối", "Ø cuối"),
 )
 
 
@@ -916,10 +929,11 @@ class DrillProtocolPanel:
             qc_line = format_drill_sequence_qc_status(qc, diag, preset)
         title_vi = _localize_drill_display_vi(data["title"])
         source_vi = _localize_drill_display_vi(data["source"])
+        qc_line_vi = _localize_drill_display_vi(qc_line)
         compact_title = title_vi.replace(" · Chỉ dùng nghiên cứu", "")
-        self.status.setText(f"{compact_title}\nChọn bước xem cữ 3D · Nguồn: {source_vi}\n{qc_line}")
+        self.status.setText(f"{compact_title} · Nguồn: {source_vi}\n{qc_line_vi}")
         if hasattr(self.status, "setToolTip") and callable(self.status.setToolTip):
-            self.status.setToolTip(f"{title_vi}\nNguồn: {source_vi}\n{qc_line}")
+            self.status.setToolTip(f"{title_vi}\nNguồn: {source_vi}\n{qc_line_vi}")
         self.table.setCurrentCell(0, 0)
 
     def _preview(self, row, _col, previous, _previous_col):

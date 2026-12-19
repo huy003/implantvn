@@ -892,21 +892,98 @@ def test_r2_p0_1_and_p2_1_mrml_phi_f06_html_sanitization_and_rename_observer() -
     # Clean non-sensitive identifier remains allowed as plain text
     assert mip.format_mrml_node_label_vi("Moc_A1", slot_key="samples", safe_index=1) == "Moc_A1"
 
-    # Popup delegate hashes rejected entries without echoing them and assigns deterministic indices
+    # Popup delegate shares exact panel _safe_index_for_node_id via UIDRole/UserRole (even for duplicate rejected names!)
     class _BaseDel:
+        def initStyleOption(self, _option: Any, _index: Any) -> None:
+            pass
+
         def displayText(self, value: Any, _locale: Any) -> str:
             return str(value)
 
-    delegate = mip._make_mrml_vi_delegate(NS(QStyledItemDelegate=_BaseDel), slot_key="gingiva")
+    class _FakeIndex:
+        def __init__(self, text: str, uid: str) -> None:
+            self._text = text
+            self._uid = uid
+
+        def data(self, role: Any) -> str:
+            if role == 256:  # UserRole / UIDRole
+                return self._uid
+            return self._text
+
+    class _FakeLineEdit:
+        def __init__(self) -> None:
+            self.text = ""
+            self.read_only = False
+
+        def setReadOnly(self, flag: bool) -> None:
+            self.read_only = bool(flag)
+
+        def blockSignals(self, _flag: bool) -> None:
+            pass
+
+        def setText(self, val: str) -> None:
+            self.text = val
+
+    pending_timers: List[Callable[[], Any]] = []
+    le = _FakeLineEdit()
+    inner = NS(
+        editable=False,
+        setEditable=lambda f: setattr(inner, "editable", bool(f)),
+        lineEdit=lambda: le,
+        view=lambda: view_stub,
+    )
+    view_stub = NS(delegate=None, setItemDelegate=lambda d: setattr(view_stub, "delegate", d))
+    box = _FakeWidget()
+    box.comboBox = lambda: inner
+    cur_holder: Dict[str, Any] = {"node": None}
+    box.currentNode = lambda: cur_holder["node"]
+
+    shared_mp = object.__new__(mip.MultiImplantPanel)
+    shared_mp._disposed = False
+    shared_mp._qt = NS(
+        Qt=NS(UserRole=256, DisplayRole=0),
+        QStyledItemDelegate=_BaseDel,
+        QTimer=NS(singleShot=lambda _ms, fn: pending_timers.append(fn)),
+    )
+    shared_mp.nodes = {"gingiva": box}
+    shared_mp._node_display_labels = {}
+    shared_mp._node_combo_delegates = {}
+    shared_mp._node_safe_indices = {}
+    shared_mp._combo_node_observers = {}
+    shared_mp._syncing_combo_display = False
+    shared_mp._configure_mrml_combo_vi(shared_mp._qt, box, "gingiva")
+    delegate = view_stub.delegate
     assert delegate is not None
-    assert delegate.displayText("samples", None) == "Điểm thành trong Ti-base"
-    d1 = delegate.displayText("PatientID=777", None)
-    d2 = delegate.displayText("<b>HU 900</b>", None)
-    d1_repeat = delegate.displayText("PatientID=777", None)
-    assert d1 == "Lưới mô hình #1"
-    assert d2 == "Lưới mô hình #2"
-    assert d1_repeat == "Lưới mô hình #1"
-    assert "PatientID" not in d1 and "HU" not in d2 and "<" not in d2
+
+    rej_a = NS(GetID=lambda: "vtkMRMLModelNode_A", GetName=lambda: "PatientID=777")
+    rej_b = NS(GetID=lambda: "vtkMRMLModelNode_B", GetName=lambda: "PatientID=777")  # duplicate rejected name!
+    rej_c = NS(GetID=lambda: "vtkMRMLModelNode_C", GetName=lambda: "<b>HU 900</b>")
+
+    # Select combo nodes first -> #1, #2, #3
+    combo_labels = []
+    for n in (rej_a, rej_b, rej_c):
+        cur_holder["node"] = n
+        shared_mp._sync_mrml_combo_display_vi("gingiva", n, box)
+        combo_labels.append(le.text)
+    assert combo_labels == ["Lưới mô hình #1", "Lưới mô hình #2", "Lưới mô hình #3"]
+
+    # Popup initStyleOption MUST return the EXACT same #N index for every node (including duplicate rejected name!)
+    popup_labels = []
+    for raw_name, uid in (
+        ("PatientID=777", "vtkMRMLModelNode_A"),
+        ("PatientID=777", "vtkMRMLModelNode_B"),
+        ("<b>HU 900</b>", "vtkMRMLModelNode_C"),
+    ):
+        opt = NS(text=raw_name)
+        delegate.initStyleOption(opt, _FakeIndex(raw_name, uid))
+        popup_labels.append(opt.text)
+    assert popup_labels == combo_labels
+    for lbl in popup_labels:
+        assert "PatientID" not in lbl and "HU" not in lbl and "<" not in lbl
+    # Known node name stays clean Vietnamese in popup too
+    opt_known = NS(text="samples")
+    delegate.initStyleOption(opt_known, _FakeIndex("samples", "vtkMRMLMarkupsFiducialNode_S"))
+    assert opt_known.text == "Điểm thành trong Ti-base"
 
     # P2-1: Rename observer re-applies safe Vietnamese label, verifies node ID on deferred timer, removes on switch/dispose
     class _ObservableNode:
@@ -1007,20 +1084,45 @@ def test_r2_p1_1_open_drill_protocol_scrolls_table_into_view_and_compacts_status
     from ImplantVNLib.ui import drill_protocol_panel as dpp
     from ImplantVNLib.ui import studio_chrome as chrome
 
-    # 1) ChairsidePanel.open_drill_protocol reveals dp.table (not only drill_kit)
-    scheduled: List[Callable[[], Any]] = []
+    # 1) ChairsidePanel.open_drill_protocol walks ALL ancestor scroll areas (Full & Basic)
+    #    and schedules sync + 0ms + 150ms reveals (skipping late reveal if drill_box collapsed)
+    scheduled: List[Tuple[int, Callable[[], Any]]] = []
     fake_qt = NS(
-        QTimer=NS(singleShot=lambda _ms, fn: scheduled.append(fn)),
+        QTimer=NS(singleShot=lambda ms, fn: scheduled.append((int(ms), fn))),
         QPoint=lambda x, y: NS(x=lambda: x, y=lambda: y),
         QApplication=NS(processEvents=lambda: None),
     )
     monkeypatch.setitem(sys.modules, "qt", fake_qt)
 
-    layout_mock = NS(activate=Mock())
-    inner_w = NS(layout=lambda: layout_mock)
-    scroller = NS(visible=True, ensureWidgetVisible=Mock(), parentWidget=lambda: None, widget=lambda: inner_w)
-    drill_table = NS(parentWidget=lambda: scroller, height=lambda: 192)
-    drill_kit = NS(setFocus=Mock(), parentWidget=lambda: scroller)
+    outer_lay = NS(activate=Mock())
+    outer_inner = NS(layout=lambda: outer_lay)
+    outer_vbar = NS(value=0, minimum=0, maximum=1200, setValue=Mock())
+    outer_scroll = NS(
+        visible=True,
+        ensureWidgetVisible=Mock(),
+        parentWidget=lambda: None,
+        widget=lambda: outer_inner,
+        viewport=lambda: NS(height=lambda: 320),
+        verticalScrollBar=lambda: outer_vbar,
+    )
+    inner_lay = NS(activate=Mock())
+    inner_w = NS(layout=lambda: inner_lay)
+    inner_vbar = NS(value=0, minimum=0, maximum=900, setValue=Mock())
+    inner_scroll = NS(
+        visible=True,
+        ensureWidgetVisible=Mock(),
+        parentWidget=lambda: outer_scroll,
+        widget=lambda: inner_w,
+        viewport=lambda: NS(height=lambda: 300),
+        verticalScrollBar=lambda: inner_vbar,
+    )
+    drill_table = NS(
+        visible=True,
+        parentWidget=lambda: inner_scroll,
+        height=lambda: 192,
+        mapTo=lambda _ancestor, _pt: NS(y=lambda: 500),
+    )
+    drill_kit = NS(setFocus=Mock(), parentWidget=lambda: inner_scroll)
     drill_box = NS(collapsed=True, setVisible=Mock())
     guide = NS(
         _disposed=False,
@@ -1047,38 +1149,75 @@ def test_r2_p1_1_open_drill_protocol_scrolls_table_into_view_and_compacts_status
     chair.session = session
     chair.shell = shell
     chair.advanced = NS(checked=True)
-    chair.scroll = scroller
+    chair.scroll = outer_scroll
     chair.refresh = lambda: None
     chair.show_message = lambda _t: None
     assert chair.open_drill_protocol() is True
-    assert scheduled
-    scheduled[-1]()
-    scroller.ensureWidgetVisible.assert_called_once_with(drill_table, 0, 12)
-    layout_mock.activate.assert_called()
+    # Sync reveal already ran on BOTH ancestor scroll areas, plus 0ms and 150ms timers scheduled
+    assert [ms for ms, _ in scheduled] == [0, 150]
+    inner_scroll.ensureWidgetVisible.assert_called_with(drill_table, 0, 12)
+    outer_scroll.ensureWidgetVisible.assert_called_with(drill_table, 0, 12)
+    # 500 + 192 + 12 - 300 = 404 on inner_scroll; 500 + 192 + 12 - 320 = 384 on outer_scroll
+    inner_vbar.setValue.assert_called_with(404)
+    outer_vbar.setValue.assert_called_with(384)
+    inner_lay.activate.assert_called()
+    outer_lay.activate.assert_called()
 
-    # 2) StudioChrome.open_drill_protocol also schedules post-sync _reveal_drill_table
-    scroller.ensureWidgetVisible.reset_mock()
-    ctrl_scheduled: List[Callable[[], Any]] = []
+    # Collapsing drill_box cancels late 150ms scroll safely
+    inner_scroll.ensureWidgetVisible.reset_mock()
+    drill_box.collapsed = True
+    scheduled[-1][1]()
+    inner_scroll.ensureWidgetVisible.assert_not_called()
+    drill_box.collapsed = False
+
+    # 2) StudioChrome.open_drill_protocol runs sync + 0ms + 150ms multi-ancestor _reveal_drill_table
+    inner_scroll.ensureWidgetVisible.reset_mock()
+    outer_scroll.ensureWidgetVisible.reset_mock()
+    ctrl_scheduled: List[Tuple[int, Callable[[], Any]]] = []
     ctrl = object.__new__(chrome.StudioChrome)
     ctrl._disposed = False
     ctrl.active_app_id = "implant"
-    ctrl._qt = NS(QTimer=NS(singleShot=lambda _ms, fn: ctrl_scheduled.append(fn)))
+    ctrl._qt = NS(
+        QTimer=NS(singleShot=lambda ms, fn: ctrl_scheduled.append((int(ms), fn))),
+        QPoint=lambda x, y: NS(x=lambda: x, y=lambda: y),
+        QApplication=NS(processEvents=lambda: None),
+    )
     shell.open_drill_protocol = lambda: True
     shell.chairside = chair
     ctrl.shell = shell
     ctrl.sync = lambda: None
     assert ctrl.open_drill_protocol() is True
-    assert ctrl_scheduled
-    ctrl_scheduled[-1]()
-    scroller.ensureWidgetVisible.assert_called_once_with(drill_table, 0, 12)
+    assert [ms for ms, _ in ctrl_scheduled] == [0, 150]
+    inner_scroll.ensureWidgetVisible.assert_called_with(drill_table, 0, 12)
+    outer_scroll.ensureWidgetVisible.assert_called_with(drill_table, 0, 12)
 
-    # 3) P1-3: DrillProtocolPanel token localization
-    localized = dpp._localize_drill_display_vi(
-        "ESTIMATED · Kit sim-K · Implant sim-I · Ống sim-S · V2-03 synthetic · bsr_observed · ivn_estimated_no_bsr_formula"
+    # 3) P1-3: Actual format_drill_sequence_qc_status outputs (PASS, FAIL, UNKNOWN) routed through _localize_drill_display_vi
+    from ImplantVNLib.logic import drill_sequence_qc_step as dqs
+
+    preset = dqs.load_drill_sequence_qc_preset()
+    qc_pass_obj = NS(max_diameter_step_jump_mm_measured=0.5, final_diameter_mm=3.5)
+    raw_pass = dqs.format_drill_sequence_qc_status(qc_pass_obj, {"overall_status": "PASS"}, preset)
+    raw_fail = dqs.format_drill_sequence_qc_status(
+        qc_pass_obj,
+        {"overall_status": "FAIL", "blocking_reasons": ["TARGET_DEPTH_EXCEEDS_IMPLANT_BUDGET", "SLEEVE_INTERFERENCE"]},
+        preset,
     )
-    for tok in ("sim-K", "sim-I", "sim-S", "V2-03 synthetic", "bsr_observed", "ivn_estimated_no_bsr_formula"):
-        assert tok not in localized, tok
-    assert "ESTIMATED" in localized and "mô phỏng" in localized
+    raw_unk = dqs.format_drill_sequence_qc_status(None, None, None)
+    for raw_line in (raw_pass, raw_fail, raw_unk):
+        loc = dpp._localize_drill_display_vi(raw_line)
+        for forbidden in (
+            "draft_ai",
+            "bsr_observed",
+            "ivn_estimated_no_bsr_formula",
+            "TARGET_DEPTH_EXCEEDS_IMPLANT_BUDGET",
+            "SLEEVE_INTERFERENCE",
+            "ΔØ_max",
+            "Ø_cuối",
+        ):
+            assert forbidden not in loc, (forbidden, loc)
+        assert "ESTIMATED" in loc and "bác sĩ" in loc
+    assert "độ sâu khoan vượt giới hạn chiều dài implant" in dpp._localize_drill_display_vi(raw_fail)
+    assert "mũi khoan va chạm ống dẫn" in dpp._localize_drill_display_vi(raw_fail)
 
 
 def test_r2_p1_2_and_p1_5_topbar_window_vietnamese_labels_and_fail_closed_qc_reset() -> None:
@@ -1137,7 +1276,8 @@ def test_r2_p1_2_and_p1_5_topbar_window_vietnamese_labels_and_fail_closed_qc_res
         ctrl.dispose()
 
 
-def test_r2_p1_3_prosthetic_and_bridge_token_localization() -> None:
+def test_r2_p1_3_prosthetic_and_bridge_token_localization(monkeypatch: pytest.MonkeyPatch) -> None:
+    from ImplantVNLib.logic import multi_implant_step as mis
     from ImplantVNLib.ui import multi_implant_panel as mip
     from ImplantVNLib.ui import prosthetic_panel as pp
 
@@ -1148,14 +1288,141 @@ def test_r2_p1_3_prosthetic_and_bridge_token_localization() -> None:
     assert "thông số tham khảo BSR" in vi_p
     assert "tỷ lệ mão-implant giải phẫu vượt ngưỡng" in vi_p
 
-    raw_m = (
-        "ESTIMATED · BLOCKED · sim-kit · sim-I · sim-S · bsr_observed · "
-        "QC cầu: FAIL · BRIDGE_CONNECTOR_AREA_TOO_SMALL · PONTIC_SOFT_TISSUE_OVERCOMPRESSION"
+    # Actual multi_implant_step.describe() output with real lowercase bridge:/tibase: violation codes
+    monkeypatch.setattr(
+        mis,
+        "bridge_and_tibase_biomechanics_summary",
+        lambda **_kw: {
+            "overall_status": "FAIL",
+            "bridge_status": "FAIL",
+            "min_connector_area_mm2": 5.2,
+            "min_section_modulus_mm3": 4.1,
+            "min_occluso_gingival_height_mm": 2.4,
+            "max_pontic_compression_mm": 0.45,
+            "violations": [
+                "bridge:R45-R47:connector_area_below_min",
+                "bridge:R45-R47:section_modulus_below_min",
+                "bridge:R45-R47:occluso_gingival_height_below_min",
+                "bridge:R45-R47:pontic_compression_exceeds_limit",
+                "bridge:R45-R47:pontic_ridge_lap_overhang",
+                "tibase:C46:radial_wall_below_min",
+            ],
+        },
     )
-    vi_m = mip._format_clinician_vi_text(raw_m)
-    for tok in ("sim-kit", "sim-I", "sim-S", "bsr_observed", "BRIDGE_CONNECTOR_AREA_TOO_SMALL", "PONTIC_SOFT_TISSUE_OVERCOMPRESSION"):
-        assert tok not in vi_m, tok
-    assert "BLOCKED" in vi_m and "QC cầu: FAIL" in vi_m
+    fake_result = NS(
+        blocked=True,
+        path=NS(pairs=(), deviations_deg=(), violations=()),
+        clearances=(),
+        bridge=NS(
+            n_components=1,
+            euler_characteristic=2,
+            gingival_gap_mm=-0.45,
+            occlusal_gap_mm=0.2,
+            connectors=(),
+        ),
+        bridge_qc=(object(),),
+        bridge_qc_error=None,
+        bridge_qc_preset_source="ivn_estimated_no_bsr_formula",
+    )
+    raw_desc = mis.describe(fake_result)
+    vi_desc = mip._format_clinician_vi_text(raw_desc)
+    for tok in (
+        "bridge:",
+        "tibase:",
+        "connector_area_below_min",
+        "section_modulus_below_min",
+        "occluso_gingival_height_below_min",
+        "pontic_compression_exceeds_limit",
+        "pontic_ridge_lap_overhang",
+        "radial_wall_below_min",
+        "ivn_estimated_no_bsr_formula",
+        "A_min ",
+        "Z_min ",
+        "h_min ",
+    ):
+        assert tok not in vi_desc, (tok, vi_desc)
+    assert "diện tích cầu nối dưới ngưỡng" in vi_desc
+    assert "bề dày thành bên Ti-base dưới ngưỡng" in vi_desc
+    assert "QC cầu: FAIL" in vi_desc
+
+
+def test_r3_pythonqt_int_properties_scroll_drill_table_into_view(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """In real Slicer 5.8.1 PythonQt, QWidget.height/visible/value/minimum/maximum are int/bool properties."""
+    from ImplantVNLib.ui import chairside_panel as cp_mod
+    from ImplantVNLib.ui import studio_chrome as chrome
+
+    fake_qt = NS(
+        QTimer=NS(singleShot=lambda _ms, _fn: None),
+        QPoint=lambda x, y: NS(x=x, y=y),
+        QApplication=NS(processEvents=lambda: None),
+    )
+    monkeypatch.setitem(sys.modules, "qt", fake_qt)
+
+    # Match live Slicer 5.8.1 probe geometry: table.height=175, vp.height=628, cur_v=3386, top_y=3990 -> want_v=3549
+    inner_w = NS(layout=lambda: NS(activate=Mock()))
+    vbar = NS(value=3386, minimum=0, maximum=4000, setValue=Mock())
+    scroll = NS(
+        visible=True,
+        ensureWidgetVisible=Mock(),
+        parentWidget=lambda: None,
+        widget=lambda: inner_w,
+        viewport=lambda: NS(height=628),
+        verticalScrollBar=lambda: vbar,
+    )
+    drill_table = NS(
+        visible=True,
+        parentWidget=lambda: scroll,
+        height=175,
+        mapTo=lambda _ancestor, _pt: NS(y=3990),
+    )
+    drill_box = NS(collapsed=False, setVisible=Mock())
+    guide = NS(
+        _disposed=False,
+        _drill_available=lambda: True,
+        drill_box=drill_box,
+        drill_kit=NS(setFocus=Mock(), parentWidget=lambda: scroll),
+        drill_panel=NS(table=drill_table),
+        _refresh_drill=lambda: None,
+    )
+    session = NS(
+        current_step=7,
+        demo_bundle=object(),
+        layers=NS(mode="clinician"),
+        gate=NS(is_intake_blocked=False),
+    )
+    shell = NS(
+        _closing=False,
+        _loading=False,
+        guide_export_panel=guide,
+        _on_select_step=lambda _s: None,
+        _set_status=lambda _t: None,
+    )
+    chair = object.__new__(cp_mod.ChairsidePanel)
+    chair.session = session
+    chair.shell = shell
+    chair.advanced = NS(checked=True)
+    chair.scroll = scroll
+    chair.refresh = lambda: None
+    chair.show_message = lambda _t: None
+
+    # 1) ChairsidePanel.open_drill_protocol scrolls vbar to 3549 (3990 + 175 + 12 - 628)
+    assert chair.open_drill_protocol() is True
+    vbar.setValue.assert_called_with(3549)
+
+    # 2) StudioChrome.open_drill_protocol scrolls vbar to 3549 with the exact same PythonQt int properties
+    vbar.setValue.reset_mock()
+    ctrl = object.__new__(chrome.StudioChrome)
+    ctrl._disposed = False
+    ctrl.active_app_id = "implant"
+    ctrl._qt = fake_qt
+    shell.open_drill_protocol = lambda: True
+    shell.chairside = chair
+    ctrl.shell = shell
+    ctrl.sync = lambda: None
+    assert ctrl.open_drill_protocol() is True
+    vbar.setValue.assert_called_with(3549)
 
 
 # ---------------------------------------------------------------------------

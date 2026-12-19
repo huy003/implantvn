@@ -137,23 +137,63 @@ def format_mrml_node_label_vi(
     return _safe_index_label(role_fallback, safe_index)
 
 
-def _make_mrml_vi_delegate(qt_mod: Any, *, slot_key: Optional[str] = None) -> Any:
-    """Build a read-only ``QStyledItemDelegate`` sanitizing MRML names in popups."""
+def _resolve_index_node_uid(index: Any, combo_box: Any, qt_mod: Any) -> str:
+    """Extract MRML node ID from a popup ``QModelIndex`` using Slicer/Qt roles or ``nodeFromIndex``."""
+    if index is not None:
+        data_fn = getattr(index, "data", None)
+        if callable(data_fn):
+            roles: List[Any] = []
+            try:
+                import slicer  # type: ignore[import-not-found]
+
+                scene_model = getattr(slicer, "qMRMLSceneModel", None)
+                uid_role = getattr(scene_model, "UIDRole", None) if scene_model is not None else None
+                if uid_role is not None:
+                    roles.append(uid_role)
+            except ImportError as exc:
+                _LOG.debug("MultiImplantPanel._resolve_index_node_uid slicer unavailable (%s)", type(exc).__name__)
+            qt_ns = getattr(qt_mod, "Qt", None)
+            user_role = getattr(qt_ns, "UserRole", None) if qt_ns is not None else None
+            if user_role is not None and user_role not in roles:
+                roles.append(user_role)
+            for role in roles:
+                try:
+                    val = data_fn(role)
+                    if isinstance(val, str) and val.strip():
+                        return str.__str__(val).strip()
+                except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+                    _LOG.debug("MultiImplantPanel._resolve_index_node_uid data(role) skipped (%s)", type(exc).__name__)
+    if combo_box is not None and index is not None:
+        node_fn = getattr(combo_box, "nodeFromIndex", None)
+        if callable(node_fn):
+            try:
+                node = node_fn(index)
+                get_id = getattr(node, "GetID", None) if node is not None else None
+                if callable(get_id):
+                    nid = get_id()
+                    if isinstance(nid, str) and nid.strip():
+                        return str.__str__(nid).strip()
+            except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+                _LOG.debug("MultiImplantPanel._resolve_index_node_uid nodeFromIndex skipped (%s)", type(exc).__name__)
+    return ""
+
+
+def _make_mrml_vi_delegate(
+    qt_mod: Any,
+    *,
+    slot_key: Optional[str] = None,
+    combo_box: Any = None,
+    index_for_uid: Any = None,
+) -> Any:
+    """Build a read-only ``QStyledItemDelegate`` sanitizing MRML names with shared node indices."""
     base_cls = getattr(qt_mod, "QStyledItemDelegate", None)
     if base_cls is None:
         return None
     role_fallback = _MRML_ROLE_FALLBACK_VI.get(slot_key or "", "Dữ liệu mô hình")
-    seen_rejected: Dict[str, int] = {}
     try:
-        import hashlib
-
         class _VietnameseNodeDelegate(base_cls):  # type: ignore[misc,valid-type]
-            def displayText(self, value: Any, locale: Any) -> str:  # noqa: N802
-                try:
-                    base_txt = super().displayText(value, locale)
-                except (AttributeError, RuntimeError, TypeError, ValueError):
-                    base_txt = _plain_text_str(value)
-                raw = _plain_text_str(base_txt).strip()
+            def _label_for(self, raw_value: Any, index: Any = None) -> str:
+                raw = _plain_text_str(raw_value).strip()
                 if not raw:
                     return "Chưa chọn"
                 mapped = _MRML_NODE_LABELS_VI.get(raw)
@@ -161,12 +201,35 @@ def _make_mrml_vi_delegate(qt_mod: Any, *, slot_key: Optional[str] = None) -> An
                     return mapped
                 if _is_safe_mrml_display_name(raw):
                     return raw
-                digest = hashlib.sha256(raw.encode("utf-8", errors="replace")).hexdigest()[:16]
-                idx = seen_rejected.get(digest)
-                if idx is None:
-                    idx = len(seen_rejected) + 1
-                    seen_rejected[digest] = idx
-                return _safe_index_label(role_fallback, idx)
+                safe_idx: Optional[int] = None
+                if callable(index_for_uid):
+                    uid = _resolve_index_node_uid(index, combo_box, qt_mod)
+                    if uid:
+                        safe_idx = index_for_uid(slot_key, uid)
+                return _safe_index_label(role_fallback, safe_idx)
+
+            def initStyleOption(self, option: Any, index: Any) -> None:  # noqa: N802
+                try:
+                    super().initStyleOption(option, index)
+                except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+                    _LOG.debug("MultiImplantPanel.initStyleOption super skipped (%s)", type(exc).__name__)
+                raw_text = getattr(option, "text", None)
+                if not raw_text and index is not None and callable(getattr(index, "data", None)):
+                    qt_ns = getattr(qt_mod, "Qt", None)
+                    disp_role = getattr(qt_ns, "DisplayRole", 0) if qt_ns is not None else 0
+                    try:
+                        raw_text = index.data(disp_role)
+                    except (AttributeError, RuntimeError, TypeError, ValueError):
+                        raw_text = ""
+                if hasattr(option, "text"):
+                    option.text = self._label_for(raw_text, index=index)
+
+            def displayText(self, value: Any, locale: Any) -> str:  # noqa: N802
+                try:
+                    base_txt = super().displayText(value, locale)
+                except (AttributeError, RuntimeError, TypeError, ValueError):
+                    base_txt = _plain_text_str(value)
+                return self._label_for(base_txt, index=None)
 
         return _VietnameseNodeDelegate()
     except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
@@ -312,10 +375,46 @@ def _set_scene_mpr_projection(scene: Any, visible: bool) -> None:
     set_mpr_projection_visible(scene, visible)
 
 
+_BRIDGE_TIBASE_VIOLATION_VI: Dict[str, str] = {
+    "connector_area_below_min": "diện tích cầu nối dưới ngưỡng",
+    "section_modulus_below_min": "mô-men kháng uốn cầu nối dưới ngưỡng",
+    "occluso_gingival_height_below_min": "chiều cao cầu nối dưới ngưỡng",
+    "pontic_compression_exceeds_limit": "độ nén nhịp cầu lên nướu vượt ngưỡng",
+    "pontic_ridge_lap_overhang": "đáy nhịp cầu dạng yên ngựa gây đọng thức ăn",
+    "axial_seating_gap": "khe hở ngồi dọc trục trên bệ Ti-base",
+    "socket_radial_interference": "cản trở hướng kính trong ổ Ti-base",
+    "chimney_radial_perforation": "thủng thành bên ống khói Ti-base",
+    "radial_wall_below_min": "bề dày thành bên Ti-base dưới ngưỡng",
+    "chimney_occlusal_perforation": "thủng mặt nhai ống khói Ti-base",
+    "occlusal_cap_below_min": "bề dày nắp mặt nhai Ti-base dưới ngưỡng",
+}
+_BRIDGE_PREFIX_RE = re.compile(r"\bbridge:([^:,\s]+):([a-z0-9_]+)\b")
+_TIBASE_PREFIX_RE = re.compile(r"\btibase:([^:,\s]+):([a-z0-9_]+)\b")
+
+
+def _replace_prefixed_violation(match: Any, prefix_vi: str) -> str:
+    item_id = match.group(1)
+    code = match.group(2)
+    desc = _BRIDGE_TIBASE_VIOLATION_VI.get(code, code)
+    return f"{prefix_vi} {item_id}: {desc}"
+
+
 def _format_clinician_vi_text(text: str) -> str:
     out = str(text or "")
+    out = _BRIDGE_PREFIX_RE.sub(lambda m: _replace_prefixed_violation(m, "cầu"), out)
+    out = _TIBASE_PREFIX_RE.sub(lambda m: _replace_prefixed_violation(m, "mão Ti-base"), out)
+    for code, desc in _BRIDGE_TIBASE_VIOLATION_VI.items():
+        if code in out:
+            out = out.replace(code, desc)
     for raw_tok, vi_tok in _TOKEN_VI_MAP:
         out = out.replace(raw_tok, vi_tok)
+    for metric_tok, metric_vi in (
+        ("A_min ", "Tiết diện nhỏ nhất "),
+        ("Z_min ", "Mô-men kháng uốn nhỏ nhất "),
+        ("h_min ", "Chiều cao nối nhỏ nhất "),
+    ):
+        if metric_tok in out:
+            out = out.replace(metric_tok, metric_vi)
     return out
 
 
@@ -1073,7 +1172,12 @@ class MultiImplantPanel:
         inner = _inner_qcombobox(box, qt_mod)
         if inner is None:
             return
-        delegate = _make_mrml_vi_delegate(qt_mod, slot_key=key)
+        delegate = _make_mrml_vi_delegate(
+            qt_mod,
+            slot_key=key,
+            combo_box=box,
+            index_for_uid=self._safe_index_for_node_id,
+        )
         if delegate is not None:
             view_fn = getattr(inner, "view", None)
             view = view_fn() if callable(view_fn) else None
@@ -1107,13 +1211,13 @@ class MultiImplantPanel:
                 _LOG.debug("MultiImplantPanel._mrml_node_id skipped (%s)", type(exc).__name__)
         return f"obj:{id(node)}"
 
-    def _safe_index_for_node(self, key: str, node: Any) -> int:
+    def _safe_index_for_node_id(self, key: str, node_id: str) -> int:
         idx_map = getattr(self, "_node_safe_indices", None)
         if not isinstance(idx_map, dict):
             idx_map = {}
             self._node_safe_indices = idx_map
-        nid = self._mrml_node_id(node)
-        role_key = _MRML_ROLE_FALLBACK_VI.get(key, "Dữ liệu mô hình")
+        nid = str.__str__(node_id) if isinstance(node_id, str) else ""
+        role_key = _MRML_ROLE_FALLBACK_VI.get(key or "", "Dữ liệu mô hình")
         token = (role_key, nid)
         existing = idx_map.get(token)
         if existing is not None:
@@ -1121,6 +1225,9 @@ class MultiImplantPanel:
         count = sum(1 for rk, _ in idx_map if rk == role_key) + 1
         idx_map[token] = count
         return count
+
+    def _safe_index_for_node(self, key: str, node: Any) -> int:
+        return self._safe_index_for_node_id(key, self._mrml_node_id(node))
 
     def _detach_combo_node_observer(self, key: str) -> None:
         obs_map = getattr(self, "_combo_node_observers", None)

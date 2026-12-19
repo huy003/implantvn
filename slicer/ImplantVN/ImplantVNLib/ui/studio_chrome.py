@@ -2092,32 +2092,131 @@ class StudioChrome:
         if self._disposed:
             return
         guide = getattr(self.shell, "guide_export_panel", None)
-        dp = getattr(guide, "drill_panel", None) if guide is not None else None
+        if guide is None or getattr(guide, "_disposed", False):
+            return
+        drill_box = getattr(guide, "drill_box", None)
+        if drill_box is not None and bool(getattr(drill_box, "collapsed", False)):
+            return
+        dp = getattr(guide, "drill_panel", None)
         table = getattr(dp, "table", None) if dp is not None else None
         if table is None:
             return
-        chairside = getattr(self.shell, "chairside", None)
-        scroll = getattr(chairside, "scroll", None) if chairside is not None else None
-        # Prefer the visible ancestor scroll area in Full mode when available.
-        parent_fn = getattr(table, "parentWidget", None)
-        node = parent_fn() if callable(parent_fn) else None
+
+        def _is_visible(w: Any) -> bool:
+            vis = getattr(w, "visible", None)
+            if vis is None:
+                vis_fn = getattr(w, "isVisible", None)
+                return bool(vis_fn()) if callable(vis_fn) else True
+            return bool(vis() if callable(vis) else vis)
+
+        if not _is_visible(table):
+            return
+
+        def _sb_int(bar: Any, name: str, default: int = 0) -> int:
+            attr = getattr(bar, name, default)
+            try:
+                return int(attr() if callable(attr) else attr)
+            except (TypeError, ValueError):
+                return int(default)
+
+        node: Any = table
         seen = set()
-        for _ in range(64):
+        for _ in range(16):
             if node is None or id(node) in seen:
                 break
             seen.add(id(node))
-            if callable(getattr(node, "ensureWidgetVisible", None)):
-                vis = getattr(node, "visible", True)
-                if bool(vis() if callable(vis) else vis):
-                    scroll = node
-                    break
+            lay_fn = getattr(node, "layout", None)
+            lay = lay_fn() if callable(lay_fn) else None
+            if lay is not None and callable(getattr(lay, "activate", None)):
+                try:
+                    lay.activate()
+                except (RuntimeError, TypeError, ValueError):
+                    _LOGGER.debug("StudioChrome._reveal_drill_table: layout.activate skipped")
             parent_fn = getattr(node, "parentWidget", None)
             node = parent_fn() if callable(parent_fn) else None
-        if scroll is not None and callable(getattr(scroll, "ensureWidgetVisible", None)):
+
+        app_cls = getattr(self._qt, "QApplication", None)
+        proc = getattr(app_cls, "processEvents", None) if app_cls is not None else None
+        if callable(proc):
             try:
-                scroll.ensureWidgetVisible(table, 0, 12)
-            except TypeError:
-                scroll.ensureWidgetVisible(table)
+                proc()
+            except (RuntimeError, TypeError, ValueError):
+                _LOGGER.debug("StudioChrome._reveal_drill_table: processEvents skipped")
+
+        scroll_areas: List[Any] = []
+        parent_fn = getattr(table, "parentWidget", None)
+        node = parent_fn() if callable(parent_fn) else None
+        seen_s = set()
+        for _ in range(64):
+            if node is None or id(node) in seen_s:
+                break
+            seen_s.add(id(node))
+            if callable(getattr(node, "ensureWidgetVisible", None)) and _is_visible(node):
+                scroll_areas.append(node)
+            parent_fn = getattr(node, "parentWidget", None)
+            node = parent_fn() if callable(parent_fn) else None
+        if not scroll_areas:
+            chairside = getattr(self.shell, "chairside", None)
+            fallback = getattr(chairside, "scroll", None) if chairside is not None else None
+            if fallback is not None:
+                scroll_areas.append(fallback)
+
+        qpoint_cls = getattr(self._qt, "QPoint", None)
+        for scroll in scroll_areas:
+            widget_fn = getattr(scroll, "widget", None)
+            inner_w = widget_fn() if callable(widget_fn) else None
+            lay_fn = getattr(inner_w, "layout", None) if inner_w is not None else None
+            inner_lay = lay_fn() if callable(lay_fn) else None
+            if inner_lay is not None and callable(getattr(inner_lay, "activate", None)):
+                try:
+                    inner_lay.activate()
+                except (RuntimeError, TypeError, ValueError):
+                    _LOGGER.debug("StudioChrome._reveal_drill_table: inner layout.activate skipped")
+            if callable(getattr(scroll, "ensureWidgetVisible", None)):
+                try:
+                    scroll.ensureWidgetVisible(table, 0, 12)
+                except TypeError:
+                    scroll.ensureWidgetVisible(table)
+            map_fn = getattr(table, "mapTo", None)
+            vbar_fn = getattr(scroll, "verticalScrollBar", None)
+            vbar = vbar_fn() if callable(vbar_fn) else None
+            if inner_w is not None and qpoint_cls is not None and callable(map_fn) and vbar is not None:
+                try:
+                    pos = map_fn(inner_w, qpoint_cls(0, 0))
+                    tbl_h = _sb_int(table, "height", -1)
+                    vp_fn = getattr(scroll, "viewport", None)
+                    vp = vp_fn() if callable(vp_fn) else None
+                    vp_h = _sb_int(vp, "height", 0) if vp is not None else 0
+                    if pos is not None and tbl_h >= 0 and vp_h > 0 and callable(getattr(vbar, "setValue", None)):
+                        top_y = _sb_int(pos, "y", 0)
+                        bottom_y = top_y + tbl_h + 12
+                        cur_v = _sb_int(vbar, "value", 0)
+                        if tbl_h + 24 > vp_h:
+                            want_v = max(0, top_y - 12)
+                        else:
+                            want_v = cur_v
+                            if bottom_y - vp_h > want_v:
+                                want_v = bottom_y - vp_h
+                            if top_y - 12 < want_v:
+                                want_v = max(0, top_y - 12)
+                        lo_v = _sb_int(vbar, "minimum", 0)
+                        hi_v = _sb_int(vbar, "maximum", want_v)
+                        if hi_v >= lo_v:
+                            want_v = max(lo_v, min(want_v, hi_v))
+                        vbar.setValue(want_v)
+                except (AttributeError, RuntimeError, TypeError, ValueError):
+                    _LOGGER.debug("StudioChrome._reveal_drill_table: table rect scroll skipped")
+
+    def _schedule_drill_table_reveal(self) -> None:
+        self._reveal_drill_table()
+        qtimer = getattr(self._qt, "QTimer", None)
+        single_shot = getattr(qtimer, "singleShot", None) if qtimer is not None else None
+        if callable(single_shot):
+            for delay_ms in (0, 150):
+                try:
+                    single_shot(delay_ms, self._reveal_drill_table)
+                except (AttributeError, RuntimeError, TypeError, ValueError):
+                    _LOGGER.debug("StudioChrome._schedule_drill_table_reveal skipped (%sms)", delay_ms)
 
     def open_drill_protocol(self) -> bool:
         """1-click Bảng khoan routed through MainShell / ChairsidePanel without mutating ReviewGraph."""
@@ -2130,15 +2229,7 @@ class StudioChrome:
             ok = bool(open_fn())
             self.sync()
             if ok:
-                qtimer = getattr(self._qt, "QTimer", None)
-                single_shot = getattr(qtimer, "singleShot", None) if qtimer is not None else None
-                if callable(single_shot):
-                    try:
-                        single_shot(0, self._reveal_drill_table)
-                    except (AttributeError, RuntimeError, TypeError, ValueError):
-                        self._reveal_drill_table()
-                else:
-                    self._reveal_drill_table()
+                self._schedule_drill_table_reveal()
             return ok
         chairside = getattr(self.shell, "chairside", None)
         chair_fn = getattr(chairside, "open_drill_protocol", None)
@@ -2146,15 +2237,7 @@ class StudioChrome:
             ok = bool(chair_fn())
             self.sync()
             if ok:
-                qtimer = getattr(self._qt, "QTimer", None)
-                single_shot = getattr(qtimer, "singleShot", None) if qtimer is not None else None
-                if callable(single_shot):
-                    try:
-                        single_shot(0, self._reveal_drill_table)
-                    except (AttributeError, RuntimeError, TypeError, ValueError):
-                        self._reveal_drill_table()
-                else:
-                    self._reveal_drill_table()
+                self._schedule_drill_table_reveal()
             return ok
         set_status = getattr(self.shell, "_set_status", None)
         if callable(set_status):
