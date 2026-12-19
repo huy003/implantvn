@@ -1,5 +1,5 @@
 {
-  "_README": "NON-CLINICAL TEMPLATE ONLY. Zero real manufacturer dimensions are included. Transcribe exact dimensions strictly in millimetres (mm) from an official manufacturer IFU/PDF, remove all TEMPLATE_PLACEHOLDER_NOT_CLINICAL and UNVERIFIED_EXAMPLE markers, set is_template=false and not_real_clinical_products=false on your local working copy, and never store patient PHI, non-Latin script text, emails, phone numbers, or host paths. Human verification (human_verified=true, verified_by, verified_at) must be completed manually by a human clinician.",
+  "_README": "NON-CLINICAL TEMPLATE ONLY. Zero real manufacturer dimensions are included. Transcribe exact dimensions strictly in millimetres (mm) from an official manufacturer IFU/PDF, remove all TEMPLATE_PLACEHOLDER_NOT_CLINICAL and UNVERIFIED_EXAMPLE markers, set is_template=false and not_real_clinical_products=false on your local working copy, and never store personal identifiers, contact details, non-Latin script text, or local filesystem paths. Human verification (human_verified=true, verified_by, verified_at) must be completed manually by a human clinician.",
   "template_status": "TEMPLATE_PLACEHOLDER_NOT_CLINICAL",
   "verification_status": "UNVERIFIED_EXAMPLE",
   "is_template": true,

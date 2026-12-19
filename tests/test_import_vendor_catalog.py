@@ -200,11 +200,12 @@ def test_committed_templates_are_non_clinical_and_blocked_from_unlock() -> None:
                 # Only role/kind tokens ("standard", "pilot") allowed — zero numeric values.
                 assert not any(ch.isdigit() for ch in cell), f"Unexpected numeric cell in template: {cell!r}"
 
-    # Commercial bundle validator MUST block the template from clinic unlock.
+    # Commercial bundle validator MUST block the template from clinic unlock (without false PHI hit).
     val_report = cat_mod.validate_commercial_catalog_bundle(bundle_tpl)
     assert val_report["valid"] is False
     assert val_report["clinic_unlock_allowed"] is False
     assert val_report["is_placeholder"] is True
+    assert val_report["phi_detected"] is False
 
 
 # ---------------------------------------------------------------------------
@@ -892,7 +893,353 @@ def test_build_never_flips_safety_flags_and_rejects_bad_date_lip_and_stackup(tmp
 
 
 # ---------------------------------------------------------------------------
-# 5. Python 3.9 AST, zero qt/slicer imports, zero bare except: pass
+# 5. Ruthless adversarial pre-audit regression tests (S3-CAT-2)
+# ---------------------------------------------------------------------------
+
+def test_adversarial_symlink_dotdot_traversal_rejected(tmp_path: Path) -> None:
+    real_dir = tmp_path / "real_dir"
+    real_dir.mkdir()
+    secret_pdf, _, _ = _write_synthetic_pdf(tmp_path / "secret.pdf")
+    safe_dir = tmp_path / "safe_dir"
+    safe_dir.mkdir()
+    link_sub = safe_dir / "link_sub"
+    try:
+        os.symlink(real_dir, link_sub)
+    except (OSError, NotImplementedError):
+        pytest.skip("Symlink creation requires elevated privileges on this platform")
+
+    traversal = link_sub / ".." / "secret.pdf"
+    assert traversal.exists()
+    assert importer._path_chain_has_symlink(traversal) is True
+
+    files = _populate_valid_staging(tmp_path / "staging", traversal)
+    out_cat = tmp_path / "out.json"
+    rep_path = tmp_path / "rep.json"
+    rc = importer.main([
+        "build",
+        "--meta", str(files["meta"]),
+        "--implants", str(files["implants"]),
+        "--sleeves", str(files["sleeves"]),
+        "--drills", str(files["drills"]),
+        "--pdf", str(traversal),
+        "--out", str(out_cat),
+        "--report", str(rep_path),
+    ])
+    assert rc == 1
+    assert not out_cat.exists()
+    assert "PDF_SYMLINK_REJECTED" in _read_report(rep_path)["summary"]["error_codes"]
+    assert str(secret_pdf) not in rep_path.read_text(encoding="utf-8")
+
+
+def test_adversarial_verify_uses_in_memory_dict_and_rejects_flat_protocol_gaps(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    pdf_path, _, _ = _write_synthetic_pdf(tmp_path / "ifu.pdf")
+    files = _populate_valid_staging(tmp_path / "staging", pdf_path)
+    out_cat = tmp_path / "out.json"
+    assert importer.main([
+        "build",
+        "--meta", str(files["meta"]),
+        "--implants", str(files["implants"]),
+        "--sleeves", str(files["sleeves"]),
+        "--drills", str(files["drills"]),
+        "--pdf", str(pdf_path),
+        "--out", str(out_cat),
+    ]) == 0
+
+    # Verify must not re-open catalog from disk via validate_commercial_catalog_bundle (TOCTOU closed).
+    def _boom(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("cmd_verify must validate already-loaded catalog_raw, not re-open disk")
+
+    monkeypatch.setattr(cat_mod, "validate_commercial_catalog_bundle", _boom)
+    assert importer.main(["verify", "--catalog", str(out_cat), "--pdf", str(pdf_path)]) == 0
+
+    # Flat drill_protocol missing pdf_page & having mismatched tip_length_mm must fail provenance.
+    data = json.loads(out_cat.read_text(encoding="utf-8"))
+    flat_steps = []
+    for step in data["drill_kit"]["drill_protocol"][0]["steps"]:
+        s = dict(step)
+        s.pop("pdf_page", None)
+        s["tip_length_mm"] = 2.5  # contradicts kit drill_tip_length_mm=0.7
+        flat_steps.append(s)
+    data["drill_kit"]["drill_protocol"] = flat_steps
+    out_cat.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    rep_path = tmp_path / "verify_flat.json"
+    rc = importer.main(["verify", "--catalog", str(out_cat), "--pdf", str(pdf_path), "--report", str(rep_path)])
+    assert rc == 1
+    codes = _read_report(rep_path)["summary"]["error_codes"]
+    assert "PROVENANCE_INVALID_PDF_PAGE" in codes
+    assert "DRILL_TIP_LENGTH_MISMATCH" in codes
+
+
+@pytest.mark.parametrize(
+    "bad_formula",
+    ["\uff1dSUM(1,1)", "\uff0bCMD", "\uff0d1+1", "\uff20SUM(1,1)", "\u22121+1", "\u00a0\uff1dSUM(1)"],
+)
+def test_adversarial_fullwidth_and_unicode_minus_formula_injection_rejected(tmp_path: Path, bad_formula: str) -> None:
+    pdf_path, _, _ = _write_synthetic_pdf(tmp_path / "ifu.pdf")
+    files = _populate_valid_staging(tmp_path / "staging", pdf_path)
+    _write_csv(
+        files["implants"],
+        importer.IMPLANT_CSV_COLUMNS,
+        [["ACME-IMP-4010", bad_formula, "ACME-RP", "standard", "4.0", "3.2", "10.0", "4.0", "0.5", "0.4", "4.2", "5"]],
+    )
+    out_cat = tmp_path / "out.json"
+    rep_path = tmp_path / "rep.json"
+    rc = importer.main([
+        "build",
+        "--meta", str(files["meta"]),
+        "--implants", str(files["implants"]),
+        "--sleeves", str(files["sleeves"]),
+        "--drills", str(files["drills"]),
+        "--pdf", str(pdf_path),
+        "--out", str(out_cat),
+        "--report", str(rep_path),
+    ])
+    assert rc == 1
+    assert not out_cat.exists()
+    assert "CSV_FORMULA_INJECTION" in _read_report(rep_path)["summary"]["error_codes"]
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "https://docs.acmefixture.example:abc/ifu.pdf",
+        "https://docs.acmefixture.example:99999/ifu.pdf",
+        "https://docs.acmefixture.example:/ifu.pdf",
+        "https://docs.acmefixture.example/a\\b.pdf",
+        "https://vendor.invalid/ifu.pdf",
+        "https://vendor.localhost/ifu.pdf",
+        "https://printer.local/ifu.pdf",
+    ],
+)
+def test_adversarial_malformed_https_urls_rejected(tmp_path: Path, bad_url: str) -> None:
+    pdf_path, _, _ = _write_synthetic_pdf(tmp_path / "ifu.pdf")
+    files = _populate_valid_staging(tmp_path / "staging", pdf_path, prov_overrides={"manufacturer_pdf_url": bad_url})
+    out_cat = tmp_path / "out.json"
+    rep_path = tmp_path / "rep.json"
+    rc = importer.main([
+        "build",
+        "--meta", str(files["meta"]),
+        "--implants", str(files["implants"]),
+        "--sleeves", str(files["sleeves"]),
+        "--drills", str(files["drills"]),
+        "--pdf", str(pdf_path),
+        "--out", str(out_cat),
+        "--report", str(rep_path),
+    ])
+    assert rc == 1
+    assert not out_cat.exists()
+    assert "PROVENANCE_INVALID_URL" in _read_report(rep_path)["summary"]["error_codes"]
+
+
+def test_adversarial_report_zero_phi_proto_id_and_host_path_patterns(tmp_path: Path) -> None:
+    pdf_path, _, _ = _write_synthetic_pdf(tmp_path / "ifu.pdf")
+    files = _populate_valid_staging(tmp_path / "staging", pdf_path)
+    _write_csv(
+        files["drills"],
+        importer.DRILL_STEP_CSV_COLUMNS,
+        [
+            ["patient@clinic.example", "ACME-IMP-4010", "ACME-SLV-50", "2", "D1", "pilot", "2.0", "22.0", "1.5", "", "9"],
+            ["patient@clinic.example", "ACME-IMP-4010", "ACME-SLV-50", "1", "D2", "twist", "3.0", "22.0", "1.5", "", "9"],
+        ],
+    )
+    out_cat = tmp_path / "out.json"
+    rep_path = tmp_path / "rep.json"
+    rc = importer.main([
+        "build",
+        "--meta", str(files["meta"]),
+        "--implants", str(files["implants"]),
+        "--sleeves", str(files["sleeves"]),
+        "--drills", str(files["drills"]),
+        "--pdf", str(pdf_path),
+        "--out", str(out_cat),
+        "--report", str(rep_path),
+    ])
+    assert rc == 1
+    assert not out_cat.exists()
+    raw = rep_path.read_text(encoding="utf-8")
+    assert "patient@clinic.example" not in raw
+    assert "CSV_BAD_STEP_ORDER" in json.loads(raw)["summary"]["error_codes"]
+
+    assert importer._HOST_PATH_RE.search("/etc/passwd") is not None
+    assert importer._HOST_PATH_RE.search("~/Desktop/ifu.pdf") is not None
+    assert importer._HOST_PATH_RE.search("https://docs.acmefixture.example/~docs/ifu.pdf") is None
+
+
+def test_adversarial_build_hardening_crashes_tip_hash_quotes_and_io_conflicts(tmp_path: Path) -> None:
+    pdf_path, _, _ = _write_synthetic_pdf(tmp_path / "ifu.pdf")
+    out_cat = tmp_path / "out.json"
+    rep_path = tmp_path / "rep.json"
+
+    # 1. Unhashable compatible_implant_refs ([{}]) must fail closed without TypeError crash.
+    files_uh = _populate_valid_staging(tmp_path / "st_uh", pdf_path)
+    m_uh = json.loads(files_uh["meta"].read_text(encoding="utf-8"))
+    m_uh["drill_kit"]["compatible_implant_refs"] = [{}]
+    files_uh["meta"].write_text(json.dumps(m_uh), encoding="utf-8")
+    assert importer.main([
+        "build", "--meta", str(files_uh["meta"]), "--implants", str(files_uh["implants"]),
+        "--sleeves", str(files_uh["sleeves"]), "--drills", str(files_uh["drills"]),
+        "--pdf", str(pdf_path), "--out", str(out_cat), "--report", str(rep_path),
+    ]) == 1
+    assert "KIT_IMPLANT_REF_MISMATCH" in _read_report(rep_path)["summary"]["error_codes"]
+
+    # 2. Explicit null compatible_implant_refs rejected.
+    m_uh["drill_kit"]["compatible_implant_refs"] = None
+    files_uh["meta"].write_text(json.dumps(m_uh), encoding="utf-8")
+    assert importer.main([
+        "build", "--meta", str(files_uh["meta"]), "--implants", str(files_uh["implants"]),
+        "--sleeves", str(files_uh["sleeves"]), "--drills", str(files_uh["drills"]),
+        "--pdf", str(pdf_path), "--out", str(out_cat), "--report", str(rep_path),
+    ]) == 1
+    assert "KIT_IMPLANT_REF_MISMATCH" in _read_report(rep_path)["summary"]["error_codes"]
+
+    # 3. 5000-digit pdf_page (and 5000 zeros) must not crash with int_max_str_digits ValueError.
+    for huge_page in ("9" * 5000, "0" * 5000):
+        files_hp = _populate_valid_staging(tmp_path / f"st_hp_{huge_page[0]}", pdf_path)
+        _write_csv(
+            files_hp["implants"],
+            importer.IMPLANT_CSV_COLUMNS,
+            [["ACME-IMP-4010", "AcmeTaper", "ACME-RP", "standard", "4.0", "3.2", "10.0", "4.0", "0.5", "0.4", "4.2", huge_page]],
+        )
+        assert importer.main([
+            "build", "--meta", str(files_hp["meta"]), "--implants", str(files_hp["implants"]),
+            "--sleeves", str(files_hp["sleeves"]), "--drills", str(files_hp["drills"]),
+            "--pdf", str(pdf_path), "--out", str(out_cat), "--report", str(rep_path),
+        ]) == 1
+        assert "CSV_INVALID_PDF_PAGE" in _read_report(rep_path)["summary"]["error_codes"]
+
+    # 4. Malformed CSV quoting (strict=True) rejected (trailing chars after quote & unclosed quote).
+    hdr = ",".join(importer.IMPLANT_CSV_COLUMNS)
+    for bad_idx, bad_line in enumerate((
+        hdr + '\nACME-IMP-4010,"Ac"meTaper,ACME-RP,standard,4.0,3.2,10.0,4.0,0.5,0.4,4.2,5\n',
+        hdr + '\nACME-IMP-4010,"AcmeTaper,ACME-RP,standard,4.0,3.2,10.0,4.0,0.5,0.4,4.2,5\n',
+    )):
+        files_q = _populate_valid_staging(tmp_path / f"st_q_{bad_idx}", pdf_path)
+        files_q["implants"].write_text(bad_line, encoding="utf-8")
+        assert importer.main([
+            "build", "--meta", str(files_q["meta"]), "--implants", str(files_q["implants"]),
+            "--sleeves", str(files_q["sleeves"]), "--drills", str(files_q["drills"]),
+            "--pdf", str(pdf_path), "--out", str(out_cat), "--report", str(rep_path),
+        ]) == 1
+        assert "CSV_PARSE_ERROR" in _read_report(rep_path)["summary"]["error_codes"]
+
+    # 5. Step tip_length_mm contradiction rejected.
+    files_tip = _populate_valid_staging(tmp_path / "st_tip", pdf_path)
+    _write_csv(
+        files_tip["drills"],
+        importer.DRILL_STEP_CSV_COLUMNS,
+        [
+            ["PROTO-4010-SLV50", "ACME-IMP-4010", "ACME-SLV-50", "1", "ACME-DRL-20", "pilot", "2.0", "22.0", "1.5", "9999", "9"],
+            ["PROTO-4010-SLV50", "ACME-IMP-4010", "ACME-SLV-50", "2", "ACME-DRL-30", "twist", "3.0", "22.0", "1.5", "2.5", "9"],
+            ["PROTO-4010-SLV50", "ACME-IMP-4010", "ACME-SLV-50", "3", "ACME-DRL-38", "final", "3.8", "22.0", "1.5", "0.7", "10"],
+        ],
+    )
+    assert importer.main([
+        "build", "--meta", str(files_tip["meta"]), "--implants", str(files_tip["implants"]),
+        "--sleeves", str(files_tip["sleeves"]), "--drills", str(files_tip["drills"]),
+        "--pdf", str(pdf_path), "--out", str(out_cat), "--report", str(rep_path),
+    ]) == 1
+    tip_codes = _read_report(rep_path)["summary"]["error_codes"]
+    assert "INVALID_DRILL_TIP_LENGTH" in tip_codes
+    assert "DRILL_TIP_LENGTH_MISMATCH" in tip_codes
+
+    # 6. Pre-verified meta with blank hash/0 size blocked; human_verified=False with reviewer blocked.
+    files_pv = _populate_valid_staging(
+        tmp_path / "st_pv", pdf_path,
+        human_verified=True, verified_by="BAC-SI-TAI-MAY", verified_at="2026-12-19T09:00:00Z",
+    )
+    assert importer.main([
+        "build", "--meta", str(files_pv["meta"]), "--implants", str(files_pv["implants"]),
+        "--sleeves", str(files_pv["sleeves"]), "--drills", str(files_pv["drills"]),
+        "--pdf", str(pdf_path), "--out", str(out_cat), "--report", str(rep_path),
+    ]) == 1
+    assert "PROVENANCE_PREVERIFIED_HASH_REQUIRED" in _read_report(rep_path)["summary"]["error_codes"]
+
+    files_inc = _populate_valid_staging(
+        tmp_path / "st_inc", pdf_path,
+        human_verified=False, verified_by="BAC-SI-TAI-MAY", verified_at=None,
+    )
+    assert importer.main([
+        "build", "--meta", str(files_inc["meta"]), "--implants", str(files_inc["implants"]),
+        "--sleeves", str(files_inc["sleeves"]), "--drills", str(files_inc["drills"]),
+        "--pdf", str(pdf_path), "--out", str(out_cat), "--report", str(rep_path),
+    ]) == 1
+    assert "PROVENANCE_INCONSISTENT_VERIFICATION" in _read_report(rep_path)["summary"]["error_codes"]
+
+    # 7. Duplicate JSON key rejected before assembly (returns None).
+    files_dk = _populate_valid_staging(tmp_path / "st_dk", pdf_path)
+    raw_dk = files_dk["meta"].read_text(encoding="utf-8").replace(
+        '"is_template": false,', '"is_template": true,\n  "is_template": false,'
+    )
+    files_dk["meta"].write_text(raw_dk, encoding="utf-8")
+    loaded_dk, dk_errs = importer._load_strict_json(files_dk["meta"], target="meta")
+    assert loaded_dk is None
+    assert any(e["code"] == "DUPLICATE_JSON_KEY" for e in dk_errs)
+
+    # 8. Underscore comment PHI key & duplicate meta.items / meta.drill_kit.drill_protocol rejected.
+    files_us = _populate_valid_staging(
+        tmp_path / "st_us", pdf_path,
+        meta_overrides={"_patient_name": "patient@clinic.example", "items": []},
+    )
+    m_us = json.loads(files_us["meta"].read_text(encoding="utf-8"))
+    m_us["drill_kit"]["drill_protocol"] = []
+    files_us["meta"].write_text(json.dumps(m_us), encoding="utf-8")
+    assert importer.main([
+        "build", "--meta", str(files_us["meta"]), "--implants", str(files_us["implants"]),
+        "--sleeves", str(files_us["sleeves"]), "--drills", str(files_us["drills"]),
+        "--pdf", str(pdf_path), "--out", str(out_cat), "--report", str(rep_path),
+    ]) == 1
+    us_codes = _read_report(rep_path)["summary"]["error_codes"]
+    assert "PHI_EMAIL" in us_codes
+    assert "DUPLICATE_IMPLANTS_SOURCE" in us_codes
+    assert "DUPLICATE_DRILL_PROTOCOL_SOURCE" in us_codes
+
+    # 9. --out being a directory, --out matching input, and --report matching --out fail cleanly.
+    out_dir = tmp_path / "out_is_dir"
+    out_dir.mkdir()
+    files_io = _populate_valid_staging(tmp_path / "st_io", pdf_path)
+    assert importer.main([
+        "build", "--meta", str(files_io["meta"]), "--implants", str(files_io["implants"]),
+        "--sleeves", str(files_io["sleeves"]), "--drills", str(files_io["drills"]),
+        "--pdf", str(pdf_path), "--out", str(out_dir), "--report", str(rep_path),
+    ]) == 1
+    assert "OUTPUT_NOT_REGULAR_FILE" in _read_report(rep_path)["summary"]["error_codes"]
+    assert str(out_dir) not in rep_path.read_text(encoding="utf-8")
+
+    assert importer.main([
+        "build", "--meta", str(files_io["meta"]), "--implants", str(files_io["implants"]),
+        "--sleeves", str(files_io["sleeves"]), "--drills", str(files_io["drills"]),
+        "--pdf", str(pdf_path), "--out", str(files_io["meta"]), "--report", str(rep_path),
+    ]) == 1
+    assert "OUTPUT_CONFLICTS_WITH_INPUT" in _read_report(rep_path)["summary"]["error_codes"]
+
+    assert importer.main([
+        "build", "--meta", str(files_io["meta"]), "--implants", str(files_io["implants"]),
+        "--sleeves", str(files_io["sleeves"]), "--drills", str(files_io["drills"]),
+        "--pdf", str(pdf_path), "--out", str(out_cat), "--report", str(out_cat),
+    ]) == 1
+    assert not out_cat.exists()
+
+    # 10. NFC/NFD visually identical duplicate implant ref rejected.
+    files_nfc = _populate_valid_staging(tmp_path / "st_nfc", pdf_path)
+    _write_csv(
+        files_nfc["implants"],
+        importer.IMPLANT_CSV_COLUMNS,
+        [
+            ["ACME-\u00c9-1", "AcmeTaper", "ACME-RP", "standard", "4.0", "3.2", "10.0", "4.0", "0.5", "0.4", "4.2", "5"],
+            ["ACME-E\u0301-1", "AcmeTaper", "ACME-RP", "standard", "4.0", "3.2", "10.0", "4.0", "0.5", "0.4", "4.2", "5"],
+        ],
+    )
+    assert importer.main([
+        "build", "--meta", str(files_nfc["meta"]), "--implants", str(files_nfc["implants"]),
+        "--sleeves", str(files_nfc["sleeves"]), "--drills", str(files_nfc["drills"]),
+        "--pdf", str(pdf_path), "--out", str(out_cat), "--report", str(rep_path),
+    ]) == 1
+    assert "CSV_DUPLICATE_REF" in _read_report(rep_path)["summary"]["error_codes"]
+
+
+# ---------------------------------------------------------------------------
+# 6. Python 3.9 AST, zero qt/slicer imports, zero bare except: pass
 # ---------------------------------------------------------------------------
 
 def test_python39_ast_zero_gui_imports_and_zero_bare_except_pass() -> None:

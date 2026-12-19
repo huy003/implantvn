@@ -76,7 +76,7 @@ python -X utf8 scripts/check_l6_data_readiness.py \
 ## 3. Strict Data-Entry & Safety Rules (Fail-Closed)
 
 1. **Units & Decimals:** All physical dimensions are strictly in millimetres (`mm`) using decimal dot `.` (e.g., `4.0`, `10.5`). Comma decimals (`4,0`), `NaN`/`Inf`, and empty required cells are rejected — missing cells are **never** defaulted to `0.0`.
-2. **Exact CSV Headers & No Formulas:** Do not rename, reorder, add, or drop CSV columns. String cells starting with `=`, `+`, `-`, or `@` are rejected (CSV formula injection guard).
+2. **Exact CSV Headers, Strict Quoting & No Formulas:** Do not rename, reorder, add, or drop CSV columns. Malformed CSV quoting is rejected (`strict=True`). String cells starting with `=`, `+`, `-`, `@`, Unicode minus `−`, or fullwidth equivalents (`＝`, `＋`, `－`, `＠`) are rejected (CSV formula injection guard).
 3. **PDF Page Citations:** Every implant, sleeve, and drill step row must include `pdf_page` as an integer `>= 1`.
 4. **ASCII / Latin-Vietnamese Text Only:** Transcribe bilingual manufacturer PDFs (e.g., Korean/Japanese/Chinese/Russian sections) into English/Latin-Vietnamese text only — non-Latin script characters trigger `PHI_FORBIDDEN_UNICODE`. Standard dental diameter prefix `Ø` before digits (e.g., `Ø4.0`) and `®`/`™` are permitted.
 5. **Zero PHI & Zero F06 Claims:** Never include patient names, emails, phone numbers, `>= 9`-digit numeric IDs, DICOM tags, local filesystem paths, or quantitative bone-density / HU / Misch (`D1`–`D4`) claims.

@@ -20,7 +20,10 @@ from contextlib import suppress
 import csv
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+import errno
+from fractions import Fraction
 import hashlib
+import io
 import json
 import math
 import os
@@ -29,7 +32,7 @@ import re
 import stat
 import sys
 import tempfile
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, BinaryIO, Dict, List, Optional, Sequence, Set, Tuple
 import unicodedata
 from urllib.parse import urlsplit
 
@@ -41,10 +44,10 @@ from ivn.atomic_io import atomic_replace_with_retry
 from ivn.catalog import (
     COMMERCIAL_TEMPLATE_PLACEHOLDER_LABEL,
     REQUIRED_UNIT,
+    _CANONICAL_TPL_READMES,
     _validate_commercial_dicts,
     scan_catalog_f06,
     scan_catalog_phi,
-    validate_commercial_catalog_bundle,
 )
 from ivn.decision.model import _is_ai as _decision_is_ai
 from ivn.decision.model import _validate_reviewer as _decision_validate_reviewer
@@ -115,7 +118,9 @@ _ALLOWED_OS_ROOT_SYMLINKS: Dict[str, Dict[str, str]] = {
     },
 }
 
-_FORMULA_PREFIXES: Tuple[str, ...] = ("=", "+", "-", "@")
+_FORMULA_PREFIXES: Tuple[str, ...] = ("=", "+", "-", "@", "\u2212")
+_RESERVED_LOCAL_TLDS: Tuple[str, ...] = (".invalid", ".localhost", ".local")
+_MAX_INT_DIGITS = 18
 _NON_FINITE_TOKENS = frozenset({
     "nan",
     "+nan",
@@ -147,7 +152,8 @@ _WORD_TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
 # Character-class path regex avoids triggering static path scanners while catching raw host paths.
 _HOST_PATH_RE = re.compile(
     r"(?:"
-    r"[/](?:Users|home|private|var|tmp|Volumes|opt|srv|mnt|Applications)[/][^\s\"']+"
+    r"[/](?:Users|home|private|var|tmp|Volumes|opt|srv|mnt|Applications|etc)[/][^\s\"']+"
+    r"|(?<![A-Za-z0-9_/])~[/\\][^\s\"']+"
     r"|(?<![A-Za-z0-9_])[A-Za-z]:[\\/][^\s\"']+"
     r"|\\\\[A-Za-z0-9._-]+\\[^\s\"']+"
     r"|file:[/]{2,}[^\s\"']+"
@@ -227,12 +233,9 @@ def _is_existing_symlink_or_junction(path: Path) -> bool:
     return bool(file_attrs & _FILE_ATTRIBUTE_REPARSE_POINT)
 
 
-def _path_chain_has_symlink(path: Path) -> bool:
-    """Check *path* and every existing ancestor directory for symlinks/junctions."""
-    raw = os.fspath(path)
-    if not isinstance(raw, str) or not raw.strip() or "\x00" in raw:
-        return True
-    cur = Path(os.path.abspath(raw))
+def _ancestor_chain_has_symlink(path: Path) -> bool:
+    """Check *path* and every existing ancestor directory (normalized) for symlinks/junctions."""
+    cur = path
     while True:
         parent = cur.parent
         if parent == cur:
@@ -243,12 +246,139 @@ def _path_chain_has_symlink(path: Path) -> bool:
     return False
 
 
+def _path_chain_has_symlink(path: Path) -> bool:
+    """Check *path* raw components (catching ``link/..`` traversals) and ancestors for symlinks/junctions."""
+    raw = os.fspath(path)
+    if not isinstance(raw, str) or not raw.strip() or "\x00" in raw:
+        return True
+    p = Path(raw)
+    if p.is_absolute():
+        cur = Path(p.anchor)
+        rem_parts = p.parts[1:]
+    elif p.drive and not p.root:
+        base = Path(os.path.abspath(p.drive))
+        if _ancestor_chain_has_symlink(base):
+            return True
+        cur = base
+        rem_parts = p.parts[1:]
+    else:
+        try:
+            cwd = Path(os.getcwd())
+        except OSError:
+            return True
+        if _ancestor_chain_has_symlink(cwd):
+            return True
+        cur = cwd
+        rem_parts = p.parts
+
+    for part in rem_parts:
+        if part in ("", "."):
+            continue
+        candidate = cur / part
+        if _is_existing_symlink_or_junction(candidate) and not _is_allowed_os_root_symlink(candidate):
+            return True
+        cur = cur.parent if part == ".." else candidate
+    return False
+
+
+def _open_regular_nofollow_binary(path: Path) -> BinaryIO:
+    """Open *path* for binary reading without following leaf symlinks (POSIX ``O_NOFOLLOW`` + ``fstat``)."""
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(os.fspath(path), flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            if stat.S_ISDIR(st.st_mode):
+                raise IsADirectoryError(errno.EISDIR, "NOT_REGULAR_FILE")
+            raise OSError(errno.EINVAL, "NOT_REGULAR_FILE")
+        return os.fdopen(fd, "rb")
+    except BaseException:
+        with suppress(OSError):
+            os.close(fd)
+        raise
+
+
+def _paths_conflict(a: Path, b: Path) -> bool:
+    """Return True if *a* and *b* refer to the same file path (case-normalized or same inode)."""
+    a_abs = os.path.normcase(os.path.abspath(os.fspath(a)))
+    b_abs = os.path.normcase(os.path.abspath(os.fspath(b)))
+    if a_abs == b_abs:
+        return True
+    if _path_chain_has_symlink(a) or _path_chain_has_symlink(b):
+        return False
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
+
+
+def _validate_output_path(path: Path, *, target: str, code_prefix: str) -> Optional[Dict[str, str]]:
+    """Fail-closed preflight check for writable output/report file paths (no path echo)."""
+    if _path_chain_has_symlink(path):
+        return _make_finding(
+            f"{code_prefix}_SYMLINK_REJECTED",
+            target,
+            "$",
+            f"Target {target} path contains a symlink or junction.",
+        )
+    try:
+        st = path.lstat()
+    except FileNotFoundError:
+        st = None
+    except NotADirectoryError:
+        return _make_finding(
+            f"{code_prefix}_NOT_DIRECTORY",
+            target,
+            "$",
+            f"Parent component of target {target} path is not a directory.",
+        )
+    except OSError:
+        return _make_finding(
+            f"{code_prefix}_WRITE_ERROR",
+            target,
+            "$",
+            f"Unable to inspect target {target} path.",
+        )
+    if st is not None and not stat.S_ISREG(st.st_mode):
+        return _make_finding(
+            f"{code_prefix}_NOT_REGULAR_FILE",
+            target,
+            "$",
+            f"Target {target} path exists and is not a regular file.",
+        )
+    parent = path.parent
+    try:
+        parent_st = parent.lstat()
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return _make_finding(
+            f"{code_prefix}_NOT_DIRECTORY",
+            target,
+            "$",
+            f"Unable to inspect parent directory of target {target} path.",
+        )
+    if not stat.S_ISDIR(parent_st.st_mode):
+        return _make_finding(
+            f"{code_prefix}_NOT_DIRECTORY",
+            target,
+            "$",
+            f"Parent component of target {target} path is not a directory.",
+        )
+    return None
+
+
 def _atomic_write_bytes(path: Path, payload: bytes) -> None:
-    if _path_chain_has_symlink(path):
-        raise ImporterError("OUTPUT_SYMLINK_REJECTED", "Refusing to write through a symlink or junction.")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if _path_chain_has_symlink(path):
-        raise ImporterError("OUTPUT_SYMLINK_REJECTED", "Refusing to write through a symlink or junction.")
+    err = _validate_output_path(path, target="output", code_prefix="OUTPUT")
+    if err is not None:
+        raise ImporterError(err["code"], err["message"])
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        raise ImporterError("OUTPUT_WRITE_ERROR", "Unable to create parent directory for output file.") from None
+    err = _validate_output_path(path, target="output", code_prefix="OUTPUT")
+    if err is not None:
+        raise ImporterError(err["code"], err["message"])
     tmp = tempfile.NamedTemporaryFile(dir=path.parent, prefix=".ivn-cat-", suffix=".tmp", delete=False)
     tmp_path = Path(tmp.name)
     try:
@@ -257,6 +387,10 @@ def _atomic_write_bytes(path: Path, payload: bytes) -> None:
             tmp.flush()
             os.fsync(tmp.fileno())
         atomic_replace_with_retry(tmp_path, path)
+    except OSError:
+        with suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+        raise ImporterError("OUTPUT_WRITE_ERROR", "Failed to atomically write output file.") from None
     except BaseException:
         with suppress(OSError):
             tmp_path.unlink(missing_ok=True)
@@ -356,6 +490,8 @@ def _validate_https_url(url: Any) -> Optional[Tuple[str, str]]:
         return ("PROVENANCE_INVALID_URL", "provenance.manufacturer_pdf_url must be a non-empty trimmed HTTPS URL.")
     if any(ch.isspace() for ch in url):
         return ("PROVENANCE_INVALID_URL", "provenance.manufacturer_pdf_url must not contain whitespace.")
+    if "\\" in url:
+        return ("PROVENANCE_INVALID_URL", "provenance.manufacturer_pdf_url must not contain backslashes.")
     parsed = urlsplit(url)
     if parsed.scheme.lower() != "https":
         return ("PROVENANCE_URL_NOT_HTTPS", "provenance.manufacturer_pdf_url must use strict https:// scheme.")
@@ -363,9 +499,19 @@ def _validate_https_url(url: Any) -> Optional[Tuple[str, str]]:
         return ("PROVENANCE_URL_NOT_HTTPS", "provenance.manufacturer_pdf_url must be a public https:// URL, not a local path.")
     if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
         return ("PROVENANCE_INVALID_URL", "provenance.manufacturer_pdf_url must not include userinfo or email credentials.")
+    if parsed.netloc.endswith(":"):
+        return ("PROVENANCE_INVALID_URL", "provenance.manufacturer_pdf_url must not contain an empty port.")
+    try:
+        port = parsed.port
+    except ValueError:
+        return ("PROVENANCE_INVALID_URL", "provenance.manufacturer_pdf_url contains an invalid port.")
+    if port is not None and not (1 <= port <= 65535):
+        return ("PROVENANCE_INVALID_URL", "provenance.manufacturer_pdf_url contains an out-of-range port.")
     host = parsed.hostname or ""
     if not _SAFE_HOSTNAME_RE.fullmatch(host):
         return ("PROVENANCE_INVALID_URL", "provenance.manufacturer_pdf_url must have a valid domain hostname.")
+    if host.lower().endswith(_RESERVED_LOCAL_TLDS):
+        return ("PROVENANCE_INVALID_URL", "provenance.manufacturer_pdf_url must not use a reserved local/invalid domain.")
     return None
 
 
@@ -402,7 +548,7 @@ def audit_pdf_file(pdf_path: Path) -> Tuple[Optional[PdfAuditResult], List[Dict[
     byte_size = 0
     header = b""
     try:
-        with pdf_path.open("rb") as fh:
+        with _open_regular_nofollow_binary(pdf_path) as fh:
             while True:
                 chunk = fh.read(65536)
                 if not chunk:
@@ -412,8 +558,20 @@ def audit_pdf_file(pdf_path: Path) -> Tuple[Optional[PdfAuditResult], List[Dict[
                     header += chunk[:need]
                 hasher.update(chunk)
                 byte_size += len(chunk)
-    except OSError:
-        errors.append(_make_finding("PDF_READ_ERROR", "pdf", "$", "Unable to read specified PDF file."))
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            errors.append(
+                _make_finding(
+                    "PDF_SYMLINK_REJECTED",
+                    "pdf",
+                    "$",
+                    "PDF path is a symlink (rejected fail-closed).",
+                )
+            )
+        elif str(exc.strerror) == "NOT_REGULAR_FILE":
+            errors.append(_make_finding("PDF_NOT_REGULAR_FILE", "pdf", "$", "Specified PDF path is not a regular file."))
+        else:
+            errors.append(_make_finding("PDF_READ_ERROR", "pdf", "$", "Unable to read specified PDF file."))
         return None, errors
 
     if byte_size == 0:
@@ -465,8 +623,28 @@ def _load_strict_json(path: Path, *, target: str) -> Tuple[Optional[Dict[str, An
         return None, errors
 
     try:
-        text = path.read_text(encoding="utf-8-sig")
-    except (OSError, UnicodeDecodeError):
+        with _open_regular_nofollow_binary(path) as fh:
+            text = fh.read().decode("utf-8-sig")
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            errors.append(
+                _make_finding(
+                    f"{target.upper()}_SYMLINK_REJECTED",
+                    target,
+                    "$",
+                    f"Specified {target} file is a symlink.",
+                )
+            )
+        elif str(exc.strerror) == "NOT_REGULAR_FILE":
+            errors.append(
+                _make_finding(f"{target.upper()}_NOT_REGULAR_FILE", target, "$", f"Specified {target} path is not a regular file.")
+            )
+        else:
+            errors.append(
+                _make_finding("INVALID_UTF8_FILE", target, "$", f"Cannot read {target} file as valid UTF-8.")
+            )
+        return None, errors
+    except UnicodeDecodeError:
         errors.append(
             _make_finding("INVALID_UTF8_FILE", target, "$", f"Cannot read {target} file as valid UTF-8.")
         )
@@ -508,6 +686,8 @@ def _load_strict_json(path: Path, *, target: str) -> Tuple[Optional[Dict[str, An
         )
         return None, errors
 
+    if errors:
+        return None, errors
     if not isinstance(raw, dict):
         errors.append(_make_finding("ROOT_NOT_OBJECT", target, "$", f"Root of {target} JSON must be an object."))
         return None, errors
@@ -547,43 +727,67 @@ def _read_csv_rows(
     rows: List[Tuple[int, Dict[str, str]]] = []
     expected_list = list(expected_columns)
     try:
-        with path.open("r", encoding="utf-8-sig", newline="") as fh:
-            reader = csv.reader(fh)
-            header = next(reader, None)
-            if header is None:
-                errors.append(_make_finding("CSV_EMPTY_FILE", target, "$", f"{target} CSV file is empty."))
-                return [], errors
-            if header != expected_list:
-                errors.append(
-                    _make_finding(
-                        "CSV_HEADER_MISMATCH",
-                        target,
-                        "$[0]",
-                        f"{target} CSV header does not match required exact columns.",
-                    )
-                )
-                return [], errors
-            for line_num, raw_row in enumerate(reader, start=2):
-                if not raw_row:
-                    continue
-                if len(raw_row) != len(expected_list):
+        with _open_regular_nofollow_binary(path) as raw_fh:
+            with io.TextIOWrapper(raw_fh, encoding="utf-8-sig", newline="") as fh:
+                reader = csv.reader(fh, strict=True)
+                header = next(reader, None)
+                if header is None:
+                    errors.append(_make_finding("CSV_EMPTY_FILE", target, "$", f"{target} CSV file is empty."))
+                    return [], errors
+                if header != expected_list:
                     errors.append(
                         _make_finding(
-                            "CSV_ROW_COLUMN_COUNT_MISMATCH",
+                            "CSV_HEADER_MISMATCH",
                             target,
-                            f"row[{line_num}]",
-                            f"Row {line_num} has {len(raw_row)} columns; expected {len(expected_list)}.",
+                            "$[0]",
+                            f"{target} CSV header does not match required exact columns.",
                         )
                     )
-                    continue
-                rows.append((line_num, dict(zip(expected_list, raw_row))))
-    except (OSError, UnicodeDecodeError, csv.Error):
+                    return [], errors
+                for line_num, raw_row in enumerate(reader, start=2):
+                    if not raw_row:
+                        continue
+                    if len(raw_row) != len(expected_list):
+                        errors.append(
+                            _make_finding(
+                                "CSV_ROW_COLUMN_COUNT_MISMATCH",
+                                target,
+                                f"row[{line_num}]",
+                                f"Row {line_num} has {len(raw_row)} columns; expected {len(expected_list)}.",
+                            )
+                        )
+                        continue
+                    rows.append((line_num, dict(zip(expected_list, raw_row))))
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            errors.append(
+                _make_finding("CSV_SYMLINK_REJECTED", target, "$", f"Specified {target} CSV is a symlink.")
+            )
+        elif str(exc.strerror) == "NOT_REGULAR_FILE":
+            errors.append(
+                _make_finding("CSV_NOT_REGULAR_FILE", target, "$", f"Specified {target} CSV is not a regular file.")
+            )
+        else:
+            errors.append(_make_finding("CSV_PARSE_ERROR", target, "$", f"Cannot parse {target} CSV as valid UTF-8 CSV."))
+        return [], errors
+    except (UnicodeDecodeError, csv.Error):
         errors.append(_make_finding("CSV_PARSE_ERROR", target, "$", f"Cannot parse {target} CSV as valid UTF-8 CSV."))
         return [], errors
 
     if not rows and not errors:
         errors.append(_make_finding("CSV_NO_DATA_ROWS", target, "$", f"{target} CSV contains header only (no data rows)."))
     return rows, errors
+
+
+def _starts_with_formula_prefix(raw_cell: str, stripped: str, prefixes: Tuple[str, ...] = _FORMULA_PREFIXES) -> bool:
+    if (raw_cell and raw_cell[0] in prefixes) or (stripped and stripped[0] in prefixes):
+        return True
+    raw_norm = unicodedata.normalize("NFKC", raw_cell)
+    stripped_norm = raw_norm.strip()
+    return bool(
+        (raw_norm and raw_norm[0] in prefixes)
+        or (stripped_norm and stripped_norm[0] in prefixes)
+    )
 
 
 def _parse_csv_string(
@@ -600,7 +804,7 @@ def _parse_csv_string(
         )
         return None
     stripped = raw_cell.strip()
-    if (raw_cell and raw_cell[0] in _FORMULA_PREFIXES) or (stripped and stripped[0] in _FORMULA_PREFIXES):
+    if _starts_with_formula_prefix(raw_cell, stripped):
         errors.append(
             _make_finding(
                 "CSV_FORMULA_INJECTION",
@@ -634,7 +838,7 @@ def _parse_csv_float(
         )
         return None
     stripped = raw_cell.strip()
-    if (raw_cell and raw_cell[0] in ("=", "@")) or (stripped and stripped[0] in ("=", "@")):
+    if _starts_with_formula_prefix(raw_cell, stripped, ("=", "@")):
         errors.append(
             _make_finding(
                 "CSV_FORMULA_INJECTION",
@@ -675,7 +879,7 @@ def _parse_csv_float(
             )
         )
         return None
-    if stripped[0] in ("+", "-"):
+    if _starts_with_formula_prefix(raw_cell, stripped, ("+", "-", "\u2212")):
         if not _SIGNED_DECIMAL_RE.fullmatch(stripped):
             errors.append(
                 _make_finding(
@@ -734,7 +938,7 @@ def _parse_csv_positive_int(
         )
         return None
     stripped = raw_cell.strip()
-    if (raw_cell and raw_cell[0] in ("=", "@")) or (stripped and stripped[0] in ("=", "@")):
+    if _starts_with_formula_prefix(raw_cell, stripped, ("=", "@")):
         errors.append(
             _make_finding(
                 "CSV_FORMULA_INJECTION",
@@ -760,7 +964,7 @@ def _parse_csv_positive_int(
             _make_finding("CSV_NON_FINITE_NUMBER", target, field_path, "NaN and Infinity are prohibited.")
         )
         return None
-    if stripped[0] in ("+", "-") and not re.fullmatch(r"\A[+-][0-9]+\Z", stripped):
+    if _starts_with_formula_prefix(raw_cell, stripped, ("+", "-", "\u2212")) and not re.fullmatch(r"\A[+-][0-9]+\Z", stripped):
         errors.append(
             _make_finding(
                 "CSV_FORMULA_INJECTION",
@@ -775,7 +979,18 @@ def _parse_csv_positive_int(
             _make_finding(invalid_code, target, field_path, "Expected a positive integer >= 1.")
         )
         return None
-    ival = int(stripped)
+    digits_trimmed = stripped.lstrip("0")
+    if not digits_trimmed:
+        errors.append(
+            _make_finding(invalid_code, target, field_path, "Expected a positive integer >= 1.")
+        )
+        return None
+    if len(digits_trimmed) > _MAX_INT_DIGITS:
+        errors.append(
+            _make_finding(invalid_code, target, field_path, "Integer value exceeds supported range.")
+        )
+        return None
+    ival = int(digits_trimmed)
     if ival < 1:
         errors.append(
             _make_finding(invalid_code, target, field_path, "Expected a positive integer >= 1.")
@@ -831,12 +1046,13 @@ def parse_implants_csv(
         )
 
         if ref is not None:
-            if ref in seen_refs:
+            ref_key = unicodedata.normalize("NFC", ref)
+            if ref_key in seen_refs:
                 errors.append(
                     _make_finding("CSV_DUPLICATE_REF", "implants_csv", f"{prefix}.ref", "Duplicate implant ref in CSV.")
                 )
             else:
-                seen_refs.add(ref)
+                seen_refs.add(ref_key)
 
         item: Dict[str, Any] = {
             "manufacturer": manufacturer,
@@ -906,12 +1122,13 @@ def parse_sleeves_csv(path: Path) -> Tuple[List[Dict[str, Any]], List[Dict[str, 
         )
 
         if ref is not None:
-            if ref in seen_refs:
+            ref_key = unicodedata.normalize("NFC", ref)
+            if ref_key in seen_refs:
                 errors.append(
                     _make_finding("CSV_DUPLICATE_REF", "sleeves_csv", f"{prefix}.ref", "Duplicate sleeve ref in CSV.")
                 )
             else:
-                seen_refs.add(ref)
+                seen_refs.add(ref_key)
 
         if (lip_d is None) != (lip_h is None):
             errors.append(
@@ -949,6 +1166,7 @@ def parse_drill_steps_csv(path: Path) -> Tuple[List[Dict[str, Any]], List[Dict[s
     protocol_order: List[str] = []
     protocols_by_id: Dict[str, Dict[str, Any]] = {}
     seen_pairs: Dict[Tuple[str, str], str] = {}
+    seen_proto_nfc: Dict[str, str] = {}
     seen_step_indices: Dict[str, Set[int]] = {}
     seen_drill_refs: Dict[str, Set[str]] = {}
 
@@ -997,6 +1215,18 @@ def parse_drill_steps_csv(path: Path) -> Tuple[List[Dict[str, Any]], List[Dict[s
             continue
 
         if proto_id not in protocols_by_id:
+            proto_nfc = unicodedata.normalize("NFC", proto_id)
+            if proto_nfc in seen_proto_nfc and seen_proto_nfc[proto_nfc] != proto_id:
+                errors.append(
+                    _make_finding(
+                        "CSV_DUPLICATE_PROTOCOL_ID",
+                        "drills_csv",
+                        f"{prefix}.protocol_id",
+                        "Duplicate protocol_id (Unicode normalization collision) in CSV.",
+                    )
+                )
+            else:
+                seen_proto_nfc[proto_nfc] = proto_id
             protocol_order.append(proto_id)
             protocols_by_id[proto_id] = {
                 "protocol_id": proto_id,
@@ -1045,7 +1275,8 @@ def parse_drill_steps_csv(path: Path) -> Tuple[List[Dict[str, Any]], List[Dict[s
                 seen_step_indices[proto_id].add(step_index)
 
         if drill_ref is not None:
-            if drill_ref in seen_drill_refs[proto_id]:
+            dref_key = unicodedata.normalize("NFC", drill_ref)
+            if dref_key in seen_drill_refs[proto_id]:
                 errors.append(
                     _make_finding(
                         "CSV_DUPLICATE_REF",
@@ -1055,7 +1286,7 @@ def parse_drill_steps_csv(path: Path) -> Tuple[List[Dict[str, Any]], List[Dict[s
                     )
                 )
             else:
-                seen_drill_refs[proto_id].add(drill_ref)
+                seen_drill_refs[proto_id].add(dref_key)
 
         step_obj: Dict[str, Any] = {
             "step_index": step_index,
@@ -1072,7 +1303,7 @@ def parse_drill_steps_csv(path: Path) -> Tuple[List[Dict[str, Any]], List[Dict[s
         protocols_by_id[proto_id]["steps"].append(step_obj)
 
     protocols: List[Dict[str, Any]] = []
-    for proto_id in protocol_order:
+    for p_idx, proto_id in enumerate(protocol_order):
         proto = protocols_by_id[proto_id]
         steps = proto["steps"]
         for expected_idx, step in enumerate(steps, start=1):
@@ -1081,7 +1312,7 @@ def parse_drill_steps_csv(path: Path) -> Tuple[List[Dict[str, Any]], List[Dict[s
                     _make_finding(
                         "CSV_BAD_STEP_ORDER",
                         "drills_csv",
-                        f"protocol[{proto_id}].steps[{expected_idx - 1}].step_index",
+                        f"protocol[{p_idx}].steps[{expected_idx - 1}].step_index",
                         "step_index values must be sequential 1..N in CSV order.",
                     )
                 )
@@ -1225,6 +1456,17 @@ def validate_provenance(
         )
 
     verified_by = prov.get("verified_by")
+    verified_at = prov.get("verified_at")
+    if human_verified is False and (verified_by is not None or verified_at is not None):
+        errors.append(
+            _make_finding(
+                "PROVENANCE_INCONSISTENT_VERIFICATION",
+                "provenance",
+                "$.provenance.human_verified",
+                "provenance.verified_by and provenance.verified_at must be null while human_verified is false.",
+            )
+        )
+
     if verified_by is not None:
         if not _is_clean_trimmed_str(verified_by):
             errors.append(
@@ -1266,7 +1508,6 @@ def validate_provenance(
             )
         )
 
-    verified_at = prov.get("verified_at")
     if verified_at is not None:
         if not _parse_iso_aware_timestamp(verified_at):
             errors.append(
@@ -1340,22 +1581,72 @@ def validate_provenance(
 
     kit = catalog_raw.get("drill_kit")
     if isinstance(kit, dict):
+        kit_tip_frac: Optional[Fraction] = None
+        kit_tip = kit.get("drill_tip_length_mm")
+        if (
+            type(kit_tip) in (int, float)
+            and not isinstance(kit_tip, bool)
+            and not (type(kit_tip) is int and abs(kit_tip) > sys.float_info.max)
+        ):
+            kit_tip_f = float(kit_tip)
+            if math.isfinite(kit_tip_f) and 0.05 <= kit_tip_f <= 10.0:
+                kit_tip_frac = Fraction(str(kit_tip_f))
+
         protocols = kit.get("drill_protocol")
         if isinstance(protocols, list):
-            for p_idx, proto in enumerate(protocols):
-                if isinstance(proto, dict) and isinstance(proto.get("steps"), list):
-                    for s_idx, step in enumerate(proto["steps"]):
-                        if isinstance(step, dict):
-                            page = step.get("pdf_page")
-                            if type(page) is not int or page < 1:
-                                errors.append(
-                                    _make_finding(
-                                        "PROVENANCE_INVALID_PDF_PAGE",
-                                        "provenance",
-                                        f"$.drill_kit.drill_protocol[{p_idx}].steps[{s_idx}].pdf_page",
-                                        "Each drill step must cite an integer pdf_page >= 1.",
-                                    )
-                                )
+            is_flat_steps = bool(protocols) and all(
+                isinstance(x, dict) and "steps" not in x and ("drill_ref" in x or "diameter_mm" in x)
+                for x in protocols
+            )
+            step_entries: List[Tuple[str, Any]] = []
+            if is_flat_steps:
+                for s_idx, step in enumerate(protocols):
+                    step_entries.append((f"$.drill_kit.drill_protocol[{s_idx}]", step))
+            else:
+                for p_idx, proto in enumerate(protocols):
+                    if isinstance(proto, dict) and isinstance(proto.get("steps"), list):
+                        for s_idx, step in enumerate(proto["steps"]):
+                            step_entries.append((f"$.drill_kit.drill_protocol[{p_idx}].steps[{s_idx}]", step))
+
+            for step_path, step in step_entries:
+                if not isinstance(step, dict):
+                    continue
+                page = step.get("pdf_page")
+                if type(page) is not int or page < 1:
+                    errors.append(
+                        _make_finding(
+                            "PROVENANCE_INVALID_PDF_PAGE",
+                            "provenance",
+                            f"{step_path}.pdf_page",
+                            "Each drill step must cite an integer pdf_page >= 1.",
+                        )
+                    )
+                if "tip_length_mm" in step and step["tip_length_mm"] is not None:
+                    st_tip = step["tip_length_mm"]
+                    valid_num = (
+                        type(st_tip) in (int, float)
+                        and not isinstance(st_tip, bool)
+                        and not (type(st_tip) is int and abs(st_tip) > sys.float_info.max)
+                    )
+                    st_tip_f = float(st_tip) if valid_num else math.nan
+                    if not (valid_num and math.isfinite(st_tip_f) and 0.05 <= st_tip_f <= 10.0):
+                        errors.append(
+                            _make_finding(
+                                "INVALID_DRILL_TIP_LENGTH",
+                                "provenance",
+                                f"{step_path}.tip_length_mm",
+                                "Drill step tip_length_mm must be a finite number in [0.05, 10.0] mm.",
+                            )
+                        )
+                    elif kit_tip_frac is not None and Fraction(str(st_tip_f)) != kit_tip_frac:
+                        errors.append(
+                            _make_finding(
+                                "DRILL_TIP_LENGTH_MISMATCH",
+                                "provenance",
+                                f"{step_path}.tip_length_mm",
+                                "Drill step tip_length_mm must match drill_kit.drill_tip_length_mm used in stack-up math.",
+                            )
+                        )
 
     return errors
 
@@ -1442,12 +1733,17 @@ def _build_sanitized_report(
         "warnings": combined_warnings,
     }
 
-    # Final zero-PHI (on metadata fields; error codes like PHI_EMAIL are fixed enum names)
-    # and zero-host-path scrub guard across the entire serialized JSON report.
+    # Final zero-PHI (on metadata fields and all finding field_path entries; error codes like
+    # PHI_EMAIL are fixed enum names) and zero-host-path scrub guard across the serialized report.
     meta_probe = {
         k: v for k, v in report.items() if k not in ("errors", "warnings", "summary")
     }
-    if scan_catalog_phi(meta_probe, target="report"):
+    field_paths_probe = [
+        str(entry.get("field_path", ""))
+        for entry in (*combined_errors, *combined_warnings)
+        if isinstance(entry, dict)
+    ]
+    if scan_catalog_phi(meta_probe, target="report") or scan_catalog_phi(field_paths_probe, target="report"):
         raise ImporterError("REPORT_PHI_LEAK_BLOCKED", "Blocked report serialization containing suspected PHI.")
     serialized = json.dumps(report, ensure_ascii=False, allow_nan=False)
     if _HOST_PATH_RE.search(serialized):
@@ -1479,11 +1775,12 @@ def cmd_init_templates(out_dir: Path, *, overwrite: bool = False) -> int:
     for src_name, dst_name in TEMPLATE_OUTPUT_MAP:
         src = TEMPLATES_DIR / src_name
         dst = out_dir / dst_name
-        if not src.is_file() or _path_chain_has_symlink(src):
+        if _path_chain_has_symlink(src) or not src.is_file():
             print(f"FAIL [TEMPLATE_SOURCE_MISSING] Missing canonical template {src_name}.", file=sys.stderr)
             return 1
-        if _path_chain_has_symlink(dst):
-            print(f"FAIL [OUTPUT_SYMLINK_REJECTED] Destination {dst_name} is a symlink or junction.", file=sys.stderr)
+        dst_err = _validate_output_path(dst, target="output", code_prefix="OUTPUT")
+        if dst_err is not None:
+            print(f"FAIL [{dst_err['code']}] {dst_err['message']}", file=sys.stderr)
             return 1
         if dst.exists() and not overwrite:
             print(
@@ -1500,6 +1797,42 @@ def cmd_init_templates(out_dir: Path, *, overwrite: bool = False) -> int:
     return 0
 
 
+def _canonical_vendor_template_readmes() -> Set[str]:
+    allowed: Set[str] = set(_CANONICAL_TPL_READMES)
+    tpl_path = TEMPLATES_DIR / "vendor_bundle_TEMPLATE.json"
+    if not _path_chain_has_symlink(tpl_path):
+        with suppress(OSError, ValueError, KeyError):
+            data = json.loads(tpl_path.read_text(encoding="utf-8-sig"))
+            if isinstance(data, dict) and type(data.get("_README")) is str:
+                allowed.add(data["_README"])
+    return allowed
+
+
+def _scan_meta_underscore_keys(meta_raw: Dict[str, Any], errors: List[Dict[str, str]]) -> None:
+    """Ensure underscore comment keys in meta JSON cannot smuggle PHI, F06 claims, or host paths."""
+    canonical_readmes = _canonical_vendor_template_readmes()
+    extra_keys: Dict[str, Any] = {}
+    for key, val in meta_raw.items():
+        if not (isinstance(key, str) and key.startswith("_")):
+            continue
+        if key == "_README" and type(val) is str and val in canonical_readmes:
+            continue
+        extra_keys[key] = val
+    if not extra_keys:
+        return
+    errors.extend(scan_catalog_phi(extra_keys, target="meta"))
+    errors.extend(scan_catalog_f06(extra_keys, target="meta"))
+    if _HOST_PATH_RE.search(json.dumps(extra_keys, ensure_ascii=False, allow_nan=False)):
+        errors.append(
+            _make_finding(
+                "PHI_USER_PATH",
+                "meta",
+                "$._comment",
+                "Host filesystem path detected in metadata comment key (value redacted).",
+            )
+        )
+
+
 def _assemble_catalog_from_inputs(
     *,
     meta_raw: Dict[str, Any],
@@ -1510,6 +1843,17 @@ def _assemble_catalog_from_inputs(
     errors: List[Dict[str, str]],
 ) -> Dict[str, Any]:
     """Assemble combined catalog JSON strictly without auto-approving or flipping clinical flags."""
+    _scan_meta_underscore_keys(meta_raw, errors)
+    if "items" in meta_raw:
+        errors.append(
+            _make_finding(
+                "DUPLICATE_IMPLANTS_SOURCE",
+                "meta",
+                "$.items",
+                "Declare implants in --implants CSV, not in --meta JSON.",
+            )
+        )
+
     # Copy top-level metadata while dropping comment-only underscore keys (e.g. _README).
     catalog: Dict[str, Any] = {
         key: val for key, val in meta_raw.items() if not (isinstance(key, str) and key.startswith("_"))
@@ -1519,14 +1863,26 @@ def _assemble_catalog_from_inputs(
     if "units" not in catalog:
         catalog["units"] = None
 
-    # Provenance block: bind computed PDF SHA-256 and byte size; fail closed on user mismatch.
+    # Provenance block: bind computed PDF SHA-256 and byte size; fail closed on user mismatch
+    # or pre-verified metadata lacking pre-bound PDF hash/size.
     prov_in = catalog.get("provenance")
     if isinstance(prov_in, dict):
         prov = dict(prov_in)
+        is_pre_verified = prov.get("human_verified") is True
         if pdf_audit is not None:
             existing_sha = prov.get("pdf_sha256")
             if existing_sha is None or existing_sha == "" or existing_sha == COMMERCIAL_TEMPLATE_PLACEHOLDER_LABEL:
-                prov["pdf_sha256"] = pdf_audit.sha256
+                if is_pre_verified:
+                    errors.append(
+                        _make_finding(
+                            "PROVENANCE_PREVERIFIED_HASH_REQUIRED",
+                            "provenance",
+                            "$.provenance.pdf_sha256",
+                            "Pre-verified provenance (human_verified=true) must already specify matching pdf_sha256.",
+                        )
+                    )
+                else:
+                    prov["pdf_sha256"] = pdf_audit.sha256
             elif type(existing_sha) is not str or existing_sha != pdf_audit.sha256:
                 errors.append(
                     _make_finding(
@@ -1539,7 +1895,17 @@ def _assemble_catalog_from_inputs(
 
             existing_size = prov.get("pdf_byte_size")
             if existing_size is None or (type(existing_size) is int and existing_size == 0):
-                prov["pdf_byte_size"] = pdf_audit.byte_size
+                if is_pre_verified:
+                    errors.append(
+                        _make_finding(
+                            "PROVENANCE_PREVERIFIED_HASH_REQUIRED",
+                            "provenance",
+                            "$.provenance.pdf_byte_size",
+                            "Pre-verified provenance (human_verified=true) must already specify matching pdf_byte_size.",
+                        )
+                    )
+                else:
+                    prov["pdf_byte_size"] = pdf_audit.byte_size
             elif type(existing_size) is not int or existing_size != pdf_audit.byte_size:
                 errors.append(
                     _make_finding(
@@ -1584,12 +1950,26 @@ def _assemble_catalog_from_inputs(
     kit_in = catalog.get("drill_kit")
     if isinstance(kit_in, dict):
         kit = dict(kit_in)
+        if "drill_protocol" in kit:
+            errors.append(
+                _make_finding(
+                    "DUPLICATE_DRILL_PROTOCOL_SOURCE",
+                    "meta",
+                    "$.drill_kit.drill_protocol",
+                    "Declare drill protocol steps in --drills CSV, not in --meta drill_kit.",
+                )
+            )
         implant_refs = [item["ref"] for item in items if _is_clean_trimmed_str(item.get("ref"))]
-        existing_compat = kit.get("compatible_implant_refs")
-        if existing_compat is None:
+        if "compatible_implant_refs" not in kit:
             kit["compatible_implant_refs"] = implant_refs
-        elif isinstance(existing_compat, list):
-            if set(existing_compat) != set(implant_refs) or len(existing_compat) != len(implant_refs):
+        else:
+            existing_compat = kit["compatible_implant_refs"]
+            if (
+                not isinstance(existing_compat, list)
+                or not all(type(x) is str for x in existing_compat)
+                or len(existing_compat) != len(implant_refs)
+                or set(existing_compat) != set(implant_refs)
+            ):
                 errors.append(
                     _make_finding(
                         "KIT_IMPLANT_REF_MISMATCH",
@@ -1598,15 +1978,6 @@ def _assemble_catalog_from_inputs(
                         "meta.drill_kit.compatible_implant_refs does not match parsed --implants CSV refs.",
                     )
                 )
-        else:
-            errors.append(
-                _make_finding(
-                    "KIT_IMPLANT_REF_MISMATCH",
-                    "meta",
-                    "$.drill_kit.compatible_implant_refs",
-                    "meta.drill_kit.compatible_implant_refs must be a list of implant refs.",
-                )
-            )
         kit["drill_protocol"] = protocols
         catalog["drill_kit"] = kit
     else:
@@ -1645,11 +2016,30 @@ def cmd_build(
 ) -> int:
     """Build and strictly validate a vendor catalog JSON from audited CSV/JSON + PDF."""
     pre_errors: List[Dict[str, str]] = []
+    input_paths: Tuple[Path, ...] = (meta_path, implants_path, sleeves_path, drills_path, pdf_path)
 
-    if _path_chain_has_symlink(out_path):
+    out_err = _validate_output_path(out_path, target="output", code_prefix="OUTPUT")
+    if out_err is not None:
+        pre_errors.append(out_err)
+    elif any(_paths_conflict(out_path, src) for src in input_paths):
         pre_errors.append(
-            _make_finding("OUTPUT_SYMLINK_REJECTED", "output", "$", "Target --out path contains a symlink or junction.")
+            _make_finding(
+                "OUTPUT_CONFLICTS_WITH_INPUT",
+                "output",
+                "$",
+                "Target --out path must not match any input file path.",
+            )
         )
+
+    if report_path is not None:
+        rep_err = _validate_output_path(report_path, target="report", code_prefix="REPORT")
+        if rep_err is not None:
+            raise ImporterError(rep_err["code"], rep_err["message"])
+        if _paths_conflict(report_path, out_path) or any(_paths_conflict(report_path, src) for src in input_paths):
+            raise ImporterError(
+                "REPORT_CONFLICTS_WITH_IO",
+                "Target --report path must not match --out or any input file path.",
+            )
 
     pdf_audit, pdf_errors = audit_pdf_file(pdf_path)
     pre_errors.extend(pdf_errors)
@@ -1682,7 +2072,7 @@ def cmd_build(
     prov_errors: List[Dict[str, str]] = []
     real_setup_valid = False
 
-    if isinstance(meta_raw, dict):
+    if isinstance(meta_raw, dict) and not meta_errors:
         catalog_raw = _assemble_catalog_from_inputs(
             meta_raw=meta_raw,
             items=items,
@@ -1721,14 +2111,15 @@ def cmd_build(
         pdf_audit=pdf_audit,
         catalog_raw=catalog_raw,
     )
-    _write_optional_report(report_path, report)
 
     if not report["valid"] or catalog_raw is None:
+        _write_optional_report(report_path, report)
         codes = ", ".join(report["summary"]["error_codes"]) or "VALIDATION_FAILED"
         print(f"FAIL [BUILD] Catalog build blocked ({codes}).", file=sys.stderr)
         return 1
 
     _atomic_write_json(out_path, catalog_raw)
+    _write_optional_report(report_path, report)
     print(
         f"OK [BUILD] status={report['commercial_status']} "
         f"implants={report['summary']['implant_count']} "
@@ -1749,6 +2140,16 @@ def cmd_verify(
     """Verify an existing vendor catalog JSON against its manufacturer PDF and commercial rules."""
     pre_errors: List[Dict[str, str]] = []
 
+    if report_path is not None:
+        rep_err = _validate_output_path(report_path, target="report", code_prefix="REPORT")
+        if rep_err is not None:
+            raise ImporterError(rep_err["code"], rep_err["message"])
+        if _paths_conflict(report_path, catalog_path) or _paths_conflict(report_path, pdf_path):
+            raise ImporterError(
+                "REPORT_CONFLICTS_WITH_IO",
+                "Target --report path must not match --catalog or --pdf.",
+            )
+
     pdf_audit, pdf_errors = audit_pdf_file(pdf_path)
     pre_errors.extend(pdf_errors)
 
@@ -1760,7 +2161,13 @@ def cmd_verify(
     real_setup_valid = False
 
     if catalog_raw is not None and not cat_errors:
-        commercial_report = validate_commercial_catalog_bundle(catalog_path)
+        commercial_report = _validate_commercial_dicts(
+            catalog_raw,
+            None,
+            bundle_mode="combined",
+            catalog_provided=True,
+            kit_provided=False,
+        )
         prov_errors = validate_provenance(
             catalog_raw,
             pdf_audit=pdf_audit,
@@ -1768,6 +2175,7 @@ def cmd_verify(
         )
         if (
             not pre_errors
+            and not prov_errors
             and commercial_report.get("valid") is True
             and commercial_report.get("status") == "READY_FOR_L6"
         ):
