@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import dataclasses
 import hashlib
+import logging
 import math
 import os
 import time
@@ -680,9 +681,36 @@ def _surface_samples(v: np.ndarray, f: np.ndarray, h_mm: float, max_order: int =
     return np.concatenate(pts), np.concatenate(idx)
 
 
+_LOG = logging.getLogger("ivn.guide_body")
+_DISABLE_NATIVE_BVH_ENV = "IVN_DISABLE_NATIVE_BVH"
+_DISABLE_NATIVE_BVH_VALUES = ("1", "true", "yes", "on")
+
+
+def _native_bvh_module() -> Any:
+    """Return ``ivn._bvh_native`` when enabled and loadable, else ``None``."""
+    if os.environ.get(_DISABLE_NATIVE_BVH_ENV, "").strip().lower() in _DISABLE_NATIVE_BVH_VALUES:
+        return None
+    from ivn import _bvh_native
+
+    try:
+        if not _bvh_native.bvh_available():
+            return None
+    except (_bvh_native.BVHUnavailableError, OSError) as exc:
+        _LOG.debug("native ivn_bvh unavailable (%s); falling back to Python", exc)
+        return None
+    return _bvh_native
+
+
 def _winding_numbers(points: np.ndarray, v: np.ndarray, f: np.ndarray, budget: int = 3_000_000) -> np.ndarray:
     """Số quấn tổng quát (Van Oosterom-Strackee) của mesh quanh từng điểm: ~1 trong vật rắn, ~0 ngoài.
     Độc lập hoàn toàn với ``_rho``/SDF lưới (dùng làm phép đo lỗ khoan độc lập)."""
+    if points.shape[0] > 0 and f.shape[0] > 0:
+        native_bvh = _native_bvh_module()
+        if native_bvh is not None:
+            try:
+                return native_bvh.winding_numbers_native(v, f, points, n_threads=0)
+            except native_bvh.BVHUnavailableError as exc:
+                _LOG.debug("native winding_numbers unavailable (%s); falling back to NumPy", exc)
     a = np.asarray(v[f[:, 0]], dtype=np.float64)
     b = np.asarray(v[f[:, 1]], dtype=np.float64)
     c = np.asarray(v[f[:, 2]], dtype=np.float64)
@@ -926,8 +954,6 @@ def min_wall_thickness(
     fn = np.cross(b - a, c - a)
     area2 = np.linalg.norm(fn, axis=1)
     fn_u = fn / np.where(area2 > 0, area2, 1.0)[:, None]
-    index = TriIndex(a, b, c)
-    e1, e2 = b - a, c - a
     diag = float(np.linalg.norm(v.max(axis=0) - v.min(axis=0))) if len(v) else 1.0
     t_min = _RAY_T_MIN * max(diag, 1.0)
     cnt = {"n_invalid": 0, "n_sub_eps": 0, "n_unbounded": 0}
@@ -936,40 +962,53 @@ def min_wall_thickness(
     vf_face = vf_order // 3
     vf_start = np.concatenate([[0], np.cumsum(np.bincount(f.ravel(), minlength=len(v)))])
 
-    # A11-21: broadphase theo đoạn tia: tầm L chia các đoạn dài cap/K, mỗi đoạn một quả cầu quanh trung điểm (hợp các cầu phủ trọn đoạn tia),
-    # truy vấn bằng ``sparse_distance_matrix``, lọc tâm tam giác cách đường tia <= bán kính tam giác rồi mới Moller-Trumbore.
-    from scipy.spatial import cKDTree
-
     seg_len = cap_mm / _RAY_SEGMENTS
-    r_seg = seg_len / 2.0
+    full_reach = diag * 1.01 + seg_len
+    native_bvh = _native_bvh_module()
+    py_ray_state: Optional[Tuple[TriIndex, Callable[..., Tuple[np.ndarray, np.ndarray]], np.ndarray, np.ndarray]] = None
 
-    def kd_candidates(p: np.ndarray, d: np.ndarray, reach: float):
-        n_seg = max(1, int(math.ceil(reach / seg_len - 1e-9)))
-        qs, ts = [], []
-        if index.tree is not None:
-            qpts = (p[:, None, :] + d[:, None, :] * ((np.arange(n_seg) + 0.5) * seg_len)[None, :, None]).reshape(-1, 3)
-            sp = cKDTree(qpts).sparse_distance_matrix(index.tree, r_seg + index.rmax_small, output_type="ndarray")
-            ti = index.small_idx[sp["j"]]
-            keep = sp["v"] - index.rad[ti] <= r_seg
-            qs.append(sp["i"][keep] // n_seg)
-            ts.append(ti[keep])
-        if index.big_idx.size:
-            half = n_seg * seg_len / 2.0
-            qi, ti = TriIndex.pairs(_BigOnly(index), p + d * half, half)
-            qs.append(qi)
-            ts.append(ti)
-        if not qs:
-            return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64)
-        return np.concatenate(qs), np.concatenate(ts)
+    def _ensure_py_ray_state() -> Tuple[TriIndex, Callable[..., Tuple[np.ndarray, np.ndarray]], np.ndarray, np.ndarray]:
+        nonlocal py_ray_state
+        if py_ray_state is not None:
+            return py_ray_state
+        # A11-21: broadphase theo đoạn tia: tầm L chia các đoạn dài cap/K, mỗi đoạn một quả cầu quanh trung điểm (hợp các cầu phủ trọn đoạn tia),
+        # truy vấn bằng ``sparse_distance_matrix``, lọc tâm tam giác cách đường tia <= bán kính tam giác rồi mới Moller-Trumbore.
+        from scipy.spatial import cKDTree
 
-    # The barycentric test accepts two weights as low as -1e-9. Pad the
-    # broadphase by their maximum extrapolation. Keep the same narrowphase.
-    candidates = _vtk_ray_candidates(v, f, 2e-9 * max(diag, 1.0)) if len(f) >= chunk else None
-    if candidates is None:
-        candidates = kd_candidates
+        index = TriIndex(a, b, c)
+        e1, e2 = b - a, c - a
+        r_seg = seg_len / 2.0
+
+        def kd_candidates(p: np.ndarray, d: np.ndarray, reach: float):
+            n_seg = max(1, int(math.ceil(reach / seg_len - 1e-9)))
+            qs, ts = [], []
+            if index.tree is not None:
+                qpts = (p[:, None, :] + d[:, None, :] * ((np.arange(n_seg) + 0.5) * seg_len)[None, :, None]).reshape(-1, 3)
+                sp = cKDTree(qpts).sparse_distance_matrix(index.tree, r_seg + index.rmax_small, output_type="ndarray")
+                ti = index.small_idx[sp["j"]]
+                keep = sp["v"] - index.rad[ti] <= r_seg
+                qs.append(sp["i"][keep] // n_seg)
+                ts.append(ti[keep])
+            if index.big_idx.size:
+                half = n_seg * seg_len / 2.0
+                qi, ti = TriIndex.pairs(_BigOnly(index), p + d * half, half)
+                qs.append(qi)
+                ts.append(ti)
+            if not qs:
+                return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64)
+            return np.concatenate(qs), np.concatenate(ts)
+
+        # The barycentric test accepts two weights as low as -1e-9. Pad the
+        # broadphase by their maximum extrapolation. Keep the same narrowphase.
+        candidates = _vtk_ray_candidates(v, f, 2e-9 * max(diag, 1.0)) if len(f) >= chunk else None
+        if candidates is None:
+            candidates = kd_candidates
+        py_ray_state = (index, candidates, e1, e2)
+        return py_ray_state
 
     def first_hits(p: np.ndarray, d: np.ndarray, reach: float, own_v: Optional[np.ndarray], own_f: Optional[np.ndarray]):
         """(t đầu tiên <= reach hoặc inf, mặt THOÁT tại t đó hoặc -1)."""
+        index, candidates, e1, e2 = _ensure_py_ray_state()
         t1 = np.full(p.shape[0], np.inf)
         face = np.full(p.shape[0], -1, dtype=np.int64)
         qi, ti = candidates(p, d, reach)
@@ -1030,11 +1069,58 @@ def min_wall_thickness(
         """(bề dày từng tia chặn ở cap, cờ CHẮC). NaN = không hợp lệ (mặt đầu tiên là mặt vào / không gặp mặt nào).
         CHẮC = mặt thoát là thành đối diện của một mặt tại gốc: giá trị = ``t_perp`` (kiểm bằng điểm thật trên tấm khi nghi
         mỏng). Không chắc (thành bên ở mép/vành, mặt xiên): giá trị = dây cung ``t``, được phép đo lại."""
+        nonlocal native_bvh
         out = np.full(p_all.shape[0], np.nan)
         firm = np.zeros(p_all.shape[0], dtype=bool)
+        if p_all.shape[0] == 0:
+            return out, firm
         todo = np.arange(p_all.shape[0])
-        reaches = [k * cap_mm for k in _RAY_REACH if k * cap_mm < diag] + [diag * 1.01 + seg_len]
         refine_below = cap_mm if fail_below_mm is None else min(float(fail_below_mm), cap_mm)
+
+        def _apply_hits(sel: np.ndarray, t1: np.ndarray, face: np.ndarray,
+                        ov: Optional[np.ndarray], of: Optional[np.ndarray]) -> np.ndarray:
+            found = np.isfinite(t1)
+            good = np.flatnonzero(found & (face >= 0))
+            if good.size:
+                g = face[good]
+                t = t1[good]
+                if of is not None:
+                    anti = -np.einsum("ij,ij->i", fn_u[g], fn_u[of[good]])
+                else:                                   # gốc là đỉnh: so với mọi mặt kề
+                    ids = ov[good]
+                    ln = vf_start[ids + 1] - vf_start[ids]
+                    qi = np.repeat(np.arange(ids.size), ln)
+                    fi = vf_face[np.repeat(vf_start[ids] - (np.cumsum(ln) - ln), ln) + np.arange(int(ln.sum()))]
+                    anti = np.full(ids.size, -1.0)
+                    np.maximum.at(anti, qi, -np.einsum("ij,ij->i", fn_u[g][qi], fn_u[fi]))
+                opp = anti >= _OPPOSING_COS
+                val = np.where(opp, t * np.einsum("ij,ij->i", d_all[sel[good]], fn_u[g]), t)
+                chk = np.flatnonzero(opp & (val < refine_below) & (val < t - t_min))
+                if chk.size:
+                    j = good[chk]
+                    sd = sheet_distance(p_all[sel[j]], g[chk], None if ov is None else ov[j], None if of is None else of[j])
+                    val[chk] = np.clip(sd, val[chk], t[chk])
+                out[sel[good]] = np.minimum(val, cap_mm)
+                firm[sel[good]] = opp
+                cnt["n_sub_eps"] += int(np.count_nonzero(t < _RAY_EPS * spacing_mm))
+            return sel[~found]
+
+        if native_bvh is not None and f.shape[0] > 0 and v.shape[0] > 0 and not (
+            math.isfinite(full_reach) and math.isfinite(t_min) and full_reach <= t_min
+        ):
+            try:
+                t1, face = native_bvh.batch_ray_first_hit(
+                    v, f, p_all, d_all,
+                    t_min=t_min, reach=full_reach,
+                    own_vertex=own_v, own_face=own_f, n_threads=0,
+                )
+            except native_bvh.BVHUnavailableError:
+                native_bvh = None
+            else:
+                _apply_hits(todo, t1, face, own_v, own_f)
+                return out, firm
+
+        reaches = [k * cap_mm for k in _RAY_REACH if k * cap_mm < diag] + [full_reach]
         for reach in reaches:
             step = max(1, int(chunk * _RAY_REACH[0] * cap_mm / max(reach, cap_mm)))
             miss = []
@@ -1043,31 +1129,7 @@ def min_wall_thickness(
                 ov = None if own_v is None else own_v[sel]
                 of = None if own_f is None else own_f[sel]
                 t1, face = first_hits(p_all[sel], d_all[sel], reach, ov, of)
-                found = np.isfinite(t1)
-                good = np.flatnonzero(found & (face >= 0))
-                if good.size:
-                    g = face[good]
-                    t = t1[good]
-                    if of is not None:
-                        anti = -np.einsum("ij,ij->i", fn_u[g], fn_u[of[good]])
-                    else:                                   # gốc là đỉnh: so với mọi mặt kề
-                        ids = ov[good]
-                        ln = vf_start[ids + 1] - vf_start[ids]
-                        qi = np.repeat(np.arange(ids.size), ln)
-                        fi = vf_face[np.repeat(vf_start[ids] - (np.cumsum(ln) - ln), ln) + np.arange(int(ln.sum()))]
-                        anti = np.full(ids.size, -1.0)
-                        np.maximum.at(anti, qi, -np.einsum("ij,ij->i", fn_u[g][qi], fn_u[fi]))
-                    opp = anti >= _OPPOSING_COS
-                    val = np.where(opp, t * np.einsum("ij,ij->i", d_all[sel[good]], fn_u[g]), t)
-                    chk = np.flatnonzero(opp & (val < refine_below) & (val < t - t_min))
-                    if chk.size:
-                        j = good[chk]
-                        sd = sheet_distance(p_all[sel[j]], g[chk], None if ov is None else ov[j], None if of is None else of[j])
-                        val[chk] = np.clip(sd, val[chk], t[chk])
-                    out[sel[good]] = np.minimum(val, cap_mm)
-                    firm[sel[good]] = opp
-                    cnt["n_sub_eps"] += int(np.count_nonzero(t < _RAY_EPS * spacing_mm))
-                miss.append(sel[~found])
+                miss.append(_apply_hits(sel, t1, face, ov, of))
             todo = np.concatenate(miss) if miss else todo[:0]
             if todo.size == 0:
                 break
@@ -1115,6 +1177,9 @@ def min_wall_thickness(
         is_sus = np.zeros(v.shape[0], dtype=bool)
         is_sus[sus] = True
         fi = np.flatnonzero((is_sus[f[:, 0]] | is_sus[f[:, 1]] | is_sus[f[:, 2]]) & (area2 > 0))
+        p_parts: List[np.ndarray] = []
+        d_parts: List[np.ndarray] = []
+        v_parts: List[np.ndarray] = []
         for k in range(3):
             sel = fi[is_sus[f[fi, k]]]
             if not sel.size:
@@ -1124,8 +1189,14 @@ def min_wall_thickness(
             ok = ~invalid[vi] | inward(d, vi)
             if not np.any(ok):
                 continue
-            r, _ = rays(v[vi[ok]], d[ok], own_v=vi[ok])
-            np.fmax.at(best, vi[ok], r)          # fmax bỏ NaN
+            v_ok = vi[ok]
+            p_parts.append(v[v_ok])
+            d_parts.append(d[ok])
+            v_parts.append(v_ok)
+        if v_parts:
+            v_cat = np.concatenate(v_parts)
+            r, _ = rays(np.concatenate(p_parts), np.concatenate(d_parts), own_v=v_cat)
+            np.fmax.at(best, v_cat, r)          # fmax bỏ NaN
         bad = np.flatnonzero(best == -np.inf)
         if bad.size:
             cnt["n_invalid"] += int(bad.size)
@@ -1155,12 +1226,25 @@ def min_wall_thickness(
                 ca, sa = math.cos(math.radians(_CONE_DEG)), math.sin(math.radians(_CONE_DEG))
                 dirs = [-n_v[f[sf_[sus_s], k]] for k in range(3)]
                 dirs += [ca * nf + sa * (math.cos(ph) * e1_ + math.sin(ph) * e2_) for ph in (0.0, 0.5 * math.pi, math.pi, 1.5 * math.pi)]
+                sp_sus = sp_[sus_s]
+                sf_sus = sf_[sus_s]
+                p_parts_s: List[np.ndarray] = []
+                d_parts_s: List[np.ndarray] = []
+                f_parts_s: List[np.ndarray] = []
+                i_parts_s: List[np.ndarray] = []
                 for d in dirs:
                     ok = np.einsum("ij,ij->i", d, nf) >= _RETRY_MIN_COS
                     if not np.any(ok):
                         continue
-                    r, _ = rays(sp_[sus_s][ok], d[ok], own_f=sf_[sus_s][ok])
-                    best[ok] = np.fmax(best[ok], r)
+                    oi = np.flatnonzero(ok)
+                    p_parts_s.append(sp_sus[oi])
+                    d_parts_s.append(d[oi])
+                    f_parts_s.append(sf_sus[oi])
+                    i_parts_s.append(oi)
+                if i_parts_s:
+                    i_cat = np.concatenate(i_parts_s)
+                    r, _ = rays(np.concatenate(p_parts_s), np.concatenate(d_parts_s), own_f=np.concatenate(f_parts_s))
+                    np.fmax.at(best, i_cat, r)
                 bad = np.flatnonzero(best == -np.inf)
                 if bad.size:
                     cnt["n_invalid"] += int(bad.size)
