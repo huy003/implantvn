@@ -1709,18 +1709,16 @@ def evaluate_37_qc_engine_items(
         elif has_unknown_reason_entry and status == "PASS":
             status = _escalate_status(status, "UNKNOWN")
 
-        if type(passed_flag) is bool:
-            if not passed_flag:
-                # Preserve honest UNKNOWN from real QC engines (e.g. uncertified/unassessed geometry)
-                # when no failure/block reason is present; escalate PASS or missing status to FAIL.
-                if explicit_status == "UNKNOWN" and not has_fail_code and not has_block_code and not bitmask_codes and not f06_contradiction:
-                    status = _escalate_status(status, "UNKNOWN")
-                else:
-                    status = _escalate_status(status, "FAIL")
-                saw_status = True
-            elif not saw_status and not has_block_code and not has_fail_code and not has_unknown_reason_entry:
-                status = "PASS"
-                saw_status = True
+        if type(passed_flag) is bool and not passed_flag:
+            # Fail-closed: only an explicit recognized PASS status can yield PASS;
+            # passed=True never promotes missing/empty/invalid/UNKNOWN status.
+            # When passed=False, preserve honest UNKNOWN from real QC engines
+            # (e.g. uncertified/unassessed geometry) when no failure/block reason is present;
+            # otherwise escalate PASS or missing/invalid status to FAIL.
+            if explicit_status == "UNKNOWN" and not has_fail_code and not has_block_code and not bitmask_codes and not f06_contradiction:
+                status = _escalate_status(status, "UNKNOWN")
+            else:
+                status = _escalate_status(status, "FAIL")
 
         if status in ("FAIL", "BLOCKED"):
             reason_codes = [rc for rc in reason_codes if rc != "READY_VERIFIED"]

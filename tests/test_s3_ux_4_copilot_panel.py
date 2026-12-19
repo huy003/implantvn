@@ -1135,3 +1135,48 @@ def test_copilot_presenter_state_rejects_negative_or_bool_engine_counts() -> Non
             filtered_engine_items=items,
             engine_counts={"BLOCKED": True, "FAIL": 0, "UNKNOWN": 37, "PASS": 0, "total": 37},  # type: ignore[dict-item]
         )
+
+
+def test_missing_empty_or_invalid_status_with_passed_flag_never_upgrades_to_pass() -> None:
+    non_pass_payloads = (
+        {"passed": True},
+        {"status": "", "passed": True},
+        {"status": "   ", "passed": True},
+        {"status": "INVALID_STATUS", "passed": True},
+        {"status": None, "passed": True},
+        {"status": 123, "passed": True},
+        {"status": "UNKNOWN", "passed": True},
+    )
+    for raw in non_pass_payloads:
+        items, _, _ = cp.evaluate_37_qc_engine_items({"mesh_qc": raw})
+        mesh_item = next(i for i in items if i.engine_key == "mesh_qc")
+        assert mesh_item.status == "UNKNOWN", f"Expected UNKNOWN for {raw!r}, got {mesh_item.status}"
+
+    fail_payloads = (
+        {"passed": False},
+        {"status": "", "passed": False},
+        {"status": "   ", "passed": False},
+        {"status": "INVALID_STATUS", "passed": False},
+        {"status": None, "passed": False},
+        {"status": 123, "passed": False},
+    )
+    for raw in fail_payloads:
+        items, _, _ = cp.evaluate_37_qc_engine_items({"mesh_qc": raw})
+        mesh_item = next(i for i in items if i.engine_key == "mesh_qc")
+        assert mesh_item.status == "FAIL", f"Expected FAIL for {raw!r}, got {mesh_item.status}"
+
+    # Explicit UNKNOWN with passed=False and no failure/block code stays UNKNOWN;
+    # explicit recognized PASS with passed=True stays PASS.
+    explicit_items, _, _ = cp.evaluate_37_qc_engine_items(
+        {
+            "mesh_qc": {"status": "UNKNOWN", "passed": False},
+            "drill_key_qc": {"status": "PASS", "passed": True},
+            "ap_spread_qc": {"status": "INVALID_STATUS", "passed": True, "reason_code": "CANAL_CLEARANCE_FAIL"},
+            "metal_artifact_qc": {"status": "INVALID_STATUS", "passed": True, "reason_code": "F06_UNCALIBRATED_HU_CLAIM_BLOCKED"},
+        }
+    )
+    by_key = {i.engine_key: i for i in explicit_items}
+    assert by_key["mesh_qc"].status == "UNKNOWN"
+    assert by_key["drill_key_qc"].status == "PASS"
+    assert by_key["ap_spread_qc"].status == "FAIL"
+    assert by_key["metal_artifact_qc"].status == "BLOCKED"
