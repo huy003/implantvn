@@ -2334,8 +2334,8 @@ class ImplantVNShellView:
         if bar is not None and callable(getattr(bar, "setVisible", None)):
             try:
                 bar.setVisible(bool(active))
-            except (RuntimeError, ValueError):
-                pass
+            except (RuntimeError, ValueError) as exc:
+                _LOGGER.debug("ImplantVNShellView._set_busy_indicator: setVisible skipped (%s)", type(exc).__name__)
         if active and message:
             self._set_status(message)
         app = getattr(qt, "QApplication", None) if qt is not None else None
@@ -2354,16 +2354,16 @@ class ImplantVNShellView:
                 try:
                     set_cursor(cursor_arg)
                     self._busy_cursor_active = True
-                except (RuntimeError, TypeError, ValueError, AttributeError):
-                    pass
+                except (RuntimeError, TypeError, ValueError, AttributeError) as exc:
+                    _LOGGER.debug("ImplantVNShellView._set_busy_indicator: setOverrideCursor skipped (%s)", type(exc).__name__)
             self._flush_ui_events()
         else:
             restore_cursor = getattr(app, "restoreOverrideCursor", None)
             if getattr(self, "_busy_cursor_active", False) and callable(restore_cursor):
                 try:
                     restore_cursor()
-                except (RuntimeError, TypeError, ValueError, AttributeError):
-                    pass
+                except (RuntimeError, TypeError, ValueError, AttributeError) as exc:
+                    _LOGGER.debug("ImplantVNShellView._set_busy_indicator: restoreOverrideCursor skipped (%s)", type(exc).__name__)
                 self._busy_cursor_active = False
 
     def _flush_ui_events(self) -> None:
@@ -2380,8 +2380,8 @@ class ImplantVNShellView:
             if widget is not None and callable(getattr(widget, "repaint", None)):
                 try:
                     widget.repaint()
-                except (RuntimeError, ValueError):
-                    pass
+                except (RuntimeError, ValueError) as exc:
+                    _LOGGER.debug("ImplantVNShellView._flush_ui_events: repaint skipped (%s)", type(exc).__name__)
         app = getattr(qt, "QApplication", None) if qt is not None else None
         proc = getattr(app, "processEvents", None) if app is not None else None
         if callable(proc):
@@ -2391,8 +2391,8 @@ class ImplantVNShellView:
                 try:
                     proc(flags)
                     return
-                except (TypeError, ValueError):
-                    pass
+                except (TypeError, ValueError) as exc:
+                    _LOGGER.debug("ImplantVNShellView._flush_ui_events: processEvents(flags) skipped (%s)", type(exc).__name__)
             proc()
 
     def _on_load_demo(self) -> None:
