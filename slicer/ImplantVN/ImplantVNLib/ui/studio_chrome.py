@@ -714,8 +714,18 @@ def format_case_status(session: Any) -> str:
     if bundle is None:
         return "Chưa mở ca"
 
+    from ..logic.real_sample import CLINIC_DATA_KIND
+
     is_clinic_fn = getattr(session, "is_clinic_case", None)
-    is_clinic = bool(is_clinic_fn()) if callable(is_clinic_fn) else bool(getattr(bundle, "is_clinic", False))
+    raw_data_kind = getattr(bundle, "data_kind", None)
+    is_clinic_data_kind = (
+        isinstance(raw_data_kind, str) and str.__str__(raw_data_kind) == CLINIC_DATA_KIND
+    )
+    is_clinic = (
+        is_clinic_data_kind
+        or (bool(is_clinic_fn()) if callable(is_clinic_fn) else False)
+        or bool(getattr(bundle, "is_clinic", False))
+    )
     if is_clinic:
         jaw = _PATHWAY_LABELS.get(str(getattr(bundle, "pathway", "")))
         return f"Ca phòng khám · {jaw}" if jaw else "Ca phòng khám"
@@ -739,8 +749,18 @@ def format_case_clinician_label(session: Any) -> str:
     if bundle is None:
         return "Chưa mở ca"
 
+    from ..logic.real_sample import CLINIC_DATA_KIND
+
     is_clinic_fn = getattr(session, "is_clinic_case", None)
-    is_clinic = bool(is_clinic_fn()) if callable(is_clinic_fn) else bool(getattr(bundle, "is_clinic", False))
+    raw_data_kind = getattr(bundle, "data_kind", None)
+    is_clinic_data_kind = (
+        isinstance(raw_data_kind, str) and str.__str__(raw_data_kind) == CLINIC_DATA_KIND
+    )
+    is_clinic = (
+        is_clinic_data_kind
+        or (bool(is_clinic_fn()) if callable(is_clinic_fn) else False)
+        or bool(getattr(bundle, "is_clinic", False))
+    )
     if is_clinic:
         raw_pathway = getattr(bundle, "pathway", "")
         jaw = _PATHWAY_LABELS.get(str.__str__(raw_pathway) if isinstance(raw_pathway, str) else "")
@@ -1364,7 +1384,7 @@ class StudioTopBar:
             self.brand_label.setText(state.topbar_title)
             self.case_status_label.setText(state.case_status)
             case_tip = state.case_display_label or state.case_status
-            if case_tip == "Chưa mở ca":
+            if not case_tip or case_tip == "Chưa mở ca":
                 self.case_status_label.setToolTip(
                     "Chưa mở ca: chọn ca mẫu hoặc mở thư mục ca phòng khám DICOM + IOS."
                 )

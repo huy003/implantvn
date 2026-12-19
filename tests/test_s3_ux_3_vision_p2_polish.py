@@ -12,10 +12,14 @@ import pytest
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _SLICER_MOD = _REPO_ROOT / "slicer" / "ImplantVN"
-if str(_SLICER_MOD) not in sys.path:
-    sys.path.insert(0, str(_SLICER_MOD))
+_SCRIPTS_DIR = _REPO_ROOT / "scripts"
+for _entry in (str(_SLICER_MOD), str(_SCRIPTS_DIR)):
+    if _entry not in sys.path:
+        sys.path.insert(0, _entry)
 
+import doctor_qa_e2e as dqa  # noqa: E402
 from ImplantVNLib.branding import DEFAULT_BRAND  # noqa: E402
+from ImplantVNLib.logic.real_sample import CLINIC_DATA_KIND  # noqa: E402
 from ImplantVNLib.ui import case_qc_dashboard as qcd  # noqa: E402
 from ImplantVNLib.ui import studio_chrome as chrome  # noqa: E402
 from ivn.phi_f06_guard import has_explicit_phi_text  # noqa: E402
@@ -393,10 +397,67 @@ def test_case_clinician_label_blocks_str_subclass_spoofing_and_updates_tooltip()
         )
         ctrl_none.topbar.apply_state(fallback_state)
         assert "Ca mô phỏng R46" in ctrl_none.topbar.case_status_label.tooltip
+
+        # Empty case_status + case_display_label falls back cleanly to unloaded tooltip.
+        empty_state = chrome.ChromeState(
+            window_title=DEFAULT_BRAND.window_title,
+            topbar_title=DEFAULT_BRAND.topbar_title,
+            case_status="",
+            mode_label=chrome.format_mode_button_text(False),
+            research_badge=DEFAULT_BRAND.research_badge_vi,
+            footer_left=DEFAULT_BRAND.footer_title,
+            footer_right="Bố cục: 4-ô MPR+3D · ESTIMATED",
+            active_layout="FourUp",
+            show_welcome=True,
+            advanced_mode=False,
+        )
+        ctrl_none.topbar.apply_state(empty_state)
+        assert ctrl_none.topbar.case_status_label.tooltip.startswith("Chưa mở ca:")
     finally:
         ctrl_lower.dispose()
         ctrl_upper.dispose()
         ctrl_none.dispose()
+
+
+def test_case_clinician_label_detects_local_clinic_data_kind_without_is_clinic_attr() -> None:
+    clinic_no_attr = NS(
+        demo_bundle=NS(
+            case_key="real_lower",
+            data_kind=CLINIC_DATA_KIND,
+            pathway="mandible",
+            case_id="CLINIC_SECRET_0912345678",
+        ),
+    )
+    assert chrome.format_case_clinician_label(clinic_no_attr) == "Ca phòng khám · Hàm dưới"
+
+    clinic_override_false = NS(
+        demo_bundle=NS(
+            case_key="real_upper",
+            data_kind=CLINIC_DATA_KIND,
+            pathway="maxilla",
+            is_clinic=False,
+            is_real=True,
+        ),
+        is_clinic_case=lambda: False,
+        layers=NS(mode="clinician"),
+        gate=NS(is_intake_blocked=False, can_export_report=lambda: False),
+        demo_mode=True,
+        is_real_case=lambda: True,
+        current_real_pose=lambda: NS(to_plan=lambda: NS()),
+    )
+    assert chrome.format_case_clinician_label(clinic_override_false) == "Ca phòng khám · Hàm trên"
+    # CS-2 remains fail-closed on clinic / AI actor states.
+    clinic_strict = NS(
+        demo_bundle=clinic_override_false.demo_bundle,
+        is_clinic_case=lambda: True,
+        layers=NS(mode="clinician"),
+        gate=NS(is_intake_blocked=False, can_export_report=lambda: False),
+        demo_mode=True,
+        is_real_case=lambda: True,
+        current_real_pose=lambda: NS(to_plan=lambda: NS()),
+    )
+    pdf_blocked = chrome.compute_pdf_action_state(clinic_strict, actor="codex")
+    assert pdf_blocked.enabled is False
 
 
 # ---------------------------------------------------------------------------
@@ -497,12 +558,33 @@ def test_all_rendered_chrome_strings_pass_phi_f06_and_mnemonic_audit(case_key: s
             all_strings.append(w.text)
             all_strings.append(w.tooltip)
 
+        auditor = dqa.PhiF06UiAuditor()
+        assert auditor.available is True
         for s in all_strings:
             if not s:
                 continue
-            assert not has_explicit_phi_text(s), f"PHI/F06 hit on chrome string: {s!r}"
+            for form in ("NFC", "NFD"):
+                variant = unicodedata.normalize(form, s)
+                assert not has_explicit_phi_text(variant), f"PHI/F06 hit on chrome string: {s!r}"
+                auditor.scan_string(variant, widget_name=f"chrome.{case_key}.{form}")
             for secret in ("NGUYEN_VAN_AN", "0912345678", "0987654321", "CCCD079", "PHI_CANARY", "clinic_secret", "PatientName"):
                 assert secret not in s, f"Secret {secret!r} leaked in chrome string: {s!r}"
+        for spec in chrome.ALL_STUDIO_SHORTCUTS:
+            auditor.scan_string(spec.label_vi, widget_name=f"shortcut.{spec.action_id}.label")
+            auditor.scan_string(spec.tooltip_vi, widget_name=f"shortcut.{spec.action_id}.tip")
+        if session.demo_bundle is not None:
+            for extra_state in (
+                chrome.compute_pdf_action_state(session, actor="codex"),
+                chrome.compute_pdf_action_state(session, actor="dr_test", drilling_sequence_ready=False),
+                chrome.compute_pdf_action_state(session, actor="dr_test", drilling_sequence_provider=None),
+            ):
+                for val in (extra_state.label_vi, extra_state.tooltip_vi, extra_state.block_reason_vi):
+                    if val:
+                        auditor.scan_string(val, widget_name=f"pdf.{case_key}")
+        summary = auditor.summary()
+        assert summary["passed"] is True, f"PhiF06UiAuditor failed: {summary}"
+        assert summary["phi_violations_count"] == 0
+        assert summary["f06_violations_count"] == 0
     finally:
         ctrl.dispose()
 
