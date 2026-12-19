@@ -361,6 +361,7 @@ def test_worktree_imports_py39_ast_clean_and_no_bare_except() -> None:
     for rel in (
         "slicer/ImplantVN/ImplantVNLib/ui/session_panel.py",
         "slicer/ImplantVN/ImplantVNLib/ui/session_adapter.py",
+        "tests/test_s3_wire_2_autosave_recovery_ui.py",
     ):
         path = REPO_ROOT / rel
         src = path.read_text(encoding="utf-8")
@@ -536,13 +537,21 @@ def test_crash_detection_diff_preview_confirmation_and_cs2_reset(
     assert panel_b.pending_recovery is not None
     assert panel_b._recovery_banner.visible is True
     assert "SHA-256 đã xác minh" in panel_b._recovery_meta_label.text
-    assert snap_sha[:12] in panel_b._recovery_meta_label.text
+    assert snap_sha[:8] in panel_b._recovery_meta_label.text
+    assert snap_sha[-8:] in panel_b._recovery_meta_label.text
+    assert panel_b.pending_recovery.sha256_short in panel_b._recovery_meta_label.text
     assert "CS-2" in panel_b._recovery_meta_label.text
     assert "Dịch chuyển implant" in panel_b._recovery_diff_label.text
     assert "2.50 mm" in panel_b._recovery_diff_label.text
     assert "máng hướng dẫn" in panel_b._recovery_diff_label.text
-    assert not has_explicit_phi_text(panel_b._recovery_meta_label.text)
-    assert not has_explicit_phi_text(panel_b._recovery_diff_label.text)
+    confirm_msg = panel_b._build_restore_confirm_message(panel_b.pending_recovery, has_live_edits=True)
+    for label_text in (
+        panel_b._recovery_meta_label.text,
+        panel_b._recovery_diff_label.text,
+        panel_b._autosave_status_label.text,
+        confirm_msg,
+    ):
+        assert not has_explicit_phi_text(label_text), f"False-positive PHI match in {label_text!r}"
 
     # Default QMessageBox -> No MUST leave live state & banner untouched and default button MUST be No.
     panel_b._recovery_restore_btn.click()
@@ -930,3 +939,168 @@ def test_real_sample_autosave_recovery_roundtrip(
     assert session2.real_decision_pose is None
     assert session2.gate.can_export_report() is False
     assert reg_stub._auto_done_for is not None
+
+
+# ---------------------------------------------------------------------------
+# 5. Adversarial pre-audit regressions (PHI-safe formatting, fail-closed edge cases)
+# ---------------------------------------------------------------------------
+
+
+def test_short_sha256_and_status_text_avoid_phi_digit_run_false_positives(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spanel = _UI_MODS["spanel"]
+    assert spanel._short_sha256("z" * 64) == "không hợp lệ"
+    assert spanel._short_sha256("A" * 64) == "không hợp lệ"
+    tricky_digests = (
+        "44638ba00440" + "a" * 44 + "60829ccb",
+        "12345678" + "b" * 48 + "87654321",
+        "01234567" + "e" * 48 + "09876543",
+    )
+    for digest in tricky_digests:
+        short = spanel._short_sha256(digest)
+        assert digest[:8] in short and digest[-8:] in short
+        for text in (
+            f"✓ SHA-256 đã xác minh: {short}",
+            f"• Dấu băm SHA-256 (mã {short})",
+            f"Tự lưu SHA-256 lúc 09:07:49 UTC · {short} · Chưa lưu chính thức",
+            f"Đã ghi điểm khôi phục SHA-256 (mã {short}).",
+            f"Có bản tự lưu sau sự cố ({short}) — chờ xác nhận.",
+        ):
+            assert not has_explicit_phi_text(text), f"Unexpected PHI match for {text!r}"
+
+    fake_qt = _make_fake_qt()
+    monkeypatch.setitem(sys.modules, "qt", fake_qt)
+    rig = _make_rig(tmp_path, autosave_dir=tmp_path / "auto", attach_qt=True)
+    rig.panel.record_edit(
+        CADState(implant_pose=EditPose((11.0, 20.0, 30.0), (0.0, 0.0, -1.0), 4.0, 10.0, "REF-4010", "none"))
+    )
+    assert "Tự lưu SHA-256 lúc " in rig.panel._autosave_status_label.text
+    assert not has_explicit_phi_text(rig.panel._autosave_status_label.text)
+
+
+def test_sha_mismatch_fallback_symlink_slot_and_missing_fields_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_qt = _make_fake_qt()
+    monkeypatch.setitem(sys.modules, "qt", fake_qt)
+    auto_root = tmp_path / "autosave"
+    rig_a = _make_rig(tmp_path, autosave_dir=auto_root, attach_qt=True)
+    p1 = EditPose((11.0, 20.0, 30.0), (0.0, 0.0, -1.0), 4.0, 10.0, "REF-4010", "none")
+    p2 = EditPose((14.0, 20.0, 30.0), (0.0, 0.0, -1.0), 4.0, 10.0, "REF-4010", "none")
+    rig_a.panel.record_edit(CADState(implant_pose=p1))
+    slot1_sha = rig_a.panel.last_checkpoint_sha256
+    rig_a.panel.record_edit(CADState(implant_pose=p2))
+
+    # 1. Envelope SHA-256 mismatch in slot 0 falls back cleanly to intact slot 1.
+    s0 = auto_root / rig_a.bundle.case_id / "autosave_0.ivnsess.json"
+    env0 = json.loads(s0.read_text(encoding="utf-8"))
+    env0["payload"]["cad"]["implant_pose"]["platform_lps"][0] = 22.0
+    s0.write_text(json.dumps(env0), encoding="utf-8")
+    rig_a.panel.unbind()
+
+    rig_b = _make_rig(tmp_path, autosave_dir=auto_root, attach_qt=True, confirm_recovery=lambda _t, _m: True)
+    rec = rig_b.panel.pending_recovery
+    assert rec is not None and rec.used_fallback_slot is True and rec.snapshot.slot_index == 1
+    assert rec.snapshot.payload_sha256 == slot1_sha
+
+    # 2. Symlinked slot 0 file MUST fail closed without following target or leaking path.
+    secret_target = tmp_path / "outside_secret_slot.ivnsess.json"
+    secret_target.write_bytes(s0.read_bytes())
+    s0.unlink()
+    try:
+        s0.symlink_to(secret_target)
+    except OSError:
+        pass
+    else:
+        assert rig_b.panel.check_for_recovery(notify=False) is None
+        assert str(secret_target) not in rig_b.panel._status_text_and_qss()[0]
+        s0.unlink()
+
+    # 3. Missing required fields in freshly enveloped v2 payload MUST fail closed on restore.
+    mgr = sa.SessionAutosaveManager(auto_root / rig_a.bundle.case_id)
+    base_payload = rig_b.adapter._build_autosave_payload(CADState(implant_pose=p1))
+    clean_payload = _UI_MODS["spanel"]._sanitize_payload_for_autosave(base_payload)
+
+    missing_cad_field = copy.deepcopy(clean_payload)
+    missing_cad_field["cad"].pop("guide_ui_options")
+    mgr.save_snapshot(rig_a.bundle.case_id, missing_cad_field)
+    assert rig_b.panel.check_for_recovery(notify=False) is not None
+    with pytest.raises(SessionStateError):
+        rig_b.panel.restore_pending_recovery(confirmed=True)
+
+    missing_axis = copy.deepcopy(clean_payload)
+    missing_axis["cad"]["implant_pose"].pop("axis_lps")
+    mgr.save_snapshot(rig_a.bundle.case_id, missing_axis)
+    assert rig_b.panel.check_for_recovery(notify=False) is not None
+    with pytest.raises(SessionStateError):
+        rig_b.panel.restore_pending_recovery(confirmed=True)
+
+    # 4. v1 payload smuggling a v2-only key MUST fail closed on restore.
+    smuggled_v1 = copy.deepcopy(clean_payload)
+    smuggled_v1["version"] = 1
+    for k in ("draft_implant_pose", "multi_implant_drafts", "sinus_points_lps", "guide_ui_options"):
+        smuggled_v1["cad"].pop(k)
+    mgr.save_snapshot(rig_a.bundle.case_id, smuggled_v1, payload_schema_version=1)
+    assert rig_b.panel.check_for_recovery(notify=False) is not None
+    with pytest.raises(SessionStateError, match="v2"):
+        rig_b.panel.restore_pending_recovery(confirmed=True)
+
+
+def test_swapped_gate_failed_install_and_missing_manifest_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_qt = _make_fake_qt()
+    monkeypatch.setitem(sys.modules, "qt", fake_qt)
+    auto_root = tmp_path / "autosave"
+    rig_a = _make_rig(tmp_path, autosave_dir=auto_root, attach_qt=True)
+    p1 = EditPose((11.5, 20.0, 30.0), (0.0, 0.0, -1.0), 4.0, 10.0, "REF-4010", "none")
+    rig_a.panel.record_edit(CADState(implant_pose=p1))
+    rig_a.panel.unbind()
+
+    confirm_calls: List[str] = []
+    rig_b = _make_rig(
+        tmp_path,
+        autosave_dir=auto_root,
+        attach_qt=True,
+        confirm_recovery=lambda t, _m: (confirm_calls.append(t), True)[1],
+    )
+    assert rig_b.panel.pending_recovery is not None
+
+    # 1. Swapping live gate disables buttons and blocks restore/discard BEFORE confirmation.
+    orig_gate = rig_b.session.gate
+    rig_b.session.gate = WorkflowGate(pathway=orig_gate.pathway)
+    rig_b.panel.refresh()
+    assert rig_b.panel._recovery_restore_btn.enabled is False
+    assert rig_b.panel._recovery_discard_btn.enabled is False
+    with pytest.raises(SessionStateError, match="Ca đang mở đã thay đổi"):
+        rig_b.panel.restore_pending_recovery(confirmed=False)
+    with pytest.raises(SessionStateError, match="Ca đang mở đã thay đổi"):
+        rig_b.panel.discard_pending_recovery(confirmed=False)
+    assert confirm_calls == []
+
+    # 2. Failed install during restore clears _pending_recovery, stops timer, and unbinds cleanly.
+    rig_b.session.gate = orig_gate
+    rig_b.panel.refresh()
+    assert rig_b.panel._autosave_timer.active is True
+    rig_b.panel._install = lambda _state, _bundle: (_ for _ in ()).throw(RuntimeError("boom"))
+    with pytest.raises(RuntimeError, match="boom"):
+        rig_b.panel.restore_pending_recovery(confirmed=True)
+    assert rig_b.panel._stack is None and rig_b.panel._bound is None
+    assert rig_b.panel.pending_recovery is None
+    assert rig_b.panel._autosave_timer.active is False
+
+    # 3. Missing bundle_manifest_sha256 refuses to write an unrecoverable autosave snapshot.
+    auto_nom = tmp_path / "autosave_no_manifest"
+    rig_c = _make_rig(tmp_path / "nom", autosave_dir=auto_nom, attach_qt=True)
+    (rig_c.bundle_dir / "manifest.json").unlink()
+    rig_c.panel._bound = SessionState(
+        rig_c.bundle.case_id,
+        "SYNTHETIC_PHANTOM",
+        "bundle",
+        rig_c.session.gate,
+        CADState(implant_pose=rig_c.bundle.selected_implant),
+        bundle_manifest_sha256=None,
+    )
+    assert rig_c.panel.checkpoint_autosave(force=True) is None
+    assert not (auto_nom / rig_c.bundle.case_id / "autosave_0.ivnsess.json").exists()

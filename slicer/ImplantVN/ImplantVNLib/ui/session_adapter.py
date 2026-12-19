@@ -468,7 +468,7 @@ class ShellSessionAdapter:
 
     def _enrich_cad_for_snapshot(self, cad: CADState) -> CADState:
         s = self.session
-        if s.demo_mode and s.real_seed is None:
+        if getattr(s, "demo_mode", False) and getattr(s, "real_seed", None) is None:
             if self._sinus is not None and "anatomy_sinus" in s.gate.graph.a:
                 sinus_pts = self._sinus_inputs()
                 if sinus_pts and not cad.sinus_points_lps:
@@ -478,8 +478,8 @@ class ShellSessionAdapter:
                 if guide_opts is not None:
                     cad = replace(cad, guide_ui_options=guide_opts)
             if (
-                s.is_real_case()
-                and not s.is_clinic_case()
+                getattr(s, "is_real_case", lambda: False)()
+                and not getattr(s, "is_clinic_case", lambda: False)()
                 and getattr(s, "draft_implant_pose", None) is not None
                 and cad.draft_implant_pose is None
             ):
@@ -543,6 +543,8 @@ class ShellSessionAdapter:
                 digest = _manifest_sha256(bdir)
             except (SessionStateError, OSError, ValueError):
                 digest = None
+        if digest is None:
+            raise SessionStateError("Thiếu SHA-256 manifest của bundle để tự lưu.")
 
         layers = getattr(s, "layers", None)
         if getattr(layers, "mode", "clinician") == "patient_consultation":

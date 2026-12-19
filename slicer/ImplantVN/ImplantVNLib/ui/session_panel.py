@@ -19,6 +19,7 @@ import logging
 import math
 import os
 from pathlib import Path
+import re
 import sys
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -64,6 +65,9 @@ _CS2_RESET_NOTICE_VI = (
     "để bác sĩ rà soát lại trước khi xuất."
 )
 _DEFAULT_AUTOSAVE_INTERVAL_MS = 30000
+_SHA256_HEX_RE = re.compile(r"\A[0-9a-f]{64}\Z")
+_V2_ONLY_SESSION_KEYS = ("workflow_mode",)
+_V2_ONLY_CAD_KEYS = ("draft_implant_pose", "multi_implant_drafts", "sinus_points_lps", "guide_ui_options")
 _MIGRATION_ONLY_KEYS = ("source_content_sha256", "schema_migrations", "autosave_meta", "content_sha256")
 _AUTOSAVE_BANNER_QSS = (
     "QFrame#ivnRecoveryBanner { background-color: #1f2937; border: 1px solid #f59e0b; "
@@ -103,8 +107,8 @@ class RecoveryState:
 
 
 def _short_sha256(digest: Any) -> str:
-    if type(digest) is str and len(digest) == 64:
-        return f"{digest[:12]}…{digest[-8:]}"
+    if type(digest) is str and _SHA256_HEX_RE.fullmatch(digest) is not None:
+        return f"{digest[:8]} · cuối {digest[-8:]}"
     return "không hợp lệ"
 
 
@@ -241,6 +245,12 @@ def _restore_payload_from_autosave(
     if type(raw_in) is not dict:
         raise SessionStateError("Nội dung bản tự lưu không hợp lệ.")
     _verify_embedded_content_sha256(raw_in)
+    if snapshot.payload_schema_version == 1:
+        if any(k in raw_in for k in _V2_ONLY_SESSION_KEYS):
+            raise SessionStateError("Bản tự lưu v1 chứa khóa v2 không hợp lệ.")
+        raw_cad = raw_in.get("cad")
+        if type(raw_cad) is dict and any(k in raw_cad for k in _V2_ONLY_CAD_KEYS):
+            raise SessionStateError("Bản tự lưu v1 chứa trường CAD v2 không hợp lệ.")
     migrated = migrate_session_payload(raw_in)
     out = deepcopy(migrated)
     for key in _MIGRATION_ONLY_KEYS:
@@ -780,6 +790,8 @@ class SessionPanel:
             return None
 
     def _build_baseline_payload(self, state: SessionState) -> Optional[Dict[str, Any]]:
+        if self._autosave_manager is None or self._autosave_case_key is None:
+            return None
         try:
             if callable(self._autosave_payload_provider):
                 raw = self._autosave_payload_provider(state.cad)
@@ -952,7 +964,7 @@ class SessionPanel:
         lines = [
             "Khôi phục bản tự lưu sau sự cố đã xác minh SHA-256?",
             f"• Thời điểm: {rec.timestamp_display_vi}",
-            f"• SHA-256: {rec.sha256_short}",
+            f"• Dấu băm SHA-256 (mã {rec.sha256_short})",
         ]
         if rec.migrated_from_version is not None:
             lines.append(f"• Nâng cấp lược đồ: v{rec.migrated_from_version} → v2 (giữ nguyên khóa lâm sàng)")
@@ -974,13 +986,19 @@ class SessionPanel:
     def _find_verified_snapshot_for_restore(self, manager: Any, rec: RecoveryState) -> AutosaveSnapshot:
         """Re-read the snapshot from disk (TOCTOU guard) and confirm exact SHA-256 match."""
         snap = manager.read_slot(rec.snapshot.slot_index)
-        if snap.payload_sha256 != rec.snapshot.payload_sha256 or snap.case_key != rec.case_key:
+        if (
+            snap.payload_sha256 != rec.snapshot.payload_sha256
+            or snap.case_key != rec.case_key
+            or snap.payload_schema_version != rec.snapshot.payload_schema_version
+            or snap.saved_utc != rec.snapshot.saved_utc
+        ):
             raise SessionStateError("Bản tự lưu đã thay đổi trên đĩa trước khi khôi phục. Đã chặn thao tác.")
         return snap
 
     def restore_pending_recovery(self, *, confirmed: bool = False) -> SessionState:
         """Verify, confirm, CS-2 reset, and install the pending crash-recovery snapshot."""
         self._assert_editable()
+        self._assert_bound()
         rec = self._pending_recovery
         manager = self._autosave_manager
         if rec is None or manager is None:
@@ -1012,6 +1030,8 @@ class SessionPanel:
                 self._after_recovery_install()
         except BaseException:
             self._stack = self._bound = None
+            self._pending_recovery = None
+            self._stop_autosave_timer()
             try:
                 self._notify_shell()
             except Exception as exc:  # noqa: BLE001 - keep the original install error
@@ -1033,6 +1053,7 @@ class SessionPanel:
     def discard_pending_recovery(self, *, confirmed: bool = False) -> bool:
         """Dismiss an unrecovered crash banner after explicit human confirmation."""
         self._assert_editable()
+        self._assert_bound()
         rec = self._pending_recovery
         manager = self._autosave_manager
         if rec is None or manager is None:
@@ -1042,7 +1063,7 @@ class SessionPanel:
             msg = "\n".join([
                 "Bỏ qua bản tự lưu sau sự cố này và tiếp tục với phiên hiện tại?",
                 f"• Thời điểm: {rec.timestamp_display_vi}",
-                f"• SHA-256: {rec.sha256_short}",
+                f"• Dấu băm SHA-256 (mã {rec.sha256_short})",
                 "",
                 "Bản lưu vẫn nằm trong vòng quay slot cục bộ cho tới khi bị ghi đè bởi các bản tự lưu mới hơn.",
             ])
@@ -1115,6 +1136,8 @@ class SessionPanel:
             # P1-3: install may already have swapped the live bundle/gate. The old
             # history must not stay bound to the new scene.
             self._stack = self._bound = None
+            self._pending_recovery = None
+            self._stop_autosave_timer()
             try:
                 self._notify_shell()
             except Exception:  # noqa: BLE001 - keep the original install error
@@ -1183,7 +1206,7 @@ class SessionPanel:
         if self._last_checkpoint_utc and self._last_checkpoint_sha256:
             state_tag = "Chưa lưu chính thức" if self._dirty_since_save else "Đã lưu"
             return (
-                f"Tự lưu SHA-256: {_format_utc_time_only(self._last_checkpoint_utc)} · "
+                f"Tự lưu SHA-256 lúc {_format_utc_time_only(self._last_checkpoint_utc)} · "
                 f"{_short_sha256(self._last_checkpoint_sha256)} · {state_tag}",
                 _AUTOSAVE_STATUS_WARN_QSS if self._dirty_since_save else _AUTOSAVE_STATUS_OK_QSS,
             )
@@ -1233,7 +1256,7 @@ class SessionPanel:
                         "⚠ Hiện có chỉnh sửa chưa lưu trên màn hình. "
                         "Khôi phục sẽ thay thế các chỉnh sửa này sau khi bạn xác nhận."
                     )
-            can_decide = self._can_edit is None or self._can_edit()
+            can_decide = editable
             if self._recovery_restore_btn is not None:
                 self._recovery_restore_btn.setEnabled(bool(can_decide))
             if self._recovery_discard_btn is not None:
@@ -1297,7 +1320,7 @@ class SessionPanel:
     def _on_autosave_now_clicked(self) -> None:
         snap = self.checkpoint_autosave(force=True)
         if snap is not None:
-            self._status(f"Đã ghi điểm khôi phục SHA-256 ({_short_sha256(snap.payload_sha256)}).")
+            self._status(f"Đã ghi điểm khôi phục SHA-256 (mã {_short_sha256(snap.payload_sha256)}).")
         elif self._pending_recovery is not None:
             self._status("Đang chờ xác nhận bản tự lưu sau sự cố trước khi ghi đè slot.")
         else:
