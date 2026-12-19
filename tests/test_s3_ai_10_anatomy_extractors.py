@@ -394,18 +394,22 @@ def test_ian_se3_equivariance_with_explicit_and_intrinsic_axes():
         pts1 = np.asarray(c1.centerline_lps)
         assert pts0.shape == pts1.shape
         pts0_t = pts0 @ R.T + t
-        assert np.allclose(pts1, pts0_t, atol=1e-6)
-        assert np.allclose(c1.radii_mm, c0.radii_mm, atol=1e-6)
-        assert np.allclose(c1.arc_length_mm, c0.arc_length_mm, atol=1e-6)
+        assert float(np.max(np.linalg.norm(pts1 - pts0_t, axis=1))) < 1e-6
+        assert np.allclose(c1.radii_mm, c0.radii_mm, rtol=0.0, atol=1e-6)
+        assert np.allclose(c1.arc_length_mm, c0.arc_length_mm, rtol=0.0, atol=1e-6)
         assert abs(c1.total_length_mm - c0.total_length_mm) < 1e-6
         assert abs(c1.anterior_loop_length_mm - c0.anterior_loop_length_mm) < 1e-6
         assert c1.anterior_loop_present is c0.anterior_loop_present
+        assert c1.side == c0.side
+        assert c1.voxel_count == c0.voxel_count
         tan0_t = R @ np.asarray(c0.mental_foramen_exit_tangent_lps)
-        assert np.allclose(c1.mental_foramen_exit_tangent_lps, tan0_t, atol=1e-6)
+        assert np.allclose(c1.mental_foramen_exit_tangent_lps, tan0_t, rtol=0.0, atol=1e-6)
         if c0.anterior_loop_apex_lps is not None:
             assert c1.anterior_loop_apex_lps is not None
             apex0_t = R @ np.asarray(c0.anterior_loop_apex_lps) + t
-            assert np.allclose(c1.anterior_loop_apex_lps, apex0_t, atol=1e-6)
+            assert np.allclose(c1.anterior_loop_apex_lps, apex0_t, rtol=0.0, atol=1e-6)
+        else:
+            assert c1.anterior_loop_apex_lps is None
 
     # Verify single-canal intrinsic loop length is invariant (no anterior_dir_lps) under oblique 3D rotation
     T_obl = _make_se3((22.0, -18.0, 35.0), (450.0, -320.0, 190.0))
@@ -436,6 +440,7 @@ def test_ian_se3_equivariance_with_explicit_and_intrinsic_axes():
     assert np.allclose(
         np.asarray(r_s2.canals[0].centerline_lps),
         np.asarray(r_s0.canals[0].centerline_lps) @ R.T + t,
+        rtol=0.0,
         atol=1e-6,
     )
 
@@ -462,31 +467,39 @@ def test_ian_se3_equivariance_with_explicit_and_intrinsic_axes():
         # Bilateral with ALL axes omitted: never swaps right/left
         r_bi = extract_ian_canals_from_mask(ian, T_rand @ aff0, step_mm=1.0)
         assert r_bi.right_canal is not None and r_bi.left_canal is not None
-        assert r_bi.right_canal.voxel_count == base_bi.right_canal.voxel_count
-        assert r_bi.left_canal.voxel_count == base_bi.left_canal.voxel_count
-        assert np.allclose(
-            np.asarray(r_bi.right_canal.centerline_lps),
-            np.asarray(base_bi.right_canal.centerline_lps) @ R_r.T + t_r,
-            atol=1e-6,
-        )
+        for b0, b1 in ((base_bi.right_canal, r_bi.right_canal), (base_bi.left_canal, r_bi.left_canal)):
+            assert b1.side == b0.side
+            assert b1.voxel_count == b0.voxel_count
+            assert b1.anterior_loop_present is b0.anterior_loop_present
+            assert float(np.max(np.linalg.norm(
+                np.asarray(b1.centerline_lps) - (np.asarray(b0.centerline_lps) @ R_r.T + t_r),
+                axis=1,
+            ))) < 1e-6
+            assert np.allclose(
+                np.asarray(b1.mental_foramen_exit_tangent_lps),
+                R_r @ np.asarray(b0.mental_foramen_exit_tangent_lps),
+                rtol=0.0,
+                atol=1e-6,
+            )
         # Bilateral with ONLY occlusal_up_lps (including (0,-1,0) at 90-deg X): zero fallback to world +X/-Y
         r_bi_up = extract_ian_canals_from_mask(ian, T_rand @ aff0, occlusal_up_lps=R_r @ up0, step_mm=1.0)
         assert r_bi_up.right_canal is not None and r_bi_up.left_canal is not None
         assert r_bi_up.right_canal.voxel_count == base_bi.right_canal.voxel_count
+        assert r_bi_up.left_canal.voxel_count == base_bi.left_canal.voxel_count
         # Single J-loop with ALL axes omitted and up-only: preserves anterior loop sign & length
         for kw in ({}, {"occlusal_up_lps": R_r @ up0}):
             r_sg = extract_ian_canals_from_mask(ian_single, T_rand @ aff_s0, step_mm=1.0, **kw)
             c_sg = r_sg.canals[0]
             assert c_sg.anterior_loop_present is True
             assert abs(c_sg.anterior_loop_length_mm - base_single.canals[0].anterior_loop_length_mm) < 1e-6
-            assert np.allclose(
-                np.asarray(c_sg.centerline_lps),
-                np.asarray(base_single.canals[0].centerline_lps) @ R_r.T + t_r,
-                atol=1e-6,
-            )
+            assert float(np.max(np.linalg.norm(
+                np.asarray(c_sg.centerline_lps) - (np.asarray(base_single.canals[0].centerline_lps) @ R_r.T + t_r),
+                axis=1,
+            ))) < 1e-6
             assert np.allclose(
                 np.asarray(c_sg.mental_foramen_exit_tangent_lps),
                 R_r @ np.asarray(base_single.canals[0].mental_foramen_exit_tangent_lps),
+                rtol=0.0,
                 atol=1e-6,
             )
 
@@ -787,12 +800,20 @@ def test_sinus_rbh_se3_equivariance_overlap_and_reversed_axis():
         assert abs(s1.rbh_mm - s0.rbh_mm) < 1e-6
         assert s1.protocol_hint == s0.protocol_hint
         assert s1.side == s0.side
-        assert np.allclose(s1.crest_point_lps, R @ np.asarray(s0.crest_point_lps) + t, atol=1e-6)
-        assert np.allclose(s1.sinus_floor_point_lps, R @ np.asarray(s0.sinus_floor_point_lps) + t, atol=1e-6)
+        assert s1.lateral_window_qc_recommended is s0.lateral_window_qc_recommended
+        assert s1.fov_truncated is s0.fov_truncated
+        assert s1.warnings == s0.warnings
+        assert np.allclose(s1.crest_point_lps, R @ np.asarray(s0.crest_point_lps) + t, rtol=0.0, atol=1e-6)
+        assert np.allclose(s1.sinus_floor_point_lps, R @ np.asarray(s0.sinus_floor_point_lps) + t, rtol=0.0, atol=1e-6)
 
+    assert p1.left_floor_point_count_total == p0.left_floor_point_count_total
+    assert p1.right_floor_point_count_total == p0.right_floor_point_count_total
     lf0 = np.asarray(p0.left_floor_points_lps)
     lf1 = np.asarray(p1.left_floor_points_lps)
-    assert np.allclose(lf1, lf0 @ R.T + t, atol=1e-6)
+    rf0 = np.asarray(p0.right_floor_points_lps)
+    rf1 = np.asarray(p1.right_floor_points_lps)
+    assert float(np.max(np.linalg.norm(lf1 - (lf0 @ R.T + t), axis=1))) < 1e-6
+    assert float(np.max(np.linalg.norm(rf1 - (rf0 @ R.T + t), axis=1))) < 1e-6
 
     # Reversed occlusal_up_lps fails closed (returns None / no_subantral_bone_detected)
     p_rev = extract_sinus_floor_rbh_profile(sinus, bone, aff0, stations0, (0.0, 0.0, -1.0))
@@ -822,17 +843,28 @@ def test_sinus_rbh_se3_equivariance_overlap_and_reversed_axis():
             sinus, bone, T_r @ aff0, stations0 @ R_r.T + t_r, max_floor_points_per_side=40
         )
         assert p_def1.draft_ai is True and p_def1.clinician_approval_required is True
+        assert p_def1.left_floor_point_count_total == p_def0.left_floor_point_count_total
+        assert p_def1.right_floor_point_count_total == p_def0.right_floor_point_count_total
         for s0, s1 in zip(p_def0.stations, p_def1.stations):
             assert s0.rbh_mm is not None and s1.rbh_mm is not None
             assert abs(s1.rbh_mm - s0.rbh_mm) < 1e-6
             assert s1.side == s0.side
             assert s1.protocol_hint == s0.protocol_hint
-            assert np.allclose(s1.crest_point_lps, R_r @ np.asarray(s0.crest_point_lps) + t_r, atol=1e-6)
-        assert np.allclose(
-            np.asarray(p_def1.left_floor_points_lps),
-            np.asarray(p_def0.left_floor_points_lps) @ R_r.T + t_r,
-            atol=1e-6,
-        )
+            assert s1.lateral_window_qc_recommended is s0.lateral_window_qc_recommended
+            assert s1.fov_truncated is s0.fov_truncated
+            assert s1.warnings == s0.warnings
+            assert np.allclose(s1.crest_point_lps, R_r @ np.asarray(s0.crest_point_lps) + t_r, rtol=0.0, atol=1e-6)
+            assert np.allclose(
+                s1.sinus_floor_point_lps, R_r @ np.asarray(s0.sinus_floor_point_lps) + t_r, rtol=0.0, atol=1e-6
+            )
+        assert float(np.max(np.linalg.norm(
+            np.asarray(p_def1.left_floor_points_lps) - (np.asarray(p_def0.left_floor_points_lps) @ R_r.T + t_r),
+            axis=1,
+        ))) < 1e-6
+        assert float(np.max(np.linalg.norm(
+            np.asarray(p_def1.right_floor_points_lps) - (np.asarray(p_def0.right_floor_points_lps) @ R_r.T + t_r),
+            axis=1,
+        ))) < 1e-6
 
     # Read-only mask immutability & station FOV truncation accuracy (k=1 False vs k=0 True).
     b_k1 = np.zeros((30, 20, 20), dtype=bool)
@@ -1096,3 +1128,401 @@ def test_module_py39_ast_zero_gui_vtk_network_and_no_bare_except():
     # Zero hardcoded world-axis fallback symbols left in module.
     for forbidden_sym in ("_DEFAULT_OCCLUSAL_UP_LPS", "_DEFAULT_ANTERIOR_DIR_LPS", "_DEFAULT_RIGHT_TO_LEFT_LPS"):
         assert forbidden_sym not in source
+
+
+# ---------------------------------------------------------------------------
+# 4. R2 Audit Regression Tests (ALL 7 Codex P1 + 3 P2 Counterexamples)
+# ---------------------------------------------------------------------------
+
+
+def _audit_pose(angles_deg: Tuple[float, float, float]) -> np.ndarray:
+    return _make_se3(angles_deg, (900.0, -720.0, 960.0))
+
+
+def test_r2_p1_1_half_voxel_interface_se3_single_and_batch():
+    """Half-voxel stepped-floor station stays identical across SE(3) poses (single & batch)."""
+    B = np.zeros((50, 16, 16), dtype=bool)
+    S = np.zeros_like(B)
+    B[4:10, 2:14, 2:8] = True
+    B[4:24, 2:14, 8:14] = True
+    S[10:46, 3:13, 3:8] = True
+    S[24:46, 3:13, 8:13] = True
+    A = np.diag([0.5, 0.5, 0.5, 1.0])
+    P = np.array([[3.75, 3.0, 1.5]], dtype=np.float64)
+    P_batch = np.array([[3.75, 3.0, 1.5], [2.5, 3.0, 1.5], [5.0, 3.0, 1.5]], dtype=np.float64)
+
+    T1 = _audit_pose((22.0, -18.0, 35.0))
+    T2 = _audit_pose((27.0, -41.0, 118.0))
+    rng = np.random.default_rng(25019)
+    poses = [T1, T2] + [_audit_pose(tuple(float(v) for v in rng.uniform(-180.0, 180.0, 3))) for _ in range(10)]
+
+    p0 = extract_sinus_floor_rbh_profile(S, B, A, P)
+    s0 = p0.stations[0]
+    assert s0.rbh_mm is not None and abs(s0.rbh_mm - 3.25) < 1e-9
+    assert s0.protocol_hint == PROTOCOL_LATERAL_WINDOW_SINUS_LIFT
+    assert s0.lateral_window_qc_recommended is True
+    assert len(s0.warnings) == 1
+
+    pb0 = extract_sinus_floor_rbh_profile(S, B, A, P_batch)
+    assert pb0.stations[0].protocol_hint == s0.protocol_hint
+    assert pb0.stations[0].rbh_mm == s0.rbh_mm
+    assert pb0.stations[0].lateral_window_qc_recommended is s0.lateral_window_qc_recommended
+
+    for T in poses:
+        R, t = T[:3, :3], T[:3, 3]
+        p1 = extract_sinus_floor_rbh_profile(S, B, T @ A, P @ R.T + t)
+        s1 = p1.stations[0]
+        assert s1.protocol_hint == s0.protocol_hint
+        assert s1.lateral_window_qc_recommended is s0.lateral_window_qc_recommended
+        assert s1.warnings == s0.warnings
+        assert s1.rbh_mm is not None and abs(s1.rbh_mm - s0.rbh_mm) < 1e-9
+        assert float(np.linalg.norm(np.asarray(s1.crest_point_lps) - (R @ np.asarray(s0.crest_point_lps) + t))) < 1e-6
+        assert float(np.linalg.norm(
+            np.asarray(s1.sinus_floor_point_lps) - (R @ np.asarray(s0.sinus_floor_point_lps) + t)
+        )) < 1e-6
+
+    # Explicit rotated anatomical axes match default behavior identically.
+    R1, t1 = T1[:3, :3], T1[:3, 3]
+    p1_exp = extract_sinus_floor_rbh_profile(
+        S, B, T1 @ A, P @ R1.T + t1,
+        occlusal_up_lps=R1 @ np.array([0.0, 0.0, 1.0]),
+        anterior_dir_lps=R1 @ np.array([0.0, -1.0, 0.0]),
+        right_to_left_lps=R1 @ np.array([1.0, 0.0, 0.0]),
+    )
+    assert p1_exp.stations[0].protocol_hint == s0.protocol_hint
+    assert p1_exp.stations[0].lateral_window_qc_recommended is s0.lateral_window_qc_recommended
+    assert p1_exp.stations[0].rbh_mm is not None and abs(p1_exp.stations[0].rbh_mm - s0.rbh_mm) < 1e-9
+
+    # Batch under T1 matches original batch station-by-station.
+    pb1 = extract_sinus_floor_rbh_profile(S, B, T1 @ A, P_batch @ R1.T + t1)
+    assert pb1.lateral_window_station_count == pb0.lateral_window_station_count
+    assert pb1.crestal_lift_station_count == pb0.crestal_lift_station_count
+    assert pb1.standard_station_count == pb0.standard_station_count
+    for a, b in zip(pb0.stations, pb1.stations):
+        assert a.protocol_hint == b.protocol_hint
+        assert a.lateral_window_qc_recommended is b.lateral_window_qc_recommended
+        assert a.warnings == b.warnings
+        assert a.rbh_mm is not None and b.rbh_mm is not None and abs(a.rbh_mm - b.rbh_mm) < 1e-9
+
+
+def test_r2_p1_2_exact_4mm_and_8mm_slabs_se3_and_strict_classifier():
+    """Exact 4 mm and 8 mm slabs keep tier/counts/QC under SE(3); scalar classifier stays strict."""
+    assert classify_rbh_protocol_hint(float(np.nextafter(4.0, 0.0))) == PROTOCOL_LATERAL_WINDOW_SINUS_LIFT
+    assert classify_rbh_protocol_hint(4.0) == PROTOCOL_CRESTAL_SINUS_LIFT
+    assert classify_rbh_protocol_hint(float(np.nextafter(8.0, 0.0))) == PROTOCOL_CRESTAL_SINUS_LIFT
+    assert classify_rbh_protocol_hint(8.0) == PROTOCOL_STANDARD_IMPLANT
+
+    T1 = _audit_pose((22.0, -18.0, 35.0))
+    T2 = _audit_pose((27.0, -41.0, 118.0))
+    rng = np.random.default_rng(25019)
+    poses = [np.eye(4, dtype=np.float64), T1, T2] + [
+        _audit_pose(tuple(float(v) for v in rng.uniform(-180.0, 180.0, 3))) for _ in range(10)
+    ]
+
+    for n, s, exp_rbh, exp_hint, exp_crestal, exp_std in (
+        (8, 0.5, 4.0, PROTOCOL_CRESTAL_SINUS_LIFT, 1, 0),
+        (20, 0.4, 8.0, PROTOCOL_STANDARD_IMPLANT, 0, 1),
+    ):
+        B = np.zeros((50, 15, 15), dtype=bool)
+        S = np.zeros_like(B)
+        B[4 : 4 + n, 2:13, 2:13] = True
+        S[4 + n : 48, 3:12, 3:12] = True
+        A = np.diag([s, s, s, 1.0])
+        P = np.array([[5.0, 5.0, 3.0]], dtype=np.float64) * s
+        for T in poses:
+            R, t = T[:3, :3], T[:3, 3]
+            prof = extract_sinus_floor_rbh_profile(S, B, T @ A, P @ R.T + t)
+            st = prof.stations[0]
+            assert st.rbh_mm == exp_rbh
+            assert st.protocol_hint == exp_hint
+            assert st.lateral_window_qc_recommended is False
+            assert prof.lateral_window_station_count == 0
+            assert prof.crestal_lift_station_count == exp_crestal
+            assert prof.standard_station_count == exp_std
+
+
+def test_r2_p1_3_oblique_canal_dijkstra_se3_equivariance():
+    """Oblique cylinder yields bit-identical graph path, radii, and exit tangent under T1/T2/SO(3)."""
+    kk, jj, ii = np.meshgrid(np.arange(23), np.arange(73), np.arange(33), indexing="ij")
+    x = ii * 0.5 - 3.0
+    y = jj * 0.5 - 33.0
+    z = kk * 0.5 - 3.0
+    u = (10.0 * x - 30.0 * y + 5.0 * z) / 1025.0
+    canal_mask = (0.0 <= u) & (u <= 1.0) & ((x - 10.0 * u) ** 2 + (y + 30.0 * u) ** 2 + (z - 5.0 * u) ** 2 <= 1.4 ** 2)
+    assert int(canal_mask.sum()) == 1573
+
+    A = np.diag([0.5, 0.5, 0.5, 1.0])
+    T1 = _audit_pose((22.0, -18.0, 35.0))
+    T2 = _audit_pose((27.0, -41.0, 118.0))
+    rng = np.random.default_rng(25019)
+    poses = [T1, T2] + [_audit_pose(tuple(float(v) for v in rng.uniform(-180.0, 180.0, 3))) for _ in range(10)]
+
+    c0 = extract_ian_canals_from_mask(canal_mask, A, step_mm=1.0).canals[0]
+    for T in poses:
+        R, t = T[:3, :3], T[:3, 3]
+        c1 = extract_ian_canals_from_mask(canal_mask, T @ A, step_mm=1.0).canals[0]
+        assert len(c1.centerline_lps) == len(c0.centerline_lps)
+        assert abs(c1.total_length_mm - c0.total_length_mm) < 1e-6
+        assert float(np.max(np.linalg.norm(
+            np.asarray(c1.centerline_lps) - (np.asarray(c0.centerline_lps) @ R.T + t), axis=1
+        ))) < 1e-6
+        assert float(np.max(np.abs(np.asarray(c1.radii_mm) - np.asarray(c0.radii_mm)))) < 1e-6
+        assert float(np.linalg.norm(
+            np.asarray(c1.mental_foramen_exit_tangent_lps) - R @ np.asarray(c0.mental_foramen_exit_tangent_lps)
+        )) < 1e-6
+
+    # Also verify with explicit rotated axes under T2.
+    R2 = T2[:3, :3]
+    c2_exp = extract_ian_canals_from_mask(
+        canal_mask,
+        T2 @ A,
+        occlusal_up_lps=R2 @ np.array([0.0, 0.0, 1.0]),
+        anterior_dir_lps=R2 @ np.array([0.0, -1.0, 0.0]),
+        right_to_left_lps=R2 @ np.array([1.0, 0.0, 0.0]),
+        step_mm=1.0,
+    ).canals[0]
+    assert float(np.max(np.linalg.norm(
+        np.asarray(c2_exp.centerline_lps) - (np.asarray(c0.centerline_lps) @ R2.T + T2[:3, 3]), axis=1
+    ))) < 1e-6
+
+    # Anisotropic non-dyadic spacing (0.3, 0.3, 0.9) also remains SE(3)-equivariant.
+    A_aniso = np.diag([0.3, 0.3, 0.9, 1.0])
+    ca0 = extract_ian_canals_from_mask(canal_mask, A_aniso, step_mm=1.0).canals[0]
+    ca2 = extract_ian_canals_from_mask(canal_mask, T2 @ A_aniso, step_mm=1.0).canals[0]
+    assert float(np.max(np.linalg.norm(
+        np.asarray(ca2.centerline_lps) - (np.asarray(ca0.centerline_lps) @ R2.T + T2[:3, 3]), axis=1
+    ))) < 1e-6
+
+
+def test_r2_p1_4_superior_exit_no_false_anterior_loop_and_vertical_fallback():
+    """Short descending ramus + superior exit never creates a false anterior loop."""
+    shape = (39, 39, 13)
+    aff = _make_affine((0.5, 0.5, 0.5), (-3.0, 4.0, -3.0))
+    pts = np.array(
+        [[0.0, 20.0, 13.0], [0.0, 20.0, 2.0], [0.0, 18.0, 0.0], [0.0, 10.0, 0.0], [0.0, 7.0, 4.0]],
+        dtype=np.float64,
+    )
+    m = np.zeros(shape, dtype=bool)
+    _stamp_polyline_tube(m, aff, pts, radius_mm=1.25, flat_caps=True)
+    assert int(m.sum()) == 1137
+
+    rep_def = extract_ian_canals_from_mask(m, aff)
+    c_def = rep_def.canals[0]
+    assert c_def.anterior_loop_length_mm == 0.0
+    assert c_def.anterior_loop_present is False
+    assert c_def.anterior_loop_apex_lps is None
+    assert not any("Quai trước lỗ cằm" in w for w in c_def.warnings)
+
+    # Pure SE(3) invariance of this negative control.
+    T2 = _audit_pose((27.0, -41.0, 118.0))
+    c_t2 = extract_ian_canals_from_mask(m, T2 @ aff).canals[0]
+    assert c_t2.anterior_loop_length_mm == 0.0
+    assert c_t2.anterior_loop_present is False
+    assert c_t2.anterior_loop_apex_lps is None
+
+    # Purely vertical tube uses validated in-plane affine fallback with explicit warning (never vertical 3D vector).
+    vert = np.zeros((30, 15, 15), dtype=bool)
+    vert[4:26, 6:9, 6:9] = True
+    c_v = extract_ian_canals_from_mask(vert, np.diag([0.5, 0.5, 0.5, 1.0]), step_mm=1.0).canals[0]
+    assert c_v.anterior_loop_length_mm == 0.0
+    assert c_v.anterior_loop_present is False
+    assert c_v.anterior_loop_apex_lps is None
+    assert any("hướng trước theo affine" in w for w in c_v.warnings)
+    validate_clean_nested_payload(c_v.to_dict(), allow_dicom_geometry_keys=False, allow_iso_utc=False)
+
+
+def test_r2_p1_5_rejected_sinus_speck_does_not_drive_rbh_or_mutate_mask():
+    """One-voxel rejected sinus speck produces null RBH & no_sinus_overlying without mutating mask."""
+    B = np.zeros((50, 16, 32), dtype=bool)
+    S = np.zeros_like(B)
+    B[4:24, 2:14, 2:30] = True
+    S[24:46, 3:13, 18:28] = True
+    S[24, 6, 6] = True
+    S_snap = S.copy()
+    A = np.diag([0.5, 0.5, 0.5, 1.0])
+    P = np.array([[3.0, 3.0, 1.5]], dtype=np.float64)
+
+    prof = extract_sinus_floor_rbh_profile(S, B, A, P, min_sinus_voxels=20)
+    assert np.array_equal(S, S_snap)
+    assert bool(S[24, 6, 6]) is True
+    assert prof.left_floor_point_count_total == 100
+    assert prof.right_floor_point_count_total == 0
+    assert prof.measured_station_count == 0
+    assert prof.standard_station_count == 0
+    st = prof.stations[0]
+    assert st.rbh_mm is None
+    assert st.protocol_hint == PROTOCOL_NO_SINUS_OVERLYING
+    assert st.lateral_window_qc_recommended is False
+    validate_clean_nested_payload(prof.to_dict(), allow_dicom_geometry_keys=False, allow_iso_utc=False)
+
+
+def test_r2_p1_6_zero_echo_mask_and_affine_metadata_errors():
+    """Structured dtypes, custom class names, and bad affine dtypes never echo into errors."""
+    A = np.diag([0.5, 0.5, 0.5, 1.0])
+    good_m = np.zeros((3, 3, 3), dtype=bool)
+    good_m[1, 1, 1] = True
+    P = np.array([[0.5, 0.5, 0.5]], dtype=np.float64)
+
+    for marker in ("PatientName^SYNTHETIC", "HU=777"):
+        bad = np.zeros((3, 3, 3), dtype=[(marker, "u1")])
+        bad_aff = np.zeros((4, 4), dtype=[(marker, "f8")])
+        for fn in (
+            lambda: extract_ian_canals_from_mask(bad, A),
+            lambda: extract_sinus_floor_rbh_profile(bad, good_m, A, P),
+            lambda: extract_sinus_floor_rbh_profile(good_m, bad, A, P),
+            lambda: extract_ian_canals_from_mask(good_m, bad_aff),
+            lambda: extract_sinus_floor_rbh_profile(good_m, good_m, bad_aff, P),
+        ):
+            with pytest.raises(AnatomyExtractionError) as exc_info:
+                fn()
+            msg = str(exc_info.value)
+            assert marker not in msg
+            validate_clean_nested_payload({"err": msg}, allow_dicom_geometry_keys=False, allow_iso_utc=False)
+
+        # Custom class name containing marker must never be echoed.
+        hostile_cls = type(marker, (), {})
+        with pytest.raises(AnatomyExtractionError) as exc_info:
+            extract_ian_canals_from_mask(hostile_cls(), A)  # type: ignore[arg-type]
+        assert marker not in str(exc_info.value)
+
+
+def test_r2_p1_7_and_p2_3_dataclass_guard_and_required_source():
+    """All four public result dataclasses reject forbidden text, bad enums, EvilStr, and source=None."""
+    import dataclasses
+
+    from ivn.ai_anatomy_extractors import (
+        IANCanalResult,
+        IANExtractionReport,
+        SinusFloorRBHProfile,
+        SinusFloorRBHStation,
+    )
+
+    A = np.diag([0.5, 0.5, 0.5, 1.0])
+    m = np.zeros((24, 48, 48), dtype=bool)
+    _stamp_polyline_tube(m, A, np.array([[6.0, 20.0, 6.0], [6.0, 4.0, 6.0]], dtype=np.float64), 1.4)
+    rep = extract_ian_canals_from_mask(m, A, step_mm=1.0)
+    canal = rep.canals[0]
+
+    B = np.zeros((30, 16, 16), dtype=bool)
+    S = np.zeros_like(B)
+    B[4:12, 2:14, 2:14] = True
+    S[12:26, 3:13, 3:13] = True
+    prof = extract_sinus_floor_rbh_profile(S, B, A, np.array([[3.0, 3.0, 1.0]], dtype=np.float64))
+    station = prof.stations[0]
+
+    class EvilStr(str):
+        pass
+
+    for marker in ("PatientName^SYNTHETIC", "HU=777"):
+        for obj in (canal, rep, station, prof):
+            with pytest.raises(AnatomyExtractionError) as exc_info:
+                dataclasses.replace(obj, warnings=(marker,)).to_dict()
+            assert marker not in str(exc_info.value)
+
+            # Even bypassing __post_init__ must fail closed inside to_dict().
+            tampered = dataclasses.replace(obj)
+            object.__setattr__(tampered, "warnings", (marker,))
+            with pytest.raises(AnatomyExtractionError) as exc_info2:
+                tampered.to_dict()
+            assert marker not in str(exc_info2.value)
+
+        with pytest.raises(AnatomyExtractionError) as exc_info:
+            dataclasses.replace(canal, side=marker).to_canal_path()
+        assert marker not in str(exc_info.value)
+
+        tampered_c = dataclasses.replace(canal)
+        object.__setattr__(tampered_c, "side", marker)
+        with pytest.raises(AnatomyExtractionError) as exc_info2:
+            tampered_c.to_canal_path()
+        assert marker not in str(exc_info2.value)
+
+        with pytest.raises(AnatomyExtractionError):
+            dataclasses.replace(station, protocol_hint=marker)
+        with pytest.raises(AnatomyExtractionError):
+            dataclasses.replace(prof, sinus_fov_touched_faces=(marker,))
+
+    # Subclass str rejected on enums and warnings.
+    with pytest.raises(AnatomyExtractionError):
+        dataclasses.replace(canal, side=EvilStr("left"))
+    with pytest.raises(AnatomyExtractionError):
+        dataclasses.replace(station, warnings=(EvilStr("ok"),))
+
+    # P2-3: source=None rejected on canal, IAN report, and sinus profile (including bypass).
+    for obj in (canal, rep, prof):
+        with pytest.raises(AnatomyExtractionError):
+            dataclasses.replace(obj, source=None).to_dict()  # type: ignore[arg-type]
+        tampered = dataclasses.replace(obj)
+        object.__setattr__(tampered, "source", None)
+        with pytest.raises(AnatomyExtractionError):
+            tampered.to_dict()
+
+    # Large >1000-point sinus profile passes recursive payload guard cleanly.
+    BL = np.zeros((20, 40, 80), dtype=bool)
+    SL = np.zeros_like(BL)
+    BL[2:8, 2:38, 2:78] = True
+    SL[8:18, 4:36, 4:36] = True
+    SL[8:18, 4:36, 44:76] = True
+    prof_big = extract_sinus_floor_rbh_profile(
+        SL, BL, A, np.array([[10.0, 10.0, 2.0]], dtype=np.float64), max_floor_points_per_side=2000
+    )
+    payload_big = prof_big.to_dict()
+    assert payload_big["left_floor_point_count_total"] > 500
+    assert payload_big["right_floor_point_count_total"] > 500
+
+    # Clean instances still convert to CanalPath and serialize.
+    assert isinstance(canal.to_canal_path(), CanalPath)
+    assert IANCanalResult(**canal.__dict__).to_dict()["source"] == "from_mask"
+    assert IANExtractionReport(**rep.__dict__).to_dict()["source"] == "from_mask"
+    assert SinusFloorRBHStation(**station.__dict__).to_dict()["draft_ai"] is True
+    assert SinusFloorRBHProfile(**prof.__dict__).to_dict()["source"] == "from_mask"
+
+
+def test_r2_p2_1_merged_sinus_midline_split_se3_deterministic():
+    """Single merged sinus keeps 45/36 counts and exact ordered point sets under T1/T2/SO(3)."""
+    B = np.zeros((40, 15, 15), dtype=bool)
+    S = np.zeros_like(B)
+    B[4:12, 2:13, 2:13] = True
+    S[12:38, 3:12, 3:12] = True
+    A = np.diag([0.5, 0.5, 0.5, 1.0])
+    P = np.array([[3.0, 3.0, 1.0]], dtype=np.float64)
+
+    T1 = _audit_pose((22.0, -18.0, 35.0))
+    T2 = _audit_pose((27.0, -41.0, 118.0))
+    rng = np.random.default_rng(25019)
+    poses = [T1, T2] + [_audit_pose(tuple(float(v) for v in rng.uniform(-180.0, 180.0, 3))) for _ in range(10)]
+
+    q0 = extract_sinus_floor_rbh_profile(S, B, A, P)
+    assert q0.left_floor_point_count_total == 45
+    assert q0.right_floor_point_count_total == 36
+    lf0 = np.asarray(q0.left_floor_points_lps)
+    rf0 = np.asarray(q0.right_floor_points_lps)
+    for T in poses:
+        R, t = T[:3, :3], T[:3, 3]
+        q1 = extract_sinus_floor_rbh_profile(S, B, T @ A, P @ R.T + t)
+        assert q1.left_floor_point_count_total == 45
+        assert q1.right_floor_point_count_total == 36
+        assert float(np.max(np.linalg.norm(np.asarray(q1.left_floor_points_lps) - (lf0 @ R.T + t), axis=1))) < 1e-6
+        assert float(np.max(np.linalg.norm(np.asarray(q1.right_floor_points_lps) - (rf0 @ R.T + t), axis=1))) < 1e-6
+
+
+def test_r2_p2_2_anterior_loop_independent_of_output_decimation():
+    """Anterior loop overhang and exit tangent are measured on the dense curve, even at step_mm=45."""
+    shape = (25, 85, 17)
+    aff = np.diag([0.5, 0.5, 0.5, 1.0])
+    pts = [[4.0, 38.0, 3.0], [4.0, 6.0, 3.0]]
+    for theta in np.linspace(-0.5 * math.pi, 0.5 * math.pi, 31)[1:]:
+        pts.append([4.0, 6.0 - 3.0 * math.cos(theta), 6.0 + 3.0 * math.sin(theta)])
+    pts.append([4.0, 8.0, 9.0])
+    m = np.zeros(shape, dtype=bool)
+    _stamp_polyline_tube(m, aff, np.asarray(pts, dtype=np.float64), radius_mm=1.4, flat_caps=True)
+
+    c1 = extract_ian_canals_from_mask(m, aff, step_mm=1.0).canals[0]
+    c45 = extract_ian_canals_from_mask(m, aff, step_mm=45.0).canals[0]
+    assert len(c45.centerline_lps) == 2
+    assert c45.anterior_loop_present is True
+    assert abs(c45.anterior_loop_length_mm - 5.0) < 0.25
+    assert abs(c45.anterior_loop_length_mm - c1.anterior_loop_length_mm) < 1e-9
+    assert c45.mental_foramen_exit_tangent_lps[1] > 0.9
+    assert np.allclose(
+        c45.mental_foramen_exit_tangent_lps, c1.mental_foramen_exit_tangent_lps, rtol=0.0, atol=1e-9
+    )

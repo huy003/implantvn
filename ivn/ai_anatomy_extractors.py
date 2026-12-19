@@ -46,7 +46,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 import json
 import math
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Tuple
 
 import numpy as np
 from scipy import ndimage
@@ -59,6 +59,7 @@ from scipy.spatial import cKDTree
 from .bone_audit import audit_sinus_fov
 from .frames import FrameError, assert_rigid
 from .geom.grid import GeometryError, LabelMap, assert_affine_matches, validate_voxel_affine
+from .phi_f06_guard import PhiF06GuardError, validate_clean_identifier, validate_clean_nested_payload
 
 __all__ = [
     "ANTERIOR_LOOP_THRESHOLD_MM",
@@ -104,11 +105,33 @@ PROTOCOL_NO_SUBANTRAL_BONE: str = "no_subantral_bone_detected"
 _MIN_SEGMENT_MM: float = 1e-6
 _FOV_INDEX_EPS: float = 1e-6
 _BOUNDARY_EPS_MM: float = 1e-9
+_IJK_SNAP_EPS: float = 1e-9
+_TRI_TIE_EPS: float = 1e-12
+_TRI_ISO_THR: float = 0.5 - _TRI_TIE_EPS
+_RAY_CROSSING_SNAP_MM: float = 1e-10
+_AXIS_SNAP_EPS: float = 1e-12
+_MIDLINE_TIE_EPS: float = 1e-9
+_METRIC_QUANT_DECIMALS: int = 10
 _MAX_COORD_ABS_MM: float = 1e9
 _MAX_RAY_STEPS: int = 200_000
-_BISECT_ITERS: int = 24
+_BISECT_ITERS: int = 64
 _MAX_MULTI_LABELS: int = 64
 _INFERIOR_NORMAL_MAX_DOT: float = -0.5  # outward normal within 60 deg of -occlusal_up
+
+_ALLOWED_SIDES: FrozenSet[str] = frozenset({"left", "right", "midline"})
+_ALLOWED_PROTOCOL_HINTS: FrozenSet[str] = frozenset(
+    {
+        PROTOCOL_STANDARD_IMPLANT,
+        PROTOCOL_CRESTAL_SINUS_LIFT,
+        PROTOCOL_LATERAL_WINDOW_SINUS_LIFT,
+        PROTOCOL_NO_SINUS_OVERLYING,
+        PROTOCOL_NO_SUBANTRAL_BONE,
+    }
+)
+_ALLOWED_FOV_FACES: FrozenSet[str] = frozenset(
+    {"k_min", "k_max", "j_min", "j_max", "i_min", "i_max"}
+)
+_NO_SOURCE: object = object()
 
 _HALF_NEIGHBORS_26: Tuple[Tuple[int, int, int], ...] = tuple(
     (dk, dj, di)
@@ -204,8 +227,8 @@ def _validate_affine_lps(affine_lps: object, name: str = "affine_lps") -> Tuple[
     """
     try:
         aff = validate_voxel_affine(affine_lps, name=name)
-    except GeometryError as exc:
-        raise AnatomyExtractionError(str(exc)) from exc
+    except GeometryError:
+        raise AnatomyExtractionError(f"{name}: ma trận affine 4x4 không hợp lệ") from None
     lin = aff[:3, :3]
     spacing = np.linalg.norm(lin, axis=0)
     if not np.all(np.isfinite(spacing)) or np.any(spacing <= 1e-6):
@@ -216,12 +239,14 @@ def _validate_affine_lps(affine_lps: object, name: str = "affine_lps") -> Tuple[
     rot4[:3, :3] = lin / spacing[None, :]
     try:
         assert_rigid(rot4, tol=1e-3, name=f"{name}.rotation")
-    except FrameError as exc:
-        raise AnatomyExtractionError(str(exc)) from exc
+    except FrameError:
+        raise AnatomyExtractionError(
+            f"{name}: phép xoay affine không trực chuẩn thuận tay phải"
+        ) from None
     try:
         inv_aff = np.linalg.inv(aff)
-    except np.linalg.LinAlgError as exc:
-        raise AnatomyExtractionError(f"{name}: ma trận không khả nghịch") from exc
+    except np.linalg.LinAlgError:
+        raise AnatomyExtractionError(f"{name}: ma trận không khả nghịch") from None
     if not np.all(np.isfinite(inv_aff)):
         raise AnatomyExtractionError(f"{name}: ma trận nghịch đảo không hữu hạn")
     return aff, inv_aff, spacing
@@ -242,21 +267,19 @@ def _unpack_mask_3d(
     if isinstance(mask, LabelMap):
         try:
             assert_affine_matches(mask.affine, affine_lps, name)
-        except GeometryError as exc:
-            raise AnatomyExtractionError(str(exc)) from exc
+        except GeometryError:
+            raise AnatomyExtractionError(f"{name}: affine lưới không khớp volume") from None
         raw = mask.data
     elif isinstance(mask, np.ndarray):
         raw = mask
     else:
-        raise AnatomyExtractionError(
-            f"{name}: phải là numpy.ndarray 3D hoặc LabelMap, nhận {type(mask).__name__}"
-        )
+        raise AnatomyExtractionError(f"{name}: phải là numpy.ndarray 3D hoặc LabelMap")
 
     if raw.ndim != 3 or any(int(dim) <= 0 for dim in raw.shape):
         raise AnatomyExtractionError(f"{name}: cần mảng 3D [k, j, i] có kích thước > 0, nhận {raw.shape}")
     if np.iscomplexobj(raw) or raw.dtype.kind not in "biu":
         raise AnatomyExtractionError(
-            f"{name}: chỉ nhận mask nhị phân/số nguyên (bool/int/uint), nhận dtype {raw.dtype}"
+            f"{name}: chỉ nhận mask nhị phân hoặc số nguyên (bool, int, uint)"
         )
     if raw.dtype.kind == "i" and bool(np.any(raw < 0)):
         raise AnatomyExtractionError(f"{name}: mask chứa nhãn số nguyên âm không hợp lệ")
@@ -295,6 +318,59 @@ def _validate_stations_nx3(stations: object, name: str = "arch_stations_lps") ->
 def _lps_to_ijk(points_lps: np.ndarray, inv_aff: np.ndarray) -> np.ndarray:
     """Convert ``(N, 3)`` LPS coordinates to continuous voxel ``(i, j, k)``."""
     return points_lps @ inv_aff[:3, :3].T + inv_aff[:3, 3]
+
+
+def _lps_to_ijk_from_affine(
+    points_lps: np.ndarray, aff: np.ndarray, spacing_xyz: np.ndarray
+) -> np.ndarray:
+    """Convert ``(N, 3)`` LPS coordinates to ``(i, j, k)`` via orthonormal columns (reduced cancellation)."""
+    rot_cols = aff[:3, :3] / spacing_xyz[None, :]
+    return ((points_lps - aff[:3, 3][None, :]) @ rot_cols) / spacing_xyz[None, :]
+
+
+def _snap_ijk_half_int(ijk: np.ndarray) -> np.ndarray:
+    """Snap near-integer / near-half-integer voxel coordinates deterministically."""
+    half = 0.5 * np.rint(2.0 * ijk)
+    return np.where(np.abs(ijk - half) <= _IJK_SNAP_EPS, half, ijk)
+
+
+def _snap_axis_vec3(vec: np.ndarray) -> np.ndarray:
+    """Zero float64 rotation-noise components of a unit vector in intrinsic voxel axes."""
+    arr = np.where(np.abs(vec) <= _AXIS_SNAP_EPS, 0.0, vec)
+    norm = float(np.linalg.norm(arr))
+    if not math.isfinite(norm) or norm <= 1e-12:
+        raise AnatomyExtractionError("trục nội tại voxel suy biến")
+    return arr / norm
+
+
+def _canonical_metric_spacing(spacing_xyz: np.ndarray) -> Tuple[np.ndarray, float]:
+    """Return SE(3)-invariant normalized voxel spacings and physical scale (mm).
+
+    Quantizes ratios relative to ``max(spacing_xyz)`` and clusters near-equal
+    components so float64 rotation drift (~1e-15) never breaks EDT or Dijkstra ties.
+    """
+    sp = np.asarray(spacing_xyz, dtype=np.float64)
+    scale = float(np.max(sp))
+    ratios = sp / scale
+    out = np.empty(3, dtype=np.float64)
+    order = np.argsort(-ratios)
+    reps: List[float] = []
+    for idx in order:
+        val = float(ratios[idx])
+        matched: Optional[float] = None
+        for rep in reps:
+            if abs(val - rep) <= 1e-10 * max(1.0, abs(rep)):
+                matched = rep
+                break
+        if matched is None:
+            qval = 1.0 if abs(val - 1.0) <= 1e-10 else round(val, _METRIC_QUANT_DECIMALS)
+            if qval <= 0.0:
+                qval = val
+            reps.append(qval)
+            out[idx] = qval
+        else:
+            out[idx] = matched
+    return out, scale
 
 
 def _ijk_to_lps(ijk: np.ndarray, aff: np.ndarray) -> np.ndarray:
@@ -384,7 +460,8 @@ def _validate_draft_ai_invariants(
     draft_ai: bool,
     clinician_approval_required: bool,
     frame: str,
-    source: Optional[str] = None,
+    source: object = _NO_SOURCE,
+    require_source: bool = False,
 ) -> None:
     if type(draft_ai) is not bool or not draft_ai:
         raise AnatomyExtractionError("draft_ai phải luôn là True (chưa duyệt lâm sàng)")
@@ -392,15 +469,59 @@ def _validate_draft_ai_invariants(
         raise AnatomyExtractionError("clinician_approval_required phải luôn là True")
     if type(frame) is not str or frame != "CBCT_LPS":
         raise AnatomyExtractionError("frame phải luôn là 'CBCT_LPS'")
-    if source is not None and (type(source) is not str or source != "from_mask"):
-        raise AnatomyExtractionError("source phải luôn là 'from_mask'")
+    if require_source or source is not _NO_SOURCE:
+        if type(source) is not str or source != "from_mask":
+            raise AnatomyExtractionError("source phải luôn là 'from_mask'")
+
+
+def _validate_enum_str(value: object, allowed: FrozenSet[str], field_name: str) -> None:
+    if type(value) is not str or value not in allowed:
+        raise AnatomyExtractionError(f"{field_name}: giá trị không thuộc tập hợp lệ")
+
+
+def _validate_warnings_tuple(warnings: object) -> None:
+    if type(warnings) is not tuple:
+        raise AnatomyExtractionError("warnings: phải là tuple chuỗi")
+    for item in warnings:
+        try:
+            validate_clean_identifier(
+                item,
+                field_name="warning",
+                ascii_only=False,
+                max_len=128,
+                allow_iso_utc=False,
+                allow_dicom_geometry_keys=False,
+            )
+        except PhiF06GuardError as exc:
+            raise AnatomyExtractionError(str(exc)) from None
+
+
+def _validate_fov_faces_tuple(faces: object) -> None:
+    if type(faces) is not tuple:
+        raise AnatomyExtractionError("sinus_fov_touched_faces: phải là tuple")
+    for face in faces:
+        _validate_enum_str(face, _ALLOWED_FOV_FACES, "sinus_fov_touched_faces")
 
 
 def _json_safe_check(payload: Dict[str, Any]) -> Dict[str, Any]:
     try:
         json.dumps(payload, allow_nan=False, ensure_ascii=False)
-    except (TypeError, ValueError) as exc:
-        raise AnatomyExtractionError(f"không tuần tự hóa được JSON sạch: {exc}") from exc
+    except (TypeError, ValueError):
+        raise AnatomyExtractionError("không tuần tự hóa được JSON sạch") from None
+    return payload
+
+
+def _guard_payload(payload: Dict[str, Any], *, max_nodes: int = 10_000) -> Dict[str, Any]:
+    _json_safe_check(payload)
+    try:
+        validate_clean_nested_payload(
+            payload,
+            max_nodes=max_nodes,
+            allow_dicom_geometry_keys=False,
+            allow_iso_utc=False,
+        )
+    except PhiF06GuardError as exc:
+        raise AnatomyExtractionError(str(exc)) from None
     return payload
 
 
@@ -482,38 +603,48 @@ class IANCanalResult:
     draft_ai: bool = True
     clinician_approval_required: bool = True
 
-    def __post_init__(self) -> None:
+    def _validate_self(self) -> None:
         _validate_draft_ai_invariants(
             draft_ai=self.draft_ai,
             clinician_approval_required=self.clinician_approval_required,
             frame=self.frame,
             source=self.source,
+            require_source=True,
         )
+        _validate_enum_str(self.side, _ALLOWED_SIDES, "side")
+        _validate_warnings_tuple(self.warnings)
+
+    def __post_init__(self) -> None:
+        self._validate_self()
 
     def to_canal_path(self) -> Any:
         """Convert directly into DIBIX ``ivn.canal.CanalPath`` (``source='from_mask'``)."""
         from .canal import CanalPath
 
+        self._validate_self()
+        provenance: Dict[str, Any] = {
+            "extractor": "s3_ai_10_extract_ian_canals_from_mask",
+            "side": self.side,
+            "confirmed": False,
+            "draft_ai": True,
+            "clinician_approval_required": True,
+            "anterior_loop_length_mm": self.anterior_loop_length_mm,
+            "anterior_loop_present": self.anterior_loop_present,
+            "bsr_observed_radius_mm": self.bsr_observed_radius_mm,
+            "safety_margin_ref_mm": self.safety_margin_ref_mm,
+            "inward_p95_ref_mm": self.inward_p95_ref_mm,
+        }
+        _guard_payload(provenance)
         return CanalPath(
             points=np.asarray(self.centerline_lps, dtype=np.float64),
             radii_mm=np.asarray(self.radii_mm, dtype=np.float64),
             alpha=0.5,
             source="from_mask",
-            provenance={
-                "extractor": "s3_ai_10_extract_ian_canals_from_mask",
-                "side": self.side,
-                "confirmed": False,
-                "draft_ai": True,
-                "clinician_approval_required": True,
-                "anterior_loop_length_mm": self.anterior_loop_length_mm,
-                "anterior_loop_present": self.anterior_loop_present,
-                "bsr_observed_radius_mm": self.bsr_observed_radius_mm,
-                "safety_margin_ref_mm": self.safety_margin_ref_mm,
-                "inward_p95_ref_mm": self.inward_p95_ref_mm,
-            },
+            provenance=provenance,
         )
 
     def to_dict(self) -> Dict[str, Any]:
+        self._validate_self()
         payload: Dict[str, Any] = {
             "side": self.side,
             "component_id": int(self.component_id),
@@ -539,7 +670,8 @@ class IANCanalResult:
             "draft_ai": bool(self.draft_ai),
             "clinician_approval_required": bool(self.clinician_approval_required),
         }
-        return _json_safe_check(payload)
+        max_nodes = max(10_000, 16 * len(self.centerline_lps) + 512)
+        return _guard_payload(payload, max_nodes=max_nodes)
 
 
 @dataclass(frozen=True)
@@ -563,15 +695,27 @@ class IANExtractionReport:
     draft_ai: bool = True
     clinician_approval_required: bool = True
 
-    def __post_init__(self) -> None:
+    def _validate_self(self) -> None:
         _validate_draft_ai_invariants(
             draft_ai=self.draft_ai,
             clinician_approval_required=self.clinician_approval_required,
             frame=self.frame,
             source=self.source,
+            require_source=True,
         )
+        if type(self.canals) is not tuple or any(type(c) is not IANCanalResult for c in self.canals):
+            raise AnatomyExtractionError("canals: phải là tuple IANCanalResult")
+        if self.left_canal is not None and type(self.left_canal) is not IANCanalResult:
+            raise AnatomyExtractionError("left_canal: phải là IANCanalResult hoặc None")
+        if self.right_canal is not None and type(self.right_canal) is not IANCanalResult:
+            raise AnatomyExtractionError("right_canal: phải là IANCanalResult hoặc None")
+        _validate_warnings_tuple(self.warnings)
+
+    def __post_init__(self) -> None:
+        self._validate_self()
 
     def to_dict(self) -> Dict[str, Any]:
+        self._validate_self()
         payload: Dict[str, Any] = {
             "canals": [c.to_dict() for c in self.canals],
             "left_side_present": self.left_canal is not None,
@@ -590,7 +734,9 @@ class IANExtractionReport:
             "draft_ai": bool(self.draft_ai),
             "clinician_approval_required": bool(self.clinician_approval_required),
         }
-        return _json_safe_check(payload)
+        total_pts = sum(len(c.centerline_lps) for c in self.canals)
+        max_nodes = max(10_000, 16 * total_pts + 64 * len(self.canals) + 512)
+        return _guard_payload(payload, max_nodes=max_nodes)
 
 
 @dataclass(frozen=True)
@@ -613,14 +759,21 @@ class SinusFloorRBHStation:
     draft_ai: bool = True
     clinician_approval_required: bool = True
 
-    def __post_init__(self) -> None:
+    def _validate_self(self) -> None:
         _validate_draft_ai_invariants(
             draft_ai=self.draft_ai,
             clinician_approval_required=self.clinician_approval_required,
             frame=self.frame,
         )
+        _validate_enum_str(self.side, _ALLOWED_SIDES, "side")
+        _validate_enum_str(self.protocol_hint, _ALLOWED_PROTOCOL_HINTS, "protocol_hint")
+        _validate_warnings_tuple(self.warnings)
+
+    def __post_init__(self) -> None:
+        self._validate_self()
 
     def to_dict(self) -> Dict[str, Any]:
+        self._validate_self()
         payload: Dict[str, Any] = {
             "station_index": int(self.station_index),
             "arch_station_lps": list(self.arch_station_lps),
@@ -642,7 +795,7 @@ class SinusFloorRBHStation:
             "draft_ai": bool(self.draft_ai),
             "clinician_approval_required": bool(self.clinician_approval_required),
         }
-        return _json_safe_check(payload)
+        return _guard_payload(payload)
 
 
 @dataclass(frozen=True)
@@ -671,15 +824,26 @@ class SinusFloorRBHProfile:
     draft_ai: bool = True
     clinician_approval_required: bool = True
 
-    def __post_init__(self) -> None:
+    def _validate_self(self) -> None:
         _validate_draft_ai_invariants(
             draft_ai=self.draft_ai,
             clinician_approval_required=self.clinician_approval_required,
             frame=self.frame,
             source=self.source,
+            require_source=True,
         )
+        if type(self.stations) is not tuple or any(
+            type(st) is not SinusFloorRBHStation for st in self.stations
+        ):
+            raise AnatomyExtractionError("stations: phải là tuple SinusFloorRBHStation")
+        _validate_fov_faces_tuple(self.sinus_fov_touched_faces)
+        _validate_warnings_tuple(self.warnings)
+
+    def __post_init__(self) -> None:
+        self._validate_self()
 
     def to_dict(self) -> Dict[str, Any]:
+        self._validate_self()
         payload: Dict[str, Any] = {
             "stations": [st.to_dict() for st in self.stations],
             "left_floor_points_lps": [list(p) for p in self.left_floor_points_lps],
@@ -703,7 +867,9 @@ class SinusFloorRBHProfile:
             "draft_ai": bool(self.draft_ai),
             "clinician_approval_required": bool(self.clinician_approval_required),
         }
-        return _json_safe_check(payload)
+        total_pts = len(self.left_floor_points_lps) + len(self.right_floor_points_lps)
+        max_nodes = max(10_000, 16 * total_pts + 64 * len(self.stations) + 512)
+        return _guard_payload(payload, max_nodes=max_nodes)
 
 
 # ---------------------------------------------------------------------------
@@ -939,8 +1105,12 @@ def _cubic_smooth_in_mask(
     spacing_xyz: np.ndarray,
     step_mm: float,
     smooth_sigma_mm: Optional[float],
-) -> Tuple[np.ndarray, np.ndarray]:
-    """Cubic-smooth centerline and resample uniformly by arc length without exiting the mask."""
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Cubic-smooth centerline and resample uniformly by arc length without exiting the mask.
+
+    Returns ``(pts_out, arc_out, pts_dense, arc_dense)`` so anterior-loop and exit-tangent
+    measurements run on the dense smoothed curve regardless of output decimation ``step_mm``.
+    """
     sp_min = float(spacing_xyz.min())
     sp_max = float(spacing_xyz.max())
     seg_raw = np.linalg.norm(np.diff(raw_pts_lps, axis=0), axis=1)
@@ -1048,7 +1218,7 @@ def _cubic_smooth_in_mask(
     if np.any(seg_out <= _MIN_SEGMENT_MM):
         raise AnatomyExtractionError("tồn tại hai trạm trục giữa trùng nhau")
     arc_out = np.concatenate(([0.0], np.cumsum(seg_out)))
-    return pts_out, arc_out
+    return pts_out, arc_out, pts_knots, arc_sm
 
 
 def _detect_anterior_loop(
@@ -1056,12 +1226,13 @@ def _detect_anterior_loop(
     arc_mm: np.ndarray,
     *,
     up_hat: np.ndarray,
+    ant_hat: np.ndarray,
     anterior_dir_explicit: Optional[np.ndarray],
     threshold_mm: float,
-) -> Tuple[float, bool, Optional[Tuple[float, float, float]], Tuple[float, float, float]]:
+) -> Tuple[float, bool, Optional[Tuple[float, float, float]], Tuple[float, float, float], bool]:
     """Measure mesial overhang of the IAN anterior loop past the mental foramen exit.
 
-    Returns ``(loop_length_mm, loop_present, apex_lps_or_None, exit_tangent_unit)``.
+    Returns ``(loop_length_mm, loop_present, apex_lps_or_None, exit_tangent_unit, used_affine_fallback)``.
     """
     n_pts = pts_lps.shape[0]
     total_len = float(arc_mm[-1])
@@ -1079,49 +1250,77 @@ def _detect_anterior_loop(
     exit_tan = exit_vec / exit_norm
 
     if n_pts < 3 or total_len <= _MIN_SEGMENT_MM:
-        return 0.0, False, None, _tuple3(exit_tan)
+        return 0.0, False, None, _tuple3(exit_tan), False
 
+    used_affine_fallback = False
     if anterior_dir_explicit is not None:
         d_mesial = anterior_dir_explicit
     else:
-        # Intrinsic pre-foramen body direction (SE(3)-invariant under arbitrary 3D rotations).
+        # Intrinsic pre-foramen horizontal body direction (SE(3)-invariant; NEVER unprojected 3D ramus).
+        d_mesial = None
         if total_len >= 30.0:
             s_a, s_b = 0.45 * total_len, 0.70 * total_len
-        else:
-            s_a, s_b = 0.0, 0.40 * total_len
-        p_a = np.array([float(np.interp(s_a, arc_mm, pts_lps[:, c])) for c in range(3)])
-        p_b = np.array([float(np.interp(s_b, arc_mm, pts_lps[:, c])) for c in range(3)])
-        body_vec = p_b - p_a
-        body_norm = float(np.linalg.norm(body_vec))
-        if body_norm <= 1e-6:
-            body_vec = pts_lps[-1] - pts_lps[0]
+            p_a = np.array([float(np.interp(s_a, arc_mm, pts_lps[:, c])) for c in range(3)])
+            p_b = np.array([float(np.interp(s_b, arc_mm, pts_lps[:, c])) for c in range(3)])
+            body_vec = p_b - p_a
             body_norm = float(np.linalg.norm(body_vec))
-        if body_norm <= 1e-6:
-            return 0.0, False, None, _tuple3(exit_tan)
-        d_body = body_vec / body_norm
-        # Project orthogonal to occlusal_up so downward ramus / upward exit never fakes a loop.
-        d_horiz = d_body - float(np.dot(d_body, up_hat)) * up_hat
-        h_norm = float(np.linalg.norm(d_horiz))
-        d_mesial = (d_horiz / h_norm) if h_norm > 0.2 else d_body
+            if body_norm > 1e-6:
+                d_body = body_vec / body_norm
+                d_horiz = d_body - float(np.dot(d_body, up_hat)) * up_hat
+                h_norm = float(np.linalg.norm(d_horiz))
+                if h_norm > 0.2:
+                    d_mesial = d_horiz / h_norm
+
+        if d_mesial is None:
+            # Accumulate predominantly horizontal pre-foramen body segments so descending ramus
+            # and upward exit displacement contribute zero vertical bias.
+            s_body_end = max(0.0, total_len - min(4.0, 0.25 * total_len))
+            body_h_sum = np.zeros(3, dtype=np.float64)
+            for idx in range(n_pts - 1):
+                if float(arc_mm[idx]) >= s_body_end:
+                    break
+                dv = pts_lps[idx + 1] - pts_lps[idx]
+                dv_norm = float(np.linalg.norm(dv))
+                if dv_norm <= 1e-9:
+                    continue
+                dv_h = dv - float(np.dot(dv, up_hat)) * up_hat
+                dv_h_norm = float(np.linalg.norm(dv_h))
+                if dv_h_norm >= 0.5 * dv_norm:
+                    body_h_sum += dv_h
+            bh_norm = float(np.linalg.norm(body_h_sum))
+            if bh_norm >= max(1.0, 0.1 * total_len):
+                d_mesial = body_h_sum / bh_norm
+
+        if d_mesial is None:
+            # In-plane fallback from validated affine/explicit anterior axis (guaranteed non-collinear with up_hat).
+            ant_h = ant_hat - float(np.dot(ant_hat, up_hat)) * up_hat
+            ah_norm = float(np.linalg.norm(ant_h))
+            if not math.isfinite(ah_norm) or ah_norm <= 1e-6:
+                raise AnatomyExtractionError("không xác định được hướng trước trong mặt phẳng khớp cắn")
+            d_mesial = ant_h / ah_norm
+            used_affine_fallback = True
 
     s_search_min = max(0.0, total_len - 18.0)
     cand_mask = arc_mm >= s_search_min - 1e-9
     cand_indices = np.flatnonzero(cand_mask)
     if cand_indices.size < 2:
-        return 0.0, False, None, _tuple3(exit_tan)
+        return 0.0, False, None, _tuple3(exit_tan), used_affine_fallback
 
     foramen_pt = pts_lps[-1]
     projs = (pts_lps[cand_indices] - foramen_pt[None, :]) @ d_mesial
     best_loc = int(np.argmax(projs))
     max_proj = float(projs[best_loc])
-    if max_proj <= 1e-9:
-        return 0.0, False, None, _tuple3(exit_tan)
-
     apex_idx = int(cand_indices[best_loc])
+    if max_proj <= 1e-9 or apex_idx >= n_pts - 1:
+        return 0.0, False, None, _tuple3(exit_tan), used_affine_fallback
+
     loop_len = _clean_float(max_proj)
     loop_present = bool(loop_len >= threshold_mm - _BOUNDARY_EPS_MM)
-    apex_lps = _tuple3(pts_lps[apex_idx]) if apex_idx < n_pts - 1 else None
-    return loop_len, loop_present, apex_lps, _tuple3(exit_tan)
+    apex_pt = pts_lps[apex_idx]
+    if float(np.dot(apex_pt - foramen_pt, d_mesial)) <= 1e-9:
+        return 0.0, False, None, _tuple3(exit_tan), used_affine_fallback
+    apex_lps = _tuple3(apex_pt)
+    return loop_len, loop_present, apex_lps, _tuple3(exit_tan), used_affine_fallback
 
 
 def _label_canal_components(
@@ -1205,23 +1404,29 @@ def _extract_single_canal_component(
 
     sub_pad = np.pad(comp_sub, pad, mode="constant", constant_values=False)
     offset_kji = np.array([gk0 - pad, gj0 - pad, gi0 - pad], dtype=np.int64)
-    sx, sy, sz = float(spacing_xyz[0]), float(spacing_xyz[1]), float(spacing_xyz[2])
     sp_min = float(spacing_xyz.min())
     sp_max = float(spacing_xyz.max())
 
-    edt_sub = ndimage.distance_transform_edt(sub_pad, sampling=(sz, sy, sx))
-    g_euclid, g_ridge, kji_fg, edt_fg = _build_weighted_graph_26(
-        sub_pad, edt_sub, spacing_xyz, center_bias=2.0
+    # Canonical normalized voxel metric guarantees bit-identical EDT and Dijkstra predecessor
+    # chains across arbitrary SE(3) rotations/translations (prevents ~1e-16 spacing drift flips).
+    metric_spacing, metric_scale = _canonical_metric_spacing(spacing_xyz)
+    mx, my, mz = float(metric_spacing[0]), float(metric_spacing[1]), float(metric_spacing[2])
+    edt_metric = ndimage.distance_transform_edt(sub_pad, sampling=(mz, my, mx))
+    g_euclid, g_ridge, kji_fg, edt_fg_metric = _build_weighted_graph_26(
+        sub_pad, edt_metric, metric_spacing, center_bias=2.0
     )
+    edt_sub = edt_metric * metric_scale
+    edt_fg = edt_fg_metric * metric_scale
 
     fg_ijk = np.column_stack(
         (kji_fg[:, 2] + offset_kji[2], kji_fg[:, 1] + offset_kji[1], kji_fg[:, 0] + offset_kji[0])
     ).astype(np.float64)
     fg_lps = _ijk_to_lps(fg_ijk, aff)
-    centroid_lps = np.mean(fg_lps, axis=0)
+    centroid_ijk = np.mean(fg_ijk, axis=0)
+    centroid_lps = _ijk_to_lps(centroid_ijk[None, :], aff)[0]
 
     # Double-sweep pure-Euclidean geodesic diameter: finds true topological endpoints (SE(3)-invariant).
-    seed_idx = int(np.argmax(edt_fg))
+    seed_idx = int(np.argmax(edt_fg_metric))
     d0 = dijkstra(g_euclid, directed=False, indices=seed_idx, return_predecessors=False)
     if not np.all(np.isfinite(d0)):
         raise AnatomyExtractionError("thành phần ống thần kinh không liên thông 26-lân cận")
@@ -1247,8 +1452,11 @@ def _extract_single_canal_component(
     raw_pts = fg_lps[chain_arr].copy()
     raw_edt = edt_fg[chain_arr].copy()
 
-    # Order posterior mandibular foramen -> anterior mental foramen.
-    if float(np.dot(raw_pts[0] - raw_pts[-1], ant_hat)) > 0.0:
+    # Order posterior mandibular foramen -> anterior mental foramen in intrinsic voxel frame.
+    rot_cols = aff[:3, :3] / spacing_xyz[None, :]
+    ant_ijk = _snap_axis_vec3(rot_cols.T @ ant_hat)
+    d_end_metric = (fg_ijk[chain_arr[0]] - fg_ijk[chain_arr[-1]]) * metric_spacing
+    if float(np.dot(d_end_metric, ant_ijk)) > 0.0:
         raw_pts = raw_pts[::-1].copy()
         raw_edt = raw_edt[::-1].copy()
         post_idx, ment_idx = end_b_idx, end_a_idx
@@ -1256,16 +1464,18 @@ def _extract_single_canal_component(
         post_idx, ment_idx = end_a_idx, end_b_idx
 
     # Center endpoints transversely on their terminal cap slabs (preserves total length).
-    d_from_post = (
+    d_from_post_m = (
         d_from_a
         if post_idx == end_a_idx
         else dijkstra(g_euclid, directed=False, indices=post_idx, return_predecessors=False)
     )
-    d_from_ment = (
+    d_from_ment_m = (
         d_from_a
         if ment_idx == end_a_idx
         else dijkstra(g_euclid, directed=False, indices=ment_idx, return_predecessors=False)
     )
+    d_from_post = d_from_post_m * metric_scale
+    d_from_ment = d_from_ment_m * metric_scale
     r_interior_med = float(np.median(raw_edt))
     post_center, post_axis = _center_cap_endpoint(
         raw_pts, raw_edt, fg_lps, d_from_post, r_interior_med, sp_max, is_start=True
@@ -1286,7 +1496,7 @@ def _extract_single_canal_component(
         raw_pts[-1] = ment_snapped
         _straighten_cap_lead(raw_pts, raw_edt, r_interior_med, inv_aff, sub_pad, edt_sub, offset_kji, is_start=False)
 
-    pts_out, arc_out = _cubic_smooth_in_mask(
+    pts_out, arc_out, pts_dense, arc_dense = _cubic_smooth_in_mask(
         raw_pts,
         raw_edt,
         inv_aff,
@@ -1302,15 +1512,20 @@ def _extract_single_canal_component(
     rad_floor = 0.5 * sp_min
     radii_arr = np.maximum(edt_samples - 0.5 * sp_max, rad_floor)
 
-    loop_len, loop_present, apex_lps, exit_tan = _detect_anterior_loop(
-        pts_out,
-        arc_out,
+    loop_len, loop_present, apex_lps, exit_tan, used_affine_fallback = _detect_anterior_loop(
+        pts_dense,
+        arc_dense,
         up_hat=up_hat,
+        ant_hat=ant_hat,
         anterior_dir_explicit=ant_explicit,
         threshold_mm=anterior_loop_threshold_mm,
     )
 
     canal_warnings: List[str] = []
+    if used_affine_fallback:
+        canal_warnings.append(
+            "Không đủ đoạn thân ngang trước lỗ cằm; đã dùng hướng trước theo affine, cần bác sĩ duyệt."
+        )
     if loop_present:
         canal_warnings.append(
             f"Quai trước lỗ cằm {loop_len:.1f} mm, cảnh báo All-on-4 implant nghiêng sau; cần bác sĩ duyệt CBCT."
@@ -1359,7 +1574,8 @@ def extract_ian_canals_from_mask(
         ian_mask: 3D binary or non-negative integer mask ``[k, j, i]`` (or ``LabelMap``).
         affine_lps: Right-handed orthogonal ``4x4`` voxel ``(i, j, k)`` -> ``CBCT_LPS`` (mm).
         mandible_mask: Optional matching 3D mandible mask used to anchor midsagittal side assignment.
-        occlusal_up_lps: Optional superior/occlusal unit vector in ``CBCT_LPS`` (default ``+Z``).
+        occlusal_up_lps: Optional superior/occlusal unit vector in ``CBCT_LPS``
+            (default: normalized affine ``+k`` column; no world-axis fallback).
         step_mm: Uniform arc-length resampling interval in mm (default ``1.0``).
         min_voxels: Minimum foreground voxel count to retain a canal component (default ``20``).
         anterior_loop_threshold_mm: Anterior-loop warning threshold in mm (default ``1.0``).
@@ -1566,9 +1782,9 @@ def classify_rbh_protocol_hint(rbh_mm: float) -> str:
     - ``rbh_mm < 4.0``: ``"lateral_window_sinus_lift_candidate"``
     """
     val = _validate_positive_float(rbh_mm, "rbh_mm", allow_zero=True)
-    if val >= RBH_STANDARD_MIN_MM - _BOUNDARY_EPS_MM:
+    if val >= RBH_STANDARD_MIN_MM:
         return PROTOCOL_STANDARD_IMPLANT
-    if val >= RBH_CRESTAL_MIN_MM - _BOUNDARY_EPS_MM:
+    if val >= RBH_CRESTAL_MIN_MM:
         return PROTOCOL_CRESTAL_SINUS_LIFT
     return PROTOCOL_LATERAL_WINDOW_SINUS_LIFT
 
@@ -1604,9 +1820,10 @@ def _sample_mask_trilinear_scalar(mask: np.ndarray, ijk: np.ndarray) -> float:
 
 def _sample_mask_nearest_batch(mask: np.ndarray, ijk: np.ndarray) -> np.ndarray:
     nk, nj, ni = mask.shape
-    ii = np.clip(np.rint(ijk[:, 0]).astype(np.intp), 0, ni - 1)
-    jj = np.clip(np.rint(ijk[:, 1]).astype(np.intp), 0, nj - 1)
-    kk = np.clip(np.rint(ijk[:, 2]).astype(np.intp), 0, nk - 1)
+    ijk_s = _snap_ijk_half_int(ijk)
+    ii = np.clip(np.floor(ijk_s[:, 0] + 0.5).astype(np.intp), 0, ni - 1)
+    jj = np.clip(np.floor(ijk_s[:, 1] + 0.5).astype(np.intp), 0, nj - 1)
+    kk = np.clip(np.floor(ijk_s[:, 2] + 0.5).astype(np.intp), 0, nk - 1)
     return mask[kk, jj, ii]
 
 
@@ -1623,18 +1840,29 @@ def _refine_crossing(
     hi = float(w_hi)
     for _ in range(_BISECT_ITERS):
         mid = 0.5 * (lo + hi)
+        if mid == lo or mid == hi:
+            break
         val = _sample_mask_trilinear_scalar(mask, origin_ijk + mid * d_ijk)
         if rising:
-            if val >= 0.5:
+            if val >= _TRI_ISO_THR:
                 hi = mid
             else:
                 lo = mid
         else:
-            if val >= 0.5:
+            if val >= _TRI_ISO_THR:
                 lo = mid
             else:
                 hi = mid
     return 0.5 * (lo + hi)
+
+
+def _resolve_rbh_crossing_value(rbh_mm: float) -> float:
+    """Snap sub-1e-10 mm float64 affine/bisection uncertainty at exact protocol boundaries."""
+    val = float(rbh_mm)
+    for boundary in (RBH_STANDARD_MIN_MM, RBH_CRESTAL_MIN_MM):
+        if abs(val - boundary) <= _RAY_CROSSING_SNAP_MM:
+            return boundary
+    return val
 
 
 def _find_contiguous_segments(
@@ -1656,11 +1884,21 @@ def _find_contiguous_segments(
     segs: List[Tuple[float, float]] = []
     n_pts = int(ws.shape[0])
     for s_idx, e_idx in zip(starts, ends):
-        if use_trilinear_refine and s_idx > 0 and float(vals_tri[s_idx]) >= 0.5 and float(vals_tri[s_idx - 1]) < 0.5:
+        if (
+            use_trilinear_refine
+            and s_idx > 0
+            and float(vals_tri[s_idx]) >= _TRI_ISO_THR
+            and float(vals_tri[s_idx - 1]) < _TRI_ISO_THR
+        ):
             w_start = _refine_crossing(mask, origin_ijk, d_ijk, float(ws[s_idx - 1]), float(ws[s_idx]), rising=True)
         else:
             w_start = float(ws[s_idx])
-        if use_trilinear_refine and e_idx + 1 < n_pts and float(vals_tri[e_idx]) >= 0.5 and float(vals_tri[e_idx + 1]) < 0.5:
+        if (
+            use_trilinear_refine
+            and e_idx + 1 < n_pts
+            and float(vals_tri[e_idx]) >= _TRI_ISO_THR
+            and float(vals_tri[e_idx + 1]) < _TRI_ISO_THR
+        ):
             w_end = _refine_crossing(mask, origin_ijk, d_ijk, float(ws[e_idx]), float(ws[e_idx + 1]), rising=False)
         else:
             w_end = float(ws[e_idx])
@@ -1714,12 +1952,24 @@ def _extract_inferior_sinus_floor_points(
     up_hat: np.ndarray,
     ant_hat: np.ndarray,
     left_hat: np.ndarray,
-    midline_lps: np.ndarray,
+    midline_ijk: np.ndarray,
     *,
     min_sinus_voxels: int,
     max_floor_points_per_side: int,
-) -> Tuple[Tuple[Tuple[float, float, float], ...], Tuple[Tuple[float, float, float], ...], int, int, bool]:
-    """Extract bilateral inferior sinus floor surface points (SE(3)-equivariant)."""
+) -> Tuple[
+    Tuple[Tuple[float, float, float], ...],
+    Tuple[Tuple[float, float, float], ...],
+    int,
+    int,
+    bool,
+    np.ndarray,
+    int,
+]:
+    """Extract bilateral inferior sinus floor surface points (SE(3)-equivariant).
+
+    Also returns ``(eligible_sinus_bool, rejected_sinus_voxels)`` so RBH ray-casting
+    enforces the exact same component eligibility without mutating the caller's mask.
+    """
     struct6 = ndimage.generate_binary_structure(3, 1)
     struct26 = np.ones((3, 3, 3), dtype=np.int8)
     bb = _tight_bbox_kji(sinus_bool)
@@ -1736,12 +1986,23 @@ def _extract_inferior_sinus_floor_points(
         raise AnatomyExtractionError(
             f"sinus_mask: không có thành phần xoang nào đạt min_sinus_voxels={min_sinus_voxels}"
         )
+    rejected_sinus_voxels = int(sum(int(cnt) for cnt in counts if int(cnt) < min_sinus_voxels))
 
-    sx, sy, sz = float(spacing_xyz[0]), float(spacing_xyz[1]), float(spacing_xyz[2])
+    eligible_sinus_bool = np.zeros(sinus_bool.shape, dtype=bool)
+    if len(valid_labels) == int(n_comp):
+        eligible_sinus_bool[k0:k1, j0:j1, i0:i1] = sub_full
+    else:
+        eligible_sinus_bool[k0:k1, j0:j1, i0:i1] = np.isin(labeled, valid_labels)
+
+    metric_spacing, _metric_scale = _canonical_metric_spacing(spacing_xyz)
+    mx, my, mz = float(metric_spacing[0]), float(metric_spacing[1]), float(metric_spacing[2])
     rot_cols = aff[:3, :3] / spacing_xyz[None, :]
+    up_hat_ijk = _snap_axis_vec3(rot_cols.T @ up_hat)
+    ant_hat_ijk = _snap_axis_vec3(rot_cols.T @ ant_hat)
+    left_hat_ijk = _snap_axis_vec3(rot_cols.T @ left_hat)
     objs = ndimage.find_objects(labeled)
 
-    # Pre-compute centroids if midline falls back to bilateral sinus midpoint.
+    # Pre-compute centroids in intrinsic voxel index space (SE(3)-invariant).
     comp_infos: List[Tuple[int, np.ndarray, Tuple[slice, slice, slice]]] = []
     for lbl in valid_labels:
         sl = objs[lbl - 1]
@@ -1752,13 +2013,13 @@ def _extract_inferior_sinus_floor_points(
         cijk = np.column_stack(
             (ci + i0 + si.start, cj + j0 + sj.start, ck + k0 + sk.start)
         ).astype(np.float64)
-        cent = np.mean(_ijk_to_lps(cijk, aff), axis=0)
-        comp_infos.append((lbl, cent, sl))
+        cent_ijk = np.mean(cijk, axis=0)
+        comp_infos.append((lbl, cent_ijk, sl))
 
-    left_pts_list: List[np.ndarray] = []
-    right_pts_list: List[np.ndarray] = []
+    left_ijk_list: List[np.ndarray] = []
+    right_ijk_list: List[np.ndarray] = []
 
-    for lbl, cent, (sk, sj, si) in comp_infos:
+    for lbl, cent_ijk, (sk, sj, si) in comp_infos:
         comp_sub = labeled[sk, sj, si] == lbl
         pad = 1
         sub_pad = np.pad(comp_sub, pad, mode="constant", constant_values=False)
@@ -1767,11 +2028,11 @@ def _extract_inferior_sinus_floor_points(
         if not bool(surface.any()):
             continue
 
-        # Smooth signed distance transform gives clean SE(3)-equivariant outward normals.
-        edt_in = ndimage.distance_transform_edt(sub_pad, sampling=(sz, sy, sx))
-        edt_out = ndimage.distance_transform_edt(~sub_pad, sampling=(sz, sy, sx))
+        # Canonical normalized signed distance transform gives bit-identical outward normals.
+        edt_in = ndimage.distance_transform_edt(sub_pad, sampling=(mz, my, mx))
+        edt_out = ndimage.distance_transform_edt(~sub_pad, sampling=(mz, my, mx))
         sdt = edt_out - edt_in
-        gk, gj, gi = np.gradient(sdt, sz, sy, sx)
+        gk, gj, gi = np.gradient(sdt, mz, my, mx)
 
         sk_idx, sj_idx, si_idx = np.nonzero(surface)
         n_ijk = np.column_stack(
@@ -1781,8 +2042,8 @@ def _extract_inferior_sinus_floor_points(
         valid_n = n_norm > 1e-12
         if not bool(valid_n.any()):
             continue
-        n_lps = (n_ijk[valid_n] / n_norm[valid_n, None]) @ rot_cols.T
-        dot_up = n_lps @ up_hat
+        n_unit_ijk = n_ijk[valid_n] / n_norm[valid_n, None]
+        dot_up = n_unit_ijk @ up_hat_ijk
         inferior_sel = dot_up <= _INFERIOR_NORMAL_MAX_DOT
         if not bool(inferior_sel.any()):
             continue
@@ -1791,39 +2052,47 @@ def _extract_inferior_sinus_floor_points(
         f_j = sj_idx[valid_n][inferior_sel] - pad + j0 + sj.start
         f_i = si_idx[valid_n][inferior_sel] - pad + i0 + si.start
         floor_ijk = np.column_stack((f_i, f_j, f_k)).astype(np.float64)
-        floor_lps = _ijk_to_lps(floor_ijk, aff)
 
         if len(comp_infos) == 1:
-            # Handle rare single merged bilateral sinus mask cleanly by midline split.
-            signed = (floor_lps - midline_lps[None, :]) @ left_hat
-            if bool(np.any(signed >= 0.0)):
-                left_pts_list.append(floor_lps[signed >= 0.0])
-            if bool(np.any(signed < 0.0)):
-                right_pts_list.append(floor_lps[signed < 0.0])
+            # Handle rare single merged bilateral sinus mask with deterministic tie rule in intrinsic frame.
+            signed = ((floor_ijk - midline_ijk[None, :]) * metric_spacing[None, :]) @ left_hat_ijk
+            left_sel = signed >= -_MIDLINE_TIE_EPS
+            if bool(np.any(left_sel)):
+                left_ijk_list.append(floor_ijk[left_sel])
+            if bool(np.any(~left_sel)):
+                right_ijk_list.append(floor_ijk[~left_sel])
         else:
-            side = _assign_side(cent, midline_lps, left_hat)
-            if side == "right":
-                right_pts_list.append(floor_lps)
+            signed_c = float(np.dot((cent_ijk - midline_ijk) * metric_spacing, left_hat_ijk))
+            if signed_c < -1e-3:
+                right_ijk_list.append(floor_ijk)
             else:
-                left_pts_list.append(floor_lps)
+                left_ijk_list.append(floor_ijk)
 
     def _order_and_stack(chunks: List[np.ndarray]) -> np.ndarray:
         if not chunks:
             return np.empty((0, 3), dtype=np.float64)
-        pts = np.vstack(chunks)
-        # Cancel translation before rounding keys so lexsort tie-breaks are SE(3)-invariant.
-        rel = pts - np.mean(pts, axis=0)[None, :]
-        key_a = np.round(rel @ ant_hat, 6)
-        key_l = np.round(rel @ left_hat, 6)
-        key_u = np.round(rel @ up_hat, 6)
+        ijk_all = np.vstack(chunks)
+        # Order purely in intrinsic voxel metric so lexsort tie-breaks are SE(3)-invariant.
+        rel = (ijk_all - np.mean(ijk_all, axis=0)[None, :]) * metric_spacing[None, :]
+        key_a = np.round(rel @ ant_hat_ijk, 6)
+        key_l = np.round(rel @ left_hat_ijk, 6)
+        key_u = np.round(rel @ up_hat_ijk, 6)
         order = np.lexsort((key_u, key_l, key_a))
-        return pts[order]
+        return _ijk_to_lps(ijk_all[order], aff)
 
-    left_arr = _order_and_stack(left_pts_list)
-    right_arr = _order_and_stack(right_pts_list)
+    left_arr = _order_and_stack(left_ijk_list)
+    right_arr = _order_and_stack(right_ijk_list)
     left_t, left_total, left_sub = _subsample_points(left_arr, max_floor_points_per_side)
     right_t, right_total, right_sub = _subsample_points(right_arr, max_floor_points_per_side)
-    return left_t, right_t, left_total, right_total, (left_sub or right_sub)
+    return (
+        left_t,
+        right_t,
+        left_total,
+        right_total,
+        (left_sub or right_sub),
+        eligible_sinus_bool,
+        rejected_sinus_voxels,
+    )
 
 
 def extract_sinus_floor_rbh_profile(
@@ -1862,7 +2131,7 @@ def extract_sinus_floor_rbh_profile(
         )
 
     stations_arr = _validate_stations_nx3(arch_stations_lps, "arch_stations_lps")
-    stations_ijk = _lps_to_ijk(stations_arr, inv_aff)
+    stations_ijk = _snap_ijk_half_int(_lps_to_ijk_from_affine(stations_arr, aff, spacing_xyz))
     nk, nj, ni = bone_bool.shape
     max_ijk = np.array([float(ni - 1), float(nj - 1), float(nk - 1)], dtype=np.float64)
     if bool(np.any(stations_ijk < -_FOV_INDEX_EPS)) or bool(np.any(stations_ijk > max_ijk + _FOV_INDEX_EPS)):
@@ -1875,23 +2144,33 @@ def extract_sinus_floor_rbh_profile(
     sinus_fov_truncated = bool(sinus_fov.truncated)
     sinus_fov_faces = tuple(str(f) for f in sinus_fov.touched_faces)
 
-    # Anchor midline using maxilla bone centroid (R-28: avoids naive FOV split).
+    # Anchor midline using maxilla bone centroid in intrinsic voxel index space (R-28).
     bk, bj, bi = np.nonzero(bone_bool)
     bone_ijk = np.column_stack((bi, bj, bk)).astype(np.float64)
-    midline_lps = np.mean(_ijk_to_lps(bone_ijk, aff), axis=0)
+    midline_ijk = np.mean(bone_ijk, axis=0)
+    rot_cols = aff[:3, :3] / spacing_xyz[None, :]
+    up_hat_ijk = _snap_axis_vec3(rot_cols.T @ up_hat)
+    left_hat_ijk = _snap_axis_vec3(rot_cols.T @ left_hat)
+    metric_spacing, metric_scale = _canonical_metric_spacing(spacing_xyz)
 
-    left_floor, right_floor, left_total, right_total, subsampled = (
-        _extract_inferior_sinus_floor_points(
-            sinus_bool,
-            aff,
-            spacing_xyz,
-            up_hat,
-            ant_hat,
-            left_hat,
-            midline_lps,
-            min_sinus_voxels=min_vox,
-            max_floor_points_per_side=max_pts,
-        )
+    (
+        left_floor,
+        right_floor,
+        left_total,
+        right_total,
+        subsampled,
+        eligible_sinus_bool,
+        rejected_sinus_voxels,
+    ) = _extract_inferior_sinus_floor_points(
+        sinus_bool,
+        aff,
+        spacing_xyz,
+        up_hat,
+        ant_hat,
+        left_hat,
+        midline_ijk,
+        min_sinus_voxels=min_vox,
+        max_floor_points_per_side=max_pts,
     )
 
     sp_min = float(spacing_xyz.min())
@@ -1901,13 +2180,17 @@ def extract_sinus_floor_rbh_profile(
         if ray_step_mm is None
         else _validate_positive_float(ray_step_mm, "ray_step_mm")
     )
-    d_ijk = inv_aff[:3, :3] @ up_hat
+    d_ijk = up_hat_ijk / spacing_xyz
 
     station_results: List[SinusFloorRBHStation] = []
     profile_warnings: List[str] = []
     if sinus_fov_truncated:
         profile_warnings.append(
             "Mask xoang chạm biên FOV ảnh CBCT; cần kiểm tra biên cắt trước khi tin RBH."
+        )
+    if rejected_sinus_voxels > 0:
+        profile_warnings.append(
+            "Đã loại đảo xoang nhỏ hơn ngưỡng voxel tối thiểu khỏi đường sàn và RBH; cần bác sĩ kiểm tra."
         )
     measured_rbh_values: List[float] = []
     n_lat = 0
@@ -1917,7 +2200,8 @@ def extract_sinus_floor_rbh_profile(
     for idx in range(stations_arr.shape[0]):
         p_lps = stations_arr[idx]
         p_ijk = stations_ijk[idx]
-        side = _assign_side(p_lps, midline_lps, left_hat)
+        signed_side = float(np.dot((p_ijk - midline_ijk) * metric_spacing * metric_scale, left_hat_ijk))
+        side = "left" if signed_side > 1e-3 else ("right" if signed_side < -1e-3 else "midline")
         w_min, w_max = _ray_fov_slab(p_ijk, d_ijk, (nk, nj, ni))
         span = max(0.0, w_max - w_min)
         n_steps = max(2, int(math.ceil(span / max(dw, 1e-6))) + 1)
@@ -1927,13 +2211,12 @@ def extract_sinus_floor_rbh_profile(
         ray_ijk = p_ijk[None, :] + ws[:, None] * d_ijk[None, :]
 
         bone_tri = _sample_mask_trilinear_batch(bone_bool, ray_ijk)
-        sinus_tri = _sample_mask_trilinear_batch(sinus_bool, ray_ijk)
-        sinus_near = _sample_mask_nearest_batch(sinus_bool, ray_ijk)
-        in_bone = bone_tri >= 0.5
-        in_sinus = (sinus_tri >= 0.5) | sinus_near
+        sinus_tri = _sample_mask_trilinear_batch(eligible_sinus_bool, ray_ijk)
+        in_bone = bone_tri >= _TRI_ISO_THR
+        in_sinus = sinus_tri >= _TRI_ISO_THR
 
         sinus_segs = _find_contiguous_segments(
-            ws, sinus_tri, in_sinus, sinus_bool, p_ijk, d_ijk, use_trilinear_refine=True
+            ws, sinus_tri, in_sinus, eligible_sinus_bool, p_ijk, d_ijk, use_trilinear_refine=True
         )
         st_warns: List[str] = []
         if not sinus_segs:
@@ -2004,7 +2287,7 @@ def extract_sinus_floor_rbh_profile(
             w_floor = b_end
 
         w_crest = b_start
-        rbh_val = _clean_float(max(0.0, w_floor - w_crest))
+        rbh_val = _clean_float(_resolve_rbh_crossing_value(max(0.0, w_floor - w_crest)))
         mucosa_gap = _clean_float(max(0.0, s_start - w_floor))
         if mucosa_gap > sp_max + 1e-6:
             st_warns.append("Phát hiện khoảng trống mô mềm hoặc khe khí giữa sàn xương xoang và khí xoang; RBH chỉ đo trên xương.")
