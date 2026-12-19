@@ -149,7 +149,7 @@ PROGRESS_STAGES: frozenset[str] = frozenset(
     }
 )
 _PROGRESS_MIN_INTERVAL_SECONDS: float = 0.25
-_PROGRESS_PCT_RE = re.compile(r"(?<!\d)(\d{1,3})\s*%")
+_PROGRESS_PCT_RE = re.compile(r"(?<![\d.-])(\d{1,3})\s*%(?![0-9A-Za-z])")
 _PROGRESS_LINE_MAX_BYTES: int = 4096
 _PROGRESS_LINE_KEEP_TAIL_BYTES: int = 128
 
@@ -265,10 +265,8 @@ class _ProgressEmitter:
             return False
         with self._lock:
             if not force:
-                allow_first_stream_stage = from_stream and self._last_stream_stage is None
                 if (
-                    not allow_first_stream_stage
-                    and self._last_emit is not None
+                    self._last_emit is not None
                     and (now - self._last_emit) < self._min_interval
                 ):
                     return False
@@ -301,6 +299,7 @@ _REAL_OOM_EXCEPTION_RE = re.compile(
 )
 _CUDA_OOM_RE = re.compile(
     r"torch\.cuda\.outofmemoryerror"
+    r"|torch\.outofmemoryerror"
     r"|cuda out of memory"
     r"|cuda\s+oom"
     r"|outofmemoryerror"
@@ -310,7 +309,12 @@ _CUDA_OOM_RE = re.compile(
     re.IGNORECASE,
 )
 _HOST_OOM_RE = re.compile(
-    r"memoryerror|cannot allocate memory|\bbad_alloc\b|insufficient available cpu ram",
+    r"\bmemoryerror\b"
+    r"|arraymemoryerror"
+    r"|cannot allocate memory"
+    r"|\bbad_alloc\b"
+    r"|insufficient available cpu ram"
+    r"|segmentationhostoutofmemory",
     re.IGNORECASE,
 )
 _GENERIC_OOM_RE = re.compile(r"\boom\b|out of memory", re.IGNORECASE)
@@ -340,10 +344,12 @@ def _strip_alloc_conf_warnings(detail: str) -> str:
 def _failure_type(detail: str) -> type[SegmentationError]:
     # Runner exit codes are backend-specific. Only classify explicit diagnostics.
     text = _strip_alloc_conf_warnings(detail).lower()
-    if _CUDA_OOM_RE.search(text):
-        return SegmentationCudaOutOfMemory
+    # Host RAM OOM ALWAYS takes precedence over CUDA OOM (e.g. chained traceback
+    # when nnU-Net's internal CPU fallback hits MemoryError / _ArrayMemoryError).
     if _HOST_OOM_RE.search(text):
         return SegmentationHostOutOfMemory
+    if _CUDA_OOM_RE.search(text):
+        return SegmentationCudaOutOfMemory
     # Ambiguous non-CUDA OOM fails closed as host RAM OOM (never retries CPU).
     if _GENERIC_OOM_RE.search(text):
         return SegmentationHostOutOfMemory
@@ -1756,6 +1762,37 @@ def build_command(
         if config.disable_tta:
             cmd.append("--disable_tta")
         if config.extra_args:
+            _protected_nnunet_flags = (
+                "-i",
+                "-o",
+                "-d",
+                "-tr",
+                "-p",
+                "-c",
+                "-f",
+                "-npp",
+                "-nps",
+                "-step_size",
+                "--step_size",
+                "-device",
+                "--device",
+                "-chk",
+                "--disable_tta",
+                "--input_folder",
+                "--output_folder",
+                "--dataset_name_or_id",
+                "--trainer_class_name",
+                "--plans_identifier",
+                "--configuration",
+                "--folds",
+                "--checkpoint_name",
+            )
+            for arg in config.extra_args:
+                for flag in _protected_nnunet_flags:
+                    if arg == flag or arg.startswith(flag + "="):
+                        raise SegmentationError(
+                            f"extra_args must not override protected nnU-Net flag '{flag}'"
+                        )
             cmd.extend(config.extra_args)
         if not_on_device and "--not_on_device" not in cmd:
             cmd.append("--not_on_device")
@@ -1967,7 +2004,11 @@ def _weights_manifest_report(
     }
 
 
-def _stream_sha256_and_size(target: Path) -> tuple[str, int] | None:
+def _stream_sha256_and_size(
+    target: Path,
+    *,
+    expected_stat: os.stat_result | None = None,
+) -> tuple[str, int] | None:
     """Stream-hash a regular file without following symlinks; returns None on non-regular/race."""
     flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
     try:
@@ -1980,6 +2021,13 @@ def _stream_sha256_and_size(target: Path) -> tuple[str, int] | None:
         st_fd = os.fstat(fd)
         if not stat.S_ISREG(st_fd.st_mode):
             return None
+        if expected_stat is not None:
+            exp_ino = getattr(expected_stat, "st_ino", 0)
+            fd_ino = getattr(st_fd, "st_ino", 0)
+            if exp_ino and fd_ino and (
+                st_fd.st_dev != expected_stat.st_dev or fd_ino != exp_ino
+            ):
+                return None
         with os.fdopen(fd, "rb", closefd=True) as fh:
             fd = -1
             while True:
@@ -2295,7 +2343,7 @@ def verify_weights_manifest(
                 }
                 continue
 
-            hashed = _stream_sha256_and_size(target)
+            hashed = _stream_sha256_and_size(target, expected_stat=f_st)
             if hashed is None:
                 return _weights_manifest_report(
                     status="SYMLINK_REJECTED" if _is_existing_symlink_or_junction(target) else "MISSING",
@@ -3416,6 +3464,7 @@ def _run_segmentation_core(
                 device_used == "cuda"
                 and ladder_stage_reached == 0
                 and config.backend == "nnunet_cli"
+                and "--not_on_device" not in config.extra_args
             ):
                 check_cancelled(cancel_requested)
                 ladder_stage_reached = 1

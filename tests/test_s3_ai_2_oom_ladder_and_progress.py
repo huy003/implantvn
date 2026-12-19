@@ -850,7 +850,254 @@ def test_chairside_panel_progress_ui_and_cancelling_transition(monkeypatch: pyte
 
 
 # ---------------------------------------------------------------------------
-# 7. Python 3.9 AST compatibility & zero bare except / broad except: pass
+# 7. Adversarial pre-audit regression tests (R-AI2-1..8 + TOCTOU)
+# ---------------------------------------------------------------------------
+
+
+def test_preaudit_chained_cuda_then_host_ram_oom_never_retries_cpu(tmp_path: Path) -> None:
+    chained_msgs = (
+        (
+            "torch.cuda.OutOfMemoryError: CUDA out of memory\n"
+            "During handling of the above exception, another exception occurred:\n"
+            "MemoryError: Unable to allocate 16.0 GiB for an array"
+        ),
+        (
+            "torch.OutOfMemoryError: CUDA out of memory\n"
+            "numpy.core._exceptions._ArrayMemoryError: Unable to allocate 8.0 GiB"
+        ),
+        (
+            "torch.cuda.OutOfMemoryError: CUDA out of memory\n"
+            "OSError: [Errno 12] Cannot allocate memory"
+        ),
+    )
+    for msg in chained_msgs:
+        assert seg_runner._failure_type(msg) is seg_runner.SegmentationHostOutOfMemory
+
+    # PyTorch 2.4+ canonical torch.OutOfMemoryError (no host RAM error) stays CUDA OOM
+    assert (
+        seg_runner._failure_type("torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 256 MiB")
+        is seg_runner.SegmentationCudaOutOfMemory
+    )
+
+    vol = _make_volume("IVN-CHAINED-OOM")
+    calls: list[str] = []
+
+    def fail_chained(_vol: Volume, dev: str, _cfg: seg_runner.SegRunnerConfig) -> np.ndarray:
+        calls.append(dev)
+        raise RuntimeError(chained_msgs[0])
+
+    cfg = seg_runner.SegRunnerConfig(
+        device="auto", backend="nnunet_cli", cache_dir=tmp_path / "cache_chained", model_version="v1"
+    )
+    with pytest.raises(seg_runner.SegmentationHostOutOfMemory):
+        seg_runner.run_segmentation(vol, cfg, runner_fn=fail_chained, cuda_available=True)
+    assert calls == ["cuda"]
+
+    # clinic_case_import diagnostic must detect SegmentationHostOutOfMemory and never downgrade it
+    stderr_stream = io.BytesIO(
+        (
+            f"ivn.seg_runner.SegmentationHostOutOfMemory: {seg_runner.HOST_OOM_MESSAGE_VI}\n"
+            "torch.cuda.OutOfMemoryError: CUDA out of memory\n"
+            "ModuleNotFoundError: No module named 'foo'\n"
+        ).encode("utf-8")
+    )
+    assert clinic._segmentator_diagnostic(stderr_stream) == "Không đủ bộ nhớ RAM hệ thống (OOM)."
+
+
+@pytest.mark.parametrize(
+    "bad_extra",
+    [
+        ("-step_size", "0.75"),
+        ("--step_size=1.0",),
+        ("-c", "2d"),
+        ("--configuration=2d",),
+        ("-f", "1"),
+        ("-d", "Dataset999"),
+        ("-device", "cpu"),
+        ("--device=cpu",),
+        ("--disable_tta",),
+    ],
+)
+def test_preaudit_build_command_blocks_protected_nnunet_extra_args_override(
+    tmp_path: Path, bad_extra: tuple[str, ...]
+) -> None:
+    cfg = seg_runner.SegRunnerConfig(
+        device="cuda",
+        backend="nnunet_cli",
+        cache_dir=tmp_path / "cache",
+        model_version="v1",
+        extra_args=bad_extra,
+    )
+    with pytest.raises(seg_runner.SegmentationError, match="protected nnU-Net flag"):
+        seg_runner.build_command(cfg, tmp_path / "in", tmp_path / "out", "cuda")
+
+
+def test_preaudit_presupplied_not_on_device_skips_redundant_stage_1(tmp_path: Path) -> None:
+    vol = _make_volume("IVN-PRE-NOD")
+    raw = _make_labels_with_tiny_canal_and_island(vol.data.shape)
+    seen: list[tuple[str, tuple[str, ...]]] = []
+
+    def runner(_vol: Volume, dev: str, cfg: seg_runner.SegRunnerConfig) -> np.ndarray:
+        seen.append((dev, cfg.extra_args))
+        if dev == "cuda":
+            raise RuntimeError("CUDA out of memory")
+        return raw.copy()
+
+    cfg = seg_runner.SegRunnerConfig(
+        device="auto",
+        backend="nnunet_cli",
+        cache_dir=tmp_path / "cache_pre_nod",
+        model_version="v1",
+        extra_args=("--not_on_device",),
+    )
+    res = seg_runner.run_segmentation(vol, cfg, runner_fn=runner, cuda_available=True)
+    assert seen == [("cuda", ("--not_on_device",)), ("cpu", ("--not_on_device",))]
+    assert res.device_used == "cpu"
+    assert res.metadata["cuda_oom_fallback"] is True
+    assert res.metadata["ladder_stage_reached"] == 2
+
+
+def test_preaudit_strict_4hz_emitter_and_pct_regex_boundaries() -> None:
+    events: list[dict[str, Any]] = []
+    emitter = seg_runner._ProgressEmitter(events.append, min_interval_seconds=0.25)
+    assert emitter.emit("preprocess", None, force=False) is True
+    # Stream line immediately after preprocess MUST obey <= 4 Hz throttle (no bypass)
+    assert emitter.emit_from_stream_line("Predicting: 10%|#| 1/10") is False
+    assert len(events) == 1
+
+    # Bogus percentage tokens inside URL encodings, filenames, decimals, or negative numbers
+    assert seg_runner.parse_progress_line("/Users/DrSecret/50%20scan.nii.gz") is None
+    assert seg_runner.parse_progress_line("/Users/DrSecret/100%scan/a.nii.gz") is None
+    assert seg_runner.parse_progress_line("drift 0.5% tolerance") is None
+    assert seg_runner.parse_progress_line("delta -5%") is None
+    assert seg_runner.parse_progress_line("Predicting: 42%|####| 42/100") == ("predict", 42)
+
+    # format_seg_progress_vi must handle non-finite and bool elapsed_override_s safely
+    ev = {"stage": "predict", "pct": 42, "elapsed_s": 7.0}
+    assert cp.format_seg_progress_vi(ev, elapsed_override_s=float("nan")) == "Đang dự đoán AI · 42% · 7s"
+    assert cp.format_seg_progress_vi(ev, elapsed_override_s=float("inf")) == "Đang dự đoán AI · 42% · 7s"
+    assert cp.format_seg_progress_vi(ev, elapsed_override_s=True) == "Đang dự đoán AI · 42% · 7s"
+
+
+def test_preaudit_double_cancel_keeps_cancelling_guard_and_clinic_host_oom_message(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _FakeWidget:
+        def __init__(self) -> None:
+            self.text = ""
+            self.visible = False
+            self.enabled = True
+
+        def setText(self, val: str) -> None:
+            self.text = str(val)
+
+        def setVisible(self, flag: bool) -> None:
+            self.visible = bool(flag)
+
+        def setEnabled(self, flag: bool) -> None:
+            self.enabled = bool(flag)
+
+        def setRange(self, _lo: int, _hi: int) -> None:
+            return None
+
+        def setValue(self, _val: int) -> None:
+            return None
+
+        def hide(self) -> None:
+            self.visible = False
+
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_run(_src: Any, *, seg_home: Path, cancel_requested=None, progress_cb=None):
+        started.set()
+        release.wait(timeout=5.0)
+        raise seg_runner.SegmentationCancelled("cancelled")
+
+    monkeypatch.setattr(rseg, "run_real_segmentation", slow_run)
+
+    panel = object.__new__(cp.ChairsidePanel)
+    panel.session = SimpleNamespace(
+        demo_bundle=SimpleNamespace(case_key="real_lower", masks={}),
+        demo_mode=True,
+        is_clinic_case=lambda: False,
+        is_real_case=lambda: True,
+        layers=SimpleNamespace(mode="clinician"),
+    )
+    panel.shell = SimpleNamespace(
+        guide_export_panel=SimpleNamespace(cancel_package=Mock(), _preview_future=None),
+        _set_status=Mock(),
+        refresh=Mock(),
+    )
+    panel._seg_job = None
+    panel._seg_thread = None
+    panel._seg_cancelling_thread = None
+    panel._seg_cancelling = False
+    panel._seg_started_at = None
+    panel._seg_progress_event = None
+    panel._seg_progress_lock = threading.Lock()
+    panel._seg_timer = Mock()
+    panel.seg_progress_bar = _FakeWidget()
+    panel.seg_progress_label = _FakeWidget()
+    panel.seg_device_label = _FakeWidget()
+    panel.cancel_btn = _FakeWidget()
+    panel.message = _FakeWidget()
+    panel.inline_status = _FakeWidget()
+    panel.repair = _FakeWidget()
+    panel.refresh = Mock()
+
+    panel._segment()
+    assert started.wait(timeout=2.0)
+    panel._cancel_clicked()
+    worker = panel._seg_cancelling_thread
+    assert worker is not None and worker.is_alive()
+
+    # Second cancel while worker is still terminating MUST preserve _seg_cancelling_thread!
+    panel.cancel(wait_seconds=0.0)
+    assert panel._seg_cancelling_thread is worker
+    assert panel._seg_cancelling is True
+    # Duplicate _segment() must be blocked
+    panel._segment()
+    assert panel._seg_job is None
+
+    release.set()
+    worker.join(timeout=2.0)
+    panel._finish_segmentation()
+    assert panel._seg_cancelling is False
+    assert panel._seg_cancelling_thread is None
+
+    # Clinic mode in-process SegmentationHostOutOfMemory displays HOST_OOM_MESSAGE_VI
+    from concurrent.futures import Future
+
+    fut: Future = Future()
+    fut.set_exception(seg_runner.SegmentationHostOutOfMemory(seg_runner.HOST_OOM_MESSAGE_VI))
+    statuses: list[str] = []
+    panel.session = SimpleNamespace(
+        demo_bundle=SimpleNamespace(case_key="clinic_lower_" + "a" * 32, masks={}),
+        demo_mode=False,
+        is_clinic_case=lambda: True,
+        is_real_case=lambda: True,
+        layers=SimpleNamespace(mode="clinician"),
+    )
+    panel.shell._set_status = statuses.append
+    panel._seg_job = (fut, threading.Event(), panel.session.demo_bundle)
+    panel._finish_segmentation()
+    assert len(statuses) == 1
+    assert "RAM" in statuses[0] and "CPU" in statuses[0]
+
+
+def test_preaudit_stream_sha256_detects_toctou_inode_swap(tmp_path: Path) -> None:
+    target = tmp_path / "weights.bin"
+    target.write_bytes(b"real weights bytes")
+    other = tmp_path / "other.bin"
+    other.write_bytes(b"other bytes")
+    assert seg_runner._stream_sha256_and_size(target, expected_stat=target.lstat()) is not None
+    # Simulated swap: expected_stat belongs to a different inode/file
+    assert seg_runner._stream_sha256_and_size(target, expected_stat=other.lstat()) is None
+
+
+# ---------------------------------------------------------------------------
+# 8. Python 3.9 AST compatibility & zero bare except / broad except: pass
 # ---------------------------------------------------------------------------
 
 

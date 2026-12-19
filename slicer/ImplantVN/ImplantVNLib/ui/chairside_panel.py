@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import inspect
 import logging
+import math
 import os
 import re
 import time
@@ -215,7 +216,13 @@ def format_seg_progress_vi(event: Any, *, elapsed_override_s: Optional[float] = 
     parts = [stage_label]
     if clean["pct"] is not None:
         parts.append(f"{clean['pct']}%")
-    elapsed = clean["elapsed_s"] if elapsed_override_s is None else max(0.0, float(elapsed_override_s))
+    if elapsed_override_s is None:
+        elapsed = clean["elapsed_s"]
+    elif isinstance(elapsed_override_s, bool) or not isinstance(elapsed_override_s, (int, float)):
+        elapsed = clean["elapsed_s"]
+    else:
+        cand = float(elapsed_override_s)
+        elapsed = max(0.0, cand) if math.isfinite(cand) else clean["elapsed_s"]
     parts.append(f"{int(elapsed)}s")
     return " · ".join(parts)
 
@@ -1129,8 +1136,12 @@ class ChairsidePanel:
         event = self._get_seg_progress_event()
         if cancelling:
             event = {"stage": "cancelling", "pct": None, "elapsed_s": elapsed_s}
-        elif event is None:
-            event = {"stage": "preprocess", "pct": None, "elapsed_s": elapsed_s}
+        else:
+            from ivn.seg_runner import sanitize_progress_event
+
+            event = sanitize_progress_event(event)
+            if event is None:
+                event = {"stage": "preprocess", "pct": None, "elapsed_s": elapsed_s}
 
         pct = event.get("pct") if isinstance(event, dict) else None
         if bar is not None:
@@ -1253,11 +1264,14 @@ class ChairsidePanel:
                 self.shell.load_selected_demo()
         except Exception as exc:
             if self.session.is_clinic_case():
+                from ivn.seg_runner import HOST_OOM_MESSAGE_VI, SegmentationHostOutOfMemory
                 from ..logic.clinic_case_import import ClinicImportError
                 from ..logic.real_segmentation import SegmentationUnavailable
 
                 detail = "Phân đoạn thất bại. Kiểm tra DentalSegmentator tại máy và thử lại."
-                if isinstance(exc, SegmentationUnavailable):
+                if isinstance(exc, SegmentationHostOutOfMemory):
+                    detail = HOST_OOM_MESSAGE_VI
+                elif isinstance(exc, SegmentationUnavailable):
                     detail = "Kiểm tra cài đặt nnU-Net và trọng số DentalSegmentator tại máy."
                 elif isinstance(exc, ClinicImportError):
                     detail = _sanitize_ui_status_text(str(exc))
@@ -1288,7 +1302,7 @@ class ChairsidePanel:
                 self._last_dispose_error = type(exc).__name__
 
     def cancel(self, *, wait_seconds: float = 0.0):
-        thread = getattr(self, "_seg_thread", None)
+        thread = getattr(self, "_seg_thread", None) or getattr(self, "_seg_cancelling_thread", None)
         self._seg_thread = None
         if self._seg_job:
             job, flag, _ = self._seg_job
@@ -1299,7 +1313,7 @@ class ChairsidePanel:
             job.cancel()
         if wait_seconds > 0 and thread is not None and thread.is_alive():
             thread.join(timeout=wait_seconds)
-        if wait_seconds <= 0 and thread is not None and thread.is_alive():
+        if thread is not None and thread.is_alive():
             self._seg_cancelling_thread = thread
         else:
             self._seg_cancelling_thread = None

@@ -798,6 +798,9 @@ def dicom_geometry_qc_summary(
     return summary
 
 
+_HOST_RAM_OOM_REASON = "Không đủ bộ nhớ RAM hệ thống (OOM)."
+
+
 def _classify_segmentator_diag_line(line: bytes, current_reason: str) -> str:
     low = line.lower()
     if (
@@ -808,18 +811,15 @@ def _classify_segmentator_diag_line(line: bytes, current_reason: str) -> str:
         )
     ):
         return current_reason
-    has_cuda_oom = bool(
-        re.search(
-            rb"cuda\s+out\s+of\s+memory|outofmemoryerror|cuda\s+oom|cublas_status_alloc_failed|cudnn_status_alloc_failed",
-            low,
-        )
-    )
-    if not has_cuda_oom and re.search(
-        rb"memoryerror|cannot allocate memory|\bbad_alloc\b|insufficient available cpu ram",
+    # Never let a later generic OOM / import line downgrade a confirmed host RAM OOM diagnosis.
+    if current_reason == _HOST_RAM_OOM_REASON:
+        return current_reason
+    if re.search(
+        rb"\bmemoryerror\b|arraymemoryerror|cannot allocate memory|\bbad_alloc\b|insufficient available cpu ram|segmentationhostoutofmemory",
         low,
     ):
-        return "Không đủ bộ nhớ RAM hệ thống (OOM)."
-    if re.search(rb"\boom\b|out of memory|outofmemory|memoryerror|cannot allocate memory|bad_alloc", low):
+        return _HOST_RAM_OOM_REASON
+    if re.search(rb"\boom\b|out of memory|outofmemory|cublas_status_alloc_failed|cudnn_status_alloc_failed", low):
         return "Không đủ bộ nhớ (OOM)."
     if re.search(rb"modulenotfounderror|no module named|importerror|dll load failed", low):
         return "Thiếu hoặc không nạp được thư viện phụ thuộc."
@@ -850,10 +850,12 @@ def _append_progress_jsonl(progress_path: Path, event: Any) -> None:
 
 def _read_latest_progress_jsonl(progress_path: Path) -> Optional[dict[str, Any]]:
     """Read and validate the latest sanitized event from progress.jsonl in bounded memory."""
-    from ivn.seg_runner import sanitize_progress_event
+    from ivn.seg_runner import _is_existing_symlink_or_junction, _path_chain_has_symlink, sanitize_progress_event
 
     try:
-        if not progress_path.is_file() or progress_path.is_symlink():
+        if _is_existing_symlink_or_junction(progress_path) or _path_chain_has_symlink(progress_path):
+            return None
+        if not progress_path.is_file():
             return None
         size = progress_path.stat().st_size
         if size <= 0:
@@ -1212,7 +1214,8 @@ if __name__ == "__main__":
     progress_cb = None
     if raw_progress_path and "\x00" not in raw_progress_path:
         progress_target = Path(raw_progress_path)
-        progress_cb = lambda ev, _p=progress_target: _append_progress_jsonl(_p, ev)
+        if progress_target.is_absolute():
+            progress_cb = lambda ev, _p=progress_target: _append_progress_jsonl(_p, ev)
     if progress_cb is not None:
         run_real_segmentation(
             case_key,
