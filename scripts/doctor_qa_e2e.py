@@ -1292,6 +1292,9 @@ class _InSlicerDoctorQARunner:
             (shell, "_status_label"),
             (getattr(shell, "guide_export_panel", None), "status"),
             (getattr(shell, "prosthetic_panel", None), "print_label"),
+            (getattr(shell, "prosthetic_panel", None), "status_label"),
+            (getattr(shell, "prosthetic_panel", None), "custom_abutment_qc_label"),
+            (getattr(shell, "prosthetic_panel", None), "collision_label"),
             (getattr(shell, "implant_edit_panel", None), "autoplan_label"),
         ):
             lbl = getattr(obj, attr, None) if obj is not None else None
@@ -1651,13 +1654,21 @@ class _InSlicerDoctorQARunner:
         pro = shell.prosthetic_panel
         pro.cement_spin.setValue(0.05)
         pro.channel_d_spin.setValue(2.0)
-        self._run_timed(f"persona_a.{key}.tibase_custom_abutment", pro.tibase_btn.click)
+        self._run_timed(
+            f"persona_a.{key}.tibase_custom_abutment",
+            pro.tibase_btn.click,
+            wait_fn=getattr(pro, "wait_tibase", None),
+        )
         _pump(self.slicer, cycles=2)
         abt_txt = str(getattr(pro.custom_abutment_qc_label, "text", "") or "")
         self._record_qc("custom_abutment", key, abt_txt)
         pro.draft_box.collapsed = False
         _pump(self.slicer, cycles=2)
-        self._run_timed(f"persona_a.{key}.crown_ci_ratio", pro.collision_btn.click)
+        self._run_timed(
+            f"persona_a.{key}.crown_ci_ratio",
+            pro.collision_btn.click,
+            wait_fn=getattr(pro, "wait_collision", None),
+        )
         _pump(self.slicer, cycles=2)
         ci_txt = str(getattr(pro.ci_ratio_label, "text", "") or "")
         self._record_qc("crown_implant_ratio", key, ci_txt)

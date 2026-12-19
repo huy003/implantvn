@@ -831,6 +831,7 @@ def test_py39_ast_zero_bare_except_pass_and_caller_wiring():
         _REPO_ROOT / "ivn" / "crown_eval.py",
         _REPO_ROOT / "scripts" / "slicer_e2e_real_chain.py",
         _REPO_ROOT / "scripts" / "slicer_prosthetic_print_check.py",
+        _REPO_ROOT / "scripts" / "doctor_qa_e2e.py",
         Path(__file__),
     )
     for path in files:
@@ -845,8 +846,8 @@ def test_py39_ast_zero_bare_except_pass_and_caller_wiring():
                     isinstance(node.type, ast.Name) and node.type.id in ("Exception", "BaseException")
                 )
                 assert not is_bare, f"Bare except: pass at {path}:{node.lineno}"
-                # Pre-existing typed `except CrownError: pass` in ivn/crown.py is outside our diff.
-                if path.name != "crown.py":
+                # Pre-existing typed `except <SpecificError>: pass` in crown.py / doctor_qa_e2e.py is outside our diff.
+                if path.name not in ("crown.py", "doctor_qa_e2e.py"):
                     raise AssertionError(f"except: pass at {path}:{node.lineno}")
 
     panel_src = files[0].read_text(encoding="utf-8")
@@ -863,3 +864,10 @@ def test_py39_ast_zero_bare_except_pass_and_caller_wiring():
     print_chk_src = files[5].read_text(encoding="utf-8")
     assert print_chk_src.count('if hasattr(panel, "wait_collision"):') == 4
     assert print_chk_src.count("panel.wait_collision()") == 4
+
+    dqa_src = files[6].read_text(encoding="utf-8")
+    assert 'wait_fn=getattr(pro, "wait_tibase", None)' in dqa_src
+    assert 'wait_fn=getattr(pro, "wait_collision", None)' in dqa_src
+    assert '(getattr(shell, "prosthetic_panel", None), "status_label")' in dqa_src
+    assert '(getattr(shell, "prosthetic_panel", None), "custom_abutment_qc_label")' in dqa_src
+    assert '(getattr(shell, "prosthetic_panel", None), "collision_label")' in dqa_src

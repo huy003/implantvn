@@ -590,6 +590,22 @@ class ProstheticPanel:
             setattr(self, attr, timer)
         timer.start()
 
+    def _restore_tibase_busy_label(self) -> None:
+        prev = getattr(self, "_tibase_prev_qc_text", None)
+        self._tibase_prev_qc_text = None
+        if prev is not None:
+            qc_label = getattr(self, "custom_abutment_qc_label", None)
+            if qc_label is not None and hasattr(qc_label, "setText"):
+                qc_label.setText(prev)
+
+    def _restore_collision_busy_label(self) -> None:
+        prev = getattr(self, "_collision_prev_label_text", None)
+        self._collision_prev_label_text = None
+        if prev is not None:
+            collision_label = getattr(self, "collision_label", None)
+            if collision_label is not None and hasattr(collision_label, "setText"):
+                collision_label.setText(prev)
+
     def _invalidate_tibase_job(self) -> bool:
         was_busy = bool(getattr(self, "tibase_busy", False)) or getattr(self, "_tibase_future", None) is not None
         self._tibase_gen = int(getattr(self, "_tibase_gen", 0)) + 1
@@ -606,6 +622,7 @@ class ProstheticPanel:
             except Exception as exc:  # noqa: BLE001
                 _LOGGER.debug("ProstheticPanel._invalidate_tibase_job: cancel skipped (%s)", type(exc).__name__)
         _set_btn_enabled(getattr(self, "tibase_btn", None), True)
+        self._restore_tibase_busy_label()
         return was_busy
 
     def _invalidate_collision_job(self) -> bool:
@@ -624,6 +641,7 @@ class ProstheticPanel:
             except Exception as exc:  # noqa: BLE001
                 _LOGGER.debug("ProstheticPanel._invalidate_collision_job: cancel skipped (%s)", type(exc).__name__)
         _set_btn_enabled(getattr(self, "collision_btn", None), True)
+        self._restore_collision_busy_label()
         return was_busy
 
     def cancel_tibase(self, *_args: Any) -> None:
@@ -856,6 +874,7 @@ class ProstheticPanel:
         _set_btn_enabled(getattr(self, "collision_btn", None), False)
         collision_label = getattr(self, "collision_label", None)
         if collision_label is not None and hasattr(collision_label, "setText"):
+            self._collision_prev_label_text = str(getattr(collision_label, "text", "") or "")
             collision_label.setText(_BUSY_COLLISION_TEXT)
         self._show(_BUSY_COLLISION_TEXT, _WARN_STYLE)
         self._start_fast_timer("collision")
@@ -869,6 +888,7 @@ class ProstheticPanel:
             if timer is not None and hasattr(timer, "stop"):
                 timer.stop()
             _set_btn_enabled(getattr(self, "collision_btn", None), True)
+            self._restore_collision_busy_label()
             return
         if not future.done():
             return
@@ -885,16 +905,20 @@ class ProstheticPanel:
             or getattr(getattr(self.session, "gate", None), "graph", None) is not job["live_rg"]
             or self._collision_job_key() != job["job_key"]
         ):
+            self._restore_collision_busy_label()
             self._show(_STALE_INPUTS_TEXT, _WARN_STYLE)
             return
         try:
             payload = future.result()
         except ProstheticStepError as exc:
+            self._restore_collision_busy_label()
             self._show(f"Lỗi (fail closed): {exc}", _ERR_STYLE)
             return
         except Exception as exc:  # noqa: BLE001 - UI không được sập; lỗi bất ngờ vẫn chặn kết quả
+            self._restore_collision_busy_label()
             self._show(f"Lỗi không mong đợi (kết quả bị từ chối): {type(exc).__name__}: {exc}", _ERR_STYLE)
             return
+        self._collision_prev_label_text = None
         self._publish_collision(job, payload, is_async=True)
         shell_refresh = getattr(self, "_shell_refresh", None)
         if callable(shell_refresh):
@@ -1297,6 +1321,10 @@ class ProstheticPanel:
                 pts = extract_points_from_markups(manual_axis, min_points=2)
                 ax, org = axis_from_points(pts[0], pts[1])
                 axis_lps = np.array(ax, dtype=np.float64, copy=True)
+                axis_norm = float(np.linalg.norm(axis_lps))
+                if not np.all(np.isfinite(axis_lps)) or axis_norm < 1e-9:
+                    raise ProstheticStepError("trục: cần vectơ khác 0 và gốc 3D hữu hạn")
+                axis_lps = axis_lps / axis_norm
                 axis_origin_lps = np.array(org, dtype=np.float64, copy=True)
                 if not for_async:
                     self.presenter.set_axis(axis_lps, axis_origin_lps)
@@ -1311,6 +1339,10 @@ class ProstheticPanel:
             else:
                 # Implant hướng về chóp, trục abutment hướng về phía mặt nhai.
                 axis_lps = np.array([-v for v in pose.axis_lps], dtype=np.float64, copy=True)
+                axis_norm = float(np.linalg.norm(axis_lps))
+                if not np.all(np.isfinite(axis_lps)) or axis_norm < 1e-9:
+                    raise ProstheticStepError("trục: cần vectơ khác 0 và gốc 3D hữu hạn")
+                axis_lps = axis_lps / axis_norm
                 axis_origin_lps = np.array(pose.platform_lps, dtype=np.float64, copy=True)
                 if not for_async:
                     self.presenter.set_axis(tuple(-v for v in pose.axis_lps), pose.platform_lps)
@@ -1344,6 +1376,10 @@ class ProstheticPanel:
             pts = extract_points_from_markups(manual_axis, min_points=2)
             ax, org = axis_from_points(pts[0], pts[1])
             axis_lps = np.array(ax, dtype=np.float64, copy=True)
+            axis_norm = float(np.linalg.norm(axis_lps))
+            if not np.all(np.isfinite(axis_lps)) or axis_norm < 1e-9:
+                raise ProstheticStepError("trục: cần vectơ khác 0 và gốc 3D hữu hạn")
+            axis_lps = axis_lps / axis_norm
             axis_origin_lps = np.array(org, dtype=np.float64, copy=True)
             if not for_async:
                 self.presenter.set_axis(axis_lps, axis_origin_lps)
@@ -1534,6 +1570,7 @@ class ProstheticPanel:
         _set_btn_enabled(getattr(self, "tibase_btn", None), False)
         qc_label = getattr(self, "custom_abutment_qc_label", None)
         if qc_label is not None and hasattr(qc_label, "setText"):
+            self._tibase_prev_qc_text = str(getattr(qc_label, "text", "") or "")
             qc_label.setText("Đang tính...")
         self._show(_BUSY_TIBASE_TEXT, _WARN_STYLE)
         self._start_fast_timer("tibase")
@@ -1547,6 +1584,7 @@ class ProstheticPanel:
             if timer is not None and hasattr(timer, "stop"):
                 timer.stop()
             _set_btn_enabled(getattr(self, "tibase_btn", None), True)
+            self._restore_tibase_busy_label()
             return
         if not future.done():
             return
@@ -1564,16 +1602,20 @@ class ProstheticPanel:
             or getattr(getattr(self.session, "gate", None), "graph", None) is not job["live_rg"]
             or self._tibase_job_key() != job["job_key"]
         ):
+            self._restore_tibase_busy_label()
             self._show(_STALE_INPUTS_TEXT, _WARN_STYLE)
             return
         try:
             payload = future.result()
         except ProstheticStepError as exc:
+            self._restore_tibase_busy_label()
             self._show(f"Lỗi (fail closed): {exc}", _ERR_STYLE)
             return
         except Exception as exc:  # noqa: BLE001 - UI không được sập; lỗi bất ngờ vẫn chặn kết quả
+            self._restore_tibase_busy_label()
             self._show(f"Lỗi không mong đợi (kết quả bị từ chối): {type(exc).__name__}: {exc}", _ERR_STYLE)
             return
+        self._tibase_prev_qc_text = None
         self._publish_tibase(job, payload, is_async=True)
         shell_refresh = getattr(self, "_shell_refresh", None)
         if callable(shell_refresh):
