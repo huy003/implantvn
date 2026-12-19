@@ -408,6 +408,165 @@ def test_real_unlock_rejects_symlinked_registry_and_synthetic_single_file(
         assert real_unlock.real_catalog_guide_export_status()[0] == ()
 
 
+def test_real_unlock_rejects_synthetic_template_and_phi_registries_zero_echo(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    secret_email = "nguyen.van.secret@clinic.vn"
+    secret_hu = "850 HU cortical bone"
+    base = _make_ready_bundle(implant_ref="ALP-4010", kit_ref="KIT-A")
+
+    cases = [
+        ("synthetic_flag", lambda d: d.update({"not_real_clinical_products": True}), "SYNTHETIC"),
+        ("is_template", lambda d: d.update({"is_template": True}), "TEMPLATE"),
+        ("synthetic_note", lambda d: d.update({"source_note": "SYNTHETIC demo fixture"}), "SYNTHETIC"),
+        ("placeholder_note", lambda d: d.update({"source_note": "UNVERIFIED_EXAMPLE draft"}), "placeholder"),
+        ("phi_email", lambda d: d.update({"source_note": secret_email}), "PHI"),
+        ("phi_f06_hu", lambda d: d.update({"source_note": secret_hu}), "PHI"),
+    ]
+    for label, mutate, expected_kw in cases:
+        case_dir = tmp_path / label
+        reg_dir = case_dir / "reg"
+        reg_dir.mkdir(parents=True)
+        cat_file = reg_dir / "kit_a.json"
+        bad = deepcopy(base)
+        mutate(bad)
+        _write_json(cat_file, bad)
+        sha = hashlib.sha256(cat_file.read_bytes()).hexdigest()
+        reg_path = reg_dir / setup.CATALOG_REGISTRY_FILENAME
+        _write_json(
+            reg_path,
+            {
+                "schema_version": 1,
+                "active_kit_ref": "KIT-A",
+                "catalogs": [{"kit_ref": "KIT-A", "path": cat_file.name, "sha256": sha}],
+            },
+        )
+        monkeypatch.setenv(real_unlock.ENV_CATALOG_DIR, str(reg_dir))
+        monkeypatch.delenv(real_unlock.ENV_CATALOG_FILE, raising=False)
+
+        p, kind, err = real_unlock.resolve_active_catalog_path()
+        assert p is None and kind == "" and expected_kw.casefold() in err.casefold(), f"{label}: {err!r}"
+        assert real_unlock.real_catalog_status() == ((), err)
+        assert real_unlock.real_catalog_guide_export_status() == ((), err)
+        for forbidden in (str(tmp_path), str(cat_file), secret_email, secret_hu, "UNVERIFIED_EXAMPLE"):
+            assert forbidden not in err, f"{label} echoed {forbidden!r}: {err!r}"
+
+
+def test_real_unlock_toctou_and_registry_sha_swap_fail_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ivn import catalog as ivn_catalog
+
+    reg_dir = tmp_path / "reg"
+    reg_path = reg_dir / setup.CATALOG_REGISTRY_FILENAME
+    monkeypatch.setenv(real_unlock.ENV_CATALOG_DIR, str(reg_dir))
+    monkeypatch.delenv(real_unlock.ENV_CATALOG_FILE, raising=False)
+
+    cat_a = _make_ready_bundle(implant_ref="ALP-4010", kit_ref="KIT-ALPHA", revision="Rev 1", pdf_sha256=_SHA_ALPHA)
+    entry = setup.register_catalog(cat_a, registry_file=reg_path, set_active=True)
+
+    # 1. File swapped immediately after _resolve_active_catalog_entry SHA-256 verification.
+    orig_resolve = real_unlock._resolve_active_catalog_entry
+    tampered = deepcopy(cat_a)
+    tampered["source_note"] = "Swapped right after registry SHA check"
+
+    def _swap_after_resolve(*args: Any, **kwargs: Any) -> Any:
+        res = orig_resolve(*args, **kwargs)
+        _write_json(entry.path, tampered)
+        return res
+
+    monkeypatch.setattr(real_unlock, "_resolve_active_catalog_entry", _swap_after_resolve)
+    items, why = real_unlock.real_catalog_guide_export_status()
+    assert items == () and "SHA-256" in why
+    assert str(entry.path) not in why
+
+    # Restore file and test mid-validation TOCTOU mutation.
+    monkeypatch.setattr(real_unlock, "_resolve_active_catalog_entry", orig_resolve)
+    _write_json(entry.path, cat_a)
+    expected_sha = hashlib.sha256(entry.path.read_bytes()).hexdigest()
+    _write_json(
+        reg_path,
+        {
+            "schema_version": 1,
+            "active_kit_ref": "KIT-ALPHA",
+            "catalogs": [{"kit_ref": "KIT-ALPHA", "path": entry.path.name, "sha256": expected_sha}],
+        },
+    )
+    orig_validate = ivn_catalog.validate_commercial_catalog_bundle
+
+    def _mutate_during_validate(path: Path, *args: Any, **kwargs: Any) -> Any:
+        rep = orig_validate(path, *args, **kwargs)
+        _write_json(path, tampered)
+        return rep
+
+    monkeypatch.setattr(ivn_catalog, "validate_commercial_catalog_bundle", _mutate_during_validate)
+    items, why = real_unlock.real_catalog_guide_export_status()
+    assert items == () and why != ""
+    assert str(entry.path) not in why
+
+    # Restore and verify main_shell also catches TOCTOU between validate and load_catalog_metadata.
+    _write_json(entry.path, cat_a)
+    expected_sha = hashlib.sha256(entry.path.read_bytes()).hexdigest()
+    _write_json(
+        reg_path,
+        {
+            "schema_version": 1,
+            "active_kit_ref": "KIT-ALPHA",
+            "catalogs": [{"kit_ref": "KIT-ALPHA", "path": entry.path.name, "sha256": expected_sha}],
+        },
+    )
+    session = _fake_session(catalog_ref="ALP-4010")
+    orig_load_meta = ivn_catalog.load_catalog_metadata
+    armed = {"mutate": False}
+
+    def _mutate_during_main_shell_meta(path: Path) -> Any:
+        meta = orig_load_meta(path)
+        if armed["mutate"]:
+            armed["mutate"] = False
+            _write_json(path, tampered)
+        return meta
+
+    monkeypatch.setattr(ivn_catalog, "validate_commercial_catalog_bundle", orig_validate)
+    monkeypatch.setattr(ivn_catalog, "load_catalog_metadata", _mutate_during_main_shell_meta)
+    # Arm only after real_catalog_guide_export_status passes so we exercise main_shell's own bracket.
+    orig_export_status = real_unlock.real_catalog_guide_export_status
+
+    def _arm_after_gate(*args: Any, **kwargs: Any) -> Any:
+        res = orig_export_status(*args, **kwargs)
+        armed["mutate"] = True
+        return res
+
+    monkeypatch.setattr(real_unlock, "real_catalog_guide_export_status", _arm_after_gate)
+    assert main_shell.build_verified_drilling_sequence_for_session(session) is None
+
+    # Restore and verify real_plan._verify_real_catalog_match catches mid-check TOCTOU.
+    monkeypatch.setattr(real_unlock, "real_catalog_guide_export_status", orig_export_status)
+    monkeypatch.setattr(ivn_catalog, "load_catalog_metadata", orig_load_meta)
+    _write_json(entry.path, cat_a)
+    expected_sha = hashlib.sha256(entry.path.read_bytes()).hexdigest()
+    _write_json(
+        reg_path,
+        {
+            "schema_version": 1,
+            "active_kit_ref": "KIT-ALPHA",
+            "catalogs": [{"kit_ref": "KIT-ALPHA", "path": entry.path.name, "sha256": expected_sha}],
+        },
+    )
+    valid_seq = main_shell.build_verified_drilling_sequence_for_session(session)
+    assert valid_seq is not None
+
+    def _mutate_during_plan_validate(path: Path, *args: Any, **kwargs: Any) -> Any:
+        rep = orig_validate(path, *args, **kwargs)
+        _write_json(path, tampered)
+        return rep
+
+    monkeypatch.setattr(ivn_catalog, "validate_commercial_catalog_bundle", _mutate_during_plan_validate)
+    err = real_plan._verify_real_catalog_match(session.current_real_pose(), valid_seq)
+    assert err is not None and err.strip() != ""
+
+
 # ---------------------------------------------------------------------------
 # 2. P2-1 + P3-1 + P3-4: Export gate, step_index, enforce_declared_order, provenance binding
 # ---------------------------------------------------------------------------
@@ -517,6 +676,25 @@ def test_build_verified_drilling_sequence_multi_vendor_registry_selection(
     assert main_shell.build_verified_drilling_sequence_for_session(sess_g, selected_kit_ref="KIT-GAMMA") is None
     # Active verified KIT-ALPHA remains usable.
     assert main_shell.build_verified_drilling_sequence_for_session(sess_a) is not None
+
+    # Multi-kit registry with active_kit_ref omitted:
+    # default (selected_kit_ref=None) fails closed, explicit selected_kit_ref="KIT-BETA" succeeds.
+    entries_ab = []
+    for kref, cat_obj in (("KIT-ALPHA", cat_a), ("KIT-BETA", cat_b)):
+        p_file = reg_dir / f"{kref.lower()}.json"
+        _write_json(p_file, cat_obj)
+        entries_ab.append(
+            {"kit_ref": kref, "path": p_file.name, "sha256": hashlib.sha256(p_file.read_bytes()).hexdigest()}
+        )
+    _write_json(reg_path, {"schema_version": 1, "catalogs": entries_ab})
+    assert main_shell.build_verified_drilling_sequence_for_session(sess_b) is None
+    seq_b_no_active = main_shell.build_verified_drilling_sequence_for_session(sess_b, selected_kit_ref="KIT-BETA")
+    assert seq_b_no_active is not None
+    assert seq_b_no_active.kit.kit_ref == "KIT-BETA"
+    assert seq_b_no_active.kit.document_revision == "Rev 3.2"
+    assert seq_b_no_active.kit.document_pdf_sha256 == _SHA_BETA
+    assert real_plan._verify_real_catalog_match(sess_b.current_real_pose(), seq_b_no_active) is None
+    assert real_plan._verify_real_catalog_match(sess_a.current_real_pose(), seq_b_no_active) is not None
 
 
 def test_build_verified_drilling_sequence_blocks_non_l6_unverified_reordered_and_bad_provenance(
@@ -649,6 +827,129 @@ def test_build_verified_drilling_sequence_blocks_non_l6_unverified_reordered_and
     assert real_plan._verify_real_catalog_match(pose, valid_seq) is not None
 
 
+def test_verify_real_catalog_match_blocks_hybrid_downgrade_bool_step_index_and_canonical_mismatches(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cat_path = tmp_path / "real_catalog.local.json"
+    monkeypatch.delenv(real_unlock.ENV_CATALOG_DIR, raising=False)
+    monkeypatch.setenv(real_unlock.ENV_CATALOG_FILE, str(cat_path))
+    base = _make_ready_bundle()
+    _write_json(cat_path, base)
+
+    session = _fake_session(catalog_ref="ALP-4010")
+    pose = session.current_real_pose()
+    valid_seq = main_shell.build_verified_drilling_sequence_for_session(session)
+    assert valid_seq is not None
+
+    legacy_kits = [
+        {
+            "kit_ref": "ALP-KIT-1",
+            "implant_ref": "ALP-4010",
+            "sleeve_ref": "ALP-SLV-50",
+            "source": "AlphaDentalTest IFU rev B verified at workstation",
+            "catalog_version": "2026.12-r1",
+            "drill_tip_length_mm": 0.7,
+            "available_drill_lengths_mm": [20.5, 22.0, 26.0],
+            "handpiece": base["drill_kit"]["handpiece"],
+            "drill_stop": base["drill_kit"]["drill_stop"],
+            "drills": [
+                {
+                    "ref": s["drill_ref"],
+                    "role": s["role"],
+                    "diameter_mm": s["diameter_mm"],
+                    "working_length_mm": s["working_length_mm"],
+                }
+                for s in base["drill_kit"]["drill_protocol"][0]["steps"]
+            ],
+        }
+    ]
+
+    # 1. Hybrid schema downgrade: drill_kit (with or without drill_protocol) + legacy drill_kits MUST fail.
+    hybrid_no_proto = deepcopy(base)
+    hybrid_no_proto["drill_kit"].pop("drill_protocol", None)
+    hybrid_no_proto["drill_kits"] = deepcopy(legacy_kits)
+    hybrid_no_proto.pop("provenance", None)
+    _write_json(cat_path, hybrid_no_proto)
+    assert real_plan._verify_real_catalog_match(pose, valid_seq) is not None
+
+    hybrid_both = deepcopy(base)
+    hybrid_both["drill_kits"] = deepcopy(legacy_kits)
+    _write_json(cat_path, hybrid_both)
+    assert real_plan._verify_real_catalog_match(pose, valid_seq) is not None
+
+    # 2. Legacy drill_kits carrying unverified provenance MUST fail closed.
+    legacy_unverified_prov = deepcopy(base)
+    legacy_unverified_prov.pop("drill_kit", None)
+    legacy_unverified_prov["drill_kits"] = deepcopy(legacy_kits)
+    legacy_unverified_prov["provenance"]["human_verified"] = False
+    legacy_unverified_prov["provenance"]["verified_by"] = None
+    legacy_unverified_prov["provenance"]["verified_at"] = None
+    _write_json(cat_path, legacy_unverified_prov)
+    assert real_plan._verify_real_catalog_match(pose, valid_seq) is not None
+
+    # 3. Pure legacy drill_kits MUST reject detached sequence claiming provenance binding.
+    pure_legacy = deepcopy(base)
+    pure_legacy.pop("drill_kit", None)
+    pure_legacy.pop("provenance", None)
+    pure_legacy["drill_kits"] = deepcopy(legacy_kits)
+    _write_json(cat_path, pure_legacy)
+    assert real_plan._verify_real_catalog_match(pose, valid_seq) is not None
+
+    # Restore valid canonical catalog for detached sequence tampering checks.
+    _write_json(cat_path, base)
+    assert real_plan._verify_real_catalog_match(pose, valid_seq) is None
+
+    # 4. bool step_index=True pretending to be int 1 MUST fail closed.
+    bool_drills = (replace(valid_seq.kit.drills[0], step_index=True),) + valid_seq.kit.drills[1:]  # type: ignore[arg-type]
+    bool_step_seq = replace(valid_seq, kit=replace(valid_seq.kit, drills=bool_drills))
+    assert real_plan._verify_real_catalog_match(pose, bool_step_seq) is not None
+
+    bool_steps = (replace(valid_seq.steps[0], step_index=True),) + valid_seq.steps[1:]  # type: ignore[arg-type]
+    assert real_plan._verify_real_catalog_match(pose, replace(valid_seq, steps=bool_steps)) is not None
+
+    # 5. str subclass spoofing __eq__ on document_revision / document_pdf_sha256 MUST fail closed.
+    class _EvilStr(str):
+        def __eq__(self, other: object) -> bool:
+            return True
+
+        def __hash__(self) -> int:
+            return super().__hash__()
+
+    assert real_plan._verify_real_catalog_match(
+        pose, replace(valid_seq, kit=replace(valid_seq.kit, document_revision=_EvilStr("WRONG")))
+    ) is not None
+    assert real_plan._verify_real_catalog_match(
+        pose, replace(valid_seq, kit=replace(valid_seq.kit, document_pdf_sha256=_EvilStr("0" * 64)))
+    ) is not None
+
+    # 6. Canonical diameter / length / handpiece / drill_stop / sleeve / kit_ref mismatches MUST fail closed.
+    bad_drills_diam = (replace(valid_seq.kit.drills[0], diameter_mm=2.1),) + valid_seq.kit.drills[1:]
+    bad_drills_len = (replace(valid_seq.kit.drills[0], working_length_mm=26.0),) + valid_seq.kit.drills[1:]
+    tampered_seqs = [
+        replace(
+            valid_seq,
+            kit=replace(
+                valid_seq.kit,
+                kit_ref="OTHER-KIT",
+                handpiece=replace(valid_seq.kit.handpiece, kit_ref="OTHER-KIT"),
+            ),
+        ),
+        replace(valid_seq, kit=replace(valid_seq.kit, available_drill_lengths_mm=(20.5, 22.0, 28.0))),
+        replace(valid_seq, kit=replace(valid_seq.kit, handpiece=replace(valid_seq.kit.handpiece, long_mm=22.0))),
+        replace(valid_seq, kit=replace(valid_seq.kit, drill_stop=replace(valid_seq.kit.drill_stop, outer_diameter_mm=6.4))),
+        replace(valid_seq, sleeve=replace(valid_seq.sleeve, offset_mm=5.5)),
+        replace(valid_seq, sleeve=replace(valid_seq.sleeve, lip=None)),
+        replace(valid_seq, kit=replace(valid_seq.kit, drills=bad_drills_diam)),
+        replace(valid_seq, kit=replace(valid_seq.kit, drills=bad_drills_len)),
+    ]
+    for idx, t_seq in enumerate(tampered_seqs):
+        assert real_plan._verify_real_catalog_match(pose, t_seq) is not None, f"tamper {idx} bypassed!"
+    # Pose diameter / length mismatch MUST fail closed.
+    assert real_plan._verify_real_catalog_match(pose.replaced(diameter_mm=4.5), valid_seq) is not None
+    assert real_plan._verify_real_catalog_match(pose.replaced(length_mm=12.0), valid_seq) is not None
+
+
 # ---------------------------------------------------------------------------
 # 3. Static hygiene: Python 3.9 AST & zero bare except / silent except: pass
 # ---------------------------------------------------------------------------
@@ -659,6 +960,8 @@ def test_build_verified_drilling_sequence_blocks_non_l6_unverified_reordered_and
         "slicer/ImplantVN/ImplantVNLib/logic/real_unlock.py",
         "slicer/ImplantVN/ImplantVNLib/logic/real_plan.py",
         "slicer/ImplantVN/ImplantVNLib/ui/main_shell.py",
+        "tests/test_v2_166_slicer_ui_governance_and_export_p0_hotfix.py",
+        "tests/test_s3_cat_4_export_gate_wiring.py",
     ],
 )
 def test_s3_cat_4_sources_py39_ast_and_no_bare_except_pass(rel_path: str) -> None:

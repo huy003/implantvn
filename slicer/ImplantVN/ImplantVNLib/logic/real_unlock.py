@@ -12,6 +12,7 @@ Thuần Python (không chạm slicer/qt). Hai phần:
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -619,10 +620,12 @@ def _safe_catalog_setup_error_vi(exc: BaseException) -> str:
         return "catalog implant thật không được dùng liên kết tượng trưng (symlink/junction)"
     if "sha-256" in msg:
         return "SHA-256 của tệp catalog không khớp sổ đăng ký catalog cục bộ"
+    if "template" in msg and "synthetic" not in msg and "placeholder" not in msg:
+        return "catalog implant thật là mẫu TEMPLATE, không dùng cho ca thật"
     if "synthetic" in msg or "placeholder" in msg:
         return "catalog implant là SYNTHETIC/placeholder, không dùng cho ca thật"
-    if "phi" in msg:
-        return "catalog implant thật chứa dữ liệu nghi là PHI; giá trị đã bị chặn"
+    if "phi" in msg or "f06" in msg:
+        return "catalog implant thật chứa dữ liệu nghi là PHI hoặc mật độ xương định lượng (F06); giá trị đã bị chặn"
     if "kit_ref" in msg:
         return "kit_ref không hợp lệ hoặc chưa được đăng ký trong sổ đăng ký catalog cục bộ"
     return f"catalog implant thật không hợp lệ ({type(exc).__name__})"
@@ -631,33 +634,34 @@ def _safe_catalog_setup_error_vi(exc: BaseException) -> str:
 def _resolve_registry_entry_path(
     reg_path: Path,
     kit_ref: Optional[str],
-) -> Tuple[Optional[Path], str, str]:
+) -> Tuple[Optional[Path], str, Optional[str], str]:
     from ivn import real_setup
 
     reg = real_setup._parse_registry_file(reg_path)
     if reg.count == 0:
-        return None, "", "sổ đăng ký catalog rỗng; chưa đăng ký bộ kit hãng nào"
+        return None, "", None, "sổ đăng ký catalog rỗng; chưa đăng ký bộ kit hãng nào"
     if kit_ref is not None:
         clean_ref = real_setup._validate_registry_kit_ref(kit_ref, label="kit_ref")
         entry = reg.get(clean_ref)
-        return entry.path, "registry", ""
+        return entry.path, "registry", entry.sha256, ""
     if reg.active_kit_ref is not None:
         entry = reg.get(reg.active_kit_ref)
-        return entry.path, "registry", ""
+        return entry.path, "registry", entry.sha256, ""
     if reg.count == 1:
-        return reg.entries[0].path, "registry", ""
-    return None, "", "nhiều catalog đã đăng ký — cần chọn rõ active_kit_ref"
+        entry = reg.entries[0]
+        return entry.path, "registry", entry.sha256, ""
+    return None, "", None, "nhiều catalog đã đăng ký — cần chọn rõ active_kit_ref"
 
 
 def _resolve_single_catalog_path(
     single_path: Path,
     kit_ref: Optional[str],
-) -> Tuple[Optional[Path], str, str]:
+) -> Tuple[Optional[Path], str, Optional[str], str]:
     from ivn import real_setup
 
     real_setup._reject_symlink_or_junction(single_path, label="tệp catalog cục bộ")
     if not single_path.is_file():
-        return None, "", "không có file config/catalogs/real_catalog.local.json"
+        return None, "", None, "không có file config/catalogs/real_catalog.local.json"
     if kit_ref is not None:
         clean_ref = real_setup._validate_registry_kit_ref(kit_ref, label="kit_ref")
         raw_bytes = real_setup._read_regular_file_bytes_no_symlink(
@@ -665,9 +669,46 @@ def _resolve_single_catalog_path(
         )
         doc = real_setup._parse_strict_json_bytes(raw_bytes)
         dk = doc.get("drill_kit")
-        if not isinstance(dk, dict) or dk.get("kit_ref") != clean_ref:
-            return None, "", "kit_ref không khớp catalog cục bộ đang cấu hình"
-    return single_path, "single_file", ""
+        if not isinstance(dk, dict) or type(dk.get("kit_ref")) is not str or dk.get("kit_ref") != clean_ref:
+            return None, "", None, "kit_ref không khớp catalog cục bộ đang cấu hình"
+    return single_path, "single_file", None, ""
+
+
+def _resolve_active_catalog_entry(
+    repo_root: Optional[Path] = None,
+    *,
+    kit_ref: Optional[str] = None,
+) -> Tuple[Optional[Path], str, Optional[str], str]:
+    """Internal helper returning ``(path, source_kind, expected_sha256, error)``."""
+    if kit_ref is not None and type(kit_ref) is not str:
+        return None, "", None, "kit_ref không hợp lệ"
+    try:
+        from ivn import real_setup
+
+        env_dir = os.environ.get(ENV_CATALOG_DIR, "").strip()
+        env_file = os.environ.get(ENV_CATALOG_FILE, "").strip()
+        if env_dir:
+            reg_path = Path(env_dir).expanduser() / DEFAULT_REGISTRY_NAME
+            real_setup._reject_symlink_or_junction(reg_path, label="sổ đăng ký catalog")
+            if reg_path.exists():
+                return _resolve_registry_entry_path(reg_path, kit_ref)
+            if env_file:
+                return _resolve_single_catalog_path(Path(env_file).expanduser(), kit_ref)
+            return None, "", None, "chưa có sổ đăng ký catalog cục bộ trong IVN_REAL_CATALOG_DIR"
+
+        if env_file:
+            return _resolve_single_catalog_path(Path(env_file).expanduser(), kit_ref)
+
+        root = Path(repo_root) if repo_root is not None else _find_repo_root()
+        default_reg = root / "config" / "catalogs" / "local" / DEFAULT_REGISTRY_NAME
+        real_setup._reject_symlink_or_junction(default_reg, label="sổ đăng ký catalog")
+        if default_reg.exists():
+            return _resolve_registry_entry_path(default_reg, kit_ref)
+
+        default_single = root / "config" / "catalogs" / DEFAULT_CATALOG_NAME
+        return _resolve_single_catalog_path(default_single, kit_ref)
+    except Exception as exc:  # noqa: BLE001 - fail closed with zero echo
+        return None, "", None, _safe_catalog_setup_error_vi(exc)
 
 
 def resolve_active_catalog_path(
@@ -688,35 +729,11 @@ def resolve_active_catalog_path(
     Returns ``(path, source_kind, error)`` with ``source_kind`` in ``("registry", "single_file", "")``.
     Zero synthetic fallback; zero raw path/PHI echo in errors.
     """
-    if kit_ref is not None and type(kit_ref) is not str:
-        return None, "", "kit_ref không hợp lệ"
-    try:
-        from ivn import real_setup
-
-        env_dir = os.environ.get(ENV_CATALOG_DIR, "").strip()
-        env_file = os.environ.get(ENV_CATALOG_FILE, "").strip()
-        if env_dir:
-            reg_path = Path(env_dir).expanduser() / DEFAULT_REGISTRY_NAME
-            real_setup._reject_symlink_or_junction(reg_path, label="sổ đăng ký catalog")
-            if reg_path.exists():
-                return _resolve_registry_entry_path(reg_path, kit_ref)
-            if env_file:
-                return _resolve_single_catalog_path(Path(env_file).expanduser(), kit_ref)
-            return None, "", "chưa có sổ đăng ký catalog cục bộ trong IVN_REAL_CATALOG_DIR"
-
-        if env_file:
-            return _resolve_single_catalog_path(Path(env_file).expanduser(), kit_ref)
-
-        root = Path(repo_root) if repo_root is not None else _find_repo_root()
-        default_reg = root / "config" / "catalogs" / "local" / DEFAULT_REGISTRY_NAME
-        real_setup._reject_symlink_or_junction(default_reg, label="sổ đăng ký catalog")
-        if default_reg.exists():
-            return _resolve_registry_entry_path(default_reg, kit_ref)
-
-        default_single = root / "config" / "catalogs" / DEFAULT_CATALOG_NAME
-        return _resolve_single_catalog_path(default_single, kit_ref)
-    except Exception as exc:  # noqa: BLE001 - fail closed with zero echo
-        return None, "", _safe_catalog_setup_error_vi(exc)
+    path, source_kind, _expected_sha256, err = _resolve_active_catalog_entry(
+        repo_root=repo_root,
+        kit_ref=kit_ref,
+    )
+    return path, source_kind, err
 
 
 def real_catalog_status(
@@ -734,7 +751,10 @@ def real_catalog_status(
     """
     if type(require_guide_ready) is not bool:
         return (), "tham số require_guide_ready không hợp lệ"
-    path, _source_kind, path_err = resolve_active_catalog_path(repo_root=repo_root, kit_ref=kit_ref)
+    path, _source_kind, expected_sha256, path_err = _resolve_active_catalog_entry(
+        repo_root=repo_root,
+        kit_ref=kit_ref,
+    )
     if path_err or path is None:
         return (), path_err or "không có file config/catalogs/real_catalog.local.json"
     try:
@@ -745,12 +765,22 @@ def real_catalog_status(
     if not path.is_file():
         return (), "không có file config/catalogs/real_catalog.local.json"
     try:
+        from ivn import real_setup
         from ivn.catalog import (
             load_catalog,
             load_catalog_metadata,
             validate_catalog_planning_subset,
             validate_commercial_catalog_bundle,
         )
+
+        raw_bytes_before = real_setup._read_regular_file_bytes_no_symlink(
+            path, label="tệp catalog cục bộ"
+        )
+        if (
+            expected_sha256 is not None
+            and hashlib.sha256(raw_bytes_before).hexdigest() != expected_sha256
+        ):
+            return (), "SHA-256 của tệp catalog không khớp sổ đăng ký catalog cục bộ"
 
         if require_guide_ready:
             report = validate_commercial_catalog_bundle(path, strict_provenance=True)
@@ -772,13 +802,20 @@ def real_catalog_status(
                 )
         meta = load_catalog_metadata(path)
         if (
-            str(meta.get("catalog_kind", "")).upper().startswith("SYNTHETIC")
+            str(meta.get("catalog_kind", "")).strip().upper().startswith("SYNTHETIC")
             or meta.get("not_real_clinical_products")
             or meta.get("is_template")
         ):
             return (), "catalog implant là SYNTHETIC, không dùng cho ca thật"
         items = tuple(load_catalog(path))
+        raw_bytes_after = real_setup._read_regular_file_bytes_no_symlink(
+            path, label="tệp catalog cục bộ"
+        )
+        if raw_bytes_before != raw_bytes_after:
+            return (), "tệp catalog thật đã thay đổi trong lúc kiểm tra"
     except Exception as exc:  # noqa: BLE001
+        if type(exc).__name__ == "SetupError":
+            return (), _safe_catalog_setup_error_vi(exc)
         return (), f"catalog implant thật không hợp lệ ({type(exc).__name__})"
     return (items, "") if items else ((), "catalog implant thật rỗng")
 
