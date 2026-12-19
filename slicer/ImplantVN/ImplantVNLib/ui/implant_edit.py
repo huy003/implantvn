@@ -996,7 +996,9 @@ class ImplantEditPanel:
             self._primary_stability_pose_key = new_key
         if editor.preview_only:
             self._clear_autoplan()
-            if not getattr(self.session, "demo_mode", False):
+            if not getattr(self.session, "demo_mode", False) or (
+                callable(getattr(self.session, "is_clinic_case", None)) and self.session.is_clinic_case()
+            ):
                 return
             self.session.draft_implant_pose = editor.current_pose
         elif (panel := getattr(self, "multi_panel", None)) is not None:

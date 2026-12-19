@@ -2404,13 +2404,10 @@ class GuideExportPanel:
             return False, EXPORT_BUTTON_TEXT
         try:
             needs_approval = bool(approval_required(self.session))
-        except Exception:  # noqa: BLE001 - fail closed
-            return False, "BLOCKED — Chưa kiểm tra được cổng duyệt CS-2."
-        if not needs_approval:
-            return True, EXPORT_BUTTON_TEXT
-        if self._has_multi_sleeve():
-            return False, MULTI_SLEEVE_CS2_BLOCK_MSG
-        try:
+            if not needs_approval:
+                return True, EXPORT_BUTTON_TEXT
+            if self._has_multi_sleeve():
+                return False, MULTI_SLEEVE_CS2_BLOCK_MSG
             gate_state = _readonly_cs2_session_status(self.session)
         except Exception:  # noqa: BLE001 - fail closed
             return False, "BLOCKED — Chưa kiểm tra được cổng duyệt CS-2."
@@ -2430,18 +2427,18 @@ class GuideExportPanel:
             self._on_preview()
         except WorkflowGateError as exc:
             self._clear_preview()
-            self._set_blocked_status(exc)
             if not self._disposed:
                 self.refresh()
+            self._set_blocked_status(exc)
 
     def _on_export_clicked(self, _checked: bool = False) -> None:
         """Qt clicked slot wrapper: catches WorkflowGateError cleanly instead of raising into C++ event loop."""
         try:
             self._on_export()
         except WorkflowGateError as exc:
-            self._set_blocked_status(exc)
             if not self._disposed:
                 self.refresh()
+            self._set_blocked_status(exc)
 
     def refresh(self) -> None:
         if self._disposed:

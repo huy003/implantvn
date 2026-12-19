@@ -2052,15 +2052,18 @@ class ImplantVNShellView:
         if idx >= 0:
             self._workflow_combo.setCurrentIndex(idx)  # kích hoạt _on_workflow_changed
 
+    def _adapter_open_busy(self) -> bool:
+        adapter = getattr(self, "session_adapter", None)
+        return bool(adapter is not None and getattr(adapter, "is_open_busy", False))
+
     @property
     def is_busy(self) -> bool:
         """True while an async case load, session open, or draft PDF worker is in flight."""
-        adapter = getattr(self, "session_adapter", None)
         return bool(
             getattr(self, "_loading", False)
             or getattr(self, "_load_job", None) is not None
             or getattr(self, "_pdf_job", None) is not None
-            or (adapter is not None and bool(getattr(adapter, "is_open_busy", False)))
+            or self._adapter_open_busy()
         )
 
     def _ensure_shell_executor(self) -> ThreadPoolExecutor:
@@ -2095,6 +2098,8 @@ class ImplantVNShellView:
                     job[0].cancel()
                 except Exception as exc:  # noqa: BLE001
                     _LOGGER.debug("ImplantVNShellView: cancel async job skipped (%s)", type(exc).__name__)
+        self._loading = False
+        self._set_busy_indicator(False)
 
     def wait_async(self, timeout_s: float = 180.0) -> None:
         """Wait for any in-flight async case load, session open, or draft PDF job, pumping Qt events."""
@@ -2401,7 +2406,7 @@ class ImplantVNShellView:
         from ..logic.clinic_case_import import validate_clinic_identity
         from ..logic.view_fit import fit_views
 
-        if self._loading or self._closing or self.session.layers.mode != "clinician":
+        if self._loading or self._closing or self._adapter_open_busy() or self.session.layers.mode != "clinician":
             return
         validate_clinic_identity(bundle)
         self._loading = True
@@ -2524,6 +2529,8 @@ class ImplantVNShellView:
                     fit_views(scene.volume_node, _visible_fit_meshes(scene))
             except ImportError as exc:
                 _LOGGER.debug("ImplantVNShellView._finalize_loaded_case: fit_views skipped (%s)", type(exc).__name__)
+        if self._closing:
+            return
         if self.chairside is not None:
             if callable(getattr(self.chairside, "reset_scroll", None)):
                 self.chairside.reset_scroll()
@@ -2561,17 +2568,30 @@ class ImplantVNShellView:
             and callable(getattr(self, "_scene_loader", None))
             and callable(getattr(self, "_scene_sync", None))
             and getattr(self, "_load_job", None) is None
+            and not self._adapter_open_busy()
         ):
             return False
         self._load_gen = int(getattr(self, "_load_gen", 0)) + 1
         gen = self._load_gen
         self._loading = True
         self._set_busy_indicator(True, f"Đang nạp ca {str(key).upper()}… (~10–20 giây)")
-        if self._closing:
+        if (
+            self._closing
+            or gen != int(getattr(self, "_load_gen", 0))
+            or self.session.layers.mode != "clinician"
+            or self._adapter_open_busy()
+        ):
             self._loading = False
             self._set_busy_indicator(False)
             return True
-        future = self._ensure_shell_executor().submit(get_real_bundle, key)
+        try:
+            future = self._ensure_shell_executor().submit(get_real_bundle, key)
+        except Exception as exc:  # noqa: BLE001
+            self._load_job = None
+            self._loading = False
+            self._set_busy_indicator(False)
+            self._set_status(f"BLOCKED: không nạp được ca demo: {exc}")
+            return True
         self._load_job = (future, gen, key)
         timer = getattr(self, "_load_timer", None)
         if timer is None:
@@ -2617,9 +2637,11 @@ class ImplantVNShellView:
             self._set_busy_indicator(False)
         if loaded:
             self._finalize_loaded_case(key, scene)
+        else:
+            self.refresh()
 
     def _on_load_demo(self, *, allow_async: bool = False) -> None:
-        if self._loading or self._closing or self.session.layers.mode != "clinician":
+        if self._loading or self._closing or self._adapter_open_busy() or self.session.layers.mode != "clinician":
             return
         if self.demo_loader is None or self._demo_case_combo is None:
             self._set_status("BLOCKED: chưa cấu hình trình nạp ca demo.")
@@ -2707,7 +2729,10 @@ class ImplantVNShellView:
             if timer is not None and callable(getattr(timer, "stop", None)):
                 timer.stop()
             return
-        future, gen, bundle_ref = job
+        future, gen, bundle_ref, pose_snap, fdi_snap = job
+        live_pose_fn = getattr(self.session, "current_real_pose", None)
+        live_pose = live_pose_fn() if callable(live_pose_fn) else None
+        live_fdi = getattr(self.session, "real_fdi_confirmed", None)
         if (
             gen != int(getattr(self, "_pdf_gen", 0))
             or self._closing
@@ -2715,6 +2740,8 @@ class ImplantVNShellView:
             or not self.session.demo_mode
             or self.session.layers.mode != "clinician"
             or getattr(self.session.gate, "is_intake_blocked", None) is not False
+            or live_pose != pose_snap
+            or live_fdi != fdi_snap
         ):
             self._pdf_job = None
             timer = getattr(self, "_pdf_timer", None)
@@ -2742,7 +2769,7 @@ class ImplantVNShellView:
             self._set_busy_indicator(False)
 
     def _on_export_pdf(self) -> Optional[Path]:
-        if getattr(self, "_loading", False) or getattr(self, "_closing", False):
+        if getattr(self, "_loading", False) or getattr(self, "_closing", False) or self._adapter_open_busy():
             return None
         if (
             self.session.layers.mode != "clinician"
@@ -2761,15 +2788,37 @@ class ImplantVNShellView:
             self._pdf_gen = int(getattr(self, "_pdf_gen", 0)) + 1
             gen = self._pdf_gen
             bundle_ref = getattr(self.session, "demo_bundle", None)
+            pose_fn = getattr(self.session, "current_real_pose", None)
+            pose_snap = pose_fn() if callable(pose_fn) else None
+            fdi_snap = getattr(self.session, "real_fdi_confirmed", None)
             dest_dir = Path(self.pdf_output_dir)
             self._loading = True
             self._set_busy_indicator(True, busy_msg)
-            if getattr(self, "_closing", False):
+            live_pose = pose_fn() if callable(pose_fn) else None
+            live_fdi = getattr(self.session, "real_fdi_confirmed", None)
+            if (
+                getattr(self, "_closing", False)
+                or gen != int(getattr(self, "_pdf_gen", 0))
+                or self._adapter_open_busy()
+                or getattr(self.session, "demo_bundle", None) is not bundle_ref
+                or not self.session.demo_mode
+                or self.session.layers.mode != "clinician"
+                or getattr(self.session.gate, "is_intake_blocked", None) is not False
+                or live_pose != pose_snap
+                or live_fdi != fdi_snap
+            ):
                 self._loading = False
                 self._set_busy_indicator(False)
                 return None
-            future = self._ensure_shell_executor().submit(self.session.prepare_draft_report_payload, dest_dir)
-            self._pdf_job = (future, gen, bundle_ref)
+            try:
+                future = self._ensure_shell_executor().submit(self.session.prepare_draft_report_payload, dest_dir)
+            except Exception as exc:  # noqa: BLE001
+                self._pdf_job = None
+                self._loading = False
+                self._set_busy_indicator(False)
+                self._set_status(self._export_blocked_text(exc))
+                return None
+            self._pdf_job = (future, gen, bundle_ref, pose_snap, fdi_snap)
             timer = getattr(self, "_pdf_timer", None)
             if timer is None:
                 timer = qt.QTimer(self.root_widget) if self.root_widget is not None else qt.QTimer()

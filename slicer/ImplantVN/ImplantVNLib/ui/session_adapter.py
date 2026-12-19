@@ -635,6 +635,10 @@ class ShellSessionAdapter:
                 job[0].cancel()
             except Exception:  # noqa: BLE001
                 pass
+            shell = getattr(self, "_shell", None)
+            busy_fn = getattr(shell, "_set_busy_indicator", None) if shell is not None else None
+            if callable(busy_fn):
+                busy_fn(False)
 
     @staticmethod
     def _load_session_and_bundle(path: Path) -> tuple:
@@ -647,21 +651,47 @@ class ShellSessionAdapter:
         """Open a .ivnsess.json without stalling Qt main thread on bundle I/O + SHA-256 verification."""
         import sys
 
+        shell = self._shell
+        if shell is not None and (
+            getattr(shell, "_closing", False)
+            or getattr(shell, "_loading", False)
+            or getattr(shell, "_load_job", None) is not None
+            or getattr(shell, "_pdf_job", None) is not None
+        ):
+            return None
         qt_mod = sys.modules.get("qt")
         if qt_mod is None or not callable(getattr(qt_mod, "QTimer", None)):
             return self.panel.open(Path(path))
         if self.is_open_busy:
             return None
-        shell = self._shell
         busy_fn = getattr(shell, "_set_busy_indicator", None) if shell is not None else None
         target = Path(path)
         self._open_gen = int(getattr(self, "_open_gen", 0)) + 1
         gen = self._open_gen
         if callable(busy_fn):
             busy_fn(True, "Đang nạp ca từ phiên…")
-        if self._open_executor is None:
-            self._open_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ivn-sessopen")
-        future = self._open_executor.submit(self._load_session_and_bundle, target)
+        if gen != int(getattr(self, "_open_gen", 0)) or (
+            shell is not None
+            and (
+                getattr(shell, "_closing", False)
+                or getattr(shell, "_loading", False)
+                or getattr(shell, "_load_job", None) is not None
+                or getattr(shell, "_pdf_job", None) is not None
+            )
+        ):
+            if callable(busy_fn):
+                busy_fn(False)
+            return None
+        try:
+            if self._open_executor is None:
+                self._open_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ivn-sessopen")
+            future = self._open_executor.submit(self._load_session_and_bundle, target)
+        except Exception as exc:  # noqa: BLE001
+            self._open_job = None
+            if callable(busy_fn):
+                busy_fn(False)
+            self._status(f"BLOCKED: {exc}")
+            return None
         self._open_job = (future, gen, target)
         timer = getattr(self, "_open_timer", None)
         if timer is None:

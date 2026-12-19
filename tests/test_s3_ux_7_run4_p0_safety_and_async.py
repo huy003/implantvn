@@ -780,3 +780,376 @@ def test_p2_reg_panel_distinguishes_fresh_load_vs_user_cancel() -> None:
     panel.cancel_auto(user_initiated=True)
     assert "Đã hủy ghép tự động" in panel._status.text
     assert panel._auto_cancelled_by_user is True
+
+
+# ---------------------------------------------------------------------------
+# Pre-audit regressions: teardown busy reset, PDF pose/FDI TOCTOU, mutual
+# exclusion, post-processEvents guard, clicked-wrapper status retention
+# ---------------------------------------------------------------------------
+def _make_async_shell_fixture(monkeypatch, tmp_path: Path):
+    from ImplantVNLib.logic import real_sample
+    from ImplantVNLib.ui import main_shell as ms
+
+    restore_calls: List[int] = []
+    override_calls: List[Any] = []
+    timers: List[_FakeTimer] = []
+
+    class _TimerFactory(_FakeTimer):
+        def __init__(self, parent: Any = None) -> None:
+            super().__init__(parent)
+            timers.append(self)
+
+    fake_qt = NS(
+        QTimer=_TimerFactory,
+        QApplication=NS(
+            processEvents=lambda *_a: None,
+            setOverrideCursor=lambda cur: override_calls.append(cur),
+            restoreOverrideCursor=lambda: restore_calls.append(1),
+        ),
+        Qt=NS(WaitCursor="WAIT"),
+        QEventLoop=NS(ExcludeUserInputEvents=1),
+    )
+    monkeypatch.setattr(ms, "qt", fake_qt)
+    bundle = NS(case_key="real_lower", case_id="SYNTH-AUDIT", is_real=True, data_kind=real_sample.REAL_DATA_KIND)
+    scene = NS(volume_node=None, mesh_nodes=[])
+
+    shell = object.__new__(ms.ImplantVNShellView)
+    shell._loading = False
+    shell._closing = False
+    shell._prefer_async_open = False
+    shell._shell_executor = None
+    shell._load_gen = 0
+    shell._load_job = None
+    shell._load_timer = None
+    shell._pdf_gen = 0
+    shell._pdf_job = None
+    shell._pdf_timer = None
+    shell._busy_cursor_active = False
+    shell._status_label = _FakeWidget("")
+    shell._busy_progress = _FakeWidget("")
+    shell._busy_progress.setVisible(False)
+    shell._demo_case_combo = NS(
+        currentData="real_lower",
+        findData=lambda _k: 0,
+        currentIndex=0,
+        blockSignals=lambda _b: None,
+        setCurrentIndex=lambda _i: None,
+    )
+    shell.root_widget = None
+    shell.demo_loader = Mock()
+    shell._scene_loader = Mock(return_value=scene)
+    shell._scene_sync = Mock()
+    shell._before_case_change = Mock()
+    shell._bind_session_case = Mock()
+    shell._drop_pano = Mock()
+    shell._drop_tooth_seg = Mock()
+    shell._drop_mesh_io = Mock()
+    shell._refresh_timer = None
+    shell._loaded_disclaimer = lambda: "ESTIMATED"
+    shell.refresh = Mock()
+    shell.chairside = None
+    shell.pdf_output_dir = tmp_path
+    shell.decision_panel = NS(clear=Mock())
+    shell.session_adapter = None
+    shell.session = NS(
+        demo_bundle=bundle,
+        demo_mode=True,
+        layers=NS(mode="clinician"),
+        gate=NS(is_intake_blocked=False),
+        real_fdi_confirmed=46,
+        _pose="POSE_A",
+        current_real_pose=lambda: shell.session._pose,
+        load_real_bundle=lambda b, _s: setattr(shell.session, "demo_bundle", b),
+        is_real_case=lambda: True,
+        is_clinic_case=lambda: False,
+        prepare_draft_report_payload=lambda d: ([], "CID", d / "draft.pdf"),
+    )
+    return shell, bundle, fake_qt, timers, override_calls, restore_calls
+
+
+def test_audit_cancel_shell_async_jobs_resets_loading_and_busy_indicator(monkeypatch, tmp_path: Path) -> None:
+    from ImplantVNLib.logic import real_sample
+    from ImplantVNLib.ui import session_adapter as sa
+
+    shell, bundle, fake_qt, _timers, _ov, restores = _make_async_shell_fixture(monkeypatch, tmp_path)
+    started = threading.Event()
+    release = threading.Event()
+
+    def _slow_bundle(_key: str):
+        started.set()
+        release.wait(timeout=5.0)
+        return bundle
+
+    monkeypatch.setattr(real_sample, "get_real_bundle", _slow_bundle)
+    shell.session.demo_bundle = None
+
+    try:
+        shell.open_case_async("real_lower")
+        assert started.wait(timeout=3.0)
+        assert shell._loading is True
+        assert shell.is_busy is True
+        assert shell._busy_progress.visible is True
+        assert shell._busy_cursor_active is True
+
+        # Simulate mrmlScene.Clear(0) interrupting an in-flight async case load.
+        shell._closing = True
+        shell._cancel_shell_async_jobs()
+        assert shell._loading is False
+        assert shell.is_busy is False
+        assert shell._busy_progress.visible is False
+        assert shell._busy_cursor_active is False
+        assert shell._load_timer.active is False
+        assert len(restores) == 1
+
+        # After scene_closed(), subsequent open_case_async must NOT be permanently wedged.
+        release.set()
+        shell._closing = False
+        shell.open_case_async("real_lower")
+        shell.wait_async(timeout_s=5.0)
+        assert shell.is_busy is False
+        assert shell.session.demo_bundle is bundle
+
+        # session_adapter._cancel_open_job() must also clear busy indicator and stop timer.
+        monkeypatch.setitem(sys.modules, "qt", fake_qt)
+        busy_events: List[tuple] = []
+        adapter = object.__new__(sa.ShellSessionAdapter)
+        adapter._shell = NS(
+            _closing=False,
+            _loading=False,
+            _load_job=None,
+            _pdf_job=None,
+            root_widget=None,
+            _set_busy_indicator=lambda active, msg=None: busy_events.append((bool(active), msg)),
+        )
+        adapter._open_executor = None
+        adapter._open_gen = 0
+        adapter._open_job = (Future(), 1, tmp_path / "x.ivnsess.json")
+        adapter._open_timer = _FakeTimer()
+        adapter._open_timer.start()
+        adapter._cancel_open_job()
+        assert adapter.is_open_busy is False
+        assert adapter._open_timer.active is False
+        assert busy_events == [(False, None)]
+    finally:
+        shell.dispose_panels()
+
+
+@pytest.mark.parametrize("mutation", ["pose", "fdi"])
+def test_audit_async_export_pdf_drops_stale_pose_and_fdi(monkeypatch, tmp_path: Path, mutation: str) -> None:
+    from ImplantVNLib.logic import shell_logic
+
+    shell, _bundle, _qt, _timers, _ov, _restores = _make_async_shell_fixture(monkeypatch, tmp_path)
+    started = threading.Event()
+    release = threading.Event()
+    render_mock = Mock(side_effect=AssertionError("stale draft PDF must not be rendered"))
+    monkeypatch.setattr(shell_logic, "_render_draft_pdf", render_mock)
+
+    def _slow_payload(d: Path):
+        started.set()
+        assert release.wait(timeout=5.0)
+        return ([], "CID", d / "draft.pdf")
+
+    shell.session.prepare_draft_report_payload = _slow_payload
+    try:
+        assert shell._on_export_pdf() is None
+        assert started.wait(timeout=3.0)
+        if mutation == "pose":
+            shell.session._pose = "POSE_B"
+        else:
+            shell.session.real_fdi_confirmed = 47
+        release.set()
+        shell.wait_async(timeout_s=5.0)
+        assert shell.is_busy is False
+        assert shell._busy_progress.visible is False
+        render_mock.assert_not_called()
+    finally:
+        shell.dispose_panels()
+
+
+def test_audit_mutual_exclusion_process_events_guard_and_submit_failure(monkeypatch, tmp_path: Path) -> None:
+    from ImplantVNLib.logic import real_sample
+    from ImplantVNLib.ui import session_adapter as sa
+
+    shell, _bundle, fake_qt, _timers, _ov, _restores = _make_async_shell_fixture(monkeypatch, tmp_path)
+    monkeypatch.setitem(sys.modules, "qt", fake_qt)
+
+    try:
+        # 1. Shell refuses load / PDF / clinic install when session_adapter.is_open_busy is True.
+        shell.session_adapter = NS(is_open_busy=True, _cancel_open_job=Mock(), _open_executor=None)
+        shell._on_load_demo(allow_async=True)
+        assert shell._load_job is None
+        assert shell._on_export_pdf() is None
+        assert shell._pdf_job is None
+        clinic_bundle = NS(case_key="clinic_lower_" + "a" * 32)
+        monkeypatch.setattr("ImplantVNLib.logic.clinic_case_import.validate_clinic_identity", lambda _b: None)
+        shell.install_clinic_case(clinic_bundle)
+        assert shell._loading is False
+
+        # 2. session_adapter.open_session_async refuses when shell is loading or closing.
+        busy_events: List[tuple] = []
+        adapter = object.__new__(sa.ShellSessionAdapter)
+        adapter._shell = shell
+        adapter._open_executor = None
+        adapter._open_gen = 0
+        adapter._open_job = None
+        adapter._open_timer = None
+        adapter._status = Mock()
+        adapter._load_session_and_bundle = Mock(side_effect=AssertionError("must not submit"))
+        shell.session_adapter = adapter
+        shell._loading = True
+        assert adapter.open_session_async(tmp_path / "a.ivnsess.json") is None
+        assert adapter._open_executor is None
+        shell._loading = False
+        shell._closing = True
+        assert adapter.open_session_async(tmp_path / "a.ivnsess.json") is None
+        assert adapter._open_executor is None
+        shell._closing = False
+
+        # 3. Nested scene_closing() + scene_closed() during processEvents() aborts submit cleanly.
+        real_set_busy = shell._set_busy_indicator
+
+        def _reentrant_busy(active: bool, message: Optional[str] = None) -> None:
+            real_set_busy(active, message)
+            if active:
+                shell._load_gen += 1
+                shell._pdf_gen += 1
+                adapter._open_gen += 1
+
+        shell._set_busy_indicator = _reentrant_busy
+        monkeypatch.setattr(real_sample, "get_real_bundle", Mock(side_effect=AssertionError("zombie load")))
+        shell._start_async_real_load("real_lower")
+        assert shell._load_job is None
+        assert shell._loading is False
+        assert shell._busy_progress.visible is False
+        assert shell._on_export_pdf() is None
+        assert shell._pdf_job is None
+        assert shell._loading is False
+        assert adapter.open_session_async(tmp_path / "a.ivnsess.json") is None
+        assert adapter.is_open_busy is False
+        assert adapter._open_executor is None
+
+        # 4. Executor submit() failure clears busy state and reports BLOCKED.
+        shell._set_busy_indicator = real_set_busy
+        boom_exec = NS(submit=Mock(side_effect=RuntimeError("executor down")), shutdown=Mock())
+        shell._shell_executor = boom_exec
+        shell._start_async_real_load("real_lower")
+        assert shell._load_job is None
+        assert shell._loading is False
+        assert shell._busy_progress.visible is False
+        assert shell._status_label.text.startswith("BLOCKED:")
+        assert shell._on_export_pdf() is None
+        assert shell._pdf_job is None
+        assert shell._loading is False
+        assert shell._status_label.text.startswith("BLOCKED:")
+
+        adapter._open_executor = boom_exec
+        adapter._set_busy = busy_events
+        assert adapter.open_session_async(tmp_path / "a.ivnsess.json") is None
+        assert adapter.is_open_busy is False
+        adapter._status.assert_called_once()
+        assert str(adapter._status.call_args.args[0]).startswith("BLOCKED:")
+    finally:
+        shell._shell_executor = None
+        if shell.session_adapter is not None and hasattr(shell.session_adapter, "_open_executor"):
+            shell.session_adapter._open_executor = None
+
+
+def test_audit_finalize_loaded_case_skips_chairside_when_closing(monkeypatch, tmp_path: Path) -> None:
+    from ImplantVNLib.logic import view_fit
+
+    shell, _bundle, _qt, _timers, _ov, _restores = _make_async_shell_fixture(monkeypatch, tmp_path)
+    shell.chairside = NS(reset_scroll=Mock(), prepare_masks=Mock())
+    scene = NS(volume_node=object(), mesh_nodes=[])
+    monkeypatch.setattr(view_fit, "fit_views", Mock())
+    monkeypatch.setattr(shell, "_flush_ui_events", lambda: setattr(shell, "_closing", True))
+
+    shell._finalize_loaded_case("real_lower", scene)
+    shell.chairside.reset_scroll.assert_not_called()
+    shell.chairside.prepare_masks.assert_not_called()
+
+
+def test_audit_clicked_wrappers_preserve_blocked_status_and_multi_sleeve_fail_closed() -> None:
+    from ImplantVNLib.logic.workflow_gate import WorkflowGateError
+    from ImplantVNLib.ui import guide_export_panel as gep
+
+    panel = object.__new__(gep.GuideExportPanel)
+    panel._disposed = False
+    panel._context = "OLD_CONTEXT"
+    panel._preview_inputs = None
+    panel._preview_future = None
+    panel._preview_dir = None
+    panel._package_job = None
+    panel._suggestion_job = None
+    panel._insertion_job = None
+    panel._insertion_error = None
+    panel.preview_node = None
+    panel.last_preview = None
+    panel.drill_panel = None
+    panel.preview_button = _FakeWidget()
+    panel.export_button = _FakeWidget()
+    panel.status = _FakeWidget("")
+    panel.step = NS(reset=Mock())
+    panel._preview_timer = _FakeTimer()
+    panel._clear_sleeve_fit_qc = Mock()
+    panel._clear_print_support_qc = Mock()
+    panel._clear_extended_qc = Mock()
+    panel._cancel_suggestion = Mock()
+    panel.cancel_package = Mock()
+    panel._reset_insertion = Mock()
+    panel._clinician_allowed = lambda: True
+    panel._clinic_preview_approved = lambda: False
+    panel._export_key = lambda: "NEW_CONTEXT"
+    panel._has_multi_sleeve = Mock(side_effect=RuntimeError("boom"))
+    panel.session = NS(
+        demo_mode=False,
+        is_clinic_case=lambda: False,
+        is_real_case=lambda: True,
+        layers=NS(mode="clinician"),
+        gate=NS(is_intake_blocked=False, can_export_report=lambda: False),
+        current_real_pose=lambda: None,
+        real_missing=lambda _i: ["step9"],
+        real_decision_pose=None,
+        multi_implant_drafts=(),
+    )
+    panel._on_export = Mock(side_effect=WorkflowGateError("Chưa duyệt chuỗi Bước 1..9"))
+    panel._on_preview = Mock(side_effect=WorkflowGateError("Khóa CS-2"))
+
+    # Even though real refresh() sees _context != context and clears status, clicked wrappers MUST retain BLOCKED text.
+    panel._on_export_clicked()
+    assert panel.status.text.startswith("BLOCKED — ")
+    panel._context = "OLD_CONTEXT"
+    panel._on_preview_clicked()
+    assert panel.status.text.startswith("BLOCKED — ")
+
+    # Multi-sleeve exception inside _export_gate_tooltip_and_enabled must fail closed.
+    en, tip = panel._export_gate_tooltip_and_enabled(True)
+    assert en is False
+    assert tip.startswith("BLOCKED — ")
+
+
+def test_audit_implant_edit_preview_never_writes_draft_pose_on_clinic_case() -> None:
+    from ImplantVNLib.ui import implant_edit as ie_mod
+
+    bundle = object()
+    session = NS(
+        demo_bundle=bundle,
+        demo_mode=True,
+        draft_implant_pose="ORIGINAL",
+        is_clinic_case=lambda: True,
+        real_fdi_confirmed=46,
+    )
+    panel = object.__new__(ie_mod.ImplantEditPanel)
+    panel.session = session
+    panel._bundle_ref = bundle
+    panel._primary_stability_pose_key = None
+    panel._clear_autoplan = Mock()
+    panel._clear_primary_stability_qc = Mock()
+    panel._shell_refresh = Mock()
+    panel.refresh = Mock()
+    panel.editor = NS(
+        preview_only=True,
+        current_pose=NS(platform_lps=(1.0, 2.0, 3.0), axis_lps=(0.0, 0.0, -1.0), diameter_mm=4.0, length_mm=10.0),
+    )
+
+    panel._on_editor_change()
+    assert session.draft_implant_pose == "ORIGINAL"
