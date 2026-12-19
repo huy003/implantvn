@@ -74,7 +74,7 @@ _validate_clean_nested_payload = validate_clean_nested_payload
 _validate_strict_dataclass_dict = validate_strict_dataclass_dict
 _self_intersections = self_intersections
 
-DEFAULT_BORE_DELTAS_MM: Tuple[float, ...] = (-0.05, 0.0, 0.05, 0.10, 0.15)
+DEFAULT_BORE_DELTAS_MM: Tuple[float, ...] = (-0.05, 0.0, 0.05, 0.10, 0.15, 0.20)
 DEFAULT_TOOTH_GAP_DELTAS_MM: Tuple[float, ...] = (-0.10, -0.05, 0.0, 0.05, 0.10)
 DEFAULT_REFERENCE_BAR_MM: float = 20.0
 
@@ -87,6 +87,8 @@ COUPON_FRAME = "PRINT_BED_MM"
 COUPON_UNITS = "mm"
 
 # Safe printer calibration bounds (fail closed outside these limits).
+# Clearance bounds are diametral (matching BSR ``guide.tube_gap_g_mm`` = 0.20 mm
+# and ``ivn.guide_body.bore_gap_mm``; radial clearance = 0.5 * diametral).
 SCALE_COMPENSATION_MIN = 0.97
 SCALE_COMPENSATION_MAX = 1.03
 SLEEVE_CLEARANCE_MIN_MM = -0.10
@@ -789,7 +791,11 @@ def generate_sleeve_fit_coupon(
 
     Creates a rectangular test block in ``PRINT_BED_MM`` with ``K`` cylindrical through-holes
     ordered along ``+X`` (physical index ``1..K``) at diameters
-    ``diameter_i = nominal_sleeve_od_mm + bore_deltas_mm[i]`` and a 45-degree chamfered corner
+    ``diameter_i = nominal_sleeve_od_mm + bore_deltas_mm[i]`` (``bore_deltas_mm`` is
+    **diametral**, so radial clearance is ``0.5 * delta_i``; default sweep spans
+    ``-0.05..+0.20 mm`` diametral / ``-0.025..+0.10 mm`` radial, covering DenCT
+    ``channelTolMm`` = ``0.10 mm`` / ``seatClearanceMm`` = ``0.05 mm`` radial and
+    BSR ``guide.tube_gap_g_mm`` = ``0.20 mm`` diametral) and a 45-degree chamfered corner
     index notch at bore 1 (minimum ``X``, minimum ``Y``) for unambiguous lab orientation.
     Verifies wall thicknesses analytically, exact Euler characteristic ``2 - 2*K``, positive
     signed volume, zero pinch vertices, and zero self-intersections (NumPy backend).
@@ -1161,7 +1167,8 @@ def generate_tooth_offset_gauge(
     - Orthogonal ``reference_bar_mm`` (default ``20.00 mm``) caliper datum bars along X, Y, and
       vertical Z column at the origin corner ``(0, 0)``.
     - ``K + 1`` parallel vertical fins forming ``K`` open-top, open-front, open-back
-      caliper/feeler-measurable slots of exact widths ``gap_i = nominal_gap_mm + delta_i``.
+      caliper/feeler-measurable slots of exact widths ``gap_i = nominal_gap_mm + delta_i``
+      (default ``0.05..0.25 mm``, covering BSR ``guide.offset_mm`` = ``0.20 mm``).
     When all fins fit inside ``reference_bar_mm``, the gauge bounding box is exactly
     ``(reference_bar_mm, reference_bar_mm, reference_bar_mm)`` (``20 x 20 x 20 mm``).
     """
@@ -1526,16 +1533,21 @@ def _build_lab_guidance_vi(metrics: Dict[str, Any]) -> Tuple[str, Tuple[str, ...
             f"Z={metrics['z_scale_compensation']:.4f}."
         ),
     ]
+    d_clr = metrics["recommended_sleeve_clearance_mm"]
+    r_clr = _clean_zero(0.5 * d_clr)
     if metrics["best_fit_hole_number"] is not None:
         lines.append(
-            f"Bù khe ống kim loại {metrics['recommended_sleeve_clearance_mm']:+.3f} mm "
-            f"(lỗ số {metrics['best_fit_hole_number']} tính từ góc vát chuẩn)."
+            f"Bù khe ống {d_clr:+.3f} mm đường kính "
+            f"({r_clr:+.3f} mm bán kính, lỗ số {metrics['best_fit_hole_number']})."
         )
     else:
         lines.append(
-            f"Bù khe ống kim loại {metrics['recommended_sleeve_clearance_mm']:+.3f} mm "
-            "(đo trực tiếp bằng thước kẹp)."
+            f"Bù khe ống {d_clr:+.3f} mm đường kính "
+            f"({r_clr:+.3f} mm bán kính, thước kẹp)."
         )
+    lines.append(
+        "Lưu ý bù tỷ lệ XY cũng làm nở lỗ ống; kiểm tra lại độ khít sau khi bật bù tỷ lệ."
+    )
     lines.append(
         f"Đặt khoảng hở mặt răng (tooth offset) = {metrics['recommended_tooth_offset_mm']:.3f} mm "
         "cho máng tựa răng."
@@ -1715,6 +1727,11 @@ class PrinterCalibrationProfile:
     def validate(self) -> None:
         _validate_profile_instance(self)
 
+    @property
+    def recommended_sleeve_radial_clearance_mm(self) -> float:
+        """Radial equivalent of diametral ``recommended_sleeve_clearance_mm``."""
+        return _clean_zero(0.5 * self.recommended_sleeve_clearance_mm)
+
     def to_dict(self) -> Dict[str, Any]:
         """Return a fresh, validated, JSON-serializable plain dict (zero local paths / zero PHI)."""
         self.validate()
@@ -1792,6 +1809,11 @@ def compute_printer_calibration_profile(
     diameter of a nominal bore (clearance ``= nominal_sleeve_od_mm - measured_bore_diameter_mm``).
     When both are provided, clearance is computed against the selected CAD bore
     (``nominal_sleeve_od_mm + bore_deltas_mm[best_fit_bore_index] - measured_bore_diameter_mm``).
+    Units note: ``bore_deltas_mm`` and ``recommended_sleeve_clearance_mm`` are **diametral**
+    (matching BSR ``guide.tube_gap_g_mm`` and ``ivn.guide_body.bore_gap_mm``; use
+    ``profile.recommended_sleeve_radial_clearance_mm`` for radial seat clearance). Scale
+    compensation ``nominal / measured`` matches ``F^{-1}`` in ``ivn.guide_shrinkage_qc`` for
+    non-negative shrinkage percentages; re-verify bore fit after enabling slicer X/Y scaling.
     """
     p_model = _guard_text(printer_model, "printer_model", max_len=128)
     r_name = _guard_text(resin_name, "resin_name", max_len=128)

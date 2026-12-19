@@ -390,6 +390,7 @@ def test_compute_calibration_profile_bore_index_and_caliper_modes():
     assert p_idx.best_fit_bore_index == 2
     assert p_idx.best_fit_hole_number == 3
     assert math.isclose(p_idx.recommended_sleeve_clearance_mm, 0.05, abs_tol=1e-12)
+    assert math.isclose(p_idx.recommended_sleeve_radial_clearance_mm, 0.025, abs_tol=1e-12)
     assert math.isclose(p_idx.x_scale_compensation, 20.0 / 19.90, rel_tol=1e-12)
     assert math.isclose(p_idx.y_scale_compensation, 20.0 / 19.92, rel_tol=1e-12)
     assert math.isclose(p_idx.xy_scale_compensation, 20.0 / 19.91, rel_tol=1e-12)
@@ -402,7 +403,11 @@ def test_compute_calibration_profile_bore_index_and_caliper_modes():
     assert p_idx.approved is False
     assert p_idx.review_mode == "draft_lab"
     assert p_idx.requires_doctor_confirmation is True
-    assert any("lỗ số 3" in line for line in p_idx.lab_guidance_vi)
+    assert any(
+        "lỗ số 3" in line and "đường kính" in line and "bán kính" in line
+        for line in p_idx.lab_guidance_vi
+    )
+    assert any("bù tỷ lệ XY cũng làm nở lỗ ống" in line for line in p_idx.lab_guidance_vi)
     assert "30 ngày" in p_idx.expiration_reminder_vi
 
     # Direct caliper reading without bore index (inward bleed & outward under-cure).
@@ -437,7 +442,7 @@ def test_compute_calibration_profile_bore_index_and_caliper_modes():
         {"measured_x_mm": 19.0, "measured_y_mm": 21.0},  # sneaky opposing cancellation
         {"best_fit_bore_index": None, "measured_bore_diameter_mm": None},
         {"best_fit_bore_index": -1},
-        {"best_fit_bore_index": 5},
+        {"best_fit_bore_index": len(DEFAULT_BORE_DELTAS_MM)},
         {"best_fit_bore_index": True},
         {"best_fit_bore_index": 2.0},
         {"best_fit_bore_index": None, "measured_bore_diameter_mm": 4.64},  # +0.36 > +0.35
@@ -617,3 +622,93 @@ def test_module_py39_ast_clean_zero_qt_vtk_network_and_no_bare_except_pass():
             assert not (len(node.body) == 1 and isinstance(node.body[0], ast.Pass)), "except: pass forbidden"
         elif isinstance(node, ast.Attribute) and node.attr == "UTC":
             raise AssertionError("datetime.UTC requires Python 3.11+")
+
+
+# =============================================================================
+# 6. BSR Observed Preset, DenCT & Shrinkage QC Parity Tests
+# =============================================================================
+
+
+def test_bsr_guide_preset_and_shrinkage_qc_parity(tmp_path: Path):
+    from ivn.guide_fit_calibrator import (
+        SCALE_COMPENSATION_MAX,
+        SCALE_COMPENSATION_MIN,
+        SLEEVE_CLEARANCE_MAX_MM,
+        SLEEVE_CLEARANCE_MIN_MM,
+        TOOTH_OFFSET_MAX_MM,
+        TOOTH_OFFSET_MIN_MM,
+    )
+    from ivn.guide_shrinkage_qc import (
+        ResinShrinkageModelSpec,
+        compute_inverse_shrinkage_compensation_matrix,
+    )
+
+    presets_dir = _repo_root() / "config" / "presets"
+    bsr = json.loads((presets_dir / "guide_bsr_observed.json").read_text(encoding="utf-8"))
+    shrink = json.loads((presets_dir / "guide_shrinkage_qc_ivn.json").read_text(encoding="utf-8"))
+    sfit = json.loads((presets_dir / "guide_sleeve_fit_qc_ivn.json").read_text(encoding="utf-8"))
+
+    bsr_tube_gap = float(bsr["values"]["guide.tube_gap_g_mm"]["value"])  # 0.20 mm diametral
+    bsr_offset = float(bsr["values"]["guide.offset_mm"]["value"])  # 0.20 mm
+    bsr_sw_wall = float(bsr["values"]["guide.sw_tube_wall_mm"]["value"])  # 2.7 mm
+    export_min_wall = float(sfit["profiles"]["export"]["min_surrounding_wall_mm"])  # 1.5 mm
+
+    # Default bore sweep covers both DenCT (0.10 diametral / 0.05 radial) and BSR (0.20 diametral / 0.10 radial).
+    assert DEFAULT_BORE_DELTAS_MM == (-0.05, 0.0, 0.05, 0.10, 0.15, 0.20)
+    assert any(math.isclose(d, 0.10, abs_tol=1e-12) for d in DEFAULT_BORE_DELTAS_MM)
+    assert any(math.isclose(d, bsr_tube_gap, abs_tol=1e-12) for d in DEFAULT_BORE_DELTAS_MM)
+    assert SLEEVE_CLEARANCE_MIN_MM <= bsr_tube_gap <= SLEEVE_CLEARANCE_MAX_MM
+
+    # Default tooth-offset gauge covers BSR guide.offset_mm (0.20 mm) and wall constraint matches export QC (1.5 mm).
+    gauge = generate_tooth_offset_gauge()
+    assert any(math.isclose(g, bsr_offset, abs_tol=1e-12) for g in gauge.features_mm)
+    assert TOOTH_OFFSET_MIN_MM <= bsr_offset <= TOOTH_OFFSET_MAX_MM
+    with pytest.raises(GuideFitCalibratorError):
+        generate_sleeve_fit_coupon(4.95, wall_min_mm=export_min_wall - 0.01)
+
+    # BSR SW tube default (OD 4.95, wall 2.7) produces a watertight manifold genus-6 STL round-trip.
+    coupon_bsr = generate_sleeve_fit_coupon(4.95, wall_min_mm=bsr_sw_wall)
+    assert coupon_bsr.genus == 6
+    assert coupon_bsr.self_intersection_count == 0
+    out_stl = tmp_path / "bsr_sw_coupon.stl"
+    export_calibration_coupon_stl(coupon_bsr, out_stl)
+    v_rt, f_rt = load_mesh(out_stl, strict=True)
+    topo_rt = verify_watertight_manifold(v_rt, f_rt, expected_genus=6, check_self_intersections=True)
+    assert topo_rt["watertight"] is True
+    assert topo_rt["manifold"] is True
+
+    # Resin shrinkage compensation matches ivn.guide_shrinkage_qc F^{-1} = 1 / (1 - s).
+    s_xy_pct = float(shrink["assumptions"]["xy_shrinkage_percent"])
+    s_z_pct = float(shrink["assumptions"]["z_shrinkage_percent"])
+    nom_bar = 20.0
+    prof = _make_sample_profile(
+        nominal_bar_mm=nom_bar,
+        measured_x_mm=nom_bar * (1.0 - s_xy_pct / 100.0),
+        measured_y_mm=nom_bar * (1.0 - s_xy_pct / 100.0),
+        measured_z_mm=nom_bar * (1.0 - s_z_pct / 100.0),
+        best_fit_bore_index=DEFAULT_BORE_DELTAS_MM.index(0.20),
+        best_tooth_gap_mm=bsr_offset,
+    )
+    assert SCALE_COMPENSATION_MIN <= prof.xy_scale_compensation <= SCALE_COMPENSATION_MAX
+    assert SCALE_COMPENSATION_MIN <= prof.z_scale_compensation <= SCALE_COMPENSATION_MAX
+    assert math.isclose(prof.xy_shrinkage_percent, s_xy_pct, abs_tol=1e-12)
+    assert math.isclose(prof.z_shrinkage_percent, s_z_pct, abs_tol=1e-12)
+    assert math.isclose(prof.recommended_sleeve_clearance_mm, bsr_tube_gap, abs_tol=1e-12)
+    assert math.isclose(prof.recommended_sleeve_radial_clearance_mm, 0.5 * bsr_tube_gap, abs_tol=1e-12)
+    assert "recommended_sleeve_radial_clearance_mm" not in prof.to_dict()
+
+    model = ResinShrinkageModelSpec(
+        resin_profile_id="TEST_PARITY",
+        xy_shrinkage_percent=prof.xy_shrinkage_percent,
+        z_shrinkage_percent=prof.z_shrinkage_percent,
+        xy_cure_bleed_mm=0.0,
+        z_cure_bleed_mm=0.0,
+        build_normal_lps=(0.0, 0.0, 1.0),
+    )
+    f_inv = compute_inverse_shrinkage_compensation_matrix(model)
+    assert math.isclose(prof.xy_scale_compensation, float(f_inv[0, 0]), rel_tol=0.0, abs_tol=1e-12)
+    assert math.isclose(prof.z_scale_compensation, float(f_inv[2, 2]), rel_tol=0.0, abs_tol=1e-12)
+
+    out_json = tmp_path / "bsr_parity_profile.json"
+    save_printer_calibration_profile(prof, out_json)
+    assert load_printer_calibration_profile(out_json) == prof
