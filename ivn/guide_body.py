@@ -1235,18 +1235,21 @@ def _build_sleeve_csg_spec(
         raise GuideBodyError("Trục sleeve suy biến khi dựng thông số CSG")
     ax_cor = ax_cor / nrm
     lip = sp.sleeve.lip
-    return gv.SleeveCSGSpec(
-        bottom_center=(float(pb[0]), float(pb[1]), float(pb[2])),
-        coronal_axis=(float(ax_cor[0]), float(ax_cor[1]), float(ax_cor[2])),
-        outer_radius=0.5 * float(sp.sleeve.outer_diameter_mm),
-        height=float(sp.sleeve.height_mm),
-        lip_radius=0.5 * float(lip.diameter_mm) if lip is not None else 0.0,
-        lip_height=float(lip.height_mm) if lip is not None else 0.0,
-        bore_radius=float(bore_radius),
-        seat_radius=0.5 * float(seat_spec.seat_diameter_mm) if seat_spec is not None else 0.0,
-        seat_shoulder=float(seat_spec.shoulder_from_bottom_mm) if seat_spec is not None else 0.0,
-        seat_opening_side=seat_spec.opening_side if seat_spec is not None else "coronal",
-    )
+    try:
+        return gv.SleeveCSGSpec(
+            bottom_center=(float(pb[0]), float(pb[1]), float(pb[2])),
+            coronal_axis=(float(ax_cor[0]), float(ax_cor[1]), float(ax_cor[2])),
+            outer_radius=0.5 * float(sp.sleeve.outer_diameter_mm),
+            height=float(sp.sleeve.height_mm),
+            lip_radius=0.5 * float(lip.diameter_mm) if lip is not None else 0.0,
+            lip_height=float(lip.height_mm) if lip is not None else 0.0,
+            bore_radius=float(bore_radius),
+            seat_radius=0.5 * float(seat_spec.seat_diameter_mm) if seat_spec is not None else 0.0,
+            seat_shoulder=float(seat_spec.shoulder_from_bottom_mm) if seat_spec is not None else 0.0,
+            seat_opening_side=seat_spec.opening_side if seat_spec is not None else "coronal",
+        )
+    except (ValueError, RuntimeError) as exc:
+        raise GuideBodyError(f"thông số CSG sleeve không hợp lệ: {exc}") from exc
 
 
 def _build_window_csg_spec(gv: Any, wsp: WindowSpec, R: np.ndarray, org: np.ndarray) -> Any:
@@ -1254,14 +1257,17 @@ def _build_window_csg_spec(gv: Any, wsp: WindowSpec, R: np.ndarray, org: np.ndar
     cen = R @ (np.asarray(wsp.matrix_lps[:3, 3], dtype=np.float64) - org)
     rot = R @ np.asarray(wsp.matrix_lps[:3, :3], dtype=np.float64)
     half = wsp.half_mm
-    return gv.WindowCSGSpec(
-        center=(float(cen[0]), float(cen[1]), float(cen[2])),
-        axis_x=(float(rot[0, 0]), float(rot[1, 0]), float(rot[2, 0])),
-        axis_y=(float(rot[0, 1]), float(rot[1, 1]), float(rot[2, 1])),
-        axis_z=(float(rot[0, 2]), float(rot[1, 2]), float(rot[2, 2])),
-        half_extents=(float(half[0]), float(half[1]), float(half[2])),
-        kind="cuboid",
-    )
+    try:
+        return gv.WindowCSGSpec(
+            center=(float(cen[0]), float(cen[1]), float(cen[2])),
+            axis_x=(float(rot[0, 0]), float(rot[1, 0]), float(rot[2, 0])),
+            axis_y=(float(rot[0, 1]), float(rot[1, 1]), float(rot[2, 1])),
+            axis_z=(float(rot[0, 2]), float(rot[1, 2]), float(rot[2, 2])),
+            half_extents=(float(half[0]), float(half[1]), float(half[2])),
+            kind="cuboid",
+        )
+    except (ValueError, RuntimeError) as exc:
+        raise GuideBodyError(f"thông số CSG cửa sổ không hợp lệ: {exc}") from exc
 
 
 def _extract_native_mt(gv: Any, fld: np.ndarray, s: float, lo: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
@@ -1598,6 +1604,8 @@ def _build(vertices, faces, footprint, sleeves, thickness_mm, offset_mm, spacing
                 guide_vox_native_used = True
             except native_vox.GuideVoxUnavailableError:
                 native_vox = None
+            except (ValueError, RuntimeError) as exc:
+                raise GuideBodyError(f"eval_sleeve_csg thất bại: {exc}") from exc
         if ft is None:
             gx, gy, gz = np.meshgrid(xs[sl[0]], ys[sl[1]], zs[sl[2]], indexing="ij")
             pr_pts = np.stack([gx.ravel(), gy.ravel(), gz.ravel()], axis=1)
@@ -1656,7 +1664,7 @@ def _build(vertices, faces, footprint, sleeves, thickness_mm, offset_mm, spacing
         nonlocal native_vox, csg_backend_used, guide_vox_native_used
         if native_vox is not None and all_uninflated and csg_full_specs:
             try:
-                if not fld.flags.c_contiguous or fld.dtype != np.float32:
+                if not fld.flags.c_contiguous or not fld.flags.aligned or fld.dtype != np.float32:
                     fld_c = np.ascontiguousarray(fld, dtype=np.float32)
                     native_vox.eval_sleeve_csg(
                         fld_c,
@@ -1884,6 +1892,7 @@ def _build(vertices, faces, footprint, sleeves, thickness_mm, offset_mm, spacing
         except native_vox.GuideVoxUnavailableError:
             native_vox = None
     if not iso_method_used:
+        fe_failed = False
         if iso_method in (None, "auto") and has_vtk and native_vox is not None:
             try:
                 iso_res = iso_surface(Fld, s, lo, empty_msg="iso-surface rỗng", method="flying_edges")
@@ -1893,6 +1902,7 @@ def _build(vertices, faces, footprint, sleeves, thickness_mm, offset_mm, spacing
             except MeshError as exc:
                 if "không kín" not in str(exc) and "Euler" not in str(exc):
                     raise
+                fe_failed = True
                 try:
                     vi, fi = _extract_native_mt(native_vox, Fld, s, lo)
                     iso_method_used = "marching_tets"
@@ -1901,12 +1911,15 @@ def _build(vertices, faces, footprint, sleeves, thickness_mm, offset_mm, spacing
                 except native_vox.GuideVoxUnavailableError:
                     native_vox = None
         if not iso_method_used:
-            iso_res = iso_surface(Fld, s, lo, empty_msg="iso-surface rỗng", method=iso_method)
+            fallback_method = "marching_tets" if fe_failed else iso_method
+            iso_res = iso_surface(Fld, s, lo, empty_msg="iso-surface rỗng", method=fallback_method)
             vi, fi = iso_res.vertices, iso_res.faces
             iso_method_used = iso_res.method
             iso_backend_used = "vtk_flying_edges" if iso_res.method == "flying_edges" else "python_marching_tets"
+    tm["iso_extract"] = time.perf_counter() - t0
     # tự cắt: hai tấm bề mặt gần chạm nhau (khe/nêm dưới một ô lưới) làm iso-surface cắt chính nó dù đóng kín/đa tạp. Kiểm NGAY (mẫu hẹp, rẻ); nếu có và backend tự
     # động thì thử lại bằng marching tets (không có ca mơ hồ của marching cubes) trên CÙNG trường; còn tự cắt -> từ chối (không xuất mesh tự cắt).
+    t0_si = time.perf_counter()
     def _n_self_int(vv: np.ndarray, ff: np.ndarray) -> int:
         return _iso_self_intersection_count(vv @ R + org, ff)
 
@@ -1934,6 +1947,7 @@ def _build(vertices, faces, footprint, sleeves, thickness_mm, offset_mm, spacing
             iso_backend_used = alt_backend
             iso_si_info["used"] = "marching_tets"
             si_iso = si_alt
+    tm["iso_self_int"] = time.perf_counter() - t0_si
     del Fld, D
     if si_iso > 0:
         raise GuideBodyError(f"iso-surface tự cắt {si_iso} cặp tam giác (thử lại marching tets: {iso_si_info.get('retry_self_intersections', 'không thử')}): "

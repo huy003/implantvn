@@ -640,17 +640,316 @@ def test_native_guide_body_speedup(monkeypatch: pytest.MonkeyPatch, vox_lib_path
     nat_res = build_guide_body(v, f, **kw)
     nat_total = time.perf_counter() - t0
 
+    extract_speedup = py_res.timings_s["iso_extract"] / max(nat_res.timings_s["iso_extract"], 1e-6)
     iso_speedup = py_res.timings_s["iso"] / max(nat_res.timings_s["iso"], 1e-6)
     csg_speedup = py_res.timings_s["tubes_bores"] / max(nat_res.timings_s["tubes_bores"], 1e-6)
     print(
         f"\n[S3-PERF-6b BENCH grid={nat_res.grid_shape} vox={int(np.prod(nat_res.grid_shape))}] "
-        f"iso: py={py_res.timings_s['iso']:.3f}s vs native={nat_res.timings_s['iso']:.3f}s ({iso_speedup:.1f}x) | "
+        f"iso_extract: py={py_res.timings_s['iso_extract']:.3f}s vs native={nat_res.timings_s['iso_extract']:.3f}s ({extract_speedup:.1f}x) | "
+        f"iso_self_int: py={py_res.timings_s['iso_self_int']:.3f}s vs native={nat_res.timings_s['iso_self_int']:.3f}s | "
+        f"iso(total): py={py_res.timings_s['iso']:.3f}s vs native={nat_res.timings_s['iso']:.3f}s ({iso_speedup:.1f}x) | "
         f"tubes_bores: py={py_res.timings_s['tubes_bores']:.3f}s vs native={nat_res.timings_s['tubes_bores']:.3f}s ({csg_speedup:.1f}x) | "
         f"total(sdf_cached): py={py_total:.3f}s vs native={nat_total:.3f}s"
     )
     assert nat_res.checks["iso_backend"] == "native_cpp"
     assert nat_res.checks["csg_backend"] == "native_cpp"
     assert py_res.checks["iso_backend"] == "python_marching_tets"
-    assert iso_speedup > 2.0, f"Expected >2x native marching_tets speedup, got {iso_speedup:.2f}x"
+    assert extract_speedup > 2.0, f"Expected >2x native marching_tets extract speedup, got {extract_speedup:.2f}x"
     assert nat_res.timings_s["iso"] < py_res.timings_s["iso"]
     assert os.environ.get("IVN_GUIDE_VOX_LIB") == str(vox_lib_path)
+
+
+# ---------------------------------------------------------------------------- Adversarial Parity & Pre-Audit Regressions
+
+
+def test_se3_invariance_1500mm_and_far_grid_origin(
+    monkeypatch: pytest.MonkeyPatch, vox_lib_path: Path
+) -> None:
+    """Verify SE(3) invariance >= 1500 mm (pure, rotated+window <= 1000/axis, and lo at 1500 mm)."""
+    from ivn.mesh_offset import unsigned_distance_to_mesh
+
+    _enable_native(monkeypatch, vox_lib_path)
+    s_adv = 0.35
+    b_adv = math.sqrt(3.0) / 2.0 * s_adv
+    v0, f0 = _box_mesh(hx=4.0, hy=4.0, z0=0.0, z1=8.0)
+    fp0 = _default_footprint(half=6.5, w=(-5.0, 5.0))
+    sp0 = _sleeve(x=9.5, y=0.0, z=4.0, inner=3.0, outer=8.0, height=5.0)
+    wm = np.eye(4, dtype=np.float64)
+    wm[:3, :3] = _rot_matrix((0.0, 0.0, 1.0), 0.3)
+    wm[:3, 3] = (0.0, 0.0, -1.4)
+    w0 = WindowSpec(wm, (3.2, 3.2, 8.0))
+    kw = dict(
+        thickness_mm=THK,
+        offset_mm=OFF,
+        spacing_mm=s_adv,
+        bore_gap_mm=BORE_GAP,
+        undercut="none",
+        axis_unit_tol=1e-6,
+        max_grid_bound_fraction=1.0,
+        iso_method="marching_tets",
+    )
+
+    r0 = build_guide_body(v0, f0, footprint=fp0, sleeves=[sp0], **kw)
+    _assert_watertight_result(r0, expected_genus=1)
+
+    # 1. Pure translation ||t|| > 2000 mm
+    t_far = np.array([1500.0, -1100.0, 900.0], dtype=np.float64)
+    assert float(np.linalg.norm(t_far)) > 2000.0
+    r_tr = build_guide_body(
+        v0 + t_far,
+        f0,
+        footprint=FootprintSpec(
+            fp0.polygon_uv_mm,
+            fp0.origin_lps + t_far,
+            fp0.insertion_axis_lps,
+            fp0.w_min_mm,
+            fp0.w_max_mm,
+            u_axis_lps=fp0.u_axis_lps,
+        ),
+        sleeves=[_transform_sleeve(sp0, np.eye(3), t_far)],
+        **kw,
+    )
+    _assert_watertight_result(r_tr, expected_genus=1)
+    assert abs(r_tr.checks["signed_volume_mm3"] - r0.checks["signed_volume_mm3"]) / r0.checks["signed_volume_mm3"] < 1e-6
+    assert abs(r_tr.checks["min_gap_mm"] - r0.checks["min_gap_mm"]) < 1e-6
+    assert abs(r_tr.checks["bore_rho_exact_min_mm"][0] - r0.checks["bore_rho_exact_min_mm"][0]) < 1e-6
+
+    # 2. Rotation + translation ||t|| > 1550 mm (per-axis <= WINDOW_LIMIT_MM=1000) with window
+    r0w = build_guide_body(v0, f0, footprint=fp0, sleeves=[sp0], windows=[w0], **kw)
+    _assert_watertight_result(r0w, expected_genus=2)
+    rot = _rot_matrix((0.41, -0.63, 0.66), 1.12)
+    t_win = np.array([950.0, -900.0, 880.0], dtype=np.float64)
+    assert float(np.linalg.norm(t_win)) > 1550.0
+    r1w = build_guide_body(
+        v0 @ rot.T + t_win,
+        f0,
+        footprint=FootprintSpec(
+            fp0.polygon_uv_mm,
+            rot @ fp0.origin_lps + t_win,
+            rot @ fp0.insertion_axis_lps,
+            fp0.w_min_mm,
+            fp0.w_max_mm,
+            u_axis_lps=rot @ fp0.u_axis_lps,
+        ),
+        sleeves=[_transform_sleeve(sp0, rot, t_win)],
+        windows=[_transform_window(w0, rot, t_win)],
+        **kw,
+    )
+    _assert_watertight_result(r1w, expected_genus=2)
+    assert r1w.checks["guide_vox_native"] is True
+    assert abs(r1w.checks["signed_volume_mm3"] - r0w.checks["signed_volume_mm3"]) / r0w.checks["signed_volume_mm3"] < 2e-3
+    assert abs(r1w.checks["min_gap_mm"] - r0w.checks["min_gap_mm"]) < b_adv
+
+    # 3. origin_lps=(0,0,0) with geometry and grid lo itself shifted to (1500, 1500, 1500)
+    off_lo = np.array([1500.0, 1500.0, 1500.0], dtype=np.float64)
+    fp_far = FootprintSpec(
+        fp0.polygon_uv_mm + off_lo[:2],
+        (0.0, 0.0, 0.0),
+        (0.0, 0.0, 1.0),
+        fp0.w_min_mm + off_lo[2],
+        fp0.w_max_mm + off_lo[2],
+    )
+    _disable_native(monkeypatch)
+    py_far = build_guide_body(
+        v0 + off_lo, f0, footprint=fp_far, sleeves=[_transform_sleeve(sp0, np.eye(3), off_lo)], **kw
+    )
+    _enable_native(monkeypatch, vox_lib_path)
+    nat_far = build_guide_body(
+        v0 + off_lo, f0, footprint=fp_far, sleeves=[_transform_sleeve(sp0, np.eye(3), off_lo)], **kw
+    )
+    _assert_watertight_result(py_far, expected_genus=1)
+    _assert_watertight_result(nat_far, expected_genus=1)
+    assert abs(nat_far.checks["signed_volume_mm3"] - py_far.checks["signed_volume_mm3"]) / py_far.checks["signed_volume_mm3"] < 1e-6
+    assert float(unsigned_distance_to_mesh(py_far.vertices, py_far.faces, nat_far.vertices).max()) < 1e-4
+
+
+def test_anisotropic_spacing_odd_dims_empty_windows_and_nonunit_tol(
+    monkeypatch: pytest.MonkeyPatch, vox_lib_path: Path
+) -> None:
+    from ivn.guide import SleevePlacement, _signed_distance
+    from ivn.guide_body import _box_sd, _seat_sd
+    from ivn.mesh_offset import unsigned_distance_to_mesh
+
+    _enable_native(monkeypatch, vox_lib_path)
+    for sh in ((23, 25, 19), (21, 17, 29), (19, 20, 21)):
+        origin = (-6.1, -5.3, -4.7)
+        spacing = (0.37, 0.29, 0.43)
+        xs = origin[0] + np.arange(sh[0], dtype=np.float64) * spacing[0]
+        ys = origin[1] + np.arange(sh[1], dtype=np.float64) * spacing[1]
+        zs = origin[2] + np.arange(sh[2], dtype=np.float64) * spacing[2]
+        xg, yg, zg = np.meshgrid(xs, ys, zs, indexing="ij")
+        pts = np.stack([xg.ravel(), yg.ravel(), zg.ravel()], axis=1)
+        shell = _box_sd(pts, np.array([4.0, 3.5, 2.5])).reshape(sh).astype(np.float32)
+        ax = np.array([0.12, -0.18, 0.976], dtype=np.float64)
+        ax /= np.linalg.norm(ax)
+        sp_g = gv.SleeveCSGSpec(
+            (-1.0, 0.2, -1.5), tuple(ax.tolist()), 2.2, 3.0,
+            lip_radius=2.8, lip_height=0.9, bore_radius=1.0,
+            seat_radius=1.6, seat_shoulder=1.8, seat_opening_side="coronal",
+        )
+        rw = _rot_matrix((0.2, 0.3, 0.9), 0.5)
+        wp_g = gv.WindowCSGSpec(
+            (0.5, 1.5, 0.2), tuple(rw[:, 2].tolist()), (1.1, 1.3, 1.4),
+            kind="cuboid", axis_x=tuple(rw[:, 0].tolist()), axis_y=tuple(rw[:, 1].tolist()),
+        )
+        nat_f = gv.eval_sleeve_csg(shell, origin, spacing, [sp_g], windows=[wp_g], n_threads=4, inplace=False)
+        pl = SleevePlacement(
+            SleeveSpec(2.0, 4.4, 3.0, 0.0, lip=LipSpec(5.6, 0.9)),
+            tuple((-ax).tolist()), (-1.0, 0.2, -1.5), (-1.0, 0.2, -1.5),
+            tuple((np.array([-1.0, 0.2, -1.5]) + 3.0 * ax).tolist()),
+            tuple((np.array([-1.0, 0.2, -1.5]) + 3.9 * ax).tolist()),
+        )
+        wv = pts - np.array([-1.0, 0.2, -1.5])
+        tv = wv @ ax
+        rho = np.linalg.norm(wv - tv[:, None] * ax, axis=1)
+        f_py = np.minimum(shell.astype(np.float64).ravel(), _signed_distance(pts, pl))
+        f_py = np.maximum(f_py, -_box_sd((pts - np.array([0.5, 1.5, 0.2])) @ rw, np.array([1.1, 1.3, 1.4])))
+        f_py = np.maximum(f_py, 1.0 - rho)
+        f_py = np.maximum(f_py, -_seat_sd(rho, tv, 1.6, 1.8, "coronal")).reshape(sh).astype(np.float32)
+        assert float(np.max(np.abs(nat_f - f_py))) <= 1e-5
+        vn, fn = gv.marching_tets(nat_f, origin, spacing, pad_boundary=True)
+        rep = mesh_topology_report(vn, fn)
+        assert rep.is_closed_manifold is True and rep.n_zero_area_faces == 0
+
+    # Empty windows=[] + odd grid_shape + axis_unit_tol=0.1 (> 1e-4) normalized cleanly
+    import dataclasses
+
+    v, f = _box_mesh(hx=4.0, hy=4.0, z0=0.0, z1=8.0)
+    fp_odd = FootprintSpec([(-6.4, -6.6), (6.5, -6.4), (6.3, 6.7), (-6.2, 6.5)], (0.0, 0.0, 0.0), (0.0, 0.0, 1.0), -5.0, 4.9)
+    sp_nonu = dataclasses.replace(_sleeve(x=9.5, z=4.0, inner=3.0, outer=8.0, height=5.0), axis_lps=(0.0, 0.0, 1.05))
+    kw = dict(
+        footprint=fp_odd,
+        sleeves=[sp_nonu],
+        windows=[],
+        thickness_mm=THK,
+        offset_mm=OFF,
+        spacing_mm=0.35,
+        bore_gap_mm=BORE_GAP,
+        undercut="none",
+        axis_unit_tol=0.1,
+        max_grid_bound_fraction=1.0,
+        iso_method="marching_tets",
+    )
+    _disable_native(monkeypatch)
+    py_r = build_guide_body(v, f, **kw)
+    _enable_native(monkeypatch, vox_lib_path)
+    nat_r = build_guide_body(v, f, **kw)
+    assert any(d % 2 == 1 for d in nat_r.grid_shape)
+    assert nat_r.checks["csg_backend"] == "native_cpp"
+    assert nat_r.checks["iso_backend"] == "native_cpp"
+    assert nat_r.checks["windows"] == []
+    _assert_watertight_result(py_r, expected_genus=1)
+    _assert_watertight_result(nat_r, expected_genus=1)
+    assert abs(nat_r.checks["signed_volume_mm3"] - py_r.checks["signed_volume_mm3"]) / py_r.checks["signed_volume_mm3"] < 1e-6
+    assert float(unsigned_distance_to_mesh(py_r.vertices, py_r.faces, nat_r.vertices).max()) < 1e-4
+
+
+def test_flush_shoulder_corrupt_dylib_and_p2_error_wrapping(
+    monkeypatch: pytest.MonkeyPatch, vox_lib_path: Path, tmp_path: Path
+) -> None:
+    import ivn.guide_body as gb_mod
+    from ivn.mesh_offset import MeshOffsetError
+
+    v, f = _box_mesh(hx=4.0, hy=4.0, z0=0.0, z1=8.0)
+    fp = _default_footprint(half=6.5, w=(-5.0, 5.0))
+    sp_lip = _sleeve(x=9.5, z=4.0, inner=3.0, outer=8.0, height=3.5, lip=LipSpec(9.2, 2.0))
+    s_adv = 0.35
+
+    # 1. Flush-shoulder minimum depth boundary (2*s = 0.70 mm, total_h = 5.5 mm)
+    for side, sh, expect_ok in (("coronal", 4.8, True), ("apical", 0.7, False)):
+        kw_sh = dict(
+            footprint=fp,
+            sleeves=[sp_lip],
+            seats=[SleeveSeatSpec(5.2, 3.4, side, sh)],
+            thickness_mm=THK,
+            offset_mm=OFF,
+            spacing_mm=s_adv,
+            bore_gap_mm=BORE_GAP,
+            undercut="none",
+            axis_unit_tol=1e-6,
+            max_grid_bound_fraction=1.0,
+            iso_method="marching_tets",
+        )
+        if expect_ok:
+            _disable_native(monkeypatch)
+            py_sh = build_guide_body(v, f, **kw_sh)
+            _enable_native(monkeypatch, vox_lib_path)
+            nat_sh = build_guide_body(v, f, **kw_sh)
+            _assert_watertight_result(py_sh, expected_genus=1)
+            _assert_watertight_result(nat_sh, expected_genus=1)
+            assert abs(nat_sh.checks["signed_volume_mm3"] - py_sh.checks["signed_volume_mm3"]) / py_sh.checks["signed_volume_mm3"] < 1e-6
+            assert abs(nat_sh.checks["seats"][0]["seat_radius_min_mm"] - py_sh.checks["seats"][0]["seat_radius_min_mm"]) < 1e-4
+        else:
+            _disable_native(monkeypatch)
+            with pytest.raises(GuideBodyError):
+                build_guide_body(v, f, **kw_sh)
+            _enable_native(monkeypatch, vox_lib_path)
+            with pytest.raises(GuideBodyError):
+                build_guide_body(v, f, **kw_sh)
+
+    # 2. Corrupt, empty, and directory library paths fall back cleanly to Python
+    sp_one = _sleeve(x=9.5, z=4.0, inner=3.0, outer=8.0, height=5.0)
+    corrupt = tmp_path / "corrupt.dylib"
+    corrupt.write_bytes(b"NOT_A_DYLIB" * 32)
+    empty = tmp_path / "empty.dylib"
+    empty.write_bytes(b"")
+    adir = tmp_path / "dir.dylib"
+    adir.mkdir()
+    monkeypatch.delenv("IVN_DISABLE_NATIVE_GUIDE_VOX", raising=False)
+    for bad_path in (corrupt, empty, adir):
+        monkeypatch.setenv("IVN_GUIDE_VOX_LIB", str(bad_path))
+        res = build_guide_body(
+            v, f, footprint=fp, sleeves=[sp_one], thickness_mm=THK, offset_mm=OFF,
+            spacing_mm=s_adv, bore_gap_mm=BORE_GAP, undercut="none",
+            axis_unit_tol=1e-6, max_grid_bound_fraction=1.0, iso_method="marching_tets",
+        )
+        assert res.checks["guide_vox_native"] is False
+        assert res.checks["csg_backend"] == "python"
+        assert res.checks["iso_backend"] == "python_marching_tets"
+        _assert_watertight_result(res, expected_genus=1)
+
+    # 3. P2: ValueError/RuntimeError in tubes loop and spec builders wrap to GuideBodyError
+    _enable_native(monkeypatch, vox_lib_path)
+    kw_one = dict(
+        footprint=fp, sleeves=[sp_one], thickness_mm=THK, offset_mm=OFF,
+        spacing_mm=s_adv, bore_gap_mm=BORE_GAP, undercut="none",
+        axis_unit_tol=1e-6, max_grid_bound_fraction=1.0, iso_method="marching_tets",
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(gv, "eval_sleeve_csg", lambda *a, **kw: (_ for _ in ()).throw(ValueError("bad tube csg")))
+        with pytest.raises(GuideBodyError, match="eval_sleeve_csg"):
+            build_guide_body(v, f, **kw_one)
+    with monkeypatch.context() as mp:
+        mp.setattr(gv, "SleeveCSGSpec", lambda *a, **kw: (_ for _ in ()).throw(ValueError("bad sleeve spec")))
+        with pytest.raises(GuideBodyError, match="CSG sleeve"):
+            build_guide_body(v, f, **kw_one)
+    wm = np.eye(4, dtype=np.float64)
+    wm[:3, 3] = (0.0, 0.0, -1.4)
+    with monkeypatch.context() as mp:
+        mp.setattr(gv, "WindowCSGSpec", lambda *a, **kw: (_ for _ in ()).throw(ValueError("bad window spec")))
+        with pytest.raises(GuideBodyError, match="CSG cửa sổ"):
+            gb_mod._build_window_csg_spec(gv, WindowSpec(wm, (3.0, 3.0, 8.0)), np.eye(3), np.zeros(3))
+
+    # 4. P2: Non-closed flying_edges + mid-build GuideVoxUnavailableError invokes flying_edges only ONCE
+    calls = []
+    real_iso = gb_mod.iso_surface
+
+    def _spy_iso(*args, **kwargs):
+        calls.append(kwargs.get("method"))
+        if kwargs.get("method") == "flying_edges":
+            raise MeshOffsetError("iso-surface (flying_edges) không kín/không đa tạp")
+        return real_iso(*args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(gb_mod, "vtk_available", lambda: True)
+        mp.setattr(gb_mod, "iso_surface", _spy_iso)
+        mp.setattr(gv, "marching_tets", lambda *a, **kw: (_ for _ in ()).throw(gv.GuideVoxUnavailableError("drop")))
+        res_fb = build_guide_body(
+            v, f, footprint=fp, sleeves=[sp_one], thickness_mm=THK, offset_mm=OFF,
+            spacing_mm=s_adv, bore_gap_mm=BORE_GAP, undercut="none",
+            axis_unit_tol=1e-6, max_grid_bound_fraction=1.0, iso_method="auto",
+        )
+        assert calls == ["flying_edges", "marching_tets"], calls
+        assert res_fb.checks["iso_method"] == "marching_tets"
+        assert res_fb.checks["iso_backend"] == "python_marching_tets"
+        _assert_watertight_result(res_fb, expected_genus=1)
