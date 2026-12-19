@@ -8,12 +8,164 @@ báo hiệu năng. Dùng ``check_patch`` để kiểm chồng có diện tích t
 """
 from __future__ import annotations
 
-from typing import Optional, Tuple
+import logging
+import os
+from typing import Dict, Optional, Set, Tuple
 
 import numpy as np
 
 MAX_CELLS_PER_PIECE = 64
-BACKENDS = ("auto", "vtk", "numpy", "bvh")
+BACKENDS = ("auto", "cpp", "vtk", "numpy", "bvh")
+_LOG = logging.getLogger("ivn.mesh_selfint")
+_NATIVE_DISABLE_VALUES = ("0", "false", "off")
+_SELFINT_PROBE_CACHE: Dict[Tuple[Optional[str], Optional[str]], Tuple[bool, Optional[str]]] = {}
+_LOGGED_SELFINT_BACKENDS: Set[str] = set()
+_WARNED_SELFINT_DEFAULT_ERRORS: Set[Tuple[Optional[str], Optional[str]]] = set()
+
+
+def _native_cpp_disabled() -> bool:
+    return os.environ.get("IVN_USE_NATIVE_CPP", "").strip().lower() in _NATIVE_DISABLE_VALUES
+
+
+def _probe_selfint_backend(*, strict: bool = False) -> Tuple[bool, Optional[str]]:
+    """Return ``(available, explicit_lib_path)`` for the optional C++17 self-intersection kernel.
+
+    - ``IVN_USE_NATIVE_CPP`` in ``{"0", "false", "off"}`` disables native unconditionally
+      (or raises ``ValueError`` when ``strict=True`` via ``backend="cpp"``).
+    - Non-empty ``IVN_SELFINT_LIB`` is an explicit override: missing, symlink, or corrupt
+      targets always fail closed (never cached and never fall back, so cwd changes
+      or in-place file replacement/removal are caught immediately).
+    - When ``IVN_SELFINT_LIB`` is unset/empty and ``strict=False``, missing default binaries
+      fall back cleanly to Python/VTK; corrupt/symlink default binaries warn once and fall back.
+    """
+    if _native_cpp_disabled():
+        if strict:
+            raise ValueError("backend='cpp' nhưng IVN_USE_NATIVE_CPP đang tắt")
+        return False, None
+    raw_use = os.environ.get("IVN_USE_NATIVE_CPP")
+    env_path = os.environ.get("IVN_SELFINT_LIB")
+    if env_path:
+        from ivn import _selfint_native
+
+        _selfint_native.load_selfint_library(lib_path=env_path)
+        return True, env_path
+    cache_key = (raw_use, env_path)
+    if strict:
+        from ivn import _selfint_native
+
+        _selfint_native.load_selfint_library()
+        result = (True, None)
+        _SELFINT_PROBE_CACHE[cache_key] = result
+        return result
+    cached = _SELFINT_PROBE_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    from ivn import _selfint_native
+
+    try:
+        _selfint_native.load_selfint_library()
+    except (_selfint_native.SelfIntUnavailableError, OSError) as exc:
+        if "not found (searched:" not in str(exc) and cache_key not in _WARNED_SELFINT_DEFAULT_ERRORS:
+            _WARNED_SELFINT_DEFAULT_ERRORS.add(cache_key)
+            _LOG.warning("native ivn_selfint load failed at default path (%s); falling back to Python/VTK", exc)
+        result = (False, None)
+    else:
+        result = (True, None)
+    _SELFINT_PROBE_CACHE[cache_key] = result
+    return result
+
+
+def active_selfint_backend() -> str:
+    """Return the active self-intersection backend for ``backend='auto'`` (``'cpp_selfint'``, ``'vtk'``, or ``'numpy'``)."""
+    avail, _ = _probe_selfint_backend(strict=False)
+    if avail:
+        return "cpp_selfint"
+    return "vtk" if vtk_available() else "numpy"
+
+
+def _log_selfint_backend(backend: str) -> None:
+    if backend not in _LOGGED_SELFINT_BACKENDS:
+        _LOGGED_SELFINT_BACKENDS.add(backend)
+        _LOG.debug("self-intersection backend: %s", backend)
+
+
+def _run_native_selfint(
+    v: np.ndarray,
+    f: np.ndarray,
+    eps: float,
+    check_patch: bool,
+    return_pairs: bool,
+    lib_path: Optional[str],
+    *,
+    query: Optional[np.ndarray] = None,
+    strict: bool,
+):
+    from ivn import _selfint_native
+
+    def _invoke(max_w: int):
+        if query is not None:
+            q_arg = (
+                np.empty((0,), dtype=np.int32)
+                if query.size == 0
+                else query
+            )
+            return _selfint_native.detect_self_intersections_subset(
+                v,
+                f,
+                q_arg,
+                eps=eps,
+                check_patch=bool(check_patch),
+                max_witnesses=max_w,
+                n_threads=0,
+                lib_path=lib_path,
+            )
+        return _selfint_native.detect_self_intersections(
+            v,
+            f,
+            eps=eps,
+            check_patch=bool(check_patch),
+            max_witnesses=max_w,
+            n_threads=0,
+            lib_path=lib_path,
+        )
+
+    fn_label = "ivn_selfint_detect_subset" if query is not None else "ivn_selfint_detect"
+    if query is not None and not _selfint_native.selfint_subset_available(lib_path=lib_path):
+        if strict or lib_path is not None:
+            raise _selfint_native.SelfIntUnavailableError(
+                "Loaded library does not export 'ivn_selfint_detect_subset'"
+            )
+        warn_key = (os.environ.get("IVN_USE_NATIVE_CPP"), "subset_missing")
+        if warn_key not in _WARNED_SELFINT_DEFAULT_ERRORS:
+            _WARNED_SELFINT_DEFAULT_ERRORS.add(warn_key)
+            _LOG.warning(
+                "native ivn_selfint lacks ivn_selfint_detect_subset; falling back to Python/VTK for subset query"
+            )
+        return None
+
+    if not return_pairs:
+        res = _invoke(0)
+        return int(res.n_hits), int(res.n_coplanar)
+
+    cap = _selfint_native._MAX_WITNESSES_CAP
+    init_w = min(256, cap)
+    res = _invoke(init_w)
+    if res.n_hits > res.witness_pairs.shape[0]:
+        if res.n_hits <= cap:
+            res = _invoke(int(res.n_hits))
+            if res.witness_pairs.shape[0] != res.n_hits:
+                raise RuntimeError(
+                    f"{fn_label} returned truncated witnesses after retry: "
+                    f"{res.witness_pairs.shape[0]} != {res.n_hits}"
+                )
+        elif strict:
+            raise ValueError(
+                f"backend='cpp': {res.n_hits} cặp tự cắt vượt giới hạn witness {cap}"
+            )
+        else:
+            return None
+    pairs_out = np.ascontiguousarray(res.witness_pairs, dtype=np.int64)
+    return int(res.n_hits), int(res.n_coplanar), pairs_out
 
 
 def vtk_available() -> bool:
@@ -25,11 +177,14 @@ def vtk_available() -> bool:
 
 
 def resolve_backend(backend: str = "auto") -> str:
-    """Backend thực dùng cho broadphase, gồm VTK, lưới băm NumPy hoặc BVH."""
+    """Backend thực dùng cho broadphase Python/VTK (``'auto'`` trả ``'vtk' | 'numpy'``; xem ``active_selfint_backend()`` cho C++17 native)."""
     if backend not in BACKENDS:
         raise ValueError("backend: một trong %s" % (BACKENDS,))
     if backend in ("numpy", "bvh"):
         return backend
+    if backend == "cpp":
+        _probe_selfint_backend(strict=True)
+        return "cpp"
     if vtk_available():
         return "vtk"
     if backend == "vtk":
@@ -276,6 +431,18 @@ def _pieces(tri: np.ndarray, owner: np.ndarray, h: float):
         owner = np.concatenate([owner[~big], np.tile(owner[big], 2)])
 
 
+def _unique_sorted_int64(arr: np.ndarray) -> np.ndarray:
+    """Sorted unique values of a 1D int64 array (bit-exact vs ``np.unique``, faster on NumPy 2.x)."""
+    if arr.size <= 1:
+        return np.ascontiguousarray(arr, dtype=np.int64)
+    s = np.sort(arr, kind="quicksort")
+    keep = np.empty(s.size, dtype=bool)
+    keep[0] = True
+    np.not_equal(s[1:], s[:-1], out=keep[1:])
+    out = s[keep]
+    return out if out.dtype == np.int64 else out.astype(np.int64, copy=False)
+
+
 def _candidate_pairs(tri: np.ndarray, query: Optional[np.ndarray], pad: float = 0.) -> np.ndarray:
     n = tri.shape[0]
     ext = (tri.max(axis=1) - tri.min(axis=1)).max(axis=1)
@@ -312,7 +479,7 @@ def _candidate_pairs(tri: np.ndarray, query: Optional[np.ndarray], pad: float = 
     if query is not None:   # chỉ giữ ô có ít nhất một mảnh của mặt truy vấn
         qm = np.zeros(n, dtype=bool)
         qm[query] = True
-        keep_cells = np.unique(key[qm[own]])
+        keep_cells = _unique_sorted_int64(key[qm[own]])
         sel = np.isin(key, keep_cells)
         key, own = key[sel], own[sel]
     order = np.lexsort((own, key))
@@ -344,7 +511,7 @@ def _candidate_pairs(tri: np.ndarray, query: Optional[np.ndarray], pad: float = 
     if not pairs:
         return np.zeros((0, 2), dtype=np.int64)
     p = np.concatenate(pairs)
-    p = np.unique(p[:, 0] * n + p[:, 1])
+    p = _unique_sorted_int64(p[:, 0] * n + p[:, 1])
     return np.stack([p // n, p % n], axis=1)
 
 
@@ -580,6 +747,18 @@ def _limbs_sign(limbs: list) -> np.ndarray:
         carry = tot >> _I64_16
         low_nz |= rem != 0
     return np.where(carry < 0, -1, np.where((carry > 0) | low_nz, 1, 0)).astype(np.int8)
+
+
+def _limbs_abs(limbs: list) -> Tuple[list, np.ndarray]:
+    """Exact magnitude limbs (signed-digit, value ``>= 0``) and sign ``{-1, 0, +1}`` (requires ``|limb| < 2**63``)."""
+    sgn = _limbs_sign(limbs)
+    neg = sgn < 0
+    return [np.where(neg, -limb, limb) for limb in limbs], sgn
+
+
+def _limbs_cmp_abs(abs_a: list, abs_b: list) -> np.ndarray:
+    """Exact sign of ``|A| - |B|`` for signed-digit base-2^16 limb lists representing ``|A|, |B| >= 0`` (``|limb| < 2**35``)."""
+    return _limbs_sign([la - lb for la, lb in zip(abs_a, abs_b)])
 
 
 def _two_sum(a: np.ndarray, b: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
@@ -995,10 +1174,12 @@ def _tri_tri(t1: np.ndarray, t2: np.ndarray, eps: float = 0.0) -> Tuple[np.ndarr
         u2, v2 = b1 - b0, b2 - b0
         n1 = np.cross(u1, v1)
         n2 = np.cross(u2, v2)
-        um1, vm1 = np.abs(u1).max(axis=1), np.abs(v1).max(axis=1)
-        um2, vm2 = np.abs(u2).max(axis=1), np.abs(v2).max(axis=1)
-        n1_max = np.abs(n1).max(axis=1)
-        n2_max = np.abs(n2).max(axis=1)
+        um1 = np.maximum(np.maximum(np.abs(u1[:, 0]), np.abs(u1[:, 1])), np.abs(u1[:, 2]))
+        vm1 = np.maximum(np.maximum(np.abs(v1[:, 0]), np.abs(v1[:, 1])), np.abs(v1[:, 2]))
+        um2 = np.maximum(np.maximum(np.abs(u2[:, 0]), np.abs(u2[:, 1])), np.abs(u2[:, 2]))
+        vm2 = np.maximum(np.maximum(np.abs(v2[:, 0]), np.abs(v2[:, 1])), np.abs(v2[:, 2]))
+        n1_max = np.maximum(np.maximum(np.abs(n1[:, 0]), np.abs(n1[:, 1])), np.abs(n1[:, 2]))
+        n2_max = np.maximum(np.maximum(np.abs(n2[:, 0]), np.abs(n2[:, 1])), np.abs(n2[:, 2]))
         n1_bnd = 16.0 * eps64 * um1 * vm1 + 16.0 * tiny64
         n2_bnd = 16.0 * eps64 * um2 * vm2 + 16.0 * tiny64
         degen_certain = (um1 == 0.0) | (vm1 == 0.0) | (um2 == 0.0) | (vm2 == 0.0)
@@ -1010,10 +1191,23 @@ def _tri_tri(t1: np.ndarray, t2: np.ndarray, eps: float = 0.0) -> Tuple[np.ndarr
         w1 = t1 - b0[:, None, :]
         o2 = np.einsum("mj,mkj->mk", n1, w2)
         o1 = np.einsum("mj,mkj->mk", n2, w1)
-        eq2 = (t2[:, :, None, :] == t1[:, None, :, :]).all(axis=3).any(axis=2)
-        eq1 = (t1[:, :, None, :] == t2[:, None, :, :]).all(axis=3).any(axis=2)
-        wm2 = np.abs(w2).max(axis=2)
-        wm1 = np.abs(w1).max(axis=2)
+        eq2 = np.empty((m, 3), dtype=bool)
+        eq1 = np.empty((m, 3), dtype=bool)
+        for _k in range(3):
+            _bk = t2[:, _k]
+            eq2[:, _k] = (
+                ((_bk[:, 0] == a0[:, 0]) & (_bk[:, 1] == a0[:, 1]) & (_bk[:, 2] == a0[:, 2]))
+                | ((_bk[:, 0] == a1[:, 0]) & (_bk[:, 1] == a1[:, 1]) & (_bk[:, 2] == a1[:, 2]))
+                | ((_bk[:, 0] == a2[:, 0]) & (_bk[:, 1] == a2[:, 1]) & (_bk[:, 2] == a2[:, 2]))
+            )
+            _ak = t1[:, _k]
+            eq1[:, _k] = (
+                ((_ak[:, 0] == b0[:, 0]) & (_ak[:, 1] == b0[:, 1]) & (_ak[:, 2] == b0[:, 2]))
+                | ((_ak[:, 0] == b1[:, 0]) & (_ak[:, 1] == b1[:, 1]) & (_ak[:, 2] == b1[:, 2]))
+                | ((_ak[:, 0] == b2[:, 0]) & (_ak[:, 1] == b2[:, 1]) & (_ak[:, 2] == b2[:, 2]))
+            )
+        wm2 = np.maximum(np.maximum(np.abs(w2[:, :, 0]), np.abs(w2[:, :, 1])), np.abs(w2[:, :, 2]))
+        wm1 = np.maximum(np.maximum(np.abs(w1[:, :, 0]), np.abs(w1[:, :, 1])), np.abs(w1[:, :, 2]))
         ob2 = 64.0 * eps64 * (um1 * vm1)[:, None] * wm2 + 16.0 * tiny64 * np.maximum(wm2, 1.0)
         ob1 = 64.0 * eps64 * (um2 * vm2)[:, None] * wm1 + 16.0 * tiny64 * np.maximum(wm1, 1.0)
         o2 = np.where(eq2, 0.0, o2)
@@ -1302,30 +1496,43 @@ def _coplanar_overlap(
             e01 = tri[:, 1] - tri[:, 0]
             e02 = tri[:, 2] - tri[:, 0]
             area2 = e01[:, 0] * e02[:, 1] - e01[:, 1] * e02[:, 0]
-            area_bnd = 16.0 * eps64 * np.abs(e01).max(axis=1) * np.abs(e02).max(axis=1) + 16.0 * tiny64
+            e01m = np.maximum(np.abs(e01[:, 0]), np.abs(e01[:, 1]))
+            e02m = np.maximum(np.abs(e02[:, 0]), np.abs(e02[:, 1]))
+            area_bnd = 16.0 * eps64 * e01m * e02m + 16.0 * tiny64
             tri_unc = (np.abs(area2) <= area_bnd) | ~np.isfinite(area2) | ~np.isfinite(area_bnd)
             unc |= tri_unc
             sgn = np.where(tri_unc, 0.0, np.where(area2 > area_bnd, 1.0, np.where(area2 < -area_bnd, -1.0, 0.0)))
             valid = (~proj_unc) & (~tri_unc) & (sgn != 0.0)
             for i in range(3):
-                start = tri[:, i]
-                end = tri[:, (i + 1) % 3]
+                act = np.flatnonzero(valid & (~def_sep))
+                if not act.size:
+                    break
+                tri_a = tri[act]
+                other_a = other[act]
+                start = tri_a[:, i]
+                end = tri_a[:, (i + 1) % 3]
                 edge = end - start
-                delta = other - start[:, None, :]
-                on_end = (other == start[:, None, :]).all(axis=2) | (other == end[:, None, :]).all(axis=2)
+                delta = other_a - start[:, None, :]
+                on_end = (
+                    ((other_a[:, :, 0] == start[:, None, 0]) & (other_a[:, :, 1] == start[:, None, 1]))
+                    | ((other_a[:, :, 0] == end[:, None, 0]) & (other_a[:, :, 1] == end[:, None, 1]))
+                )
                 side = edge[:, None, 0] * delta[:, :, 1] - edge[:, None, 1] * delta[:, :, 0]
                 side = np.where(on_end, 0.0, side)
-                em = np.abs(edge).max(axis=1)[:, None]
-                dm = np.abs(delta).max(axis=2)
+                em = np.maximum(np.abs(edge[:, 0]), np.abs(edge[:, 1]))[:, None]
+                dm = np.maximum(np.abs(delta[:, :, 0]), np.abs(delta[:, :, 1]))
                 tol = 16.0 * eps64 * em * dm + 16.0 * tiny64
-                val = side * sgn[:, None]
+                val = side * sgn[act, None]
                 finite_v = np.isfinite(val) & np.isfinite(tol)
                 def_in = (~on_end) & finite_v & (val > tol)
                 def_out = on_end | (finite_v & (val < -tol))
-                edge_sep = valid & def_out.all(axis=1)
-                edge_not_sep = valid & def_in.any(axis=1)
-                def_sep |= edge_sep
-                unc |= (~edge_sep) & (~edge_not_sep)
+                edge_sep = def_out.all(axis=1)
+                edge_not_sep = def_in.any(axis=1)
+                if edge_sep.any():
+                    def_sep[act[edge_sep]] = True
+                amb = (~edge_sep) & (~edge_not_sep)
+                if amb.any():
+                    unc[act[amb]] = True
         overlap = ~def_sep
         need_exact = unc & (~def_sep)
 
@@ -1379,6 +1586,56 @@ def _coplanar_overlap(
                             idx_c_parts.append(idx_b)
                             a2_parts.append(np.take_along_axis(a[idx_b], axes_b, axis=2))
                             b2_parts.append(np.take_along_axis(b[idx_b], axes_b, axis=2))
+                        rem_b = ~cert_b
+                        if rem_b.any():
+                            # Tier C: exact first-index argmax(|n(a)|) in 7-limb int64 so 45-degree
+                            # voxel-normal ties (e.g. |n_y| == |n_z|) avoid exact Fraction fallback.
+                            idx_rem = idx_nc[rem_b]
+                            uh_r, ul_r = _two_diff(a[idx_rem, 1], a[idx_rem, 0])
+                            vh_r, vl_r = _two_diff(a[idx_rem, 2], a[idx_rem, 0])
+                            u_ir, zu_r, oku_r = _vec_to_exact_i64(uh_r, ul_r)
+                            v_ir, zv_r, okv_r = _vec_to_exact_i64(vh_r, vl_r)
+                            ok_cr = oku_r & okv_r
+                            if ok_cr.any():
+                                sc_r = idx_rem[ok_cr]
+                                zero_uv = zu_r[ok_cr] | zv_r[ok_cr]
+                                if zero_uv.any():
+                                    z_rows = sc_r[zero_uv]
+                                    overlap[z_rows] = False
+                                    need_exact[z_rows] = False
+                                nz_uv = ~zero_uv
+                                if nz_uv.any():
+                                    sc_nz = sc_r[nz_uv]
+                                    U_r = u_ir[ok_cr][nz_uv]
+                                    V_r = v_ir[ok_cr][nz_uv]
+                                    abs_nx, sx_r = _limbs_abs(
+                                        _minor2_limbs(U_r[:, 1], V_r[:, 2], U_r[:, 2], V_r[:, 1])
+                                    )
+                                    abs_ny, sy_r = _limbs_abs(
+                                        _minor2_limbs(U_r[:, 2], V_r[:, 0], U_r[:, 0], V_r[:, 2])
+                                    )
+                                    abs_nz, sz_r = _limbs_abs(
+                                        _minor2_limbs(U_r[:, 0], V_r[:, 1], U_r[:, 1], V_r[:, 0])
+                                    )
+                                    n_zero = (sx_r == 0) & (sy_r == 0) & (sz_r == 0)
+                                    if n_zero.any():
+                                        nz_rows = sc_nz[n_zero]
+                                        overlap[nz_rows] = False
+                                        need_exact[nz_rows] = False
+                                    n_nz = ~n_zero
+                                    if n_nz.any():
+                                        sc_ok = sc_nz[n_nz]
+                                        gt10_c = _limbs_cmp_abs(abs_ny, abs_nx) > 0
+                                        dr_c = np.where(gt10_c, 1, 0)
+                                        best_c = [
+                                            np.where(gt10_c, abs_ny[k_l], abs_nx[k_l]) for k_l in range(7)
+                                        ]
+                                        gt2b_c = _limbs_cmp_abs(abs_nz, best_c) > 0
+                                        dr_c = np.where(gt2b_c, 2, dr_c)[n_nz]
+                                        axes_c = (dr_c[:, None, None] + np.array([1, 2])) % 3
+                                        idx_c_parts.append(sc_ok)
+                                        a2_parts.append(np.take_along_axis(a[sc_ok], axes_c, axis=2))
+                                        b2_parts.append(np.take_along_axis(b[sc_ok], axes_c, axis=2))
             if idx_c_parts:
                 if len(idx_c_parts) == 1:
                     idx_c = idx_c_parts[0]
@@ -1720,9 +1977,11 @@ def self_intersections(v: np.ndarray, f: np.ndarray, *, query: Optional[np.ndarr
                        check_patch: bool = False):
     """Số cặp tam giác không kề nhau cắt nhau (``query`` = chỉ số mặt; chỉ xét cặp có ít nhất 1 mặt trong đó).
 
-    Trả ``(n_hits, n_coplanar_overlaps_candidate)`` hoặc thêm mảng cặp khi ``return_pairs``. ``backend``: ``"auto"`` (VTK C++
+    Trả ``(n_hits, n_coplanar_overlaps_candidate)`` hoặc thêm mảng cặp khi ``return_pairs``. ``backend``: ``"auto"`` (ưu tiên
+    C++17 native ``ivn_selfint`` khi sẵn có và ``IVN_USE_NATIVE_CPP`` không bị tắt, gồm cả truy vấn ``query`` subset khi
+    thư viện xuất ``ivn_selfint_detect_subset``; nếu không thì VTK C++
     nếu có VÀ ``query`` chỉ là phần nhỏ (<= 25 %) của lưới; quét toàn lưới dùng lưới băm NumPy vì nhanh hơn - đo A11-18),
-    ``"vtk"``, ``"numpy"``, ``"bvh"``. Với ``check_patch=True``, kiểm cả cặp chung đỉnh và tính cả
+    ``"cpp"``, ``"vtk"``, ``"numpy"``, ``"bvh"``. Với ``check_patch=True``, kiểm cả cặp chung đỉnh và tính cả
     chồng đồng phẳng có diện tích dương. Cạnh chung đơn thuần không phải tự giao."""
     # _tri_tri masks zero normals, including faces collapsed by STL float32
     # rounding. Keep the original face IDs for query and return_pairs.
@@ -1736,9 +1995,30 @@ def self_intersections(v: np.ndarray, f: np.ndarray, *, query: Optional[np.ndarr
         if q.ndim != 1 or (q.size and (q.dtype.kind not in "iu" or q.min() < 0 or q.max() >= len(f))):
             raise ValueError("query phải là dãy chỉ số mặt hợp lệ")
         q = q.astype(np.int64, copy=False)
-    use_vtk = resolve_backend(backend) == "vtk"
+    resolved = resolve_backend(backend)
+    native_avail = False
+    native_lib_path: Optional[str] = None
+    if backend == "cpp":
+        native_avail, native_lib_path = _probe_selfint_backend(strict=True)
+    elif backend == "auto":
+        native_avail, native_lib_path = _probe_selfint_backend(strict=False)
     if not len(f):
         return (0, 0, np.empty((0, 2), dtype=np.int64)) if return_pairs else (0, 0)
+    if native_avail and backend in ("cpp", "auto"):
+        native_res = _run_native_selfint(
+            v,
+            f,
+            float(eps),
+            bool(check_patch),
+            bool(return_pairs),
+            native_lib_path,
+            query=q,
+            strict=(backend == "cpp"),
+        )
+        if native_res is not None:
+            _log_selfint_backend("cpp_selfint_subset" if q is not None else "cpp_selfint")
+            return native_res
+    use_vtk = resolved == "vtk"
     if backend == "auto" and use_vtk and (q is None or len(q) > 0.25 * len(f)):
         use_vtk = False        # đo thật (A11-18): vòng Python theo từng mặt chỉ có lợi khi truy vấn là phần nhỏ của lưới
     if backend == "auto" and use_vtk and q is not None and len(q) > 0:
@@ -1751,10 +2031,13 @@ def self_intersections(v: np.ndarray, f: np.ndarray, *, query: Optional[np.ndarr
         if med > 0.0 and float(np.quantile(qe, 0.99)) > 8.0 * med:
             use_vtk = False
     if backend == "bvh":
+        _log_selfint_backend("bvh")
         pairs = _BoundsTree(tri)._pairs(q, eps)
     elif use_vtk:
+        _log_selfint_backend("vtk")
         pairs = _candidate_pairs_vtk(v, f, q, eps)
     else:
+        _log_selfint_backend("numpy")
         pairs = _candidate_pairs(tri, q, eps)
     if len(pairs) and not check_patch:
         fa, fb = f[pairs[:, 0]], f[pairs[:, 1]]

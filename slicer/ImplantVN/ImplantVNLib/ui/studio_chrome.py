@@ -38,11 +38,28 @@ def _sanitize_status(text: str) -> str:
     return _sanitize_ui_status_text(text)
 
 # Allowlisted demo/phantom case keys -> safe non-PHI display labels.
+# Note: ``real_lower`` / ``real_upper`` status strings remain pinned for legacy
+# V2-55 top-bar/window-title assertions; use ``_CLINICIAN_CASE_LABELS`` /
+# ``format_case_clinician_label`` for clean Vietnamese clinician labels.
 _KNOWN_CASE_LABELS: Dict[str, str] = {
     "real_lower": "real_lower · Hàm dưới",
     "real_upper": "real_upper · Hàm trên",
-    "r46": "R46 · Phantom",
-    "r16": "R16 · Phantom",
+    "r46": "Ca mô phỏng R46",
+    "r16": "Ca mô phỏng R16",
+}
+
+_CLINICIAN_CASE_LABELS: Dict[str, str] = {
+    "real_lower": "Ca mẫu hàm dưới",
+    "real_upper": "Ca mẫu hàm trên",
+    "r46": "Ca mô phỏng R46",
+    "r16": "Ca mô phỏng R16",
+}
+
+_CASE_LABELS_VI: Dict[str, str] = {
+    "real_lower": "Hàm dưới (Ca mẫu)",
+    "real_upper": "Hàm trên (Ca mẫu)",
+    "r46": "Ca mô phỏng R46",
+    "r16": "Ca mô phỏng R16",
 }
 
 _PATHWAY_LABELS: Dict[str, str] = {
@@ -121,21 +138,21 @@ STUDIO_SHORTCUTS: Tuple[StudioShortcutSpec, ...] = (
         action_id="layout_fourup",
         label_vi="Bố cục 4-ô MPR+3D",
         category="layout",
-        tooltip_vi="Chuyển nhanh sang bố cục 4 khung 3D + 3 lát cắt MPR (FourUp).",
+        tooltip_vi="Chuyển nhanh sang bố cục 4 khung 3D và 3 lát cắt MPR.",
     ),
     StudioShortcutSpec(
         key_seq="Ctrl+2",
         action_id="layout_oneup3d",
         label_vi="Bố cục 3D lớn",
         category="layout",
-        tooltip_vi="Phóng lớn khung 3D toàn màn hình (OneUp3D).",
+        tooltip_vi="Phóng lớn khung 3D toàn màn hình.",
     ),
     StudioShortcutSpec(
         key_seq="Ctrl+3",
         action_id="layout_conventional",
         label_vi="Bố cục 3D + MPR ngang",
         category="layout",
-        tooltip_vi="Chuyển sang bố cục 3D trên và 3 lát MPR ngang phía dưới (Conventional).",
+        tooltip_vi="Chuyển sang bố cục 3D phía trên và 3 lát MPR ngang phía dưới.",
     ),
     StudioShortcutSpec(
         key_seq="Ctrl+Z",
@@ -156,26 +173,38 @@ STUDIO_SHORTCUTS: Tuple[StudioShortcutSpec, ...] = (
         action_id="save_session",
         label_vi="Lưu phiên (.ivnsess.json)",
         category="session",
-        tooltip_vi="Lưu trạng thái phiên ca (.ivnsess.json) qua cổng an toàn hiện có.",
+        tooltip_vi="Lưu phiên ca (.ivnsess.json) qua cổng hiện có.",
     ),
     StudioShortcutSpec(
         key_seq="Ctrl+D",
         action_id="open_drill",
         label_vi="Mở nhanh Bảng khoan",
         category="clinical",
-        tooltip_vi="Mở bảng trình tự mũi khoan & cữ 3D (Bước 7) qua cổng StudioChrome.",
+        tooltip_vi="Mở bảng trình tự mũi khoan & cữ 3D (Bước 7) qua thanh công cụ.",
     ),
     StudioShortcutSpec(
         key_seq="Ctrl+P",
         action_id="export_pdf",
         label_vi="Xuất báo cáo PDF",
         category="clinical",
-        tooltip_vi="Xuất báo cáo PDF qua cổng CS-2 fail-closed (StudioChrome.export_pdf).",
+        tooltip_vi="Xuất báo cáo PDF qua cổng kiểm định CS-2.",
     ),
 )
 
-_SHORTCUTS_BY_KEY: Dict[str, StudioShortcutSpec] = {s.key_seq: s for s in STUDIO_SHORTCUTS}
-_SHORTCUTS_BY_ACTION: Dict[str, StudioShortcutSpec] = {s.action_id: s for s in STUDIO_SHORTCUTS}
+STUDIO_SESSION_SHORTCUTS: Tuple[StudioShortcutSpec, ...] = (
+    StudioShortcutSpec(
+        key_seq="Ctrl+O",
+        action_id="open_session",
+        label_vi="Mở phiên (.ivnsess.json)",
+        category="session",
+        tooltip_vi="Mở phiên ca đã lưu (.ivnsess.json) qua cổng an toàn hiện có.",
+    ),
+)
+
+ALL_STUDIO_SHORTCUTS: Tuple[StudioShortcutSpec, ...] = STUDIO_SHORTCUTS + STUDIO_SESSION_SHORTCUTS
+
+_SHORTCUTS_BY_KEY: Dict[str, StudioShortcutSpec] = {s.key_seq: s for s in ALL_STUDIO_SHORTCUTS}
+_SHORTCUTS_BY_ACTION: Dict[str, StudioShortcutSpec] = {s.action_id: s for s in ALL_STUDIO_SHORTCUTS}
 _LAYOUT_SHORTCUT_BY_PRESET: Dict[str, str] = {
     "FourUp": "Ctrl+1",
     "OneUp3D": "Ctrl+2",
@@ -263,6 +292,8 @@ def format_shortcut_hud_hint(shortcuts: Sequence[StudioShortcutSpec] = STUDIO_SH
         parts.append("Ctrl+Z/Y Hoàn tác")
     if "Ctrl+S" in keys:
         parts.append("Ctrl+S Lưu phiên")
+    if "Ctrl+O" in keys:
+        parts.append("Ctrl+O Mở phiên")
     if "Ctrl+D" in keys:
         parts.append("Ctrl+D Bảng khoan")
     if "Ctrl+P" in keys:
@@ -306,6 +337,7 @@ class ChromeState:
     pdf_block_reason: str = ""
     hud_status: str = ""
     shortcut_hint: str = ""
+    case_display_label: str = ""
 
 
 def is_slicer_module_installed(slicer_module: Any, module_key: str) -> Optional[bool]:
@@ -532,7 +564,7 @@ def compute_pdf_action_state(
         return PdfActionState(
             enabled=True,
             label_vi="Xuất PDF nháp",
-            tooltip_vi="Xuất báo cáo PDF nháp (Trải nghiệm · ESTIMATED) qua cổng MainShell.",
+            tooltip_vi="Xuất báo cáo PDF nháp (Trải nghiệm · ESTIMATED) qua cổng xuất an toàn.",
         )
 
     # CS-2 mandatory approval path: clinic case (demo or audit), audit mode, or phantom.
@@ -689,8 +721,18 @@ def format_case_status(session: Any) -> str:
     if bundle is None:
         return "Chưa mở ca"
 
+    from ..logic.real_sample import CLINIC_DATA_KIND
+
     is_clinic_fn = getattr(session, "is_clinic_case", None)
-    is_clinic = bool(is_clinic_fn()) if callable(is_clinic_fn) else bool(getattr(bundle, "is_clinic", False))
+    raw_data_kind = getattr(bundle, "data_kind", None)
+    is_clinic_data_kind = (
+        isinstance(raw_data_kind, str) and str.__str__(raw_data_kind) == CLINIC_DATA_KIND
+    )
+    is_clinic = (
+        is_clinic_data_kind
+        or (bool(is_clinic_fn()) if callable(is_clinic_fn) else False)
+        or bool(getattr(bundle, "is_clinic", False))
+    )
     if is_clinic:
         jaw = _PATHWAY_LABELS.get(str(getattr(bundle, "pathway", "")))
         return f"Ca phòng khám · {jaw}" if jaw else "Ca phòng khám"
@@ -701,9 +743,47 @@ def format_case_status(session: Any) -> str:
     return "Ca phòng khám"
 
 
+def format_case_clinician_label(session: Any) -> str:
+    """Return a strictly PHI-safe Vietnamese clinician label for the active case.
+
+    Maps allowlisted sample/simulated keys to clean Vietnamese labels with zero
+    raw internal keys (``real_lower`` / ``real_upper``) or English tokens. Never
+    echoes arbitrary ``case_id``, folder names, DICOM tags, or unknown keys.
+    """
+    if session is None:
+        return "Chưa mở ca"
+    bundle = getattr(session, "demo_bundle", None)
+    if bundle is None:
+        return "Chưa mở ca"
+
+    from ..logic.real_sample import CLINIC_DATA_KIND
+
+    is_clinic_fn = getattr(session, "is_clinic_case", None)
+    raw_data_kind = getattr(bundle, "data_kind", None)
+    is_clinic_data_kind = (
+        isinstance(raw_data_kind, str) and str.__str__(raw_data_kind) == CLINIC_DATA_KIND
+    )
+    is_clinic = (
+        is_clinic_data_kind
+        or (bool(is_clinic_fn()) if callable(is_clinic_fn) else False)
+        or bool(getattr(bundle, "is_clinic", False))
+    )
+    if is_clinic:
+        raw_pathway = getattr(bundle, "pathway", "")
+        jaw = _PATHWAY_LABELS.get(str.__str__(raw_pathway) if isinstance(raw_pathway, str) else "")
+        return f"Ca phòng khám · {jaw}" if jaw else "Ca phòng khám"
+
+    case_key = getattr(bundle, "case_key", None)
+    if isinstance(case_key, str):
+        safe_key = str.__str__(case_key)
+        if safe_key in _CLINICIAN_CASE_LABELS:
+            return _CLINICIAN_CASE_LABELS[safe_key]
+    return "Ca phòng khám"
+
+
 def format_mode_button_text(advanced: bool) -> str:
-    """Return the toggle label between 4-step Basic and 9-step Full modes."""
-    return "Chế độ: Đầy đủ (9 bước)" if advanced else "Chế độ: Cơ bản (4 bước)"
+    """Return the toggle label between 4-step Basic and 9-step Full UI layouts."""
+    return "Giao diện: Đầy đủ (9 bước)" if advanced else "Giao diện: Cơ bản (4 bước)"
 
 
 def should_show_welcome(session: Any) -> bool:
@@ -798,15 +878,16 @@ def compute_chrome_state(
     else:
         drill_tooltip = "Mở nhanh trình tự mũi khoan & cữ 3D (Bước 7 · Ctrl+D)."
     app_key = "ortho" if str(active_app).strip().lower() == "ortho" else "implant"
+    case_display_label = format_case_clinician_label(session)
     hud_status = format_hud_status(session, layout_key=preset.key, pdf_state=pdf_state)
     shortcut_hint = format_shortcut_hud_hint()
     return ChromeState(
-        window_title=brand.window_title_for(case_status),
+        window_title=brand.window_title_for(case_display_label),
         topbar_title=brand.topbar_title,
         case_status=case_status,
         mode_label=format_mode_button_text(advanced),
         research_badge=brand.research_badge_vi,
-        footer_left=f"{brand.footer_title} (Engine: {brand.internal_engine})",
+        footer_left=f"{brand.footer_title} (Nền tảng: {brand.internal_engine})",
         footer_right=f"Bố cục: {preset.label_vi} · Chỉ dùng nghiên cứu (ESTIMATED)",
         active_layout=preset.key,
         show_welcome=show_welcome,
@@ -821,6 +902,7 @@ def compute_chrome_state(
         pdf_block_reason=pdf_state.block_reason_vi,
         hud_status=hud_status,
         shortcut_hint=shortcut_hint,
+        case_display_label=case_display_label,
     )
 
 
@@ -945,6 +1027,21 @@ QPushButton#dibixPdfBtn:disabled {{
     background-color: #131c2e;
     color: #64748b;
     border: 1px solid #1e293b;
+}}
+QPushButton#dibixPdfBtn[draftOnly="true"] {{
+    color: #fde68a;
+    background-color: #292117;
+    border: 1px solid #d97706;
+    font-weight: 600;
+}}
+QPushButton#dibixPdfBtn[draftOnly="true"]:hover {{
+    background-color: #3f2f1c;
+    border-color: #f59e0b;
+    color: #fef3c7;
+}}
+QFrame#DibixCaseQcDashboard {{
+    background-color: {p['bg_elevated']};
+    border-bottom: 1px solid {p['border']};
 }}
 QFrame#DibixOrthoCard {{
     background-color: {p['bg_elevated']};
@@ -1126,6 +1223,8 @@ class StudioTopBar:
         on_select_app: Optional[Callable[[str], None]] = None,
         on_open_drill: Optional[Callable[[], None]] = None,
         on_export_pdf: Optional[Callable[[], None]] = None,
+        on_open_session: Optional[Callable[[], None]] = None,
+        on_toggle_qc: Optional[Callable[[bool], None]] = None,
         qt_module: Any = None,
     ) -> None:
         q = _require_qt(qt_module)
@@ -1137,6 +1236,8 @@ class StudioTopBar:
         self._on_select_app = on_select_app
         self._on_open_drill = on_open_drill
         self._on_export_pdf = on_export_pdf
+        self._on_open_session = on_open_session
+        self._on_toggle_qc = on_toggle_qc
         self._syncing = False
 
         self.widget = q.QFrame()
@@ -1166,6 +1267,9 @@ class StudioTopBar:
 
         self.case_status_label = q.QLabel("Chưa mở ca")
         self.case_status_label.setObjectName("dibixCaseStatus")
+        self.case_status_label.setToolTip(
+            "Chưa mở ca: chọn ca mẫu hoặc mở thư mục ca phòng khám DICOM + IOS."
+        )
         row.addWidget(self.case_status_label)
 
         row.addStretch(1)
@@ -1190,6 +1294,19 @@ class StudioTopBar:
         self.drill_btn.clicked.connect(lambda _checked=False: self._handle_open_drill())
         row.addWidget(self.drill_btn)
 
+        self.qc_btn = q.QPushButton("Bảng QC")
+        self.qc_btn.setObjectName("dibixActionBtn")
+        self.qc_btn.setCheckable(True)
+        self.qc_btn.setToolTip("Mở / ẩn Bảng kiểm tra QC 7 phân hệ (chỉ đọc, không tự duyệt).")
+        self.qc_btn.toggled.connect(self._handle_qc_toggled)
+        row.addWidget(self.qc_btn)
+
+        self.open_session_btn = q.QPushButton("Mở phiên")
+        self.open_session_btn.setObjectName("dibixActionBtn")
+        self.open_session_btn.setToolTip("Mở phiên ca đã lưu (.ivnsess.json · Ctrl+O).")
+        self.open_session_btn.clicked.connect(lambda _checked=False: self._handle_open_session())
+        row.addWidget(self.open_session_btn)
+
         self.pdf_btn = q.QPushButton("Xuất PDF")
         self.pdf_btn.setObjectName("dibixPdfBtn")
         self.pdf_btn.setEnabled(False)
@@ -1200,7 +1317,10 @@ class StudioTopBar:
         self.mode_toggle_btn = q.QPushButton(format_mode_button_text(False))
         self.mode_toggle_btn.setObjectName("dibixModeToggle")
         self.mode_toggle_btn.setCheckable(True)
-        self.mode_toggle_btn.setToolTip("Chuyển giữa chế độ Cơ bản (4 bước) và Đầy đủ (9 bước nâng cao).")
+        self.mode_toggle_btn.setToolTip(
+            "Chuyển giữa giao diện Cơ bản (4 bước) và Đầy đủ (9 bước nâng cao) — "
+            "tách biệt với chế độ kiểm định duyệt bước."
+        )
         self.mode_toggle_btn.toggled.connect(self._handle_mode_toggled)
         row.addWidget(self.mode_toggle_btn)
 
@@ -1247,11 +1367,40 @@ class StudioTopBar:
         if self._on_export_pdf is not None:
             self._on_export_pdf()
 
+    def _handle_open_session(self) -> None:
+        if self._on_open_session is not None:
+            self._on_open_session()
+
+    def _handle_qc_toggled(self, checked: bool) -> None:
+        if self._syncing:
+            return
+        if self._on_toggle_qc is not None:
+            self._on_toggle_qc(bool(checked))
+
+    def apply_qc_badge(self, badge_text: str, *, checked: bool = False) -> None:
+        self._syncing = True
+        try:
+            self.qc_btn.setChecked(bool(checked))
+            self.qc_btn.setText("Bảng QC")
+            self.qc_btn.setToolTip(f"{badge_text} — Bấm để mở/ẩn Bảng QC 7 phân hệ (chỉ đọc).")
+        finally:
+            self._syncing = False
+
     def apply_state(self, state: ChromeState) -> None:
         self._syncing = True
         try:
             self.brand_label.setText(state.topbar_title)
-            self.case_status_label.setText(state.case_status)
+            display_label = state.case_display_label or state.case_status
+            self.case_status_label.setText(display_label)
+            case_tip = display_label
+            if not case_tip or case_tip == "Chưa mở ca":
+                self.case_status_label.setToolTip(
+                    "Chưa mở ca: chọn ca mẫu hoặc mở thư mục ca phòng khám DICOM + IOS."
+                )
+            else:
+                self.case_status_label.setToolTip(
+                    f"Ca đang mở: {case_tip} (nhãn ẩn danh nội bộ)."
+                )
             self.research_badge.setText(state.research_badge)
             self.mode_toggle_btn.setChecked(state.advanced_mode)
             self.mode_toggle_btn.setText(state.mode_label)
@@ -1261,9 +1410,19 @@ class StudioTopBar:
                 btn.setChecked(key == state.active_layout)
             self.drill_btn.setEnabled(state.drill_enabled)
             self.drill_btn.setToolTip(state.drill_tooltip)
+            self.open_session_btn.setEnabled(state.drill_enabled)
             self.pdf_btn.setEnabled(state.pdf_enabled)
             self.pdf_btn.setText(state.pdf_label)
             self.pdf_btn.setToolTip(state.pdf_tooltip)
+            is_draft_pdf = state.pdf_enabled and ("nháp" in state.pdf_label.lower())
+            if hasattr(self.pdf_btn, "setProperty"):
+                self.pdf_btn.setProperty("draftOnly", is_draft_pdf)
+                style_fn = getattr(self.pdf_btn, "style", None)
+                if callable(style_fn):
+                    st = style_fn()
+                    if st is not None and hasattr(st, "unpolish") and hasattr(st, "polish"):
+                        st.unpolish(self.pdf_btn)
+                        st.polish(self.pdf_btn)
         finally:
             self._syncing = False
 
@@ -1362,13 +1521,19 @@ class StudioWelcomeBanner:
         actions = q.QHBoxLayout()
         actions.setSpacing(8)
 
-        self.open_lower_btn = q.QPushButton("Mở ca mẫu Hàm dưới (real_lower)")
+        self.open_lower_btn = q.QPushButton("Mở ca mẫu hàm dưới")
         self.open_lower_btn.setObjectName("dibixWelcomePrimary")
+        self.open_lower_btn.setToolTip(
+            "Mở ca mẫu hàm dưới (dữ liệu kiểm thử nội bộ tại máy, chỉ dùng nghiên cứu)."
+        )
         self.open_lower_btn.clicked.connect(lambda _c=False: self._trigger_sample("real_lower"))
         actions.addWidget(self.open_lower_btn)
 
-        self.open_upper_btn = q.QPushButton("Mở ca mẫu Hàm trên (real_upper)")
+        self.open_upper_btn = q.QPushButton("Mở ca mẫu hàm trên")
         self.open_upper_btn.setObjectName("dibixWelcomePrimary")
+        self.open_upper_btn.setToolTip(
+            "Mở ca mẫu hàm trên (dữ liệu kiểm thử nội bộ tại máy, chỉ dùng nghiên cứu)."
+        )
         self.open_upper_btn.clicked.connect(lambda _c=False: self._trigger_sample("real_upper"))
         actions.addWidget(self.open_upper_btn)
 
@@ -1415,7 +1580,7 @@ class StudioFooter:
         row.setContentsMargins(10, 2, 10, 2)
         row.setSpacing(8)
 
-        self.left_label = q.QLabel(f"{brand.footer_title} (Engine: {brand.internal_engine})")
+        self.left_label = q.QLabel(f"{brand.footer_title} (Nền tảng: {brand.internal_engine})")
         self.left_label.setObjectName("dibixFooterLeft")
         row.addWidget(self.left_label)
 
@@ -1461,9 +1626,15 @@ class StudioChrome:
         self.active_layout_key = "FourUp"
         self.active_app_id = "implant"
         self._show_ortho_card = False
+        self._show_qc_drawer = False
         self._disposed = False
+        self._last_qc_case_token: Any = None
+        self._last_qc_bundle_ref: Any = None
+        self._qc_case_token_initialized = False
+        self._tabs_connected: Any = None
         self._qt = _require_qt(qt_module)
         self._shortcuts: List[Tuple[Any, Callable[..., None], str]] = []
+        self._extra_shortcuts: List[Tuple[Any, Callable[..., None], str]] = []
 
         if hasattr(self.window, "setObjectName"):
             self.window.setObjectName("DibixStudioWindow")
@@ -1478,6 +1649,8 @@ class StudioChrome:
             on_select_app=self.select_app,
             on_open_drill=self.open_drill_protocol,
             on_export_pdf=self.export_pdf,
+            on_open_session=self.open_session,
+            on_toggle_qc=self.toggle_qc_dashboard,
             qt_module=qt_module,
         )
         self.welcome = StudioWelcomeBanner(
@@ -1491,10 +1664,33 @@ class StudioChrome:
             on_return_implant=lambda: self.select_app("implant"),
             qt_module=qt_module,
         )
+        from .case_qc_dashboard import StudioCaseQcDashboard
+
+        chrome_ref = weakref.ref(self)
+
+        def _nav_step(step_id: int) -> None:
+            ctrl = chrome_ref()
+            if ctrl is not None and not ctrl._disposed:
+                ctrl._navigate_qc_step(step_id)
+
+        def _refresh_qc() -> None:
+            ctrl = chrome_ref()
+            if ctrl is not None and not ctrl._disposed:
+                ctrl.sync()
+
+        self.qc_drawer = StudioCaseQcDashboard(
+            brand=brand,
+            on_navigate_step=_nav_step,
+            on_refresh_requested=_refresh_qc,
+            qt_module=qt_module,
+            max_height=280,
+        )
+        self.qc_drawer.widget.setVisible(False)
         self.footer = StudioFooter(brand=brand, qt_module=qt_module)
 
         self._sync_cb: Callable[[], Any] = self.sync
         self._advanced_toggled_cb: Callable[[bool], None] = self._on_shell_advanced_toggled
+        self._tabs_changed_cb: Callable[[int], None] = self._on_shell_tab_changed
         self._advanced_btn_connected: Any = None
 
         add_listener = getattr(self.shell, "add_refresh_listener", None)
@@ -1511,6 +1707,18 @@ class StudioChrome:
                     "StudioChrome.__init__: connect advanced.toggled skipped (%s)",
                     type(exc).__name__,
                 )
+        tabs = getattr(self.shell, "_tabs", None)
+        tabs_changed = getattr(tabs, "currentChanged", None) if tabs is not None else None
+        if tabs_changed is not None and callable(getattr(tabs_changed, "connect", None)):
+            try:
+                tabs_changed.connect(self._tabs_changed_cb)
+                self._tabs_connected = tabs
+            except (RuntimeError, TypeError, AttributeError, ValueError) as exc:
+                _LOGGER.debug(
+                    "StudioChrome.__init__: connect _tabs.currentChanged skipped (%s)",
+                    type(exc).__name__,
+                )
+        self._record_qc_case_token(getattr(self.shell, "session", None))
         self._install_shortcuts(self._qt)
 
     def _install_shortcuts(self, qt_module: Any) -> None:
@@ -1522,26 +1730,30 @@ class StudioChrome:
         qt_ns = getattr(qt_module, "Qt", None)
         win_ctx = getattr(qt_ns, "WindowShortcut", None) if qt_ns is not None else None
         chrome_ref = weakref.ref(self)
-        for spec in STUDIO_SHORTCUTS:
-            try:
-                seq = key_seq_cls(spec.key_seq) if key_seq_cls is not None else spec.key_seq
-                sc = shortcut_cls(seq, self.window)
-                if win_ctx is not None and hasattr(sc, "setContext"):
-                    sc.setContext(win_ctx)
+        def _bind_group(specs: Sequence[StudioShortcutSpec], target_list: List[Tuple[Any, Callable[..., None], str]]) -> None:
+            for spec in specs:
+                try:
+                    seq = key_seq_cls(spec.key_seq) if key_seq_cls is not None else spec.key_seq
+                    sc = shortcut_cls(seq, self.window)
+                    if win_ctx is not None and hasattr(sc, "setContext"):
+                        sc.setContext(win_ctx)
 
-                def _make_cb(canonical_key: str) -> Callable[..., None]:
-                    def _on_activated(*_args: Any) -> None:
-                        ctrl = chrome_ref()
-                        if ctrl is not None and not ctrl._disposed:
-                            ctrl.dispatch_shortcut(canonical_key)
+                    def _make_cb(canonical_key: str) -> Callable[..., None]:
+                        def _on_activated(*_args: Any) -> None:
+                            ctrl = chrome_ref()
+                            if ctrl is not None and not ctrl._disposed:
+                                ctrl.dispatch_shortcut(canonical_key)
 
-                    return _on_activated
+                        return _on_activated
 
-                cb = _make_cb(spec.key_seq)
-                sc.activated.connect(cb)
-                self._shortcuts.append((sc, cb, spec.key_seq))
-            except Exception:  # noqa: BLE001 - non-QWidget test stub or headless environment
-                continue
+                    cb = _make_cb(spec.key_seq)
+                    sc.activated.connect(cb)
+                    target_list.append((sc, cb, spec.key_seq))
+                except Exception:  # noqa: BLE001 - non-QWidget test stub or headless environment
+                    continue
+
+        _bind_group(STUDIO_SHORTCUTS, self._shortcuts)
+        _bind_group(STUDIO_SESSION_SHORTCUTS, self._extra_shortcuts)
 
     def active_shortcuts(self) -> Tuple[StudioShortcutSpec, ...]:
         """Return registered clinical shortcuts (empty after ``dispose()``)."""
@@ -1616,11 +1828,140 @@ class StudioChrome:
         self.sync()
         return True
 
+    def open_session(self) -> bool:
+        """Route ``Mở phiên`` (``Ctrl+O``) through the guarded SessionPanel open dialog."""
+        if self._disposed:
+            return False
+        shell = self.shell
+        if shell is None or getattr(shell, "_loading", False) or getattr(shell, "_closing", False):
+            return False
+        session = getattr(shell, "session", None)
+        if session is not None:
+            layers = getattr(session, "layers", None)
+            if layers is not None and getattr(layers, "mode", None) != "clinician":
+                return False
+        chairside = getattr(shell, "chairside", None)
+        if chairside is not None:
+            trigger_fn = getattr(chairside, "trigger_session_action", None)
+            if callable(trigger_fn):
+                ok = bool(trigger_fn("open"))
+                if ok:
+                    self.sync()
+                return ok
+        panel = getattr(shell, "session_panel", None)
+        if panel is None:
+            return False
+        buttons = getattr(panel, "_buttons", None)
+        target = buttons.get("open") if isinstance(buttons, Mapping) else None
+        if target is not None:
+            enabled_attr = getattr(target, "enabled", None)
+            if enabled_attr is not None:
+                is_enabled = bool(enabled_attr() if callable(enabled_attr) else enabled_attr)
+            else:
+                is_enabled_fn = getattr(target, "isEnabled", None)
+                is_enabled = bool(is_enabled_fn()) if callable(is_enabled_fn) else True
+            click_fn = getattr(target, "click", None)
+            if is_enabled and callable(click_fn):
+                click_fn()
+                self.sync()
+                return True
+        open_dialog = getattr(panel, "open_file_dialog", None)
+        if callable(open_dialog):
+            open_dialog()
+            self.sync()
+            return True
+        return False
+
+    def _is_audit_tab_active(self) -> bool:
+        tabs = getattr(self.shell, "_tabs", None)
+        if tabs is None:
+            return False
+        raw_idx = getattr(tabs, "currentIndex", -1)
+        try:
+            idx = int(raw_idx() if callable(raw_idx) else raw_idx)
+        except (TypeError, ValueError):
+            return False
+        if idx < 0:
+            return False
+        tab_text_fn = getattr(tabs, "tabText", None)
+        if callable(tab_text_fn):
+            try:
+                label = str(tab_text_fn(idx) or "")
+            except (RuntimeError, TypeError, ValueError):
+                label = ""
+            if label:
+                return "kiểm định" in label.lower()
+        return idx == 1
+
+    def _on_shell_tab_changed(self, _index: int = -1) -> None:
+        if self._disposed:
+            return
+        if self._is_audit_tab_active() and self._show_qc_drawer:
+            self._show_qc_drawer = False
+            if self.qc_drawer is not None:
+                self.qc_drawer.widget.setVisible(False)
+            self.sync()
+
+    def _case_token_for_session(self, session: Any) -> Tuple[Any, Any]:
+        bundle = getattr(session, "demo_bundle", None) if session is not None else None
+        if bundle is None:
+            return None, None
+        case_key = str(getattr(bundle, "case_key", "") or "")
+        case_id = str(getattr(bundle, "case_id", "") or "")
+        try:
+            bref: Any = weakref.ref(bundle)
+        except TypeError:
+            bref = None
+        return (id(bundle), case_key, case_id), bref
+
+    def _record_qc_case_token(self, session: Any) -> bool:
+        token, bref = self._case_token_for_session(session)
+        prev_token = self._last_qc_case_token
+        prev_bref = self._last_qc_bundle_ref
+        was_init = self._qc_case_token_initialized
+        self._last_qc_case_token = token
+        self._last_qc_bundle_ref = bref
+        self._qc_case_token_initialized = True
+        if not was_init:
+            return False
+        if token != prev_token:
+            return True
+        if token is not None and prev_bref is not None and bref is not None:
+            prev_obj = prev_bref()
+            cur_obj = bref()
+            if prev_obj is None or prev_obj is not cur_obj:
+                return True
+        return False
+
+    def toggle_qc_dashboard(self, visible: Optional[bool] = None) -> bool:
+        """Show or hide the read-only 7-domain ``StudioCaseQcDashboard`` drawer."""
+        if self._disposed:
+            return False
+        target = (not self._show_qc_drawer) if visible is None else bool(visible)
+        if target and self._is_audit_tab_active():
+            target = False
+        self._show_qc_drawer = target
+        if self.qc_drawer is not None:
+            self.qc_drawer.widget.setVisible(target)
+        self.sync()
+        return self._show_qc_drawer
+
+    def _navigate_qc_step(self, step_id: int) -> bool:
+        """Navigate to *step_id* via ``shell.go_step`` (gated by ``step_available``)."""
+        if self._disposed:
+            return False
+        go_step = getattr(self.shell, "go_step", None)
+        if callable(go_step):
+            ok = bool(go_step(step_id))
+            self.sync()
+            return ok
+        return False
+
     def dispatch_shortcut(self, key_seq: str) -> bool:
         """Execute a registered BlueSkyPlan-style clinical shortcut without bypassing any gate.
 
         - ``Ctrl+1/2/3`` -> ``set_layout("FourUp" / "OneUp3D" / "Conventional")``
-        - ``Ctrl+Z/Y/S`` -> guarded Undo / Redo / Save session callback
+        - ``Ctrl+Z/Y/S/O`` -> guarded Undo / Redo / Save / Open session callback
         - ``Ctrl+D`` -> ``open_drill_protocol()``
         - ``Ctrl+P`` -> ``export_pdf()`` (CS-2 fail-closed; returns ``False`` and writes 0 PDF when blocked)
         """
@@ -1638,6 +1979,8 @@ class StudioChrome:
             return self._trigger_session_action("redo")
         if spec.action_id == "save_session":
             return self._trigger_session_action("save")
+        if spec.action_id == "open_session":
+            return self.open_session()
         if spec.action_id == "open_drill":
             return bool(self.open_drill_protocol())
         if spec.action_id == "export_pdf":
@@ -1745,6 +2088,136 @@ class StudioChrome:
         self.sync()
         return "ortho_module" if switched else "ortho_placeholder"
 
+    def _reveal_drill_table(self) -> None:
+        if self._disposed:
+            return
+        guide = getattr(self.shell, "guide_export_panel", None)
+        if guide is None or getattr(guide, "_disposed", False):
+            return
+        drill_box = getattr(guide, "drill_box", None)
+        if drill_box is not None and bool(getattr(drill_box, "collapsed", False)):
+            return
+        dp = getattr(guide, "drill_panel", None)
+        table = getattr(dp, "table", None) if dp is not None else None
+        if table is None:
+            return
+
+        def _is_visible(w: Any) -> bool:
+            vis = getattr(w, "visible", None)
+            if vis is None:
+                vis_fn = getattr(w, "isVisible", None)
+                return bool(vis_fn()) if callable(vis_fn) else True
+            return bool(vis() if callable(vis) else vis)
+
+        if not _is_visible(table):
+            return
+
+        def _sb_int(bar: Any, name: str, default: int = 0) -> int:
+            attr = getattr(bar, name, default)
+            try:
+                return int(attr() if callable(attr) else attr)
+            except (TypeError, ValueError):
+                return int(default)
+
+        node: Any = table
+        seen = set()
+        for _ in range(16):
+            if node is None or id(node) in seen:
+                break
+            seen.add(id(node))
+            lay_fn = getattr(node, "layout", None)
+            lay = lay_fn() if callable(lay_fn) else None
+            if lay is not None and callable(getattr(lay, "activate", None)):
+                try:
+                    lay.activate()
+                except (RuntimeError, TypeError, ValueError):
+                    _LOGGER.debug("StudioChrome._reveal_drill_table: layout.activate skipped")
+            parent_fn = getattr(node, "parentWidget", None)
+            node = parent_fn() if callable(parent_fn) else None
+
+        app_cls = getattr(self._qt, "QApplication", None)
+        proc = getattr(app_cls, "processEvents", None) if app_cls is not None else None
+        if callable(proc):
+            try:
+                proc()
+            except (RuntimeError, TypeError, ValueError):
+                _LOGGER.debug("StudioChrome._reveal_drill_table: processEvents skipped")
+
+        scroll_areas: List[Any] = []
+        parent_fn = getattr(table, "parentWidget", None)
+        node = parent_fn() if callable(parent_fn) else None
+        seen_s = set()
+        for _ in range(64):
+            if node is None or id(node) in seen_s:
+                break
+            seen_s.add(id(node))
+            if callable(getattr(node, "ensureWidgetVisible", None)) and _is_visible(node):
+                scroll_areas.append(node)
+            parent_fn = getattr(node, "parentWidget", None)
+            node = parent_fn() if callable(parent_fn) else None
+        if not scroll_areas:
+            chairside = getattr(self.shell, "chairside", None)
+            fallback = getattr(chairside, "scroll", None) if chairside is not None else None
+            if fallback is not None:
+                scroll_areas.append(fallback)
+
+        qpoint_cls = getattr(self._qt, "QPoint", None)
+        for scroll in scroll_areas:
+            widget_fn = getattr(scroll, "widget", None)
+            inner_w = widget_fn() if callable(widget_fn) else None
+            lay_fn = getattr(inner_w, "layout", None) if inner_w is not None else None
+            inner_lay = lay_fn() if callable(lay_fn) else None
+            if inner_lay is not None and callable(getattr(inner_lay, "activate", None)):
+                try:
+                    inner_lay.activate()
+                except (RuntimeError, TypeError, ValueError):
+                    _LOGGER.debug("StudioChrome._reveal_drill_table: inner layout.activate skipped")
+            if callable(getattr(scroll, "ensureWidgetVisible", None)):
+                try:
+                    scroll.ensureWidgetVisible(table, 0, 12)
+                except TypeError:
+                    scroll.ensureWidgetVisible(table)
+            map_fn = getattr(table, "mapTo", None)
+            vbar_fn = getattr(scroll, "verticalScrollBar", None)
+            vbar = vbar_fn() if callable(vbar_fn) else None
+            if inner_w is not None and qpoint_cls is not None and callable(map_fn) and vbar is not None:
+                try:
+                    pos = map_fn(inner_w, qpoint_cls(0, 0))
+                    tbl_h = _sb_int(table, "height", -1)
+                    vp_fn = getattr(scroll, "viewport", None)
+                    vp = vp_fn() if callable(vp_fn) else None
+                    vp_h = _sb_int(vp, "height", 0) if vp is not None else 0
+                    if pos is not None and tbl_h >= 0 and vp_h > 0 and callable(getattr(vbar, "setValue", None)):
+                        top_y = _sb_int(pos, "y", 0)
+                        bottom_y = top_y + tbl_h + 12
+                        cur_v = _sb_int(vbar, "value", 0)
+                        if tbl_h + 24 > vp_h:
+                            want_v = max(0, top_y - 12)
+                        else:
+                            want_v = cur_v
+                            if bottom_y - vp_h > want_v:
+                                want_v = bottom_y - vp_h
+                            if top_y - 12 < want_v:
+                                want_v = max(0, top_y - 12)
+                        lo_v = _sb_int(vbar, "minimum", 0)
+                        hi_v = _sb_int(vbar, "maximum", want_v)
+                        if hi_v >= lo_v:
+                            want_v = max(lo_v, min(want_v, hi_v))
+                        vbar.setValue(want_v)
+                except (AttributeError, RuntimeError, TypeError, ValueError):
+                    _LOGGER.debug("StudioChrome._reveal_drill_table: table rect scroll skipped")
+
+    def _schedule_drill_table_reveal(self) -> None:
+        self._reveal_drill_table()
+        qtimer = getattr(self._qt, "QTimer", None)
+        single_shot = getattr(qtimer, "singleShot", None) if qtimer is not None else None
+        if callable(single_shot):
+            for delay_ms in (0, 150):
+                try:
+                    single_shot(delay_ms, self._reveal_drill_table)
+                except (AttributeError, RuntimeError, TypeError, ValueError):
+                    _LOGGER.debug("StudioChrome._schedule_drill_table_reveal skipped (%sms)", delay_ms)
+
     def open_drill_protocol(self) -> bool:
         """1-click Bảng khoan routed through MainShell / ChairsidePanel without mutating ReviewGraph."""
         if self._disposed:
@@ -1755,12 +2228,16 @@ class StudioChrome:
         if callable(open_fn):
             ok = bool(open_fn())
             self.sync()
+            if ok:
+                self._schedule_drill_table_reveal()
             return ok
         chairside = getattr(self.shell, "chairside", None)
         chair_fn = getattr(chairside, "open_drill_protocol", None)
         if callable(chair_fn):
             ok = bool(chair_fn())
             self.sync()
+            if ok:
+                self._schedule_drill_table_reveal()
             return ok
         set_status = getattr(self.shell, "_set_status", None)
         if callable(set_status):
@@ -1820,12 +2297,46 @@ class StudioChrome:
             self.welcome.apply_state(state)
             self.ortho_card.apply_state(state)
             self.footer.apply_state(state)
+            self._sync_qc_dashboard(session)
         return state
+
+    def _sync_qc_dashboard(self, session: Any) -> None:
+        from .case_qc_dashboard import build_case_qc_dashboard_state, collect_live_case_qc_inputs
+
+        case_changed = self._record_qc_case_token(session)
+        audit_active = self._is_audit_tab_active()
+        if case_changed or audit_active:
+            self._show_qc_drawer = False
+            if self.qc_drawer is not None:
+                self.qc_drawer.widget.setVisible(False)
+            self.topbar.apply_qc_badge("QC: CHƯA ĐỦ DỮ LIỆU (0/7) · ESTIMATED", checked=False)
+        if case_changed and self.qc_drawer is not None:
+            try:
+                self.qc_drawer.apply_state(build_case_qc_dashboard_state(None))
+            except Exception as reset_exc:  # noqa: BLE001 - fail-closed clear must never break chrome refresh
+                _LOGGER.debug("StudioChrome._sync_qc_dashboard reset skipped (%s)", type(reset_exc).__name__)
+        try:
+            inputs = collect_live_case_qc_inputs(self.shell)
+            qc_state = build_case_qc_dashboard_state(session, **inputs)
+            badge_text = build_studio_qc_badge_text(qc_state)
+            self.topbar.apply_qc_badge(badge_text, checked=self._show_qc_drawer)
+            if self.qc_drawer is not None:
+                self.qc_drawer.apply_state(qc_state)
+                self.qc_drawer.widget.setVisible(self._show_qc_drawer)
+        except Exception as exc:  # noqa: BLE001 - read-only QC sync must never break chrome refresh
+            _LOGGER.debug("StudioChrome._sync_qc_dashboard skipped (%s)", type(exc).__name__)
 
     def dispose(self) -> None:
         self._disposed = True
-        shortcuts = list(self._shortcuts)
+        self._show_qc_drawer = False
+        self._last_qc_case_token = None
+        self._last_qc_bundle_ref = None
+        if self.qc_drawer is not None:
+            self.qc_drawer.dispose()
+            self.qc_drawer.widget.setVisible(False)
+        shortcuts = list(self._shortcuts) + list(self._extra_shortcuts)
         self._shortcuts.clear()
+        self._extra_shortcuts.clear()
         for sc, cb, _key_seq in shortcuts:
             if hasattr(sc, "setEnabled"):
                 try:
@@ -1852,6 +2363,15 @@ class StudioChrome:
         remove_listener = getattr(self.shell, "remove_refresh_listener", None)
         if callable(remove_listener):
             remove_listener(self._sync_cb)
+        tabs = self._tabs_connected
+        self._tabs_connected = None
+        if tabs is not None and hasattr(tabs, "currentChanged"):
+            disconnect_tabs = getattr(tabs.currentChanged, "disconnect", None)
+            if callable(disconnect_tabs):
+                try:
+                    disconnect_tabs(self._tabs_changed_cb)
+                except (RuntimeError, TypeError, AttributeError, ValueError) as exc:
+                    _LOGGER.debug("StudioChrome.dispose: disconnect _tabs.currentChanged skipped (%s)", type(exc).__name__)
         btn = self._advanced_btn_connected
         self._advanced_btn_connected = None
         if btn is not None and hasattr(btn, "toggled"):
@@ -1864,12 +2384,14 @@ class StudioChrome:
 
 
 __all__ = [
+    "ALL_STUDIO_SHORTCUTS",
     "ChromeState",
     "LayoutPreset",
     "PdfActionState",
     "STUDIO_DARK_PALETTE",
     "STUDIO_DARK_QSS",
     "STUDIO_LAYOUT_PRESETS",
+    "STUDIO_SESSION_SHORTCUTS",
     "STUDIO_SHORTCUTS",
     "StudioChrome",
     "StudioFooter",
@@ -1882,6 +2404,7 @@ __all__ = [
     "compute_chrome_state",
     "compute_pdf_action_state",
     "dispatch_shortcut",
+    "format_case_clinician_label",
     "format_case_status",
     "format_hud_status",
     "format_mode_button_text",

@@ -449,15 +449,46 @@ def _deduplicate_stl_vertices(coords: np.ndarray) -> tuple[np.ndarray, np.ndarra
     Exact float32/float64 coordinate matching merges shared corner vertices across
     adjacent triangles so watertight closed meshes preserve shared edges for
     ``ivn.mesh_qc``. Signed zeros (``-0.0``) are normalized to ``+0.0`` first.
+    Uses IEEE-754 order-preserving big-endian byte keys so vertex ordering and
+    face indices remain bit-identical to ``np.unique(clean, axis=0, return_inverse=True)``
+    without void-dtype row-comparison overhead.
     """
     if len(coords) == 0:
         raise MeshIOError("STL file contains 0 triangles")
-    if not np.all(np.isfinite(coords)):
+    if coords.ndim != 2 or coords.shape[1] != 3:
+        raise MeshIOError(f"STL coordinates must have shape (K, 3), got {coords.shape}")
+
+    if coords.dtype == np.float32:
+        c32 = np.array(coords, dtype=np.float32, copy=True, order="C")
+        u32 = c32.view(np.uint32)
+        if np.any((u32 & np.uint32(0x7F800000)) == np.uint32(0x7F800000)):
+            raise MeshIOError("STL vertices contain NaN or infinite coordinates")
+        sign_bit32 = np.uint32(0x80000000)
+        all_bits32 = np.uint32(0xFFFFFFFF)
+        u32[u32 == sign_bit32] = np.uint32(0)
+        flip32 = np.where((u32 & sign_bit32) != 0, all_bits32, sign_bit32)
+        ord_be32 = np.ascontiguousarray(u32 ^ flip32, dtype=">u4")
+        u_keys32, inverse32 = np.unique(ord_be32.view("S12").ravel(), return_inverse=True)
+        u_mat32 = np.ascontiguousarray(u_keys32).view(">u4").reshape(-1, 3).astype(np.uint32, copy=False)
+        unflip32 = np.where((u_mat32 & sign_bit32) != 0, sign_bit32, all_bits32)
+        vertices = (u_mat32 ^ unflip32).view(np.float32).astype(np.float64)
+        faces = inverse32.reshape(-1, 3).astype(np.int64, copy=False)
+        return _finalize_mesh(vertices, faces)
+
+    clean = np.array(coords, dtype=np.float64, copy=True, order="C")
+    u64 = clean.view(np.uint64)
+    if np.any((u64 & np.uint64(0x7FF0000000000000)) == np.uint64(0x7FF0000000000000)):
         raise MeshIOError("STL vertices contain NaN or infinite coordinates")
-    clean = coords.astype(np.float64, copy=True)
-    clean[clean == 0.0] = 0.0
-    vertices, inverse = np.unique(clean, axis=0, return_inverse=True)
-    faces = inverse.reshape(-1, 3).astype(np.int64, copy=False)
+    sign_bit64 = np.uint64(0x8000000000000000)
+    all_bits64 = np.uint64(0xFFFFFFFFFFFFFFFF)
+    u64[u64 == sign_bit64] = np.uint64(0)
+    flip64 = np.where((u64 & sign_bit64) != 0, all_bits64, sign_bit64)
+    ord_be64 = np.ascontiguousarray(u64 ^ flip64, dtype=">u8")
+    u_keys64, inverse64 = np.unique(ord_be64.view("S24").ravel(), return_inverse=True)
+    u_mat64 = np.ascontiguousarray(u_keys64).view(">u8").reshape(-1, 3).astype(np.uint64, copy=False)
+    unflip64 = np.where((u_mat64 & sign_bit64) != 0, sign_bit64, all_bits64)
+    vertices = (u_mat64 ^ unflip64).view(np.float64)
+    faces = inverse64.reshape(-1, 3).astype(np.int64, copy=False)
     return _finalize_mesh(vertices, faces)
 
 

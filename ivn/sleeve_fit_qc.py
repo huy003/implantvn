@@ -1955,6 +1955,551 @@ def _compact_from_legacy_slice(res: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _polar_fast_closed_inner(
+    c_ids: np.ndarray,
+    n2_norm: np.ndarray,
+    pa_x: np.ndarray,
+    pa_y: np.ndarray,
+    pb_x: np.ndarray,
+    pb_y: np.ndarray,
+    signed_dot: np.ndarray,
+    valid_nm: np.ndarray,
+    seg_d_orig: np.ndarray,
+    seg_len: np.ndarray,
+    keep_base: np.ndarray,
+    tri_loop_id_arr: np.ndarray,
+    loops: List[Dict[str, Any]],
+    *,
+    r_enc_lb: float,
+    r_wall_ub: float,
+    edge_out_ok: Optional[np.ndarray] = None,
+) -> Optional[Dict[str, Any]]:
+    """Exact O(K_bore + K_near log K_near) fast path for a strictly isolated star-shaped CW bore loop.
+
+    Preconditions (any failure returns None so caller falls back verbatim to full sweep):
+    - closed_inner CW hole loop `cl` exists within r_enc_lb, strictly separated from all other loops
+      (every other loop has r_min > cl.r_max + 1e-9).
+    - every segment of `cl` is strictly inward and partitions [-pi, pi] disjointly with gaps <= 1e-11.
+    - all outward segments across the FULL mesh (no radial pruning) cover [-pi, pi] with gaps <= 1e-11,
+      guaranteeing has_exit=True on every ray.
+    - if r_wall_ub is finite (a proven achieved wall thickness on a prior slice), outward wall-min
+      queries prune strictly to segments with seg_d_orig <= cl.r_max + r_wall_ub + 1e-6 (exact by
+      contradiction: any pruned segment yields w(theta) > r_wall_ub).
+    """
+    if r_enc_lb <= 0.0 or len(loops) < 2:
+        return None
+    g_rmin = min(lp["r_min"] for lp in loops)
+    cwh = [lp for lp in loops if lp["winding"] == -1 and lp["area"] < 0.0]
+    ccwo = [lp for lp in loops if lp["winding"] == 1 and lp["area"] > 0.0]
+    if not (cwh and ccwo):
+        return None
+    cl = min(cwh, key=lambda lp: lp["r_min"])
+    max_oa = max(lp["area"] for lp in ccwo)
+    if not (cl["r_max"] <= r_enc_lb and cl["r_min"] <= g_rmin + 1e-9 and max_oa > abs(cl["area"])):
+        return None
+    cl_lid = cl["loop_id"]
+    cl_rmax = cl["r_max"]
+    for lp in loops:
+        if lp["loop_id"] != cl_lid and lp["r_min"] <= cl_rmax + 1e-9:
+            return None
+
+    is_in = tri_loop_id_arr == cl_lid
+    if not is_in.any():
+        return None
+    if not (keep_base[is_in].all() and (signed_dot[is_in] < 0.0).all()):
+        return None
+
+    # 1. Validate & build sorted disjoint angular intervals for the inner bore loop `cl`.
+    in_idx_raw = is_in.nonzero()[0]
+    ax_i = pa_x[in_idx_raw]
+    ay_i = pa_y[in_idx_raw]
+    bx_i = pb_x[in_idx_raw]
+    by_i = pb_y[in_idx_raw]
+    sl_i = seg_len[in_idx_raw]
+    nx_i = (by_i - ay_i) / sl_i
+    ny_i = -(bx_i - ax_i) / sl_i
+    dp_i = ax_i * nx_i + ay_i * ny_i
+    fl_i = dp_i < 0.0
+    nx_i = np.where(fl_i, -nx_i, nx_i)
+    ny_i = np.where(fl_i, -ny_i, ny_i)
+    dp_i = np.where(fl_i, -dp_i, dp_i)
+    cr_i = ax_i * by_i - ay_i * bx_i
+    ra_i = np.hypot(ax_i, ay_i)
+    rb_i = np.hypot(bx_i, by_i)
+    if not ((dp_i > 1e-14) & (np.abs(cr_i) > 1e-14 * ra_i * rb_i)).all():
+        return None
+    phi_i = np.arctan2(ny_i, nx_i)
+    sw_i = cr_i < 0.0
+    ax_ic = np.where(sw_i, bx_i, ax_i)
+    ay_ic = np.where(sw_i, by_i, ay_i)
+    bx_ic = np.where(sw_i, ax_i, bx_i)
+    by_ic = np.where(sw_i, ay_i, by_i)
+    cr_ic = np.where(sw_i, -cr_i, cr_i)
+    tha_i = np.arctan2(ay_ic, ax_ic)
+    dth_i = np.arctan2(cr_ic, ax_ic * bx_ic + ay_ic * by_ic)
+    if not (dth_i > 1e-12).all():
+        return None
+    tha_i = np.where(tha_i >= math.pi - 1e-15, -math.pi, tha_i)
+    the_i = tha_i + dth_i
+    srm_i = np.maximum(ra_i, rb_i)
+    fid_i = c_ids[in_idx_raw]
+
+    nw_i = the_i <= math.pi + 1e-15
+    hi_nwi = np.minimum(the_i, math.pi)
+    em_nwi = nw_i & ((hi_nwi - tha_i) > 1e-12)
+    whi_i = the_i - 2.0 * math.pi
+    em_w1i = (~nw_i) & ((math.pi - tha_i) > 1e-12)
+    em_w2i = (~nw_i) & ((whi_i - (-math.pi)) > 1e-12)
+    em_1i = em_nwi | em_w1i
+    v_1i = np.where(nw_i, hi_nwi, math.pi)
+    nk_i = tha_i.size
+    m2_i = np.empty(2 * nk_i, dtype=bool)
+    m2_i[0::2] = em_1i
+    m2_i[1::2] = em_w2i
+    if not m2_i.any():
+        return None
+    u2_i = np.empty(2 * nk_i, dtype=np.float64)
+    u2_i[0::2] = tha_i
+    u2_i[1::2] = -math.pi
+    v2_i = np.empty(2 * nk_i, dtype=np.float64)
+    v2_i[0::2] = v_1i
+    v2_i[1::2] = whi_i
+    u_in_r = u2_i[m2_i]
+    v_in_r = v2_i[m2_i]
+    src_in = np.repeat(np.arange(nk_i, dtype=np.int64), 2)[m2_i]
+
+    ord_in = u_in_r.argsort()
+    u_in = u_in_r[ord_in]
+    v_in = v_in_r[ord_in]
+    src_in = src_in[ord_in]
+    if not (float(u_in[0]) <= -math.pi + 1e-11 and float(v_in[-1]) >= math.pi - 1e-11):
+        return None
+    if u_in.size > 1:
+        in_gaps = u_in[1:] - v_in[:-1]
+        if not bool((np.abs(in_gaps) <= 1e-11).all()):
+            return None
+
+    # 2. Validate FULL outward coverage across all outward segments (zero radial pruning).
+    # Fast exact Jordan-curve certificate: if any closed CCW outer loop L_outer has winding == +1
+    # around the origin (already verified strictly outside cl_rmax), every open ray sector of width
+    # > 1e-11 has (# outward crossings) - (# inward crossings) == +1 >= 1, so has_exit=True holds
+    # without running trig/sort on hundreds of far outer-arch segments!
+    # Check that no segment on L_outer is degenerate/horizontal or dropped with non-negligible angle.
+    jordan_ok = False
+    if edge_out_ok is not None:
+        for lp_o in ccwo:
+            if lp_o["area"] <= abs(cl["area"]) or lp_o["r_min"] <= cl_rmax + 1e-9:
+                continue
+            is_outer = tri_loop_id_arr == lp_o["loop_id"]
+            if not is_outer.any():
+                continue
+            if not (
+                bool(edge_out_ok[is_outer].all())
+                and bool((signed_dot[is_outer] > 0.0).any())
+                and bool((valid_nm[is_outer] & (seg_d_orig[is_outer] > 1e-13) & (seg_len[is_outer] > 1e-15)).all())
+            ):
+                continue
+            if keep_base[is_outer].all():
+                jordan_ok = True
+                break
+            bad_o = is_outer & (~keep_base)
+            bax, bay = pa_x[bad_o], pa_y[bad_o]
+            bbx, bby = pb_x[bad_o], pb_y[bad_o]
+            b_cr = np.abs(bax * bby - bay * bbx)
+            b_rr = np.hypot(bax, bay) * np.hypot(bbx, bby)
+            if (b_cr <= 1e-12 * b_rr).all():
+                jordan_ok = True
+                break
+
+    # When Jordan certificate succeeds and r_wall_ub is finite, prune outward segments to S_near
+    # BEFORE any hypot/division/atan2/sort (exact by contradiction: dropped segments yield w > r_wall_ub).
+    has_wall_cut = math.isfinite(r_wall_ub)
+    r_cut = (cl_rmax + r_wall_ub + 1e-6) if has_wall_cut else math.inf
+    if jordan_ok:
+        out_mask = (~is_in) & keep_base & (signed_dot > 0.0)
+        if has_wall_cut:
+            out_mask &= seg_d_orig <= r_cut
+        out_idx = out_mask.nonzero()[0]
+        if out_idx.size == 0:
+            # Zero outward segments inside r_cut, while Jordan certificate guarantees exit beyond r_cut.
+            d1_in = dp_i[src_in]
+            phi1_in = phi_i[src_in]
+            srm_in = srm_i[src_in]
+            fid_in = fid_i[src_in]
+            w_in = v_in - u_in
+            mid_in = 0.5 * (u_in + v_in)
+            c_lo = np.cos(u_in - phi1_in)
+            c_hi = np.cos(v_in - phi1_in)
+            c_md = np.cos(mid_in - phi1_in)
+            r_md = np.where(c_md > 1e-12, d1_in / np.where(c_md > 1e-12, c_md, 1.0), d1_in)
+            r_lo = np.where(c_lo > 1e-12, d1_in / np.where(c_lo > 1e-12, c_lo, 1.0), r_md)
+            r_hi = np.where(c_hi > 1e-12, d1_in / np.where(c_hi > 1e-12, c_hi, 1.0), r_md)
+            inw_r_max = np.minimum(np.maximum(np.maximum(r_lo, r_hi), r_md), srm_in)
+            inw_r_min = np.minimum(np.minimum(np.minimum(r_lo, r_hi), r_md), srm_in)
+            two_pi = 2.0 * math.pi
+            a_chk = np.where(phi1_in < u_in - 1e-15, phi1_in + two_pi, phi1_in)
+            a_chk = np.where(a_chk > v_in + 1e-15, a_chk - two_pi, a_chk)
+            inw_r_min = np.where((a_chk >= u_in) & (a_chk <= v_in), np.minimum(inw_r_min, d1_in), inw_r_min)
+            return {
+                "axis_blocked": False,
+                "loops": loops,
+                "inw_width": w_in,
+                "inw_r_min": inw_r_min,
+                "inw_r_max": inw_r_max,
+                "inw_wall": None,
+                "inw_loop_id": np.full(u_in.size, cl_lid, dtype=np.int64),
+                "inw_face_id": fid_in,
+                "wall_params": None,
+                "all_exit_covered": True,
+            }
+    else:
+        out_mask = (~is_in) & keep_base & (signed_dot > 0.0)
+        out_idx = out_mask.nonzero()[0]
+        if out_idx.size == 0:
+            return None
+
+    ax_o = pa_x[out_idx]
+    ay_o = pa_y[out_idx]
+    bx_o = pb_x[out_idx]
+    by_o = pb_y[out_idx]
+    sl_o = seg_len[out_idx]
+    nx_o = (by_o - ay_o) / sl_o
+    ny_o = -(bx_o - ax_o) / sl_o
+    dp_o = ax_o * nx_o + ay_o * ny_o
+    fl_o = dp_o < 0.0
+    nx_o = np.where(fl_o, -nx_o, nx_o)
+    ny_o = np.where(fl_o, -ny_o, ny_o)
+    dp_o = np.where(fl_o, -dp_o, dp_o)
+    cr_o = ax_o * by_o - ay_o * bx_o
+    ra_o = np.hypot(ax_o, ay_o)
+    rb_o = np.hypot(bx_o, by_o)
+    ok2_o = (dp_o > 1e-14) & (np.abs(cr_o) > 1e-14 * ra_o * rb_o)
+    if not ok2_o.any():
+        if jordan_ok:
+            d1_in = dp_i[src_in]
+            phi1_in = phi_i[src_in]
+            srm_in = srm_i[src_in]
+            fid_in = fid_i[src_in]
+            w_in = v_in - u_in
+            mid_in = 0.5 * (u_in + v_in)
+            c_lo = np.cos(u_in - phi1_in)
+            c_hi = np.cos(v_in - phi1_in)
+            c_md = np.cos(mid_in - phi1_in)
+            r_md = np.where(c_md > 1e-12, d1_in / np.where(c_md > 1e-12, c_md, 1.0), d1_in)
+            r_lo = np.where(c_lo > 1e-12, d1_in / np.where(c_lo > 1e-12, c_lo, 1.0), r_md)
+            r_hi = np.where(c_hi > 1e-12, d1_in / np.where(c_hi > 1e-12, c_hi, 1.0), r_md)
+            inw_r_max = np.minimum(np.maximum(np.maximum(r_lo, r_hi), r_md), srm_in)
+            inw_r_min = np.minimum(np.minimum(np.minimum(r_lo, r_hi), r_md), srm_in)
+            two_pi = 2.0 * math.pi
+            a_chk = np.where(phi1_in < u_in - 1e-15, phi1_in + two_pi, phi1_in)
+            a_chk = np.where(a_chk > v_in + 1e-15, a_chk - two_pi, a_chk)
+            inw_r_min = np.where((a_chk >= u_in) & (a_chk <= v_in), np.minimum(inw_r_min, d1_in), inw_r_min)
+            return {
+                "axis_blocked": False,
+                "loops": loops,
+                "inw_width": w_in,
+                "inw_r_min": inw_r_min,
+                "inw_r_max": inw_r_max,
+                "inw_wall": None,
+                "inw_loop_id": np.full(u_in.size, cl_lid, dtype=np.int64),
+                "inw_face_id": fid_in,
+                "wall_params": None,
+                "all_exit_covered": True,
+            }
+        return None
+    ax_o, ay_o, bx_o, by_o = ax_o[ok2_o], ay_o[ok2_o], bx_o[ok2_o], by_o[ok2_o]
+    nx_o, ny_o, dp_o, cr_o = nx_o[ok2_o], ny_o[ok2_o], dp_o[ok2_o], cr_o[ok2_o]
+    dorig_o = seg_d_orig[out_idx][ok2_o]
+
+    sw_o = cr_o < 0.0
+    ax_oc = np.where(sw_o, bx_o, ax_o)
+    ay_oc = np.where(sw_o, by_o, ay_o)
+    bx_oc = np.where(sw_o, ax_o, bx_o)
+    by_oc = np.where(sw_o, ay_o, by_o)
+    cr_oc = np.where(sw_o, -cr_o, cr_o)
+    tha_o = np.arctan2(ay_oc, ax_oc)
+    dth_o = np.arctan2(cr_oc, ax_oc * bx_oc + ay_oc * by_oc)
+    ok3_o = dth_o > 1e-12
+    if not ok3_o.any():
+        if jordan_ok:
+            d1_in = dp_i[src_in]
+            phi1_in = phi_i[src_in]
+            srm_in = srm_i[src_in]
+            fid_in = fid_i[src_in]
+            w_in = v_in - u_in
+            mid_in = 0.5 * (u_in + v_in)
+            c_lo = np.cos(u_in - phi1_in)
+            c_hi = np.cos(v_in - phi1_in)
+            c_md = np.cos(mid_in - phi1_in)
+            r_md = np.where(c_md > 1e-12, d1_in / np.where(c_md > 1e-12, c_md, 1.0), d1_in)
+            r_lo = np.where(c_lo > 1e-12, d1_in / np.where(c_lo > 1e-12, c_lo, 1.0), r_md)
+            r_hi = np.where(c_hi > 1e-12, d1_in / np.where(c_hi > 1e-12, c_hi, 1.0), r_md)
+            inw_r_max = np.minimum(np.maximum(np.maximum(r_lo, r_hi), r_md), srm_in)
+            inw_r_min = np.minimum(np.minimum(np.minimum(r_lo, r_hi), r_md), srm_in)
+            two_pi = 2.0 * math.pi
+            a_chk = np.where(phi1_in < u_in - 1e-15, phi1_in + two_pi, phi1_in)
+            a_chk = np.where(a_chk > v_in + 1e-15, a_chk - two_pi, a_chk)
+            inw_r_min = np.where((a_chk >= u_in) & (a_chk <= v_in), np.minimum(inw_r_min, d1_in), inw_r_min)
+            return {
+                "axis_blocked": False,
+                "loops": loops,
+                "inw_width": w_in,
+                "inw_r_min": inw_r_min,
+                "inw_r_max": inw_r_max,
+                "inw_wall": None,
+                "inw_loop_id": np.full(u_in.size, cl_lid, dtype=np.int64),
+                "inw_face_id": fid_in,
+                "wall_params": None,
+                "all_exit_covered": True,
+            }
+        return None
+    ax_oc, ay_oc, bx_oc, by_oc = ax_oc[ok3_o], ay_oc[ok3_o], bx_oc[ok3_o], by_oc[ok3_o]
+    nx_o, ny_o, dp_o = nx_o[ok3_o], ny_o[ok3_o], dp_o[ok3_o]
+    dorig_o = dorig_o[ok3_o]
+    tha_o = np.where(tha_o[ok3_o] >= math.pi - 1e-15, -math.pi, tha_o[ok3_o])
+    the_o = tha_o + dth_o[ok3_o]
+
+    nw_o = the_o <= math.pi + 1e-15
+    hi_nwo = np.minimum(the_o, math.pi)
+    em_nwo = nw_o & ((hi_nwo - tha_o) > 1e-12)
+    whi_o = the_o - 2.0 * math.pi
+    em_w1o = (~nw_o) & ((math.pi - tha_o) > 1e-12)
+    em_w2o = (~nw_o) & ((whi_o - (-math.pi)) > 1e-12)
+    em_1o = em_nwo | em_w1o
+    v_1o = np.where(nw_o, hi_nwo, math.pi)
+    nk_o = tha_o.size
+    m2_o = np.empty(2 * nk_o, dtype=bool)
+    m2_o[0::2] = em_1o
+    m2_o[1::2] = em_w2o
+    if not m2_o.any():
+        if jordan_ok:
+            d1_in = dp_i[src_in]
+            phi1_in = phi_i[src_in]
+            srm_in = srm_i[src_in]
+            fid_in = fid_i[src_in]
+            w_in = v_in - u_in
+            mid_in = 0.5 * (u_in + v_in)
+            c_lo = np.cos(u_in - phi1_in)
+            c_hi = np.cos(v_in - phi1_in)
+            c_md = np.cos(mid_in - phi1_in)
+            r_md = np.where(c_md > 1e-12, d1_in / np.where(c_md > 1e-12, c_md, 1.0), d1_in)
+            r_lo = np.where(c_lo > 1e-12, d1_in / np.where(c_lo > 1e-12, c_lo, 1.0), r_md)
+            r_hi = np.where(c_hi > 1e-12, d1_in / np.where(c_hi > 1e-12, c_hi, 1.0), r_md)
+            inw_r_max = np.minimum(np.maximum(np.maximum(r_lo, r_hi), r_md), srm_in)
+            inw_r_min = np.minimum(np.minimum(np.minimum(r_lo, r_hi), r_md), srm_in)
+            two_pi = 2.0 * math.pi
+            a_chk = np.where(phi1_in < u_in - 1e-15, phi1_in + two_pi, phi1_in)
+            a_chk = np.where(a_chk > v_in + 1e-15, a_chk - two_pi, a_chk)
+            inw_r_min = np.where((a_chk >= u_in) & (a_chk <= v_in), np.minimum(inw_r_min, d1_in), inw_r_min)
+            return {
+                "axis_blocked": False,
+                "loops": loops,
+                "inw_width": w_in,
+                "inw_r_min": inw_r_min,
+                "inw_r_max": inw_r_max,
+                "inw_wall": None,
+                "inw_loop_id": np.full(u_in.size, cl_lid, dtype=np.int64),
+                "inw_face_id": fid_in,
+                "wall_params": None,
+                "all_exit_covered": True,
+            }
+        return None
+    u2_o = np.empty(2 * nk_o, dtype=np.float64)
+    u2_o[0::2] = tha_o
+    u2_o[1::2] = -math.pi
+    v2_o = np.empty(2 * nk_o, dtype=np.float64)
+    v2_o[0::2] = v_1o
+    v2_o[1::2] = whi_o
+    u_out = u2_o[m2_o]
+    v_out = v2_o[m2_o]
+    src_out = np.repeat(np.arange(nk_o, dtype=np.int64), 2)[m2_o]
+
+    if not jordan_ok:
+        o_ord = u_out.argsort()
+        ou_s = u_out[o_ord]
+        ov_s = v_out[o_ord]
+        ov_max = np.maximum.accumulate(ov_s)
+        if not (
+            float(ou_s[0]) <= -math.pi + 1e-11
+            and float(ov_max[-1]) >= math.pi - 1e-11
+            and (ou_s.size == 1 or bool((ou_s[1:] <= ov_max[:-1] + 1e-11).all()))
+        ):
+            return None
+
+    # 3. Compute exact inner-bore arrays directly from `cl` intervals (zero outer-arch pollution).
+    d1_in = dp_i[src_in]
+    phi1_in = phi_i[src_in]
+    srm_in = srm_i[src_in]
+    fid_in = fid_i[src_in]
+    w_in = v_in - u_in
+    mid_in = 0.5 * (u_in + v_in)
+    c_lo = np.cos(u_in - phi1_in)
+    c_hi = np.cos(v_in - phi1_in)
+    c_md = np.cos(mid_in - phi1_in)
+    r_md = np.where(c_md > 1e-12, d1_in / np.where(c_md > 1e-12, c_md, 1.0), d1_in)
+    r_lo = np.where(c_lo > 1e-12, d1_in / np.where(c_lo > 1e-12, c_lo, 1.0), r_md)
+    r_hi = np.where(c_hi > 1e-12, d1_in / np.where(c_hi > 1e-12, c_hi, 1.0), r_md)
+    inw_r_max = np.minimum(np.maximum(np.maximum(r_lo, r_hi), r_md), srm_in)
+    inw_r_min = np.minimum(np.minimum(np.minimum(r_lo, r_hi), r_md), srm_in)
+    two_pi = 2.0 * math.pi
+    a_chk = np.where(phi1_in < u_in - 1e-15, phi1_in + two_pi, phi1_in)
+    a_chk = np.where(a_chk > v_in + 1e-15, a_chk - two_pi, a_chk)
+    in_phi1 = (a_chk >= u_in) & (a_chk <= v_in)
+    inw_r_min = np.where(in_phi1, np.minimum(inw_r_min, d1_in), inw_r_min)
+    inw_lid = np.full(u_in.size, cl_lid, dtype=np.int64)
+
+    # 4. Exact S_near outward wall extraction using running proven upper bound r_wall_ub.
+    if has_wall_cut and (not jordan_ok):
+        near_src_m = dorig_o <= r_cut
+        if not near_src_m.any():
+            return {
+                "axis_blocked": False,
+                "loops": loops,
+                "inw_width": w_in,
+                "inw_r_min": inw_r_min,
+                "inw_r_max": inw_r_max,
+                "inw_wall": None,
+                "inw_loop_id": inw_lid,
+                "inw_face_id": fid_in,
+                "wall_params": None,
+                "all_exit_covered": True,
+            }
+        near_rec_m = near_src_m[src_out]
+        u_near = u_out[near_rec_m]
+        v_near = v_out[near_rec_m]
+        src_near = src_out[near_rec_m]
+    else:
+        u_near = u_out
+        v_near = v_out
+        src_near = src_out
+
+    ang_all = np.empty(2 + u_in.size + v_in.size + u_near.size + v_near.size, dtype=np.float64)
+    p = 2
+    ang_all[0] = -math.pi
+    ang_all[1] = math.pi
+    ang_all[p : p + u_in.size] = u_in
+    p += u_in.size
+    ang_all[p : p + v_in.size] = v_in
+    p += v_in.size
+    ang_all[p : p + u_near.size] = u_near
+    p += u_near.size
+    ang_all[p:] = v_near
+    angles = _cluster_sorted_values(ang_all, tol=1e-11)
+    if angles.size < 2:
+        return None
+    lo_all = angles[:-1]
+    hi_all = angles[1:]
+    valid_sec = (hi_all - lo_all) > 1e-11
+    if not valid_sec.any():
+        return None
+    lo_s = lo_all[valid_sec]
+    hi_s = hi_all[valid_sec]
+    mids = 0.5 * (lo_s + hi_s)
+
+    q0_o = mids.searchsorted(u_near, side="left")
+    q1_o = mids.searchsorted(v_near, side="right")
+    cnt_o = np.maximum(0, q1_o - q0_o)
+    total_pairs = int(cnt_o.sum())
+    if total_pairs == 0:
+        return {
+            "axis_blocked": False,
+            "loops": loops,
+            "inw_width": w_in,
+            "inw_r_min": inw_r_min,
+            "inw_r_max": inw_r_max,
+            "inw_wall": None,
+            "inw_loop_id": inw_lid,
+            "inw_face_id": fid_in,
+            "wall_params": None,
+            "all_exit_covered": True,
+        }
+
+    nz_o = (cnt_o > 0).nonzero()[0]
+    cnt_nz = cnt_o[nz_o]
+    q0_nz = q0_o[nz_o]
+    seg_pair = np.repeat(nz_o, cnt_nz)
+    starts = np.empty(cnt_nz.size, dtype=np.int64)
+    starts[0] = 0
+    if cnt_nz.size > 1:
+        np.cumsum(cnt_nz[:-1], out=starts[1:])
+    q_pair = np.repeat(q0_nz - starts, cnt_nz) + np.arange(total_pairs, dtype=np.int64)
+
+    phi_o = np.arctan2(ny_o, nx_o)
+    ax_nr = ax_oc[src_near]
+    ay_nr = ay_oc[src_near]
+    bx_nr = bx_oc[src_near]
+    by_nr = by_oc[src_near]
+    cross_nr = ax_nr * by_nr - ay_nr * bx_nr
+    dx_nr = bx_nr - ax_nr
+    dy_nr = by_nr - ay_nr
+    dp_nr = dp_o[src_near]
+    phi_nr = phi_o[src_near]
+
+    cm = np.cos(mids)
+    sm = np.sin(mids)
+    denom = cm[q_pair] * dy_nr[seg_pair] - sm[q_pair] * dx_nr[seg_pair]
+    ok_den = np.abs(denom) > 1e-15
+    r_val = np.where(ok_den, cross_nr[seg_pair] / np.where(ok_den, denom, 1.0), np.nan)
+    ok_hit = ok_den & np.isfinite(r_val) & (r_val > 0.0)
+    q_h = q_pair[ok_hit]
+    s_h = seg_pair[ok_hit]
+    r_h = r_val[ok_hit]
+    if q_h.size == 0:
+        return {
+            "axis_blocked": False,
+            "loops": loops,
+            "inw_width": w_in,
+            "inw_r_min": inw_r_min,
+            "inw_r_max": inw_r_max,
+            "inw_wall": None,
+            "inw_loop_id": inw_lid,
+            "inw_face_id": fid_in,
+            "wall_params": None,
+            "all_exit_covered": True,
+        }
+
+    order = np.lexsort((s_h, r_h, q_h))
+    q_ord = q_h[order]
+    s_ord = s_h[order]
+    is_first = np.empty(q_ord.size, dtype=bool)
+    is_first[0] = True
+    if q_ord.size > 1:
+        is_first[1:] = q_ord[1:] != q_ord[:-1]
+    hit_qs = q_ord[is_first]
+    first_out = s_ord[is_first]
+
+    mids_h = mids[hit_qs]
+    in_idx = np.clip(u_in.searchsorted(mids_h, side="right") - 1, 0, u_in.size - 1)
+    if (mids_h > v_in[in_idx] + 1e-11).any():
+        return None
+    lo_c = np.maximum(np.maximum(lo_s[hit_qs], u_in[in_idx]), u_near[first_out])
+    hi_c = np.minimum(np.minimum(hi_s[hit_qs], v_in[in_idx]), v_near[first_out])
+    bad_c = hi_c < lo_c
+    lo_c = np.where(bad_c, mids_h, lo_c)
+    hi_c = np.where(bad_c, mids_h, hi_c)
+
+    return {
+        "axis_blocked": False,
+        "loops": loops,
+        "inw_width": w_in,
+        "inw_r_min": inw_r_min,
+        "inw_r_max": inw_r_max,
+        "inw_wall": None,
+        "inw_loop_id": inw_lid,
+        "inw_face_id": fid_in,
+        "wall_params": (
+            in_idx,
+            d1_in[in_idx],
+            phi1_in[in_idx],
+            dp_nr[first_out],
+            phi_nr[first_out],
+            lo_c,
+            hi_c,
+        ),
+        "all_exit_covered": True,
+    }
+
+
 def _polar_compact_from_segments(
     c_ids: np.ndarray,
     n2c: np.ndarray,
@@ -1966,6 +2511,8 @@ def _polar_compact_from_segments(
     loops: List[Dict[str, Any]],
     *,
     r_enc_lb: float = 0.0,
+    r_wall_ub: float = math.inf,
+    edge_out_ok: Optional[np.ndarray] = None,
 ) -> Dict[str, Any]:
     """Run vectorized sparse polar sweep from pre-chained (p_a, p_b), deferring wall evaluation."""
     p_mid = 0.5 * (p_a + p_b)
@@ -1981,7 +2528,7 @@ def _polar_compact_from_segments(
     sdy = pb_y - pa_y
     sdd = sdx * sdx + sdy * sdy
     slam = -(pa_x * sdx + pa_y * sdy) / sdd
-    slam = np.where(sdd > 0.0, np.clip(slam, 0.0, 1.0), 0.0)
+    slam = np.where(sdd > 0.0, np.minimum(np.maximum(slam, 0.0), 1.0), 0.0)
     seg_d_orig = np.where(sdd > 0.0, np.hypot(pa_x + slam * sdx, pa_y + slam * sdy), np.hypot(pa_x, pa_y))
 
     near_orig_idx = (valid_nm & (seg_d_orig <= 1e-12)).nonzero()[0]
@@ -2000,6 +2547,27 @@ def _polar_compact_from_segments(
         & (np.abs(signed_dot) > 1e-11 * n2_norm * np.maximum(r_mid, 1e-12))
         & (seg_len > 1e-15)
     )
+    if (not axis_blocked) and r_enc_lb > 0.0 and len(loops) >= 2:
+        fast_res = _polar_fast_closed_inner(
+            c_ids,
+            n2_norm,
+            pa_x,
+            pa_y,
+            pb_x,
+            pb_y,
+            signed_dot,
+            valid_nm,
+            seg_d_orig,
+            seg_len,
+            keep,
+            tri_loop_id_arr,
+            loops,
+            r_enc_lb=r_enc_lb,
+            r_wall_ub=r_wall_ub,
+            edge_out_ok=edge_out_ok,
+        )
+        if fast_res is not None:
+            return fast_res
     # Exact far-loop inward pruning: when a closed inner CW bore loop is strictly enclosed inside r_enc_lb,
     # inward segments (signed_dot < 0) on other loops strictly behind closed_inner["r_max"] can NEVER be
     # first_hit and can NEVER be an outward exit (sign_dir > 0).
@@ -2272,6 +2840,8 @@ def _slice_slab_shared_compact(
     *,
     r_enc_lb: float = 0.0,
     allow_micro_end_reuse: bool = False,
+    r_wall_ub: float = math.inf,
+    _topo_cache: Optional[List[Any]] = None,
 ) -> Optional[List[Dict[str, Any]]]:
     """Evaluate (z_mid, z_lo, z_hi) sharing crossing setup & integer loop topology ONCE per slab.
 
@@ -2300,79 +2870,105 @@ def _slice_slab_shared_compact(
     k = len(c_ids)
 
     lone_is_above = ab.sum(axis=1) == 1
-    lone_mask = np.where(lone_is_above[:, None], ab, ~ab)
-    lone_idx = np.argmax(lone_mask, axis=1)
-    other1 = (lone_idx + 1) % 3
-    other2 = (lone_idx + 2) % 3
-    row = np.arange(k, dtype=np.int64)
+    cached_ok = False
+    if _topo_cache is not None and _topo_cache[0] is not None:
+        tc = _topo_cache[0]
+        if (
+            tc[0].size == c_ids.size
+            and np.array_equal(c_ids, tc[0])
+            and np.array_equal(lone_is_above, tc[1])
+            and np.array_equal(fc, tc[3])
+            and np.array_equal(zc, tc[4])
+            and np.array_equal(qc, tc[5])
+            and np.array_equal(n2c, tc[6])
+        ):
+            nxt_seg, prev_seg, use_ps, tri_loop_id_arr, n_closed_loops, row, zl, dz1, dz2, ql, dq1, dq2, n2_norm = tc[2]
+            cached_ok = True
 
-    vl_arr = fc[row, lone_idx].astype(np.int64, copy=False)
-    v1_arr = fc[row, other1].astype(np.int64, copy=False)
-    v2_arr = fc[row, other2].astype(np.int64, copy=False)
-    ek1 = np.minimum(vl_arr, v1_arr) * n_v + np.maximum(vl_arr, v1_arr)
-    ek2 = np.minimum(vl_arr, v2_arr) * n_v + np.maximum(vl_arr, v2_arr)
-    ek_s = np.where(lone_is_above, ek1, ek2)
-    ek_e = np.where(lone_is_above, ek2, ek1)
+    if not cached_ok:
+        lone_mask = np.where(lone_is_above[:, None], ab, ~ab)
+        lone_idx = np.argmax(lone_mask, axis=1)
+        other1 = (lone_idx + 1) % 3
+        other2 = (lone_idx + 2) % 3
+        row = np.arange(k, dtype=np.int64)
 
-    order_s = ek_s.argsort()
-    sorted_s = ek_s[order_s]
-    if k > 1 and (sorted_s[1:] == sorted_s[:-1]).any():
-        return None
+        vl_arr = fc[row, lone_idx].astype(np.int64, copy=False)
+        v1_arr = fc[row, other1].astype(np.int64, copy=False)
+        v2_arr = fc[row, other2].astype(np.int64, copy=False)
+        ek1 = np.minimum(vl_arr, v1_arr) * n_v + np.maximum(vl_arr, v1_arr)
+        ek2 = np.minimum(vl_arr, v2_arr) * n_v + np.maximum(vl_arr, v2_arr)
+        ek_s = np.where(lone_is_above, ek1, ek2)
+        ek_e = np.where(lone_is_above, ek2, ek1)
 
-    pos_nxt = sorted_s.searchsorted(ek_e)
-    in_b = pos_nxt < k
-    pos_c = np.where(in_b, pos_nxt, 0)
-    matched_nxt = in_b & (sorted_s[pos_c] == ek_e)
-    if not matched_nxt.all():
-        return None
-    nxt_seg = order_s[pos_c]
+        order_s = ek_s.argsort()
+        sorted_s = ek_s[order_s]
+        if k > 1 and (sorted_s[1:] == sorted_s[:-1]).any():
+            return None
 
-    # Pure integer cycle finding ONCE for all 3 heights (zero float ops in Python loop!)
-    nxt_list = nxt_seg.tolist()
-    visited = [False] * k
-    tri_loop_id = [-1] * k
-    n_closed_loops = 0
-    all_closed = True
-    for start_i in range(k):
-        if visited[start_i]:
-            continue
-        lid = n_closed_loops
-        cur = start_i
-        n_segs = 0
-        closed = False
-        while cur >= 0 and not visited[cur]:
-            visited[cur] = True
-            tri_loop_id[cur] = lid
-            n_segs += 1
-            cur = nxt_list[cur]
-            if cur == start_i:
-                closed = True
+        pos_nxt = sorted_s.searchsorted(ek_e)
+        in_b = pos_nxt < k
+        pos_c = np.where(in_b, pos_nxt, 0)
+        matched_nxt = in_b & (sorted_s[pos_c] == ek_e)
+        if not matched_nxt.all():
+            return None
+        nxt_seg = order_s[pos_c]
+
+        # Pure integer cycle finding ONCE for all 3 heights (zero float ops in Python loop!)
+        nxt_list = nxt_seg.tolist()
+        visited = [False] * k
+        tri_loop_id = [-1] * k
+        n_closed_loops = 0
+        all_closed = True
+        for start_i in range(k):
+            if visited[start_i]:
+                continue
+            lid = n_closed_loops
+            cur = start_i
+            n_segs = 0
+            closed = False
+            while cur >= 0 and not visited[cur]:
+                visited[cur] = True
+                tri_loop_id[cur] = lid
+                n_segs += 1
+                cur = nxt_list[cur]
+                if cur == start_i:
+                    closed = True
+                    break
+            if closed and n_segs >= 3:
+                n_closed_loops += 1
+            else:
+                all_closed = False
                 break
-        if closed and n_segs >= 3:
-            n_closed_loops += 1
-        else:
-            all_closed = False
-            break
-    if not all_closed or n_closed_loops == 0:
-        return None
+        if not all_closed or n_closed_loops == 0:
+            return None
 
-    tri_loop_id_arr = np.asarray(tri_loop_id, dtype=np.int64)
-    prev_seg = np.empty(k, dtype=np.int64)
-    prev_seg[nxt_seg] = row
-    use_ps = row <= prev_seg
+        tri_loop_id_arr = np.asarray(tri_loop_id, dtype=np.int64)
+        prev_seg = np.empty(k, dtype=np.int64)
+        prev_seg[nxt_seg] = row
+        use_ps = row <= prev_seg
 
-    zl = zc[row, lone_idx]
-    inv_dz1 = 1.0 / (zc[row, other1] - zl)
-    inv_dz2 = 1.0 / (zc[row, other2] - zl)
-    ql = qc[row, lone_idx]
-    dq1 = qc[row, other1] - ql
-    dq2 = qc[row, other2] - ql
-    n2_norm = np.hypot(n2c[:, 0], n2c[:, 1])
+        zl = zc[row, lone_idx]
+        dz1 = zc[row, other1] - zl
+        dz2 = zc[row, other2] - zl
+        ql = qc[row, lone_idx]
+        dq1 = qc[row, other1] - ql
+        dq2 = qc[row, other2] - ql
+        n2_norm = np.hypot(n2c[:, 0], n2c[:, 1])
+        if _topo_cache is not None:
+            _topo_cache[0] = (
+                c_ids,
+                lone_is_above,
+                (nxt_seg, prev_seg, use_ps, tri_loop_id_arr, n_closed_loops, row, zl, dz1, dz2, ql, dq1, dq2, n2_norm),
+                fc,
+                zc,
+                qc,
+                n2c,
+            )
 
     # Compute loop geometry for all 3 heights in ONE stacked NumPy pass (3x fewer dispatches)
     zs_3 = np.array([z_mid, z_lo, z_hi], dtype=np.float64)[:, None]  # (3, 1)
-    t1_3 = (zs_3 - zl[None, :]) * inv_dz1[None, :]  # (3, k)
-    t2_3 = (zs_3 - zl[None, :]) * inv_dz2[None, :]  # (3, k)
+    t1_3 = (zs_3 - zl[None, :]) / dz1[None, :]  # (3, k)
+    t2_3 = (zs_3 - zl[None, :]) / dz2[None, :]  # (3, k)
     p_a_3 = ql[None, :, :] + t1_3[:, :, None] * dq1[None, :, :]  # (3, k, 2)
     p_b_3 = ql[None, :, :] + t2_3[:, :, None] * dq2[None, :, :]  # (3, k, 2)
 
@@ -2389,7 +2985,7 @@ def _slice_slab_shared_compact(
     r0_3 = np.hypot(x0_3, y0_3)
     r_seg_max_3 = np.maximum(r0_3, r0_3[:, nxt_seg])
     llam_3 = -(x0_3 * ldx_3 + y0_3 * ldy_3) / ldd_3
-    llam_3 = np.where(ldd_3 > 0.0, np.clip(llam_3, 0.0, 1.0), 0.0)
+    llam_3 = np.where(ldd_3 > 0.0, np.minimum(np.maximum(llam_3, 0.0), 1.0), 0.0)
     d_orig_3 = np.where(ldd_3 > 0.0, np.hypot(x0_3 + llam_3 * ldx_3, y0_3 + llam_3 * ldy_3), r0_3)
     cross_01_3 = x0_3 * y1_3 - y0_3 * x1_3
     w_step_3 = np.where(
@@ -2489,6 +3085,11 @@ def _slice_slab_shared_compact(
                     False,
                     loops_3[0],
                     r_enc_lb=r_enc_lb,
+                    r_wall_ub=r_wall_ub,
+                    edge_out_ok=(
+                        n2c[:, 0] * (pe_3[0, :, 1] - ps_3[0, :, 1])
+                        - n2c[:, 1] * (pe_3[0, :, 0] - ps_3[0, :, 0])
+                    ) > 0.0,
                 )
                 if not res_mid_only["axis_blocked"]:
                     return [
@@ -2497,6 +3098,68 @@ def _slice_slab_shared_compact(
                         _empty_compact_slice(False, loops_3[2]),
                     ]
                 return [res_mid_only]
+
+    # When closed_inner exists on all 3 heights and r_enc_lb > 0, running the isolated star-shaped
+    # fast path per height avoids stacking 3*k outer-arch segments into one giant lexsort/searchsorted.
+    if r_enc_lb > 0.0 and n_closed_loops >= 2 and not blocked_3[0] and not blocked_3[1] and not blocked_3[2]:
+        fast_3: List[Dict[str, Any]] = []
+        all_fast = True
+        with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+            for idx_h in range(3):
+                pa_h = p_a_3[idx_h]
+                pb_h = p_b_3[idx_h]
+                ps_h = ps_3[idx_h]
+                pe_h = pe_3[idx_h]
+                edge_out_h = (n2c[:, 0] * (pe_h[:, 1] - ps_h[:, 1]) - n2c[:, 1] * (pe_h[:, 0] - ps_h[:, 0])) > 0.0
+                pm_h = 0.5 * (pa_h + pb_h)
+                sd_h = n2c[:, 0] * pm_h[:, 0] + n2c[:, 1] * pm_h[:, 1]
+                vnm_h = n2_norm > 1e-12
+                sdx_h = pb_h[:, 0] - pa_h[:, 0]
+                sdy_h = pb_h[:, 1] - pa_h[:, 1]
+                sdd_h = sdx_h * sdx_h + sdy_h * sdy_h
+                pos_sdd_h = sdd_h > 0.0
+                safe_sdd_h = np.where(pos_sdd_h, sdd_h, 1.0)
+                slam_h = np.where(pos_sdd_h, np.clip(-(pa_h[:, 0] * sdx_h + pa_h[:, 1] * sdy_h) / safe_sdd_h, 0.0, 1.0), 0.0)
+                sdo_h = np.where(
+                    pos_sdd_h,
+                    np.hypot(pa_h[:, 0] + slam_h * sdx_h, pa_h[:, 1] + slam_h * sdy_h),
+                    np.hypot(pa_h[:, 0], pa_h[:, 1]),
+                )
+                if (vnm_h & (sdo_h <= 1e-12)).any():
+                    all_fast = False
+                    break
+                slen_h = np.hypot(sdx_h, sdy_h)
+                rm_h = np.hypot(pm_h[:, 0], pm_h[:, 1])
+                keep_h = (
+                    vnm_h
+                    & (sdo_h > 1e-13)
+                    & (np.abs(sd_h) > 1e-11 * n2_norm * np.maximum(rm_h, 1e-12))
+                    & (slen_h > 1e-15)
+                )
+                fr_h = _polar_fast_closed_inner(
+                    c_ids,
+                    n2_norm,
+                    pa_h[:, 0],
+                    pa_h[:, 1],
+                    pb_h[:, 0],
+                    pb_h[:, 1],
+                    sd_h,
+                    vnm_h,
+                    sdo_h,
+                    slen_h,
+                    keep_h,
+                    tri_loop_id_arr,
+                    loops_3[idx_h],
+                    r_enc_lb=r_enc_lb,
+                    r_wall_ub=r_wall_ub,
+                    edge_out_ok=edge_out_h,
+                )
+                if fr_h is None:
+                    all_fast = False
+                    break
+                fast_3.append(fr_h)
+        if all_fast:
+            return fast_3
 
     # Stack all 3 heights into ONE vectorized polar-segment + sparse-expansion + lexsort pass (3x fewer NumPy dispatches!)
     pa_all = p_a_3.reshape(3 * k, 2)
@@ -2520,7 +3183,7 @@ def _slice_slab_shared_compact(
     sdy = pb_y - pa_y
     sdd = sdx * sdx + sdy * sdy
     slam = -(pa_x * sdx + pa_y * sdy) / sdd
-    slam = np.where(sdd > 0.0, np.clip(slam, 0.0, 1.0), 0.0)
+    slam = np.where(sdd > 0.0, np.minimum(np.maximum(slam, 0.0), 1.0), 0.0)
     seg_d_orig = np.where(sdd > 0.0, np.hypot(pa_x + slam * sdx, pa_y + slam * sdy), np.hypot(pa_x, pa_y))
 
     near_orig_idx = (valid_nm & (seg_d_orig <= 1e-12)).nonzero()[0]
@@ -3221,6 +3884,8 @@ def _slice_plane_polar_analysis(
     _compact: bool = False,
     _r_enc_lb: float = 0.0,
     _skip_polar_if_closed: bool = False,
+    _r_wall_ub: float = math.inf,
+    _topo_cache: Optional[List[Any]] = None,
 ) -> Dict[str, Any]:
     """Exact 2D manifold closed-loop topology & sparse polar-event sweep on z = z_slice."""
     if active_ids.size == 0:
@@ -3262,6 +3927,87 @@ def _slice_plane_polar_analysis(
 
     # For each crossing triangle, find the lone vertex on one side of z_slice and interpolate the two edges
     lone_is_above = ab.sum(axis=1) == 1
+    cached_ok = False
+    if _compact and _topo_cache is not None and _topo_cache[0] is not None:
+        tc = _topo_cache[0]
+        if (
+            tc[0].size == c_ids.size
+            and np.array_equal(c_ids, tc[0])
+            and np.array_equal(lone_is_above, tc[1])
+            and np.array_equal(fc, tc[3])
+            and np.array_equal(zc, tc[4])
+            and np.array_equal(qc, tc[5])
+            and np.array_equal(n2c, tc[6])
+        ):
+            nxt_seg, prev_seg, use_ps, tri_loop_id_arr, n_closed_loops, row, zl, dz1, dz2, ql, dq1, dq2, n2_norm = tc[2]
+            cached_ok = True
+
+    if cached_ok:
+        t1 = (z_slice - zl) / dz1
+        t2 = (z_slice - zl) / dz2
+        p_a = ql + t1[:, None] * dq1
+        p_b = ql + t2[:, None] * dq2
+        ps_arr = np.where(lone_is_above[:, None], p_a, p_b)
+        pe_arr = np.where(lone_is_above[:, None], p_b, p_a)
+        p0 = np.where(use_ps[:, None], ps_arr, pe_arr[prev_seg])
+        p1 = p0[nxt_seg]
+        x0, y0 = p0[:, 0], p0[:, 1]
+        x1, y1 = p1[:, 0], p1[:, 1]
+        ldx, ldy = x1 - x0, y1 - y0
+        ldd = ldx * ldx + ldy * ldy
+        r0 = np.hypot(x0, y0)
+        r_seg_max = np.maximum(r0, r0[nxt_seg])
+        llam = np.where(ldd > 0.0, np.minimum(np.maximum(-(x0 * ldx + y0 * ldy) / ldd, 0.0), 1.0), 0.0)
+        d_orig = np.where(ldd > 0.0, np.hypot(x0 + llam * ldx, y0 + llam * ldy), r0)
+        cross_01 = x0 * y1 - y0 * x1
+        w_step = np.where(
+            y0 <= 0.0,
+            np.where((y1 > 0.0) & (cross_01 > 0.0), 1, 0),
+            np.where((y1 <= 0.0) & (cross_01 < 0.0), -1, 0),
+        )
+        loop_w = np.bincount(tri_loop_id_arr, weights=w_step, minlength=n_closed_loops)
+        loop_area2 = np.bincount(tri_loop_id_arr, weights=cross_01, minlength=n_closed_loops)
+        loop_rmin = np.full(n_closed_loops, math.inf, dtype=np.float64)
+        loop_rmax = np.zeros(n_closed_loops, dtype=np.float64)
+        np.minimum.at(loop_rmin, tri_loop_id_arr, d_orig)
+        np.maximum.at(loop_rmax, tri_loop_id_arr, r_seg_max)
+        axis_blocked = bool((d_orig <= 1e-13).any()) or (int(round(float(loop_w.sum()))) != 0)
+        loops = [
+            {
+                "loop_id": lid_i,
+                "winding": int(round(float(loop_w[lid_i]))),
+                "area": 0.5 * float(loop_area2[lid_i]),
+                "r_min": float(loop_rmin[lid_i]),
+                "r_max": float(loop_rmax[lid_i]),
+            }
+            for lid_i in range(n_closed_loops)
+        ]
+        if _skip_polar_if_closed and (not axis_blocked) and _r_enc_lb > 0.0 and loops:
+            g_rmin = min(lp["r_min"] for lp in loops)
+            cwh = [lp for lp in loops if lp["winding"] == -1 and lp["area"] < 0.0]
+            ccwo = [lp for lp in loops if lp["winding"] == 1 and lp["area"] > 0.0]
+            if cwh and ccwo:
+                cl = min(cwh, key=lambda lp: lp["r_min"])
+                max_oa = max(lp["area"] for lp in ccwo)
+                if cl["r_max"] <= _r_enc_lb and cl["r_min"] <= g_rmin + 1e-9 and max_oa > abs(cl["area"]):
+                    return _empty_compact_slice(False, loops)
+        return _polar_compact_from_segments(
+            c_ids,
+            n2c,
+            n2_norm,
+            p_a,
+            p_b,
+            tri_loop_id_arr,
+            axis_blocked,
+            loops,
+            r_enc_lb=_r_enc_lb,
+            r_wall_ub=_r_wall_ub,
+            edge_out_ok=(
+                n2c[:, 0] * (pe_arr[:, 1] - ps_arr[:, 1])
+                - n2c[:, 1] * (pe_arr[:, 0] - ps_arr[:, 0])
+            ) > 0.0,
+        )
+
     lone_mask = np.where(lone_is_above[:, None], ab, ~ab)
     lone_idx = np.argmax(lone_mask, axis=1)  # (k,)
     other1 = (lone_idx + 1) % 3
@@ -3280,14 +4026,6 @@ def _slice_plane_polar_analysis(
     dq2 = qc[row, other2] - ql
     p_a = ql + t1[:, None] * dq1  # (k, 2)
     p_b = ql + t2[:, None] * dq2  # (k, 2)
-    if _compact:
-        with np.errstate(divide="ignore", invalid="ignore"):
-            spd1 = np.hypot(dq1[:, 0], dq1[:, 1]) / np.abs(dz1)
-            spd2 = np.hypot(dq2[:, 0], dq2[:, 1]) / np.abs(dz2)
-        m_spd = float(max(spd1.max(), spd2.max()))
-        max_edge_speed = m_spd if math.isfinite(m_spd) else math.inf
-    else:
-        max_edge_speed = math.inf
 
     # 1. Vectorized loop chaining via int64 undirected edge keys u_min * n_v + u_max
     vl_arr = fc[row, lone_idx].astype(np.int64, copy=False)
@@ -3314,7 +4052,8 @@ def _slice_plane_polar_analysis(
     # Exact first-writer-wins canonical edge points in interleaved (s0, e0, s1, e1, ...) order
     ps_arr = np.where(lone_is_above[:, None], p_a, p_b)
     pe_arr = np.where(lone_is_above[:, None], p_b, p_a)
-    if matched_nxt.all():
+    all_matched = bool(matched_nxt.all())
+    if all_matched:
         # Closed permutation fast path: ek_s[i] appears at 2*i (ps_arr[i]) and 2*prev[i]+1 (pe_arr[prev[i]]).
         # 2*i < 2*prev[i] + 1 iff i <= prev[i], so first-writer-wins needs zero np.unique / searchsorted!
         prev_seg = np.empty(k, dtype=np.int64)
@@ -3342,11 +4081,13 @@ def _slice_plane_polar_analysis(
     ldy = y1 - y0
     ldd = ldx * ldx + ldy * ldy
     r0 = np.hypot(x0, y0)
-    r1 = np.hypot(x1, y1)
-    r_seg_max = np.maximum(r0, r1)
+    if all_matched:
+        r_seg_max = np.maximum(r0, r0[nxt_seg])
+    else:
+        r_seg_max = np.maximum(r0, np.hypot(x1, y1))
     with np.errstate(divide="ignore", invalid="ignore"):
         llam = -(x0 * ldx + y0 * ldy) / ldd
-    llam = np.where(ldd > 0.0, np.clip(llam, 0.0, 1.0), 0.0)
+    llam = np.where(ldd > 0.0, np.minimum(np.maximum(llam, 0.0), 1.0), 0.0)
     d_orig = np.where(ldd > 0.0, np.hypot(x0 + llam * ldx, y0 + llam * ldy), r0)
     cross_01 = x0 * y1 - y0 * x1
     w_step = np.where(
@@ -3354,6 +4095,90 @@ def _slice_plane_polar_analysis(
         np.where((y1 > 0.0) & (cross_01 > 0.0), 1, 0),
         np.where((y1 <= 0.0) & (cross_01 < 0.0), -1, 0),
     )
+
+    # Compact fast path: pure-integer cycle finding + vectorized bincount/minimum.at/maximum.at
+    # (eliminates 5x .tolist() and millions of Python area2_terms.append() calls).
+    if _compact and all_matched:
+        nxt_list = nxt_seg.tolist()
+        visited = [False] * k
+        tri_loop_id = [-1] * k
+        n_closed_loops = 0
+        all_closed = True
+        for start_i in range(k):
+            if visited[start_i]:
+                continue
+            lid = n_closed_loops
+            cur = start_i
+            n_segs = 0
+            closed = False
+            while cur >= 0 and not visited[cur]:
+                visited[cur] = True
+                tri_loop_id[cur] = lid
+                n_segs += 1
+                cur = nxt_list[cur]
+                if cur == start_i:
+                    closed = True
+                    break
+            if closed and n_segs >= 3:
+                n_closed_loops += 1
+            else:
+                all_closed = False
+                break
+        if all_closed and n_closed_loops > 0:
+            tri_loop_id_arr = np.asarray(tri_loop_id, dtype=np.int64)
+            n2_norm = np.hypot(n2c[:, 0], n2c[:, 1])
+            if _topo_cache is not None:
+                _topo_cache[0] = (
+                    c_ids,
+                    lone_is_above,
+                    (nxt_seg, prev_seg, use_ps, tri_loop_id_arr, n_closed_loops, row, zl, dz1, dz2, ql, dq1, dq2, n2_norm),
+                    fc,
+                    zc,
+                    qc,
+                    n2c,
+                )
+            loop_w = np.bincount(tri_loop_id_arr, weights=w_step, minlength=n_closed_loops)
+            loop_area2 = np.bincount(tri_loop_id_arr, weights=cross_01, minlength=n_closed_loops)
+            loop_rmin = np.full(n_closed_loops, math.inf, dtype=np.float64)
+            loop_rmax = np.zeros(n_closed_loops, dtype=np.float64)
+            np.minimum.at(loop_rmin, tri_loop_id_arr, d_orig)
+            np.maximum.at(loop_rmax, tri_loop_id_arr, r_seg_max)
+            axis_blocked = bool((d_orig <= 1e-13).any()) or (int(round(float(loop_w.sum()))) != 0)
+            loops = [
+                {
+                    "loop_id": lid_i,
+                    "winding": int(round(float(loop_w[lid_i]))),
+                    "area": 0.5 * float(loop_area2[lid_i]),
+                    "r_min": float(loop_rmin[lid_i]),
+                    "r_max": float(loop_rmax[lid_i]),
+                }
+                for lid_i in range(n_closed_loops)
+            ]
+            if _skip_polar_if_closed and (not axis_blocked) and _r_enc_lb > 0.0 and loops:
+                g_rmin = min(lp["r_min"] for lp in loops)
+                cwh = [lp for lp in loops if lp["winding"] == -1 and lp["area"] < 0.0]
+                ccwo = [lp for lp in loops if lp["winding"] == 1 and lp["area"] > 0.0]
+                if cwh and ccwo:
+                    cl = min(cwh, key=lambda lp: lp["r_min"])
+                    max_oa = max(lp["area"] for lp in ccwo)
+                    if cl["r_max"] <= _r_enc_lb and cl["r_min"] <= g_rmin + 1e-9 and max_oa > abs(cl["area"]):
+                        return _empty_compact_slice(False, loops)
+            return _polar_compact_from_segments(
+                c_ids,
+                n2c,
+                n2_norm,
+                p_a,
+                p_b,
+                tri_loop_id_arr,
+                axis_blocked,
+                loops,
+                r_enc_lb=_r_enc_lb,
+                r_wall_ub=_r_wall_ub,
+                edge_out_ok=(
+                    n2c[:, 0] * (pe_arr[:, 1] - ps_arr[:, 1])
+                    - n2c[:, 1] * (pe_arr[:, 0] - ps_arr[:, 0])
+                ) > 0.0,
+            )
 
     visited = [False] * k
     tri_loop_id = [-1] * k
@@ -3449,7 +4274,7 @@ def _slice_plane_polar_analysis(
     sdd = sdx * sdx + sdy * sdy
     with np.errstate(divide="ignore", invalid="ignore"):
         slam = -(pa_x * sdx + pa_y * sdy) / sdd
-    slam = np.where(sdd > 0.0, np.clip(slam, 0.0, 1.0), 0.0)
+    slam = np.where(sdd > 0.0, np.minimum(np.maximum(slam, 0.0), 1.0), 0.0)
     seg_d_orig = np.where(sdd > 0.0, np.hypot(pa_x + slam * sdx, pa_y + slam * sdy), np.hypot(pa_x, pa_y))
 
     near_orig_idx = (valid_nm & (seg_d_orig <= 1e-12)).nonzero()[0]
@@ -3798,7 +4623,6 @@ def _slice_plane_polar_analysis(
             "inw_loop_id": inw_loop_id,
             "inw_face_id": inw_face_id,
             "brk_deferred": brk_deferred,
-            "max_edge_speed": max_edge_speed,
         }
 
     # Full legacy dict list for direct callers / unit tests
@@ -3891,6 +4715,901 @@ def _build_z_events_for_faces(
     if z_events[-1] < height:
         z_events = np.concatenate((z_events, [height]))
     return z_events
+
+
+def _tri_2d_r_min(q_tri: np.ndarray) -> np.ndarray:
+    """Exact 2D distance from origin to each triangle's boundary (exact when origin is outside)."""
+    a = q_tri[:, 0]
+    b = q_tri[:, 1]
+    c = q_tri[:, 2]
+    dmin = np.full(q_tri.shape[0], math.inf, dtype=np.float64)
+    for p0, p1 in ((a, b), (b, c), (c, a)):
+        p0x = p0[:, 0]
+        p0y = p0[:, 1]
+        dx = p1[:, 0] - p0x
+        dy = p1[:, 1] - p0y
+        dd = dx * dx + dy * dy
+        pos = dd > 0.0
+        lam = np.where(
+            pos,
+            np.minimum(np.maximum(-(p0x * dx + p0y * dy) / np.where(pos, dd, 1.0), 0.0), 1.0),
+            0.0,
+        )
+        dmin = np.minimum(dmin, np.hypot(p0x + lam * dx, p0y + lam * dy))
+    return dmin
+
+
+def _extract_single_inner_cw_loop(
+    q2: np.ndarray,
+    z: np.ndarray,
+    faces: np.ndarray,
+    n2: np.ndarray,
+    active_ids: np.ndarray,
+    z_slice: float,
+    *,
+    r_enc_lb: float,
+    min_outer_r: float,
+    topo_cache: List[Any],
+) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, float, float, float]]:
+    """Extract & verify a single strictly inward star-shaped CW bore loop at z = z_slice."""
+    k_act = active_ids.size
+    if k_act < 3:
+        return None
+    n_v = int(q2.shape[0])
+    fa = faces[active_ids]
+    zf = z[fa]
+    ab = zf > z_slice
+    n_above = ab.sum(axis=1)
+    cross = (n_above == 1) | (n_above == 2)
+    c_ids = active_ids[cross]
+    k = c_ids.size
+    if k < 3:
+        return None
+    fc = fa[cross]
+    zc = zf[cross]
+    ab_c = ab[cross]
+    qc = q2[fc]
+    n2c = n2[c_ids]
+    lone_is_above = ab_c.sum(axis=1) == 1
+
+    cached_ok = False
+    tc = topo_cache[0]
+    if (
+        tc is not None
+        and tc[0].size == k
+        and np.array_equal(c_ids, tc[0])
+        and np.array_equal(lone_is_above, tc[1])
+        and np.array_equal(fc, tc[3])
+        and np.array_equal(zc, tc[4])
+        and np.array_equal(qc, tc[5])
+        and np.array_equal(n2c, tc[6])
+    ):
+        nxt_seg, prev_seg, use_ps, n_closed_loops, zl, dz1, dz2, ql, dq1, dq2, n2_norm = tc[2]
+        cached_ok = True
+
+    if not cached_ok:
+        lone_mask = np.where(lone_is_above[:, None], ab_c, ~ab_c)
+        lone_idx = np.argmax(lone_mask, axis=1)
+        other1 = (lone_idx + 1) % 3
+        other2 = (lone_idx + 2) % 3
+        row = np.arange(k, dtype=np.int64)
+        vl_arr = fc[row, lone_idx].astype(np.int64, copy=False)
+        v1_arr = fc[row, other1].astype(np.int64, copy=False)
+        v2_arr = fc[row, other2].astype(np.int64, copy=False)
+        ek1 = np.minimum(vl_arr, v1_arr) * n_v + np.maximum(vl_arr, v1_arr)
+        ek2 = np.minimum(vl_arr, v2_arr) * n_v + np.maximum(vl_arr, v2_arr)
+        ek_s = np.where(lone_is_above, ek1, ek2)
+        ek_e = np.where(lone_is_above, ek2, ek1)
+        order_s = ek_s.argsort()
+        sorted_s = ek_s[order_s]
+        if (sorted_s[1:] == sorted_s[:-1]).any():
+            return None
+        pos_nxt = sorted_s.searchsorted(ek_e)
+        in_b = pos_nxt < k
+        pos_c = np.where(in_b, pos_nxt, 0)
+        if not (in_b & (sorted_s[pos_c] == ek_e)).all():
+            return None
+        nxt_seg = order_s[pos_c]
+        nxt_list = nxt_seg.tolist()
+        visited = [False] * k
+        cur = 0
+        count = 0
+        while not visited[cur]:
+            visited[cur] = True
+            count += 1
+            cur = nxt_list[cur]
+            if cur == 0:
+                break
+        if count != k or cur != 0:
+            return None
+        n_closed_loops = 1
+        prev_seg = np.empty(k, dtype=np.int64)
+        prev_seg[nxt_seg] = row
+        use_ps = row <= prev_seg
+        zl = zc[row, lone_idx]
+        dz1 = zc[row, other1] - zl
+        dz2 = zc[row, other2] - zl
+        ql = qc[row, lone_idx]
+        dq1 = qc[row, other1] - ql
+        dq2 = qc[row, other2] - ql
+        n2_norm = np.hypot(n2c[:, 0], n2c[:, 1])
+        topo_cache[0] = (
+            c_ids,
+            lone_is_above,
+            (nxt_seg, prev_seg, use_ps, n_closed_loops, zl, dz1, dz2, ql, dq1, dq2, n2_norm),
+            fc,
+            zc,
+            qc,
+            n2c,
+        )
+
+    t1 = (z_slice - zl) / dz1
+    t2 = (z_slice - zl) / dz2
+    p_a = ql + t1[:, None] * dq1
+    p_b = ql + t2[:, None] * dq2
+    ps_arr = np.where(lone_is_above[:, None], p_a, p_b)
+    pe_arr = np.where(lone_is_above[:, None], p_b, p_a)
+    p0 = np.where(use_ps[:, None], ps_arr, pe_arr[prev_seg])
+    p1 = p0[nxt_seg]
+    x0, y0 = p0[:, 0], p0[:, 1]
+    x1, y1 = p1[:, 0], p1[:, 1]
+    ldx, ldy = x1 - x0, y1 - y0
+    ldd = ldx * ldx + ldy * ldy
+    r0 = np.hypot(x0, y0)
+    r_max_l = float(r0.max())
+    if r_max_l > r_enc_lb or r_max_l >= min_outer_r - 1e-6:
+        return None
+    pos_l = ldd > 0.0
+    llam = np.where(pos_l, np.minimum(np.maximum(-(x0 * ldx + y0 * ldy) / np.where(pos_l, ldd, 1.0), 0.0), 1.0), 0.0)
+    d_orig = np.where(pos_l, np.hypot(x0 + llam * ldx, y0 + llam * ldy), r0)
+    if (d_orig <= 1e-13).any():
+        return None
+    cross_01 = x0 * y1 - y0 * x1
+    w_step = np.where(
+        y0 <= 0.0,
+        np.where((y1 > 0.0) & (cross_01 > 0.0), 1, 0),
+        np.where((y1 <= 0.0) & (cross_01 < 0.0), -1, 0),
+    )
+    area2 = float(cross_01.sum())
+    if int(w_step.sum()) != -1 or area2 >= 0.0:
+        return None
+
+    # Validate star-shaped strict inward segments partitioning [-pi, pi] disjointly.
+    pa_x, pa_y = p_a[:, 0], p_a[:, 1]
+    pb_x, pb_y = p_b[:, 0], p_b[:, 1]
+    sdx, sdy = pb_x - pa_x, pb_y - pa_y
+    sdd = sdx * sdx + sdy * sdy
+    pos_s = sdd > 0.0
+    slam = np.where(pos_s, np.minimum(np.maximum(-(pa_x * sdx + pa_y * sdy) / np.where(pos_s, sdd, 1.0), 0.0), 1.0), 0.0)
+    seg_d_orig = np.where(pos_s, np.hypot(pa_x + slam * sdx, pa_y + slam * sdy), np.hypot(pa_x, pa_y))
+    seg_len = np.hypot(sdx, sdy)
+    p_mid_x = 0.5 * (pa_x + pb_x)
+    p_mid_y = 0.5 * (pa_y + pb_y)
+    r_mid = np.hypot(p_mid_x, p_mid_y)
+    signed_dot = n2c[:, 0] * p_mid_x + n2c[:, 1] * p_mid_y
+    if not (
+        (n2_norm > 1e-12)
+        & (seg_d_orig > 1e-13)
+        & (signed_dot < -1e-11 * n2_norm * np.maximum(r_mid, 1e-12))
+        & (seg_len > 1e-15)
+    ).all():
+        return None
+    nx_i = sdy / seg_len
+    ny_i = -sdx / seg_len
+    dp_i = pa_x * nx_i + pa_y * ny_i
+    fl_i = dp_i < 0.0
+    nx_i = np.where(fl_i, -nx_i, nx_i)
+    ny_i = np.where(fl_i, -ny_i, ny_i)
+    dp_i = np.where(fl_i, -dp_i, dp_i)
+    cr_i = pa_x * pb_y - pa_y * pb_x
+    ra_i = np.hypot(pa_x, pa_y)
+    rb_i = np.hypot(pb_x, pb_y)
+    if not ((dp_i > 1e-14) & (np.abs(cr_i) > 1e-14 * ra_i * rb_i)).all():
+        return None
+    phi_i = np.arctan2(ny_i, nx_i)
+    sw_i = cr_i < 0.0
+    ax_ic = np.where(sw_i, pb_x, pa_x)
+    ay_ic = np.where(sw_i, pb_y, pa_y)
+    bx_ic = np.where(sw_i, pa_x, pb_x)
+    by_ic = np.where(sw_i, pa_y, pb_y)
+    cr_ic = np.where(sw_i, -cr_i, cr_i)
+    tha_i = np.arctan2(ay_ic, ax_ic)
+    dth_i = np.arctan2(cr_ic, ax_ic * bx_ic + ay_ic * by_ic)
+    if not (dth_i > 1e-12).all():
+        return None
+    tha_i = np.where(tha_i >= math.pi - 1e-15, -math.pi, tha_i)
+    the_i = tha_i + dth_i
+    nw_i = the_i <= math.pi + 1e-15
+    hi_nwi = np.minimum(the_i, math.pi)
+    em_nwi = nw_i & ((hi_nwi - tha_i) > 1e-12)
+    whi_i = the_i - 2.0 * math.pi
+    em_w1i = (~nw_i) & ((math.pi - tha_i) > 1e-12)
+    em_w2i = (~nw_i) & ((whi_i - (-math.pi)) > 1e-12)
+    em_1i = em_nwi | em_w1i
+    v_1i = np.where(nw_i, hi_nwi, math.pi)
+    m2_i = np.empty(2 * k, dtype=bool)
+    m2_i[0::2] = em_1i
+    m2_i[1::2] = em_w2i
+    if not m2_i.any():
+        return None
+    u2_i = np.empty(2 * k, dtype=np.float64)
+    u2_i[0::2] = tha_i
+    u2_i[1::2] = -math.pi
+    v2_i = np.empty(2 * k, dtype=np.float64)
+    v2_i[0::2] = v_1i
+    v2_i[1::2] = whi_i
+    u_in_r = u2_i[m2_i]
+    v_in_r = v2_i[m2_i]
+    src_in = np.repeat(np.arange(k, dtype=np.int64), 2)[m2_i]
+    ord_in = u_in_r.argsort()
+    u_in = u_in_r[ord_in]
+    v_in = v_in_r[ord_in]
+    src_in = src_in[ord_in]
+    if not (float(u_in[0]) <= -math.pi + 1e-11 and float(v_in[-1]) >= math.pi - 1e-11):
+        return None
+    if u_in.size > 1 and not bool((np.abs(u_in[1:] - v_in[:-1]) <= 1e-11).all()):
+        return None
+    return (
+        u_in,
+        v_in,
+        dp_i[src_in],
+        phi_i[src_in],
+        float(d_orig.min()),
+        r_max_l,
+        0.5 * abs(area2),
+        c_ids,
+    )
+
+
+def _out_segments_at_z(
+    q2: np.ndarray,
+    z: np.ndarray,
+    faces: np.ndarray,
+    n2: np.ndarray,
+    active_ids: np.ndarray,
+    z_slice: float,
+    *,
+    require_all_outward: bool,
+) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
+    """Extract polar outward segments from outer triangles crossing z = z_slice."""
+    if active_ids.size == 0:
+        return None
+    fa = faces[active_ids]
+    zf = z[fa]
+    ab = zf > z_slice
+    n_above = ab.sum(axis=1)
+    cross = (n_above == 1) | (n_above == 2)
+    c_ids = active_ids[cross]
+    k = c_ids.size
+    if k == 0:
+        return None
+    fc = fa[cross]
+    zc = zf[cross]
+    ab_c = ab[cross]
+    qc = q2[fc]
+    n2c = n2[c_ids]
+    lone_is_above = ab_c.sum(axis=1) == 1
+    lone_mask = np.where(lone_is_above[:, None], ab_c, ~ab_c)
+    lone_idx = np.argmax(lone_mask, axis=1)
+    other1 = (lone_idx + 1) % 3
+    other2 = (lone_idx + 2) % 3
+    row = np.arange(k, dtype=np.int64)
+    zl = zc[row, lone_idx]
+    t1 = (z_slice - zl) / (zc[row, other1] - zl)
+    t2 = (z_slice - zl) / (zc[row, other2] - zl)
+    ql = qc[row, lone_idx]
+    p_a = ql + t1[:, None] * (qc[row, other1] - ql)
+    p_b = ql + t2[:, None] * (qc[row, other2] - ql)
+    pa_x, pa_y = p_a[:, 0], p_a[:, 1]
+    pb_x, pb_y = p_b[:, 0], p_b[:, 1]
+    sdx, sdy = pb_x - pa_x, pb_y - pa_y
+    seg_len = np.hypot(sdx, sdy)
+    n2_norm = np.hypot(n2c[:, 0], n2c[:, 1])
+    pm_x = 0.5 * (pa_x + pb_x)
+    pm_y = 0.5 * (pa_y + pb_y)
+    r_mid = np.hypot(pm_x, pm_y)
+    signed_dot = n2c[:, 0] * pm_x + n2c[:, 1] * pm_y
+    if require_all_outward and (
+        (n2_norm > 1e-12)
+        & (seg_len > 1e-15)
+        & (signed_dot < -1e-11 * n2_norm * np.maximum(r_mid, 1e-12))
+    ).any():
+        # Inward crease/void within r_cut -> caller falls back cleanly to full sweep.
+        return (-1,)  # type: ignore[return-value]
+    keep = (
+        (n2_norm > 1e-12)
+        & (seg_len > 1e-15)
+        & (signed_dot > 1e-11 * n2_norm * np.maximum(r_mid, 1e-12))
+    )
+    ki = keep.nonzero()[0]
+    if ki.size == 0:
+        return None
+    ax, ay, bx, by, sl = pa_x[ki], pa_y[ki], pb_x[ki], pb_y[ki], seg_len[ki]
+    nx = sdy[ki] / sl
+    ny = -sdx[ki] / sl
+    dp = ax * nx + ay * ny
+    fl = dp < 0.0
+    nx = np.where(fl, -nx, nx)
+    ny = np.where(fl, -ny, ny)
+    dp = np.where(fl, -dp, dp)
+    cr = ax * by - ay * bx
+    ra = np.hypot(ax, ay)
+    rb = np.hypot(bx, by)
+    ok2 = (dp > 1e-14) & (np.abs(cr) > 1e-14 * ra * rb)
+    if not ok2.any():
+        return None
+    ax, ay, bx, by = ax[ok2], ay[ok2], bx[ok2], by[ok2]
+    nx, ny, dp, cr = nx[ok2], ny[ok2], dp[ok2], cr[ok2]
+    sw = cr < 0.0
+    ax_c = np.where(sw, bx, ax)
+    ay_c = np.where(sw, by, ay)
+    bx_c = np.where(sw, ax, bx)
+    by_c = np.where(sw, ay, by)
+    cr_c = np.where(sw, -cr, cr)
+    tha = np.arctan2(ay_c, ax_c)
+    dth = np.arctan2(cr_c, ax_c * bx_c + ay_c * by_c)
+    ok3 = dth > 1e-12
+    if not ok3.any():
+        return None
+    ax_c, ay_c, bx_c, by_c = ax_c[ok3], ay_c[ok3], bx_c[ok3], by_c[ok3]
+    nx, ny, dp = nx[ok3], ny[ok3], dp[ok3]
+    tha = np.where(tha[ok3] >= math.pi - 1e-15, -math.pi, tha[ok3])
+    the = tha + dth[ok3]
+    nw = the <= math.pi + 1e-15
+    hi_nw = np.minimum(the, math.pi)
+    em_nw = nw & ((hi_nw - tha) > 1e-12)
+    whi = the - 2.0 * math.pi
+    em_w1 = (~nw) & ((math.pi - tha) > 1e-12)
+    em_w2 = (~nw) & ((whi - (-math.pi)) > 1e-12)
+    nk = tha.size
+    m2 = np.empty(2 * nk, dtype=bool)
+    m2[0::2] = em_nw | em_w1
+    m2[1::2] = em_w2
+    if not m2.any():
+        return None
+    u2 = np.empty(2 * nk, dtype=np.float64)
+    u2[0::2] = tha
+    u2[1::2] = -math.pi
+    v2 = np.empty(2 * nk, dtype=np.float64)
+    v2[0::2] = np.where(nw, hi_nw, math.pi)
+    v2[1::2] = whi
+    u_out = u2[m2]
+    v_out = v2[m2]
+    src = np.repeat(np.arange(nk, dtype=np.int64), 2)[m2]
+    phi_o = np.arctan2(ny, nx)
+    return (
+        u_out,
+        v_out,
+        dp[src],
+        phi_o[src],
+        ax_c[src],
+        ay_c[src],
+        bx_c[src],
+        by_c[src],
+        ax_c[src] * by_c[src] - ay_c[src] * bx_c[src],
+    )
+
+
+def _wall_pairs_for_inner_vs_outer(
+    u_in: np.ndarray,
+    v_in: np.ndarray,
+    d1_in: np.ndarray,
+    phi1_in: np.ndarray,
+    out_segs: Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
+    u_o, v_o, dp_o, phi_o, ax_o, ay_o, bx_o, by_o, cr_o = out_segs
+    m_o = u_o.size
+    # Exact O(m_o * log(n_in)) fast path when outward segments are pairwise angularly disjoint
+    # (common in Step 3 band where only 1-4 outer triangles are active): zero clustering/cos/sin/lexsort!
+    if m_o <= 16:
+        if m_o > 1:
+            oo = u_o.argsort()
+            uo_s = u_o[oo]
+            vo_s = v_o[oo]
+            disjoint = bool((uo_s[1:] >= vo_s[:-1] - 1e-11).all())
+        else:
+            oo = None
+            uo_s = u_o
+            vo_s = v_o
+            disjoint = True
+        if disjoint:
+            dpo_s = dp_o if oo is None else dp_o[oo]
+            pho_s = phi_o if oo is None else phi_o[oo]
+            v_in_mon = (
+                v_in
+                if (v_in.size <= 1 or bool((v_in[1:] >= v_in[:-1]).all()))
+                else np.maximum.accumulate(v_in)
+            )
+            i0_a = v_in_mon.searchsorted(uo_s + 1e-11, side="right")
+            i1_a = u_in.searchsorted(vo_s - 1e-11, side="left")
+            cnt_a = np.maximum(0, i1_a - i0_a)
+            tp_a = int(cnt_a.sum())
+            if tp_a == 0:
+                return None
+            nz_a = (cnt_a > 0).nonzero()[0]
+            cnz_a = cnt_a[nz_a]
+            out_idx_a = np.repeat(nz_a, cnz_a)
+            st_a = np.empty(cnz_a.size, dtype=np.int64)
+            st_a[0] = 0
+            if cnz_a.size > 1:
+                np.cumsum(cnz_a[:-1], out=st_a[1:])
+            in_idx_a = np.repeat(i0_a[nz_a] - st_a, cnz_a) + np.arange(tp_a, dtype=np.int64)
+            lo_a = np.maximum(u_in[in_idx_a], uo_s[out_idx_a])
+            hi_a = np.minimum(v_in[in_idx_a], vo_s[out_idx_a])
+            keep_w = (hi_a - lo_a) > 1e-11
+            if not keep_w.any():
+                return None
+            in_k = in_idx_a[keep_w]
+            out_k = out_idx_a[keep_w]
+            return (d1_in[in_k], phi1_in[in_k], dpo_s[out_k], pho_s[out_k], lo_a[keep_w], hi_a[keep_w])
+
+    ang_all = np.empty(2 + u_in.size + v_in.size + u_o.size + v_o.size, dtype=np.float64)
+    p = 2
+    ang_all[0] = -math.pi
+    ang_all[1] = math.pi
+    ang_all[p : p + u_in.size] = u_in
+    p += u_in.size
+    ang_all[p : p + v_in.size] = v_in
+    p += v_in.size
+    ang_all[p : p + u_o.size] = u_o
+    p += u_o.size
+    ang_all[p:] = v_o
+    angles = _cluster_sorted_values(ang_all, tol=1e-11)
+    if angles.size < 2:
+        return None
+    lo_all = angles[:-1]
+    hi_all = angles[1:]
+    vs = (hi_all - lo_all) > 1e-11
+    if not vs.any():
+        return None
+    lo_s = lo_all[vs]
+    hi_s = hi_all[vs]
+    mids = 0.5 * (lo_s + hi_s)
+    q0 = mids.searchsorted(u_o, side="left")
+    q1 = mids.searchsorted(v_o, side="right")
+    cnt = np.maximum(0, q1 - q0)
+    tp = int(cnt.sum())
+    if tp == 0:
+        return None
+    nz = (cnt > 0).nonzero()[0]
+    cnz = cnt[nz]
+    seg_pair = np.repeat(nz, cnz)
+    starts = np.empty(cnz.size, dtype=np.int64)
+    starts[0] = 0
+    if cnz.size > 1:
+        np.cumsum(cnz[:-1], out=starts[1:])
+    q_pair = np.repeat(q0[nz] - starts, cnz) + np.arange(tp, dtype=np.int64)
+    cm = np.cos(mids)
+    sm = np.sin(mids)
+    denom = cm[q_pair] * (by_o - ay_o)[seg_pair] - sm[q_pair] * (bx_o - ax_o)[seg_pair]
+    ok_d = np.abs(denom) > 1e-15
+    r_val = np.where(ok_d, cr_o[seg_pair] / np.where(ok_d, denom, 1.0), np.nan)
+    ok_h = ok_d & np.isfinite(r_val) & (r_val > 0.0)
+    q_h = q_pair[ok_h]
+    if q_h.size == 0:
+        return None
+    s_h = seg_pair[ok_h]
+    r_h = r_val[ok_h]
+    order = np.lexsort((s_h, r_h, q_h))
+    q_ord = q_h[order]
+    s_ord = s_h[order]
+    is_first = np.empty(q_ord.size, dtype=bool)
+    is_first[0] = True
+    if q_ord.size > 1:
+        is_first[1:] = q_ord[1:] != q_ord[:-1]
+    hit_qs = q_ord[is_first]
+    first_out = s_ord[is_first]
+    mids_h = mids[hit_qs]
+    in_idx = np.clip(u_in.searchsorted(mids_h, side="right") - 1, 0, u_in.size - 1)
+    if (mids_h > v_in[in_idx] + 1e-11).any():
+        return None
+    lo_c = np.maximum(np.maximum(lo_s[hit_qs], u_in[in_idx]), u_o[first_out])
+    hi_c = np.minimum(np.minimum(hi_s[hit_qs], v_in[in_idx]), v_o[first_out])
+    bad_c = hi_c < lo_c
+    lo_c = np.where(bad_c, mids_h, lo_c)
+    hi_c = np.where(bad_c, mids_h, hi_c)
+    return (d1_in[in_idx], phi1_in[in_idx], dp_o[first_out], phi_o[first_out], lo_c, hi_c)
+
+
+def _try_isolated_bore_fast_sweep(
+    *,
+    q2: np.ndarray,
+    z: np.ndarray,
+    faces: np.ndarray,
+    n2: np.ndarray,
+    overlap_ids: np.ndarray,
+    r_aabb_lb: np.ndarray,
+    z_ov_min: np.ndarray,
+    z_ov_max: np.ndarray,
+    cont_min_r: Optional[float],
+    height: float,
+    r_outer: float,
+    spec: SleeveGeometrySpec,
+    z_cluster_tol: float,
+    z_min_slab: float,
+    r_enc_lb: float,
+) -> Optional[Tuple[bool, float, Optional[float], float, set, float, float, bool, bool, float, int]]:
+    """Exact isolated inner-bore + exact Euclidean-pruned outer-wall sweep.
+
+    Separates the inner bore manifold (r_aabb_lb <= r_local) from the outer collar/arch
+    (r_aabb_lb > r_local) ONLY when they are strictly radially disjoint in 3D with zero
+    shared vertices, every inner slice is a single star-shaped CW hole loop, and the outer
+    shell encloses the origin with winding == +1 and satisfies the Jordan-curve certificate
+    at 5 probe heights. Wall thickness is then measured EXACTLY on the tiny subset of outer
+    triangles with exact 2D distance <= r_bore_max + r_wall_ub + 1e-6 (by contradiction, no
+    other outer triangle can yield a smaller wall thickness). Any violated precondition
+    returns None so the caller falls back verbatim to the full sweep.
+    """
+    r_local = min(r_outer + spec.max_radial_fit_clearance_mm + 0.5, r_enc_lb - 1e-6)
+    if r_local <= 0.0 or overlap_ids.size < 6:
+        return None
+    in_m = r_aabb_lb <= r_local
+    inner_ids = overlap_ids[in_m]
+    outer_ids = overlap_ids[~in_m]
+    if inner_ids.size < 3 or outer_ids.size < 3:
+        return None
+
+    # Disjointness in 3D: zero shared vertices and strictly separated radial envelopes.
+    in_f = faces[inner_ids]
+    out_f = faces[outer_ids]
+    in_v_mask = np.zeros(q2.shape[0], dtype=bool)
+    in_v_mask[in_f.ravel()] = True
+    if bool(in_v_mask[out_f.ravel()].any()):
+        return None
+
+    in_zmin = z_ov_min[in_m]
+    in_zmax = z_ov_max[in_m]
+    out_zmin = z_ov_min[~in_m]
+    out_zmax = z_ov_max[~in_m]
+    if (
+        float(in_zmin.min()) > z_cluster_tol
+        or float(in_zmax.max()) < height - z_cluster_tol
+        or float(out_zmin.min()) > z_cluster_tol
+        or float(out_zmax.max()) < height - z_cluster_tol
+    ):
+        return None
+
+    inner_rmax_3d = float(np.hypot(q2[in_f, 0], q2[in_f, 1]).max())
+    if inner_rmax_3d > r_enc_lb:
+        return None
+    outer_rt_min = _tri_2d_r_min(q2[out_f])
+    min_outer_r = float(outer_rt_min.min())
+    if min_outer_r <= inner_rmax_3d + 1e-6:
+        return None
+
+    # Verify outer_ids forms a closed, consistently oriented 2-manifold strictly inside
+    # (z_cluster_tol, height - z_cluster_tol) via exact directed half-edge cancellation.
+    # Without this, open-boundary bands/windows, flipped faces, or open nested shells
+    # between the 5 probe heights could bypass winding/closure checks in Step 3.
+    n_v_all = int(q2.shape[0])
+    if n_v_all >= (1 << 31):
+        return None
+    he_u = np.concatenate((out_f[:, 0], out_f[:, 1], out_f[:, 2])).astype(np.int64, copy=False)
+    he_v = np.concatenate((out_f[:, 1], out_f[:, 2], out_f[:, 0])).astype(np.int64, copy=False)
+    he_z_max = np.maximum(z[he_u], z[he_v])
+    he_z_min = np.minimum(z[he_u], z[he_v])
+    he_int = (he_z_max > z_cluster_tol) & (he_z_min < height - z_cluster_tol)
+    he_ui = he_u[he_int]
+    he_vi = he_v[he_int]
+    if he_ui.size == 0 or (he_ui.size % 2) != 0:
+        return None
+    he_lo = np.minimum(he_ui, he_vi)
+    he_hi = np.maximum(he_ui, he_vi)
+    he_key = he_lo * n_v_all + he_hi
+    he_sgn = np.where(he_ui < he_vi, 1, -1)
+    he_ord = he_key.argsort()
+    he_ks = he_key[he_ord]
+    he_ss = he_sgn[he_ord]
+    if not bool((he_ks[0::2] == he_ks[1::2]).all()):
+        return None
+    if not bool(((he_ss[0::2] + he_ss[1::2]) == 0).all()):
+        return None
+    if he_ks.size >= 4 and bool((he_ks[2::2] == he_ks[1:-1:2]).any()):
+        return None
+
+    # 1. Exact inner-bore continuous Z-event sweep strictly on inner_ids.
+    z_inner = _build_z_events_for_faces(q2, z, faces, inner_ids, height, z_cluster_tol, z_min_slab)
+    if z_inner.size < 2:
+        return None
+    in_ord = in_zmin.argsort()
+    in_s_ids = inner_ids[in_ord]
+    in_s_zmin = in_zmin[in_ord]
+    in_s_zmax = in_zmax[in_ord]
+
+    probe_targets = [0.01 * height, 0.25 * height, 0.50 * height, 0.75 * height, 0.99 * height]
+    probe_best: List[Optional[Tuple[float, float, np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]]] = [
+        None
+    ] * len(probe_targets)
+
+    min_inw_r = math.inf
+    fin_max_r = 0.0
+    max_inner_area = 0.0
+    bore_fids_set: set = set()
+    n_sl = 0
+    topo_cache: List[Any] = [None]
+    inner_z_cache: Dict[float, Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
+    hi_ptr = 0
+    cand_ids = np.empty(0, dtype=np.int64)
+    cand_zmin = np.empty(0, dtype=np.float64)
+    cand_zmax = np.empty(0, dtype=np.float64)
+
+    for j in range(z_inner.size - 1):
+        z0 = float(z_inner[j])
+        z1 = float(z_inner[j + 1])
+        dz = z1 - z0
+        if dz <= z_min_slab:
+            continue
+        new_hi = int(in_s_zmin.searchsorted(z1, side="left"))
+        if new_hi > hi_ptr:
+            add_ids = in_s_ids[hi_ptr:new_hi]
+            add_zmin = in_s_zmin[hi_ptr:new_hi]
+            add_zmax = in_s_zmax[hi_ptr:new_hi]
+            hi_ptr = new_hi
+            if cand_ids.size > 0:
+                alive = cand_zmax > z0
+                if alive.any():
+                    cand_ids = np.concatenate((cand_ids[alive], add_ids))
+                    cand_zmin = np.concatenate((cand_zmin[alive], add_zmin))
+                    cand_zmax = np.concatenate((cand_zmax[alive], add_zmax))
+                else:
+                    cand_ids, cand_zmin, cand_zmax = add_ids, add_zmin, add_zmax
+            else:
+                al_add = add_zmax > z0
+                cand_ids, cand_zmin, cand_zmax = add_ids[al_add], add_zmin[al_add], add_zmax[al_add]
+        elif cand_ids.size > 0:
+            alive = cand_zmax > z0
+            if not alive.all():
+                cand_ids = cand_ids[alive]
+                cand_zmin = cand_zmin[alive]
+                cand_zmax = cand_zmax[alive]
+
+        z_mid = 0.5 * (z0 + z1)
+        delta = min(0.1 * dz, max(1e-6 * dz, 2.5 * z_cluster_tol))
+        z_lo = z0 + delta
+        z_hi = z1 - delta
+        sample_zs = [z_mid]
+        if z0 < z_lo < z1:
+            sample_zs.append(z_lo)
+        if z0 < z_hi < z1:
+            sample_zs.append(z_hi)
+
+        # Micro-slab reuse: check topology across sample_zs, update exact r_min/r_max on all 3.
+        for s_idx, zs_v in enumerate(sample_zs):
+            act = cand_ids[(cand_zmin <= zs_v) & (cand_zmax > zs_v)] if cand_ids.size > 0 else cand_ids
+            lp_res = _extract_single_inner_cw_loop(
+                q2,
+                z,
+                faces,
+                n2,
+                act,
+                zs_v,
+                r_enc_lb=r_enc_lb,
+                min_outer_r=min_outer_r,
+                topo_cache=topo_cache,
+            )
+            if lp_res is None:
+                return None
+            n_sl += 1
+            u_in, v_in, d1_in, phi1_in, rmin_l, rmax_l, area_l, c_ids_l = lp_res
+            inner_z_cache[zs_v] = (u_in, v_in, d1_in, phi1_in)
+            if rmin_l < min_inw_r:
+                min_inw_r = rmin_l
+            if rmax_l > fin_max_r:
+                fin_max_r = rmax_l
+            if area_l > max_inner_area:
+                max_inner_area = area_l
+            if s_idx == 0:
+                bore_fids_set.update(c_ids_l.tolist())
+                for pi, z_tgt in enumerate(probe_targets):
+                    dist = abs(zs_v - z_tgt)
+                    if probe_best[pi] is None or dist < probe_best[pi][0]:  # type: ignore[index]
+                        probe_best[pi] = (dist, zs_v, u_in, v_in, d1_in, phi1_in, area_l)
+
+    if not math.isfinite(min_inw_r) or not bore_fids_set:
+        return None
+    fin_min_r = cont_min_r if cont_min_r is not None else min_inw_r
+    fin_min_r = min(fin_min_r, min_inw_r)
+    r_enc_cap = max(min_inw_r, r_outer + spec.max_radial_fit_clearance_mm) + max(
+        2.0 * spec.min_surrounding_wall_mm, r_outer
+    )
+    if fin_max_r > r_enc_cap or fin_max_r >= min_outer_r - 1e-6:
+        return None
+
+    # 2. Verify outer enclosing shell (winding == +1, no nested CW hole around origin, Jordan ok)
+    #    at up to 5 distinct probe heights and harvest a proven achieved wall upper bound r_wall_ub.
+    out_ord = out_zmin.argsort()
+    out_s_ids = outer_ids[out_ord]
+    out_s_zmin = out_zmin[out_ord]
+    out_s_zmax = out_zmax[out_ord]
+
+    seen_z_p: List[float] = []
+    r_wall_ub = math.inf
+    for pb_it in probe_best:
+        if pb_it is None:
+            return None
+        _, z_p, u_in_p, v_in_p, d1_in_p, phi1_in_p, area_p = pb_it
+        if any(abs(z_p - zp_old) <= z_cluster_tol for zp_old in seen_z_p):
+            continue
+        seen_z_p.append(z_p)
+        act_o = outer_ids[(out_zmin <= z_p) & (out_zmax > z_p)]
+        res_o = _slice_plane_polar_analysis(q2, z, faces, n2, act_o, z_p, _compact=True, _r_enc_lb=0.0)
+        o_loops = res_o["loops"]
+        if not o_loops or any(lp["r_min"] <= fin_max_r + 1e-9 for lp in o_loops):
+            return None
+        # Reject any concentric CW hole enclosing the origin inside outer_ids.
+        if any(lp["winding"] == -1 and lp["area"] < 0.0 for lp in o_loops):
+            return None
+        if sum(lp["winding"] for lp in o_loops) != 1:
+            return None
+        if not any(
+            lp["winding"] == 1 and lp["area"] > area_p and lp["r_min"] > fin_max_r + 1e-9
+            for lp in o_loops
+        ):
+            return None
+        o_segs_p = _out_segments_at_z(q2, z, faces, n2, act_o, z_p, require_all_outward=False)
+        if o_segs_p is None:
+            return None
+        wp_p = _wall_pairs_for_inner_vs_outer(u_in_p, v_in_p, d1_in_p, phi1_in_p, o_segs_p)
+        if wp_p is None:
+            return None
+        w_p = _min_radial_wall_on_sector_batch(wp_p[0], wp_p[1], wp_p[2], wp_p[3], wp_p[4], wp_p[5])
+        fin_p = np.isfinite(w_p)
+        if fin_p.any():
+            mw_p = max(0.0, float(w_p[fin_p].min()))
+            if mw_p < r_wall_ub:
+                r_wall_ub = mw_p
+
+    if not math.isfinite(r_wall_ub):
+        return None
+
+    # 3. Exact progressive Euclidean-distance outer-wall search (100% exact by contradiction):
+    #    Test outer triangles in expanding exact 2D-distance bands [0, tested_hi] starting just
+    #    above min_outer_r. As soon as fin_max_r + sw_wall_min + 1e-6 <= tested_hi, NO untested
+    #    outer triangle can produce w(z, theta) <= sw_wall_min anywhere on [0, H] x [-pi, pi].
+    sw_wall_min = r_wall_ub
+    max_needed_r = fin_max_r + r_wall_ub + 1e-6
+    band_step = 0.015
+    tested_hi = min_outer_r - 1e-12
+    eval_mask = np.zeros(outer_ids.size, dtype=bool)
+    in_tc: List[Any] = [None]
+
+    while max_needed_r > tested_hi:
+        next_hi = min(max_needed_r, max(tested_hi + band_step, min_outer_r + band_step))
+        band_step = min(band_step * 1.5, 0.25)
+        new_m = (outer_rt_min <= next_hi) & (~eval_mask)
+        tested_hi = next_hi
+        oc_ids = outer_ids[new_m]
+        if oc_ids.size == 0:
+            continue
+        eval_mask |= new_m
+        # Guard against huge uniform outer cylinders where full sweep handles thousands of faces in one pass.
+        if oc_ids.size > 512 and int(eval_mask.sum()) > int(0.5 * outer_ids.size):
+            return None
+        oc_zmin = out_zmin[new_m]
+        oc_zmax = out_zmax[new_m]
+        z_oc_ev = _build_z_events_for_faces(q2, z, faces, oc_ids, height, z_cluster_tol, z_min_slab)
+        in_oc_mask = np.zeros(z_inner.size, dtype=bool)
+        for zlo_c, zhi_c in zip(oc_zmin.tolist(), oc_zmax.tolist()):
+            in_oc_mask |= (z_inner >= zlo_c - z_cluster_tol) & (z_inner <= zhi_c + z_cluster_tol)
+        z_wall_ev = _cluster_sorted_values(np.concatenate((z_oc_ev, z_inner[in_oc_mask])), tol=z_cluster_tol)
+        if z_wall_ev[0] > 0.0:
+            z_wall_ev = np.concatenate(([0.0], z_wall_ev))
+        if z_wall_ev[-1] < height:
+            z_wall_ev = np.concatenate((z_wall_ev, [height]))
+
+        wall_d1: List[np.ndarray] = []
+        wall_p1: List[np.ndarray] = []
+        wall_d2: List[np.ndarray] = []
+        wall_p2: List[np.ndarray] = []
+        wall_lo: List[np.ndarray] = []
+        wall_hi: List[np.ndarray] = []
+
+        for j in range(z_wall_ev.size - 1):
+            z0 = float(z_wall_ev[j])
+            z1 = float(z_wall_ev[j + 1])
+            dz = z1 - z0
+            if dz <= z_min_slab:
+                continue
+            sl_m = (oc_zmin < z1) & (oc_zmax > z0)
+            oc_slab = oc_ids[sl_m]
+            if oc_slab.size == 0:
+                continue
+            oc_sl_zmin = oc_zmin[sl_m]
+            oc_sl_zmax = oc_zmax[sl_m]
+            z_mid = 0.5 * (z0 + z1)
+            delta = min(0.1 * dz, max(1e-6 * dz, 2.5 * z_cluster_tol))
+            z_lo = z0 + delta
+            z_hi = z1 - delta
+            zs_sl = [z_mid]
+            if z0 < z_lo < z1:
+                zs_sl.append(z_lo)
+            if z0 < z_hi < z1:
+                zs_sl.append(z_hi)
+            for zs_v in zs_sl:
+                act_oc = oc_slab[(oc_sl_zmin <= zs_v) & (oc_sl_zmax > zs_v)]
+                if act_oc.size == 0:
+                    continue
+                o_segs = _out_segments_at_z(q2, z, faces, n2, act_oc, zs_v, require_all_outward=True)
+                if o_segs is None:
+                    continue
+                if len(o_segs) == 1:
+                    return None
+                cached_lp = inner_z_cache.get(zs_v)
+                if cached_lp is not None:
+                    u_in_w, v_in_w, d1_in_w, phi1_in_w = cached_lp
+                else:
+                    act_in = inner_ids[(in_zmin <= zs_v) & (in_zmax > zs_v)]
+                    lp_w = _extract_single_inner_cw_loop(
+                        q2,
+                        z,
+                        faces,
+                        n2,
+                        act_in,
+                        zs_v,
+                        r_enc_lb=r_enc_lb,
+                        min_outer_r=min_outer_r,
+                        topo_cache=in_tc,
+                    )
+                    if lp_w is None:
+                        return None
+                    n_sl += 1
+                    u_in_w, v_in_w, d1_in_w, phi1_in_w = lp_w[0], lp_w[1], lp_w[2], lp_w[3]
+                    inner_z_cache[zs_v] = (u_in_w, v_in_w, d1_in_w, phi1_in_w)
+                wp_w = _wall_pairs_for_inner_vs_outer(u_in_w, v_in_w, d1_in_w, phi1_in_w, o_segs)
+                if wp_w is not None:
+                    wall_d1.append(wp_w[0])
+                    wall_p1.append(wp_w[1])
+                    wall_d2.append(wp_w[2])
+                    wall_p2.append(wp_w[3])
+                    wall_lo.append(wp_w[4])
+                    wall_hi.append(wp_w[5])
+
+        if wall_d1:
+            all_d1 = np.concatenate(wall_d1)
+            all_p1 = np.concatenate(wall_p1)
+            all_d2 = np.concatenate(wall_d2)
+            all_p2 = np.concatenate(wall_p2)
+            all_lo = np.concatenate(wall_lo)
+            all_hi = np.concatenate(wall_hi)
+            w_best, _w_lb, brk_raw = _min_radial_wall_on_sector_batch(
+                all_d1, all_p1, all_d2, all_p2, all_lo, all_hi, _return_deferred=True
+            )
+            fin_all = np.isfinite(w_best)
+            if fin_all.any():
+                mw_all = max(0.0, float(w_best[fin_all].min()))
+                if mw_all < sw_wall_min:
+                    sw_wall_min = mw_all
+            if brk_raw is not None:
+                need_bi = brk_raw[7] < (sw_wall_min + 1e-12)
+                if need_bi.any():
+                    w_bis = _bisect_radial_wall_batch(
+                        brk_raw[1][need_bi],
+                        brk_raw[2][need_bi],
+                        brk_raw[3][need_bi],
+                        brk_raw[4][need_bi],
+                        brk_raw[5][need_bi],
+                        brk_raw[6][need_bi],
+                    )
+                    fin_bis = np.isfinite(w_bis)
+                    if fin_bis.any():
+                        mw_bis = max(0.0, float(w_bis[fin_bis].min()))
+                        if mw_bis < sw_wall_min:
+                            sw_wall_min = mw_bis
+        max_needed_r = fin_max_r + sw_wall_min + 1e-6
+
+    return (
+        False,
+        min_inw_r,
+        fin_min_r,
+        r_enc_cap,
+        bore_fids_set,
+        2.0 * math.pi,
+        fin_max_r,
+        True,
+        False,
+        sw_wall_min,
+        n_sl,
+    )
 
 
 def _evaluate_bore_and_wall_geometry(
@@ -4028,6 +5747,24 @@ def _evaluate_bore_and_wall_geometry(
         cand_ids = np.empty(0, dtype=np.int64)
         cand_zmin = np.empty(0, dtype=np.float64)
         cand_zmax = np.empty(0, dtype=np.float64)
+        running_wall_ub = math.inf
+        topo_cache: List[Any] = [None]
+
+        def _maybe_tighten_wall_ub(res_item: Dict[str, Any]) -> None:
+            nonlocal running_wall_ub
+            if not res_item.get("all_exit_covered", False):
+                return
+            wp_it = res_item.get("wall_params")
+            if wp_it is None:
+                return
+            if math.isfinite(running_wall_ub) and (len(slab_results) & 255) != 0:
+                return
+            w_chk = _min_radial_wall_on_sector_batch(wp_it[1], wp_it[2], wp_it[3], wp_it[4], wp_it[5], wp_it[6])
+            fin_chk = np.isfinite(w_chk)
+            if fin_chk.any():
+                m_chk = max(0.0, float(w_chk[fin_chk].min()))
+                if m_chk < running_wall_ub:
+                    running_wall_ub = m_chk
 
         with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
             for j in range(len(z_evs) - 1):
@@ -4088,6 +5825,8 @@ def _evaluate_bore_and_wall_geometry(
                             z_hi,
                             r_enc_lb=r_enc_lb,
                             allow_micro_end_reuse=allow_micro_end_reuse,
+                            r_wall_ub=running_wall_ub,
+                            _topo_cache=topo_cache,
                         )
                     else:
                         active_lo = cand_ids[(cand_zmin <= z_lo) & (cand_zmax > z_lo)]
@@ -4109,6 +5848,8 @@ def _evaluate_bore_and_wall_geometry(
                                 z_hi,
                                 r_enc_lb=r_enc_lb,
                                 allow_micro_end_reuse=allow_micro_end_reuse,
+                                r_wall_ub=running_wall_ub,
+                                _topo_cache=topo_cache,
                             )
 
                 if shared_res is not None:
@@ -4120,11 +5861,21 @@ def _evaluate_bore_and_wall_geometry(
                             m_rh = float(res_h["inw_r_min"].min())
                             if m_rh < min_inw_r:
                                 min_inw_r = m_rh
+                        _maybe_tighten_wall_ub(res_h)
                         slab_results.append(res_h)
                     continue
 
                 res_mid = _slice_plane_polar_analysis(
-                    q2, z, faces, n2, active_ids, z_mid, _compact=True, _r_enc_lb=r_enc_lb
+                    q2,
+                    z,
+                    faces,
+                    n2,
+                    active_ids,
+                    z_mid,
+                    _compact=True,
+                    _r_enc_lb=r_enc_lb,
+                    _r_wall_ub=running_wall_ub,
+                    _topo_cache=topo_cache,
                 )
                 n_sl += 1
                 if res_mid["axis_blocked"]:
@@ -4133,6 +5884,7 @@ def _evaluate_bore_and_wall_geometry(
                     m_r = float(res_mid["inw_r_min"].min())
                     if m_r < min_inw_r:
                         min_inw_r = m_r
+                _maybe_tighten_wall_ub(res_mid)
                 slab_results.append(res_mid)
 
                 if active_ids.size > 0 and not res_mid["axis_blocked"]:
@@ -4163,6 +5915,8 @@ def _evaluate_bore_and_wall_geometry(
                                 _compact=True,
                                 _r_enc_lb=r_enc_lb,
                                 _skip_polar_if_closed=mid_closed_ok,
+                                _r_wall_ub=running_wall_ub,
+                                _topo_cache=topo_cache,
                             )
                             n_sl += 1
                             if res_end["axis_blocked"]:
@@ -4171,6 +5925,7 @@ def _evaluate_bore_and_wall_geometry(
                                 m_re = float(res_end["inw_r_min"].min())
                                 if m_re < min_inw_r:
                                     min_inw_r = m_re
+                            _maybe_tighten_wall_ub(res_end)
                             slab_results.append(res_end)
 
         if sw_blocked:
@@ -4281,15 +6036,17 @@ def _evaluate_bore_and_wall_geometry(
                                 if mw < sw_wall_min:
                                     sw_wall_min = mw
                         else:
+                            all_cov = bool(res_sl.get("all_exit_covered", False))
                             if wp is None:
-                                if (inw_wid[sel] > 1e-8).any():
+                                if (not all_cov) and (inw_wid[sel] > 1e-8).any():
                                     wall_unver = True
                             else:
                                 ex_idx = wp[0]
-                                has_ex_mask = np.zeros(inw_lid.size, dtype=bool)
-                                has_ex_mask[ex_idx] = True
-                                if (sel & (~has_ex_mask) & (inw_wid > 1e-8)).any():
-                                    wall_unver = True
+                                if not all_cov:
+                                    has_ex_mask = np.zeros(inw_lid.size, dtype=bool)
+                                    has_ex_mask[ex_idx] = True
+                                    if (sel & (~has_ex_mask) & (inw_wid > 1e-8)).any():
+                                        wall_unver = True
                                 ex_sel = sel[ex_idx]
                                 if ex_sel.any():
                                     wall_d1_list.append(wp[1][ex_sel])
@@ -4434,19 +6191,55 @@ def _evaluate_bore_and_wall_geometry(
             "measured_min_surrounding_wall_mm": None,
         }
 
-    (
-        sweep_axis_blocked,
-        min_first_inward_r,
-        final_min_r,
-        r_enclosure_cap,
-        bore_face_ids_all,
-        min_enclosure_rad,
-        final_max_r,
-        any_enclosed_sector,
-        wall_unverifiable_in_bore,
-        sweep_wall_min,
-        n_sl_run,
-    ) = _run_sweep_and_aggregate(z_events_pruned, allow_micro_end_reuse=_z_event_prune)
+    fast_split = (
+        _try_isolated_bore_fast_sweep(
+            q2=q2,
+            z=z,
+            faces=faces,
+            n2=n2,
+            overlap_ids=overlap_ids,
+            r_aabb_lb=r_aabb_lb,
+            z_ov_min=z_ov_min,
+            z_ov_max=z_ov_max,
+            cont_min_r=cont_min_r,
+            height=height,
+            r_outer=r_outer,
+            spec=spec,
+            z_cluster_tol=z_cluster_tol,
+            z_min_slab=z_min_slab,
+            r_enc_lb=r_enc_lb,
+        )
+        if _z_event_prune
+        else None
+    )
+    if fast_split is not None:
+        (
+            sweep_axis_blocked,
+            min_first_inward_r,
+            final_min_r,
+            r_enclosure_cap,
+            bore_face_ids_all,
+            min_enclosure_rad,
+            final_max_r,
+            any_enclosed_sector,
+            wall_unverifiable_in_bore,
+            sweep_wall_min,
+            n_sl_run,
+        ) = fast_split
+    else:
+        (
+            sweep_axis_blocked,
+            min_first_inward_r,
+            final_min_r,
+            r_enclosure_cap,
+            bore_face_ids_all,
+            min_enclosure_rad,
+            final_max_r,
+            any_enclosed_sector,
+            wall_unverifiable_in_bore,
+            sweep_wall_min,
+            n_sl_run,
+        ) = _run_sweep_and_aggregate(z_events_pruned, allow_micro_end_reuse=_z_event_prune)
     n_slices_total += n_sl_run
 
     # Post-hoc exact certificate for pruned Z-events: accept ONLY when every bound holds;

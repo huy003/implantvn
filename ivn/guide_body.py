@@ -48,12 +48,13 @@ import numpy as np
 from ivn.frames import FrameError, assert_rigid
 from ivn.guide import FixationPinSpec, GuideError, SleevePlacement, _signed_distance
 from ivn.guide_hug import ORTHOGONAL_FOLD_DEG, TriIndex, surface_feature_locks
-from ivn.insertion import InsertionError, check_prepared_surface
+from ivn.insertion import InsertionError, _VerifiedStlSelfInt, check_prepared_surface
 from ivn.mesh_decimate import decimate_quadric
 from ivn.mesh_io import write_stl_binary
-from ivn.mesh_offset import (MAX_PAIR_EVALS_DEFAULT, MAX_VOXELS_DEFAULT, iso_surface,
-                             signed_distance_grid, unsigned_distance_to_mesh, validate_closed_mesh,
-                             min_unsigned_distance_to_mesh, closest_point_on_triangles, vtk_available)
+from ivn.mesh_offset import (MAX_PAIR_EVALS_DEFAULT, MAX_VOXELS_DEFAULT, _min_unsigned_distance_pair,
+                             iso_surface, signed_distance_grid, unsigned_distance_to_mesh,
+                             validate_closed_mesh, min_unsigned_distance_to_mesh,
+                             closest_point_on_triangles, vtk_available)
 from ivn.mesh_ops import component_face_report, mesh_topology_report, taubin_smooth
 from ivn.mesh_qc import MeshError
 
@@ -682,14 +683,17 @@ def _surface_samples(v: np.ndarray, f: np.ndarray, h_mm: float, max_order: int =
 def _winding_numbers(points: np.ndarray, v: np.ndarray, f: np.ndarray, budget: int = 3_000_000) -> np.ndarray:
     """Số quấn tổng quát (Van Oosterom-Strackee) của mesh quanh từng điểm: ~1 trong vật rắn, ~0 ngoài.
     Độc lập hoàn toàn với ``_rho``/SDF lưới (dùng làm phép đo lỗ khoan độc lập)."""
-    a, b, c = v[f[:, 0]], v[f[:, 1]], v[f[:, 2]]
+    a = np.asarray(v[f[:, 0]], dtype=np.float64)
+    b = np.asarray(v[f[:, 1]], dtype=np.float64)
+    c = np.asarray(v[f[:, 2]], dtype=np.float64)
+    fn = np.cross(b - a, c - a)
     out = np.empty(points.shape[0])
     step = max(1, budget // max(1, f.shape[0]))
     for s0 in range(0, points.shape[0], step):
         p = points[s0:s0 + step]
         A, B, C = a[None] - p[:, None], b[None] - p[:, None], c[None] - p[:, None]
         la, lb, lc = (np.linalg.norm(x, axis=2) for x in (A, B, C))
-        num = np.einsum("pfi,pfi->pf", A, np.cross(B, C))
+        num = np.einsum("pfi,fi->pf", A, fn)
         den = la * lb * lc + np.einsum("pfi,pfi->pf", A, B) * lc + np.einsum("pfi,pfi->pf", B, C) * la \
             + np.einsum("pfi,pfi->pf", C, A) * lb
         out[s0:s0 + step] = np.arctan2(num, den).sum(axis=1) / (2.0 * math.pi)
@@ -1966,10 +1970,15 @@ def _build(vertices, faces, footprint, sleeves, thickness_mm, offset_mm, spacing
     # tự cắt: hai tấm bề mặt gần chạm nhau (khe/nêm dưới một ô lưới) làm iso-surface cắt chính nó dù đóng kín/đa tạp. Kiểm NGAY (mẫu hẹp, rẻ); nếu có và backend tự
     # động thì thử lại bằng marching tets (không có ca mơ hồ của marching cubes) trên CÙNG trường; còn tự cắt -> từ chối (không xuất mesh tự cắt).
     t0_si = time.perf_counter()
-    def _n_self_int(vv: np.ndarray, ff: np.ndarray) -> int:
-        return _iso_self_intersection_count(vv @ R + org, ff)
+    def _n_self_int(vv: np.ndarray, ff: np.ndarray) -> _VerifiedStlSelfInt:
+        wl = vv @ R + org
+        ff_i = np.asarray(ff, dtype=np.int64)
+        rd = np.asarray(wl, dtype=np.float64).astype(np.float32).astype(np.float64)
+        cnt = _iso_self_intersection_count(wl, ff_i)
+        return _VerifiedStlSelfInt(rd, ff_i, cnt)
 
-    si_iso = _n_self_int(vi, fi)
+    iso_si_cert = _n_self_int(vi, fi)
+    si_iso = iso_si_cert.count
     iso_si_info: Dict[str, Any] = {"method": iso_method_used, "self_intersections": si_iso}
     if si_iso > 0 and iso_method in (None, "auto") and iso_method_used != "marching_tets":
         alt_v: Optional[np.ndarray] = None
@@ -1985,13 +1994,15 @@ def _build(vertices, faces, footprint, sleeves, thickness_mm, offset_mm, spacing
         if alt_v is None or alt_f is None:
             alt = iso_surface(Fld, s, lo, empty_msg="iso-surface rỗng", method="marching_tets")
             alt_v, alt_f = alt.vertices, alt.faces
-        si_alt = _n_self_int(alt_v, alt_f)
+        alt_cert = _n_self_int(alt_v, alt_f)
+        si_alt = alt_cert.count
         iso_si_info.update(retry_method="marching_tets", retry_self_intersections=si_alt)
         if si_alt < si_iso:
             vi, fi = alt_v, alt_f
             iso_method_used = "marching_tets"
             iso_backend_used = alt_backend
             iso_si_info["used"] = "marching_tets"
+            iso_si_cert = alt_cert
             si_iso = si_alt
     tm["iso_self_int"] = time.perf_counter() - t0_si
     del Fld, D
@@ -2024,11 +2035,17 @@ def _build(vertices, faces, footprint, sleeves, thickness_mm, offset_mm, spacing
 
     stages: Dict[str, Any] = {}
 
-    def measure(stage, vv, ff, previous=None):
+    def measure(stage, vv, ff, previous=None, _verified_stl=None):
         from scipy.ndimage import map_coordinates
 
+        if _verified_stl is not None and (stage != "block_out" or previous is not None):
+            raise GuideBodyError(f"{stage}: chỉ cho phép _verified_stl ở block_out gốc")
         try:
-            report = check_prepared_surface((vv, ff), previous_vertices=previous)
+            report = check_prepared_surface(
+                (vv, ff),
+                previous_vertices=previous,
+                _verified_stl=_verified_stl,
+            )
         except InsertionError as exc:
             raise GuideBodyError(f"{stage}: không thể loại trừ thân mỏng hoặc gập — {exc}") from exc
         if undercut == "block":
@@ -2044,7 +2061,8 @@ def _build(vertices, faces, footprint, sleeves, thickness_mm, offset_mm, spacing
 
     components = component_check(vw, fi)
     if undercut == "block":
-        measure("block_out", vw, fi)
+        measure("block_out", vw, fi, _verified_stl=iso_si_cert)
+    del iso_si_cert
 
     smooth_disp = 0.0
     t0 = time.perf_counter()
@@ -2111,9 +2129,10 @@ def _build(vertices, faces, footprint, sleeves, thickness_mm, offset_mm, spacing
         raise GuideBodyError(f"cận {tol:.4f} mm > max_grid_bound_fraction {frac} * offset {off} mm")
     if tol > frac * T:
         raise GuideBodyError(f"cận {tol:.4f} mm > max_grid_bound_fraction {frac} * thickness {T} mm")
-    # khe hở: đỉnh + mẫu dày đặc trong mặt/cạnh
-    min_gap_vertices = float(min_unsigned_distance_to_mesh(V, F, vw))
-    min_gap = float(min(min_gap_vertices, min_unsigned_distance_to_mesh(V, F, sp_pts) if sp_pts.shape[0] else np.inf))
+    # khe hở: đỉnh + mẫu dày đặc trong mặt/cạnh (một lần dựng cây chính xác float64 cho cả hai tập)
+    min_gap_vertices, min_gap = _min_unsigned_distance_pair(V, F, vw, sp_pts)
+    min_gap_vertices = float(min_gap_vertices)
+    min_gap = float(min_gap)
     if min_gap < off - tol:
         raise GuideBodyError(f"khe hở đo được {min_gap:.4f} mm < offset {off} mm - cận {tol:.4f} mm")
     # lỗ khoan: (a) bán kính theo công thức trụ trên đỉnh + mẫu dày đặc; (b) ĐỘC LẬP: số quấn của mesh cuối dọc trục + vòng

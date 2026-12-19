@@ -819,3 +819,234 @@ def test_real_upper_500k_query_microbenchmark(bvh_lib_path: Path) -> None:
         f"  auto-MT  : {ms_mt:7.1f} ms ({us_mt:.3f} us/query) | vs VTK 5131.3 ms = {vtk_baseline_ms / ms_mt:.1f}x\n"
         f"  spot_err : {spot_err:.3e} mm (500 queries vs unsigned_distance_to_mesh)"
     )
+
+
+def _exact_fraction_point_tri_distance(
+    p: np.ndarray, a: np.ndarray, b: np.ndarray, c: np.ndarray
+) -> float:
+    """Exact rational Euclidean distance from point p to closed triangle (a, b, c)."""
+    from fractions import Fraction
+
+    def to_frac(vec: np.ndarray) -> Tuple[Fraction, Fraction, Fraction]:
+        return (Fraction(float(vec[0])), Fraction(float(vec[1])), Fraction(float(vec[2])))
+
+    def sub(
+        u: Tuple[Fraction, Fraction, Fraction],
+        v: Tuple[Fraction, Fraction, Fraction],
+    ) -> Tuple[Fraction, Fraction, Fraction]:
+        return (u[0] - v[0], u[1] - v[1], u[2] - v[2])
+
+    def dot(
+        u: Tuple[Fraction, Fraction, Fraction],
+        v: Tuple[Fraction, Fraction, Fraction],
+    ) -> Fraction:
+        return u[0] * v[0] + u[1] * v[1] + u[2] * v[2]
+
+    def cross(
+        u: Tuple[Fraction, Fraction, Fraction],
+        v: Tuple[Fraction, Fraction, Fraction],
+    ) -> Tuple[Fraction, Fraction, Fraction]:
+        return (
+            u[1] * v[2] - u[2] * v[1],
+            u[2] * v[0] - u[0] * v[2],
+            u[0] * v[1] - u[1] * v[0],
+        )
+
+    pf, af, bf, cf = to_frac(p), to_frac(a), to_frac(b), to_frac(c)
+    ab, ac, bc = sub(bf, af), sub(cf, af), sub(cf, bf)
+    ap, bp, cp = sub(pf, af), sub(pf, bf), sub(pf, cf)
+    n = cross(ab, ac)
+    n2 = dot(n, n)
+    if n2 > 0:
+        c0 = dot(cross(ab, ap), n)
+        c1 = dot(cross(bc, bp), n)
+        c2 = dot(cross(sub(af, cf), cp), n)
+        if c0 >= 0 and c1 >= 0 and c2 >= 0:
+            dp = dot(ap, n)
+            d2 = (dp * dp) / n2
+            return 0.0 if d2 == 0 else math.sqrt(float(d2))
+
+    best: Optional[Fraction] = None
+    for s, e in ((af, bf), (bf, cf), (cf, af)):
+        se = sub(e, s)
+        sp = sub(pf, s)
+        l2 = dot(se, se)
+        if l2 == 0:
+            d2 = dot(sp, sp)
+        else:
+            t = dot(sp, se) / l2
+            if t < 0:
+                t = Fraction(0)
+            elif t > 1:
+                t = Fraction(1)
+            r = (sp[0] - se[0] * t, sp[1] - se[1] * t, sp[2] - se[2] * t)
+            d2 = dot(r, r)
+        if best is None or d2 < best:
+            best = d2
+    assert best is not None
+    return 0.0 if best == 0 else math.sqrt(float(best))
+
+
+def test_codex_sliver_counterexample_and_extreme_aspect_se3(bvh_lib_path: Path) -> None:
+    # 1. Exact Codex arm64 counterexample with 63 distant faces & 63 distant points
+    #    (hits the native BVH dispatch threshold).
+    a = np.array([0.0, 0.0, 0.0], dtype=np.float64)
+    b = np.array([17, 11, 12], dtype=np.float64) * 0.1
+    c = b / 2.0 + np.array([1.0, -2.0, 1.0], dtype=np.float64) * (2.0 ** -44)
+    p = (b + c) / 4.0
+
+    dist_base = np.column_stack(
+        [1000.0 + np.arange(63, dtype=np.float64), np.full(63, 1000.0), np.full(63, 1000.0)]
+    )
+    v_all = np.vstack([a, b, c, dist_base, dist_base + [0.1, 0.0, 0.0], dist_base + [0.0, 0.1, 0.0]])
+    f_all = np.vstack(
+        [[0, 1, 2], np.column_stack([3 + np.arange(63), 66 + np.arange(63), 129 + np.arange(63)])]
+    ).astype(np.int64)
+    q_all = np.vstack(
+        [p, np.column_stack([np.full(63, -500.0), np.linspace(0.0, 10.0, 63), np.full(63, -500.0)])]
+    )
+
+    d_exact = _exact_fraction_point_tri_distance(p, a, b, c)
+    d_py = float(unsigned_distance_to_mesh(v_all, f_all, q_all)[0])
+    d_cpp = float(
+        _bvh_native.batch_unsigned_distance(v_all, f_all, q_all, max_dist=1e6, n_threads=0, lib_path=bvh_lib_path)[0]
+    )
+    assert d_exact == 0.0
+    assert d_cpp <= d_exact + 1e-13, f"Codex sliver fail-open: cpp={d_cpp!r} exact={d_exact!r}"
+    assert abs(d_cpp - d_py) <= 1e-12, f"Codex sliver Python mismatch: cpp={d_cpp!r} py={d_py!r}"
+
+    # Sweep eps = 2^-k across cancellation regime (k = 10..60).
+    f1 = np.array([[0, 1, 2]], dtype=np.int64)
+    for k in range(10, 61):
+        ek = math.ldexp(1.0, -k)
+        ck = b / 2.0 + np.array([1.0, -2.0, 1.0], dtype=np.float64) * ek
+        pk = (b + ck) / 4.0
+        tri_k = np.vstack([a, b, ck])
+        ex_k = _exact_fraction_point_tri_distance(pk, a, b, ck)
+        cpp_k = float(_bvh_native.batch_unsigned_distance(tri_k, f1, pk[None], max_dist=100.0, lib_path=bvh_lib_path)[0])
+        assert cpp_k <= ex_k + 1e-13 and abs(cpp_k - ex_k) <= 1e-13, (
+            f"Codex sweep k={k}: cpp={cpp_k!r} exact={ex_k!r}"
+        )
+
+    # 2. Extreme-scale slivers, tiny edges, and interior halfspaces (1e60..1e307).
+    extreme_cases = [
+        ("huge_sliver_inplane", [[0.0, 0.0, 0.0], [1e300, 0.0, 0.0], [0.5e300, 1.0, 0.0]], [0.25e300, 0.25, 0.0], 1e308),
+        ("huge_sliver_offplane", [[0.0, 0.0, 0.0], [1e300, 0.0, 0.0], [0.5e300, 1.0, 0.0]], [0.25e300, 0.25, 5.0], 1e308),
+        ("huge_L1500_aspect_1e15", [[0.0, 0.0, 0.0], [1500.0, 0.0, 0.0], [750.0, 1.5e-12, 0.0]], [375.0, 3.75e-13, 0.0], 100.0),
+        ("tiny_BC_L1000", [[0.0, 0.0, 0.0], [1000.0, 0.0, 0.0], [1000.0, 1e-14, 0.0]], [500.0, 0.25e-14, 0.0], 100.0),
+        ("mixed_1e-295_off", [[1e-295, 0.0, 0.0], [1.0, 0.0, 0.0], [0.5, 1.0, 0.0]], [0.25, 0.25, 1.0], 10.0),
+        # Regression: exact_segment_dist_two local rescaling (previously +50 mm fail-open).
+        ("edge_BC_1e200_on", [[0.0, 0.0, 0.0], [1e200, 0.0, 0.0], [1e200, 100.0, 0.0]], [1e200, 50.0, 0.0], 1e205),
+        ("edge_BC_1e200_off1", [[0.0, 0.0, 0.0], [1e200, 0.0, 0.0], [1e200, 100.0, 0.0]], [1e200, 50.0, 1.0], 1e205),
+        ("edge_BC_1e150_tiny", [[0.0, 0.0, 0.0], [1e150, 0.0, 0.0], [1e150, 1e-10, 0.0]], [1e150, 0.5e-10, 0.0], 1e155),
+        ("edge_BC_1e60_safe", [[0.0, 0.0, 0.0], [1e60, 0.0, 0.0], [1e60, 1e-90, 0.0]], [1e60, 0.5e-90, 0.0], 100.0),
+        ("edge_BC_1e307_tiny", [[-1e307, 0.0, 0.0], [1e307, 0.0, 0.0], [1e307, 1e-10, 0.0]], [1e307, 0.5e-10, 0.0], 1e308),
+        # Regression: exact_edge_halfspace_positive + normal independent rescaling (previously +50 mm fail-open).
+        ("interior_1e200_BC_z0", [[1e200, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 100.0, 0.0]], [1.0, 50.0, 0.0], 1e205),
+        ("interior_1e200_BC_z5", [[1e200, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 100.0, 0.0]], [1.0, 50.0, 5.0], 1e205),
+        ("interior_1e300_smallC_z0", [[0.0, 0.0, 0.0], [1e300, 0.0, 0.0], [0.0, 1.0, 0.0]], [1.0, 0.5, 0.0], 1e308),
+        ("interior_1e300_smallC_z5", [[0.0, 0.0, 0.0], [1e300, 0.0, 0.0], [0.0, 1.0, 0.0]], [1.0, 0.5, 5.0], 1e308),
+        ("interior_1e308_AC_z0", [[0.0, 0.0, 0.0], [1e308, 0.0, 0.0], [0.0, 100.0, 0.0]], [1.0, 50.0, 0.0], 1e308),
+        ("interior_1e308_AC_z5", [[0.0, 0.0, 0.0], [1e308, 0.0, 0.0], [0.0, 100.0, 0.0]], [1.0, 50.0, 5.0], 1e308),
+        # Regression: Codex literal float64 coordinates [1.7, 1.1, 1.2].
+        ("codex_literal", [
+            [0.0, 0.0, 0.0],
+            [1.7, 1.1, 1.2],
+            [1.7 / 2.0 + math.ldexp(1.0, -44), 1.1 / 2.0 - 2.0 * math.ldexp(1.0, -44), 1.2 / 2.0 + math.ldexp(1.0, -44)],
+        ], [
+            (1.7 + 1.7 / 2.0 + math.ldexp(1.0, -44)) / 4.0,
+            (1.1 + 1.1 / 2.0 - 2.0 * math.ldexp(1.0, -44)) / 4.0,
+            (1.2 + 1.2 / 2.0 + math.ldexp(1.0, -44)) / 4.0,
+        ], 1e6),
+    ]
+    for name, tri_list, pt_list, md in extreme_cases:
+        tri_e = np.asarray(tri_list, dtype=np.float64)
+        pt_e = np.asarray(pt_list, dtype=np.float64)
+        ex_e = _exact_fraction_point_tri_distance(pt_e, tri_e[0], tri_e[1], tri_e[2])
+        cpp_e = float(_bvh_native.batch_unsigned_distance(tri_e, f1, pt_e[None], max_dist=md, lib_path=bvh_lib_path)[0])
+        assert cpp_e <= ex_e + 1e-13 and abs(cpp_e - ex_e) <= 1e-13, (
+            f"Extreme sliver {name}: cpp={cpp_e!r} exact={ex_e!r}"
+        )
+
+    # 3. 1,000 randomized adversarial triangles (aspect 1e4..1e15, needle, obtuse,
+    #    collinear, collapsed, boundary, interior, exterior) at +/-1500 mm SE(3) offsets.
+    rng = np.random.default_rng(20261219)
+    worst_abs = 0.0
+    worst_over = 0.0
+    worst_cpp_vs_py_valid = 0.0
+    py_bad_count = 0
+    for i in range(1000):
+        rot = _random_rotation_matrix(rng)
+        shift = rng.uniform(-1500.0, 1500.0, size=(3,))
+        length = 10.0 ** float(rng.uniform(-1.0, 2.0))
+        aspect = 10.0 ** float(rng.uniform(4.0, 15.0))
+        height = length / aspect
+        kind = i % 6
+        a0 = np.array([0.0, 0.0, 0.0], dtype=np.float64)
+        if kind in (0, 1):  # acute/obtuse sliver
+            skew = float(rng.uniform(-0.8, 1.8))
+            b0 = np.array([length, 0.0, 0.0], dtype=np.float64)
+            c0 = np.array([skew * length, height, 0.0], dtype=np.float64)
+        elif kind == 2:  # needle triangle (long edges, tiny BC)
+            ang = 1.0 / aspect
+            b0 = np.array([length, 0.0, 0.0], dtype=np.float64)
+            c0 = np.array([length * math.cos(ang), length * math.sin(ang), 0.0], dtype=np.float64)
+        elif kind == 3:  # extreme obtuse (~180 deg)
+            b0 = np.array([0.49 * length, 0.0, 0.0], dtype=np.float64)
+            c0 = np.array([length, height, 0.0], dtype=np.float64)
+        elif kind == 4:  # strictly collinear
+            b0 = np.array([length, 0.0, 0.0], dtype=np.float64)
+            c0 = np.array([float(rng.uniform(-0.5, 1.5)) * length, 0.0, 0.0], dtype=np.float64)
+        else:  # collapsed edge or collapsed point
+            b0 = np.array([0.0, 0.0, 0.0], dtype=np.float64)
+            c0 = np.array([0.0, 0.0, 0.0], dtype=np.float64) if (i % 12 == 5) else np.array([length, 0.0, 0.0], dtype=np.float64)
+
+        mode = i % 5
+        if mode == 0:  # interior
+            u = float(rng.uniform(0.1, 0.7))
+            v = float(rng.uniform(0.1, 0.9 - u))
+            p0 = (1.0 - u - v) * a0 + u * b0 + v * c0
+        elif mode == 1:  # off-plane above interior
+            u = float(rng.uniform(0.1, 0.7))
+            v = float(rng.uniform(0.1, 0.9 - u))
+            p0 = (1.0 - u - v) * a0 + u * b0 + v * c0 + np.array([0.0, 0.0, 10.0 ** float(rng.uniform(-14.0, 1.0))])
+        elif mode == 2:  # slightly exterior perpendicular to AB
+            p0 = np.array([float(rng.uniform(0.1, 0.9)) * length, -(10.0 ** float(rng.uniform(-14.0, 0.0))), 0.0])
+        elif mode == 3:  # exact edge boundary
+            t = float(rng.uniform(0.0, 1.0))
+            p0 = (1.0 - t) * a0 + t * b0
+        else:  # exact vertex or exterior offset
+            p0 = c0.copy() if (i % 10 == 4) else (b0 + np.array([0.0, 10.0 ** float(rng.uniform(-10.0, 1.0)), 0.0]))
+
+        tri_s = np.vstack([a0, b0, c0]) @ rot.T + shift
+        pt_s = p0 @ rot.T + shift
+        ex_s = _exact_fraction_point_tri_distance(pt_s, tri_s[0], tri_s[1], tri_s[2])
+        cpp_s = float(_bvh_native.batch_unsigned_distance(tri_s, f1, pt_s[None], max_dist=1000.0, lib_path=bvh_lib_path)[0])
+        py_s = float(unsigned_distance_to_mesh(tri_s, f1, pt_s[None])[0])
+
+        err_ex = abs(cpp_s - ex_s)
+        over_ex = cpp_s - ex_s
+        worst_abs = max(worst_abs, err_ex)
+        worst_over = max(worst_over, over_ex)
+        assert cpp_s <= ex_s + 1e-13 and err_ex <= 1e-13, (
+            f"sliver[{i}] kind={kind} mode={mode} L={length:.3f} aspect={aspect:.2e}: "
+            f"cpp={cpp_s!r} exact={ex_s!r} diff={over_ex:+.3e}"
+        )
+        # Note: pure-Python ivn/mesh_offset.py uses uncompensated np.cross and itself
+        # overestimates on rotated 1500 mm slivers (aspect ~1e13); assert exact Python
+        # agreement everywhere Python matches the exact rational reference within 1e-13.
+        if abs(py_s - ex_s) <= 1e-13:
+            diff_py = abs(cpp_s - py_s)
+            worst_cpp_vs_py_valid = max(worst_cpp_vs_py_valid, diff_py)
+            assert diff_py <= 1e-12, (
+                f"sliver[{i}] Python mismatch: cpp={cpp_s!r} py={py_s!r} exact={ex_s!r}"
+            )
+        else:
+            py_bad_count += 1
+
+    print(
+        f"\n[HOTFIX-CPP-BVH-SLIVER] 1000 adversarial SE(3) triangles: "
+        f"worst_abs={worst_abs:.3e}, worst_over={worst_over:.3e}, "
+        f"worst_cpp_vs_py_accurate={worst_cpp_vs_py_valid:.3e}, "
+        f"python_cross_cancel_cases={py_bad_count}"
+    )

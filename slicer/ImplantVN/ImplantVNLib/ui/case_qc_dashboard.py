@@ -10,6 +10,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, fields as dc_fields
 import json
+import logging
 import math
 import re
 from types import MappingProxyType
@@ -26,6 +27,7 @@ except ImportError:
 
 from ..branding import BrandConfig, DEFAULT_BRAND
 
+_LOGGER = logging.getLogger(__name__)
 _UNSET = object()
 
 
@@ -245,6 +247,17 @@ _KNOWN_SAFE_CASE_LABELS: Mapping[str, str] = MappingProxyType(
         "real_upper": "real_upper · Hàm trên",
         "r46": "R46 · Phantom",
         "r16": "R16 · Phantom",
+    }
+)
+
+_CASE_LABELS_VI: Mapping[str, str] = MappingProxyType(
+    {
+        "real_lower": "Hàm dưới (Ca mẫu)",
+        "real_upper": "Hàm trên (Ca mẫu)",
+        "real_lower · Hàm dưới": "Hàm dưới (Ca mẫu)",
+        "real_upper · Hàm trên": "Hàm trên (Ca mẫu)",
+        "r46": "Ca mô phỏng R46",
+        "r16": "Ca mô phỏng R16",
     }
 )
 
@@ -1923,6 +1936,287 @@ def build_case_qc_dashboard_state(
     return state
 
 
+def _normalize_live_status(data: Mapping[str, Any]) -> str:
+    """Normalize a live panel diagnostic dict status fail-closed; unrecognized/missing -> ``UNKNOWN``."""
+    raw = data.get("status")
+    if raw is None or (raw == "ESTIMATED" and "overall_status" in data):
+        raw = data.get("overall_status")
+    if raw is None or (raw == "ESTIMATED" and "safety_status" in data):
+        raw = data.get("safety_status")
+    if type(raw) is str:
+        if raw in ("COLLISION", "INSUFFICIENT_BONE", "BELOW_MARGIN", "TOO_CLOSE"):
+            return "FAIL"
+        if raw in ("PASS_STRAIGHT", "PASS_ANGLED_TIBASE"):
+            return "PASS"
+        if raw in ALLOWED_QC_STATUSES:
+            return raw
+        return "UNKNOWN"
+    passed = data.get("passed")
+    if type(passed) is bool:
+        return "PASS" if passed else "FAIL"
+    return "UNKNOWN"
+
+
+def _extract_allowed_reason_codes(data: Mapping[str, Any]) -> Tuple[str, ...]:
+    out: List[str] = []
+    raw_codes = data.get("reason_codes")
+    if type(raw_codes) in (list, tuple):
+        for rc in raw_codes:
+            if type(rc) is str and rc in ALLOWED_QC_REASON_CODES and rc not in out:
+                out.append(rc)
+    raw_one = data.get("reason_code")
+    if type(raw_one) is str and raw_one in ALLOWED_QC_REASON_CODES and raw_one not in out:
+        out.append(raw_one)
+    return tuple(out)
+
+
+def _aggregate_live_diagnostics(
+    items: Sequence[Any],
+    *,
+    default_fail_code: str,
+    default_unknown_code: str,
+) -> Optional[Dict[str, Any]]:
+    """Aggregate plain live panel diagnostic dicts into one validated domain dict."""
+    statuses: List[str] = []
+    codes: List[str] = []
+    for item in items:
+        if not isinstance(item, Mapping):
+            continue
+        try:
+            _audit_input_tree(item, field_name="live_qc_item")
+        except CaseQcDashboardError:
+            statuses.append("UNKNOWN")
+            if default_unknown_code not in codes:
+                codes.append(default_unknown_code)
+            continue
+        st = _normalize_live_status(item)
+        statuses.append(st)
+        for rc in _extract_allowed_reason_codes(item):
+            if rc not in codes:
+                codes.append(rc)
+    if not statuses:
+        return None
+    overall = compute_overall_qc_status(statuses)
+    if overall == "UNKNOWN" and codes == ["READY_VERIFIED"]:
+        codes = [default_unknown_code]
+    elif overall == "UNKNOWN" and not any(rc in UNKNOWN_REASON_CODES for rc in codes):
+        codes = [default_unknown_code, *(rc for rc in codes if rc != "READY_VERIFIED")]
+    if not codes:
+        if overall == "PASS":
+            codes = ["READY_VERIFIED"]
+        elif overall == "FAIL":
+            codes = [default_fail_code]
+        elif overall == "BLOCKED":
+            codes = ["UPSTREAM_STEP_LOCKED"]
+        else:
+            codes = [default_unknown_code]
+    return {
+        "status": overall,
+        "reason_codes": tuple(codes),
+        "checked_count": len(statuses),
+        "passed_count": sum(1 for st in statuses if st == "PASS"),
+    }
+
+
+def collect_live_case_qc_inputs(shell: Any) -> Dict[str, Any]:
+    """Read-only collector aggregating live panel diagnostics from *shell* for all 7 QC domains.
+
+    Uses defensive ``getattr`` reads only; NEVER passes, inspects for mutation,
+    or modifies ``ReviewGraph``. The returned dict can be unpacked directly into
+    ``build_case_qc_dashboard_state(shell.session, **inputs)``.
+    """
+    if shell is None:
+        return {}
+    session = getattr(shell, "session", None)
+    bundle = getattr(session, "demo_bundle", None) if session is not None else None
+    out: Dict[str, Any] = {}
+
+    # 1. Domain 1 (imaging_f06): optional DICOM geometry QC summary stored by clinic intake (S2-4).
+    meta = getattr(bundle, "meta", None) if bundle is not None else None
+    if isinstance(meta, Mapping):
+        dicom_qc = meta.get("dicom_qc_summary")
+        if isinstance(dicom_qc, Mapping):
+            try:
+                _audit_input_tree(dicom_qc, field_name="dicom_qc_summary")
+            except CaseQcDashboardError as exc:
+                _LOGGER.debug("collect_live_case_qc_inputs: rejected dicom_qc_summary (%s)", type(exc).__name__)
+            else:
+                out["imaging_qc"] = dict(dicom_qc)
+
+    # 2. Domain 2 (anatomy_canal_sinus): live canal draft + sinus RBH + lateral window QC.
+    anat_items: List[Dict[str, Any]] = []
+    sinus_panel = getattr(shell, "sinus_panel", None)
+    if sinus_panel is not None:
+        lat_diag = getattr(sinus_panel, "last_lateral_window_diagnostics", None)
+        if isinstance(lat_diag, Mapping):
+            anat_items.append(dict(lat_diag))
+        sinus_res = getattr(sinus_panel, "result", None)
+        if sinus_res is not None:
+            rbh_status = getattr(sinus_res, "rbh_status", None)
+            if rbh_status == "CERTIFIED":
+                anat_items.append({"status": "PASS", "reason_code": "READY_VERIFIED"})
+            else:
+                anat_items.append({"status": "UNKNOWN", "reason_code": "RBH_UNCERTIFIED"})
+    canal_panel = getattr(shell, "canal_panel", None)
+    if canal_panel is not None:
+        draft = getattr(canal_panel, "draft", None)
+        if draft is not None:
+            path_obj = getattr(draft, "path", None)
+            pts = getattr(path_obj, "points", None)
+            if pts is not None and len(pts) >= 2:
+                anat_items.append({"status": "PASS", "reason_code": "READY_VERIFIED"})
+    anat_agg = _aggregate_live_diagnostics(
+        anat_items,
+        default_fail_code="CANAL_CLEARANCE_FAIL",
+        default_unknown_code="MASK_UNCERTIFIED",
+    )
+    if anat_agg is not None:
+        out["anatomy_qc"] = anat_agg
+
+    # 3. Domain 3 (registration_arch): live registration_qc + auto-proposal metrics + bite/scanbody QC.
+    reg_items: List[Dict[str, Any]] = []
+    reg_qc_obj = getattr(session, "registration_qc", None) if session is not None else None
+    if reg_qc_obj is not None:
+        failed = getattr(reg_qc_obj, "failed_checks", None)
+        if isinstance(failed, (list, tuple, set, frozenset)):
+            if failed:
+                reg_items.append({"status": "FAIL", "reason_code": "REGISTRATION_TRE_FAIL"})
+            else:
+                reg_items.append({"status": "PASS", "reason_code": "READY_VERIFIED"})
+    reg_panel = getattr(shell, "reg_panel", None)
+    if reg_panel is not None:
+        proposal = getattr(reg_panel, "last_proposal", None)
+        if proposal is not None and reg_qc_obj is None:
+            metrics = getattr(proposal, "metrics", None)
+            if isinstance(metrics, Mapping) and metrics:
+                reg_items.append({"status": "UNKNOWN", "reason_code": "DOCTOR_CONFIRMATION_PENDING"})
+        for attr in ("last_bite_qc_diagnostics", "last_scanbody_qc_diagnostics"):
+            diag = getattr(reg_panel, attr, None)
+            if isinstance(diag, Mapping):
+                reg_items.append(dict(diag))
+    reg_agg = _aggregate_live_diagnostics(
+        reg_items,
+        default_fail_code="REGISTRATION_TRE_FAIL",
+        default_unknown_code="REGISTRATION_PENDING",
+    )
+    if reg_agg is not None:
+        out["registration_qc"] = reg_agg
+
+    # 4. Domain 4 (implant_bone): read cached panel diagnostics only (zero geometry/re-eval on refresh).
+    imp_items: List[Dict[str, Any]] = []
+    imp_panel = getattr(shell, "implant_edit_panel", None)
+    multi_panel = getattr(imp_panel, "multi_panel", None) if imp_panel is not None else None
+    if imp_panel is not None:
+        stab_diag = getattr(imp_panel, "last_primary_stability_diagnostics", None)
+        if isinstance(stab_diag, Mapping):
+            imp_items.append(dict(stab_diag))
+        cached_editor = getattr(imp_panel, "editor", None)
+        cached_report = getattr(cached_editor, "last_report", None) if cached_editor is not None else None
+        if cached_report is not None and getattr(cached_report, "verdict", None) == "FAIL":
+            imp_items.append({"status": "FAIL", "reason_code": "BONE_ENVELOPE_FAIL"})
+    if multi_panel is not None:
+        pap_diag = getattr(multi_panel, "last_papilla_diagnostics", None)
+        if isinstance(pap_diag, Mapping):
+            imp_items.append(dict(pap_diag))
+    imp_agg = _aggregate_live_diagnostics(
+        imp_items,
+        default_fail_code="BONE_ENVELOPE_FAIL",
+        default_unknown_code="DOCTOR_CONFIRMATION_PENDING",
+    )
+    if imp_agg is not None:
+        out["implant_bone_qc"] = imp_agg
+    elif session is not None and bundle is not None:
+        gate = getattr(session, "gate", None)
+        intake_blocked = bool(gate is not None and getattr(gate, "is_intake_blocked", False) is not False)
+        if not intake_blocked:
+            is_real = bool(getattr(bundle, "is_real", False))
+            cached_pose = (
+                getattr(getattr(session, "plan_edit", None), "current_pose", None)
+                or getattr(session, "real_seed", None)
+                or (getattr(session, "draft_implant_pose", None) if getattr(session, "demo_mode", False) else None)
+            )
+            if is_real and cached_pose is None:
+                out["implant_bone_qc"] = {"status": "UNKNOWN", "reason_code": "POSE_MISSING"}
+            elif not is_real and _step_is_approved(session, 5) and _step_is_approved(session, 7):
+                out["implant_bone_qc"] = {
+                    "status": "PASS",
+                    "reason_code": "READY_VERIFIED",
+                    "checked_count": 2,
+                    "passed_count": 2,
+                }
+            else:
+                out["implant_bone_qc"] = {"status": "UNKNOWN", "reason_code": "DOCTOR_CONFIRMATION_PENDING"}
+
+    # 5. Domain 5 (surgical_guide): #195 sleeve fit, #199 print support, #204 package, #213 stackup, #210/#211 digests.
+    guide_panel = getattr(shell, "guide_export_panel", None)
+    if guide_panel is not None:
+        guide_items = [
+            getattr(guide_panel, attr, None)
+            for attr in (
+                "last_sleeve_fit_diagnostics",
+                "last_print_support_diagnostics",
+                "last_export_package_diagnostics",
+                "last_irrigation_stackup_diagnostics",
+                "last_sterilization_diagnostics",
+                "last_shrinkage_diagnostics",
+            )
+        ]
+        guide_agg = _aggregate_live_diagnostics(
+            guide_items,
+            default_fail_code="GUIDE_TRIPOD_FAIL",
+            default_unknown_code="GUIDE_NOT_BUILT",
+        )
+        if guide_agg is not None:
+            out["surgical_guide_qc"] = guide_agg
+
+    # 6. Domain 6 (prosthetics): crown C/I, Ti-base custom abutment, print readiness, All-on-X bundles (#203/#206-#209).
+    prosth_items: List[Any] = []
+    prosth_panel = getattr(shell, "prosthetic_panel", None)
+    if prosth_panel is not None:
+        for attr in ("last_ci_ratio_diagnostics", "last_custom_abutment_diagnostics", "last_print_readiness_diagnostics"):
+            diag = getattr(prosth_panel, attr, None)
+            if isinstance(diag, Mapping):
+                prosth_items.append(diag)
+        last_print = getattr(prosth_panel, "last_print", None)
+        if last_print is not None:
+            pq = getattr(last_print, "print_readiness_diagnostics", None) or getattr(last_print, "diagnostics", None)
+            if isinstance(pq, Mapping):
+                prosth_items.append(pq)
+    if multi_panel is not None:
+        allonx = getattr(multi_panel, "allonx_qc_bundles", None)
+        if isinstance(allonx, Mapping):
+            for key in ("passive_fit", "mua_drawpath", "bar_framework", "overdenture_locator", "provisional_pickup"):
+                bundle_val = allonx.get(key)
+                if isinstance(bundle_val, Mapping):
+                    diag = bundle_val.get("diagnostics") if isinstance(bundle_val.get("diagnostics"), Mapping) else bundle_val
+                    prosth_items.append(diag)
+    prosth_agg = _aggregate_live_diagnostics(
+        prosth_items,
+        default_fail_code="CROWN_CONTACT_FAIL",
+        default_unknown_code="PROSTHETIC_NOT_BUILT",
+    )
+    if prosth_agg is not None:
+        out["prosthetics_qc"] = prosth_agg
+
+    # 7. Domain 7 (export_governance): read-only actor & drilling_sequence_provider pass-through.
+    actor_fn = getattr(shell, "_actor_id", None)
+    if callable(actor_fn):
+        try:
+            raw_actor = actor_fn()
+        except Exception:  # noqa: BLE001
+            raw_actor = None
+        if type(raw_actor) is str and raw_actor.strip():
+            try:
+                out["actor"] = validate_qc_label(raw_actor, field_name="actor", max_len=128)
+            except CaseQcDashboardError as exc:
+                _LOGGER.debug("collect_live_case_qc_inputs: omitted invalid actor (%s)", type(exc).__name__)
+    seq_provider = getattr(shell, "drilling_sequence_provider", _UNSET)
+    if seq_provider is not _UNSET:
+        out["drilling_sequence_provider"] = seq_provider
+
+    return out
+
+
 # ---------------------------------------------------------------------------
 # Strict JSON serialization & Vietnamese summary formatting
 # ---------------------------------------------------------------------------
@@ -2045,6 +2339,30 @@ def _require_qt(qt_module: Any) -> Any:
     return mod
 
 
+def _format_meta_label_vi(state: CaseQcDashboardState) -> str:
+    raw_case = str(state.case_label)
+    case_txt = _CASE_LABELS_VI.get(raw_case, raw_case)
+    pw_txt = str(state.pathway_label_vi)
+    if pw_txt and (
+        case_txt == pw_txt
+        or case_txt.endswith(f" · {pw_txt}")
+        or case_txt == f"{pw_txt} (Ca mẫu)"
+    ):
+        prefix = case_txt
+    else:
+        prefix = f"{case_txt} · {pw_txt}" if pw_txt else case_txt
+    return f"{prefix} · {_INTENSITY_SUMMARY_VI[state.intensity_mode]} · Ưu tiên Bước {state.recommended_step_id}"
+
+
+def _set_fixed_btn_policy(btn: Any, q: Any) -> None:
+    if hasattr(btn, "setMinimumHeight") and callable(btn.setMinimumHeight):
+        btn.setMinimumHeight(22)
+    sp_cls = getattr(q, "QSizePolicy", None)
+    fixed = getattr(sp_cls, "Fixed", None) if sp_cls is not None else None
+    if fixed is not None and hasattr(btn, "setSizePolicy") and callable(btn.setSizePolicy):
+        btn.setSizePolicy(fixed, fixed)
+
+
 class StudioCaseQcDashboard:
     """BlueSkyPlan-class unified 7-domain QC readiness widget for DIBIX Studio."""
 
@@ -2055,6 +2373,8 @@ class StudioCaseQcDashboard:
         on_navigate_step: Optional[Callable[[int], None]] = None,
         on_refresh_requested: Optional[Callable[[], None]] = None,
         qt_module: Any = None,
+        max_height: int = 180,
+        compact: bool = False,
     ) -> None:
         q = _require_qt(qt_module)
         self._qt = q
@@ -2062,28 +2382,43 @@ class StudioCaseQcDashboard:
         self._on_navigate_step = on_navigate_step
         self._on_refresh_requested = on_refresh_requested
         self._disposed = False
+        self._compact = bool(compact)
+        self._max_height = int(max_height)
         self._last_state: Optional[CaseQcDashboardState] = None
 
         self.widget = q.QFrame()
         self.widget.setObjectName("DibixCaseQcDashboard")
+        if hasattr(self.widget, "setMaximumHeight") and callable(self.widget.setMaximumHeight):
+            self.widget.setMaximumHeight(self._max_height)
+        if (
+            not self._compact
+            and self._max_height >= 260
+            and hasattr(self.widget, "setMinimumHeight")
+            and callable(self.widget.setMinimumHeight)
+        ):
+            self.widget.setMinimumHeight(min(self._max_height, 260))
         root_layout = q.QVBoxLayout(self.widget)
-        root_layout.setContentsMargins(12, 10, 12, 10)
-        root_layout.setSpacing(6)
+        root_layout.setContentsMargins(10, 4 if not self._compact else 6, 10, 4 if not self._compact else 6)
+        root_layout.setSpacing(2 if not self._compact else 3)
 
-        header_row = q.QHBoxLayout()
-        header_row.setSpacing(8)
+        header_row = q.QVBoxLayout() if self._compact else q.QHBoxLayout()
+        header_row.setSpacing(4 if self._compact else 8)
         self.title_label = q.QLabel(f"{brand.studio_name} — Bảng kiểm tra QC 7 phân hệ")
         self.title_label.setObjectName("dibixQcDashboardTitle")
+        self.title_label.setWordWrap(True)
         header_row.addWidget(self.title_label)
 
         self.overall_badge = q.QLabel("QC: CHƯA ĐỦ DỮ LIỆU (0/7) · ESTIMATED")
         self.overall_badge.setObjectName("dibixQcOverallBadge")
+        self.overall_badge.setWordWrap(True)
         header_row.addWidget(self.overall_badge)
 
-        header_row.addStretch(1)
+        if not self._compact:
+            header_row.addStretch(1)
 
         self.refresh_btn = q.QPushButton("Làm mới QC")
         self.refresh_btn.setObjectName("dibixActionBtn")
+        _set_fixed_btn_policy(self.refresh_btn, q)
         self.refresh_btn.setToolTip("Cập nhật trạng thái sẵn sàng QC toàn ca (chỉ đọc, không tự duyệt).")
         self.refresh_btn.clicked.connect(lambda _checked=False: self._handle_refresh())
         header_row.addWidget(self.refresh_btn)
@@ -2094,33 +2429,93 @@ class StudioCaseQcDashboard:
         self.meta_label.setWordWrap(True)
         root_layout.addWidget(self.meta_label)
 
+        self.cards_scroll: Any = None
+        cards_layout = root_layout
+        if hasattr(q, "QScrollArea") and hasattr(q, "QWidget"):
+            scroll = q.QScrollArea()
+            if hasattr(scroll, "setObjectName") and callable(scroll.setObjectName):
+                scroll.setObjectName("dibixQcCardsScroll")
+            if hasattr(scroll, "setWidgetResizable") and callable(scroll.setWidgetResizable):
+                scroll.setWidgetResizable(True)
+            if (
+                hasattr(scroll, "setFrameShape")
+                and callable(scroll.setFrameShape)
+                and hasattr(q.QFrame, "NoFrame")
+            ):
+                scroll.setFrameShape(q.QFrame.NoFrame)
+            qt_ns = getattr(q, "Qt", None)
+            if qt_ns is not None:
+                v_policy = getattr(qt_ns, "ScrollBarAsNeeded", None)
+                h_policy = getattr(qt_ns, "ScrollBarAlwaysOff", None)
+                if v_policy is not None and hasattr(scroll, "setVerticalScrollBarPolicy"):
+                    scroll.setVerticalScrollBarPolicy(v_policy)
+                if h_policy is not None and hasattr(scroll, "setHorizontalScrollBarPolicy"):
+                    scroll.setHorizontalScrollBarPolicy(h_policy)
+            if hasattr(scroll, "setMinimumHeight") and callable(scroll.setMinimumHeight):
+                if (self._compact and self._max_height >= 300) or (not self._compact and self._max_height >= 260):
+                    scroll.setMinimumHeight(180)
+                else:
+                    scroll.setMinimumHeight(0)
+            if hasattr(scroll, "setStyleSheet") and callable(scroll.setStyleSheet):
+                scroll.setStyleSheet(
+                    "QScrollArea#dibixQcCardsScroll, "
+                    "QScrollArea#dibixQcCardsScroll > QWidget, "
+                    "QScrollArea#dibixQcCardsScroll > QWidget > QWidget "
+                    "{ background: transparent; border: none; }"
+                )
+            cards_container = q.QWidget()
+            if hasattr(cards_container, "setObjectName") and callable(cards_container.setObjectName):
+                cards_container.setObjectName("dibixQcCardsContainer")
+            if hasattr(cards_container, "setAutoFillBackground") and callable(cards_container.setAutoFillBackground):
+                cards_container.setAutoFillBackground(False)
+            cards_layout = q.QVBoxLayout(cards_container)
+            cards_layout.setContentsMargins(0, 0, 0, 0)
+            cards_layout.setSpacing(2 if not self._compact else 3)
+            if hasattr(scroll, "setWidget") and callable(scroll.setWidget):
+                scroll.setWidget(cards_container)
+            root_layout.addWidget(scroll, 1)
+            self.cards_scroll = scroll
+
         self.card_rows: Dict[str, Dict[str, Any]] = {}
         for domain_key in QC_DOMAIN_KEYS:
             step_id = QC_DOMAIN_STEP_MAP[domain_key]
             row_frame = q.QFrame()
             row_frame.setObjectName(f"dibixQcRow_{domain_key}")
-            row_layout = q.QHBoxLayout(row_frame)
-            row_layout.setContentsMargins(8, 4, 8, 4)
-            row_layout.setSpacing(6)
-
             domain_label = q.QLabel(QC_DOMAIN_TITLES_VI[domain_key])
             domain_label.setObjectName(f"dibixQcDomain_{domain_key}")
-            row_layout.addWidget(domain_label)
+            domain_label.setWordWrap(True)
 
             status_label = q.QLabel("CHƯA ĐỦ DỮ LIỆU")
             status_label.setObjectName(f"dibixQcStatus_{domain_key}")
             status_label.setWordWrap(True)
-            row_layout.addWidget(status_label)
-
-            row_layout.addStretch(1)
 
             nav_btn = q.QPushButton(f"Bước {step_id}")
             nav_btn.setObjectName("dibixActionBtn")
+            _set_fixed_btn_policy(nav_btn, q)
             nav_btn.setToolTip(f"Chuyển tới Bước {step_id} để kiểm tra phân hệ {QC_DOMAIN_TITLES_VI[domain_key]}.")
             nav_btn.clicked.connect(lambda _checked=False, dk=domain_key: self.navigate_to_domain(dk))
-            row_layout.addWidget(nav_btn)
 
-            root_layout.addWidget(row_frame)
+            if self._compact:
+                row_layout = q.QVBoxLayout(row_frame)
+                row_layout.setContentsMargins(6, 3, 6, 3)
+                row_layout.setSpacing(2)
+                top_row = q.QHBoxLayout()
+                top_row.setSpacing(6)
+                top_row.addWidget(domain_label)
+                top_row.addStretch(1)
+                top_row.addWidget(nav_btn)
+                row_layout.addLayout(top_row)
+                row_layout.addWidget(status_label)
+            else:
+                row_layout = q.QHBoxLayout(row_frame)
+                row_layout.setContentsMargins(8, 1, 8, 1)
+                row_layout.setSpacing(6)
+                row_layout.addWidget(domain_label)
+                row_layout.addWidget(status_label)
+                row_layout.addStretch(1)
+                row_layout.addWidget(nav_btn)
+
+            cards_layout.addWidget(row_frame)
             self.card_rows[domain_key] = {
                 "frame": row_frame,
                 "domain_label": domain_label,
@@ -2165,10 +2560,7 @@ class StudioCaseQcDashboard:
         self.overall_badge.setText(
             f"QC: {_STATUS_BADGE_VI[state.overall_status]} ({passed}/{total}) · {state.evidence_tier}"
         )
-        self.meta_label.setText(
-            f"{state.case_label} · {state.pathway_label_vi} · "
-            f"{_INTENSITY_SUMMARY_VI[state.intensity_mode]} · Ưu tiên Bước {state.recommended_step_id}"
-        )
+        self.meta_label.setText(_format_meta_label_vi(state))
         for card in state.cards:
             widgets = self.card_rows[card.domain_key]
             widgets["domain_label"].setText(card.title_vi)
@@ -2211,6 +2603,7 @@ __all__ = [
     "StudioCaseQcDashboard",
     "UNKNOWN_REASON_CODES",
     "build_case_qc_dashboard_state",
+    "collect_live_case_qc_inputs",
     "compute_overall_qc_status",
     "dumps_case_qc_dashboard_json",
     "format_dashboard_summary_vi",

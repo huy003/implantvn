@@ -82,9 +82,11 @@ set(MODULE_PYTHON_SCRIPTS
   ImplantVNLib/logic/workflow_gate.py
   ImplantVNLib/logic/zygomatic_anchorage_step.py
   ImplantVNLib/ui/__init__.py
+  ImplantVNLib/ui/ai_studio_panel.py
   ImplantVNLib/ui/canal_panel.py
   ImplantVNLib/ui/case_qc_dashboard.py
   ImplantVNLib/ui/chairside_panel.py
+  ImplantVNLib/ui/copilot_panel.py
   ImplantVNLib/ui/drill_protocol_panel.py
   ImplantVNLib/ui/guide_export_panel.py
   ImplantVNLib/ui/guide_window_panel.py

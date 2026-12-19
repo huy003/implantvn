@@ -4,8 +4,9 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, fields as dc_fields, replace
 import json
 import math
+from pathlib import Path
 from time import perf_counter
-from typing import Any, Optional, Sequence
+from typing import Any, Dict, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -28,10 +29,10 @@ from ivn.guide import (
     evaluate_fixation_pin_clearances,
     place_sleeve,
 )
-from ivn.guide_body import DecimateSpec
+from ivn.guide_body import DecimateSpec, WindowSpec
 from ivn.guide_hug import Hugger, bsr_observed_hug_params
 from ivn.guide_pipeline import GuidePipelineError, GuidePipelineResult, run_guide_pipeline
-from ivn.guide_window import GingivalCurve, load_guide_preset, suggest_guide_curve
+from ivn.guide_window import GingivalCurve, check_window_clearance, load_guide_preset, suggest_guide_curve
 from ivn.mesh_offset import unsigned_distance_to_mesh, validate_closed_mesh
 from ivn.mesh_qc import MeshError
 
@@ -83,38 +84,252 @@ class GuideOptions:
         return inputs
 
 
-def prepare_pose(mesh, plan, teeth, jaw, preset, *, preview=False, direction=None, reference_up_lps=None):
-    """Use the same jaw, axis and strict ROI checks as run_guide_from_pose."""
-    if plan.catalog_ref is not None:
+def multi_site_from_poses(
+    teeth_points_lps: Any,
+    params: Any,
+    up: Any,
+    anchor_points_lps: Sequence[Any],
+    *,
+    extra_radial_mm: float = 0.0,
+    window_points_lps: Sequence[Any] = (),
+) -> gp.ArchSite:
+    """Build an annulus arch footprint covering one or more implant/window anchors in CBCT_LPS."""
+    anchors = [np.asarray(pt, dtype=np.float64).reshape(-1) for pt in anchor_points_lps]
+    win_pts = [np.asarray(pt, dtype=np.float64).reshape(-1) for pt in window_points_lps]
+    if not anchors or any(a.shape != (3,) or not np.all(np.isfinite(a)) for a in (*anchors, *win_pts)):
+        raise GuidePipelineError("anchor_points_lps phải gồm các điểm 3D hữu hạn")
+    if len(anchors) == 1 and not win_pts:
+        return gp.site_from_pose(teeth_points_lps, params, up, anchors[0])
+    P = np.asarray(teeth_points_lps, dtype=np.float64)
+    if P.ndim != 2 or P.shape[1] != 3 or len(P) < 1000 or not np.all(np.isfinite(P)):
+        raise GuidePipelineError("Điểm răng cần (N>=1000, 3) hữu hạn")
+    band_hw, margin, step_deg = gp._validate_arch_site_geom(params, need_implant_diameter=True)
+    up_u = gp._unit_vec3(up, "up")
+    e1, e2 = gp._basis(up_u)
+    cen3 = P.mean(axis=0)
+    all_pts = np.vstack([*anchors, *win_pts])
+    rel = all_pts - cen3
+    a_vals = rel @ e1
+    b_vals = rel @ e2
+    radii = np.hypot(a_vals, b_vals)
+    r_g = float(np.median(radii[:len(anchors)]))
+    if not math.isfinite(r_g) or r_g < 5.0:
+        raise GuidePipelineError("Vị trí các trụ quá gần tâm cung hàm: không dựng được footprint theo cung")
+    n_imp = len(anchors)
+    all_angles = np.degrees(np.arctan2(b_vals, a_vals))
+    # Unwrap all angles around the circular mean of the implant anchors.
+    ref_rad = math.atan2(float(np.mean(b_vals[:n_imp])), float(np.mean(a_vals[:n_imp])))
+    ref_deg = math.degrees(ref_rad)
+    rel_angles = ((all_angles - ref_deg + 180.0) % 360.0) - 180.0
+    gap_w = float(params.implant_diameter_mm)
+    imp_pad_deg = 0.5 * math.degrees(gap_w / r_g) + math.degrees(margin / r_g)
+    win_pad_deg = math.degrees(5.0 / r_g)
+    lo_bound = float(np.min(rel_angles[:n_imp])) - imp_pad_deg
+    hi_bound = float(np.max(rel_angles[:n_imp])) + imp_pad_deg
+    if win_pts:
+        lo_bound = min(lo_bound, float(np.min(rel_angles[n_imp:])) - win_pad_deg)
+        hi_bound = max(hi_bound, float(np.max(rel_angles[n_imp:])) + win_pad_deg)
+    th_g = ref_deg + 0.5 * (lo_bound + hi_bound)
+    half = 0.5 * (hi_bound - lo_bound)
+    rad_spread = float(np.max(np.abs(radii - r_g)))
+    eff_band_hw = max(band_hw, rad_spread + max(float(extra_radial_mm), 0.5 * gap_w + 1.5))
+    center, poly = gp._build_annulus_footprint(cen3, e1, e2, r_g, th_g, half, eff_band_hw, step_deg)
+    return gp.ArchSite(
+        center,
+        up_u,
+        float(th_g),
+        float(r_g),
+        gap_w,
+        poly,
+        label="ESTIMATED / RESEARCH ONLY: footprint đa trụ/cửa sổ quanh vị trí bác sĩ đặt, cần bác sĩ xác nhận",
+    )
+
+
+def _radial_near_anchor(
+    vertices: np.ndarray, anchor_lps: np.ndarray, normal_lps: np.ndarray, radius_mm: float
+) -> np.ndarray:
+    dv = vertices - anchor_lps
+    dv_perp = dv - np.outer(dv @ normal_lps, normal_lps)
+    return vertices[np.linalg.norm(dv_perp, axis=1) <= radius_mm]
+
+
+def _adjust_multi_site_levels(
+    site: Any,
+    vertices: np.ndarray,
+    surfaces: Sequence[np.ndarray],
+    shell: float,
+    prm: Any,
+    cap_h: Optional[float],
+    pts: np.ndarray,
+    ext: float,
+    levels: Dict[str, Any],
+) -> Tuple[np.ndarray, float, Dict[str, Any]]:
+    """Keep multi-site footprint apical_end_h below every implant anchor's local occlusal peak."""
+    if len(surfaces) <= 1 or cap_h is None:
+        return pts, ext, levels
+    anchor_occ_heights: list[float] = []
+    for anchor in surfaces:
+        near = _radial_near_anchor(vertices, anchor, site.up_lps, prm.occlusal_radius_mm)
+        if len(near):
+            anchor_occ_heights.append(float(site.height_of(near).max()))
+    if not anchor_occ_heights:
+        return pts, ext, levels
+    min_anchor_occ_h = min(anchor_occ_heights)
+    if float(levels["apical_end_h"]) > min_anchor_occ_h - 0.25 * shell:
+        h_apical = max(float(cap_h) - 0.2 * shell, min_anchor_occ_h - 0.5 * shell)
+        h_mouth = max(float(levels["mouth_end_h"]), h_apical + 2.0 * shell)
+        mid = 0.5 * (h_mouth + h_apical)
+        ext = max(0.5 * (h_mouth - h_apical), float(shell))
+        base_h = site.height_of(site.footprint_points_lps)
+        pts = site.footprint_points_lps + (mid - base_h)[:, None] * site.up_lps
+        levels = {
+            **levels,
+            "mouth_end_h": h_mouth,
+            "apical_end_h": h_apical,
+            "w_half_height_mm": float(ext),
+        }
+    return pts, float(ext), levels
+
+
+def _multi_site_lateral_buffer_mm(cp: ios_crop.CropPreset, shell: float) -> Optional[float]:
+    """Bound multi-site lateral crop margin to >2x guide_body's SDF box pad.
+
+    guide_body.build_guide_body expands the footprint by offset + thickness + 3 * spacing
+    (~4.5 mm at 0.38 mm preview). Because multi_site_from_poses already spans all implant
+    anchors plus extra_radial_mm, applying the full single-site 15 mm buffer includes distant
+    arch regions that inflate strict self-intersection checks and can graze unrelated rims.
+    """
+    if cp.lateral_buffer_mm is None:
+        return None
+    return min(float(cp.lateral_buffer_mm), max(2.0 * float(shell) + 3.0, 10.0))
+
+
+def _close_multi_site_research_scan(
+    site_factory: Any,
+    up_lps: Any,
+    vertices: np.ndarray,
+    faces: np.ndarray,
+    shell: float,
+    prm: Any,
+    surfaces: Sequence[np.ndarray],
+) -> gp.ResearchClosure:
+    """Multi-site strict_cut closure enforcing apical_margin_mm clearance at every implant anchor."""
+    cp_params = ios_close.load_preset(ios_close.default_preset_path())
+    cp = ios_crop.load_crop_preset()
+    plan = list(ios_crop.crop_plan(up_lps, cp, vertices, faces))
+    lat_buf = _multi_site_lateral_buffer_mm(cp, shell)
+
+    sites: dict[Tuple[float, ...], Any] = {}
+    cands: list[Tuple[str, Tuple[Any, Any]]] = []
+    for label, nrm, depth in plan:
+        nrm_arr = np.asarray(nrm, dtype=np.float64)
+        skey = tuple(np.round(nrm_arr, 9))
+        if skey not in sites:
+            sites[skey] = site_factory(nrm_arr)
+        st = sites[skey]
+        pts = np.vstack([st.footprint_points_lps, st.center_lps[None, :]])
+        base_roi = ios_crop.derive_crop_roi(-nrm_arr, pts, None, preset=cp)
+        roi = replace(base_roi, depth_mm=depth, lateral_buffer_mm=lat_buf)
+        cands.append((label, (roi, st)))
+
+    def close_candidate(it: Tuple[Any, Any]):
+        roi_, st_ = it
+        n_, level_ = ios_close._roi_cut_level(vertices, faces, roi_)
+        check_points = (st_.center_lps, *surfaces)
+        for anchor in check_points:
+            near = _radial_near_anchor(vertices, anchor, n_, prm.occlusal_radius_mm)
+            surf = float((near @ n_).max()) if len(near) else -np.inf
+            clear = surf - level_
+            if not clear >= prm.apical_margin_mm:
+                raise ios_close.IOSCloseError(
+                    f"nắp crop chỉ thấp hơn mô quanh khe {max(clear, 0.0):.1f} mm < {prm.apical_margin_mm:.1f} mm"
+                )
+        return gp._close_scan(vertices, faces, cp_params, roi_, strict_cut=True)
+
+    try:
+        v, f, rep, (roi, st), attempts = ios_crop.close_with_crop_search(cands, close_candidate)
+    except ios_close.IOSCloseError as exc:
+        raise GuidePipelineError(f"Đóng lưới IOS có crop — {exc}") from exc
+    cap_h = gp.crop_cap_height(st, roi, vertices, faces, v)
+    pts, ext, levels = gp.footprint_with_levels(st, vertices, shell, prm, crop_cap_h=cap_h)
+    pts, ext, levels = _adjust_multi_site_levels(st, vertices, surfaces, shell, prm, cap_h, pts, ext, levels)
+    prov = {
+        **ios_crop.crop_provenance(roi, cp, "research_site_crop"),
+        "attempts": attempts,
+        "cap_h_mm": cap_h,
+        "plane_normal_source": attempts[-1]["candidate"].split("@")[0],
+    }
+    return gp.ResearchClosure(v, f, {**rep, "crop": prov}, roi, st, cap_h, pts, ext, levels, attempts)
+
+
+def prepare_poses(
+    mesh,
+    plans: Sequence[ImplantPlan],
+    teeth,
+    jaw,
+    preset,
+    *,
+    preview=False,
+    direction=None,
+    reference_up_lps=None,
+    extra_anchor_points_lps: Sequence[Any] = (),
+):
+    """Prepare closed IOS ROI and footprint for one or more implant poses (plus optional window anchors)."""
+    plan_list = tuple(plans)
+    if not plan_list:
+        raise GuidePipelineError("Cần ít nhất một vị trí implant để dựng máng")
+    if any(getattr(p, "catalog_ref", None) is not None for p in plan_list):
         raise GuidePipelineError("Cần đối chiếu catalog, sleeve và kit đã lưu.")
     ref_up = (
         reference_up_lps
         if reference_up_lps is not None
         else {"lower": (0.0, 0.0, 1.0), "upper": (0.0, 0.0, -1.0)}.get(jaw)
     )
-    check = gp.check_jaw_orientation(jaw, [plan.axis_lps], teeth_points_lps=teeth, reference_up_lps=ref_up)
+    check = gp.check_jaw_orientation(
+        jaw, [p.axis_lps for p in plan_list], teeth_points_lps=teeth, reference_up_lps=ref_up
+    )
     if check.status != "CONSISTENT" or check.occlusal_up_lps is None:
         raise GuidePipelineError(check.warning or "UNKNOWN — Thiếu hướng hàm")
     up = check.occlusal_up_lps
     if direction is not None:
-        direction = checked_direction(direction, jaw, plan.axis_lps)
+        for p in plan_list:
+            direction = checked_direction(direction, jaw, p.axis_lps)
         if not np.dot(direction, up) < 0:
             raise GuidePipelineError("Hướng lắp phải đi từ mặt nhai vào mô.")
         up = -np.asarray(direction)
     vertices, faces = ios_close._check_input(*mesh)
     prm = gp.default_arch_site_params()
-    surface = gp.axis_point_at_surface(plan.platform_lps, plan.axis_lps, vertices, prm)
-    # The draft uses a one-voxel gap, including when measuring its footprint.
+    surfaces = [gp.axis_point_at_surface(p.platform_lps, p.axis_lps, vertices, prm) for p in plan_list]
+    win_pts = [np.asarray(pt, dtype=np.float64) for pt in extra_anchor_points_lps]
     offset = gp.PREVIEW_SPACING_MM if preview else preset.value("guide.offset_mm")
     shell = preset.value("guide.thickness_mm") + offset
+    extra_radial_mm = 0.0
+    if len(surfaces) > 1 or win_pts:
+        extra_radial_mm = 0.5 * prm.implant_diameter_mm + 2.0
+
+    def _site(normal):
+        return multi_site_from_poses(
+            teeth, prm, normal, surfaces, extra_radial_mm=extra_radial_mm, window_points_lps=win_pts,
+        )
+
     if direction is not None:
-        site = gp.site_from_pose(teeth, prm, up, surface)
-        return _close_fixed_direction(vertices, faces, site, shell, prm)
-    return gp.close_research_scan(
-        lambda normal: gp.site_from_pose(teeth, prm, normal, surface), up, vertices, faces, shell, prm)
+        if len(surfaces) > 1:
+            return _close_fixed_direction(vertices, faces, _site(up), shell, prm, surfaces=surfaces)
+        return _close_fixed_direction(vertices, faces, _site(up), shell, prm)
+    if len(surfaces) > 1:
+        return _close_multi_site_research_scan(_site, up, vertices, faces, shell, prm, surfaces)
+    return gp.close_research_scan(_site, up, vertices, faces, shell, prm)
 
 
-def _close_fixed_direction(vertices, faces, site, shell, prm):
+def prepare_pose(mesh, plan, teeth, jaw, preset, *, preview=False, direction=None, reference_up_lps=None):
+    """Use the same jaw, axis and strict ROI checks as run_guide_from_pose."""
+    return prepare_poses(
+        mesh, (plan,), teeth, jaw, preset,
+        preview=preview, direction=direction, reference_up_lps=reference_up_lps,
+    )
+
+
+def _close_fixed_direction(vertices, faces, site, shell, prm, surfaces=()):
     """Same strict cut as close_research_scan, sweeping depth only.
 
     Supplying the mesh to crop_candidates would allow a second, unrelated
@@ -124,13 +339,18 @@ def _close_fixed_direction(vertices, faces, site, shell, prm):
     params = ios_close.load_preset(ios_close.default_preset_path())
     points = np.vstack((site.footprint_points_lps, site.center_lps))
     candidates = ios_crop.crop_candidates(site.up_lps, points, preset)
-    near = vertices[site.radial_of(vertices) <= prm.occlusal_radius_mm]
+    if len(surfaces) > 1:
+        lat_buf = _multi_site_lateral_buffer_mm(preset, shell)
+        candidates = [(lbl, replace(roi, lateral_buffer_mm=lat_buf)) for lbl, roi in candidates]
+    check_anchors = (site.center_lps, *tuple(surfaces)) if len(surfaces) > 1 else (site.center_lps,)
 
     def close(roi):
         normal, level = ios_close._roi_cut_level(vertices, faces, roi)
-        clearance = float((near @ normal).max()) - level if len(near) else None
-        if clearance is None or not np.isfinite(clearance) or clearance < prm.apical_margin_mm:
-            raise ios_close.IOSCloseError("Mặt cắt quá sát vùng đặt implant.")
+        for anchor in check_anchors:
+            near = _radial_near_anchor(vertices, anchor, normal, prm.occlusal_radius_mm)
+            clearance = float((near @ normal).max()) - level if len(near) else None
+            if clearance is None or not np.isfinite(clearance) or clearance < prm.apical_margin_mm:
+                raise ios_close.IOSCloseError("Mặt cắt quá sát vùng đặt implant.")
         return gp._close_scan(vertices, faces, params, roi, strict_cut=True)
 
     try:
@@ -139,6 +359,7 @@ def _close_fixed_direction(vertices, faces, site, shell, prm):
         raise GuidePipelineError(f"Không đóng được IOS theo hướng đã chọn. {exc}") from exc
     cap = gp.crop_cap_height(site, roi, vertices, faces, v)
     rim, extent, levels = gp.footprint_with_levels(site, vertices, shell, prm, crop_cap_h=cap)
+    rim, extent, levels = _adjust_multi_site_levels(site, vertices, surfaces, shell, prm, cap, rim, extent, levels)
     crop = dict(ios_crop.crop_provenance(roi, preset, "research_site_crop"), attempts=attempts,
                 cap_h_mm=cap, plane_normal_source="selected_direction")
     return gp.ResearchClosure(v, f, dict(report, crop=crop), roi, site, cap, rim, extent, levels, attempts)
@@ -720,11 +941,167 @@ def gingival_suggestion(mesh, closed, points, fdi, jaw, margins):
     return curve, ring
 
 
+def extract_active_implant_plans(
+    primary_plan: ImplantPlan,
+    multi_implant_drafts: Any,
+) -> Tuple[ImplantPlan, ...]:
+    """Combine primary plan with active secondary drafts from ``session.multi_implant_drafts``.
+
+    Accepts canonical ``(fdi, EditPose, kit_ref, sleeve_ref)`` tuples (or draft objects with
+    ``.pose``) and deduplicates any entry whose pose matches an already-collected plan.
+    """
+    from .implant_edit import EditPose
+
+    plans: list[ImplantPlan] = [primary_plan]
+    seen_poses = [EditPose.from_pose(primary_plan)]
+    if not multi_implant_drafts or isinstance(multi_implant_drafts, (str, bytes, dict)):
+        return tuple(plans)
+    try:
+        entries = tuple(multi_implant_drafts)
+    except TypeError:
+        return tuple(plans)
+    for entry in entries:
+        raw_pose = None
+        if isinstance(entry, (tuple, list)) and len(entry) >= 2:
+            raw_pose = entry[1]
+        elif hasattr(entry, "pose"):
+            raw_pose = getattr(entry, "pose", None)
+        if raw_pose is None:
+            continue
+        if isinstance(raw_pose, ImplantPlan):
+            cand_plan = raw_pose
+        elif callable(getattr(raw_pose, "to_plan", None)):
+            cand_plan = raw_pose.to_plan()
+        else:
+            cand_plan = EditPose.from_pose(raw_pose).to_plan()
+        cand_pose = EditPose.from_pose(cand_plan)
+        if any(prev.same_as(cand_pose) for prev in seen_poses):
+            continue
+        seen_poses.append(cand_pose)
+        plans.append(cand_plan)
+    return tuple(plans)
+
+
+def stamp_secondary_implants_unapproved(result: Any) -> Any:
+    """Stamp ``secondary_implants_unapproved=True`` onto a published multi-sleeve research guide."""
+    md = getattr(result, "metadata", None)
+    if type(md) is not dict:
+        return result
+    stamped = dict(md)
+    stamped["secondary_implants_unapproved"] = True
+    md_path = getattr(result, "metadata_path", None)
+    if md_path is not None:
+        path = Path(md_path)
+        if path.is_file() and not path.is_symlink():
+            tmp = path.with_name(f".{path.name}.tmp")
+            tmp.write_text(
+                json.dumps(stamped, ensure_ascii=False, allow_nan=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            tmp.replace(path)
+    return replace(result, metadata=stamped)
+
+
+def build_irrigation_site_stackups(
+    result: Any,
+    plans: Sequence[ImplantPlan] = (),
+    *,
+    drilling_sequence: Any = None,
+) -> Tuple[Dict[str, float], ...]:
+    """Derive nominal per-sleeve stackup dicts for #213 (always paired with kit_stackup_verified=False)."""
+    md = getattr(result, "metadata", None)
+    if type(md) is not dict:
+        raise GuidePipelineError("Thiếu metadata máng để tính stackup mũi khoan")
+    sleeves_md = md.get("sleeves")
+    if not isinstance(sleeves_md, list) or not sleeves_md:
+        raise GuidePipelineError("Thiếu thông tin sleeve để tính stackup mũi khoan")
+    sleeve_sources = md.get("sleeve_sources")
+    seq_tip = None
+    seq_bevel = None
+    if drilling_sequence is not None:
+        kit = getattr(drilling_sequence, "kit", None)
+        steps = getattr(drilling_sequence, "steps", None)
+        if kit is not None and steps:
+            try:
+                bevel_cand = float(kit.drill_tip_length_mm)
+                tip_cand = float(steps[-1].tip_depth_mm)
+                if math.isfinite(bevel_cand) and bevel_cand >= 0.0:
+                    seq_bevel = bevel_cand
+                if math.isfinite(tip_cand) and tip_cand > 0.0:
+                    seq_tip = tip_cand
+            except (TypeError, ValueError, AttributeError):
+                seq_tip = seq_bevel = None
+    out: list[Dict[str, float]] = []
+    for idx, entry in enumerate(sleeves_md):
+        slv = entry["sleeve"]
+        inner_d = float(slv["inner_diameter_mm"])
+        height_mm = float(slv["height_mm"])
+        offset_mm = float(slv["offset_mm"])
+        lip = slv.get("lip")
+        lip_h = float(lip["height_mm"]) if isinstance(lip, dict) else 0.0
+        coronal_to_crest = offset_mm + height_mm + lip_h
+        planned_depth = float(plans[idx].length_mm) if idx < len(plans) else 10.0
+        key_h = 0.0
+        bevel = seq_bevel if (seq_bevel is not None and idx == 0) else 0.5
+        nominal_tip = key_h + coronal_to_crest + planned_depth + bevel
+        stop_to_tip = (
+            seq_tip
+            if (seq_tip is not None and idx == 0 and seq_tip >= coronal_to_crest + planned_depth)
+            else nominal_tip
+        )
+        row: Dict[str, float] = {
+            "planned_osteotomy_depth_mm": planned_depth,
+            "drill_stop_to_tip_mm": stop_to_tip,
+            "drill_key_height_mm": key_h,
+            "drill_tip_bevel_mm": bevel,
+            "guide_seating_axial_tol_mm": 0.20,
+            "sleeve_bonding_axial_tol_mm": 0.10,
+            "key_and_stop_machining_tol_mm": 0.10,
+            "sleeve_radial_play_mm": 0.02,
+            "planned_apical_vital_clearance_mm": 2.0,
+        }
+        if (
+            isinstance(sleeve_sources, list)
+            and idx < len(sleeve_sources)
+            and isinstance(sleeve_sources[idx], dict)
+            and sleeve_sources[idx].get("sleeve_ref") is not None
+        ):
+            row["guided_sleeve_height_mm"] = height_mm
+            row["sleeve_inner_radius_mm"] = 0.5 * inner_d
+        out.append(row)
+    return tuple(out)
+
+
+def _coerce_window_specs(windows: Sequence[Any]) -> Tuple[WindowSpec, ...]:
+    specs: list[WindowSpec] = []
+    for item in windows or ():
+        if isinstance(item, WindowSpec):
+            specs.append(item)
+        elif callable(getattr(item, "spec", None)):
+            specs.append(item.spec())
+        else:
+            raise GuidePipelineError("Cửa sổ kiểm tra máng không hợp lệ")
+    return tuple(specs)
+
+
 def run_pose_with_options(
-    mesh, plan, teeth, settings, output_dir, preset_path, publish, options, *, reference_up_lps=None,
+    mesh,
+    plan,
+    teeth,
+    settings,
+    output_dir,
+    preset_path,
+    publish,
+    options,
+    *,
+    reference_up_lps=None,
+    extra_plans: Sequence[ImplantPlan] = (),
+    windows: Sequence[Any] = (),
+    preview: bool = False,
 ):
-    """The pose shortcut fixes its own footprint. Supply V2-08 at the common CAD entry instead."""
+    """The pose shortcut fixes its own footprint. Supply V2-08, multi-sleeve & windows at the common CAD entry."""
     start = perf_counter()
+    options = options or GuideOptions()
     preset = load_guide_preset(preset_path)
     prm = gp.default_arch_site_params()
     ref_up = (
@@ -732,10 +1109,30 @@ def run_pose_with_options(
         if reference_up_lps is not None
         else {"lower": (0.0, 0.0, 1.0), "upper": (0.0, 0.0, -1.0)}.get(settings.jaw)
     )
-    sleeve = gp.sleeve_input_for_pose(plan.platform_lps, plan.axis_lps, plan.diameter_mm,
-                                      plan.length_mm, mesh[0], prm, preset_path)
-    closed = prepare_pose(
-        mesh, plan, teeth, settings.jaw, preset, direction=options.insertion_direction, reference_up_lps=ref_up,
+    all_plans = (plan, *tuple(extra_plans))
+    sleeves = tuple(
+        gp.sleeve_input_for_pose(
+            p.platform_lps, p.axis_lps, p.diameter_mm, p.length_mm, mesh[0], prm, preset_path
+        )
+        for p in all_plans
+    )
+    window_specs = _coerce_window_specs(windows)
+    window_centers: list[np.ndarray] = []
+    if window_specs:
+        placements = tuple(place_sleeve(s.plan, s.sleeve) for s in sleeves)
+        for spec in window_specs:
+            check_window_clearance(spec, placements, 0.0)
+            window_centers.append(np.asarray(spec.matrix_lps[:3, 3], dtype=np.float64))
+    closed = prepare_poses(
+        mesh,
+        all_plans,
+        teeth,
+        settings.jaw,
+        preset,
+        preview=preview,
+        direction=options.insertion_direction,
+        reference_up_lps=ref_up,
+        extra_anchor_points_lps=window_centers,
     )
     direction, rim = _pose_footprint(closed, options)
     site = closed.site
@@ -749,13 +1146,16 @@ def run_pose_with_options(
     if options.gingival_curve is not None:
         metadata["gingival_input"] = dict(source="registered_ios_markups", status="ESTIMATED",
                                            site_fdi=options.gingival_curve.site_fdi, edited=rim is not None)
-    return run_guide_pipeline(
+    result = run_guide_pipeline(
         *mesh, footprint_points_lps=rim, gingival_curve=options.gingival_curve,
-        sleeves=(sleeve,), settings=settings, output_dir=output_dir,
+        sleeves=sleeves, windows=window_specs, settings=settings, output_dir=output_dir,
         insertion_direction=direction, footprint_extension_mm=closed.extension_mm,
         prepared_scan=(closed.vertices, closed.faces, closed.report), teeth_points_lps=teeth,
         reference_up_lps=ref_up, extra_timings_s={"research_prepare": perf_counter() - start},
         guide_preset_path=preset_path, prepare_only=not publish, **inputs)
+    if publish and len(sleeves) > 1:
+        result = stamp_secondary_implants_unapproved(result)
+    return result
 
 
 def _model_or_markup_transform(node: Any) -> Optional[np.ndarray]:

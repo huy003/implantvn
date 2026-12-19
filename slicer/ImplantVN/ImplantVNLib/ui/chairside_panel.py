@@ -1,13 +1,16 @@
 """Compact Slicer navigation. A page selection is local to this view."""
 from __future__ import annotations
 
+import inspect
 import logging
+import math
 import os
 import re
+import time
 from concurrent.futures import Future
 from dataclasses import dataclass
 from pathlib import Path
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 from typing import Any, Dict, Optional, Tuple
 
 _LOGGER = logging.getLogger(__name__)
@@ -180,6 +183,64 @@ _READINESS_PATHWAYS: Dict[str, str] = {
     "maxilla": "Hàm trên",
     "both": "Hai hàm",
 }
+
+_SEG_STAGE_LABELS_VI: Dict[str, str] = {
+    "preprocess": "Tiền xử lý CBCT",
+    "predict": "Đang dự đoán AI",
+    "export": "Xuất mặt nạ",
+    "upsample": "Phóng lại kích thước gốc",
+    "retry_not_on_device": "Giảm VRAM (--not_on_device)",
+    "retry_cpu": "Chuyển sang CPU",
+    "cancelling": "Đang hủy…",
+}
+_SEG_ALLOWED_DEVICES = frozenset({"auto", "cpu", "cuda", "mps"})
+
+
+def _configured_seg_device_label() -> str:
+    raw = os.environ.get("IVN_SEG_DEVICE", "").strip().lower()
+    if raw in _SEG_ALLOWED_DEVICES:
+        return f"Thiết bị AI: {raw}"
+    return "Thiết bị AI: auto"
+
+
+def format_seg_progress_vi(event: Any, *, elapsed_override_s: Optional[float] = None) -> str:
+    """Format a strictly sanitized segmentation progress event for Qt display (zero raw text)."""
+    from ivn.seg_runner import sanitize_progress_event
+
+    clean = sanitize_progress_event(event)
+    if clean is None:
+        return ""
+    stage_label = _SEG_STAGE_LABELS_VI.get(clean["stage"], "")
+    if not stage_label:
+        return ""
+    parts = [stage_label]
+    if clean["pct"] is not None:
+        parts.append(f"{clean['pct']}%")
+    if elapsed_override_s is None:
+        elapsed = clean["elapsed_s"]
+    elif isinstance(elapsed_override_s, bool) or not isinstance(elapsed_override_s, (int, float)):
+        elapsed = clean["elapsed_s"]
+    else:
+        cand = float(elapsed_override_s)
+        elapsed = max(0.0, cand) if math.isfinite(cand) else clean["elapsed_s"]
+    parts.append(f"{int(elapsed)}s")
+    return " · ".join(parts)
+
+
+def _callable_accepts_kwarg(fn: Any, kwarg: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+        if param.name == kwarg and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            return True
+    return False
 
 
 @dataclass(frozen=True)
@@ -514,6 +575,11 @@ class ChairsidePanel:
         self._quick_box = None
         self._seg_job = None
         self._seg_thread = None
+        self._seg_cancelling_thread = None
+        self._seg_cancelling = False
+        self._seg_started_at: Optional[float] = None
+        self._seg_progress_event: Optional[Dict[str, Any]] = None
+        self._seg_progress_lock = Lock()
         self._quit_app = None
         self._quit_cb = self._on_app_about_to_quit
         app = qt.QCoreApplication.instance() if hasattr(qt, "QCoreApplication") else None
@@ -521,10 +587,11 @@ class ChairsidePanel:
             try:
                 app.aboutToQuit.connect(self._quit_cb)
                 self._quit_app = app
-            except Exception:
+            except (RuntimeError, TypeError, AttributeError) as exc:
+                _LOGGER.debug("ChairsidePanel: aboutToQuit connect skipped (%s)", type(exc).__name__)
                 self._quit_app = None
         self._seg_timer = qt.QTimer(shell._advanced)
-        self._seg_timer.setInterval(200)
+        self._seg_timer.setInterval(250)
         self._seg_timer.timeout.connect(self._finish_segmentation)
         self._syncing = False
         self.case = _label(layout, "CaseSummary")
@@ -533,8 +600,16 @@ class ChairsidePanel:
         self.undo = _button(bar, "Undo", "Hoàn tác", lambda: self._session_action("undo"))
         self.redo = _button(bar, "Redo", "Làm lại", lambda: self._session_action("redo"))
         self.save = _button(bar, "Save", "Lưu phiên", lambda: self._session_action("save"))
+        self.open_session = _button(bar, "OpenSession", "Mở phiên", lambda: self._session_action("open"))
         self.change = _button(bar, "ChangeCase", "Đổi ca", self._change_case)
-        for button, weight in ((self.back, 3), (self.undo, 6), (self.redo, 5), (self.save, 7), (self.change, 5)):
+        for button, weight in (
+            (self.back, 3),
+            (self.undo, 5),
+            (self.redo, 4),
+            (self.save, 6),
+            (self.open_session, 6),
+            (self.change, 4),
+        ):
             bar.setStretchFactor(button, weight)
             button.setStyleSheet("font-size: 11px; padding: 2px 1px;")
         self.advanced = _button(layout, "Advanced", "Nâng cao / Kiểm định")
@@ -571,6 +646,21 @@ class ChairsidePanel:
         self.open_clinic_button = _button(shell._case_picker.layout(), "OpenClinicCase",
                                           "Mở ca DICOM + IOS mới...", shell.open_clinic_case)
         self.segment = _button(self.intake_layout, "Segment", "Chạy lại phân đoạn", self._segment)
+        self.seg_progress_bar = None
+        if hasattr(qt, "QProgressBar"):
+            bar_widget = qt.QProgressBar()
+            bar_widget.setObjectName("ivnSegProgressBar")
+            bar_widget.setRange(0, 100)
+            bar_widget.setValue(0)
+            bar_widget.setTextVisible(True)
+            bar_widget.hide()
+            self.intake_layout.addWidget(bar_widget)
+            self.seg_progress_bar = bar_widget
+        self.seg_progress_label = _label(self.intake_layout, "SegProgressLabel")
+        self.seg_progress_label.hide()
+        self.seg_device_label = _label(self.intake_layout, "SegDeviceLabel")
+        self.seg_device_label.setText(_configured_seg_device_label())
+        self.seg_device_label.hide()
         self.readiness_card = _label(self.intake_layout, "ReadinessCard")
         self.readiness_card.setStyleSheet(
             "font-size: 11px; padding: 4px 6px; border: 1px solid #334155; border-radius: 4px;"
@@ -594,6 +684,13 @@ class ChairsidePanel:
         self.follow.toggled.connect(shell.reslice_measure_panel.follow.setChecked)
         shell.reslice_measure_panel.follow.toggled.connect(self.follow.setChecked)
         self.restore = _button(controls, "Restore", "Về ban đầu", shell.implant_edit_panel.restore_btn.click)
+        self.multi_implant_btn = _button(
+            self.implant_layout,
+            "MultiImplant",
+            "Đa trụ / All-on-X",
+            self._open_multi_implant,
+        )
+        self.multi_implant_btn.setToolTip("Mở bảng đa trụ / cầu / All-on-X tại Bước 7 (ESTIMATED).")
         self.use_pose = _button(self.implant_layout, "UsePose", "Dùng vị trí này làm mốc L8", self._use_pose)
         self.tools, tools = _section(body)
         self.tool_buttons = {}
@@ -634,11 +731,34 @@ class ChairsidePanel:
         self.message.hide()
         self.repair.hide()
 
+    def reset_scroll(self):
+        scroll = getattr(self, "scroll", None)
+        if scroll is None:
+            return
+        try:
+            content_fn = getattr(scroll, "widget", None)
+            content = content_fn() if callable(content_fn) else None
+            layout_fn = getattr(content, "layout", None) if content is not None else None
+            content_layout = layout_fn() if callable(layout_fn) else None
+            activate_fn = getattr(content_layout, "activate", None) if content_layout is not None else None
+            if callable(activate_fn):
+                activate_fn()
+            bar_fn = getattr(scroll, "verticalScrollBar", None)
+            bar = bar_fn() if callable(bar_fn) else None
+            set_val = getattr(bar, "setValue", None) if bar is not None else None
+            if callable(set_val):
+                set_val(0)
+            set_pos = getattr(bar, "setSliderPosition", None) if bar is not None else None
+            if callable(set_pos):
+                set_pos(0)
+        except (RuntimeError, ValueError, AttributeError) as exc:
+            _LOGGER.debug("ChairsidePanel.reset_scroll skipped (%s)", type(exc).__name__)
+
     def _toggle(self, checked):
         self._close_quick()
         self.tool = None
         self.refresh()
-        self.scroll.verticalScrollBar().setValue(0)
+        self.reset_scroll()
 
     def _select(self, page, checked):
         if self._syncing:
@@ -653,6 +773,7 @@ class ChairsidePanel:
         self.tool = None
         self.page = page_for_step(step)
         self.show_message("")
+        self.reset_scroll()
 
     def show_message(self, text):
         text = str(text or "")
@@ -701,10 +822,14 @@ class ChairsidePanel:
 
     def _session_target(self, action):
         s, shell = self.session, self.shell
-        if (shell._loading or shell._closing or s.demo_bundle is None or s.layers.mode != "clinician"
-                or s.gate.is_intake_blocked is not False):
+        if shell._loading or shell._closing or s.layers.mode != "clinician":
             return None
         panel = shell.session_panel
+        if action == "open":
+            target = panel._buttons.get("open")
+            return target if (target is not None and target.enabled) else None
+        if s.demo_bundle is None or s.gate.is_intake_blocked is not False:
+            return None
         if action == "undo":
             target = self._undo_target()
         elif action == "save" and s.is_clinic_case():
@@ -722,14 +847,46 @@ class ChairsidePanel:
             target.click()
 
     def trigger_session_action(self, action: str) -> bool:
-        """Invoke guarded undo/redo/save action; returns ``True`` only when executed."""
-        if action not in ("undo", "redo", "save"):
+        """Invoke guarded undo/redo/save/open action; returns ``True`` only when executed."""
+        if action not in ("undo", "redo", "save", "open"):
             return False
         target = self._session_target(action)
         if target is None:
             return False
         target.click()
         return True
+
+    def _open_multi_implant(self) -> bool:
+        """Quick button on Chairside Page 2: open Step 7 Multi-Implant / All-on-X drawer (S2-X4)."""
+        s, shell = self.session, self.shell
+        if getattr(shell, "_loading", False) or getattr(shell, "_closing", False):
+            return False
+        if s.demo_bundle is None or s.layers.mode != "clinician" or s.gate.is_intake_blocked is not False:
+            self.show_message("Đa trụ / All-on-X chỉ khả dụng khi đã nạp ca ở chế độ bác sĩ.")
+            return False
+        if not self.advanced.checked:
+            self.open_tool(7)
+            if self.tool != 7 or s.current_step != 7:
+                return False
+        else:
+            shell._on_select_step(7)
+            if s.current_step != 7:
+                return False
+        edit_panel = getattr(shell, "implant_edit_panel", None)
+        if edit_panel is None:
+            return False
+        open_multi_fn = getattr(edit_panel, "open_multi", None)
+        if callable(open_multi_fn):
+            opened = bool(open_multi_fn())
+            if not opened:
+                self.show_message("Đa trụ / All-on-X đang khóa tại bước hiện tại.")
+            return opened
+        box = getattr(edit_panel, "multi_box", None)
+        if box is not None and getattr(box, "enabled", False):
+            box.collapsed = False
+            return True
+        self.show_message("Đa trụ / All-on-X cần đang ở Bước 7 và đủ điều kiện chỉnh trụ.")
+        return False
 
     def case_readiness_summary(self) -> CaseReadinessSummary:
         """Return a strictly PHI-safe readiness summary without mutating ``ReviewGraph``."""
@@ -866,6 +1023,8 @@ class ChairsidePanel:
         drill_box = getattr(guide, "drill_box", None)
         drill_kit = getattr(guide, "drill_kit", None)
         if not can_drill:
+            if is_advanced and getattr(self, "_quick_box", None) is drill_box:
+                self._quick_box = None
             msg = (
                 "Đã mở Bước 7 · Bảng khoan: ca phòng khám / kiểm định cần bộ kit hãng đã đối chiếu "
                 "(không tự kích hoạt kit mô phỏng V2-03)."
@@ -876,24 +1035,154 @@ class ChairsidePanel:
             self.refresh()
             return True
         if drill_box is not None:
-            self._quick_box = drill_box
+            if not is_advanced:
+                self._quick_box = drill_box
+            elif getattr(self, "_quick_box", None) is drill_box:
+                self._quick_box = None
             drill_box.collapsed = False
+            set_vis = getattr(drill_box, "setVisible", None)
+            if callable(set_vis):
+                set_vis(True)
             refresh_drill = getattr(guide, "_refresh_drill", None)
             if callable(refresh_drill) and getattr(guide, "drill_panel", None) is None:
                 refresh_drill()
         self.refresh()
-        focus_target = drill_kit if drill_kit is not None else drill_box
-        if focus_target is not None and hasattr(focus_target, "setFocus"):
+        if is_advanced and drill_box is not None:
+            drill_box.collapsed = False
+            set_vis = getattr(drill_box, "setVisible", None)
+            if callable(set_vis):
+                set_vis(True)
+        dp = getattr(guide, "drill_panel", None)
+        drill_table = getattr(dp, "table", None) if dp is not None else None
+        reveal_target = drill_table if drill_table is not None else (drill_kit if drill_kit is not None else drill_box)
+        focus_target = drill_kit if drill_kit is not None else reveal_target
+        if focus_target is not None and callable(getattr(focus_target, "setFocus", None)):
             focus_target.setFocus()
         try:
             import qt
 
-            def reveal():
-                if not getattr(shell, "_closing", False) and focus_target is not None and hasattr(self, "scroll"):
-                    self.scroll.ensureWidgetVisible(focus_target)
+            def _is_widget_visible(w):
+                vis = getattr(w, "visible", None)
+                if vis is None:
+                    vis_fn = getattr(w, "isVisible", None)
+                    return bool(vis_fn()) if callable(vis_fn) else True
+                return bool(vis() if callable(vis) else vis)
 
+            def _iter_scroll_areas():
+                found = []
+                if is_advanced and reveal_target is not None:
+                    parent_fn = getattr(reveal_target, "parentWidget", None)
+                    node = parent_fn() if callable(parent_fn) else None
+                    seen = set()
+                    for _ in range(64):
+                        if node is None or id(node) in seen:
+                            break
+                        seen.add(id(node))
+                        if callable(getattr(node, "ensureWidgetVisible", None)) and _is_widget_visible(node):
+                            found.append(node)
+                        parent_fn = getattr(node, "parentWidget", None)
+                        node = parent_fn() if callable(parent_fn) else None
+                if not found:
+                    fallback = getattr(self, "scroll", None)
+                    if fallback is not None:
+                        found.append(fallback)
+                return found
+
+            def _scroll_bar_int(bar, name, default=0):
+                attr = getattr(bar, name, default)
+                try:
+                    return int(attr() if callable(attr) else attr)
+                except (TypeError, ValueError):
+                    return int(default)
+
+            def _activate_chain_layouts(target):
+                node = target
+                seen = set()
+                for _ in range(16):
+                    if node is None or id(node) in seen:
+                        break
+                    seen.add(id(node))
+                    lay_fn = getattr(node, "layout", None)
+                    lay = lay_fn() if callable(lay_fn) else None
+                    if lay is not None and callable(getattr(lay, "activate", None)):
+                        try:
+                            lay.activate()
+                        except (RuntimeError, TypeError, ValueError):
+                            _LOGGER.debug("ChairsidePanel.open_drill_protocol: layout.activate skipped")
+                    parent_fn = getattr(node, "parentWidget", None)
+                    node = parent_fn() if callable(parent_fn) else None
+
+            def _activate_and_reveal(scroller, target):
+                if scroller is None or target is None or not callable(getattr(scroller, "ensureWidgetVisible", None)):
+                    return
+                widget_fn = getattr(scroller, "widget", None)
+                inner_w = widget_fn() if callable(widget_fn) else None
+                layout_fn = getattr(inner_w, "layout", None) if inner_w is not None else None
+                inner_lay = layout_fn() if callable(layout_fn) else None
+                if inner_lay is not None and callable(getattr(inner_lay, "activate", None)):
+                    inner_lay.activate()
+                if target is drill_table:
+                    try:
+                        scroller.ensureWidgetVisible(target, 0, 12)
+                    except TypeError:
+                        scroller.ensureWidgetVisible(target)
+                    map_fn = getattr(target, "mapTo", None)
+                    vbar_fn = getattr(scroller, "verticalScrollBar", None)
+                    vbar = vbar_fn() if callable(vbar_fn) else None
+                    if inner_w is not None and callable(map_fn) and vbar is not None:
+                        try:
+                            pos = map_fn(inner_w, qt.QPoint(0, 0))
+                            tbl_h = _scroll_bar_int(target, "height", -1)
+                            vp_fn = getattr(scroller, "viewport", None)
+                            vp = vp_fn() if callable(vp_fn) else None
+                            vp_h = _scroll_bar_int(vp, "height", 0) if vp is not None else 0
+                            if pos is not None and tbl_h >= 0 and vp_h > 0 and callable(getattr(vbar, "setValue", None)):
+                                top_y = _scroll_bar_int(pos, "y", 0)
+                                bottom_y = top_y + tbl_h + 12
+                                cur_v = _scroll_bar_int(vbar, "value", 0)
+                                if tbl_h + 24 > vp_h:
+                                    want_v = max(0, top_y - 12)
+                                else:
+                                    want_v = cur_v
+                                    if bottom_y - vp_h > want_v:
+                                        want_v = bottom_y - vp_h
+                                    if top_y - 12 < want_v:
+                                        want_v = max(0, top_y - 12)
+                                lo_v = _scroll_bar_int(vbar, "minimum", 0)
+                                hi_v = _scroll_bar_int(vbar, "maximum", want_v)
+                                if hi_v >= lo_v:
+                                    want_v = max(lo_v, min(want_v, hi_v))
+                                vbar.setValue(want_v)
+                        except (AttributeError, RuntimeError, TypeError, ValueError):
+                            _LOGGER.debug("ChairsidePanel.open_drill_protocol: table rect scroll skipped")
+                else:
+                    scroller.ensureWidgetVisible(target)
+
+            def reveal():
+                if getattr(shell, "_closing", False) or getattr(guide, "_disposed", False):
+                    return
+                if drill_box is not None and bool(getattr(drill_box, "collapsed", False)):
+                    return
+                if reveal_target is drill_table and not _is_widget_visible(drill_table):
+                    return
+                if reveal_target is drill_table:
+                    _activate_chain_layouts(drill_table)
+                    app_cls = getattr(qt, "QApplication", None)
+                    proc = getattr(app_cls, "processEvents", None) if app_cls is not None else None
+                    if callable(proc):
+                        try:
+                            proc()
+                        except (RuntimeError, TypeError, ValueError):
+                            _LOGGER.debug("ChairsidePanel.open_drill_protocol: processEvents skipped")
+                for scroller in _iter_scroll_areas():
+                    _activate_and_reveal(scroller, reveal_target)
+
+            if reveal_target is drill_table:
+                reveal()
             if hasattr(qt, "QTimer") and hasattr(qt.QTimer, "singleShot"):
                 qt.QTimer.singleShot(0, reveal)
+                if reveal_target is drill_table:
+                    qt.QTimer.singleShot(150, reveal)
         except (ImportError, RuntimeError, AttributeError) as exc:
             _LOGGER.debug(
                 "ChairsidePanel.open_drill_protocol: QTimer reveal skipped (%s)",
@@ -921,7 +1210,7 @@ class ChairsidePanel:
             if s.current_step != state.step:
                 return
             self.page, self.tool = page, tool
-            self.scroll.verticalScrollBar().setValue(0)
+            self.reset_scroll()
         except Exception as exc:
             self._block(f"Không mở được trang. {exc}")
         finally:
@@ -1007,12 +1296,88 @@ class ChairsidePanel:
                 and not self.advanced.checked):
             self._segment()
 
+    def _get_seg_progress_event(self) -> Optional[Dict[str, Any]]:
+        lock = getattr(self, "_seg_progress_lock", None)
+        if lock is None:
+            return getattr(self, "_seg_progress_event", None)
+        with lock:
+            ev = getattr(self, "_seg_progress_event", None)
+            return dict(ev) if isinstance(ev, dict) else None
+
+    def _set_seg_progress_event(self, event: Optional[Dict[str, Any]]) -> None:
+        lock = getattr(self, "_seg_progress_lock", None)
+        if lock is None:
+            lock = Lock()
+            self._seg_progress_lock = lock
+        with lock:
+            self._seg_progress_event = dict(event) if isinstance(event, dict) else None
+
+    def _update_seg_progress_ui(self) -> None:
+        bar = getattr(self, "seg_progress_bar", None)
+        lbl = getattr(self, "seg_progress_label", None)
+        dev_lbl = getattr(self, "seg_device_label", None)
+        cancel_btn = getattr(self, "cancel_btn", None)
+        active = bool(getattr(self, "_seg_job", None))
+        cancelling = bool(getattr(self, "_seg_cancelling", False))
+        show_progress = active or cancelling
+
+        if not show_progress:
+            if bar is not None:
+                bar.setVisible(False)
+            if lbl is not None:
+                lbl.setText("")
+                lbl.setVisible(False)
+            if dev_lbl is not None:
+                dev_lbl.setVisible(False)
+            if cancel_btn is not None:
+                cancel_btn.setText("Hủy tác vụ")
+                cancel_btn.setEnabled(True)
+            return
+
+        if dev_lbl is not None:
+            dev_lbl.setText(_configured_seg_device_label())
+            dev_lbl.setVisible(True)
+
+        started = getattr(self, "_seg_started_at", None)
+        elapsed_s = max(0.0, time.monotonic() - started) if isinstance(started, (int, float)) else 0.0
+        event = self._get_seg_progress_event()
+        if cancelling:
+            event = {"stage": "cancelling", "pct": None, "elapsed_s": elapsed_s}
+        else:
+            from ivn.seg_runner import sanitize_progress_event
+
+            event = sanitize_progress_event(event)
+            if event is None:
+                event = {"stage": "preprocess", "pct": None, "elapsed_s": elapsed_s}
+
+        pct = event.get("pct") if isinstance(event, dict) else None
+        if bar is not None:
+            if pct is None:
+                bar.setRange(0, 0)
+            else:
+                bar.setRange(0, 100)
+                bar.setValue(int(pct))
+            bar.setVisible(True)
+        if lbl is not None:
+            lbl.setText(format_seg_progress_vi(event, elapsed_override_s=elapsed_s))
+            lbl.setVisible(True)
+        if cancel_btn is not None:
+            if cancelling:
+                cancel_btn.setText("Đang hủy…")
+                cancel_btn.setEnabled(False)
+                cancel_btn.setVisible(True)
+            else:
+                cancel_btn.setText("Hủy tác vụ")
+                cancel_btn.setEnabled(True)
+
     def _segment(self):
+        from ivn.seg_runner import sanitize_progress_event
         from ..logic.clinic_case_import import segment_clinic_case
         from ..logic.real_segmentation import run_real_segmentation
 
         s, bundle = self.session, self.session.demo_bundle
-        if (self._seg_job or not (s.demo_mode or s.is_clinic_case()) or s.layers.mode != "clinician"
+        if (self._seg_job or getattr(self, "_seg_cancelling", False)
+                or not (s.demo_mode or s.is_clinic_case()) or s.layers.mode != "clinician"
                 or not s.is_real_case() or bundle.masks):
             return
         flag = Event()
@@ -1020,12 +1385,31 @@ class ChairsidePanel:
         home = Path(os.environ.get("IVN_SEG_HOME", Path.home() / "ImplantVN_seg"))
         run, source = ((segment_clinic_case, bundle) if s.is_clinic_case()
                        else (run_real_segmentation, bundle.case_key))
+        accepts_progress = _callable_accepts_kwarg(run, "progress_cb")
+
+        def _on_progress(event: Any) -> None:
+            clean = sanitize_progress_event(event)
+            if clean is not None:
+                self._set_seg_progress_event(clean)
+
+        self._set_seg_progress_event(None)
+        self._seg_cancelling = False
+        self._seg_cancelling_thread = None
+        self._seg_started_at = time.monotonic()
 
         def _worker():
             if not job.set_running_or_notify_cancel():
                 return
             try:
-                result = run(source, seg_home=home, cancel_requested=flag.is_set)
+                if accepts_progress:
+                    result = run(
+                        source,
+                        seg_home=home,
+                        cancel_requested=flag.is_set,
+                        progress_cb=_on_progress,
+                    )
+                else:
+                    result = run(source, seg_home=home, cancel_requested=flag.is_set)
             except BaseException as exc:  # noqa: BLE001
                 job.set_exception(exc)
             else:
@@ -1038,16 +1422,40 @@ class ChairsidePanel:
         thread.start()
         if s.is_clinic_case():
             self.shell._set_status("Đang phân đoạn CBCT tại máy bằng DentalSegmentator…")
+        self._update_seg_progress_ui()
         self._seg_timer.start()
         self.refresh()
 
     def _finish_segmentation(self):
-        if not self._seg_job or not self._seg_job[0].done():
+        if not self._seg_job:
+            cancelling_thread = getattr(self, "_seg_cancelling_thread", None)
+            if getattr(self, "_seg_cancelling", False):
+                if cancelling_thread is not None and cancelling_thread.is_alive():
+                    self._update_seg_progress_ui()
+                    return
+                self._seg_cancelling_thread = None
+                self._seg_cancelling = False
+                self._seg_started_at = None
+                self._set_seg_progress_event(None)
+                if getattr(self, "_seg_timer", None) is not None:
+                    self._seg_timer.stop()
+                self._update_seg_progress_ui()
+                if hasattr(self, "message"):
+                    self.show_message("Đã hủy tác vụ.")
+                self.refresh()
+            return
+        if not self._seg_job[0].done():
+            self._update_seg_progress_ui()
             return
         job, flag, bundle = self._seg_job
         self._seg_timer.stop()
         self._seg_job = None
         self._seg_thread = None
+        self._seg_cancelling_thread = None
+        self._seg_cancelling = False
+        self._seg_started_at = None
+        self._set_seg_progress_event(None)
+        self._update_seg_progress_ui()
         if flag.is_set() or self.session.demo_bundle is not bundle or self.session.layers.mode != "clinician":
             self.refresh()
             return
@@ -1063,11 +1471,14 @@ class ChairsidePanel:
                 self.shell.load_selected_demo()
         except Exception as exc:
             if self.session.is_clinic_case():
+                from ivn.seg_runner import HOST_OOM_MESSAGE_VI, SegmentationHostOutOfMemory
                 from ..logic.clinic_case_import import ClinicImportError
                 from ..logic.real_segmentation import SegmentationUnavailable
 
                 detail = "Phân đoạn thất bại. Kiểm tra DentalSegmentator tại máy và thử lại."
-                if isinstance(exc, SegmentationUnavailable):
+                if isinstance(exc, SegmentationHostOutOfMemory):
+                    detail = HOST_OOM_MESSAGE_VI
+                elif isinstance(exc, SegmentationUnavailable):
                     detail = "Kiểm tra cài đặt nnU-Net và trọng số DentalSegmentator tại máy."
                 elif isinstance(exc, ClinicImportError):
                     detail = _sanitize_ui_status_text(str(exc))
@@ -1098,25 +1509,47 @@ class ChairsidePanel:
                 self._last_dispose_error = type(exc).__name__
 
     def cancel(self, *, wait_seconds: float = 0.0):
-        thread = getattr(self, "_seg_thread", None)
+        thread = getattr(self, "_seg_thread", None) or getattr(self, "_seg_cancelling_thread", None)
         self._seg_thread = None
         if self._seg_job:
             job, flag, _ = self._seg_job
             self._seg_job = None
-            self._seg_timer.stop()
+            if getattr(self, "_seg_timer", None) is not None:
+                self._seg_timer.stop()
             flag.set()
             job.cancel()
         if wait_seconds > 0 and thread is not None and thread.is_alive():
             thread.join(timeout=wait_seconds)
+        if thread is not None and thread.is_alive():
+            self._seg_cancelling_thread = thread
+        else:
+            self._seg_cancelling_thread = None
+            self._seg_cancelling = False
+            self._seg_started_at = None
+            self._set_seg_progress_event(None)
         guide = self.shell.guide_export_panel
         guide.cancel_package()
         if guide._preview_future is not None:
             guide._clear_preview()
             guide.status.clear()
+        reg_panel = getattr(self.shell, "reg_panel", None)
+        cancel_auto = getattr(reg_panel, "cancel_auto", None)
+        if callable(cancel_auto):
+            cancel_auto()
 
     def _cancel_clicked(self):
         self.cancel()
-        self.show_message("Đã hủy tác vụ.")
+        cancelling_thread = getattr(self, "_seg_cancelling_thread", None)
+        if cancelling_thread is not None and cancelling_thread.is_alive():
+            self._seg_cancelling = True
+            self._update_seg_progress_ui()
+            if getattr(self, "_seg_timer", None) is not None:
+                self._seg_timer.start()
+            self.show_message("Đang hủy tác vụ phân đoạn…")
+        else:
+            self._seg_cancelling = False
+            self._update_seg_progress_ui()
+            self.show_message("Đã hủy tác vụ.")
         self.shell.refresh()
 
     def before_load(self):
@@ -1140,7 +1573,18 @@ class ChairsidePanel:
             if not b.masks:
                 return "Chưa có phân đoạn. Kiểm tra DentalSegmentator tại máy."
             if shell.reg_panel._model is not None and shell.reg_panel._model.GetParentTransformNode() is not None:
-                return "CBCT và IOS · Khớp tạm, cần kiểm tra. Chưa xác nhận sai số độc lập."
+                proposal = getattr(shell.reg_panel, "last_proposal", None)
+                metrics = getattr(proposal, "metrics", None)
+                parts = []
+                if isinstance(metrics, dict):
+                    rms = metrics.get("surface_rms_mm")
+                    overlap = metrics.get("overlap_fraction")
+                    if isinstance(rms, (int, float)) and not isinstance(rms, bool) and math.isfinite(float(rms)):
+                        parts.append(f"RMS {float(rms):.2f} mm")
+                    if isinstance(overlap, (int, float)) and not isinstance(overlap, bool) and math.isfinite(float(overlap)):
+                        parts.append(f"phủ {float(overlap) * 100.0:.0f}%")
+                metric_note = f" ({' · '.join(parts)})" if parts else ""
+                return f"CBCT và IOS · Khớp tạm{metric_note}, cần kiểm tra. Chưa xác nhận sai số độc lập."
             return "Chưa ghép IOS. " + _sanitize_ui_status_text(str(shell.reg_panel._status.text).split("\n")[0])
         if self.page == 2:
             hint = getattr(b, "fdi_suggestion", {}).get("suggested_fdi")
@@ -1179,19 +1623,28 @@ class ChairsidePanel:
         s, shell = self.session, self.shell
         step = s.current_step
         readonly = s.layers.mode != "clinician"
-        context = (id(s.gate), s.workflow_mode, s.layers.mode)
+        bundle = getattr(s, "demo_bundle", None)
+        context = (id(s.gate), id(bundle), s.workflow_mode, s.layers.mode)
+        need_reset_scroll = False
         if context != self._context:
             self.cancel()
             self.technical_step(step)
             self._context = context
+            need_reset_scroll = True
         if step not in PAGE_STEPS[self.page - 1] and step != self.tool:
             self.technical_step(step)
+            need_reset_scroll = True
         if self.tool is not None and self.page in (3, 4) and (
                 s.gate.is_intake_blocked is not False or not s.step_available(self.tool)):
             self.technical_step(step)
+            need_reset_scroll = True
         expanded = self.advanced.checked
         inline = self.tool is not None and not expanded
         compact = not inline and not expanded
+        view_mode = (expanded, inline, self.page, self.tool, step)
+        if view_mode != getattr(self, "_last_view_mode", None):
+            self._last_view_mode = view_mode
+            need_reset_scroll = True
         self.case.setText("Tư vấn · chỉ đọc" if readonly else case_line(s))
         self.body.setVisible(compact and not readonly)
         self.body.setEnabled(not readonly and not shell._loading)
@@ -1200,7 +1653,12 @@ class ChairsidePanel:
         shell._advanced.setVisible(expanded)
         self.change.setEnabled(not readonly and not shell._loading)
         self.back.setEnabled(expanded or inline or self.page > 1)
-        for action, button in (("undo", self.undo), ("redo", self.redo), ("save", self.save)):
+        for action, button in (
+            ("undo", self.undo),
+            ("redo", self.redo),
+            ("save", self.save),
+            ("open", self.open_session),
+        ):
             button.setEnabled(self._session_target(action) is not None)
         self.next_action.setVisible(compact and not readonly)
         if readonly:
@@ -1223,6 +1681,8 @@ class ChairsidePanel:
         for widget in (edit.catalog_title, edit.catalog_combo):
             widget.setVisible(not sizing or edit.catalog_combo.count > 1)
         if not compact or readonly:
+            if need_reset_scroll:
+                self.reset_scroll()
             return
         self.summary.setText(self._summary())
         if sizing:
@@ -1261,7 +1721,14 @@ class ChairsidePanel:
             self.approve.setVisible(step != 8 and status.state != "approved")
             self.approve.setEnabled(s.step_available_strict(step))
         guide = shell.guide_export_panel
-        busy = bool(self._seg_job or guide._preview_future or guide._package_job)
+        reg_busy = bool(getattr(getattr(shell, "reg_panel", None), "auto_busy", False))
+        busy = bool(
+            self._seg_job
+            or getattr(self, "_seg_cancelling", False)
+            or guide._preview_future
+            or guide._package_job
+            or reg_busy
+        )
         preview_ready = self.page >= 3 and s.demo_mode and self._preview_ready()
         self.next_action.setText(next_action_vi(s, self.page, preview_ready=preview_ready, busy=busy))
         show_quick = loaded and self.page in (3, 4)
@@ -1274,6 +1741,7 @@ class ChairsidePanel:
         self.quick_window.setEnabled(can_open and s.step_available(7))
         self.quick_print.setEnabled(can_open and s.is_real_case() and s.step_available(6))
         self.cancel_btn.setVisible(busy)
+        self._update_seg_progress_ui()
         self.primary.setEnabled(
             not busy
             and getattr(s.gate, "is_intake_blocked", None) is False
@@ -1298,3 +1766,5 @@ class ChairsidePanel:
                 title = "Xem lại máng trước khi xuất"
         self.primary.setText(title)
         self.primary.setAccessibleName(title)
+        if need_reset_scroll:
+            self.reset_scroll()

@@ -214,16 +214,50 @@ def test_dry_run_schema_honesty_and_failure_propagation(tmp_path: Path) -> None:
 def test_phi_f06_auditor_benign_no_false_positives_and_no_qt_import() -> None:
     # DQA-09: prove auditor and script dependencies import cleanly in host Python AND PythonSlicer
     # without ever pulling qt, slicer, or ImplantVNLib.ui.* into sys.modules.
-    assert "qt" not in sys.modules
-    assert "slicer" not in sys.modules
+    # Run the clean-import check in a fresh isolated interpreter so earlier UI test modules
+    # collected in the same pytest session cannot cause order-dependent false failures.
+    probe_code = (
+        "import sys\n"
+        "for p in sys.argv[1:]:\n"
+        "    if p not in sys.path:\n"
+        "        sys.path.insert(0, p)\n"
+        "assert 'qt' not in sys.modules\n"
+        "assert 'slicer' not in sys.modules\n"
+        "assert not any(name.startswith('ImplantVNLib.ui') for name in sys.modules)\n"
+        "import doctor_qa_e2e as dqa\n"
+        "from ivn.bone_quality import GRAY_VALUE_LABEL\n"
+        "assert GRAY_VALUE_LABEL\n"
+        "auditor = dqa.PhiF06UiAuditor()\n"
+        "assert auditor.available is True\n"
+        "assert 'qt' not in sys.modules\n"
+        "assert 'slicer' not in sys.modules\n"
+        "assert not any(name.startswith('ImplantVNLib.ui') for name in sys.modules)\n"
+    )
+    env = {**os.environ, "PYTHONUTF8": "1"}
+    probe_res = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            probe_code,
+            str(ROOT / "slicer" / "ImplantVN"),
+            str(ROOT / "scripts"),
+            str(ROOT),
+        ],
+        cwd=str(ROOT),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        env=env,
+        timeout=30,
+        check=False,
+    )
+    assert probe_res.returncode == 0, probe_res.stdout + probe_res.stderr
 
     from ivn.bone_quality import GRAY_VALUE_LABEL
 
     auditor = dqa.PhiF06UiAuditor()
     assert auditor.available is True
-    assert "qt" not in sys.modules
-    assert "slicer" not in sys.modules
-    assert not any(name.startswith("ImplantVNLib.ui") for name in sys.modules)
 
     legit_strings = [
         ("StudioTopBar.brand_label", "DIBIX Studio"),

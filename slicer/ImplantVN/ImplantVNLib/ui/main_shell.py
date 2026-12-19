@@ -6,9 +6,11 @@ are delegated to ``logic.shell_logic.ShellSession`` and ``ivn.*``.
 """
 from __future__ import annotations
 
+import hashlib
 import logging
 import math
 import os
+import re
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
@@ -44,10 +46,17 @@ def build_verified_drilling_sequence_for_session(
 ) -> Any:
     """Resolve a verified non-simulated vendor DrillingSequence from the active clinic catalog.
 
+    Enforces the R-CAT1-13 export gate (``READY_FOR_L6`` + ``strict_provenance=True`` via
+    ``real_catalog_guide_export_status``), unified multi-vendor ``CatalogRegistry`` / legacy
+    single-file lookup (R-CAT3-5 / P3-4), declared drill order (``step_index`` +
+    ``enforce_declared_order=True``, R-CAT1-6), and ``document_revision`` /
+    ``document_pdf_sha256`` provenance binding (R-CAT1-14).
+
     Returns ``None`` (fail-closed -> ``MISSING_KIT``) whenever no real case/pose is active,
-    no verified catalog JSON is configured, no unique verified non-simulated kit matches
-    ``pose.catalog_ref``, or cross-verification against ``_verify_real_catalog_match`` fails.
-    Never mutates ``ReviewGraph`` or falls back to simulated V2-03 kits.
+    no READY_FOR_L6 catalog with strict human-verified provenance is configured, no unique
+    verified non-simulated protocol matches ``pose.catalog_ref``, or cross-verification
+    against ``_verify_real_catalog_match`` fails. Never mutates ``ReviewGraph`` or falls
+    back to simulated V2-03 kits.
     """
     if session is None:
         return None
@@ -62,9 +71,20 @@ def build_verified_drilling_sequence_for_session(
     if not isinstance(catalog_ref, str) or not catalog_ref.strip():
         return None
     catalog_ref = catalog_ref.strip()
+    if selected_kit_ref is not None:
+        if type(selected_kit_ref) is not str or not selected_kit_ref.strip() or selected_kit_ref != selected_kit_ref.strip():
+            return None
 
     try:
-        from ivn.catalog import HandpiecePreset, load_catalog_metadata, review_catalog
+        from ivn import real_setup
+        from ivn.catalog import (
+            HandpiecePreset,
+            _SHA256_LOWER_RE,
+            load_catalog,
+            load_catalog_metadata,
+            review_catalog,
+            validate_commercial_catalog_bundle,
+        )
         from ivn.drill_protocol import (
             DrillSpec,
             DrillStopSpec,
@@ -72,19 +92,41 @@ def build_verified_drilling_sequence_for_session(
             build_drilling_sequence,
         )
         from ivn.guide import LipSpec, SleeveSpec
-        from ivn.real_setup import _check_clinic_catalog_guards, read_json
+        from ivn.real_setup import _check_clinic_catalog_guards
         from ivn.report_data import is_simulated_kit, is_untrusted_kit_source
 
-        from ..logic.real_plan import _verify_real_catalog_match
+        from ..logic.real_plan import _strict_identifier, _verify_real_catalog_match
         from ..logic.real_unlock import (
-            DEFAULT_CATALOG_NAME,
-            ENV_CATALOG_FILE,
-            real_catalog_status,
-            resolve_side_file,
+            _resolve_active_catalog_entry,
+            real_catalog_guide_export_status,
         )
 
-        cat_items, cat_err = real_catalog_status()
-        if cat_err or not cat_items:
+        cat_items_gate, cat_err = real_catalog_guide_export_status(kit_ref=selected_kit_ref)
+        if cat_err or not cat_items_gate:
+            return None
+
+        cat_path, _source_kind, expected_sha256, path_err = _resolve_active_catalog_entry(
+            kit_ref=selected_kit_ref
+        )
+        if path_err or cat_path is None or not cat_path.is_file():
+            return None
+        raw_bytes_before = real_setup._read_regular_file_bytes_no_symlink(
+            cat_path, label="tệp catalog cục bộ"
+        )
+        if (
+            expected_sha256 is not None
+            and hashlib.sha256(raw_bytes_before).hexdigest() != expected_sha256
+        ):
+            return None
+        bundle_report = validate_commercial_catalog_bundle(cat_path, strict_provenance=True)
+        meta = load_catalog_metadata(cat_path)
+        cat_items = tuple(load_catalog(cat_path))
+        raw_bytes_after = real_setup._read_regular_file_bytes_no_symlink(
+            cat_path, label="tệp catalog cục bộ"
+        )
+        if raw_bytes_before != raw_bytes_after:
+            return None
+        if not cat_items:
             return None
         matched_items = [
             item
@@ -97,54 +139,99 @@ def build_verified_drilling_sequence_for_session(
             return None
         matched = matched_items[0]
 
-        cat_path = resolve_side_file(ENV_CATALOG_FILE, DEFAULT_CATALOG_NAME, "catalogs")
-        if not cat_path.is_file():
+        if not (
+            bundle_report.get("valid") is True
+            and bundle_report.get("status") == "READY_FOR_L6"
+            and bundle_report.get("clinic_unlock_allowed") is True
+        ):
             return None
-        raw_catalog = read_json(cat_path)
+        prov_summary = bundle_report.get("provenance_summary")
+        if not isinstance(prov_summary, dict):
+            return None
+        doc_rev = _strict_identifier(prov_summary.get("revision"))
+        doc_pdf_sha = prov_summary.get("pdf_sha256")
+        if (
+            doc_rev is None
+            or type(doc_pdf_sha) is not str
+            or _SHA256_LOWER_RE.fullmatch(doc_pdf_sha) is None
+        ):
+            return None
+
+        raw_catalog = real_setup._parse_strict_json_bytes(raw_bytes_before)
         _check_clinic_catalog_guards(raw_catalog)
-        meta = load_catalog_metadata(cat_path)
-        meta_ver = meta.get("catalog_version")
-        if type(meta_ver) is not str or not meta_ver.strip():
+        if "drill_kits" in meta:
             return None
-        meta_ver = meta_ver.strip()
+        meta_ver = _strict_identifier(meta.get("catalog_version"))
+        if meta_ver is None:
+            return None
 
-        meta_kits = meta.get("drill_kits")
-        if not isinstance(meta_kits, list) or not meta_kits:
+        kit_source = _strict_identifier(meta.get("source_note"))
+        if kit_source is None or is_untrusted_kit_source(kit_source):
             return None
-        matching_kits = [
-            k
-            for k in meta_kits
-            if isinstance(k, dict) and str(k.get("implant_ref", "")).strip() == catalog_ref
-        ]
-        if selected_kit_ref is not None:
-            want_ref = str(selected_kit_ref).strip()
-            matching_kits = [k for k in matching_kits if str(k.get("kit_ref", "")).strip() == want_ref]
-        if len(matching_kits) != 1:
-            return None
-        kentry = matching_kits[0]
 
-        kit_ref = str(kentry.get("kit_ref", "")).strip()
-        sleeve_ref = str(kentry.get("sleeve_ref", "")).strip()
-        kit_source = kentry.get("source")
-        if not kit_ref or not sleeve_ref or not isinstance(kit_source, str) or not kit_source.strip():
+        dk = meta.get("drill_kit")
+        if not isinstance(dk, dict):
             return None
-        if is_untrusted_kit_source(kit_source):
+        kit_ref = _strict_identifier(dk.get("kit_ref"))
+        if kit_ref is None:
             return None
-        kit_source = kit_source.strip()
+        if selected_kit_ref is not None and kit_ref != selected_kit_ref:
+            return None
+        compat_refs = dk.get("compatible_implant_refs")
+        if (
+            not isinstance(compat_refs, list)
+            or any(_strict_identifier(r) is None for r in compat_refs)
+            or catalog_ref not in compat_refs
+        ):
+            return None
 
         meta_comps = meta.get("components")
         if not isinstance(meta_comps, list):
             return None
-        sleeves_found = [
-            c
-            for c in meta_comps
-            if isinstance(c, dict)
-            and str(c.get("component", "")).strip() == "sleeve"
-            and str(c.get("ref", "")).strip() == sleeve_ref
-        ]
-        if len(sleeves_found) != 1:
+        comp_aliases = {"drill_sleeve": "sleeve", "model_pin": "pin"}
+        sleeves_by_ref: Dict[str, Dict[str, Any]] = {}
+        for comp in meta_comps:
+            if not isinstance(comp, dict):
+                return None
+            raw_kind = _strict_identifier(comp.get("component"))
+            if raw_kind is None:
+                return None
+            norm_kind = comp_aliases.get(raw_kind, raw_kind)
+            if norm_kind != "sleeve":
+                continue
+            s_ref = _strict_identifier(comp.get("ref"))
+            if s_ref is None or s_ref in sleeves_by_ref:
+                return None
+            sleeves_by_ref[s_ref] = comp
+
+        proto_raw = dk.get("drill_protocol")
+        if not isinstance(proto_raw, list) or not proto_raw:
             return None
-        ms = sleeves_found[0]
+        is_flat = all(
+            isinstance(x, dict) and "steps" not in x and ("drill_ref" in x or "diameter_mm" in x)
+            for x in proto_raw
+        )
+        if is_flat:
+            if len(cat_items) != 1 or len(sleeves_by_ref) != 1:
+                return None
+            sleeve_ref = next(iter(sleeves_by_ref.keys()))
+            cat_drills = proto_raw
+        else:
+            matching_protos = [
+                p
+                for p in proto_raw
+                if isinstance(p, dict)
+                and _strict_identifier(p.get("implant_ref")) == catalog_ref
+            ]
+            if len(matching_protos) != 1:
+                return None
+            proto_entry = matching_protos[0]
+            sleeve_ref = _strict_identifier(proto_entry.get("sleeve_ref"))
+            cat_drills = proto_entry.get("steps")
+
+        if sleeve_ref is None or sleeve_ref not in sleeves_by_ref:
+            return None
+        ms = sleeves_by_ref[sleeve_ref]
         cat_lip = ms.get("lip")
         lip = (
             LipSpec(float(cat_lip["diameter_mm"]), float(cat_lip["height_mm"]))
@@ -159,27 +246,29 @@ def build_verified_drilling_sequence_for_session(
             lip=lip,
         )
 
-        cat_hp = kentry.get("handpiece")
-        cat_stop = kentry.get("drill_stop")
-        cat_drills = kentry.get("drills")
-        cat_lengths = kentry.get("available_drill_lengths_mm")
+        cat_hp = dk.get("handpiece")
+        cat_stop = dk.get("drill_stop")
+        cat_lengths = dk.get("available_drill_lengths_mm")
         if (
             not isinstance(cat_hp, dict)
             or not isinstance(cat_stop, dict)
             or not isinstance(cat_drills, list)
-            or not cat_drills
+            or len(cat_drills) < 3
             or not isinstance(cat_lengths, list)
             or not cat_lengths
         ):
             return None
-        if is_untrusted_kit_source(cat_hp.get("source")):
+        hp_ref = _strict_identifier(cat_hp.get("ref"))
+        hp_kit_ref = _strict_identifier(cat_hp.get("kit_ref"))
+        hp_source = _strict_identifier(cat_hp.get("source"))
+        if hp_ref is None or hp_kit_ref is None or hp_source is None or is_untrusted_kit_source(hp_source):
             return None
         hp = HandpiecePreset(
-            str(cat_hp["ref"]).strip(),
-            str(cat_hp["kit_ref"]).strip(),
+            hp_ref,
+            hp_kit_ref,
             float(cat_hp["short_mm"]),
             float(cat_hp["long_mm"]),
-            str(cat_hp["source"]).strip(),
+            hp_source,
         )
         drill_stop = DrillStopSpec(
             float(cat_stop["inner_diameter_mm"]),
@@ -187,20 +276,32 @@ def build_verified_drilling_sequence_for_session(
             float(cat_stop["min_wall_mm"]),
             float(cat_stop["opening_angle_deg"]),
         )
-        drills = tuple(
-            DrillSpec(
-                str(d["ref"]).strip(),
-                str(d["role"]).strip(),
-                float(d["diameter_mm"]),
-                float(d["working_length_mm"]),
+        drill_specs: List[DrillSpec] = []
+        for st in cat_drills:
+            if not isinstance(st, dict):
+                return None
+            raw_step_idx = st.get("step_index")
+            if "step_index" in st and (type(raw_step_idx) is not int or raw_step_idx < 1):
+                return None
+            d_ref = _strict_identifier(st.get("drill_ref"))
+            d_role = _strict_identifier(st.get("role"))
+            if d_ref is None or d_role is None:
+                return None
+            drill_specs.append(
+                DrillSpec(
+                    d_ref,
+                    d_role,
+                    float(st["diameter_mm"]),
+                    float(st["working_length_mm"]),
+                    step_index=raw_step_idx if "step_index" in st else None,
+                )
             )
-            for d in cat_drills
-        )
+        drills = tuple(drill_specs)
         kit = ProtocolKitSpec(
-            float(kentry["drill_tip_length_mm"]),
+            float(dk["drill_tip_length_mm"]),
             tuple(float(x) for x in cat_lengths),
             kit_ref,
-            (catalog_ref,),
+            tuple(compat_refs),
             hp,
             implant_ref=catalog_ref,
             sleeve_ref=sleeve_ref,
@@ -208,6 +309,9 @@ def build_verified_drilling_sequence_for_session(
             catalog_version=meta_ver,
             drills=drills,
             drill_stop=drill_stop,
+            enforce_declared_order=True,
+            document_revision=doc_rev,
+            document_pdf_sha256=doc_pdf_sha,
         )
         if is_simulated_kit(kit):
             return None
@@ -274,9 +378,251 @@ QLabel#ivnHint { font-size: 11px; }
 QLabel#ivnStepTitle { font-weight: bold; }
 QLabel#ivnMissing { background-color: #fef3c7; color: #78350f; padding: 3px; border-radius: 3px; }
 QPushButton { min-height: 24px; padding: 2px 6px; }
-QPushButton#ivnStep { text-align: left; min-height: 22px; padding: 2px 8px; }
+QPushButton#ivnStep { text-align: left; min-height: 22px; font-size: 11px; padding: 2px 6px; }
 QPushButton#ivnStep:checked { background-color: #1d4ed8; color: #ffffff; font-weight: bold; }
 """
+
+
+_BONE_SEGMENT_IDS = ("ivn_bone", "ivn_mandible", "ivn_maxilla")
+_AUTO_TRANSLUCENT_BONE_STEPS = frozenset({3, 7})
+_AUTO_TRANSLUCENT_BONE_OPACITY = 0.40
+_DEFAULT_BONE_OPACITY = 0.45
+
+
+def _format_clinician_gate_note(note_vi: str) -> str:
+    """Replace slash/colon gate tokens (e.g. ``Gate C/D:``) with clean Vietnamese so zero ``phi_text`` regex hits."""
+    text = str(note_vi or "")
+    for raw, clean in (
+        ("Gate C/D:", "Cổng C–D —"),
+        ("Gate A:", "Cổng A —"),
+        ("Gate B:", "Cổng B —"),
+    ):
+        text = text.replace(raw, clean)
+    return text
+
+
+_CATALOG_PATH_WITH_FILE_RE = re.compile(
+    r"\bfile\s+config/catalogs/real_catalog\.local\.json",
+    re.IGNORECASE,
+)
+
+_CLINICAL_THRESHOLD_LABELS_VI: Tuple[Tuple[str, str], ...] = (
+    ("registration.max_heldout_tre_mm", "sai số đích kiểm tra đăng ký tối đa (mm)"),
+    ("registration.max_surface_rms_mm", "sai số bề mặt đăng ký tối đa (mm)"),
+    ("registration.min_icp_fitness", "độ khớp bề mặt đăng ký tối thiểu"),
+    ("registration.max_landmark_drift_mm", "độ lệch mốc đăng ký tối đa (mm)"),
+    ("registration.min_landmark_pairs", "số cặp mốc đăng ký tối thiểu"),
+    ("registration.min_landmark_spread_ratio", "độ phân bố mốc đăng ký tối thiểu"),
+    ("registration.max_scale_deviation", "độ lệch tỷ lệ đăng ký tối đa"),
+    ("registration.min_reference_teeth", "số răng tham chiếu tối thiểu"),
+    ("stability.max_dispersion_translation_mm", "độ phân tán tịnh tiến tối đa (mm)"),
+    ("stability.max_dispersion_rotation_deg", "độ phân tán góc xoay tối đa (độ)"),
+    ("canal.radius_mm", "bán kính ống thần kinh (mm)"),
+    ("sinus.air_threshold", "ngưỡng khí xoang hàm"),
+    ("sinus.bone_threshold", "ngưỡng xương sàn xoang"),
+    ("sinus.error_budget_mm", "ngân sách sai số đo xoang (mm)"),
+    ("measurement.error_budget_mm", "ngân sách sai số đo xương (mm)"),
+    ("measurement.min_wall_mm", "bề dày thành xương tối thiểu (mm)"),
+    ("prosthetic.cement_spacer_mm", "khoảng hở xi măng mão sứ (mm)"),
+    ("prosthetic.screw_channel_diameter_mm", "đường kính lỗ vít mão (mm)"),
+    ("crown_tibase.min_thickness_mm", "độ dày tối thiểu mão trên Ti-base (mm)"),
+    ("safety.min_implant_nerve_distance_mm", "khoảng cách an toàn implant – ống thần kinh (mm)"),
+    ("safety.min_implant_implant_distance_mm", "khoảng cách tối thiểu giữa hai implant (mm)"),
+    ("safety.max_implant_axis_angle_deg", "góc nghiêng trục implant tối đa (độ)"),
+    ("safety.min_adjacent_tooth_distance_mm", "khoảng cách an toàn implant – răng kế cận (mm)"),
+    ("safety.drill_tip_length_mm", "chiều dài đầu mũi khoan (mm)"),
+    ("layers.safety_margin_mm", "biên an toàn hiển thị (mm)"),
+    ("decision.min_bone_wall_effective_mm", "bề dày thành xương hiệu dụng tối thiểu (mm)"),
+    ("decision.bone_containment_ratio_min", "tỷ lệ ôm xương tối thiểu"),
+    ("plan_tolerance.position_mm", "dung sai vị trí kế hoạch (mm)"),
+    ("plan_tolerance.angle_deg", "dung sai góc kế hoạch (độ)"),
+)
+
+_THRESHOLD_KEY_PATTERNS: Tuple[Tuple[re.Pattern[str], str], ...] = tuple(
+    (
+        re.compile(rf"(?:\bT\d{{2}}\s+)?{re.escape(key)}(?:\s*\([^)]*\))?", re.IGNORECASE),
+        label_vi,
+    )
+    for key, label_vi in _CLINICAL_THRESHOLD_LABELS_VI
+)
+
+_AUDIT_STATE_BADGE_SHORT_VI: Dict[str, str] = {
+    "Bị khóa": "Khóa",
+    "Bản nháp AI": "AI",
+    "AI tạo": "AI",
+    "Đang rà soát": "Rà soát",
+    "Bác sĩ đã sửa": "Đã sửa",
+    "Đã chỉnh": "Đã sửa",
+    "Đã duyệt": "Duyệt",
+    "Từ chối": "Từ chối",
+    "Bị từ chối": "Từ chối",
+    "Cần rà soát lại": "Xem lại",
+    "Lỗi thời": "Xem lại",
+}
+
+_AUDIT_LOG_STATE_VI: Dict[str, str] = {
+    "": "Khởi tạo",
+    "None": "Khởi tạo",
+    "draft_ai": "Bản nháp AI",
+    "in_review": "Đang rà soát",
+    "clinician_edited": "Bác sĩ đã chỉnh",
+    "approved": "Đã duyệt",
+    "rejected": "Đã từ chối",
+    "superseded": "Cần rà soát lại",
+}
+
+_AUDIT_ARTIFACT_VI: Dict[str, str] = {
+    "cbct": "Dữ liệu CBCT",
+    "ios": "Dữ liệu IOS",
+    "segmentation": "Phân đoạn giải phẫu",
+    "fdi": "Vị trí răng FDI",
+    "canal": "Ống thần kinh",
+    "sinus": "Xoang hàm",
+    "registration": "Ghép IOS–CBCT",
+    "bone_measure": "Đo xương",
+    "prosthetic": "Phục hình / mão ảo",
+    "implant_candidates": "Ứng viên implant",
+    "guide": "Máng hướng dẫn",
+    "decision": "Quyết định lâm sàng",
+    "report": "Báo cáo tổng hợp",
+}
+
+_AUDIT_NOTE_VI: Dict[str, str] = {
+    "create": "tạo mới",
+    "begin_review": "bắt đầu rà soát",
+    "clinician_edit": "bác sĩ chỉnh sửa",
+    "approve": "phê duyệt",
+    "reject": "từ chối",
+    "supersede": "cần rà soát lại",
+}
+
+
+def _sanitize_catalog_path_note(text: str) -> str:
+    """Replace raw local config paths & dotted threshold keys with clean Vietnamese copy."""
+    out = text.replace(
+        "Thiếu catalog implant tại máy: config/catalogs/real_catalog.local.json",
+        "Thiếu catalog implant thật tại máy (cần nạp file cấu hình catalog hãng)",
+    )
+    out = _CATALOG_PATH_WITH_FILE_RE.sub(
+        lambda m: f"{m.group(0)[:4]} cấu hình catalog hãng tại máy",
+        out,
+    )
+    out = out.replace(
+        "config/catalogs/real_catalog.local.json",
+        "file cấu hình catalog hãng tại máy",
+    )
+    out = out.replace(
+        "File giá trị đã duyệt: Chưa có file giá trị đã duyệt: real_case_unlock.local.json",
+        "Chưa có bộ ngưỡng lâm sàng được bác sĩ duyệt",
+    )
+    out = out.replace(
+        "Chưa có file giá trị đã duyệt: real_case_unlock.local.json",
+        "Chưa có bộ ngưỡng lâm sàng được bác sĩ duyệt",
+    )
+    out = out.replace(
+        "File giá trị đã duyệt: Chưa có file giá trị đã duyệt:",
+        "Chưa có bộ ngưỡng lâm sàng được bác sĩ duyệt:",
+    )
+    for raw_path, clean_vi in (
+        ("config/catalogs/catalog_registry.local.json", "danh bạ catalog hãng tại máy"),
+        ("config\\catalogs\\catalog_registry.local.json", "danh bạ catalog hãng tại máy"),
+        ("catalog_registry.local.json", "danh bạ catalog hãng tại máy"),
+        ("config/catalogs/real_catalog.local.json", "file cấu hình catalog hãng tại máy"),
+        ("config\\catalogs\\real_catalog.local.json", "file cấu hình catalog hãng tại máy"),
+        ("config/real_case_unlock.local.json", "bộ ngưỡng lâm sàng đã duyệt tại máy"),
+        ("config\\real_case_unlock.local.json", "bộ ngưỡng lâm sàng đã duyệt tại máy"),
+        ("real_case_unlock.local.json", "bộ ngưỡng lâm sàng đã duyệt tại máy"),
+        ("config/real_price_list.local.json", "bảng giá tại máy"),
+        ("config\\real_price_list.local.json", "bảng giá tại máy"),
+        ("real_price_list.local.json", "bảng giá tại máy"),
+        ("real_catalog.local.json", "cấu hình catalog hãng tại máy"),
+    ):
+        out = out.replace(raw_path, clean_vi)
+    for pat, label_vi in _THRESHOLD_KEY_PATTERNS:
+        out = pat.sub(label_vi, out)
+    return out
+
+
+def _format_clinician_missing_note(step_idx: int, note: str) -> str:
+    """Sanitize raw config paths/keys, deduplicate nested prefixes, and bullet multi-item lists."""
+    text = str(note or "").strip()
+    if not text:
+        return ""
+    text = _sanitize_catalog_path_note(text)
+    dup_prefix = f"Bước {step_idx} đang khóa vì thiếu dữ liệu: "
+    if text.startswith(dup_prefix):
+        rest = text[len(dup_prefix):].strip()
+        if rest.startswith(f"Bước {step_idx}"):
+            text = rest
+    if "; " in text:
+        marker = "còn thiếu: "
+        if marker in text:
+            head, tail = text.split(marker, 1)
+            items = [item.strip() for item in tail.split(";") if item.strip()]
+            if len(items) >= 2:
+                text = f"{head}{marker}\n• " + "\n• ".join(items)
+        else:
+            items = [item.strip() for item in text.split(";") if item.strip()]
+            if len(items) >= 2:
+                text = "\n• " + "\n• ".join(items)
+    return "Thiếu để dùng đầy đủ: " + text
+
+
+def _format_audit_step_button_text(status: Any, available: bool) -> Tuple[str, str]:
+    """Return compact button text + full tooltip for Audit-mode step buttons."""
+    lock_prefix = "🔓" if available else "🔒"
+    raw_title = str(getattr(status, "title_vi", "") or "").strip()
+    short_title = raw_title if len(raw_title) <= 24 else raw_title[:23].rstrip() + "…"
+    state_label = str(getattr(status, "state_label_vi", "") or "").strip()
+    short_badge = _AUDIT_STATE_BADGE_SHORT_VI.get(state_label, state_label)
+    if not available and short_badge not in ("Khóa", "Từ chối"):
+        short_badge = "Khóa"
+    provenance = str(getattr(status, "provenance_badge", "") or "").strip()
+    btn_text = _mn(f"{lock_prefix} {status.index}. {short_title} [{short_badge}]")
+    tooltip = f"{status.index}. {raw_title} — [{state_label}] {provenance}".strip()
+    return btn_text, tooltip
+
+
+def _format_audit_log_entry_vi(ev: Any) -> str:
+    """Format a ReviewGraph log event as readable clinician Vietnamese."""
+    if not isinstance(ev, dict):
+        return str(ev or "")
+    ts = str(ev.get("t", "") or "")
+    art_raw = str(ev.get("artifact", "") or "")
+    art_vi = _AUDIT_ARTIFACT_VI.get(art_raw, art_raw)
+    src_raw = "" if ev.get("from") is None else str(ev.get("from"))
+    dst_raw = "" if ev.get("to") is None else str(ev.get("to"))
+    src_vi = _AUDIT_LOG_STATE_VI.get(src_raw, src_raw)
+    dst_vi = _AUDIT_LOG_STATE_VI.get(dst_raw, dst_raw)
+    actor_raw = str(ev.get("by", "") or "")
+    actor_vi = "Hệ thống" if actor_raw == "system" else (
+        _sanitize_ui_status_text(_sanitize_catalog_path_note(actor_raw)) if actor_raw else "Chưa rõ"
+    )
+    note_raw = str(ev.get("note", "") or "")
+    note_vi = _AUDIT_NOTE_VI.get(note_raw, note_raw)
+    if note_vi and note_raw not in _AUDIT_NOTE_VI:
+        note_vi = _sanitize_ui_status_text(_sanitize_catalog_path_note(note_vi))
+    parts = [p for p in (ts, art_vi, f"{src_vi} → {dst_vi}", f"Người thực hiện: {actor_vi}") if p]
+    if note_vi:
+        parts.append(note_vi)
+    return " | ".join(parts)
+
+
+def _visible_fit_meshes(scene: Any) -> List[Any]:
+    """Return only visible, registered IOS mesh nodes so floating raw arches do not skew 3D camera fit."""
+    meshes = getattr(scene, "mesh_nodes", None) or ()
+    selected: List[Any] = []
+    for node in meshes:
+        if node is None:
+            continue
+        get_parent = getattr(node, "GetParentTransformNode", None)
+        if not callable(get_parent) or get_parent() is None:
+            continue
+        get_vis = getattr(node, "GetDisplayVisibility", None)
+        if callable(get_vis) and not get_vis():
+            continue
+        selected.append(node)
+    return selected
 
 
 def _mn(text: str) -> str:
@@ -368,6 +714,8 @@ class ImplantVNShellView:
         self._clinician_input: Any = None
         self._banner_label: Any = None
         self._status_label: Any = None
+        self._busy_progress: Any = None
+        self._busy_cursor_active: bool = False
         self._next_step_label: Any = None
         self._real_fdi_box: Any = None
         self._real_fdi_label: Any = None
@@ -384,6 +732,8 @@ class ImplantVNShellView:
         self.canal_panel: Any = None  # A10-03
         self.reg_panel: Any = None  # A10-05
         self.sinus_panel: Any = None  # A10-08
+        self.ai_studio_panel: Any = None
+        self._ai_studio_bundle_ref: Any = None
         self.pano_box = self.pano_panel = None
         self.tooth_seg_box = self.tooth_seg_panel = None
         self.mesh_io_box = self.mesh_io_panel = None
@@ -396,6 +746,13 @@ class ImplantVNShellView:
         self.drilling_sequence_provider: Optional[Callable[[], Any]] = self._resolve_real_drilling_sequence
         self.reslice_measure_panel: Any = None  # A10-02
         self.ios_close_panel: Optional[IOSClosePanel] = None
+        self.case_qc_dashboard: Any = None
+        self.case_qc_state: Any = None
+        self._case_picker: Any = None
+        self._quick_row_widget: Any = None
+        self._case_picker_toggle_btn: Any = None
+        self._case_picker_expanded: bool = False
+        self._bone_opacity_user_adjusted: bool = False
         self._refresh_listeners: List[Callable[[], None]] = []
 
         if _HAS_QT:
@@ -452,16 +809,24 @@ class ImplantVNShellView:
         wf_row.addWidget(self._workflow_combo, 1)
         advanced.addLayout(wf_row)
 
-        # 2. Chọn ca: ca thật mặc định; nút mở nhanh hàm dưới/trên.
+        # 2. Chọn ca: ca thật mặc định; nút mở nhanh hàm dưới/trên (tự thu gọn khi đã mở ca).
         self._demo_case_combo = qt.QComboBox()
         self._demo_case_combo.setSizePolicy(qt.QSizePolicy.Ignored, qt.QSizePolicy.Fixed)
+        if hasattr(self._demo_case_combo, "setSizeAdjustPolicy") and hasattr(
+            qt.QComboBox, "AdjustToMinimumContentsLengthWithIcon"
+        ):
+            self._demo_case_combo.setSizeAdjustPolicy(qt.QComboBox.AdjustToMinimumContentsLengthWithIcon)
         for label, key in case_combo_entries(real_samples_available(), show_phantom_enabled()):
             self._demo_case_combo.addItem(label, key)
+        self._demo_case_combo.currentIndexChanged.connect(self._sync_combo_tooltip)
+        self._sync_combo_tooltip()
         self._case_picker = qt.QWidget()
         picker = qt.QVBoxLayout(self._case_picker)
         picker.setContentsMargins(0, 0, 0, 0)
         picker.addWidget(self._demo_case_combo)
-        quick = qt.QHBoxLayout()
+        self._quick_row_widget = qt.QWidget()
+        quick = qt.QHBoxLayout(self._quick_row_widget)
+        quick.setContentsMargins(0, 0, 0, 0)
         self._quick_buttons: Dict[str, Any] = {}
         for key, text in (("real_lower", "Mở Ca Mẫu Thật: Hàm dưới"), ("real_upper", "Mở Ca Mẫu Thật: Hàm trên")):
             b = qt.QPushButton(text)
@@ -470,7 +835,13 @@ class ImplantVNShellView:
             quick.addWidget(b)
             self._quick_buttons[key] = b
             b.setVisible(self._demo_case_combo.findData(key) >= 0)
-        advanced.addLayout(quick)
+        self._case_picker_toggle_btn = qt.QPushButton("Chọn / Đổi ca…")
+        self._case_picker_toggle_btn.setObjectName("ivnToggleCasePicker")
+        self._case_picker_toggle_btn.setToolTip("Mở/thu gọn khu vực chọn ca mẫu hoặc ca DICOM + IOS.")
+        self._case_picker_toggle_btn.clicked.connect(self._toggle_case_picker)
+        self._case_picker_toggle_btn.setVisible(False)
+        advanced.addWidget(self._case_picker_toggle_btn)
+        advanced.addWidget(self._quick_row_widget)
         self._load_btn = qt.QPushButton("Nạp ca đã chọn")
         self._load_btn.clicked.connect(lambda _c=False: self._on_load_demo())
         picker.addWidget(self._load_btn)
@@ -480,8 +851,18 @@ class ImplantVNShellView:
         self._status_label.setWordWrap(True)
         self._status_label.setObjectName("ivnStatus")
         self._status_label.setAlignment(qt.Qt.AlignTop | qt.Qt.AlignLeft)
-        self._status_label.setMaximumHeight(3 * LINE_PX + 4)
         advanced.addWidget(self._status_label)
+        self._busy_progress = None
+        if hasattr(qt, "QProgressBar"):
+            busy_bar = qt.QProgressBar()
+            busy_bar.setObjectName("ivnBusyProgress")
+            busy_bar.setRange(0, 0)
+            busy_bar.setTextVisible(False)
+            if hasattr(busy_bar, "setMaximumHeight") and callable(busy_bar.setMaximumHeight):
+                busy_bar.setMaximumHeight(6)
+            busy_bar.setVisible(False)
+            advanced.addWidget(busy_bar)
+            self._busy_progress = busy_bar
 
         # 3. Hai tab: Quy trình | Kiểm định / Audit
         self._tabs = qt.QTabWidget()
@@ -571,7 +952,17 @@ class ImplantVNShellView:
         self._demo_warning_label = qt.QLabel(DEMO_DISCLAIMER_VI)
         self._demo_warning_label.setWordWrap(True)
         audit_layout.addWidget(self._demo_warning_label)
-        audit_layout.addWidget(qt.QLabel("Lịch sử phiên bản & Audit (ivn.review):"))
+        from .case_qc_dashboard import StudioCaseQcDashboard
+
+        self.case_qc_dashboard = StudioCaseQcDashboard(
+            on_navigate_step=self.go_step,
+            on_refresh_requested=self._refresh_case_qc_dashboard,
+            qt_module=qt,
+            max_height=460,
+            compact=True,
+        )
+        audit_layout.addWidget(self.case_qc_dashboard.widget)
+        audit_layout.addWidget(qt.QLabel("Lịch sử phiên bản & kiểm định:"))
         self._audit_text = qt.QPlainTextEdit()
         self._audit_text.setReadOnly(True)
         self._audit_text.setMinimumHeight(160)
@@ -579,7 +970,36 @@ class ImplantVNShellView:
         self._debug_layout = audit_layout
         audit_layout.addStretch(1)
         self._tabs.addTab(audit_tab, "Kiểm định / Audit")
-        self._tabs.currentChanged.connect(lambda _i: self._refresh_audit_text())
+
+        def _on_tab_changed(_i: int) -> None:
+            self._refresh_audit_text()
+            if getattr(self, "_closing", False):
+                return
+            cs = getattr(self, "chairside", None)
+            if cs is not None and callable(getattr(cs, "reset_scroll", None)):
+                cs.reset_scroll()
+
+        self._tabs.currentChanged.connect(_on_tab_changed)
+
+        # Tab 2 (sau Quy trình=0 và Kiểm định / Audit=1 — giữ nguyên tuyệt đối chỉ số 0/1).
+        ai_tab = qt.QWidget()
+        ai_layout = qt.QVBoxLayout(ai_tab)
+        ai_layout.setContentsMargins(0, 4, 0, 0)
+        from .ai_studio_panel import AIStudioPanel
+
+        self.ai_studio_panel = AIStudioPanel(
+            preview_only=self._ai_studio_preview_locked(),
+            patient_consultation=(self.session.layers.mode != "clinician"),
+            on_apply_proposal=self._apply_ai_studio_proposal,
+            on_run_registration=self._run_ai_studio_registration,
+            on_detect_sites=self._run_ai_studio_detect_sites,
+            on_run_bone_profile=self._run_ai_studio_bone_profile,
+            on_run_waxup=self._run_ai_studio_waxup,
+            on_run_proposals=self._run_ai_studio_proposals,
+            qt_module=qt,
+        )
+        ai_layout.addWidget(self.ai_studio_panel.widget)
+        self._tabs.addTab(ai_tab, "AI Đề xuất (Nháp)")
         advanced.addWidget(self._tabs)
         from .chairside_panel import ChairsidePanel
 
@@ -609,7 +1029,7 @@ class ImplantVNShellView:
         title = qt.QLabel(f"Bước {step.index}: {step.title_vi} ({', '.join(step.f_codes)})")
         title.setWordWrap(True)
         title.setObjectName("ivnStepTitle")
-        note = qt.QLabel(step.gate_note_vi)
+        note = qt.QLabel(_format_clinician_gate_note(step.gate_note_vi))
         note.setWordWrap(True)
         layout.addWidget(title)
         layout.addWidget(note)
@@ -703,7 +1123,7 @@ class ImplantVNShellView:
             layout.addWidget(self.prosthetic_panel.widget)
 
         # Rà soát/duyệt: chỉ cho chế độ "Kiểm định chặt" (ẩn trong chế độ Trải nghiệm).
-        rbox = self._collapsible("Rà soát & duyệt bước (Kiểm định chặt)", collapsed=False)
+        rbox = self._collapsible(_mn("Rà soát & duyệt bước (Kiểm định chặt)"), collapsed=False)
         grid = qt.QGridLayout()
         review_btn = qt.QPushButton("Bắt đầu rà soát")
         edit_btn = qt.QPushButton("Đánh dấu đã sửa")
@@ -841,7 +1261,587 @@ class ImplantVNShellView:
         if self.session_adapter is not None:
             self.session_adapter.bind_case()
 
+    def _ai_studio_preview_locked(self) -> bool:
+        """Fail-closed lock check for applying AI Studio draft preview poses."""
+        session = getattr(self, "session", None)
+        if session is None or getattr(session, "demo_bundle", None) is None:
+            return True
+        layers = getattr(session, "layers", None)
+        if layers is None or getattr(layers, "mode", None) != "clinician":
+            return True
+        gate = getattr(session, "gate", None)
+        if gate is None or getattr(gate, "is_intake_blocked", None) is not False:
+            return True
+        if not bool(getattr(session, "demo_mode", False)):
+            return True
+        is_clinic_fn = getattr(session, "is_clinic_case", None)
+        if callable(is_clinic_fn) and is_clinic_fn():
+            return True
+        return False
+
+    @staticmethod
+    def _ai_studio_mask_array(bundle: Any, key: str) -> Any:
+        import numpy as np
+
+        masks = getattr(bundle, "masks", None) or {}
+        entry = masks.get(key)
+        if entry is None:
+            return None
+        raw = getattr(entry, "data", entry)
+        return np.asarray(raw)
+
+    @staticmethod
+    def _ai_studio_subsample_points(pts: Any, max_points: int) -> Any:
+        import numpy as np
+
+        arr = np.asarray(pts, dtype=np.float64)
+        if arr.ndim != 2 or arr.shape[1] != 3 or len(arr) == 0:
+            return np.zeros((0, 3), dtype=np.float64)
+        finite = np.all(np.isfinite(arr), axis=1)
+        arr = arr[finite]
+        if len(arr) <= max_points:
+            return arr
+        idx = np.linspace(0, len(arr) - 1, int(max_points), dtype=np.int64)
+        return arr[idx]
+
+    @staticmethod
+    def _ai_studio_unit_vec(vec: Any, fallback: Any) -> Any:
+        import numpy as np
+
+        arr = np.asarray(vec, dtype=np.float64).reshape(-1)
+        if arr.shape != (3,) or not np.all(np.isfinite(arr)):
+            arr = np.asarray(fallback, dtype=np.float64).reshape(3)
+        nrm = float(np.linalg.norm(arr))
+        if not math.isfinite(nrm) or nrm <= 1e-9:
+            arr = np.asarray(fallback, dtype=np.float64).reshape(3)
+            nrm = float(np.linalg.norm(arr))
+        return arr / nrm
+
+    def _ai_studio_require_bundle(self) -> Any:
+        session = getattr(self, "session", None)
+        if session is None:
+            raise ValueError("Chưa có phiên làm việc ImplantVN.")
+        layers = getattr(session, "layers", None)
+        if layers is None or getattr(layers, "mode", None) != "clinician":
+            raise ValueError("Chỉ đọc ở chế độ tư vấn bệnh nhân — chuyển về chế độ Bác sĩ để phân tích AI.")
+        bundle = getattr(session, "demo_bundle", None)
+        if bundle is None:
+            raise ValueError("Chưa nạp ca nào — hãy mở ca mẫu hoặc ca CBCT trước.")
+        return bundle
+
+    def _ai_studio_arch_geometry(self, bundle: Any) -> Dict[str, Any]:
+        """Compute canonical CBCT_LPS arch curve and site frame without allocating full float volumes."""
+        import numpy as np
+
+        arch = "lower" if getattr(bundle, "pathway", "mandible") == "mandible" else "upper"
+        bone_key = "mandible" if arch == "lower" else "maxilla_skull"
+        teeth_key = "lower_teeth" if arch == "lower" else "upper_teeth"
+        hazard_key = "mandibular_canal" if arch == "lower" else "maxillary_sinus"
+        aff = np.asarray(getattr(bundle, "volume_affine_lps", np.eye(4)), dtype=np.float64)
+        vol = getattr(bundle, "volume_data", None)
+        if vol is None or np.asarray(vol).ndim != 3 or aff.shape != (4, 4) or not np.all(np.isfinite(aff)):
+            raise ValueError("Ca hiện tại thiếu dữ liệu CBCT 3D hoặc ma trận affine CBCT_LPS hợp lệ.")
+
+        bone_mask = self._ai_studio_mask_array(bundle, bone_key)
+        teeth_mask = self._ai_studio_mask_array(bundle, teeth_key)
+        hazard_mask = self._ai_studio_mask_array(bundle, hazard_key)
+        fdi_sug = getattr(bundle, "fdi_suggestion", None) or {}
+        frame_raw = fdi_sug.get("arch_frame_lps") if isinstance(fdi_sug, dict) else None
+
+        if isinstance(frame_raw, dict) and all(k in frame_raw for k in ("origin", "left", "anterior", "superior")):
+            origin = np.asarray(frame_raw["origin"], dtype=np.float64)
+            e_left = self._ai_studio_unit_vec(frame_raw["left"], (1.0, 0.0, 0.0))
+            e_ant = self._ai_studio_unit_vec(frame_raw["anterior"], (0.0, -1.0, 0.0))
+            e_sup = self._ai_studio_unit_vec(frame_raw["superior"], (0.0, 0.0, 1.0))
+        else:
+            origin = (aff[:3, :3] @ (np.asarray(vol.shape[::-1], dtype=np.float64) * 0.5)) + aff[:3, 3]
+            e_left = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+            e_ant = np.array([0.0, -1.0, 0.0], dtype=np.float64)
+            e_sup = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+        o_hat = e_sup if arch == "lower" else -e_sup
+
+        curve_pts = np.zeros((0, 3), dtype=np.float64)
+        gap_center = None
+        gap_tangent = e_left.copy()
+        gap_width_mm = 8.0
+        gap_fdi = (
+            getattr(self.session, "real_fdi_confirmed", None)
+            or getattr(bundle, "site_fdi", None)
+            or (fdi_sug.get("suggested_fdi") if isinstance(fdi_sug, dict) else None)
+        )
+
+        if teeth_mask is not None and np.asarray(teeth_mask).ndim == 3:
+            stride = max(1, min(6, int(max(teeth_mask.shape) // 128) or 1))
+            sub = np.asarray(teeth_mask[::stride, ::stride, ::stride]) > 0
+            kji = np.argwhere(sub)
+            if len(kji) >= 20:
+                ijk = (kji[:, ::-1] * stride).astype(np.float64)
+                tpts = (aff[:3, :3] @ ijk.T).T + aff[:3, 3]
+                rel = tpts - origin[None, :]
+                u_l = rel @ e_left
+                u_a = rel @ e_ant
+                u_s = rel @ e_sup
+                theta = np.arctan2(u_l, u_a)
+                sel = np.abs(theta) < math.radians(135.0)
+                if int(sel.sum()) >= 20:
+                    th_s = theta[sel]
+                    ul_s, ua_s, us_s = u_l[sel], u_a[sel], u_s[sel]
+                    bin_deg = 4.0
+                    nb = int(round(270.0 / bin_deg))
+                    ib = np.clip(((th_s + math.radians(135.0)) / math.radians(bin_deg)).astype(int), 0, nb - 1)
+                    cnt = np.bincount(ib, minlength=nb)
+                    occ = np.flatnonzero(cnt > 0)
+                    if len(occ) >= 2:
+                        sx = np.bincount(ib, weights=ul_s, minlength=nb)[occ] / cnt[occ]
+                        sy = np.bincount(ib, weights=ua_s, minlength=nb)[occ] / cnt[occ]
+                        sz = np.bincount(ib, weights=us_s, minlength=nb)[occ] / cnt[occ]
+                        curve_pts = (
+                            origin[None, :]
+                            + sx[:, None] * e_left[None, :]
+                            + sy[:, None] * e_ant[None, :]
+                            + sz[:, None] * e_sup[None, :]
+                        )
+                        gap_candidates = []
+                        for n in range(len(occ) - 1):
+                            if occ[n + 1] - occ[n] > 1:
+                                width = float(np.linalg.norm(curve_pts[n + 1] - curve_pts[n]))
+                                gap_candidates.append((width, n))
+                        if gap_candidates:
+                            gap_candidates.sort(key=lambda item: item[0], reverse=True)
+                            gap_width_mm, n_best = gap_candidates[0]
+                            p_lo = curve_pts[n_best]
+                            p_hi = curve_pts[n_best + 1]
+                            gap_center = 0.5 * (p_lo + p_hi)
+                            gap_tangent = self._ai_studio_unit_vec(p_hi - p_lo, e_left)
+                            gap_width_mm = max(gap_width_mm, 5.0)
+                        elif len(curve_pts) >= 3:
+                            mid = len(curve_pts) // 2
+                            gap_center = curve_pts[mid].copy()
+                            gap_tangent = self._ai_studio_unit_vec(
+                                curve_pts[min(len(curve_pts) - 1, mid + 1)] - curve_pts[max(0, mid - 1)],
+                                e_left,
+                            )
+
+        sel_imp = getattr(bundle, "selected_implant", None)
+        if gap_center is None and sel_imp is not None:
+            gap_center = np.asarray(sel_imp.platform_lps, dtype=np.float64)
+            imp_axis = self._ai_studio_unit_vec(sel_imp.axis_lps, -o_hat)
+            o_hat = -imp_axis
+            ref = e_left if abs(float(np.dot(e_left, o_hat))) < 0.9 else e_ant
+            gap_tangent = self._ai_studio_unit_vec(ref - float(np.dot(ref, o_hat)) * o_hat, e_left)
+        if gap_center is None:
+            gap_center = origin.copy()
+
+        # Snap site center onto alveolar bone crest within local 4.5 mm cylinder (read-only ROI slice).
+        if bone_mask is not None and np.asarray(bone_mask).ndim == 3:
+            b_roi_pts = self._ai_studio_sample_roi_mask_points(
+                bone_mask, aff, gap_center, half_extent_mm=10.0, max_points=4000
+            )
+            if len(b_roi_pts) >= 20:
+                rel_b = b_roi_pts - gap_center[None, :]
+                along_o = rel_b @ o_hat
+                perp = rel_b - along_o[:, None] * o_hat[None, :]
+                in_cyl = np.linalg.norm(perp, axis=1) <= 4.5
+                if int(in_cyl.sum()) >= 5:
+                    crest_o = float(np.percentile(along_o[in_cyl], 95.0))
+                    gap_center = gap_center + crest_o * o_hat
+
+        b_hat = self._ai_studio_unit_vec(np.cross(gap_tangent, e_sup), e_ant)
+        t_hat = self._ai_studio_unit_vec(np.cross(e_sup, b_hat), gap_tangent)
+        if gap_fdi is None:
+            gap_fdi = 46 if arch == "lower" else 16
+        return {
+            "arch": arch,
+            "site_fdi": int(gap_fdi),
+            "affine": aff,
+            "volume": vol,
+            "bone_mask": bone_mask,
+            "teeth_mask": teeth_mask,
+            "hazard_mask": hazard_mask,
+            "e_left": e_left,
+            "e_ant": e_ant,
+            "e_sup": e_sup,
+            "o_hat": o_hat,
+            "t_hat": t_hat,
+            "b_hat": b_hat,
+            "center_lps": gap_center,
+            "gap_width_mm": float(gap_width_mm),
+            "curve_pts": curve_pts,
+        }
+
+    def _ai_studio_sample_roi_mask_points(
+        self,
+        mask: Any,
+        aff: Any,
+        center_lps: Any,
+        *,
+        half_extent_mm: float = 18.0,
+        max_points: int = 5000,
+    ) -> Any:
+        import numpy as np
+
+        arr = np.asarray(mask)
+        if arr.ndim != 3:
+            return np.zeros((0, 3), dtype=np.float64)
+        inv_aff = np.linalg.inv(aff)
+        c = np.asarray(center_lps, dtype=np.float64)
+        corners = np.array(
+            [
+                [c[0] + dx, c[1] + dy, c[2] + dz, 1.0]
+                for dx in (-half_extent_mm, half_extent_mm)
+                for dy in (-half_extent_mm, half_extent_mm)
+                for dz in (-half_extent_mm, half_extent_mm)
+            ],
+            dtype=np.float64,
+        )
+        ijk_c = (inv_aff @ corners.T).T[:, :3]
+        ni, nj, nk = arr.shape[2], arr.shape[1], arr.shape[0]
+        i0 = max(0, int(math.floor(float(np.min(ijk_c[:, 0])))))
+        i1 = min(ni, int(math.ceil(float(np.max(ijk_c[:, 0])))) + 1)
+        j0 = max(0, int(math.floor(float(np.min(ijk_c[:, 1])))))
+        j1 = min(nj, int(math.ceil(float(np.max(ijk_c[:, 1])))) + 1)
+        k0 = max(0, int(math.floor(float(np.min(ijk_c[:, 2])))))
+        k1 = min(nk, int(math.ceil(float(np.max(ijk_c[:, 2])))) + 1)
+        if i1 <= i0 or j1 <= j0 or k1 <= k0:
+            return np.zeros((0, 3), dtype=np.float64)
+        roi = arr[k0:k1, j0:j1, i0:i1] > 0
+        stride = max(1, int(round((float(roi.size) / 250000.0) ** (1.0 / 3.0))))
+        if stride > 1:
+            roi = roi[::stride, ::stride, ::stride]
+        kji = np.argwhere(roi)
+        if len(kji) == 0:
+            return np.zeros((0, 3), dtype=np.float64)
+        ijk = np.column_stack(
+            [
+                i0 + kji[:, 2] * stride,
+                j0 + kji[:, 1] * stride,
+                k0 + kji[:, 0] * stride,
+            ]
+        ).astype(np.float64)
+        pts = (aff[:3, :3] @ ijk.T).T + aff[:3, 3]
+        return self._ai_studio_subsample_points(pts, max_points)
+
+    def _ai_studio_crop_volume_roi(
+        self,
+        vol: Any,
+        bone_mask: Any,
+        aff: Any,
+        center_lps: Any,
+        *,
+        half_extent_mm: float = 18.0,
+    ) -> Any:
+        import numpy as np
+
+        inv_aff = np.linalg.inv(aff)
+        c = np.asarray(center_lps, dtype=np.float64)
+        corners = np.array(
+            [
+                [c[0] + dx, c[1] + dy, c[2] + dz, 1.0]
+                for dx in (-half_extent_mm, half_extent_mm)
+                for dy in (-half_extent_mm, half_extent_mm)
+                for dz in (-half_extent_mm, half_extent_mm)
+            ],
+            dtype=np.float64,
+        )
+        ijk_c = (inv_aff @ corners.T).T[:, :3]
+        vol_arr = np.asarray(vol)
+        nk, nj, ni = vol_arr.shape
+        i0 = max(0, int(math.floor(float(np.min(ijk_c[:, 0])))))
+        i1 = min(ni, int(math.ceil(float(np.max(ijk_c[:, 0])))) + 1)
+        j0 = max(0, int(math.floor(float(np.min(ijk_c[:, 1])))))
+        j1 = min(nj, int(math.ceil(float(np.max(ijk_c[:, 1])))) + 1)
+        k0 = max(0, int(math.floor(float(np.min(ijk_c[:, 2])))))
+        k1 = min(nk, int(math.ceil(float(np.max(ijk_c[:, 2])))) + 1)
+        if i1 <= i0 or j1 <= j0 or k1 <= k0:
+            raise ValueError("ROI vùng mất răng nằm ngoài biên thể tích CBCT.")
+        vol_roi = np.asarray(vol_arr[k0:k1, j0:j1, i0:i1], dtype=np.float64)
+        mask_roi = (
+            np.asarray(np.asarray(bone_mask)[k0:k1, j0:j1, i0:i1]) > 0
+            if bone_mask is not None
+            else None
+        )
+        aff_roi = aff.copy()
+        aff_roi[:3, 3] = (aff[:3, :3] @ np.array([i0, j0, k0], dtype=np.float64)) + aff[:3, 3]
+        return vol_roi, mask_roi, aff_roi
+
+    def _run_ai_studio_registration(self) -> Any:
+        import numpy as np
+        from ivn.reg_global_init import global_init_rigid_icp
+
+        bundle = self._ai_studio_require_bundle()
+        ctx = self._ai_studio_arch_geometry(bundle)
+        arch = ctx["arch"]
+        ios_mesh = None
+        meshes = getattr(bundle, "meshes", None) or ()
+        if meshes:
+            want_tokens = ("mandib", "lower", "_l") if arch == "lower" else ("maxil", "upper", "_u")
+            ios_mesh = next(
+                (m for m in meshes if any(tok in str(getattr(m, "name", "")).lower() for tok in want_tokens)),
+                meshes[0],
+            )
+        else:
+            ios_mesh = getattr(bundle, "ios_mesh", None)
+        if ios_mesh is None:
+            raise ValueError("Ca hiện tại không có lưới IOS để chạy đăng ký toàn cục.")
+        src_pts = self._ai_studio_subsample_points(getattr(ios_mesh, "vertices_lps", ()), 1500)
+        target_mask = ctx["teeth_mask"] if ctx["teeth_mask"] is not None else ctx["bone_mask"]
+        if target_mask is None:
+            raise ValueError("Ca hiện tại thiếu mặt nạ răng/xương CBCT để đăng ký toàn cục.")
+        stride = max(1, min(6, int(max(target_mask.shape) // 100) or 1))
+        kji = np.argwhere(np.asarray(target_mask[::stride, ::stride, ::stride]) > 0)
+        ijk = (kji[:, ::-1] * stride).astype(np.float64)
+        aff = ctx["affine"]
+        tgt_pts = self._ai_studio_subsample_points((aff[:3, :3] @ ijk.T).T + aff[:3, 3], 2500)
+        if len(src_pts) < 30 or len(tgt_pts) < 30:
+            raise ValueError("Không đủ điểm bề mặt để chạy đăng ký toàn cục.")
+        return global_init_rigid_icp(
+            src_pts,
+            tgt_pts,
+            occlusal_up_hint_lps=tuple(float(v) for v in ctx["e_sup"]),
+        )
+
+    def _run_ai_studio_detect_sites(self) -> Any:
+        from ivn.ai_bone_site_analyzer import EdentulousSite
+
+        bundle = self._ai_studio_require_bundle()
+        ctx = self._ai_studio_arch_geometry(bundle)
+        site = EdentulousSite(
+            site_id=f"SITE-{ctx['site_fdi']}",
+            arch=ctx["arch"],
+            missing_fdi=(int(ctx["site_fdi"]),),
+            site_kind="single_bounded",
+            center_lps_mm=tuple(float(v) for v in ctx["center_lps"]),
+            arch_tangent_lps=tuple(float(v) for v in ctx["t_hat"]),
+            buccal_normal_lps=tuple(float(v) for v in ctx["b_hat"]),
+            occlusal_normal_lps=tuple(float(v) for v in ctx["o_hat"]),
+            mesial_distal_span_mm=round(float(ctx["gap_width_mm"]), 2),
+            mesial_fdi=None,
+            distal_fdi=None,
+            confidence_0_1=0.6 if getattr(bundle, "is_real", False) else 0.85,
+            warnings_vi=(
+                "Vị trí suy luận từ bản nháp AI (draft_ai) — bác sĩ bắt buộc xác nhận FDI trước khi chốt kế hoạch.",
+            ),
+            draft_ai=True,
+            clinician_approval_required=True,
+        )
+        return (site,)
+
+    def _run_ai_studio_bone_profile(self, site: Any) -> Any:
+        from ivn.ai_bone_site_analyzer import analyze_site_bone_profile
+
+        bundle = self._ai_studio_require_bundle()
+        ctx = self._ai_studio_arch_geometry(bundle)
+        center = site.center_lps_mm if site is not None else ctx["center_lps"]
+        t_hat = site.arch_tangent_lps if site is not None else ctx["t_hat"]
+        b_hat = site.buccal_normal_lps if site is not None else ctx["b_hat"]
+        o_hat = site.occlusal_normal_lps if site is not None else ctx["o_hat"]
+        vol_roi, mask_roi, aff_roi = self._ai_studio_crop_volume_roi(
+            ctx["volume"], ctx["bone_mask"], ctx["affine"], center, half_extent_mm=18.0
+        )
+        hazard_pts = (
+            self._ai_studio_sample_roi_mask_points(
+                ctx["hazard_mask"], ctx["affine"], center, half_extent_mm=20.0, max_points=2500
+            )
+            if ctx["hazard_mask"] is not None
+            else None
+        )
+        if hazard_pts is not None and len(hazard_pts) == 0:
+            hazard_pts = None
+        # Strict F06 fail-closed: CBCT intensity values are never treated as calibrated HU here.
+        return analyze_site_bone_profile(
+            vol_roi,
+            aff_roi,
+            center,
+            t_hat,
+            b_hat,
+            o_hat,
+            bone_mask=mask_roi,
+            hazard_points_lps=hazard_pts,
+            hu_calibrated=False,
+        )
+
+    def _run_ai_studio_waxup(self, mode: str, site: Any) -> Any:
+        from ivn.ai_virtual_waxup import propose_virtual_waxup
+
+        bundle = self._ai_studio_require_bundle()
+        ctx = self._ai_studio_arch_geometry(bundle)
+        if mode == "contralateral_mirror":
+            raise ValueError("Chưa nạp lưới răng đối diện cho chế độ mirror — chọn chế độ parametric.")
+        fdi = int(site.missing_fdi[0]) if (site is not None and site.missing_fdi) else int(ctx["site_fdi"])
+        center = site.center_lps_mm if site is not None else ctx["center_lps"]
+        t_hat = site.arch_tangent_lps if site is not None else ctx["t_hat"]
+        b_hat = site.buccal_normal_lps if site is not None else ctx["b_hat"]
+        o_hat = site.occlusal_normal_lps if site is not None else ctx["o_hat"]
+        return propose_virtual_waxup(
+            fdi,
+            center,
+            t_hat,
+            b_hat,
+            o_hat,
+            mesiodistal_span_mm=float(site.mesial_distal_span_mm) if site is not None else float(ctx["gap_width_mm"]),
+        )
+
+    def _run_ai_studio_proposals(self, proposal_mode: str, site: Any) -> Any:
+        import numpy as np
+        from ivn.ai_allonx_optimizer import AllOnXRequest, propose_allonx_plans
+        from ivn.ai_implant_pipeline import _extract_bone_surface_points_from_mask
+        from ivn.ai_implant_proposer import AIProposerConfig, propose_implant_placements
+
+        bundle = self._ai_studio_require_bundle()
+        ctx = self._ai_studio_arch_geometry(bundle)
+        arch = ctx["arch"]
+
+        if proposal_mode in ("all_on_4", "all_on_6"):
+            curve = ctx["curve_pts"]
+            if len(curve) < 8:
+                raise ValueError("Không đủ điểm cung hàm để tối ưu All-on-X (fail-closed).")
+            idx_sample = np.linspace(0, len(curve) - 1, min(25, len(curve)), dtype=np.int64)
+            cl = curve[idx_sample]
+            heights = np.full(len(cl), 16.0, dtype=np.float64)
+            widths = np.full(len(cl), 8.0, dtype=np.float64)
+            haz_pts = None
+            if ctx["hazard_mask"] is not None:
+                stride = max(1, min(6, int(max(ctx["hazard_mask"].shape) // 100) or 1))
+                kji = np.argwhere(np.asarray(ctx["hazard_mask"][::stride, ::stride, ::stride]) > 0)
+                if len(kji) > 0:
+                    ijk = (kji[:, ::-1] * stride).astype(np.float64)
+                    aff = ctx["affine"]
+                    haz_pts = self._ai_studio_subsample_points((aff[:3, :3] @ ijk.T).T + aff[:3, 3], 2500)
+            req = AllOnXRequest(
+                arch=arch,
+                protocol=proposal_mode,
+                ridge_centerline_lps_mm=cl,
+                occlusal_normal_lps=tuple(float(v) for v in ctx["o_hat"]),
+                ridge_bone_height_mm=heights,
+                ridge_bone_width_mm=widths,
+                hazard_points_lps_mm=haz_pts,
+                posterior_prosthesis_end_lps_mm=(
+                    tuple(float(v) for v in cl[0]),
+                    tuple(float(v) for v in cl[-1]),
+                ),
+                hazard_radius_mm=1.25 if (arch == "lower" and haz_pts is not None) else 0.0,
+            )
+            return propose_allonx_plans(req)
+
+        fdi = int(site.missing_fdi[0]) if (site is not None and site.missing_fdi) else int(ctx["site_fdi"])
+        center = np.asarray(site.center_lps_mm if site is not None else ctx["center_lps"], dtype=np.float64)
+        t_hat = np.asarray(site.arch_tangent_lps if site is not None else ctx["t_hat"], dtype=np.float64)
+        b_hat = np.asarray(site.buccal_normal_lps if site is not None else ctx["b_hat"], dtype=np.float64)
+        o_hat = np.asarray(site.occlusal_normal_lps if site is not None else ctx["o_hat"], dtype=np.float64)
+        if ctx["bone_mask"] is None:
+            raise ValueError("Ca hiện tại thiếu mặt nạ xương CBCT để đề xuất vị trí implant.")
+        bone_pts = _extract_bone_surface_points_from_mask(
+            ctx["bone_mask"],
+            ctx["affine"],
+            center,
+            roi_radius_mm=20.0,
+            max_points=4000,
+        )
+        if bone_pts is None or len(bone_pts) < 50:
+            raise ValueError("Không đủ điểm xương quanh vùng mất răng để chạy đề xuất AI.")
+        haz_pts = (
+            self._ai_studio_sample_roi_mask_points(
+                ctx["hazard_mask"], ctx["affine"], center, half_extent_mm=20.0, max_points=2500
+            )
+            if ctx["hazard_mask"] is not None
+            else None
+        )
+        if haz_pts is not None and len(haz_pts) == 0:
+            haz_pts = None
+        adj_pts = None
+        if ctx["teeth_mask"] is not None:
+            t_roi = _extract_bone_surface_points_from_mask(
+                ctx["teeth_mask"],
+                ctx["affine"],
+                center,
+                roi_radius_mm=14.0,
+                max_points=2000,
+            )
+            if t_roi is not None and len(t_roi) > 0:
+                far = np.abs((t_roi - center[None, :]) @ t_hat) >= 3.5
+                if int(far.sum()) > 0:
+                    adj_pts = t_roi[far]
+
+        # Hazard mask already encloses the segmented canal/sinus wall; keep canal_radius_mm=0.0
+        # to avoid double-subtracting the radius while preserving the full safety margin.
+        cfg = AIProposerConfig()
+        report = propose_implant_placements(
+            site_center_lps=tuple(float(v) for v in center),
+            arch_tangent_lps=tuple(float(v) for v in t_hat),
+            occlusal_up_lps=tuple(float(v) for v in o_hat),
+            jaw=arch,
+            site_fdi=fdi,
+            implant_sizes=((3.5, 8.0), (4.0, 10.0), (4.5, 11.5)),
+            bone_points_lps=bone_pts,
+            canal_points_lps=haz_pts if arch == "lower" else None,
+            sinus_points_lps=haz_pts if arch == "upper" else None,
+            adjacent_roots_lps=adj_pts,
+            buccal_dir_lps=tuple(float(v) for v in b_hat),
+            config=cfg,
+        )
+        panel = getattr(self, "ai_studio_panel", None)
+        if (
+            panel is not None
+            and not getattr(panel, "is_disposed", True)
+            and len(ctx["curve_pts"]) >= 4
+        ):
+            try:
+                panel.load_cross_section_arch(
+                    control_points_lps=ctx["curve_pts"],
+                    occlusal_up_lps=tuple(float(v) for v in ctx["e_sup"]),
+                    step_mm=1.0,
+                    implant=report.candidates[0].plan if report.candidates else None,
+                )
+            except (ValueError, RuntimeError) as exc:
+                _LOGGER.debug("AI Studio cross-section sync skipped (%s)", type(exc).__name__)
+        return report
+
+    def _apply_ai_studio_proposal(self, proposal: Any) -> None:
+        """Apply ONLY a confirmed draft single-implant preview pose; NEVER mutate ReviewGraph."""
+        from .ai_studio_panel import AIStudioDraftProposal
+        from .implant_edit import EditPose
+
+        if self._ai_studio_preview_locked():
+            raise ValueError(
+                "Đã khóa áp dụng đề xuất AI: cần chế độ Trải nghiệm (demo), chế độ Bác sĩ, "
+                "đã mở ca không bị khóa QC và không phải ca phòng khám."
+            )
+        if (
+            not isinstance(proposal, AIStudioDraftProposal)
+            or proposal.draft_ai is not True
+            or proposal.clinician_approval_required is not True
+            or proposal.approval_implied is not False
+        ):
+            raise ValueError("Đề xuất không đạt điều kiện quản trị draft_ai/clinician_approval_required.")
+        if proposal.proposal_kind != "single_implant" or proposal.status != "SAFE_ESTIMATED":
+            raise ValueError(
+                "Chỉ hỗ trợ áp dụng xem trước cho đề xuất implant đơn lẻ SAFE_ESTIMATED "
+                "(All-on-X giữ ở chế độ bản nháp chỉ đọc)."
+            )
+        plan = getattr(getattr(proposal, "payload", None), "plan", None)
+        if plan is None:
+            raise ValueError("Đề xuất AI thiếu đối tượng ImplantPlan hợp lệ.")
+        pose = EditPose(
+            platform_lps=plan.platform_lps,
+            axis_lps=plan.axis_lps,
+            diameter_mm=float(plan.diameter_mm),
+            length_mm=float(plan.length_mm),
+            catalog_ref=getattr(plan, "catalog_ref", None),
+            graft_type=str(getattr(plan, "graft_type", "none")),
+        )
+        # Strictly update preview draft pose ONLY (never real_seed, real_decision_pose, or ReviewGraph).
+        self.session.draft_implant_pose = pose
+        self._set_status(
+            f"Đã cập nhật vị trí implant xem trước (ESTIMATED / DRAFT_AI — chưa duyệt): {pose.summary_vi()}"
+        )
+        self.request_refresh()
+
     def _before_case_change(self, *, opening_clinic: bool = False) -> None:
+        self._bone_opacity_user_adjusted = False
+        self._case_picker_expanded = False
+        self._ai_studio_bundle_ref = None
+        if self.ai_studio_panel is not None and hasattr(self.ai_studio_panel, "reset_case_state"):
+            self.ai_studio_panel.reset_case_state()
         self._drop_pano()
         self._drop_tooth_seg()
         self._drop_mesh_io()
@@ -1054,11 +2054,7 @@ class ImplantVNShellView:
             return
         if self._tabs is not None and self._tabs.currentIndex != 1:
             return  # chỉ dựng nhật ký khi tab Audit đang mở (giảm giật)
-        lines = [
-            f"{ev.get('t', '')} | {ev.get('artifact', '')} | "
-            f"{ev.get('from')} -> {ev.get('to')} | by={ev.get('by')} | {ev.get('note', '')}"
-            for ev in self.session.gate.graph.log
-        ]
+        lines = [_format_audit_log_entry_vi(ev) for ev in self.session.gate.graph.log]
         text = "\n".join(lines)
         if self._text_cache.get(-1) != text:
             self._text_cache[-1] = text
@@ -1066,12 +2062,101 @@ class ImplantVNShellView:
 
     def _set_status(self, message: str) -> None:
         if self._status_label is not None:
-            text = _sanitize_ui_status_text(str(message))
+            raw = _sanitize_catalog_path_note(str(message))
+            text = _sanitize_ui_status_text(raw)
             if hasattr(self._status_label, "setToolTip"):
                 self._status_label.setToolTip(text)
             self._status_label.setText(text)  # đã khử đường dẫn máy trạm/PHI; đủ chữ ở tooltip
             if self.chairside is not None:
                 self.chairside.show_message(text)
+
+    def _sync_combo_tooltip(self, *_args: Any) -> None:
+        combo = getattr(self, "_demo_case_combo", None)
+        if combo is None or not hasattr(combo, "setToolTip"):
+            return
+        cur_text = getattr(combo, "currentText", "")
+        if callable(cur_text):
+            cur_text = cur_text()
+        combo.setToolTip(str(cur_text or ""))
+
+    def _toggle_case_picker(self, *_args: Any) -> None:
+        self._case_picker_expanded = not self._case_picker_expanded
+        self.refresh()
+
+    def _apply_bone_opacity_3d(self, opacity: float) -> None:
+        scene = getattr(self.session, "demo_scene", None)
+        seg_node = getattr(scene, "segmentation_node", None) if scene is not None else None
+        if seg_node is None:
+            return
+        get_disp = getattr(seg_node, "GetDisplayNode", None)
+        disp = get_disp() if callable(get_disp) else None
+        set_seg_op = getattr(disp, "SetSegmentOpacity3D", None) if disp is not None else None
+        if not callable(set_seg_op):
+            return
+        get_seg = getattr(seg_node, "GetSegmentation", None)
+        seg = get_seg() if callable(get_seg) else None
+        for sid in _BONE_SEGMENT_IDS:
+            if seg is not None and callable(getattr(seg, "GetSegment", None)) and seg.GetSegment(sid) is None:
+                continue
+            try:
+                set_seg_op(sid, float(opacity))
+            except (RuntimeError, TypeError, ValueError, AttributeError) as exc:
+                _LOGGER.debug("ImplantVNShellView._apply_bone_opacity_3d(%s) skipped (%s)", sid, type(exc).__name__)
+
+    def _auto_adjust_bone_opacity_for_step(self, step_idx: int) -> None:
+        if self._bone_opacity_user_adjusted or self.session.demo_bundle is None:
+            return
+        if self.session.layers.mode != "clinician":
+            return
+        target = _AUTO_TRANSLUCENT_BONE_OPACITY if step_idx in _AUTO_TRANSLUCENT_BONE_STEPS else _DEFAULT_BONE_OPACITY
+        try:
+            self.session.layers.set_layer_opacity("bone", target)
+        except (ValueError, RuntimeError) as exc:
+            _LOGGER.debug("ImplantVNShellView._auto_adjust_bone_opacity_for_step skipped (%s)", type(exc).__name__)
+            return
+        slider = self._layer_sliders.get("bone")
+        if slider is not None:
+            slider.blockSignals(True)
+            slider.setValue(int(round(target * 100)))
+            slider.blockSignals(False)
+        self._apply_bone_opacity_3d(target)
+
+    def _refresh_case_qc_dashboard(self) -> Any:
+        from .case_qc_dashboard import build_case_qc_dashboard_state, collect_live_case_qc_inputs
+
+        try:
+            inputs = collect_live_case_qc_inputs(self)
+            state = build_case_qc_dashboard_state(self.session, **inputs)
+            self.case_qc_state = state
+            if self.case_qc_dashboard is not None:
+                self.case_qc_dashboard.apply_state(state)
+            return state
+        except Exception as exc:  # noqa: BLE001 - read-only QC refresh must never break shell
+            _LOGGER.debug("ImplantVNShellView._refresh_case_qc_dashboard skipped (%s)", type(exc).__name__)
+            return None
+
+    def go_step(self, step_idx: int) -> bool:
+        """Navigate to *step_idx* (1..9) strictly gated by ``session.step_available``."""
+        if self._loading or self._closing or self.session.layers.mode != "clinician":
+            return False
+        if type(step_idx) is not int or not (1 <= step_idx <= len(STEPS)):
+            return False
+        if not self.session.step_available(step_idx):
+            self._set_status(self.session.locked_message(step_idx))
+            return False
+        if self.chairside is not None and not self.chairside.advanced.checked:
+            self.chairside.open_tool(step_idx)
+            ok = self.session.current_step == step_idx
+            if ok and callable(getattr(self.chairside, "reset_scroll", None)):
+                self.chairside.reset_scroll()
+            return ok
+        if self._tabs is not None and hasattr(self._tabs, "setCurrentIndex"):
+            self._tabs.setCurrentIndex(0)
+        self._on_select_step(step_idx)
+        ok = self.session.current_step == step_idx
+        if ok and self.chairside is not None and callable(getattr(self.chairside, "reset_scroll", None)):
+            self.chairside.reset_scroll()
+        return ok
 
     def select_demo_case(self, key: str) -> None:
         """Đặt ô chọn ca theo mã ca (``r46``/``r16``) mà không kích hoạt nạp."""
@@ -1093,16 +2178,23 @@ class ImplantVNShellView:
         return bundle.disclaimer_vi if bundle is not None else DEMO_DISCLAIMER_VI
 
     def _pick_clinic_case(self) -> Optional[tuple]:
+        from ..logic import clinic_case_import
+
         folder = qt.QFileDialog.getExistingDirectory(self.root_widget, "Thư mục chứa một series DICOM CBCT")
         if not folder:
             return None
-        ios = qt.QFileDialog.getOpenFileName(self.root_widget, "Lưới IOS cùng ca (mm)", "",
-                                            "IOS (*.stl *.ply *.STL *.PLY)")
+        suffixes = tuple(getattr(clinic_case_import, "CLINIC_IOS_SUFFIXES", (".stl", ".ply")))
+        patterns = " ".join(f"*{s.lower()} *{s.upper()}" for s in suffixes)
+        ios = qt.QFileDialog.getOpenFileName(
+            self.root_widget, "Lưới IOS cùng ca (mm)", "", f"IOS ({patterns})"
+        )
         if not ios:
             return None
         return self._pick_clinic_site(folder, ios)
 
     def _pick_clinic_site(self, folder: str, ios: str) -> Optional[tuple]:
+        from ..logic import clinic_case_import
+
         dialog = qt.QDialog(self.root_widget)
         dialog.setObjectName("ivnClinicSite")
         dialog.setWindowTitle("Xác định hàm của IOS")
@@ -1115,6 +2207,25 @@ class ImplantVNShellView:
         jaw.addItem("Hàm trên", "upper")
         form.addRow("Hàm của IOS", jaw)
         form.addRow("FDI (tùy chọn, chưa xác nhận)", fdi)
+        seg_state: Dict[str, Optional[str]] = {"dir": None}
+        if callable(getattr(clinic_case_import, "attach_precomputed_segmentation", None)):
+            seg_row = qt.QHBoxLayout()
+            seg_label = qt.QLabel("Chưa chọn (chạy phân đoạn sau)")
+            seg_label.setWordWrap(True)
+            seg_btn = qt.QPushButton("Chọn thư mục phân đoạn IVN…")
+
+            def _choose_seg(*_args: Any) -> None:
+                picked = qt.QFileDialog.getExistingDirectory(
+                    dialog, "Thư mục chứa seg.npz và seg_meta.json cùng ca"
+                )
+                if picked:
+                    seg_state["dir"] = picked
+                    seg_label.setText("Đã chọn thư mục phân đoạn IVN (sẽ kiểm khớp SHA-256).")
+
+            seg_btn.clicked.connect(_choose_seg)
+            seg_row.addWidget(seg_btn)
+            seg_row.addWidget(seg_label, 1)
+            form.addRow("Phân đoạn sẵn (tùy chọn)", seg_row)
         form.addRow(qt.QLabel("Chỉ lưu tại máy. Kiểm tra đúng ca và chiều trái/phải."))
         buttons = qt.QDialogButtonBox()
         buttons.setStandardButtons(qt.QDialogButtonBox.Ok | qt.QDialogButtonBox.Cancel)
@@ -1139,12 +2250,15 @@ class ImplantVNShellView:
         try:
             if not dialog.exec_():
                 return None
+            if seg_state["dir"]:
+                return folder, ios, jaw.currentData, fdi.currentData, seg_state["dir"]
             return folder, ios, jaw.currentData, fdi.currentData
         finally:
             dialog.deleteLater()
 
     def open_clinic_case(self) -> None:
         """Keep the current case intact if selection is cancelled or either input fails QC."""
+        from ..logic import clinic_case_import
         from ..logic.clinic_case_import import ClinicImportError, import_clinic_case
 
         if self._loading or self._closing or self.session.layers.mode != "clinician":
@@ -1153,7 +2267,12 @@ class ImplantVNShellView:
             choice = (self.clinic_case_provider or self._pick_clinic_case)()
             if not choice or self._closing or self.session.layers.mode != "clinician":
                 return
-            bundle = import_clinic_case(*choice)
+            seg_dir = choice[4] if len(choice) >= 5 else None
+            bundle = import_clinic_case(*choice[:4])
+            if seg_dir:
+                attach_fn = getattr(clinic_case_import, "attach_precomputed_segmentation", None)
+                if callable(attach_fn):
+                    bundle = attach_fn(bundle, seg_dir)
         except ClinicImportError as exc:
             self._set_status(f"Không mở được ca mới. {exc}")
             return
@@ -1171,7 +2290,11 @@ class ImplantVNShellView:
         validate_clinic_identity(bundle)
         self._loading = True
         scene = None
+        loaded = False
+        self._set_busy_indicator(True, "Đang nạp ca phòng khám…")
         try:
+            if self._closing:
+                return
             self._before_case_change(opening_clinic=True)
             scene = self._scene_loader(bundle) if self._scene_loader else None
             self.session.load_real_bundle(bundle, scene)
@@ -1179,7 +2302,7 @@ class ImplantVNShellView:
             self._bind_session_case()
             if scene is not None and self._scene_sync is not None:
                 self._scene_sync(scene)
-                fit_views(scene.volume_node, scene.mesh_nodes)
+            loaded = True
             self._set_status(f"Đã nạp ca phòng khám. {bundle.disclaimer_vi}")
         except Exception:
             # stageBundleScene may already have removed the previous volume.
@@ -1192,9 +2315,85 @@ class ImplantVNShellView:
             self._set_status("Không dựng được cảnh CBCT và IOS. Cần mở lại ca.")
         finally:
             self._loading = False
+            self._set_busy_indicator(False)
         self.refresh()
+        if loaded and scene is not None and getattr(scene, "volume_node", None) is not None and self._scene_sync is not None:
+            self._flush_ui_events()
+            if not self._closing:
+                fit_views(scene.volume_node, _visible_fit_meshes(scene))
+        if loaded and self.chairside is not None:
+            if callable(getattr(self.chairside, "reset_scroll", None)):
+                self.chairside.reset_scroll()
         if self.chairside is not None and self.session.demo_bundle is bundle:
             self.chairside.prepare_masks()
+
+    def _set_busy_indicator(self, active: bool, message: Optional[str] = None) -> None:
+        if active and getattr(self, "_closing", False):
+            return
+        bar = getattr(self, "_busy_progress", None)
+        if bar is not None and callable(getattr(bar, "setVisible", None)):
+            try:
+                bar.setVisible(bool(active))
+            except (RuntimeError, ValueError) as exc:
+                _LOGGER.debug("ImplantVNShellView._set_busy_indicator: setVisible skipped (%s)", type(exc).__name__)
+        if active and message:
+            self._set_status(message)
+        app = getattr(qt, "QApplication", None) if qt is not None else None
+        qt_ns = getattr(qt, "Qt", None) if qt is not None else None
+        if active:
+            wait_cursor = getattr(qt_ns, "WaitCursor", None)
+            set_cursor = getattr(app, "setOverrideCursor", None)
+            if not getattr(self, "_busy_cursor_active", False) and wait_cursor is not None and callable(set_cursor):
+                cursor_arg = wait_cursor
+                qcursor_cls = getattr(qt, "QCursor", None)
+                if callable(qcursor_cls):
+                    try:
+                        cursor_arg = qcursor_cls(wait_cursor)
+                    except (RuntimeError, TypeError, ValueError):
+                        cursor_arg = wait_cursor
+                try:
+                    set_cursor(cursor_arg)
+                    self._busy_cursor_active = True
+                except (RuntimeError, TypeError, ValueError, AttributeError) as exc:
+                    _LOGGER.debug("ImplantVNShellView._set_busy_indicator: setOverrideCursor skipped (%s)", type(exc).__name__)
+            self._flush_ui_events()
+        else:
+            restore_cursor = getattr(app, "restoreOverrideCursor", None)
+            if getattr(self, "_busy_cursor_active", False) and callable(restore_cursor):
+                try:
+                    restore_cursor()
+                except (RuntimeError, TypeError, ValueError, AttributeError) as exc:
+                    _LOGGER.debug("ImplantVNShellView._set_busy_indicator: restoreOverrideCursor skipped (%s)", type(exc).__name__)
+                self._busy_cursor_active = False
+
+    def _flush_ui_events(self) -> None:
+        status_label = getattr(self, "_status_label", None)
+        if status_label is not None and callable(getattr(status_label, "repaint", None)):
+            status_label.repaint()
+        chair = getattr(self, "chairside", None)
+        aux_targets = (
+            getattr(self, "_busy_progress", None),
+            getattr(chair, "message", None) if chair is not None else None,
+            getattr(chair, "inline_status", None) if chair is not None else None,
+        )
+        for widget in aux_targets:
+            if widget is not None and callable(getattr(widget, "repaint", None)):
+                try:
+                    widget.repaint()
+                except (RuntimeError, ValueError) as exc:
+                    _LOGGER.debug("ImplantVNShellView._flush_ui_events: repaint skipped (%s)", type(exc).__name__)
+        app = getattr(qt, "QApplication", None) if qt is not None else None
+        proc = getattr(app, "processEvents", None) if app is not None else None
+        if callable(proc):
+            event_loop = getattr(qt, "QEventLoop", None) if qt is not None else None
+            flags = getattr(event_loop, "ExcludeUserInputEvents", None) if event_loop is not None else None
+            if flags is not None:
+                try:
+                    proc(flags)
+                    return
+                except (TypeError, ValueError) as exc:
+                    _LOGGER.debug("ImplantVNShellView._flush_ui_events: processEvents(flags) skipped (%s)", type(exc).__name__)
+            proc()
 
     def _on_load_demo(self) -> None:
         if self._loading or self._closing or self.session.layers.mode != "clinician":
@@ -1204,11 +2403,15 @@ class ImplantVNShellView:
             return
         key = self._demo_case_combo.currentData
         self._loading = True
-        self._set_status(f"Đang nạp ca {str(key).upper()} (~10-20 giây)...")
         loaded = False
+        scene = None
         try:
+            self._set_busy_indicator(True, f"Đang nạp ca {str(key).upper()}… (~10–20 giây)")
+            if self._closing:
+                return
             self._before_case_change()
             self.demo_loader(key)
+            scene = getattr(self.session, "demo_scene", None)
             self.decision_panel.clear()  # ca mới: bỏ bảng quyết định của ca cũ
             self._bind_session_case()  # A11-09: lịch sử Hoàn tác mới cho ca vừa nạp
             loaded = True
@@ -1225,8 +2428,20 @@ class ImplantVNShellView:
             self._set_status(f"BLOCKED: không nạp được ca demo: {exc}")
         finally:
             self._loading = False
+            self._set_busy_indicator(False)
         self.refresh()
+        if loaded and scene is not None and getattr(scene, "volume_node", None) is not None:
+            from ..logic.view_fit import fit_views
+
+            try:
+                self._flush_ui_events()
+                if not self._closing:
+                    fit_views(scene.volume_node, _visible_fit_meshes(scene))
+            except ImportError as exc:
+                _LOGGER.debug("ImplantVNShellView._on_load_demo: fit_views skipped (%s)", type(exc).__name__)
         if loaded and self.chairside is not None:
+            if callable(getattr(self.chairside, "reset_scroll", None)):
+                self.chairside.reset_scroll()
             self.chairside.prepare_masks()
 
     def _export_blocked_text(self, exc: Exception) -> str:
@@ -1267,14 +2482,22 @@ class ImplantVNShellView:
         return True
 
     def _on_export_pdf(self) -> Optional[Path]:
+        if getattr(self, "_loading", False) or getattr(self, "_closing", False):
+            return None
         if (
             self.session.layers.mode != "clinician"
             or getattr(self.session.gate, "is_intake_blocked", None) is not False
         ):
             self._set_status("BLOCKED: Cần chế độ bác sĩ và hồ sơ không bị khóa QC để xuất PDF.")
             return None
+        is_draft_pdf = bool(self.session.demo_mode and self.session.is_real_case() and not self.session.is_clinic_case())
+        busy_msg = "Đang xử lý xuất PDF nháp…" if is_draft_pdf else "Đang xử lý xuất báo cáo PDF…"
+        self._loading = True
         try:
-            if self.session.demo_mode and self.session.is_real_case() and not self.session.is_clinic_case():
+            self._set_busy_indicator(True, busy_msg)
+            if getattr(self, "_closing", False):
+                return None
+            if is_draft_pdf:
                 out = self.session.export_draft_report(self.pdf_output_dir)
                 self._set_status(f"Đã xuất PDF Nháp (Trải nghiệm): {Path(out).name}")
                 return out
@@ -1296,6 +2519,9 @@ class ImplantVNShellView:
         except Exception as exc:  # noqa: BLE001
             self._set_status(self._export_blocked_text(exc))
             return None
+        finally:
+            self._loading = False
+            self._set_busy_indicator(False)
 
     def _on_export_xnav(self) -> None:
         if (
@@ -1343,6 +2569,7 @@ class ImplantVNShellView:
             return
         try:
             self.session.select_step(step_idx)
+            self._auto_adjust_bone_opacity_for_step(step_idx)
             if not chairside and self.chairside is not None:
                 self.chairside.technical_step(step_idx)
             if step_idx == 8:
@@ -1356,7 +2583,10 @@ class ImplantVNShellView:
                 self._set_status(ACTOR_REQUIRED_MESSAGE_VI)
             else:
                 note = self.session.missing_note(step_idx) if self.session.demo_mode else None
-                self._set_status(f"Đang mở Bước {step_idx}." + (f" (xem tự do) {note}" if note else ""))
+                self._set_status(
+                    f"Đang mở Bước {step_idx}."
+                    + (" (xem tự do, còn thiếu dữ liệu; xem chi tiết bên dưới)" if note else "")
+                )
         except Exception as exc:  # noqa: BLE001
             self._set_status(f"BLOCKED: {exc}")
         self.refresh()
@@ -1473,12 +2703,21 @@ class ImplantVNShellView:
 
     def _on_layer_opacity(self, layer_id: str, value: int) -> None:
         try:
-            self.session.layers.set_layer_opacity(layer_id, float(value) / 100.0)
+            opacity = float(value) / 100.0
+            self.session.layers.set_layer_opacity(layer_id, opacity)
+            if layer_id == "bone":
+                self._bone_opacity_user_adjusted = True
+                self._apply_bone_opacity_3d(opacity)
         except Exception as exc:  # noqa: BLE001
             self._set_status(f"BLOCKED: {exc}")
 
     def scene_closing(self) -> None:
         self._closing = True
+        self._bone_opacity_user_adjusted = False
+        self._case_picker_expanded = False
+        self._ai_studio_bundle_ref = None
+        if self.ai_studio_panel is not None and hasattr(self.ai_studio_panel, "reset_case_state"):
+            self.ai_studio_panel.reset_case_state()
         self._drop_pano()
         self._drop_tooth_seg()
         self._drop_mesh_io()
@@ -1514,7 +2753,7 @@ class ImplantVNShellView:
                 self.chairside.dispose()
             else:
                 self.chairside.cancel()
-        for name in ("guide_window_panel", "guide_export_panel", "prosthetic_panel", "sinus_panel",
+        for name in ("case_qc_dashboard", "ai_studio_panel", "guide_window_panel", "guide_export_panel", "prosthetic_panel", "sinus_panel",
                      "reslice_measure_panel", "canal_panel", "implant_edit_panel"):
             panel = getattr(self, name, None)
             if panel is not None and hasattr(panel, "dispose"):
@@ -1592,12 +2831,12 @@ class ImplantVNShellView:
                 btn.setText(_mn(f"{icon} {status.index}. {status.title_vi}"))
                 btn.setToolTip(f"[{status.state_label_vi}] {status.provenance_badge}")
             else:
-                lock_prefix = "🔓" if self.session.step_available(status.index) else "🔒"
-                btn.setText(_mn(
-                    f"{lock_prefix} {status.index}. {status.title_vi} "
-                    f"[{status.state_label_vi}] {status.provenance_badge}"
-                ))
-                btn.setToolTip("")
+                btn_text, btn_tip = _format_audit_step_button_text(
+                    status,
+                    bool(self.session.step_available(status.index)),
+                )
+                btn.setText(btn_text)
+                btn.setToolTip(btn_tip)
             btn.setEnabled(not is_patient)  # bước khóa vẫn bấm được để hiện lý do; select_step vẫn từ chối
             self._set_step_button_checked(status.index, status.index == self.session.current_step)
             lab = self._missing_labels.get(status.index)
@@ -1605,10 +2844,10 @@ class ImplantVNShellView:
                 note = self.session.missing_note(status.index) if demo else None
                 lab.setVisible(bool(note))
                 if note:
-                    lab.setText("Thiếu để dùng đầy đủ: " + note)
+                    formatted = _format_clinician_missing_note(status.index, note)
+                    lab.setText(formatted)
                     lab.setAlignment(qt.Qt.AlignTop | qt.Qt.AlignLeft)
-                    lab.setMaximumHeight(4 * LINE_PX + 8)
-                    lab.setToolTip(note)
+                    lab.setToolTip(formatted)
 
         if self._next_step_label is not None:
             self._next_step_label.setText(self.session.next_step_hint())
@@ -1677,11 +2916,11 @@ class ImplantVNShellView:
             margin = self.session.layers.safety_margin_mm
             if margin is None:
                 self._margin_status_label.setText(
-                    "Vùng an toàn (safety_margin): THAM_SO_MO — ẩn cho tới khi nạp config được duyệt."
+                    "Vùng an toàn: Chưa cấu hình — ẩn cho tới khi bác sĩ duyệt bộ ngưỡng lâm sàng."
                 )
             else:
                 self._margin_status_label.setText(
-                    f"Vùng an toàn (safety_margin): {margin:.2f} mm ({self.session.layers.safety_margin_status})"
+                    f"Vùng an toàn: {margin:.2f} mm ({self.session.layers.safety_margin_status})"
                 )
 
         effective = self.session.effective_layers()
@@ -1697,8 +2936,33 @@ class ImplantVNShellView:
                 slider.setEnabled(not is_patient)
 
         self._refresh_audit_text()
+        self._refresh_case_qc_dashboard()
+        if self.ai_studio_panel is not None and not getattr(self.ai_studio_panel, "is_disposed", True):
+            cur_bundle = self.session.demo_bundle
+            if cur_bundle is not self._ai_studio_bundle_ref:
+                self._ai_studio_bundle_ref = cur_bundle
+                if hasattr(self.ai_studio_panel, "reset_case_state"):
+                    self.ai_studio_panel.reset_case_state()
+            self.ai_studio_panel.set_mode(
+                preview_only=self._ai_studio_preview_locked(),
+                patient_consultation=is_patient,
+            )
         if self.chairside is not None:
             self.chairside.refresh()
+        # Auto-collapse case picker in Full 9-step mode once a case is loaded (1-click expandable).
+        has_case = self.session.demo_bundle is not None
+        in_advanced = self.chairside is None or bool(self.chairside.advanced.checked)
+        if self._case_picker_toggle_btn is not None:
+            self._case_picker_toggle_btn.setVisible(has_case and in_advanced)
+            self._case_picker_toggle_btn.setText(
+                "Thu gọn chọn ca ▲" if self._case_picker_expanded else "Chọn / Đổi ca… ▼"
+            )
+        show_picker = (not in_advanced) or (not has_case) or self._case_picker_expanded
+        if self._case_picker is not None:
+            self._case_picker.setVisible(show_picker)
+        if self._quick_row_widget is not None:
+            self._quick_row_widget.setVisible((not has_case) or self._case_picker_expanded)
+        self._auto_adjust_bone_opacity_for_step(self.session.current_step)
         for listener in list(self._refresh_listeners):
             try:
                 listener()

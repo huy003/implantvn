@@ -29,8 +29,9 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 from dataclasses import dataclass
-from typing import Any, Optional, Tuple
+from typing import Any, Dict, Optional, Set, Tuple
 
 import numpy as np
 from scipy.spatial import cKDTree
@@ -52,6 +53,7 @@ __all__ = [
     "validate_closed_mesh",
     "unsigned_distance_to_mesh",
     "min_unsigned_distance_to_mesh",
+    "active_distance_backend",
     "closest_point_on_triangles",
     "MAX_VOXELS_DEFAULT",
     "MAX_PAIR_EVALS_DEFAULT",
@@ -80,6 +82,87 @@ _LOG = logging.getLogger("ivn.mesh_offset")
 SDF_BACKENDS = ("numpy", "vtk_band", "vtk_full")
 ISO_METHODS = ("flying_edges", "marching_tets")
 _WARNED_NO_VTK = False
+_NATIVE_BVH_MIN_FACES = 64
+_NATIVE_BVH_MIN_QUERIES = 64
+_NATIVE_DISABLE_VALUES = ("0", "false", "off")
+_BVH_PROBE_CACHE: Dict[Tuple[Optional[str], Optional[str]], Tuple[bool, Optional[str]]] = {}
+_LOGGED_DIST_BACKENDS: Set[str] = set()
+_WARNED_BVH_DEFAULT_ERRORS: Set[Tuple[Optional[str], Optional[str]]] = set()
+
+
+def _native_cpp_disabled() -> bool:
+    return os.environ.get("IVN_USE_NATIVE_CPP", "").strip().lower() in _NATIVE_DISABLE_VALUES
+
+
+def _probe_bvh_backend() -> Tuple[bool, Optional[str]]:
+    """Return ``(available, explicit_lib_path)`` for the optional C++17 BVH kernel.
+
+    - ``IVN_USE_NATIVE_CPP`` in ``{"0", "false", "off"}`` disables native unconditionally.
+    - Non-empty ``IVN_BVH_LIB`` is an explicit override: missing, symlink, or corrupt
+      targets fail closed (never cached and never fall back to Python, so cwd changes
+      or in-place file replacement/removal are caught immediately).
+    - When ``IVN_BVH_LIB`` is unset/empty, missing default binaries fall back cleanly
+      to pure Python; corrupt/symlink default binaries warn once and fall back.
+    """
+    if _native_cpp_disabled():
+        return False, None
+    raw_use = os.environ.get("IVN_USE_NATIVE_CPP")
+    env_path = os.environ.get("IVN_BVH_LIB")
+    if env_path:
+        from ivn import _bvh_native
+
+        _bvh_native.load_bvh_library(lib_path=env_path)
+        return True, env_path
+    cache_key = (raw_use, env_path)
+    cached = _BVH_PROBE_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    from ivn import _bvh_native
+
+    try:
+        _bvh_native.load_bvh_library()
+    except (_bvh_native.BVHUnavailableError, OSError) as exc:
+        if "not found (searched:" not in str(exc) and cache_key not in _WARNED_BVH_DEFAULT_ERRORS:
+            _WARNED_BVH_DEFAULT_ERRORS.add(cache_key)
+            _LOG.warning("native ivn_bvh load failed at default path (%s); falling back to python_kdtree", exc)
+        result = (False, None)
+    else:
+        result = (True, None)
+    _BVH_PROBE_CACHE[cache_key] = result
+    return result
+
+
+def active_distance_backend() -> str:
+    """Return the active unsigned point-to-mesh distance backend (``'cpp_bvh'`` or ``'python_kdtree'``)."""
+    avail, _ = _probe_bvh_backend()
+    return "cpp_bvh" if avail else "python_kdtree"
+
+
+def _log_distance_backend(backend: str) -> None:
+    if backend not in _LOGGED_DIST_BACKENDS:
+        _LOGGED_DIST_BACKENDS.add(backend)
+        _LOG.debug("unsigned distance backend: %s", backend)
+
+
+def _safe_bvh_max_dist(v: np.ndarray, pts: np.ndarray) -> Optional[float]:
+    """Strictly positive finite upper bound > max_{p in pts, q in v} ||p - q||, or None on overflow."""
+    if pts.shape[0] == 0:
+        return 1.0
+    with np.errstate(over="ignore", invalid="ignore"):
+        lo = np.minimum(v.min(axis=0), pts.min(axis=0))
+        hi = np.maximum(v.max(axis=0), pts.max(axis=0))
+        span = hi - lo
+        if not np.all(np.isfinite(span)):
+            return None
+        mx = float(span.max())
+    if not math.isfinite(mx):
+        return None
+    if mx == 0.0:
+        return 1.0
+    bound = 2.0 * mx
+    if not math.isfinite(bound) or bound <= 0.0:
+        return None
+    return bound
 
 
 class MeshOffsetError(MeshError):
@@ -317,11 +400,15 @@ def _bisect_big_triangles(a: np.ndarray, b: np.ndarray, c: np.ndarray, factor: f
         r = np.arange(len(ta))
         p_, q_, o_ = pts[r, k], pts[r, (k + 1) % 3], pts[r, (k + 2) % 3]
         m = 0.5 * (p_ + q_)
-        a = np.concatenate([a[~big], p_, m])
-        b = np.concatenate([b[~big], m, q_])
-        c = np.concatenate([c[~big], o_, o_])
-        cent = (a + b + c) / 3.0
-        rad = np.max(np.stack([np.linalg.norm(x - cent, axis=1) for x in (a, b, c)]), axis=0)
+        na = np.concatenate([p_, m])
+        nb = np.concatenate([m, q_])
+        nc = np.concatenate([o_, o_])
+        ncent = (na + nb + nc) / 3.0
+        nrad = np.max(np.stack([np.linalg.norm(x - ncent, axis=1) for x in (na, nb, nc)]), axis=0)
+        a = np.concatenate([a[~big], na])
+        b = np.concatenate([b[~big], nb])
+        c = np.concatenate([c[~big], nc])
+        rad = np.concatenate([rad[~big], nrad])
     return a, b, c
 
 
@@ -335,6 +422,175 @@ def _distance_inputs(V, F, points, knn):
     if pts.dtype.kind not in "fiu" or pts.ndim != 2 or pts.shape[1] != 3 or not np.all(np.isfinite(pts)):
         raise MeshOffsetError("points: cần (K,3) hữu hạn")
     return v, f, np.asarray(pts, dtype=np.float64)
+
+
+def _unsigned_distance_prepared(
+    pts: np.ndarray,
+    a: np.ndarray,
+    b: np.ndarray,
+    c: np.ndarray,
+    cent: np.ndarray,
+    rad: np.ndarray,
+    tree: cKDTree,
+    knn: int,
+) -> np.ndarray:
+    """Exact NumPy float64 unsigned distance reusing a prebuilt bisected-triangle ``cKDTree``."""
+    nt = a.shape[0]
+    k = min(int(knn), nt)
+    out = np.empty(pts.shape[0], dtype=np.float64)
+    rmax = float(rad.max())
+    step = 20000
+    for s0 in range(0, pts.shape[0], step):
+        p = pts[s0:s0 + step]
+        _, nn = tree.query(p, k=k)
+        nn = np.asarray(nn).reshape(p.shape[0], k)
+        best = np.full(p.shape[0], np.inf)
+        for j in range(k):
+            t = nn[:, j]
+            best = np.minimum(best, _point_tri_dist2(p, a[t], b[t], c[t]))
+        ub = np.sqrt(best)
+        cand = tree.query_ball_point(p, r=ub + rmax, return_sorted=False)
+        lens = np.fromiter((len(x) for x in cand), dtype=np.int64, count=len(cand))
+        qi = np.repeat(np.arange(p.shape[0]), lens)
+        ti = np.concatenate([np.asarray(x, dtype=np.int64) for x in cand]) if lens.sum() else np.empty(0, np.int64)
+        keep = np.linalg.norm(p[qi] - cent[ti], axis=1) - rad[ti] <= ub[qi] + 1e-12
+        qi, ti = qi[keep], ti[keep]
+        d2 = _point_tri_dist2(p[qi], a[ti], b[ti], c[ti])
+        res = best.copy()
+        np.minimum.at(res, qi, d2)
+        out[s0:s0 + step] = np.sqrt(res)
+    return out
+
+
+def _exact_min_with_bound(
+    pts: np.ndarray,
+    a: np.ndarray,
+    b: np.ndarray,
+    c: np.ndarray,
+    cent: np.ndarray,
+    rad: np.ndarray,
+    tree: cKDTree,
+    rmax: float,
+    ub_init: float,
+) -> float:
+    """Exact minimum point-triangle distance over ``pts``, tightening the ball radius from ``ub_init``."""
+    if pts.shape[0] == 0:
+        return ub_init
+    best_sq = ub_init * ub_init
+    step = 20000
+    for s0 in range(0, pts.shape[0], step):
+        p = pts[s0:s0 + step]
+        cur_ub = math.sqrt(best_sq)
+        eps = max(1e-12, 1e-12 * cur_ub)
+        cand = tree.query_ball_point(p, r=cur_ub + rmax + eps, return_sorted=False)
+        lens = np.fromiter((len(x) for x in cand), dtype=np.int64, count=len(cand))
+        if lens.sum() == 0:
+            continue
+        qi = np.repeat(np.arange(p.shape[0]), lens)
+        ti = np.concatenate([np.asarray(x, dtype=np.int64) for x in cand])
+        keep = np.linalg.norm(p[qi] - cent[ti], axis=1) - rad[ti] <= cur_ub + eps
+        qi, ti = qi[keep], ti[keep]
+        if qi.size == 0:
+            continue
+        d2 = _point_tri_dist2(p[qi], a[ti], b[ti], c[ti])
+        d2_min = float(d2.min())
+        if d2_min < best_sq:
+            best_sq = d2_min
+    return math.sqrt(best_sq)
+
+
+def _min_unsigned_distance_pair(
+    V: Any,
+    F: Any,
+    points_a: Any,
+    points_b: Any = None,
+    *,
+    knn: int = 8,
+    bisect_factor: float = 2.0,
+) -> Tuple[float, float]:
+    """Compute exact float64 ``(min_dist(points_a), min(min_dist(points_a), min_dist(points_b)))``.
+
+    Builds ``_bisect_big_triangles`` (default ``factor=2.0`` for tight ``R_max``) and ``cKDTree``
+    ONCE for both point groups, then evaluates exact float64 ``_point_tri_dist2`` on the original
+    coordinates with no VTK-IPD dependency (independent verification engine per Opus R3a) and no
+    ``mu`` re-centering. Uses a shrinking exact triangle-inequality bound so no triangle closer
+    than the running minimum can ever be pruned.
+    """
+    if isinstance(bisect_factor, (bool, np.bool_)) or not isinstance(
+        bisect_factor, (int, float, np.integer, np.floating)
+    ):
+        raise MeshOffsetError("bisect_factor: cần số thực hữu hạn > 0")
+    try:
+        bf = float(bisect_factor)
+    except OverflowError as exc:
+        raise MeshOffsetError("bisect_factor: vượt phạm vi float64") from exc
+    if not math.isfinite(bf) or bf <= 0.0:
+        raise MeshOffsetError("bisect_factor: cần số thực hữu hạn > 0")
+    v, f, pts_a = _distance_inputs(V, F, points_a, knn)
+    if points_b is None:
+        pts_b = np.empty((0, 3), dtype=np.float64)
+    else:
+        pb_arr = np.asarray(points_b)
+        if pb_arr.dtype.kind not in "fiu" or pb_arr.ndim != 2 or pb_arr.shape[1] != 3 or not np.all(np.isfinite(pb_arr)):
+            raise MeshOffsetError("points_b: cần (K,3) hữu hạn")
+        pts_b = np.asarray(pb_arr, dtype=np.float64)
+    na = int(pts_a.shape[0])
+    nb = int(pts_b.shape[0])
+    bvh_avail, bvh_lib_path = _probe_bvh_backend()
+    if na == 0 and nb == 0:
+        return float("inf"), float("inf")
+    pts_all = pts_a if nb == 0 else (pts_b if na == 0 else np.concatenate([pts_a, pts_b], axis=0))
+    n_tot = pts_all.shape[0]
+    if bvh_avail and f.shape[0] >= _NATIVE_BVH_MIN_FACES and n_tot >= _NATIVE_BVH_MIN_QUERIES:
+        max_dist = _safe_bvh_max_dist(v, pts_all)
+        if max_dist is not None:
+            from ivn import _bvh_native
+
+            _log_distance_backend("cpp_bvh")
+            dists = _bvh_native.batch_unsigned_distance(
+                v, f, pts_all, max_dist=max_dist, n_threads=0, lib_path=bvh_lib_path
+            )
+            if not np.all(np.isfinite(dists)):
+                raise MeshOffsetError("khoảng cách điểm-tam giác không hữu hạn")
+            min_a = float(dists[:na].min()) if na else float("inf")
+            min_all = min(min_a, float(dists[na:].min())) if nb else min_a
+            return min_a, min_all
+    _log_distance_backend("python_kdtree")
+
+    a, b, c = _bisect_big_triangles(v[f[:, 0]], v[f[:, 1]], v[f[:, 2]], factor=bf)
+    cent = (a + b + c) / 3.0
+    rad = np.max(np.stack([np.linalg.norm(x - cent, axis=1) for x in (a, b, c)]), axis=0)
+    tree = cKDTree(cent)
+    k = min(int(knn), a.shape[0])
+    rmax = float(rad.max())
+    ub = np.empty(n_tot)
+    d1 = np.empty(n_tot)
+    step = 50000
+    for s0 in range(0, n_tot, step):
+        p = pts_all[s0:s0 + step]
+        dd, nn = tree.query(p, k=k)
+        nn = np.asarray(nn).reshape(p.shape[0], k)
+        d1[s0:s0 + step] = np.asarray(dd).reshape(p.shape[0], k)[:, 0]
+        best = np.full(p.shape[0], np.inf)
+        for j in range(k):
+            t = nn[:, j]
+            best = np.minimum(best, _point_tri_dist2(p, a[t], b[t], c[t]))
+        ub[s0:s0 + step] = np.sqrt(best)
+
+    ub_min_a = float(ub[:na].min()) if na else float("inf")
+    ub_min_b = float(ub[na:].min()) if nb else float("inf")
+    if na:
+        cand_a = np.flatnonzero(d1[:na] - rmax <= ub_min_a + max(1e-12, 1e-12 * ub_min_a))
+        min_a = _exact_min_with_bound(pts_all[cand_a], a, b, c, cent, rad, tree, rmax, ub_min_a)
+    else:
+        min_a = float("inf")
+    ub_min_all = min(min_a, ub_min_b)
+    if nb:
+        cand_b = np.flatnonzero(d1[na:] - rmax <= ub_min_all + max(1e-12, 1e-12 * ub_min_all)) + na
+        min_all = _exact_min_with_bound(pts_all[cand_b], a, b, c, cent, rad, tree, rmax, ub_min_all)
+    else:
+        min_all = min_a
+    return min_a, min_all
 
 
 def min_unsigned_distance_to_mesh(V: Any, F: Any, points: Any, *, knn: int = 8) -> float:
@@ -375,38 +631,32 @@ def unsigned_distance_to_mesh(V: Any, F: Any, points: Any, *, knn: int = 8) -> n
     KD-tree trên tâm tam giác + bán kính an toàn R_t = max|tâm - đỉnh|: dist(p, tam giác t) >=
     |p - tâm_t| - R_t, nên chỉ cần xét tam giác có |p - tâm_t| <= U + R_t với U là cận trên
     (khoảng cách chính xác tới ``knn`` tam giác có tâm gần nhất). Kết quả chính xác, không xấp xỉ.
+    Khi thư viện C++17 tùy chọn ``ivn_bvh`` sẵn có (và ``IVN_USE_NATIVE_CPP`` không bị tắt),
+    truy vấn đủ lớn (``len(F) >= 64`` và ``len(points) >= 64``) chạy trên kernel native với sai số
+    <= 1e-12 mm.
     """
     v, f, pts = _distance_inputs(V, F, points, knn)
-    a, b, c = v[f[:, 0]], v[f[:, 1]], v[f[:, 2]]
-    a, b, c = _bisect_big_triangles(a, b, c)
+    bvh_avail, bvh_lib_path = _probe_bvh_backend()
+    if pts.shape[0] == 0:
+        return np.empty((0,), dtype=np.float64)
+    if bvh_avail and f.shape[0] >= _NATIVE_BVH_MIN_FACES and pts.shape[0] >= _NATIVE_BVH_MIN_QUERIES:
+        max_dist = _safe_bvh_max_dist(v, pts)
+        if max_dist is not None:
+            from ivn import _bvh_native
+
+            _log_distance_backend("cpp_bvh")
+            dists = _bvh_native.batch_unsigned_distance(
+                v, f, pts, max_dist=max_dist, n_threads=0, lib_path=bvh_lib_path
+            )
+            if not np.all(np.isfinite(dists)):
+                raise MeshOffsetError("khoảng cách điểm-tam giác không hữu hạn")
+            return dists
+    _log_distance_backend("python_kdtree")
+    a, b, c = _bisect_big_triangles(v[f[:, 0]], v[f[:, 1]], v[f[:, 2]])
     cent = (a + b + c) / 3.0
     rad = np.max(np.stack([np.linalg.norm(x - cent, axis=1) for x in (a, b, c)]), axis=0)
     tree = cKDTree(cent)
-    nt = a.shape[0]
-    k = min(int(knn), nt)
-    out = np.empty(pts.shape[0], dtype=np.float64)
-    rmax = float(rad.max())
-    step = 20000
-    for s0 in range(0, pts.shape[0], step):
-        p = pts[s0:s0 + step]
-        _, nn = tree.query(p, k=k)
-        nn = np.asarray(nn).reshape(p.shape[0], k)
-        best = np.full(p.shape[0], np.inf)
-        for j in range(k):
-            t = nn[:, j]
-            best = np.minimum(best, _point_tri_dist2(p, a[t], b[t], c[t]))
-        ub = np.sqrt(best)
-        cand = tree.query_ball_point(p, r=ub + rmax, return_sorted=False)
-        lens = np.fromiter((len(x) for x in cand), dtype=np.int64, count=len(cand))
-        qi = np.repeat(np.arange(p.shape[0]), lens)
-        ti = np.concatenate([np.asarray(x, dtype=np.int64) for x in cand]) if lens.sum() else np.empty(0, np.int64)
-        keep = np.linalg.norm(p[qi] - cent[ti], axis=1) - rad[ti] <= ub[qi] + 1e-12
-        qi, ti = qi[keep], ti[keep]
-        d2 = _point_tri_dist2(p[qi], a[ti], b[ti], c[ti])
-        res = best.copy()
-        np.minimum.at(res, qi, d2)
-        out[s0:s0 + step] = np.sqrt(res)
-    return out
+    return _unsigned_distance_prepared(pts, a, b, c, cent, rad, tree, knn)
 
 
 # ---------------------------------------------------------------------------
@@ -759,7 +1009,7 @@ def resolve_sdf_backend(backend: Optional[str], n_nodes: Optional[int] = None) -
     return backend
 
 
-VTK_FULL_MAX_NODES = 400_000  # lưới nhỏ hơn: cả lưới một lần vtkSampleFunction nhanh hơn mặt nạ + khối (đo A11-08)
+VTK_FULL_MAX_NODES = 150_000  # S3-PERF-3: grids above 150k vox (e.g. real_lower 0.38mm = 395,808) use vtk_band (~28% faster)
 _WARNED_NO_VTK_SDF = False
 
 

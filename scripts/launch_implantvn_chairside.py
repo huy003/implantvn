@@ -569,6 +569,8 @@ class ChairsideWindow:
 
         right_layout.addWidget(self.chrome.welcome.widget)
         right_layout.addWidget(self.chrome.ortho_card.widget)
+        if getattr(self.chrome, "qc_drawer", None) is not None:
+            right_layout.addWidget(self.chrome.qc_drawer.widget)
         right_layout.addWidget(viewport, 1)
 
         split.addWidget(panel)

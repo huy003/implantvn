@@ -1,14 +1,16 @@
 """Slicer Step 7 controls for drawing and exporting a research guide."""
 from __future__ import annotations
 
+from copy import deepcopy
 import json
+import math
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import perf_counter
 from types import SimpleNamespace
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Sequence, Tuple
 from uuid import uuid4
 
 import numpy as np
@@ -27,7 +29,9 @@ from ivn.review import ReviewGraph as _REVIEW_GRAPH_CLS
 from ..logic.guide_export_step import (
     STATUS_TEXT,
     GuideOptions,
+    build_irrigation_site_stackups,
     checked_direction,
+    extract_active_implant_plans,
     format_sleeve_diagnostic,
     gingival_suggestion,
     inspect_pose_sleeve_offset,
@@ -40,6 +44,7 @@ from ..logic.guide_export_step import (
     register_guide_export_step,
     run_pose_with_options,
     simulated_drill_inputs,
+    stamp_secondary_implants_unapproved,
 )
 from ..logic.guide_sleeve_qc_step import (
     evaluate_guide_result_sleeve_qc,
@@ -50,6 +55,26 @@ from ..logic.guide_print_support_step import (
     evaluate_guide_result_print_support_qc,
     format_guide_print_support_qc_status,
     guide_print_support_diagnostics,
+)
+from ..logic.guide_export_package_step import (
+    evaluate_guide_result_export_package_qc,
+    format_guide_export_package_qc_status,
+    guide_export_package_diagnostics,
+)
+from ..logic.irrigation_drill_stackup_step import (
+    evaluate_guide_result_irrigation_stackup_qc,
+    format_irrigation_drill_stackup_qc_status,
+    irrigation_drill_stackup_diagnostics,
+)
+from ..logic.guide_sterilization_step import (
+    evaluate_guide_result_sterilization_qc,
+    format_guide_sterilization_qc_status,
+    guide_sterilization_diagnostics,
+)
+from ..logic.guide_shrinkage_step import (
+    evaluate_guide_result_shrinkage_qc,
+    format_guide_shrinkage_qc_status,
+    guide_resin_shrinkage_diagnostics,
 )
 from ..logic.chairside_export import (
     Package,
@@ -66,17 +91,113 @@ EXPORT_BUTTON_TEXT = "Xuất máng (RESEARCH ONLY)"
 # Qt 5 clamps NaN and infinities to a spin box endpoint. Reserve both
 # endpoints as invalid. LPS directions can be rescaled without changing tilt.
 _COMPONENT_BOUND = 1000.
+_INSERTION_BUSY_STATUS = "Đang tính hướng lắp và đo vùng lẹm trên vùng phủ máng nháp…"
 PREVIEW_LABEL = f"XEM TRƯỚC NHÁP ({PREVIEW_SPACING_MM:g}mm) — KHÔNG DÙNG IN STL"
 AUTO_NOTE = ("Không chọn đường viền/model: dùng vị trí implant bác sĩ đặt/kéo ở Bước 7 (ESTIMATED) + ghép IOS-CBCT tự động; "
              "footprint, sleeve, crop IOS lấy từ preset ivn_default (ESTIMATED, cần bác sĩ xác nhận). Không ngụ ý duyệt.")
 SLEEVE_QC_SYNC_STATIC_NOTE = "QC khít sleeve: chạy ở Xem trước/Gói"
 PRINT_SUPPORT_QC_SYNC_STATIC_NOTE = "QC hướng in và chân đỡ: chạy ở Gói xuất STL"
+EXPORT_PACKAGE_QC_SYNC_STATIC_NOTE = "QC gói xuất STL và BOM: chạy ở Xem trước/Gói"
+IRRIGATION_STACKUP_QC_SYNC_STATIC_NOTE = "QC tưới nguội và dung sai mũi khoan: chạy ở Xem trước/Gói"
+MULTI_SLEEVE_CS2_BLOCK_MSG = "BLOCKED: trụ phụ chưa được duyệt Bước 8"
+MISSING_KIT_STATUS_TEXT = "MISSING_KIT · Chưa có kit hãng xác thực trong catalog (trình tự khoan bị khóa)."
+_DEMO_DRILL_WARNING_TEXT = (
+    "ESTIMATED · Bộ mô phỏng V2-03 cho trụ Ø4 × 10 mm. "
+    "Ống mẫu độc lập với ống trên máng. Cần bác sĩ xác nhận."
+)
+_VENDOR_DRILL_WARNING_TEXT = (
+    "ESTIMATED · Trình tự mũi khoan từ catalog hãng (chỉ đọc · không mô phỏng cữ 3D). "
+    "Cần bác sĩ xác nhận."
+)
+
+
+@dataclass(frozen=True)
+class _GuideWorkerPayload:
+    """Internal background-worker bundle carrying guide result plus advisory QC outcomes."""
+
+    result: Any
+    sleeve_qc: Optional[Tuple[Optional[str], Optional[Dict[str, Any]]]] = None
+    print_qc: Optional[Tuple[Optional[str], Optional[Dict[str, Any]]]] = None
+    extra_qc: Optional[Dict[str, Tuple[Optional[str], Optional[Dict[str, Any]]]]] = None
+
+
+def _clean_plain_float(value: Any) -> Optional[float]:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        fv = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(fv):
+        return None
+    return 0.0 if fv == 0.0 else fv
+
+
+def _clean_reason_list(reasons: Any) -> list:
+    if not isinstance(reasons, (list, tuple)):
+        return []
+    return [str(r) for r in reasons if type(r) is str and r.strip()]
+
+
+def _first_status_line(text: str) -> str:
+    for line in str(text).splitlines():
+        clean = line.strip()
+        if clean:
+            return clean
+    return ""
 
 
 def _sanitize_status(text: str) -> str:
     from .chairside_panel import _sanitize_ui_status_text
 
     return _sanitize_ui_status_text(text)
+
+
+def _is_ios_registration_error(message: Any) -> bool:
+    low = str(message or "").lower()
+    return (
+        "không có đỉnh ios quanh" in low
+        or "chưa có model ios đã ghép cbct" in low
+        or "cần kiểm tra lại lưới và phép ghép ios" in low
+        or "ghép ios–cbct ở bước 4" in low
+    )
+
+
+def _format_step7_blocked_status(exc: Any) -> str:
+    raw = str(exc or "").strip()
+    if raw.startswith("BLOCKED · Cần ghép IOS–CBCT ở Bước 4"):
+        return _sanitize_status(raw)
+    if _is_ios_registration_error(raw):
+        detail = raw
+        if detail.startswith("BLOCKED"):
+            for sep in (":", "·", "—", "-"):
+                idx = detail.find(sep)
+                if 7 <= idx <= 10:
+                    detail = detail[idx + 1:].strip()
+                    break
+        return _sanitize_status(f"BLOCKED · Cần ghép IOS–CBCT ở Bước 4 ({detail})")
+    if raw.startswith("BLOCKED"):
+        return _sanitize_status(raw)
+    return _sanitize_status(f"BLOCKED · {raw}")
+
+
+def _enforce_input_row_height(
+    widget: Any,
+    qt_mod: Any,
+    min_px: int = 26,
+    *,
+    expand_horiz: bool = False,
+) -> None:
+    if widget is None:
+        return
+    if callable(getattr(widget, "setMinimumHeight", None)):
+        widget.setMinimumHeight(int(min_px))
+    sp = getattr(qt_mod, "QSizePolicy", None)
+    if sp is not None and callable(getattr(widget, "setSizePolicy", None)):
+        horiz = getattr(sp, "Expanding" if expand_horiz else "Ignored", None)
+        vert = getattr(sp, "Minimum", getattr(sp, "Fixed", None))
+        if horiz is not None and vert is not None:
+            widget.setSizePolicy(horiz, vert)
 
 
 @dataclass(frozen=True, eq=False, repr=False)
@@ -107,7 +228,31 @@ class GuideExportPanel:
     print_support_qc_error: Optional[str] = None
     _print_support_qc_preset_path: Any = None
     print_support_qc_status: Any = None
+    last_export_package_qc: Any = None
+    last_export_package_diagnostics: Any = None
+    export_package_qc_error: Optional[str] = None
+    _export_package_qc_preset_path: Any = None
+    export_package_qc_status: Any = None
+    last_irrigation_stackup_qc: Any = None
+    last_irrigation_stackup_diagnostics: Any = None
+    irrigation_stackup_qc_error: Optional[str] = None
+    _irrigation_stackup_qc_preset_path: Any = None
+    irrigation_stackup_qc_status: Any = None
+    last_sterilization_qc: Any = None
+    last_sterilization_diagnostics: Any = None
+    sterilization_qc_error: Optional[str] = None
+    _sterilization_qc_preset_path: Any = None
+    sterilization_qc_banner: Any = None
+    last_shrinkage_qc: Any = None
+    last_shrinkage_diagnostics: Any = None
+    shrinkage_qc_error: Optional[str] = None
+    _shrinkage_qc_preset_path: Any = None
+    shrinkage_qc_banner: Any = None
     drill_panel = None
+    drill_status: Any = None
+    _drill_warning: Any = None
+    window_panel: Any = None
+    window_panel_provider: Any = None
     actor_provider: Any = None
     drilling_sequence_provider: Any = None
 
@@ -118,6 +263,7 @@ class GuideExportPanel:
         pose_provider: Any = None,
         actor_provider: Any = None,
         drilling_sequence_provider: Any = None,
+        window_panel_provider: Any = None,
     ) -> None:
         import ctk
         import qt
@@ -128,6 +274,8 @@ class GuideExportPanel:
         self.pose_provider = pose_provider        # A11-20: () -> EditPose hiện tại của editor Bước 7 (kể cả bản xem thử ESTIMATED)
         self.actor_provider = actor_provider      # CS-2: () -> mã bác sĩ hiện hành để kiểm cổng trước khi xuất STL
         self.drilling_sequence_provider = drilling_sequence_provider  # P1-01: () -> verified vendor DrillingSequence for PDF/package export
+        self.window_panel_provider = window_panel_provider
+        self.window_panel = None
         self.output_dir_provider = None           # A11-20: () -> thư mục (probe/test không mở hộp thoại)
         self._context = None
         self._preview_dir: Any = None
@@ -157,8 +305,25 @@ class GuideExportPanel:
         self.last_print_support_diagnostics = None
         self.print_support_qc_error = None
         self._print_support_qc_preset_path = None
+        self.last_export_package_qc = None
+        self.last_export_package_diagnostics = None
+        self.export_package_qc_error = None
+        self._export_package_qc_preset_path = None
+        self.last_irrigation_stackup_qc = None
+        self.last_irrigation_stackup_diagnostics = None
+        self.irrigation_stackup_qc_error = None
+        self._irrigation_stackup_qc_preset_path = None
+        self.last_sterilization_qc = None
+        self.last_sterilization_diagnostics = None
+        self.sterilization_qc_error = None
+        self._sterilization_qc_preset_path = None
+        self.last_shrinkage_qc = None
+        self.last_shrinkage_diagnostics = None
+        self.shrinkage_qc_error = None
+        self._shrinkage_qc_preset_path = None
         self.step = register_guide_export_step(session)
         self.widget = qt.QGroupBox("Máng hướng dẫn")
+        _enforce_input_row_height(self.widget, qt, min_px=0, expand_horiz=False)
         layout = qt.QVBoxLayout(self.widget)
         banner = qt.QLabel(STATUS_TEXT)
         banner.setWordWrap(True)
@@ -167,16 +332,21 @@ class GuideExportPanel:
         note.setWordWrap(True)
         layout.addWidget(note)
         form = qt.QFormLayout()
+        if callable(getattr(form, "setRowWrapPolicy", None)) and hasattr(qt, "QFormLayout") and hasattr(qt.QFormLayout, "WrapAllRows"):
+            form.setRowWrapPolicy(qt.QFormLayout.WrapAllRows)
         layout.addLayout(form)
 
         def picker(label: str, node_type: str, rows=form) -> Any:
             combo = slicer.qMRMLNodeComboBox()
             combo.nodeTypes = [node_type]
             combo.noneEnabled = True
+            if hasattr(combo, "noneDisplay"):
+                combo.noneDisplay = "Chưa chọn (không dùng)"
             combo.selectNodeUponCreation = False
             combo.addEnabled = False
             combo.removeEnabled = False
             combo.setMRMLScene(slicer.mrmlScene)
+            _enforce_input_row_height(combo, qt, min_px=26)
             rows.addRow(label, combo)
             return combo
 
@@ -191,10 +361,30 @@ class GuideExportPanel:
         self.rim.connect("currentNodeChanged(vtkMRMLNode*)", place.setCurrentNode)
         draw = qt.QPushButton("Chấm đường viền trên IOS")
         draw.clicked.connect(self._draw_rim)
-        form.addRow("", draw)
+        form.addRow(draw)
         self.implant_axis = picker("Trục implant thủ công (platform đến chóp)", "vtkMRMLMarkupsLineNode")
         self.window = picker("Cửa sổ (đường qua tâm, kích thước preset BSR)", "vtkMRMLMarkupsLineNode")
 
+        site_defaults = default_arch_site_params()
+        preset_defaults = load_guide_preset()
+        outer_default = (
+            site_defaults.sleeve_seat_mm
+            + float(preset_defaults.value("guide.tube_gap_g_mm"))
+            + 2.0 * float(preset_defaults.value("guide.lip_width_mm"))
+            + 2.0 * float(preset_defaults.value("guide.sw_tube_wall_mm"))
+        )
+        field_placeholders = {
+            "implant_diameter": f"Mặc định nháp: {site_defaults.implant_diameter_mm:.1f} mm",
+            "seat": f"Mặc định nháp: {site_defaults.sleeve_seat_mm:.1f} mm",
+            "channel": f"Mặc định nháp: {site_defaults.sleeve_channel_mm:.1f} mm",
+            "outer": f"Mặc định nháp: {outer_default:.1f} mm",
+            "height": f"Mặc định nháp: {site_defaults.sleeve_height_mm:.1f} mm",
+            "offset": f"Tự động (mô mềm + {site_defaults.sleeve_occlusal_gap_mm:.1f} mm)",
+            "shoulder": f"Mặc định nháp: {site_defaults.seat_shoulder_mm:.1f} mm",
+            "undercut": "Mặc định nháp: 0.5",
+            "eps": "Gợi ý BSR: 0.001 mm (trống: 0.05 mm)",
+            "spacing": f"Mặc định nháp: 0.23 mm (xem trước {PREVIEW_SPACING_MM:g} mm)",
+        }
         self.fields = {}
         for key, label in (
             ("implant_diameter", "Đường kính implant khi dùng trục thủ công (mm)"),
@@ -209,35 +399,42 @@ class GuideExportPanel:
             ("spacing", "Bước lưới CAD (mm)"),
         ):
             field = qt.QLineEdit()
+            if hasattr(field, "setPlaceholderText") and callable(field.setPlaceholderText):
+                field.setPlaceholderText(field_placeholders[key])
+            _enforce_input_row_height(field, qt, min_px=26, expand_horiz=True)
             form.addRow(label, field)
             self.fields[key] = (field, label)
         # Splint CUndercutsRemovedModel, R-H §1.4: avoid ray self-hits.
         self.fields["eps"][0].setText("0.001")
         self.opening_side = qt.QComboBox()
         self.opening_side.addItems(["Chọn phía mở hốc", "Về phía miệng (coronal)", "Về phía chóp (apical)"])
+        _enforce_input_row_height(self.opening_side, qt, min_px=26)
         form.addRow("Phía mở hốc", self.opening_side)
 
         self.insertion_box = ctk.ctkCollapsibleButton()
-        self.insertion_box.text = "Hướng lắp máng & vùng lẹm (Undercut · NHÁP)"
+        self.insertion_box.text = "Hướng lắp máng && vùng lẹm (Undercut · NHÁP)"
         layout.addWidget(self.insertion_box)
         directions = qt.QFormLayout(self.insertion_box)
-        directions.setRowWrapPolicy(qt.QFormLayout.WrapAllRows)
+        if callable(getattr(directions, "setRowWrapPolicy", None)) and hasattr(qt, "QFormLayout") and hasattr(qt.QFormLayout, "WrapAllRows"):
+            directions.setRowWrapPolicy(qt.QFormLayout.WrapAllRows)
         self.insertion_mode = qt.QComboBox()
         self.insertion_mode.addItems(["Tự động theo trục implant", "Theo đường tham chiếu", "Tùy chỉnh vector LPS"])
+        _enforce_input_row_height(self.insertion_mode, qt, min_px=26)
         directions.addRow("Hướng từ miệng vào mô", self.insertion_mode)
         self.direction = picker("Đường tham chiếu", "vtkMRMLMarkupsLineNode", directions)
         self.direction_spins = (qt.QDoubleSpinBox(), qt.QDoubleSpinBox(), qt.QDoubleSpinBox())
-        components = qt.QHBoxLayout()
         for name, spin in zip(("dx", "dy", "dz"), self.direction_spins):
             spin.setPrefix(name + " ")
             spin.setDecimals(6)
             spin.setRange(-_COMPONENT_BOUND, _COMPONENT_BOUND)
             spin.setToolTip("Nhập thành phần từ −1000 đến 1000, không gồm hai đầu. Có thể thu nhỏ cả vector.")
             spin.setSingleStep(.01)
+            _enforce_input_row_height(spin, qt, min_px=26, expand_horiz=True)
             spin.connect("valueChanged(double)", self._input_changed)
-            components.addWidget(spin)
-        directions.addRow(components)
-        self.insertion_button = qt.QPushButton("Kiểm hướng lắp & vùng lẹm")
+            directions.addRow(spin)
+        self.insertion_button = qt.QPushButton("Kiểm hướng lắp && vùng lẹm")
+        if callable(getattr(self.insertion_button, "setMinimumHeight", None)):
+            self.insertion_button.setMinimumHeight(26)
         self.insertion_button.clicked.connect(self._check_insertion)
         directions.addRow(self.insertion_button)
         self.insertion_status = qt.QLabel()
@@ -248,7 +445,9 @@ class GuideExportPanel:
         self.undercut_heatmap_check.setChecked(True)
         self.undercut_heatmap_check.connect("toggled(bool)", self._sync_undercut_heatmap)
         directions.addRow(self.undercut_heatmap_check)
-        self.sleeve_check_button = qt.QPushButton("Kiểm tra sleeve offset & khe hở ống dẫn")
+        self.sleeve_check_button = qt.QPushButton("Kiểm tra sleeve offset && khe hở ống dẫn")
+        if callable(getattr(self.sleeve_check_button, "setMinimumHeight", None)):
+            self.sleeve_check_button.setMinimumHeight(26)
         self.sleeve_check_button.clicked.connect(self._on_check_sleeve_offset)
         directions.addRow(self.sleeve_check_button)
         self.sleeve_check_status = qt.QLabel()
@@ -260,17 +459,24 @@ class GuideExportPanel:
         self._insertion_timer.timeout.connect(self._finish_insertion)
         self.insertion_mode.connect("currentIndexChanged(int)", self._input_changed)
 
+        self.drill_status = qt.QLabel("")
+        self.drill_status.setTextFormat(qt.Qt.PlainText)
+        self.drill_status.setWordWrap(True)
+        self.drill_status.setVisible(False)
+        layout.addWidget(self.drill_status)
+
         self.drill_box = ctk.ctkCollapsibleButton()
-        self.drill_box.text = "Trình tự mũi khoan & Cữ 3D · NHÁP"
+        self.drill_box.text = "Trình tự mũi khoan && Cữ 3D · NHÁP"
         self.drill_box.collapsed = True
         layout.addWidget(self.drill_box)
         drill_layout = qt.QVBoxLayout(self.drill_box)
-        warning = qt.QLabel("ESTIMATED · Bộ mô phỏng V2-03 cho trụ Ø4 × 10 mm. "
-                            "Ống mẫu độc lập với ống trên máng. Cần bác sĩ xác nhận.")
+        warning = qt.QLabel(_DEMO_DRILL_WARNING_TEXT)
         warning.setWordWrap(True)
+        self._drill_warning = warning
         drill_layout.addWidget(warning)
         self.drill_kit = qt.QComboBox()
         self.drill_kit.addItems(["Mô phỏng V2-03 (sim-K)", "Chưa chọn kit"])
+        _enforce_input_row_height(self.drill_kit, qt, min_px=26)
         drill_layout.addWidget(self.drill_kit)
         self.drill_kit.connect("currentIndexChanged(int)", self._refresh_drill)
         self.drill_box.toggled.connect(self._refresh_drill)
@@ -295,6 +501,7 @@ class GuideExportPanel:
         for side, spin in zip(("má", "lưỡi"), self.margins):
             spin.setSuffix(" mm")
             spin.setSingleStep(.1)
+            _enforce_input_row_height(spin, qt, min_px=26, expand_horiz=True)
             details.addRow(f"Mở rộng phía {side}", spin)
             spin.connect("valueChanged(double)", self._input_changed)
         self.gingival_button = qt.QPushButton("Gợi ý đường nướu")
@@ -307,13 +514,21 @@ class GuideExportPanel:
             toggle.connect("toggled(bool)", self._input_changed)
 
         self.export_button = qt.QPushButton(EXPORT_BUTTON_TEXT)
+        if callable(getattr(self.export_button, "setToolTip", None)):
+            self.export_button.setToolTip(EXPORT_BUTTON_TEXT)
         self.export_button.clicked.connect(self._on_export)
         self.preview_button = qt.QPushButton("Xem trước nhanh (nháp)")
+        if callable(getattr(self.preview_button, "setToolTip", None)):
+            self.preview_button.setToolTip("Xem trước nhanh máng phẫu thuật (bản nháp, không dùng in STL)")
         self.preview_button.clicked.connect(self._on_preview)
-        buttons = qt.QHBoxLayout()
-        for button in (self.export_button, self.preview_button):
-            button.setSizePolicy(qt.QSizePolicy.Ignored, qt.QSizePolicy.Fixed)
-            buttons.addWidget(button, 1)
+        buttons = qt.QVBoxLayout()
+        if callable(getattr(buttons, "setSpacing", None)):
+            buttons.setSpacing(4)
+        for button in (self.preview_button, self.export_button):
+            if callable(getattr(button, "setMinimumHeight", None)):
+                button.setMinimumHeight(28)
+            button.setSizePolicy(qt.QSizePolicy.Expanding, qt.QSizePolicy.Fixed)
+            buttons.addWidget(button)
         layout.addLayout(buttons)
         self._preview_timer = qt.QTimer(self.widget)
         self._preview_timer.setInterval(75)
@@ -336,6 +551,24 @@ class GuideExportPanel:
         self.print_support_qc_status.setWordWrap(True)
         self.print_support_qc_status.setTextFormat(qt.Qt.PlainText)
         layout.addWidget(self.print_support_qc_status)
+        self.export_package_qc_status = qt.QLabel("")
+        self.export_package_qc_status.setWordWrap(True)
+        self.export_package_qc_status.setTextFormat(qt.Qt.PlainText)
+        layout.addWidget(self.export_package_qc_status)
+        self.irrigation_stackup_qc_status = qt.QLabel("")
+        self.irrigation_stackup_qc_status.setWordWrap(True)
+        self.irrigation_stackup_qc_status.setTextFormat(qt.Qt.PlainText)
+        layout.addWidget(self.irrigation_stackup_qc_status)
+        self.sterilization_qc_banner = qt.QLabel("")
+        self.sterilization_qc_banner.setWordWrap(True)
+        self.sterilization_qc_banner.setTextFormat(qt.Qt.PlainText)
+        self.sterilization_qc_banner.setVisible(False)
+        layout.addWidget(self.sterilization_qc_banner)
+        self.shrinkage_qc_banner = qt.QLabel("")
+        self.shrinkage_qc_banner.setWordWrap(True)
+        self.shrinkage_qc_banner.setTextFormat(qt.Qt.PlainText)
+        self.shrinkage_qc_banner.setVisible(False)
+        layout.addWidget(self.shrinkage_qc_banner)
         for field, _ in self.fields.values():
             field.connect("textChanged(QString)", self._input_changed)
         self.opening_side.connect("currentIndexChanged(int)", self._input_changed)
@@ -360,11 +593,85 @@ class GuideExportPanel:
         layers = getattr(self.session, "layers", None)
         return getattr(gate, "is_intake_blocked", None) is False and getattr(layers, "mode", None) == "clinician"
 
-    def _drill_available(self):
+    def _verified_vendor_drill_sequence(self) -> Any:
+        provider = getattr(self, "drilling_sequence_provider", None)
+        if not callable(provider):
+            return None
+        try:
+            seq = provider()
+        except Exception:  # noqa: BLE001 - fail closed
+            return None
+        if seq is None:
+            return None
+        from ivn.drill_protocol import DrillingSequence
+        from ivn.report_data import is_simulated_kit
+
+        if not isinstance(seq, DrillingSequence):
+            return None
+        if is_simulated_kit(getattr(seq, "kit", None)):
+            return None
+        try:
+            seq.validate()
+        except Exception:  # noqa: BLE001 - fail closed
+            return None
+        return seq
+
+    def _drill_available(self) -> bool:
         s = self.session
-        return (s.demo_mode and s.is_real_case() and self._clinician_allowed()
+        if not self._clinician_allowed():
+            return False
+        if bool(getattr(s, "demo_mode", False)) and not is_clinic_case(s):
+            return (
+                bool(s.is_real_case())
                 and is_real_key(getattr(s.demo_bundle, "case_key", None))
-                and getattr(s.demo_bundle, "data_kind", None) == REAL_DATA_KIND)
+                and getattr(s.demo_bundle, "data_kind", None) == REAL_DATA_KIND
+            )
+        return self._verified_vendor_drill_sequence() is not None
+
+    @staticmethod
+    def _render_vendor_drill_readonly(panel: Any, sequence: Any) -> None:
+        """Render a verified vendor DrillingSequence read-only in DrillProtocolPanel (no collar sim)."""
+        import qt
+        from ivn.report_data import build_drill_protocol_table
+        from ..logic.drill_sequence_qc_step import (
+            evaluate_drilling_sequence_with_preset,
+            format_drill_sequence_qc_status,
+        )
+
+        panel.clear()
+        data = build_drill_protocol_table(sequence)
+        panel.table.setColumnCount(len(data["headers"]))
+        panel.table.setHorizontalHeaderLabels(data["headers"])
+        panel.table.setRowCount(len(data["rows"]))
+        for row_idx, values in enumerate(data["rows"]):
+            for col_idx, value in enumerate(values):
+                panel.table.setItem(row_idx, col_idx, qt.QTableWidgetItem(str(value)))
+        if hasattr(panel.table, "resizeColumnsToContents"):
+            panel.table.resizeColumnsToContents()
+        # Keep panel.sequence / panel._opening None so row clicks never trigger simulated 3D collar mesh.
+        panel.sequence = None
+        panel._opening = None
+        panel.vendor_sequence = sequence
+        try:
+            qc, diag, preset = evaluate_drilling_sequence_with_preset(
+                sequence, preset_path=getattr(panel, "_qc_preset_path", None),
+            )
+        except Exception:  # noqa: BLE001 - advisory QC fails closed without dropping read-only table
+            panel.sequence_qc = None
+            panel.sequence_qc_diagnostics = None
+            panel.sequence_qc_error = "QC_UNAVAILABLE"
+            qc_line = format_drill_sequence_qc_status(None, None, None)
+        else:
+            panel.sequence_qc = qc
+            panel.sequence_qc_diagnostics = diag
+            panel.sequence_qc_error = None
+            qc_line = format_drill_sequence_qc_status(qc, diag, preset)
+        panel.status.setText(
+            _sanitize_status(
+                f'{data["title"]}\nChế độ chỉ đọc (catalog hãng · không mô phỏng cữ 3D). '
+                f'Nguồn {data["source"]}\n{qc_line}'
+            )
+        )
 
     def _refresh_drill(self, *_args):
         if self._disposed or self.drill_box.collapsed or self.session.current_step != 7:
@@ -377,6 +684,14 @@ class GuideExportPanel:
         panel.clear()
         try:
             s = self.session
+            if approval_required(s):
+                if not self._clinician_allowed():
+                    raise GuidePipelineError("Cần chế độ bác sĩ và hồ sơ không bị khóa QC.")
+                seq = self._verified_vendor_drill_sequence()
+                if seq is None:
+                    raise GuidePipelineError(MISSING_KIT_STATUS_TEXT)
+                self._render_vendor_drill_readonly(panel, seq)
+                return
             if not self._drill_available() or self.drill_kit.currentIndex != 0:
                 raise GuidePipelineError("Cần ca mẫu và kit mô phỏng V2-03.")
             pose = s.current_real_pose()
@@ -497,17 +812,27 @@ class GuideExportPanel:
             if hasattr(self, "sleeve_check_status"):
                 self.sleeve_check_status.setText(format_sleeve_diagnostic(diag))
             return diag
-        except (DecisionError, GuideError, MeshError, frames.FrameError, ValueError, RuntimeError, TypeError) as exc:
+        except (DecisionError, GuideError, MeshError, WorkflowGateError, frames.FrameError, ValueError, RuntimeError, TypeError) as exc:
             self.last_sleeve_check = None
             if hasattr(self, "sleeve_check_status"):
-                self.sleeve_check_status.setText(_sanitize_status(f"BLOCKED · {exc}"))
+                self.sleeve_check_status.setText(_format_step7_blocked_status(exc))
             return None
+
+    def _clear_insertion_busy_status(self) -> None:
+        status_lbl = getattr(self, "status", None)
+        if status_lbl is None or not hasattr(status_lbl, "setText"):
+            return
+        raw = getattr(status_lbl, "text", "")
+        cur = raw() if callable(raw) else raw
+        if str(cur or "") == _INSERTION_BUSY_STATUS:
+            status_lbl.setText("")
 
     def _cancel_insertion(self):
         if self._insertion_job is not None:
             self._insertion_timer.stop()
             self._insertion_job[0].cancel()
             self._insertion_job = None
+        self._clear_insertion_busy_status()
         self._clear_undercut_heatmap()
         self.last_insertion = self._insertion_error = None
         self.last_sleeve_check = None
@@ -518,7 +843,7 @@ class GuideExportPanel:
             # The fitted occlusal normal is available in prepare_pose only.
             # Do not rebuild the teeth surface on each spin-box change.
             self._direction_override()
-        except (DecisionError, GuideError, frames.FrameError, ValueError, RuntimeError, TypeError) as exc:
+        except (DecisionError, GuideError, WorkflowGateError, frames.FrameError, ValueError, RuntimeError, TypeError) as exc:
             self._insertion_error = _sanitize_status(str(exc)) or "Hướng lắp không hợp lệ."
         context = getattr(self, "_context", None)
         missing_ios = context is not None and len(context) > 3 and context[3] is None
@@ -541,7 +866,7 @@ class GuideExportPanel:
                 )
             else:
                 self.sleeve_check_status.setText(
-                    "Chưa kiểm tra trực tiếp sleeve offset_mm & khe hở ống dẫn (ESTIMATED)."
+                    "Chưa kiểm tra trực tiếp độ lệch sleeve và khe hở ống dẫn (ESTIMATED)."
                 )
 
     @staticmethod
@@ -570,6 +895,8 @@ class GuideExportPanel:
                                            self._opt("undercut", .5), self._opt("eps", .05), offset_override)
             self._insertion_job = future, self._revision, self._export_key()
             self.insertion_status.setText("Đang đo vùng lẹm trên vùng phủ máng nháp…")
+            if hasattr(self, "status") and hasattr(self.status, "setText"):
+                self.status.setText(_INSERTION_BUSY_STATUS)
             self._insertion_timer.start()
         except Exception as exc:
             self._block_insertion(str(exc))
@@ -582,7 +909,7 @@ class GuideExportPanel:
         safe_reason = _sanitize_status(str(reason))
         self._insertion_error = safe_reason
         self._reset()
-        self.insertion_status.setText(f"BLOCKED · {safe_reason}")
+        self.insertion_status.setText(_format_step7_blocked_status(safe_reason))
 
     def _finish_insertion(self):
         job = self._insertion_job
@@ -590,6 +917,7 @@ class GuideExportPanel:
             return
         self._insertion_job = None
         self._insertion_timer.stop()
+        self._clear_insertion_busy_status()
         try:
             if job[1:] != (self._revision, self._export_key()):
                 return
@@ -902,14 +1230,125 @@ class GuideExportPanel:
                 raise GuidePipelineError("Cần kiểm tra lại lưới và phép ghép IOS của hàm đang mở.")
         return mesh_from_model_node(model)
 
-    def _snapshot(self, *, for_suggestion=False) -> Any:
+    def _raw_multi_implant_drafts(self) -> Tuple[Any, ...]:
+        raw = getattr(self.session, "multi_implant_drafts", ())
+        if not raw or isinstance(raw, (str, bytes, dict)):
+            return ()
+        try:
+            return tuple(raw)
+        except TypeError:
+            return ()
+
+    def _active_implant_plans(self, primary_plan: Optional[ImplantPlan] = None) -> Tuple[ImplantPlan, ...]:
+        primary = primary_plan if primary_plan is not None else self._implant_plan()
+        return extract_active_implant_plans(primary, self._raw_multi_implant_drafts())
+
+    def _has_multi_sleeve(self, *, primary_plan: Optional[ImplantPlan] = None) -> bool:
+        raw_drafts = self._raw_multi_implant_drafts()
+        if not raw_drafts:
+            return False
+        if len(raw_drafts) > 1:
+            return True
+        try:
+            plans = self._active_implant_plans(primary_plan)
+            return len(plans) > 1
+        except Exception:  # noqa: BLE001 - fail closed when drafts exist
+            return True
+
+    def _require_multi_sleeve_allowed(self, *, primary_plan: Optional[ImplantPlan] = None) -> None:
+        """Opus CS-2 hard guard: multi-sleeve guides are strictly forbidden when approval is required."""
+        if approval_required(self.session) and self._has_multi_sleeve(primary_plan=primary_plan):
+            raise WorkflowGateError(MULTI_SLEEVE_CS2_BLOCK_MSG)
+
+    def _active_window_drafts(self) -> Tuple[Any, ...]:
+        """Defensively collect active draft inspection windows from GuideWindowPanel without breaking _auto_mode."""
+        panel = None
+        provider = getattr(self, "window_panel_provider", None)
+        if callable(provider):
+            try:
+                panel = provider()
+            except Exception:  # noqa: BLE001
+                panel = None
+        if panel is None:
+            panel = getattr(self, "window_panel", None)
+        if panel is None:
+            panel = getattr(self.session, "guide_window_panel", None)
+        if panel is None:
+            host_cb = getattr(self, "on_change", None)
+            host_obj = getattr(host_cb, "__self__", None)
+            shell_obj = getattr(host_obj, "shell", None) if host_obj is not None else None
+            panel = getattr(shell_obj, "guide_window_panel", None) if shell_obj is not None else None
+        if panel is not None:
+            getter = getattr(panel, "active_window_drafts", None)
+            if callable(getter):
+                try:
+                    wins = getter()
+                    return tuple(wins) if wins else ()
+                except Exception:  # noqa: BLE001
+                    return ()
+            step = getattr(panel, "step", None)
+            wins = getattr(step, "windows", None) if step is not None else None
+            return tuple(deepcopy(wins)) if wins else ()
+        win_step = getattr(self.session, "guide_window_step", None)
+        wins = getattr(win_step, "windows", None) if win_step is not None else None
+        return tuple(deepcopy(wins)) if wins else ()
+
+    def _secondary_drafts_key(self) -> Tuple[Any, ...]:
+        key_items = []
+        for entry in self._raw_multi_implant_drafts():
+            if isinstance(entry, (tuple, list)) and len(entry) >= 2:
+                fdi = entry[0]
+                pose = entry[1]
+                kit_ref = entry[2] if len(entry) > 2 else ""
+                sleeve_ref = entry[3] if len(entry) > 3 else ""
+            else:
+                fdi = getattr(entry, "fdi", None)
+                pose = getattr(entry, "pose", None)
+                kit_ref = getattr(entry, "kit_ref", "")
+                sleeve_ref = getattr(entry, "sleeve_ref", "")
+            key_items.append((fdi, pose, kit_ref, sleeve_ref))
+        return tuple(key_items)
+
+    def _window_drafts_key(self) -> Tuple[Any, ...]:
+        wins = self._active_window_drafts()
+        return tuple(
+            (
+                getattr(w, "window_id", None),
+                getattr(w, "center_lps", None),
+                getattr(w, "x_axis_lps", None),
+                getattr(w, "up_axis_lps", None),
+                getattr(w, "size_mm", None),
+                getattr(w, "fdi", None),
+            )
+            for w in wins
+        )
+
+    def _snapshot(self, *, for_suggestion=False, primary_plan: Optional[ImplantPlan] = None) -> Any:
         bundle = self.session.demo_bundle
         jaw = {"mandible": "lower", "maxilla": "upper"}.get(bundle.pathway)
         mask = f"{jaw}_teeth"
         masks = {mask: bundle.masks[mask].copy()} if mask in bundle.masks else {}
-        return SimpleNamespace(pathway=bundle.pathway, masks=masks,
-                               guide_options=None if for_suggestion else self._options(),
-                               volume_affine_lps=bundle.volume_affine_lps.copy())
+        extra_plans: Tuple[ImplantPlan, ...] = ()
+        window_drafts: Tuple[Any, ...] = ()
+        if not for_suggestion:
+            if primary_plan is not None:
+                all_plans = self._active_implant_plans(primary_plan)
+                extra_plans = all_plans[1:]
+            else:
+                try:
+                    all_plans = self._active_implant_plans()
+                    extra_plans = all_plans[1:]
+                except Exception:  # noqa: BLE001
+                    extra_plans = ()
+            window_drafts = self._active_window_drafts()
+        return SimpleNamespace(
+            pathway=bundle.pathway,
+            masks=masks,
+            guide_options=None if for_suggestion else self._options(),
+            volume_affine_lps=bundle.volume_affine_lps.copy(),
+            extra_plans=extra_plans,
+            window_drafts=window_drafts,
+        )
 
     @staticmethod
     def _teeth_and_jaw(bundle, plan):
@@ -934,10 +1373,23 @@ class GuideExportPanel:
         teeth, jaw = GuideExportPanel._teeth_and_jaw(bundle, plan)
         ref_up = (0.0, 0.0, 1.0 if jaw == "lower" else -1.0)
         options = options or getattr(bundle, "guide_options", None)
-        if options and options.active:
+        extra_plans = tuple(getattr(bundle, "extra_plans", ()) or ())
+        window_drafts = tuple(getattr(bundle, "window_drafts", ()) or ())
+        if (options and options.active) or extra_plans or window_drafts:
             settings = GuidePipelineSettings(jaw, undercut, eps, spacing, 1e-6, 1., thin_opening=True)
             return run_pose_with_options(
-                mesh, plan, teeth, settings, output_dir, preset_path, publish, options, reference_up_lps=ref_up,
+                mesh,
+                plan,
+                teeth,
+                settings,
+                output_dir,
+                preset_path,
+                publish,
+                options or GuideOptions(),
+                reference_up_lps=ref_up,
+                extra_plans=extra_plans,
+                windows=window_drafts,
+                preview=(not publish and spacing >= PREVIEW_SPACING_MM),
             )
         return run_guide_from_pose(
             *mesh, platform_lps=plan.platform_lps, axis_lps=plan.axis_lps, diameter_mm=plan.diameter_mm,
@@ -972,8 +1424,13 @@ class GuideExportPanel:
                 for artifact in (result.stl_path, result.metadata_path):
                     artifact.rename(Path(folder) / artifact.name)
                 output_dir.rmdir()
-            return export_guide_preview(output_dir, result, label=PREVIEW_LABEL,
-                                        offset_source=preset["values"]["guide.offset_mm"]["source"], started=started)
+            preview_res = export_guide_preview(
+                output_dir, result, label=PREVIEW_LABEL,
+                offset_source=preset["values"]["guide.offset_mm"]["source"], started=started,
+            )
+            if getattr(bundle, "extra_plans", ()):
+                preview_res = stamp_secondary_implants_unapproved(preview_res)
+            return preview_res
 
     @staticmethod
     def _compute_sleeve_qc_worker(
@@ -1235,6 +1692,546 @@ class GuideExportPanel:
                     format_guide_print_support_qc_status(None, error_code="QC_UNAVAILABLE")
                 )
 
+    @staticmethod
+    def _compute_export_package_qc_worker(
+        result: Any,
+        *,
+        preset_path: Any = None,
+        case_tag: str = "guide_step7_pkg",
+    ) -> Tuple[Optional[str], Optional[Dict[str, Any]]]:
+        """Run #204 export-package & BOM QC on background worker (never passes ReviewGraph)."""
+        try:
+            bundle = evaluate_guide_result_export_package_qc(
+                result,
+                preset_path=preset_path,
+                case_tag=case_tag,
+                review_graph=None,
+            )
+            return None, bundle
+        except Exception:  # noqa: BLE001 - fail closed with zero echo on worker thread
+            return "QC_UNAVAILABLE", None
+
+    @staticmethod
+    def _compute_irrigation_stackup_qc_worker(
+        result: Any,
+        plans: Sequence[ImplantPlan] = (),
+        *,
+        drilling_sequence: Any = None,
+        preset_path: Any = None,
+        case_tag: str = "guide_step7_stackup",
+    ) -> Tuple[Optional[str], Optional[Dict[str, Any]]]:
+        """Run #213 irrigation vent & drill stackup QC on background worker (never passes ReviewGraph)."""
+        try:
+            site_stackups = build_irrigation_site_stackups(
+                result, plans, drilling_sequence=drilling_sequence,
+            )
+            bundle = evaluate_guide_result_irrigation_stackup_qc(
+                result,
+                site_stackups,
+                kit_stackup_verified=False,
+                preset_path=preset_path,
+                case_tag=case_tag,
+                review_graph=None,
+            )
+            return None, bundle
+        except Exception:  # noqa: BLE001 - fail closed with zero echo on worker thread
+            return "QC_UNAVAILABLE", None
+
+    @staticmethod
+    def _compute_sterilization_qc_worker(
+        result: Any,
+        *,
+        preset_path: Any = None,
+        case_tag: str = "guide_step7_steril",
+    ) -> Tuple[Optional[str], Optional[Dict[str, Any]]]:
+        """Run #210 sterilization & warpage QC silently on background worker (never passes ReviewGraph)."""
+        try:
+            bundle = evaluate_guide_result_sterilization_qc(
+                result,
+                preset_path=preset_path,
+                case_tag=case_tag,
+                review_graph=None,
+            )
+            return None, bundle
+        except Exception:  # noqa: BLE001 - fail closed with zero echo on worker thread
+            return "QC_UNAVAILABLE", None
+
+    @staticmethod
+    def _compute_shrinkage_qc_worker(
+        result: Any,
+        *,
+        preset_path: Any = None,
+        case_tag: str = "guide_step7_shrink",
+    ) -> Tuple[Optional[str], Optional[Dict[str, Any]]]:
+        """Run #211 resin shrinkage & bore ovality QC silently on background worker (never passes ReviewGraph)."""
+        try:
+            bundle = evaluate_guide_result_shrinkage_qc(
+                result,
+                preset_path=preset_path,
+                case_tag=case_tag,
+                review_graph=None,
+            )
+            return None, bundle
+        except Exception:  # noqa: BLE001 - fail closed with zero echo on worker thread
+            return "QC_UNAVAILABLE", None
+
+    def _compute_extended_guide_qc_worker(
+        self,
+        result: Any,
+        plans: Sequence[ImplantPlan],
+        *,
+        case_tag_prefix: str,
+        drilling_sequence: Any = None,
+        export_pkg_preset_path: Any = None,
+        irrigation_preset_path: Any = None,
+        sterilization_preset_path: Any = None,
+        shrinkage_preset_path: Any = None,
+    ) -> Dict[str, Tuple[Optional[str], Optional[Dict[str, Any]]]]:
+        return {
+            "export_package": self._compute_export_package_qc_worker(
+                result, preset_path=export_pkg_preset_path, case_tag=f"{case_tag_prefix}_pkg",
+            ),
+            "irrigation_stackup": self._compute_irrigation_stackup_qc_worker(
+                result,
+                plans,
+                drilling_sequence=drilling_sequence,
+                preset_path=irrigation_preset_path,
+                case_tag=f"{case_tag_prefix}_stackup",
+            ),
+            "sterilization": self._compute_sterilization_qc_worker(
+                result, preset_path=sterilization_preset_path, case_tag=f"{case_tag_prefix}_steril",
+            ),
+            "shrinkage": self._compute_shrinkage_qc_worker(
+                result, preset_path=shrinkage_preset_path, case_tag=f"{case_tag_prefix}_shrink",
+            ),
+        }
+
+    def _run_preview_with_extended_qc(
+        self,
+        bundle: Any,
+        plan: ImplantPlan,
+        mesh: tuple,
+        output_dir: Path,
+        undercut: float,
+        eps: float,
+        *,
+        qc_preset_path: Any = None,
+        drilling_sequence: Any = None,
+        export_pkg_preset_path: Any = None,
+        irrigation_preset_path: Any = None,
+        sterilization_preset_path: Any = None,
+        shrinkage_preset_path: Any = None,
+    ) -> _GuideWorkerPayload:
+        result, sleeve_qc_outcome = self._run_preview_with_qc(
+            bundle, plan, mesh, output_dir, undercut, eps, qc_preset_path=qc_preset_path,
+        )
+        all_plans = (plan, *tuple(getattr(bundle, "extra_plans", ()) or ()))
+        extra_qc = self._compute_extended_guide_qc_worker(
+            result,
+            all_plans,
+            case_tag_prefix="guide_step7_preview",
+            drilling_sequence=drilling_sequence,
+            export_pkg_preset_path=export_pkg_preset_path,
+            irrigation_preset_path=irrigation_preset_path,
+            sterilization_preset_path=sterilization_preset_path,
+            shrinkage_preset_path=shrinkage_preset_path,
+        )
+        return _GuideWorkerPayload(result=result, sleeve_qc=sleeve_qc_outcome, print_qc=None, extra_qc=extra_qc)
+
+    def _run_package_with_extended_qc(
+        self,
+        bundle: Any,
+        plan: ImplantPlan,
+        mesh: tuple,
+        output_dir: Path,
+        undercut: float,
+        eps: float,
+        spacing: float,
+        *,
+        publish: bool = True,
+        qc_preset_path: Any = None,
+        print_qc_preset_path: Any = None,
+        drilling_sequence: Any = None,
+        export_pkg_preset_path: Any = None,
+        irrigation_preset_path: Any = None,
+        sterilization_preset_path: Any = None,
+        shrinkage_preset_path: Any = None,
+    ) -> _GuideWorkerPayload:
+        result, sleeve_qc_outcome, print_qc_outcome = self._run_package_with_all_qc(
+            bundle,
+            plan,
+            mesh,
+            output_dir,
+            undercut,
+            eps,
+            spacing,
+            publish=publish,
+            qc_preset_path=qc_preset_path,
+            print_qc_preset_path=print_qc_preset_path,
+        )
+        all_plans = (plan, *tuple(getattr(bundle, "extra_plans", ()) or ()))
+        extra_qc = self._compute_extended_guide_qc_worker(
+            result,
+            all_plans,
+            case_tag_prefix="guide_step7_package",
+            drilling_sequence=drilling_sequence,
+            export_pkg_preset_path=export_pkg_preset_path,
+            irrigation_preset_path=irrigation_preset_path,
+            sterilization_preset_path=sterilization_preset_path,
+            shrinkage_preset_path=shrinkage_preset_path,
+        )
+        return _GuideWorkerPayload(
+            result=result,
+            sleeve_qc=sleeve_qc_outcome,
+            print_qc=print_qc_outcome,
+            extra_qc=extra_qc,
+        )
+
+    @classmethod
+    def _unpack_extended_worker_results(
+        cls,
+        raw: Any,
+    ) -> Tuple[
+        Any,
+        Optional[Tuple[Optional[str], Optional[Dict[str, Any]]]],
+        Optional[Tuple[Optional[str], Optional[Dict[str, Any]]]],
+        Optional[Dict[str, Tuple[Optional[str], Optional[Dict[str, Any]]]]],
+    ]:
+        if isinstance(raw, _GuideWorkerPayload):
+            return raw.result, raw.sleeve_qc, raw.print_qc, raw.extra_qc
+        result, sleeve_qc, print_qc = cls._unpack_all_worker_results(raw)
+        return result, sleeve_qc, print_qc, None
+
+    def _clear_export_package_qc(self, *, text: str = "") -> None:
+        self.last_export_package_qc = None
+        self.last_export_package_diagnostics = None
+        self.export_package_qc_error = None
+        if self.export_package_qc_status is not None:
+            self.export_package_qc_status.setText(text)
+
+    def _clear_irrigation_stackup_qc(self, *, text: str = "") -> None:
+        self.last_irrigation_stackup_qc = None
+        self.last_irrigation_stackup_diagnostics = None
+        self.irrigation_stackup_qc_error = None
+        if self.irrigation_stackup_qc_status is not None:
+            self.irrigation_stackup_qc_status.setText(text)
+
+    def _clear_sterilization_qc(self) -> None:
+        self.last_sterilization_qc = None
+        self.last_sterilization_diagnostics = None
+        self.sterilization_qc_error = None
+        if self.sterilization_qc_banner is not None:
+            self.sterilization_qc_banner.setText("")
+            if hasattr(self.sterilization_qc_banner, "setVisible"):
+                self.sterilization_qc_banner.setVisible(False)
+
+    def _clear_shrinkage_qc(self) -> None:
+        self.last_shrinkage_qc = None
+        self.last_shrinkage_diagnostics = None
+        self.shrinkage_qc_error = None
+        if self.shrinkage_qc_banner is not None:
+            self.shrinkage_qc_banner.setText("")
+            if hasattr(self.shrinkage_qc_banner, "setVisible"):
+                self.shrinkage_qc_banner.setVisible(False)
+
+    def _clear_extended_qc(self, *, sync_note: bool = False) -> None:
+        self._clear_export_package_qc(text=EXPORT_PACKAGE_QC_SYNC_STATIC_NOTE if sync_note else "")
+        self._clear_irrigation_stackup_qc(text=IRRIGATION_STACKUP_QC_SYNC_STATIC_NOTE if sync_note else "")
+        self._clear_sterilization_qc()
+        self._clear_shrinkage_qc()
+
+    def _apply_export_package_qc_outcome(
+        self,
+        qc_outcome: Optional[Tuple[Optional[str], Optional[Dict[str, Any]]]],
+        *,
+        case_tag: str,
+    ) -> None:
+        """Commit #204 export-package QC outcome on UI thread (plain dashboard-safe dict + 1 status line)."""
+        if qc_outcome is None:
+            self._clear_export_package_qc()
+            return
+        err_code, bundle = qc_outcome
+        if err_code is not None or bundle is None:
+            self.last_export_package_qc = None
+            self.last_export_package_diagnostics = None
+            self.export_package_qc_error = "QC_UNAVAILABLE"
+            if self.export_package_qc_status is not None:
+                self.export_package_qc_status.setText(
+                    _first_status_line(format_guide_export_package_qc_status(None, error_code="QC_UNAVAILABLE"))
+                )
+            return
+        try:
+            qc_obj = bundle.get("qc")
+            rg = self._live_review_graph()
+            diag_ui = (
+                guide_export_package_diagnostics(qc_obj, case_tag=case_tag, review_graph=rg)
+                if qc_obj is not None
+                else bundle.get("diagnostics")
+            )
+            bundle_ui = dict(bundle)
+            bundle_ui["diagnostics"] = diag_ui
+            status_line = _first_status_line(format_guide_export_package_qc_status(bundle_ui))
+            overall = str(bundle_ui["overall_status"])
+            metrics = diag_ui.get("metrics") if isinstance(diag_ui, dict) else {}
+            f32_sec = diag_ui.get("stl_float32") if isinstance(diag_ui, dict) else {}
+            self.last_export_package_qc = qc_obj
+            self.last_export_package_diagnostics = {
+                "qc_kind": "guide_export_package",
+                "status": overall,
+                "overall_status": overall,
+                "upstream_status": str(diag_ui.get("status", "UNKNOWN")) if isinstance(diag_ui, dict) else "UNKNOWN",
+                "passed": bool(overall == "PASS"),
+                "failure_reasons": _clean_reason_list(bundle_ui.get("effective_failure_reasons")),
+                "adapter_reasons": _clean_reason_list(bundle_ui.get("adapter_reasons")),
+                "profile": str(bundle_ui.get("profile", "")),
+                "stl_float32_safe": bool(f32_sec.get("safe", False)) if isinstance(f32_sec, dict) else False,
+                "n_bom_sleeves": int(metrics.get("n_bom_sleeves", 0)) if isinstance(metrics, dict) else 0,
+                "n_open_matched_sleeves": int(metrics.get("n_open_matched_sleeves", 0)) if isinstance(metrics, dict) else 0,
+                "max_bore_radius_error_mm": _clean_plain_float(metrics.get("max_bore_radius_error_mm")) if isinstance(metrics, dict) else None,
+                "printer_calibration_verified": False,
+                "evidence_tier": "ESTIMATED",
+                "review_mode": "draft_ai",
+                "requires_doctor_confirmation": True,
+                "phi_free": True,
+                "review_graph_attached": rg is not None,
+                "review_graph_mutated": False,
+            }
+            self.export_package_qc_error = None
+            if self.export_package_qc_status is not None:
+                self.export_package_qc_status.setText(status_line)
+        except Exception:  # noqa: BLE001 - fail closed with zero echo on UI thread
+            self.last_export_package_qc = None
+            self.last_export_package_diagnostics = None
+            self.export_package_qc_error = "QC_UNAVAILABLE"
+            if self.export_package_qc_status is not None:
+                self.export_package_qc_status.setText(
+                    _first_status_line(format_guide_export_package_qc_status(None, error_code="QC_UNAVAILABLE"))
+                )
+
+    def _apply_irrigation_stackup_qc_outcome(
+        self,
+        qc_outcome: Optional[Tuple[Optional[str], Optional[Dict[str, Any]]]],
+        *,
+        case_tag: str,
+    ) -> None:
+        """Commit #213 irrigation & drill stackup QC outcome on UI thread (plain dict + 1 status line)."""
+        if qc_outcome is None:
+            self._clear_irrigation_stackup_qc()
+            return
+        err_code, bundle = qc_outcome
+        if err_code is not None or bundle is None:
+            self.last_irrigation_stackup_qc = None
+            self.last_irrigation_stackup_diagnostics = None
+            self.irrigation_stackup_qc_error = "QC_UNAVAILABLE"
+            if self.irrigation_stackup_qc_status is not None:
+                self.irrigation_stackup_qc_status.setText(
+                    _first_status_line(format_irrigation_drill_stackup_qc_status(None, error_code="QC_UNAVAILABLE"))
+                )
+            return
+        try:
+            qc_results = bundle.get("qc_results")
+            rg = self._live_review_graph()
+            diag_ui = bundle.get("diagnostics")
+            if diag_ui is not None and qc_results:
+                diag_ui = irrigation_drill_stackup_diagnostics(
+                    qc_results, case_tag=case_tag, review_graph=rg,
+                )
+            bundle_ui = dict(bundle)
+            bundle_ui["diagnostics"] = diag_ui
+            status_line = _first_status_line(format_irrigation_drill_stackup_qc_status(bundle_ui))
+            eff_status = str(bundle_ui["status"])
+            self.last_irrigation_stackup_qc = qc_results
+            self.last_irrigation_stackup_diagnostics = {
+                "qc_kind": "irrigation_drill_stackup",
+                "status": eff_status,
+                "overall_status": eff_status,
+                "upstream_status": str(bundle_ui.get("upstream_status", "UNKNOWN")),
+                "passed": bool(bundle_ui.get("passed", False)),
+                "failure_reasons": _clean_reason_list(bundle_ui.get("failure_reasons")),
+                "adapter_reasons": _clean_reason_list(bundle_ui.get("adapter_reasons")),
+                "n_sites": int(bundle_ui.get("n_sites", 0)),
+                "has_any_irrigation_vent": bool(bundle_ui.get("has_any_irrigation_vent", False)),
+                "all_sites_have_irrigation_vent": bool(bundle_ui.get("all_sites_have_irrigation_vent", False)),
+                "drill_stop_detected": bool(bundle_ui.get("drill_stop_detected", False)),
+                "min_worst_case_vital_clearance_mm": _clean_plain_float(diag_ui.get("min_worst_case_vital_clearance_mm")) if isinstance(diag_ui, dict) else None,
+                "max_cumulative_axial_overshoot_linear_mm": _clean_plain_float(diag_ui.get("max_cumulative_axial_overshoot_linear_mm")) if isinstance(diag_ui, dict) else None,
+                "max_cumulative_axial_overshoot_rss_mm": _clean_plain_float(diag_ui.get("max_cumulative_axial_overshoot_rss_mm")) if isinstance(diag_ui, dict) else None,
+                "max_angular_play_deg": _clean_plain_float(diag_ui.get("max_angular_play_deg")) if isinstance(diag_ui, dict) else None,
+                "max_apical_lateral_play_mm": _clean_plain_float(diag_ui.get("max_apical_lateral_play_mm")) if isinstance(diag_ui, dict) else None,
+                "evidence_tier": "ESTIMATED",
+                "review_mode": "draft_ai",
+                "requires_doctor_confirmation": True,
+                "phi_free": True,
+                "review_graph_attached": rg is not None,
+                "review_graph_mutated": False,
+            }
+            self.irrigation_stackup_qc_error = None
+            if self.irrigation_stackup_qc_status is not None:
+                self.irrigation_stackup_qc_status.setText(status_line)
+        except Exception:  # noqa: BLE001 - fail closed with zero echo on UI thread
+            self.last_irrigation_stackup_qc = None
+            self.last_irrigation_stackup_diagnostics = None
+            self.irrigation_stackup_qc_error = "QC_UNAVAILABLE"
+            if self.irrigation_stackup_qc_status is not None:
+                self.irrigation_stackup_qc_status.setText(
+                    _first_status_line(format_irrigation_drill_stackup_qc_status(None, error_code="QC_UNAVAILABLE"))
+                )
+
+    def _apply_sterilization_qc_outcome(
+        self,
+        qc_outcome: Optional[Tuple[Optional[str], Optional[Dict[str, Any]]]],
+        *,
+        case_tag: str,
+    ) -> None:
+        """Commit #210 sterilization QC on UI thread; banner is shown ONLY on FAIL (UNKNOWN stays silent)."""
+        if qc_outcome is None:
+            self._clear_sterilization_qc()
+            return
+        err_code, bundle = qc_outcome
+        if err_code is not None or bundle is None:
+            self._clear_sterilization_qc()
+            self.sterilization_qc_error = "QC_UNAVAILABLE"
+            return
+        try:
+            qc_results = bundle.get("qc_results")
+            rg = self._live_review_graph()
+            diag_ui = (
+                guide_sterilization_diagnostics(qc_results, case_tag=case_tag, review_graph=rg)
+                if qc_results is not None and not bundle.get("drill_stop_unmodeled", False)
+                else bundle.get("diagnostics")
+            )
+            bundle_ui = dict(bundle)
+            bundle_ui["diagnostics"] = diag_ui
+            eff_status = str(bundle_ui["status"])
+            status_text = format_guide_sterilization_qc_status(bundle_ui)
+            self.last_sterilization_qc = qc_results
+            self.last_sterilization_diagnostics = {
+                "qc_kind": "guide_sterilization",
+                "status": eff_status,
+                "overall_status": eff_status,
+                "upstream_status": str(bundle_ui.get("upstream_status", "UNKNOWN")),
+                "passed": bool(bundle_ui.get("passed", False)),
+                "failure_reasons": _clean_reason_list(bundle_ui.get("failure_reasons")),
+                "adapter_reasons": _clean_reason_list(bundle_ui.get("adapter_reasons")),
+                "n_sleeves": int(bundle_ui.get("n_sleeves", 0)),
+                "method": str(bundle_ui.get("method", "")),
+                "peak_temp_c": _clean_plain_float(bundle_ui.get("peak_temp_c")),
+                "exposure_min": _clean_plain_float(bundle_ui.get("exposure_min")),
+                "planned_cycles": int(bundle_ui.get("planned_cycles", 1)),
+                "min_guide_wall_thickness_mm": _clean_plain_float(bundle_ui.get("min_guide_wall_thickness_mm")),
+                "max_arch_span_drift_mm_overall": _clean_plain_float(diag_ui.get("max_arch_span_drift_mm_overall")) if isinstance(diag_ui, dict) else None,
+                "max_sleeve_bore_drift_mm_overall": _clean_plain_float(diag_ui.get("max_sleeve_bore_drift_mm_overall")) if isinstance(diag_ui, dict) else None,
+                "drill_stop_unmodeled": bool(bundle_ui.get("drill_stop_unmodeled", False)),
+                "evidence_tier": "ESTIMATED",
+                "review_mode": "draft_ai",
+                "requires_doctor_confirmation": True,
+                "phi_free": True,
+                "review_graph_attached": rg is not None,
+                "review_graph_mutated": False,
+            }
+            self.sterilization_qc_error = None
+            if self.sterilization_qc_banner is not None:
+                if eff_status == "FAIL":
+                    self.sterilization_qc_banner.setText(status_text)
+                    if hasattr(self.sterilization_qc_banner, "setVisible"):
+                        self.sterilization_qc_banner.setVisible(True)
+                else:
+                    self.sterilization_qc_banner.setText("")
+                    if hasattr(self.sterilization_qc_banner, "setVisible"):
+                        self.sterilization_qc_banner.setVisible(False)
+        except Exception:  # noqa: BLE001 - fail closed silently on UI thread
+            self._clear_sterilization_qc()
+            self.sterilization_qc_error = "QC_UNAVAILABLE"
+
+    def _apply_shrinkage_qc_outcome(
+        self,
+        qc_outcome: Optional[Tuple[Optional[str], Optional[Dict[str, Any]]]],
+        *,
+        case_tag: str,
+    ) -> None:
+        """Commit #211 shrinkage QC on UI thread; banner is shown ONLY on FAIL (UNKNOWN stays silent)."""
+        if qc_outcome is None:
+            self._clear_shrinkage_qc()
+            return
+        err_code, bundle = qc_outcome
+        if err_code is not None or bundle is None:
+            self._clear_shrinkage_qc()
+            self.shrinkage_qc_error = "QC_UNAVAILABLE"
+            return
+        try:
+            qc_obj = bundle.get("qc")
+            rg = self._live_review_graph()
+            diag_ui = (
+                guide_resin_shrinkage_diagnostics(qc_obj, case_tag=case_tag, review_graph=rg)
+                if qc_obj is not None
+                else bundle.get("diagnostics")
+            )
+            bundle_ui = dict(bundle)
+            bundle_ui["diagnostics"] = diag_ui
+            eff_status = str(bundle_ui["status"])
+            status_text = format_guide_shrinkage_qc_status(bundle_ui)
+            metrics = diag_ui.get("metrics") if isinstance(diag_ui, dict) else {}
+            self.last_shrinkage_qc = qc_obj
+            self.last_shrinkage_diagnostics = {
+                "qc_kind": "guide_shrinkage",
+                "status": eff_status,
+                "overall_status": eff_status,
+                "upstream_status": str(bundle_ui.get("upstream_status") or "UNKNOWN"),
+                "passed": bool(bundle_ui.get("passed", False)),
+                "failure_reasons": _clean_reason_list(bundle_ui.get("failure_reasons")),
+                "adapter_reasons": _clean_reason_list(bundle_ui.get("adapter_reasons")),
+                "n_sleeves": int(bundle_ui.get("n_sleeves", 0)),
+                "precompensated": bool(bundle_ui.get("precompensated", False)),
+                "drill_stop_detected": bool(bundle_ui.get("drill_stop_detected", False)),
+                "max_bore_radial_error_mm": _clean_plain_float(metrics.get("max_bore_radial_error_mm")) if isinstance(metrics, dict) else None,
+                "max_bore_ovality_mm": _clean_plain_float(metrics.get("max_bore_ovality_mm")) if isinstance(metrics, dict) else None,
+                "max_cross_arch_span_drift_mm": _clean_plain_float(metrics.get("max_cross_arch_span_drift_mm")) if isinstance(metrics, dict) else None,
+                "min_post_cure_wall_thickness_mm": _clean_plain_float(metrics.get("min_post_cure_wall_thickness_mm")) if isinstance(metrics, dict) else None,
+                "max_angular_axis_drift_deg": _clean_plain_float(metrics.get("max_angular_axis_drift_deg")) if isinstance(metrics, dict) else None,
+                "printer_calibration_verified": False,
+                "evidence_tier": "ESTIMATED",
+                "review_mode": "draft_ai",
+                "requires_doctor_confirmation": True,
+                "phi_free": True,
+                "review_graph_attached": rg is not None,
+                "review_graph_mutated": False,
+            }
+            self.shrinkage_qc_error = None
+            if self.shrinkage_qc_banner is not None:
+                if eff_status == "FAIL":
+                    self.shrinkage_qc_banner.setText(status_text)
+                    if hasattr(self.shrinkage_qc_banner, "setVisible"):
+                        self.shrinkage_qc_banner.setVisible(True)
+                else:
+                    self.shrinkage_qc_banner.setText("")
+                    if hasattr(self.shrinkage_qc_banner, "setVisible"):
+                        self.shrinkage_qc_banner.setVisible(False)
+        except Exception:  # noqa: BLE001 - fail closed silently on UI thread
+            self._clear_shrinkage_qc()
+            self.shrinkage_qc_error = "QC_UNAVAILABLE"
+
+    def _apply_extended_qc_outcomes(
+        self,
+        extra_qc: Optional[Dict[str, Tuple[Optional[str], Optional[Dict[str, Any]]]]],
+        *,
+        case_tag_prefix: str,
+    ) -> None:
+        if extra_qc is None:
+            self._clear_extended_qc()
+            return
+        self._apply_export_package_qc_outcome(
+            extra_qc.get("export_package"), case_tag=f"{case_tag_prefix}_pkg",
+        )
+        self._apply_irrigation_stackup_qc_outcome(
+            extra_qc.get("irrigation_stackup"), case_tag=f"{case_tag_prefix}_stackup",
+        )
+        self._apply_sterilization_qc_outcome(
+            extra_qc.get("sterilization"), case_tag=f"{case_tag_prefix}_steril",
+        )
+        self._apply_shrinkage_qc_outcome(
+            extra_qc.get("shrinkage"), case_tag=f"{case_tag_prefix}_shrink",
+        )
+
     def _export_actor(self) -> str:
         provider = getattr(self, "actor_provider", None)
         return str(provider()) if callable(provider) else ""
@@ -1244,6 +2241,7 @@ class GuideExportPanel:
         import qt
 
         export_actor = self._export_actor() if actor is None else actor
+        self._require_multi_sleeve_allowed()
         require_export(self.session, export_actor)
         require_plan_matches_approved(self.session, self._implant_plan())
         inputs = (self._revision, self._export_key())
@@ -1253,10 +2251,12 @@ class GuideExportPanel:
             folder = qt.QFileDialog.getExistingDirectory(self.widget, "Chọn thư mục lưu bản xuất")
         if not folder or inputs != (self._revision, self._export_key()):
             return
+        self._require_multi_sleeve_allowed()
         require_export(self.session, export_actor)
         output_dir = Path(folder) / f"guide-research-{uuid4().hex[:12]}"
         self.status.setText("Đang dựng máng từ vị trí implant (ESTIMATED)…")
         plan, mesh = self._implant_plan(), self._registered_mesh()
+        self._require_multi_sleeve_allowed(primary_plan=plan)
         require_plan_matches_approved(self.session, plan)
         result = self._run_from_pose(bundle, plan, mesh, output_dir, self._opt("undercut", 0.5),
                                      self._opt("eps", 0.05), self._opt("spacing", 0.23), publish=True,
@@ -1278,6 +2278,7 @@ class GuideExportPanel:
         self.status.setText("\n".join(lines))
         self._clear_sleeve_fit_qc(text=SLEEVE_QC_SYNC_STATIC_NOTE)
         self._clear_print_support_qc(text=PRINT_SUPPORT_QC_SYNC_STATIC_NOTE)
+        self._clear_extended_qc(sync_note=True)
 
     @staticmethod
     def _option_lines(metadata):
@@ -1359,7 +2360,8 @@ class GuideExportPanel:
                 _Identity(getattr(bundle, "volume_data", None)), seg.get("volume_sha256"), seg.get("mask_sha256"),
                 seg.get("input_sha256"),
                 tuple((k, _Identity(v)) for k, v in getattr(bundle, "masks", {}).items()),
-                self._processing_flags(), self._site_fdi(), self._landmark_key(), suggested, self._direction_key())
+                self._processing_flags(), self._site_fdi(), self._landmark_key(), suggested, self._direction_key(),
+                self._secondary_drafts_key(), self._window_drafts_key())
 
     def _clinic_preview_approved(self) -> bool:
         if not is_clinic_case(self.session):
@@ -1405,6 +2407,7 @@ class GuideExportPanel:
             self.status.setText("")
             self._clear_sleeve_fit_qc()
             self._clear_print_support_qc()
+            self._clear_extended_qc()
         if self._preview_inputs is not None and (not demo or self._preview_inputs != context):
             self._clear_preview()
             self.status.setText("")
@@ -1450,11 +2453,32 @@ class GuideExportPanel:
                     elif not has_pose:
                         s_tip = "Cần vị trí implant ở Bước 7 hoặc trục thủ công để kiểm tra sleeve offset."
                     else:
-                        s_tip = "Đo trực tiếp sleeve offset_mm và khe hở ống dẫn trên IOS đã ghép (chẩn đoán NHÁP)."
+                        s_tip = "Đo trực tiếp độ lệch sleeve và khe hở ống dẫn trên IOS đã ghép (chẩn đoán NHÁP)."
                     self.sleeve_check_button.setToolTip(s_tip)
             if hasattr(self, "undercut_heatmap_check"):
                 self.undercut_heatmap_check.setEnabled(allowed)
             can_simulate = self._drill_available()
+            needs_vendor = approval_required(self.session)
+            if self._drill_warning is not None and hasattr(self._drill_warning, "setText"):
+                self._drill_warning.setText(
+                    _VENDOR_DRILL_WARNING_TEXT if needs_vendor else _DEMO_DRILL_WARNING_TEXT
+                )
+            if hasattr(self, "drill_kit") and hasattr(self.drill_kit, "setVisible"):
+                self.drill_kit.setVisible(not needs_vendor)
+            if self.drill_status is not None:
+                if needs_vendor and allowed and self.session.is_real_case():
+                    status_txt = (
+                        "Kit hãng đã đối chiếu (chỉ đọc · cần bác sĩ xác nhận)."
+                        if can_simulate
+                        else MISSING_KIT_STATUS_TEXT
+                    )
+                    self.drill_status.setText(status_txt)
+                    if hasattr(self.drill_status, "setVisible"):
+                        self.drill_status.setVisible(True)
+                else:
+                    self.drill_status.setText("")
+                    if hasattr(self.drill_status, "setVisible"):
+                        self.drill_status.setVisible(False)
             self.drill_box.setEnabled(can_simulate)
             if not can_simulate or self.session.current_step != 7:
                 self.drill_box.collapsed = True
@@ -1486,6 +2510,7 @@ class GuideExportPanel:
         self._clear_preview()
         self._clear_sleeve_fit_qc()
         self._clear_print_support_qc()
+        self._clear_extended_qc()
         self.step.reset()
         self.status.setText("")
 
@@ -1508,6 +2533,7 @@ class GuideExportPanel:
         self.preview_node = self.last_preview = None
         self._clear_sleeve_fit_qc()
         self._clear_print_support_qc()
+        self._clear_extended_qc()
 
     def _on_preview(self) -> None:
         if (self._disposed or self._insertion_job or self._insertion_error
@@ -1517,12 +2543,14 @@ class GuideExportPanel:
         if hasattr(self, "_place"):
             self._place.setPlaceModeEnabled(False)
         try:
+            self._require_multi_sleeve_allowed()
             if is_clinic_case(self.session):
                 require_export(self.session, self._export_actor())
             key = self._preview_key()
             if key is None:
                 raise GuidePipelineError("Ghép IOS–CBCT ở Bước 4 và đặt implant ở Bước 7 trước khi xem máng")
             plan, mesh = self.session.current_real_pose().to_plan(), self._registered_mesh()
+            self._require_multi_sleeve_allowed(primary_plan=plan)
             if is_clinic_case(self.session):
                 require_plan_matches_approved(self.session, plan)
             # Tách mảng khỏi vòng đời model MRML trước khi đưa vào worker.
@@ -1530,13 +2558,22 @@ class GuideExportPanel:
             self._clear_preview()
             self._preview_dir = TemporaryDirectory(prefix="guide-preview-draft-")
             output_dir = Path(self._preview_dir.name) / "preview"
-            args = (self._snapshot(), plan, mesh, output_dir, self._opt("undercut", 0.5),
+            snapshot = self._snapshot(primary_plan=plan)
+            args = (snapshot, plan, mesh, output_dir, self._opt("undercut", 0.5),
                     self._opt("eps", 0.05))
             self._preview_inputs = key
             self._preview_plan = plan
             qc_preset_path = getattr(self, "_sleeve_fit_qc_preset_path", None)
+            vendor_seq = self._verified_vendor_drill_sequence()
             self._preview_future = self._executor.submit(
-                self._run_preview_with_qc, *args, qc_preset_path=qc_preset_path,
+                self._run_preview_with_extended_qc,
+                *args,
+                qc_preset_path=qc_preset_path,
+                drilling_sequence=vendor_seq,
+                export_pkg_preset_path=getattr(self, "_export_package_qc_preset_path", None),
+                irrigation_preset_path=getattr(self, "_irrigation_stackup_qc_preset_path", None),
+                sterilization_preset_path=getattr(self, "_sterilization_qc_preset_path", None),
+                shrinkage_preset_path=getattr(self, "_shrinkage_qc_preset_path", None),
             )
             self.status.setText(f"{PREVIEW_LABEL}\nĐang dựng máng…")
             self._preview_timer.start()
@@ -1547,7 +2584,12 @@ class GuideExportPanel:
             raise
         except (DecisionError, GuideError, ValueError, OSError, RuntimeError) as exc:
             self._clear_preview()
-            self.status.setText(_sanitize_status(f"{PREVIEW_LABEL}\nKhông dựng được máng: {exc}"))
+            msg = (
+                _format_step7_blocked_status(exc)
+                if _is_ios_registration_error(exc)
+                else _sanitize_status(f"Không dựng được máng: {exc}")
+            )
+            self.status.setText(f"{PREVIEW_LABEL}\n{msg}")
 
     def _finish_preview(self) -> None:
         if self._preview_future is None or not self._preview_future.done():
@@ -1561,6 +2603,13 @@ class GuideExportPanel:
                 self._clear_preview()
                 self.status.setText("")
                 return
+            if approval_required(self.session):
+                try:
+                    self._require_multi_sleeve_allowed()
+                except WorkflowGateError:
+                    self._clear_preview()
+                    self.status.setText("")
+                    return
             if is_clinic_case(self.session):
                 try:
                     live_pose = self.session.current_real_pose()
@@ -1578,7 +2627,7 @@ class GuideExportPanel:
                     self._clear_preview()
                     self.status.setText("")
                     return
-            result, qc_outcome, print_qc_outcome = self._unpack_all_worker_results(future.result())
+            result, qc_outcome, print_qc_outcome, extra_qc = self._unpack_extended_worker_results(future.result())
             # A geometry-only preview can omit the optional processing summary.
             # Publishing always rebuilds the guide and validates its own metadata.
             metadata = getattr(result, "metadata", None)
@@ -1597,11 +2646,17 @@ class GuideExportPanel:
                 self._apply_print_support_qc_outcome(print_qc_outcome, case_tag="guide_step7_preview_print")
             else:
                 self._clear_print_support_qc(text=PRINT_SUPPORT_QC_SYNC_STATIC_NOTE)
+            self._apply_extended_qc_outcomes(extra_qc, case_tag_prefix="guide_step7_preview")
         except Exception as exc:  # noqa: BLE001 - báo lỗi worker trên UI, không chuyển sang kết quả xuất
             from .chairside_panel import _sanitize_ui_status_text
 
             self._clear_preview()
-            self.status.setText(_sanitize_ui_status_text(f"{PREVIEW_LABEL}\nKhông dựng được máng: {exc}"))
+            msg = (
+                _format_step7_blocked_status(exc)
+                if _is_ios_registration_error(exc)
+                else _sanitize_ui_status_text(f"Không dựng được máng: {exc}")
+            )
+            self.status.setText(f"{PREVIEW_LABEL}\n{msg}")
         finally:
             self.refresh()
             if getattr(self, "on_change", None):
@@ -1618,7 +2673,7 @@ class GuideExportPanel:
         future.add_done_callback(lambda _done: package.discard())
         self.status.setText("Đã hủy xuất gói.")
 
-    def start_package(self, actor: str) -> None:
+    def start_package(self, actor: str, *, require_preview: bool = True) -> None:
         import qt
 
         if (self._disposed or self._insertion_job or self._package_job
@@ -1628,33 +2683,54 @@ class GuideExportPanel:
         self.refresh()
         if not self._clinician_allowed():
             raise WorkflowGateError("Cần chế độ bác sĩ và đầu vào hợp lệ để xuất gói.")
+        self._require_multi_sleeve_allowed()
         require_export(self.session, actor)
         if self._insertion_error:
             raise GuidePipelineError(f"BLOCKED · {self._insertion_error}")
         key = (self._revision, self._export_key())
         if not self._auto_mode() or key[1][5]:
             raise GuidePipelineError("Đường viền thủ công cần xuất riêng trong Nâng cao.")
-        if self.session.demo_mode and (self.last_preview is None or self._preview_inputs != self._preview_key()):
+        if (
+            require_preview
+            and self.session.demo_mode
+            and (self.last_preview is None or self._preview_inputs != self._preview_key())
+        ):
             raise GuidePipelineError("Cần xem trước máng đúng vị trí hiện tại.")
         folder = (self.output_dir_provider() if self.output_dir_provider else
                   qt.QFileDialog.getExistingDirectory(self.widget, "Chọn thư mục lưu gói nghiên cứu"))
         if not folder:
             return
+        self._require_multi_sleeve_allowed()
         require_export(self.session, actor)
         if key != (self._revision, self._export_key()):
             raise GuidePipelineError("Đầu vào đã đổi khi chọn thư mục. Hãy kiểm tra lại.")
         plan = self._implant_plan()
+        self._require_multi_sleeve_allowed(primary_plan=plan)
         require_plan_matches_approved(self.session, plan)
         mesh = tuple(a.copy() for a in self._registered_mesh())
-        snapshot = self._snapshot()
+        snapshot = self._snapshot(primary_plan=plan)
         package = Package(Path(folder), self._opt("spacing", 0.23), options=snapshot.guide_options)
         try:
             qc_preset_path = getattr(self, "_sleeve_fit_qc_preset_path", None)
             print_qc_preset_path = getattr(self, "_print_support_qc_preset_path", None)
+            vendor_seq = self._verified_vendor_drill_sequence()
             future = self._executor.submit(
-                self._run_package_with_all_qc, snapshot, plan, mesh, package.folder,
-                self._opt("undercut", 0.5), self._opt("eps", 0.05), package.spacing,
-                publish=True, qc_preset_path=qc_preset_path, print_qc_preset_path=print_qc_preset_path,
+                self._run_package_with_extended_qc,
+                snapshot,
+                plan,
+                mesh,
+                package.folder,
+                self._opt("undercut", 0.5),
+                self._opt("eps", 0.05),
+                package.spacing,
+                publish=True,
+                qc_preset_path=qc_preset_path,
+                print_qc_preset_path=print_qc_preset_path,
+                drilling_sequence=vendor_seq,
+                export_pkg_preset_path=getattr(self, "_export_package_qc_preset_path", None),
+                irrigation_preset_path=getattr(self, "_irrigation_stackup_qc_preset_path", None),
+                sterilization_preset_path=getattr(self, "_sterilization_qc_preset_path", None),
+                shrinkage_preset_path=getattr(self, "_shrinkage_qc_preset_path", None),
             )
         except Exception:
             self._package_plan = None
@@ -1679,6 +2755,7 @@ class GuideExportPanel:
         self._package_timer.stop()
 
         def check() -> None:
+            self._require_multi_sleeve_allowed(primary_plan=submitted_plan)
             require_export(self.session, actor)
             plan_to_check = submitted_plan
             if plan_to_check is None and approval_required(self.session):
@@ -1708,18 +2785,20 @@ class GuideExportPanel:
             return self.session.export_demo_report(folder, actor)
 
         try:
-            raw_result, qc_outcome, print_qc_outcome = self._unpack_all_worker_results(future.result())
+            raw_result, qc_outcome, print_qc_outcome, extra_qc = self._unpack_extended_worker_results(future.result())
             self.last_result = package.publish(raw_result, render, check)
             self.status.setText("\n".join([f"Đã lưu STL nghiên cứu, metadata và PDF ({Path(package.destination).name})",
                                            *self._option_lines(self.last_result.metadata)]))
             self._apply_sleeve_fit_qc_outcome(qc_outcome, case_tag="guide_step7_package")
             self._apply_print_support_qc_outcome(print_qc_outcome, case_tag="guide_step7_package_print")
+            self._apply_extended_qc_outcomes(extra_qc, case_tag_prefix="guide_step7_package")
         except Exception as exc:
             from .chairside_panel import _sanitize_ui_status_text
 
             package.discard()
             self._clear_sleeve_fit_qc()
             self._clear_print_support_qc()
+            self._clear_extended_qc()
             self.status.setText(_sanitize_ui_status_text(f"Không xuất được gói. {exc}"))
         finally:
             self._package_job = None
@@ -1733,21 +2812,33 @@ class GuideExportPanel:
 
         if (self._disposed or self._insertion_job or self._insertion_error
                 or not self._clinician_allowed()
+                or getattr(self, "_preview_future", None) is not None
                 or getattr(self, "_package_job", None) or getattr(self, "_suggestion_job", None)):
             return
         self._place.setPlaceModeEnabled(False)
-        self._reset()
-        self.refresh()
-        self.export_button.setEnabled(False)
         try:
             bundle = self.session.demo_bundle
             if bundle is None:
                 raise GuidePipelineError("Cần nạp ca để xác định hàm trên hay hàm dưới")
             actor = self._export_actor()
+            self._require_multi_sleeve_allowed()
             require_export(self.session, actor)
             if self._auto_mode():
+                # Opus §C.2: route auto-mode export asynchronously through staging Package -> UI-thread check().
+                if (
+                    getattr(self, "_executor", None) is not None
+                    and getattr(self, "_package_timer", None) is not None
+                ):
+                    self.start_package(actor, require_preview=False)
+                    return
+                self._reset()
+                self.refresh()
+                self.export_button.setEnabled(False)
                 self._export_from_pose(bundle, actor=actor)
                 return
+            self._reset()
+            self.refresh()
+            self.export_button.setEnabled(False)
             if self._using_suggestion():
                 raise GuidePipelineError("Đường nướu gắn với IOS đã ghép và vị trí trụ hiện tại. "
                                          "Bỏ chọn model, trục và cửa sổ thủ công.")
@@ -1755,6 +2846,7 @@ class GuideExportPanel:
             if opening is None:
                 raise GuidePipelineError("Cần chọn phía mở hốc sleeve")
             plan = self._implant_plan()
+            self._require_multi_sleeve_allowed(primary_plan=plan)
             require_plan_matches_approved(self.session, plan)
             channel = self._value("channel")
             sleeve = SleeveSpec(channel, self._value("outer"), self._value("height"), self._value("offset"))
@@ -1780,6 +2872,7 @@ class GuideExportPanel:
                 folder = qt.QFileDialog.getExistingDirectory(self.widget, "Chọn thư mục lưu bản xuất")
             if not folder or inputs != (self._revision, self._export_key()):
                 return
+            self._require_multi_sleeve_allowed(primary_plan=plan)
             require_export(self.session, actor)
             require_plan_matches_approved(self.session, plan)
             require_plan_matches_approved(self.session, self._implant_plan())
@@ -1800,6 +2893,7 @@ class GuideExportPanel:
             self.status.setText("\n".join(lines))
             self._clear_sleeve_fit_qc(text=SLEEVE_QC_SYNC_STATIC_NOTE)
             self._clear_print_support_qc(text=PRINT_SUPPORT_QC_SYNC_STATIC_NOTE)
+            self._clear_extended_qc(sync_note=True)
         except WorkflowGateError as exc:
             from .chairside_panel import _sanitize_ui_status_text
 

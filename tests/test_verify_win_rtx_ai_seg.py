@@ -957,3 +957,44 @@ def test_zero_qt_or_slicer_imports_at_module_load() -> None:
     )
     assert proc.returncode == 0, proc.stderr
     assert proc.stdout.strip() == "OK"
+
+
+def test_windows_readiness_strict_zero_findings_and_explicit_utf8_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import check_windows_readiness
+
+    findings = check_windows_readiness.scan_file(SCRIPT_PATH, ROOT)
+    assert findings == [], [f.format() for f in findings]
+
+    recorded: list[tuple[list[str], dict[str, Any]]] = []
+
+    def fake_run(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        recorded.append((list(cmd), dict(kwargs)))
+        out = "100, 11900, 12000\n" if "--query-gpu=" in " ".join(cmd) else "1234\n"
+        return subprocess.CompletedProcess(list(cmd), 0, stdout=out, stderr="")
+
+    monkeypatch.setattr(verifier.subprocess, "run", fake_run)
+    monkeypatch.setattr(verifier, "_resolve_nvidia_smi_exe", lambda sys_platform=None: "nvidia-smi")
+    monkeypatch.setattr(verifier, "_subprocess_creationflags", lambda sys_platform=None: 0x08000000)
+
+    probe_env = {"HF_HUB_OFFLINE": "1", "CUSTOM_KEY": "keep"}
+    rc, stdout, stderr = verifier._default_probe_runner(["python", "-c", "pass"], probe_env, 12.0)
+    assert (rc, stderr) == (0, "")
+    assert stdout
+
+    assert verifier._query_nvidia_smi_vram_mib(sys_platform="win32") == (100.0, 11900.0, 12000.0)
+    assert verifier._query_gpu_compute_pids(sys_platform="win32") == frozenset({1234})
+
+    assert len(recorded) == 3
+    for _cmd, kw in recorded:
+        assert kw["env"]["PYTHONUTF8"] == "1"
+        assert kw["creationflags"] == 0x08000000
+        assert kw["shell"] is False
+        assert kw["check"] is False
+    assert recorded[0][1]["env"]["HF_HUB_OFFLINE"] == "1"
+    assert recorded[0][1]["env"]["CUSTOM_KEY"] == "keep"
+    assert "PYTHONUTF8" not in probe_env
+    assert recorded[0][1]["timeout"] == 12.0
+    assert recorded[1][1]["timeout"] == 5.0
+    assert recorded[2][1]["timeout"] == 5.0

@@ -31,8 +31,9 @@ from ivn.phi_f06_guard import (
     validate_clean_identifier as _guard_validate_clean_identifier,
 )
 from ivn.crown import (
-    CollisionSettings, CrownError, VirtualCrownSpec, _overlaps, _surface_distance_mm,
-    _unit_direction, _validate_vec3, generate_virtual_crown, resolve_collisions_bsr,
+    CollisionSettings, CrownError, VirtualCrownSpec, _make_validated_mesh, _overlaps,
+    _resolve_collisions_bsr_impl, _surface_distance_mm, _unit_direction, _validate_vec3,
+    generate_virtual_crown,
 )
 from ivn.crown_eval import (
     CrownEvalConfig, _mesh_query, _number, _points, margin_seal_gap_mm,
@@ -427,19 +428,22 @@ def build_bridge(design: BridgeDesign, *, insertion_pose_lps: np.ndarray,
     proximal = tuple(_gap(bridge, mesh, "proximal",
                           max(collision_settings.min_proximal_gap_mm, cfg.proximal_band_mm[0]))
                      for mesh in adj_meshes)
+    bridge_tok = _make_validated_mesh(bridge.vertices, bridge.faces, role="crown")
     if len(adj_meshes) <= 2:
-        result = resolve_collisions_bsr((v, f), adj_meshes, opposing_mesh=design.opposing_mesh,
-                                        settings=settings)
+        result = _resolve_collisions_bsr_impl(
+            bridge_tok, adj_meshes, opposing_mesh=design.opposing_mesh, settings=settings
+        )
         if result.modes:
             raise BridgeError("Bridge adjustment would alter confirmed supports")
     else:
-        result = resolve_collisions_bsr((v, f), adj_meshes[:2], opposing_mesh=design.opposing_mesh,
-                                        settings=settings)
+        result = _resolve_collisions_bsr_impl(
+            bridge_tok, adj_meshes[:2], opposing_mesh=design.opposing_mesh, settings=settings
+        )
         if result.modes:
             raise BridgeError("Bridge adjustment would alter confirmed supports")
         for start_idx in range(2, len(adj_meshes), 2):
-            extra_res = resolve_collisions_bsr(
-                (v, f), adj_meshes[start_idx:start_idx + 2], opposing_mesh=design.opposing_mesh,
+            extra_res = _resolve_collisions_bsr_impl(
+                bridge_tok, adj_meshes[start_idx:start_idx + 2], opposing_mesh=design.opposing_mesh,
                 settings=settings,
             )
             if extra_res.modes:
@@ -1011,23 +1015,105 @@ def _v291_loop_signed_area_centroid(
     v_p: np.ndarray,
     u_q: np.ndarray,
     v_q: np.ndarray,
+    *,
+    _in_errstate: bool = False,
 ) -> Tuple[float, float, float]:
-    u0 = float(np.mean(u_p))
-    v0 = float(np.mean(v_p))
+    n_inv = 1.0 / float(u_p.size)
+    u0 = float(u_p.sum()) * n_inv
+    v0 = float(v_p.sum()) * n_inv
     au = u_p - u0
     av = v_p - v0
     bu = u_q - u0
     bv = v_q - v0
-    with np.errstate(over="ignore", invalid="ignore"):
+    if _in_errstate:
         c = au * bv - bu * av
-        area_signed = 0.5 * float(np.sum(c))
+        area_signed = 0.5 * float(c.sum())
         if not math.isfinite(area_signed) or abs(area_signed) <= 1e-15:
             return area_signed, u0, v0
-        mu = float(np.sum((au + bu) * c)) / 6.0
-        mv = float(np.sum((av + bv) * c)) / 6.0
+        mu = float(np.dot(au + bu, c)) / 6.0
+        mv = float(np.dot(av + bv, c)) / 6.0
+        return area_signed, u0 + mu / area_signed, v0 + mv / area_signed
+    with np.errstate(over="ignore", invalid="ignore"):
+        c = au * bv - bu * av
+        area_signed = 0.5 * float(c.sum())
+        if not math.isfinite(area_signed) or abs(area_signed) <= 1e-15:
+            return area_signed, u0, v0
+        mu = float(np.dot(au + bu, c)) / 6.0
+        mv = float(np.dot(av + bv, c)) / 6.0
         cu = u0 + mu / area_signed
         cv = v0 + mv / area_signed
     return area_signed, cu, cv
+
+
+def _v291_build_x_interval_index(
+    lo: np.ndarray,
+    hi: np.ndarray,
+    block_size: int = 256,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, int]:
+    """Build exact blocked-max sorted interval index for 1D ``[lo, hi]`` queries (zero rounding)."""
+    if isinstance(block_size, bool) or not isinstance(block_size, (int, np.integer)) or int(block_size) < 1:
+        raise ValueError("block_size must be a positive integer")
+    bs = int(block_size)
+    lo_arr = np.asarray(lo, dtype=np.float64)
+    hi_arr = np.asarray(hi, dtype=np.float64)
+    if lo_arr.ndim != 1 or hi_arr.shape != lo_arr.shape:
+        raise ValueError("lo and hi must be 1D arrays of equal shape")
+    n = int(lo_arr.shape[0])
+    if n == 0:
+        empty_i = np.empty(0, dtype=np.int64)
+        empty_f = np.empty(0, dtype=np.float64)
+        return empty_i, empty_f, empty_f, empty_f, bs
+    order = np.argsort(lo_arr, kind="quicksort")
+    lo_s = np.ascontiguousarray(lo_arr[order], dtype=np.float64)
+    hi_s = np.ascontiguousarray(hi_arr[order], dtype=np.float64)
+    n_blocks = (n + bs - 1) // bs
+    pad = n_blocks * bs - n
+    if pad:
+        hi_pad = np.empty(n_blocks * bs, dtype=np.float64)
+        hi_pad[:n] = hi_s
+        hi_pad[n:] = -math.inf
+    else:
+        hi_pad = hi_s
+    # Use fmax (not max) so a single NaN hi cannot poison valid intervals in the same block.
+    block_max_hi = np.fmax.reduce(hi_pad.reshape(n_blocks, bs), axis=1)
+    return order, lo_s, hi_s, block_max_hi, bs
+
+
+def _v291_query_x_intervals(
+    x_index: Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, int],
+    lo_upper: float,
+    hi_lower: float,
+    *,
+    strict_lo: bool,
+    inclusive_hi: bool,
+) -> np.ndarray:
+    """Return sorted original indices matching ``(lo < lo_upper)``/``<=`` and ``(hi >= hi_lower)``/``>``."""
+    order, lo_s, hi_s, block_max_hi, block_size = x_index
+    if order.size == 0 or math.isnan(lo_upper) or math.isnan(hi_lower):
+        return np.empty(0, dtype=np.int64)
+    end = int(np.searchsorted(lo_s, lo_upper, side="left" if strict_lo else "right"))
+    if end == 0:
+        return np.empty(0, dtype=np.int64)
+    n_blocks = (end + block_size - 1) // block_size
+    blk_hi = block_max_hi[:n_blocks]
+    ok_blks = np.flatnonzero(blk_hi >= hi_lower if inclusive_hi else blk_hi > hi_lower)
+    if ok_blks.size == 0:
+        return np.empty(0, dtype=np.int64)
+    parts: List[np.ndarray] = []
+    for b_i in ok_blks.tolist():
+        s0 = b_i * block_size
+        s1 = s0 + block_size
+        if s1 > end:
+            s1 = end
+        sub_hi = hi_s[s0:s1]
+        m = (sub_hi >= hi_lower) if inclusive_hi else (sub_hi > hi_lower)
+        if np.any(m):
+            parts.append(order[s0:s1][m])
+    if not parts:
+        return np.empty(0, dtype=np.int64)
+    out = parts[0] if len(parts) == 1 else np.concatenate(parts)
+    out = np.sort(out, kind="quicksort")
+    return out
 
 
 def _v291_slice_bridge_plane(
@@ -1036,18 +1122,25 @@ def _v291_slice_bridge_plane(
     station_x: float,
     *,
     face_comp_ids: Optional[np.ndarray] = None,
+    x_index: Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, int]] = None,
+    _in_errstate: bool = False,
 ) -> Dict[str, Any]:
     """Exact half-open mesh-plane slice at x = station_x in local (e_x, e_y=occlusal, e_z=BL) frame."""
-    x_tri = local_v[faces, 0]
-    lo = x_tri.min(axis=1)
-    hi = x_tri.max(axis=1)
-    active_idx = np.flatnonzero((lo < station_x) & (hi >= station_x))
+    if x_index is not None:
+        active_idx = _v291_query_x_intervals(
+            x_index, station_x, station_x, strict_lo=True, inclusive_hi=True
+        )
+    else:
+        x_tri = local_v[faces, 0]
+        lo = x_tri.min(axis=1)
+        hi = x_tri.max(axis=1)
+        active_idx = np.flatnonzero((lo < station_x) & (hi >= station_x))
     active = faces[active_idx]
     if active.shape[0] < 3:
         raise BridgeError("Empty or insufficient bridge cross-section at station")
 
     before = local_v[active, 0] < station_x
-    after = np.roll(before, -1, axis=1)
+    after = before[:, (1, 2, 0)]
     n_verts = int(local_v.shape[0])
 
     def _cross(mask: np.ndarray, reverse: bool) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -1057,12 +1150,19 @@ def _v291_slice_bridge_plane(
             low, high = high, low
         a = local_v[low]
         b = local_v[high]
-        with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        if _in_errstate:
             denom = b[:, 0] - a[:, 0]
             if np.any(denom <= 0.0) or not np.all(np.isfinite(denom)):
                 raise BridgeError("Degenerate cross-section edge crossing")
             t = (station_x - a[:, 0]) / denom
             pts_yz = a[:, 1:] + t[:, None] * (b[:, 1:] - a[:, 1:])
+        else:
+            with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+                denom = b[:, 0] - a[:, 0]
+                if np.any(denom <= 0.0) or not np.all(np.isfinite(denom)):
+                    raise BridgeError("Degenerate cross-section edge crossing")
+                t = (station_x - a[:, 0]) / denom
+                pts_yz = a[:, 1:] + t[:, None] * (b[:, 1:] - a[:, 1:])
         if not np.all(np.isfinite(pts_yz)):
             raise BridgeError("Non-finite cross-section intersection point")
         keys = low.astype(np.int64) * n_verts + high.astype(np.int64)
@@ -1073,12 +1173,14 @@ def _v291_slice_bridge_plane(
     if len(p_yz) < 3 or len(p_yz) != len(q_yz):
         raise BridgeError("Open or empty bridge cross-section")
 
+    start_keys_l = start_keys.tolist()
+    end_keys_l = end_keys.tolist()
     edges: Dict[int, int] = {}
-    for idx_e, k in enumerate(start_keys.tolist()):
+    for idx_e, k in enumerate(start_keys_l):
         if k in edges:
             raise BridgeError("Non-manifold branched bridge cross-section")
         edges[k] = idx_e
-    if set(edges.keys()) != set(end_keys.tolist()):
+    if len(edges) != len(end_keys_l) or edges.keys() != set(end_keys_l):
         raise BridgeError("Open or non-closed bridge cross-section")
 
     loops: List[List[int]] = []
@@ -1094,7 +1196,7 @@ def _v291_slice_bridge_plane(
         while key in edges:
             e_idx = edges.pop(key)
             loop.append(e_idx)
-            key = int(end_keys[e_idx])
+            key = end_keys_l[e_idx]
         if key != start_key or len(loop) < 3:
             raise BridgeError("Open or degenerate bridge cross-section loop")
         loops.append(loop)
@@ -1107,7 +1209,9 @@ def _v291_slice_bridge_plane(
         v_p = p_yz[idx_arr, 0]
         u_q = q_yz[idx_arr, 1]
         v_q = q_yz[idx_arr, 0]
-        area_s, cu, cv = _v291_loop_signed_area_centroid(u_p, v_p, u_q, v_q)
+        area_s, cu, cv = _v291_loop_signed_area_centroid(
+            u_p, v_p, u_q, v_q, _in_errstate=_in_errstate
+        )
         if not (math.isfinite(area_s) and math.isfinite(cu) and math.isfinite(cv)):
             raise BridgeError("Non-finite cross-section loop geometry")
         if abs(area_s) <= 1e-12:
@@ -1153,42 +1257,63 @@ def _v291_slice_bridge_plane(
                 raise BridgeError("Ambiguous multi-loop bridge cross-section")
             active_outer = dists[0][2]
 
-    enclosed_holes = [
-        rec for rec in hole_loops
-        if _v291_point_in_loop_2d(
-            active_outer["u_p"],
-            active_outer["v_p"],
-            active_outer["u_q"],
-            active_outer["v_q"],
-            float(rec["u_p"][0]),
-            float(rec["v_p"][0]),
+    if not hole_loops:
+        enclosed_holes: List[Dict[str, Any]] = []
+    else:
+        enclosed_holes = [
+            rec for rec in hole_loops
+            if _v291_point_in_loop_2d(
+                active_outer["u_p"],
+                active_outer["v_p"],
+                active_outer["u_q"],
+                active_outer["v_q"],
+                float(rec["u_p"][0]),
+                float(rec["v_p"][0]),
+            )
+        ]
+
+    if not enclosed_holes:
+        u_all_p = active_outer["u_p"]
+        v_all_p = active_outer["v_p"]
+        u_all_q = active_outer["u_q"]
+        v_all_q = active_outer["v_q"]
+        net_area = active_outer["area_signed"]
+        net_cu = active_outer["centroid_u"]
+        net_cv = active_outer["centroid_v"]
+    else:
+        active_rings = [active_outer, *enclosed_holes]
+        u_all_p = np.concatenate([r["u_p"] for r in active_rings])
+        v_all_p = np.concatenate([r["v_p"] for r in active_rings])
+        u_all_q = np.concatenate([r["u_q"] for r in active_rings])
+        v_all_q = np.concatenate([r["v_q"] for r in active_rings])
+        net_area, net_cu, net_cv = _v291_loop_signed_area_centroid(
+            u_all_p, v_all_p, u_all_q, v_all_q, _in_errstate=_in_errstate
         )
-    ]
-
-    active_rings = [active_outer, *enclosed_holes]
-    u_all_p = np.concatenate([r["u_p"] for r in active_rings])
-    v_all_p = np.concatenate([r["v_p"] for r in active_rings])
-    u_all_q = np.concatenate([r["u_q"] for r in active_rings])
-    v_all_q = np.concatenate([r["v_q"] for r in active_rings])
-
-    net_area, net_cu, net_cv = _v291_loop_signed_area_centroid(u_all_p, v_all_p, u_all_q, v_all_q)
     if not (math.isfinite(net_area) and math.isfinite(net_cu) and math.isfinite(net_cv)) or net_area <= 0.0:
         raise BridgeError("Invalid or non-positive cross-section area")
 
     # Exact Green's theorem second moment of area I_occ = integral((v - v_c)^2 dA) about centroidal axis.
-    with np.errstate(over="ignore", invalid="ignore"):
+    if _in_errstate:
         du_p = u_all_p - net_cu
         dv_p = v_all_p - net_cv
         du_q = u_all_q - net_cu
         dv_q = v_all_q - net_cv
         cross_c = du_p * dv_q - du_q * dv_p
-        i_occ = float(np.sum((dv_p * dv_p + dv_p * dv_q + dv_q * dv_q) * cross_c)) / 12.0
+        i_occ = float(np.dot(dv_p * dv_p + dv_p * dv_q + dv_q * dv_q, cross_c)) / 12.0
+    else:
+        with np.errstate(over="ignore", invalid="ignore"):
+            du_p = u_all_p - net_cu
+            dv_p = v_all_p - net_cv
+            du_q = u_all_q - net_cu
+            dv_q = v_all_q - net_cv
+            cross_c = du_p * dv_q - du_q * dv_p
+            i_occ = float(np.dot(dv_p * dv_p + dv_p * dv_q + dv_q * dv_q, cross_c)) / 12.0
 
     outer_u = active_outer["u_p"]
     outer_v = active_outer["v_p"]
-    h_mm = float(np.max(outer_v) - np.min(outer_v))
-    w_mm = float(np.max(outer_u) - np.min(outer_u))
-    y_max = float(np.max(np.abs(outer_v - net_cv)))
+    h_mm = float(outer_v.max() - outer_v.min())
+    w_mm = float(outer_u.max() - outer_u.min())
+    y_max = float(np.abs(outer_v - net_cv).max())
     if (
         not (math.isfinite(i_occ) and math.isfinite(h_mm) and math.isfinite(w_mm) and math.isfinite(y_max))
         or i_occ <= 0.0
@@ -1441,85 +1566,90 @@ def _v291_select_critical_vertex_planes(
     if n_s < 3:
         raise BridgeError("Insufficient span-crossing triangles along bridge connector")
 
-    enter_order = np.argsort(s_xlo, kind="mergesort").tolist()
-    exit_order = np.argsort(s_xhi, kind="mergesort").tolist()
+    enter_order = np.argsort(s_xlo, kind="mergesort")
+    exit_order = np.argsort(s_xhi, kind="mergesort")
     xlo_l = s_xlo.tolist()
     xhi_l = s_xhi.tolist()
-    slabs_l = list(
-        zip(
-            xp0.tolist(), up0.tolist(), vp0.tolist(), sup.tolist(), svp.tolist(),
-            xq0.tolist(), uq0.tolist(), vq0.tolist(), suq.tolist(), svq.tolist(),
-        )
-    )
+    enter_l = enter_order.tolist()
+    exit_l = exit_order.tolist()
+    slab_arr = np.column_stack((xp0, up0, vp0, sup, svp, xq0, uq0, vq0, suq, svq))
+    slab_arr = np.ascontiguousarray(slab_arr, dtype=np.float64)
 
-    active: Dict[int, Tuple[float, float, float, float, float, float, float, float, float, float]] = {}
+    cap = max(64, min(n_s, 1024))
+    act_buf = np.empty((cap, 10), dtype=np.float64)
+    act_ids = np.empty(cap, dtype=np.int64)
+    slot_of: Dict[int, int] = {}
+    n_act = 0
     p_en = 0
     p_ex = 0
     work_ops = 0
     work_limit = 8_000_000
 
     def _eval_at(x_eval: float) -> Tuple[float, float, float, float, float, float]:
-        nonlocal p_en, p_ex, work_ops
-        while p_en < n_s and xlo_l[enter_order[p_en]] < x_eval:
-            sid = enter_order[p_en]
+        nonlocal p_en, p_ex, work_ops, n_act, cap, act_buf, act_ids
+        while p_en < n_s and xlo_l[enter_l[p_en]] < x_eval:
+            sid = enter_l[p_en]
             if xhi_l[sid] > x_eval:
-                active[sid] = slabs_l[sid]
+                if n_act == cap:
+                    new_cap = cap * 2
+                    new_buf = np.empty((new_cap, 10), dtype=np.float64)
+                    new_buf[:n_act] = act_buf
+                    new_ids = np.empty(new_cap, dtype=np.int64)
+                    new_ids[:n_act] = act_ids
+                    act_buf = new_buf
+                    act_ids = new_ids
+                    cap = new_cap
+                act_buf[n_act] = slab_arr[sid]
+                act_ids[n_act] = sid
+                slot_of[sid] = n_act
+                n_act += 1
             p_en += 1
-        while p_ex < n_s and xhi_l[exit_order[p_ex]] <= x_eval:
-            active.pop(exit_order[p_ex], None)
+        while p_ex < n_s and xhi_l[exit_l[p_ex]] <= x_eval:
+            sid_out = exit_l[p_ex]
+            slot = slot_of.pop(sid_out, None)
+            if slot is not None:
+                n_act -= 1
+                if slot < n_act:
+                    moved_sid = int(act_ids[n_act])
+                    act_buf[slot] = act_buf[n_act]
+                    act_ids[slot] = moved_sid
+                    slot_of[moved_sid] = slot
             p_ex += 1
-        n_act = len(active)
         if n_act < 3:
             raise BridgeError("Empty cross-section gap detected during bridge exact area sweep")
         work_ops += n_act
         if work_ops > work_limit:
             raise BridgeError("Bridge mesh exceeds exact cross-section sweep budget")
 
-        u_min = math.inf
-        u_max = -math.inf
-        v_min = math.inf
-        v_max = -math.inf
-        sum_2a = 0.0
-        sum_6mv = 0.0
-        sum_12iv0 = 0.0
-        sum_u = 0.0
-        sum_v = 0.0
-        sum_u2 = 0.0
-        sum_v2 = 0.0
+        buf = act_buf[:n_act]
+        dxp_v = x_eval - buf[:, 0]
+        up_v = buf[:, 1] + buf[:, 3] * dxp_v
+        vp_v = buf[:, 2] + buf[:, 4] * dxp_v
+        dxq_v = x_eval - buf[:, 5]
+        uq_v = buf[:, 6] + buf[:, 8] * dxq_v
+        vq_v = buf[:, 7] + buf[:, 9] * dxq_v
 
-        for sxp0, sup0, svp0, ssup, ssvp, sxq0, suq0, svq0, ssuq, ssvq in active.values():
-            dxp_v = x_eval - sxp0
-            up_v = sup0 + ssup * dxp_v
-            vp_v = svp0 + ssvp * dxp_v
-            dxq_v = x_eval - sxq0
-            uq_v = suq0 + ssuq * dxq_v
-            vq_v = svq0 + ssvq * dxq_v
+        u_min_p = float(up_v.min())
+        u_min_q = float(uq_v.min())
+        u_min = u_min_p if u_min_p < u_min_q else u_min_q
+        u_max_p = float(up_v.max())
+        u_max_q = float(uq_v.max())
+        u_max = u_max_p if u_max_p > u_max_q else u_max_q
+        v_min_p = float(vp_v.min())
+        v_min_q = float(vq_v.min())
+        v_min = v_min_p if v_min_p < v_min_q else v_min_q
+        v_max_p = float(vp_v.max())
+        v_max_q = float(vq_v.max())
+        v_max = v_max_p if v_max_p > v_max_q else v_max_q
 
-            if up_v < u_min:
-                u_min = up_v
-            if up_v > u_max:
-                u_max = up_v
-            if uq_v < u_min:
-                u_min = uq_v
-            if uq_v > u_max:
-                u_max = uq_v
-            if vp_v < v_min:
-                v_min = vp_v
-            if vp_v > v_max:
-                v_max = vp_v
-            if vq_v < v_min:
-                v_min = vq_v
-            if vq_v > v_max:
-                v_max = vq_v
-
-            cross_v = up_v * vq_v - uq_v * vp_v
-            sum_2a += cross_v
-            sum_6mv += (vp_v + vq_v) * cross_v
-            sum_12iv0 += (vp_v * vp_v + vp_v * vq_v + vq_v * vq_v) * cross_v
-            sum_u += up_v
-            sum_v += vp_v
-            sum_u2 += up_v * up_v
-            sum_v2 += vp_v * vp_v
+        cross_v = up_v * vq_v - uq_v * vp_v
+        sum_2a = float(cross_v.sum())
+        sum_6mv = float(np.dot(vp_v + vq_v, cross_v))
+        sum_12iv0 = float(np.dot(vp_v * vp_v + vp_v * vq_v + vq_v * vq_v, cross_v))
+        sum_u = float(up_v.sum())
+        sum_v = float(vp_v.sum())
+        sum_u2 = float(np.dot(up_v, up_v))
+        sum_v2 = float(np.dot(vp_v, vp_v))
 
         if not (math.isfinite(sum_2a) and math.isfinite(sum_6mv) and math.isfinite(sum_12iv0)):
             raise BridgeError("Non-finite cross-section moment during bridge sweep")
@@ -1774,12 +1904,18 @@ def _v291_interval_y_kinks(
     span_len: float,
     *,
     max_kinks: int = 32,
+    edge_x_index: Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, int]] = None,
 ) -> List[float]:
     """Exact interior y-envelope crossing planes y_i(x)=y_j(x) on unchanged-topology interval (xa, xb)."""
     x0, x1, y0, sy, _z0, _sz = edge_data
     eps_ov = 1e-9 * span_len
-    mask = (x0 <= xa + eps_ov) & (x1 >= xb - eps_ov)
-    idx = np.flatnonzero(mask)
+    if edge_x_index is not None:
+        idx = _v291_query_x_intervals(
+            edge_x_index, xa + eps_ov, xb - eps_ov, strict_lo=False, inclusive_hi=True
+        )
+    else:
+        mask = (x0 <= xa + eps_ov) & (x1 >= xb - eps_ov)
+        idx = np.flatnonzero(mask)
     if idx.size < 2:
         return []
     m_arr = sy[idx]
@@ -2715,8 +2851,18 @@ def evaluate_bridge_connector_and_pontic_qc(
     # P1-03: Validate every connected shell and track the single connected load path spanning [0, span_len].
     bf_conn = _v291_connected_bridge_component(bv, local_b, bf, span_len)
 
+    # Precompute exact blocked-max sorted x-interval index once for all ~2,300 plane slices.
+    _bx_tri = local_b[bf_conn, 0]
+    bridge_x_index = _v291_build_x_interval_index(_bx_tri.min(axis=1), _bx_tri.max(axis=1))
+
     stations = np.linspace(0.0, span_len, n_st + 2, dtype=np.float64)[1:-1]
-    nominal_slices: List[Dict[str, Any]] = [_v291_slice_bridge_plane(local_b, bf_conn, float(x_s)) for x_s in stations]
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        nominal_slices: List[Dict[str, Any]] = [
+            _v291_slice_bridge_plane(
+                local_b, bf_conn, float(x_s), x_index=bridge_x_index, _in_errstate=True
+            )
+            for x_s in stations
+        ]
 
     # P1-02 + AUDIT-V2103 P1-1/P1-2:
     # 1) Exact O(E log E) active-edge Y/Z envelope sweep across ALL unique interior vertex planes
@@ -2738,6 +2884,7 @@ def evaluate_bridge_connector_and_pontic_qc(
             all_cluster_hi[-1] = float(xv)
 
     edge_data = _v291_extract_x_edges(local_b, bf_conn, span_len)
+    edge_x_index = _v291_build_x_interval_index(edge_data[0], edge_data[1])
     uniq_vx, vx_budget_exceeded = _v291_select_critical_vertex_planes(
         all_uniq_vx, all_cluster_hi, local_b, bf_conn, span_len, req_area, req_modulus, req_height,
     )
@@ -2754,112 +2901,117 @@ def evaluate_bridge_connector_and_pontic_qc(
             return cache_map[cache_xs[pos]]
         if pos > 0 and abs(cache_xs[pos - 1] - x_val) <= tol_c:
             return cache_map[cache_xs[pos - 1]]
-        sl = _v291_slice_bridge_plane(local_b, bf_conn, x_val)
+        sl = _v291_slice_bridge_plane(
+            local_b, bf_conn, x_val, x_index=bridge_x_index, _in_errstate=True
+        )
         cache_xs.insert(pos, x_val)
         cache_map[x_val] = sl
         extra_slices.append(sl)
         return sl
 
-    for idx_v, x_v in enumerate(uniq_vx):
-        prev_x = breakpoints[idx_v]
-        next_x = breakpoints[idx_v + 2]
-        d_l = min(1e-7 * span_len, 0.01 * (x_v - prev_x))
-        d_r = min(1e-7 * span_len, 0.01 * (next_x - x_v))
-        _slice_cached(x_v)
-        if d_l > 1e-12 * span_len:
-            _slice_cached(x_v - d_l)
-        if d_r > 1e-12 * span_len:
-            _slice_cached(x_v + d_r)
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        for idx_v, x_v in enumerate(uniq_vx):
+            prev_x = breakpoints[idx_v]
+            next_x = breakpoints[idx_v + 2]
+            d_l = min(1e-7 * span_len, 0.01 * (x_v - prev_x))
+            d_r = min(1e-7 * span_len, 0.01 * (next_x - x_v))
+            _slice_cached(x_v)
+            if d_l > 1e-12 * span_len:
+                _slice_cached(x_v - d_l)
+            if d_r > 1e-12 * span_len:
+                _slice_cached(x_v + d_r)
 
-    non_prismatic_intervals: List[Tuple[float, float, float, List[float]]] = []
-    for i_bp in range(len(breakpoints) - 1):
-        xa = breakpoints[i_bp]
-        xb = breakpoints[i_bp + 1]
-        dx_int = xb - xa
-        if dx_int <= 2e-9 * span_len:
-            continue
-        delta_ep = min(1e-7 * span_len, 0.01 * dx_int)
-        x_l = xa + delta_ep
-        x_r = xb - delta_ep
-        x_m = 0.5 * (xa + xb)
-        s_m = _slice_cached(x_m)
-        s_l = _slice_cached(x_l)
-        s_r = _slice_cached(x_r)
+        non_prismatic_intervals: List[Tuple[float, float, float, List[float]]] = []
+        for i_bp in range(len(breakpoints) - 1):
+            xa = breakpoints[i_bp]
+            xb = breakpoints[i_bp + 1]
+            dx_int = xb - xa
+            if dx_int <= 2e-9 * span_len:
+                continue
+            delta_ep = min(1e-7 * span_len, 0.01 * dx_int)
+            x_l = xa + delta_ep
+            x_r = xb - delta_ep
+            x_m = 0.5 * (xa + xb)
+            s_m = _slice_cached(x_m)
+            s_l = _slice_cached(x_l)
+            s_r = _slice_cached(x_r)
 
-        # Exact quadratic minimizer for A(t) on linear-vertex interval.
-        a_l, a_m, a_r = s_l["area_mm2"], s_m["area_mm2"], s_r["area_mm2"]
-        a2 = 2.0 * (a_l + a_r - 2.0 * a_m)
-        if a2 > 1e-12 * max(1.0, a_l, a_r):
-            t_star = (3.0 * a_l + a_r - 4.0 * a_m) / (2.0 * a2)
-            if 0.01 < t_star < 0.99:
-                _slice_cached(x_l + t_star * (x_r - x_l))
+            # Exact quadratic minimizer for A(t) on linear-vertex interval.
+            a_l, a_m, a_r = s_l["area_mm2"], s_m["area_mm2"], s_r["area_mm2"]
+            a2 = 2.0 * (a_l + a_r - 2.0 * a_m)
+            if a2 > 1e-12 * max(1.0, a_l, a_r):
+                t_star = (3.0 * a_l + a_r - 4.0 * a_m) / (2.0 * a2)
+                if 0.01 < t_star < 0.99:
+                    _slice_cached(x_l + t_star * (x_r - x_l))
 
-        is_prismatic = (
-            max(abs(a_l - a_m), abs(a_r - a_m), abs(a_l - a_r)) <= 1e-9 * max(1.0, a_m)
-            and max(abs(s_l["height_mm"] - s_m["height_mm"]), abs(s_r["height_mm"] - s_m["height_mm"]), abs(s_l["height_mm"] - s_r["height_mm"])) <= 1e-9 * max(1.0, s_m["height_mm"])
-            and max(abs(s_l["section_modulus_mm3"] - s_m["section_modulus_mm3"]), abs(s_r["section_modulus_mm3"] - s_m["section_modulus_mm3"]), abs(s_l["section_modulus_mm3"] - s_r["section_modulus_mm3"])) <= 1e-9 * max(1.0, s_m["section_modulus_mm3"])
-        )
-        if not is_prismatic:
-            # P1-2: Exact O(K log K) y-envelope crossing planes y_i(x)=y_j(x) on (xa, xb).
-            y_kinks = _v291_interval_y_kinks(edge_data, xa, xb, span_len, max_kinks=32)
-            for xk_i in y_kinks:
-                _slice_cached(xk_i)
-            prio = min(
-                min(s_l["area_mm2"], s_m["area_mm2"], s_r["area_mm2"]) / req_area,
-                min(s_l["section_modulus_mm3"], s_m["section_modulus_mm3"], s_r["section_modulus_mm3"]) / req_modulus,
-                min(s_l["height_mm"], s_m["height_mm"], s_r["height_mm"]) / req_height,
+            is_prismatic = (
+                max(abs(a_l - a_m), abs(a_r - a_m), abs(a_l - a_r)) <= 1e-9 * max(1.0, a_m)
+                and max(abs(s_l["height_mm"] - s_m["height_mm"]), abs(s_r["height_mm"] - s_m["height_mm"]), abs(s_l["height_mm"] - s_r["height_mm"])) <= 1e-9 * max(1.0, s_m["height_mm"])
+                and max(abs(s_l["section_modulus_mm3"] - s_m["section_modulus_mm3"]), abs(s_r["section_modulus_mm3"] - s_m["section_modulus_mm3"]), abs(s_l["section_modulus_mm3"] - s_r["section_modulus_mm3"])) <= 1e-9 * max(1.0, s_m["section_modulus_mm3"])
             )
-            non_prismatic_intervals.append((prio, x_l, x_r, y_kinks))
+            if not is_prismatic:
+                # P1-2: Exact O(K log K) y-envelope crossing planes y_i(x)=y_j(x) on (xa, xb).
+                y_kinks = _v291_interval_y_kinks(
+                    edge_data, xa, xb, span_len, max_kinks=32, edge_x_index=edge_x_index
+                )
+                for xk_i in y_kinks:
+                    _slice_cached(xk_i)
+                prio = min(
+                    min(s_l["area_mm2"], s_m["area_mm2"], s_r["area_mm2"]) / req_area,
+                    min(s_l["section_modulus_mm3"], s_m["section_modulus_mm3"], s_r["section_modulus_mm3"]) / req_modulus,
+                    min(s_l["height_mm"], s_m["height_mm"], s_r["height_mm"]) / req_height,
+                )
+                non_prismatic_intervals.append((prio, x_l, x_r, y_kinks))
 
-    # 1-D Golden-section refinement for Z(x) (and h(x) on subsampled dense meshes) across
-    # prioritized non-prismatic sub-brackets (on exact single-topology intervals, h(x) is
-    # strictly linear between consecutive y_kinks so its global minimum is already exact!).
-    if non_prismatic_intervals:
-        vx_was_subsampled = len(uniq_vx) < len(all_uniq_vx)
-        refine_metrics = ("height_mm", "section_modulus_mm3") if vx_was_subsampled else ("section_modulus_mm3",)
-        sub_brackets: List[Tuple[float, float, float, str]] = []
-        for _prio, xl_i, xr_i, y_kinks in non_prismatic_intervals:
-            sub_pts = [xl_i, *y_kinks, xr_i]
-            for j_s in range(len(sub_pts) - 1):
-                a_s = sub_pts[j_s]
-                b_s = sub_pts[j_s + 1]
-                if b_s - a_s <= 1e-6 * span_len:
-                    continue
-                sa_s = _slice_cached(a_s)
-                sb_s = _slice_cached(b_s)
-                for m_key in refine_metrics:
-                    denom_m = req_height if m_key == "height_mm" else req_modulus
-                    p_sub = min(sa_s[m_key], sb_s[m_key]) / denom_m
-                    sub_brackets.append((p_sub, a_s, b_s, m_key))
-        sub_brackets.sort(key=lambda item: item[0])
-        inv_phi = 0.5 * (math.sqrt(5.0) - 1.0)
-        inv_phi2 = 1.0 - inv_phi
-        refine_budget = 256
-        refine_used = 0
-        for _p_sub, a_g, b_g, metric_key in sub_brackets:
-            if refine_used >= refine_budget:
-                break
-            c_g = a_g + inv_phi2 * (b_g - a_g)
-            d_g = a_g + inv_phi * (b_g - a_g)
-            fc = _slice_cached(c_g)[metric_key]
-            fd = _slice_cached(d_g)[metric_key]
-            refine_used += 2
-            for _it in range(20):
-                if b_g - a_g <= 1e-6 * span_len or refine_used >= refine_budget:
+        # 1-D Golden-section refinement for Z(x) (and h(x) on subsampled dense meshes) across
+        # prioritized non-prismatic sub-brackets (on exact single-topology intervals, h(x) is
+        # strictly linear between consecutive y_kinks so its global minimum is already exact!).
+        if non_prismatic_intervals:
+            vx_was_subsampled = len(uniq_vx) < len(all_uniq_vx)
+            refine_metrics = ("height_mm", "section_modulus_mm3") if vx_was_subsampled else ("section_modulus_mm3",)
+            sub_brackets: List[Tuple[float, float, float, str]] = []
+            for _prio, xl_i, xr_i, y_kinks in non_prismatic_intervals:
+                sub_pts = [xl_i, *y_kinks, xr_i]
+                for j_s in range(len(sub_pts) - 1):
+                    a_s = sub_pts[j_s]
+                    b_s = sub_pts[j_s + 1]
+                    if b_s - a_s <= 1e-6 * span_len:
+                        continue
+                    sa_s = _slice_cached(a_s)
+                    sb_s = _slice_cached(b_s)
+                    for m_key in refine_metrics:
+                        denom_m = req_height if m_key == "height_mm" else req_modulus
+                        p_sub = min(sa_s[m_key], sb_s[m_key]) / denom_m
+                        sub_brackets.append((p_sub, a_s, b_s, m_key))
+            sub_brackets.sort(key=lambda item: item[0])
+            inv_phi = 0.5 * (math.sqrt(5.0) - 1.0)
+            inv_phi2 = 1.0 - inv_phi
+            refine_budget = 256
+            refine_used = 0
+            for _p_sub, a_g, b_g, metric_key in sub_brackets:
+                if refine_used >= refine_budget:
                     break
-                if fc <= fd:
-                    b_g = d_g
-                    d_g = c_g
-                    fd = fc
-                    c_g = a_g + inv_phi2 * (b_g - a_g)
-                    fc = _slice_cached(c_g)[metric_key]
-                else:
-                    a_g = c_g
-                    c_g = d_g
-                    fc = fd
-                    d_g = a_g + inv_phi * (b_g - a_g)
-                    fd = _slice_cached(d_g)[metric_key]
-                refine_used += 1
+                c_g = a_g + inv_phi2 * (b_g - a_g)
+                d_g = a_g + inv_phi * (b_g - a_g)
+                fc = _slice_cached(c_g)[metric_key]
+                fd = _slice_cached(d_g)[metric_key]
+                refine_used += 2
+                for _it in range(20):
+                    if b_g - a_g <= 1e-6 * span_len or refine_used >= refine_budget:
+                        break
+                    if fc <= fd:
+                        b_g = d_g
+                        d_g = c_g
+                        fd = fc
+                        c_g = a_g + inv_phi2 * (b_g - a_g)
+                        fc = _slice_cached(c_g)[metric_key]
+                    else:
+                        a_g = c_g
+                        c_g = d_g
+                        fc = fd
+                        d_g = a_g + inv_phi * (b_g - a_g)
+                        fd = _slice_cached(d_g)[metric_key]
+                    refine_used += 1
 
     all_slices = nominal_slices + extra_slices
 

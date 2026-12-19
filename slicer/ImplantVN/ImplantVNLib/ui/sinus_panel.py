@@ -1,22 +1,351 @@
 """Qt controls for the maxillary sinus ROI preview and RBH check."""
 from __future__ import annotations
 
-from dataclasses import replace
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, replace
+import logging
 import math
+import os
 from pathlib import Path
 from collections.abc import Mapping
+import sys
+import time
 from typing import Any, Callable
+import unicodedata
 
 import numpy as np
 
+from ivn.ai_anatomy_extractors import (
+    PROTOCOL_CRESTAL_SINUS_LIFT,
+    PROTOCOL_LATERAL_WINDOW_SINUS_LIFT,
+    PROTOCOL_NO_SINUS_OVERLYING,
+    PROTOCOL_NO_SUBANTRAL_BONE,
+    PROTOCOL_STANDARD_IMPLANT,
+    AnatomyExtractionError,
+    SinusFloorRBHProfile,
+    extract_sinus_floor_rbh_profile,
+)
+from ivn.bone_graft_reduction_sim import (
+    ALLOWED_DOME_PROFILES,
+    DEFAULT_PROSTHETIC_SPACE_MM,
+    BoneGraftReductionError,
+    BoneReductionSimResult,
+    SinusGraftDomeResult,
+    SocketJumpingGapResult,
+    estimate_sinus_graft_dome_volume,
+    estimate_socket_jumping_gap_volume,
+    simulate_bone_reduction_plane,
+)
 from ivn.frames import FrameError
-from ivn.geom.grid import GeometryError, LabelMap
+from ivn.geom.grid import GeometryError, LabelMap, assert_affine_matches
 from ivn.graft_region import GraftRegionError
 from ivn.review import ReviewGraph as _REVIEW_GRAPH_CLS
 from ivn.sinus import SinusError
 from ivn.sinus_lift import SinusLiftPlanSpec
 
 from ..logic import lateral_sinus_window_step, sinus_step
+
+_LOGGER = logging.getLogger(__name__)
+_SINUS_POLL_MS = 80
+_BUSY_SINUS_TEXT = "Đang tính xoang hàm… (đang phân đoạn ROI và đo RBH)"
+_STALE_SINUS_TEXT = "Đầu vào đã thay đổi — vui lòng chạy lại phân đoạn xoang."
+
+SINUS_POINT_LABELS_VI: dict[str, str] = {
+    "seed": unicodedata.normalize("NFC", "ImplantVN • Hạt giống xoang"),
+    "site": unicodedata.normalize("NFC", "ImplantVN • Điểm mào xương"),
+    "direction": unicodedata.normalize("NFC", "ImplantVN • Hướng ghép sống hàm"),
+    "window_center": unicodedata.normalize("NFC", "ImplantVN • Tâm cửa sổ xoang bên"),
+}
+SINUS_POINT_LABELS_ASCII: dict[str, str] = {
+    "seed": "ImplantVN - Hat giong xoang",
+    "site": "ImplantVN - Diem mao xuong",
+    "direction": "ImplantVN - Huong ghep song ham",
+    "window_center": "ImplantVN - Tam cua so xoang ben",
+}
+_VTK_VIET_SENTINELS: tuple[str, ...] = tuple(
+    dict.fromkeys(
+        ("\u0110", "\u0111", "\u01a1", "\u01b0", "\u1ec3", "\u1ea1", "\u1ed1", "\u2022")
+        + tuple(ch for label in SINUS_POINT_LABELS_VI.values() for ch in label if ord(ch) > 127)
+    )
+)
+_FONT_VERIFY_CACHE: dict[tuple[str, int, int], bool] = {}
+
+
+@dataclass(frozen=True)
+class _ImplantSnapshot:
+    """Immutable snapshot of implant pose passed to background sinus worker thread."""
+
+    platform_lps: Any
+    axis_lps: Any
+    diameter_mm: Any
+    length_mm: Any
+
+
+def _snapshot_vec3(value: Any) -> Any:
+    if value is None or isinstance(value, (bool, np.bool_, str, bytes)):
+        return value
+    if isinstance(value, np.ndarray):
+        return np.array(value, copy=True)
+    if isinstance(value, (tuple, list)):
+        return tuple(value)
+    return value
+
+
+def _implant_pose_key(implant: Any) -> Any:
+    if implant is None:
+        return None
+    return (
+        tuple(implant.platform_lps),
+        tuple(implant.axis_lps),
+        implant.diameter_mm,
+        implant.length_mm,
+    )
+
+
+def _snapshot_implant(implant: Any) -> _ImplantSnapshot | None:
+    if implant is None:
+        return None
+    return _ImplantSnapshot(
+        platform_lps=_snapshot_vec3(getattr(implant, "platform_lps", None)),
+        axis_lps=_snapshot_vec3(getattr(implant, "axis_lps", None)),
+        diameter_mm=getattr(implant, "diameter_mm", None),
+        length_mm=getattr(implant, "length_mm", None),
+    )
+
+
+def _compute_sinus_job(job: dict[str, Any]) -> sinus_step.SinusStepResult:
+    """Pure-Python/NumPy worker entry point for sinus segmentation and RBH (zero MRML/Qt)."""
+    return sinus_step.run_sinus_step(
+        job["volume"],
+        seed_lps=job["seed"],
+        preset=job["preset"],
+        site_lps=job["site"],
+        implant=job["implant"],
+        lift_spec=job["lift_spec"],
+    )
+
+
+def _candidate_vietnamese_font_paths() -> list[Path]:
+    """Return portable OS candidate TrueType fonts with Vietnamese glyph coverage."""
+    if sys.platform == "darwin":
+        return [
+            Path("/System/Library/Fonts/Supplemental/Arial.ttf"),
+            Path("/System/Library/Fonts/Supplemental/Arial Unicode.ttf"),
+            Path("/Library/Fonts/Arial Unicode.ttf"),
+            Path("/System/Library/Fonts/Supplemental/Tahoma.ttf"),
+        ]
+    if sys.platform == "win32":
+        windir = os.environ.get("WINDIR") or os.environ.get("SystemRoot")
+        if not windir:
+            return []
+        fonts_dir = Path(windir) / "Fonts"
+        return [
+            fonts_dir / "arial.ttf",
+            fonts_dir / "segoeui.ttf",
+            fonts_dir / "tahoma.ttf",
+        ]
+    return [
+        Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+        Path("/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf"),
+        Path("/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"),
+        Path("/usr/share/fonts/dejavu/DejaVuSans.ttf"),
+    ]
+
+
+def _font_supports_vietnamese(font_path: Path, vtk_mod: Any) -> bool:
+    """Check whether VTK FreeType can rasterize Vietnamese sentinel glyphs from ``font_path``."""
+    try:
+        st = font_path.stat()
+    except OSError:
+        return False
+    if not font_path.is_file():
+        return False
+    cache_key = (str(font_path), int(st.st_size), int(st.st_mtime_ns))
+    cached = _FONT_VERIFY_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    font_file_enum = getattr(vtk_mod, "VTK_FONT_FILE", None)
+    tp_cls = getattr(vtk_mod, "vtkTextProperty", None)
+    ft_cls = getattr(vtk_mod, "vtkFreeTypeTools", None)
+    img_cls = getattr(vtk_mod, "vtkImageData", None)
+    if font_file_enum is None or tp_cls is None or ft_cls is None or img_cls is None:
+        _FONT_VERIFY_CACHE[cache_key] = False
+        return False
+    try:
+        ft = ft_cls.GetInstance()
+        if ft is None:
+            _FONT_VERIFY_CACHE[cache_key] = False
+            return False
+        tp = tp_cls()
+        tp.SetFontFamily(font_file_enum)
+        tp.SetFontFile(str(font_path))
+        tp.SetFontSize(24)
+        tp.SetColor(1.0, 1.0, 1.0)
+        for ch in _VTK_VIET_SENTINELS:
+            img = img_cls()
+            dims = [0, 0]
+            ok = ft.RenderString(tp, ch, 72, img, dims)
+            if not ok or dims[0] <= 0 or dims[1] <= 0:
+                _FONT_VERIFY_CACHE[cache_key] = False
+                return False
+            pt_data = img.GetPointData()
+            scalars = pt_data.GetScalars() if pt_data is not None else None
+            if scalars is None or scalars.GetNumberOfTuples() <= 0:
+                _FONT_VERIFY_CACHE[cache_key] = False
+                return False
+            n_comp = int(scalars.GetNumberOfComponents())
+            if float(scalars.GetRange(max(0, n_comp - 1))[1]) <= 0.0:
+                _FONT_VERIFY_CACHE[cache_key] = False
+                return False
+    except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+        _LOGGER.debug("Font verification failed for %s (%s)", font_path, type(exc).__name__)
+        _FONT_VERIFY_CACHE[cache_key] = False
+        return False
+    _FONT_VERIFY_CACHE[cache_key] = True
+    return True
+
+
+def find_vtk_vietnamese_font(candidates: tuple[Path | str, ...] | None = None) -> str | None:
+    """Locate a verified Unicode TrueType font usable by VTK FreeType for Vietnamese labels."""
+    try:
+        import vtk  # type: ignore
+    except ImportError:
+        return None
+    paths = [Path(p) for p in candidates] if candidates is not None else _candidate_vietnamese_font_paths()
+    for path in paths:
+        if _font_supports_vietnamese(path, vtk):
+            return str(path)
+    return None
+
+
+def apply_vtk_vietnamese_font(display_node: Any, font_path: str | None = None) -> bool:
+    """Configure ``vtkMRMLMarkupsDisplayNode`` text property with a Vietnamese-capable TTF font."""
+    if display_node is None:
+        return False
+    get_tp = getattr(display_node, "GetTextProperty", None)
+    if not callable(get_tp):
+        return False
+    tp = get_tp()
+    if tp is None:
+        return False
+    try:
+        import vtk  # type: ignore
+    except ImportError:
+        return False
+    vtk_font_file = getattr(vtk, "VTK_FONT_FILE", None)
+    set_family = getattr(tp, "SetFontFamily", None)
+    set_file = getattr(tp, "SetFontFile", None)
+    if vtk_font_file is None or not callable(set_family) or not callable(set_file):
+        return False
+    if font_path is not None:
+        target = Path(font_path)
+        if not _font_supports_vietnamese(target, vtk):
+            return False
+        resolved = str(target)
+    else:
+        resolved = find_vtk_vietnamese_font()
+        if not resolved:
+            return False
+    set_family(vtk_font_file)
+    set_file(resolved)
+    modified = getattr(display_node, "Modified", None)
+    if callable(modified):
+        modified()
+    return True
+
+
+def ensure_sinus_point_label_and_font(
+    node: Any,
+    kind: str,
+    *,
+    font_path: str | None = None,
+) -> bool:
+    """Apply Vietnamese TTF font to a markups node; fall back to ASCII Vietnamese if unavailable."""
+    if node is None:
+        return False
+    get_dn = getattr(node, "GetDisplayNode", None)
+    dn = get_dn() if callable(get_dn) else None
+    if dn is None:
+        create_dn = getattr(node, "CreateDefaultDisplayNodes", None)
+        if callable(create_dn):
+            create_dn()
+            dn = get_dn() if callable(get_dn) else None
+    font_ok = apply_vtk_vietnamese_font(dn, font_path=font_path)
+    if not font_ok and dn is not None:
+        get_tp = getattr(dn, "GetTextProperty", None)
+        tp = get_tp() if callable(get_tp) else None
+        vtk_mod = sys.modules.get("vtk")
+        vtk_font_file = getattr(vtk_mod, "VTK_FONT_FILE", None) if vtk_mod is not None else None
+        vtk_arial = getattr(vtk_mod, "VTK_ARIAL", None) if vtk_mod is not None else None
+        get_family = getattr(tp, "GetFontFamily", None) if tp is not None else None
+        set_family = getattr(tp, "SetFontFamily", None) if tp is not None else None
+        set_file = getattr(tp, "SetFontFile", None) if tp is not None else None
+        if (
+            tp is not None
+            and vtk_font_file is not None
+            and callable(get_family)
+            and get_family() == vtk_font_file
+        ):
+            changed = False
+            if callable(set_file):
+                set_file("")
+                changed = True
+            if vtk_arial is not None and callable(set_family):
+                set_family(vtk_arial)
+                changed = True
+            modified = getattr(dn, "Modified", None)
+            if changed and callable(modified):
+                modified()
+    vi_base = SINUS_POINT_LABELS_VI[kind]
+    ascii_base = SINUS_POINT_LABELS_ASCII[kind]
+    target_base = vi_base if font_ok else ascii_base
+    alt_base = ascii_base if font_ok else vi_base
+    set_name = getattr(node, "SetName", None)
+    get_name = getattr(node, "GetName", None)
+    if callable(set_name):
+        current_name = get_name() if callable(get_name) else None
+        if current_name != target_base:
+            set_name(target_base)
+    get_count = getattr(node, "GetNumberOfControlPoints", None)
+    get_label = getattr(node, "GetNthControlPointLabel", None)
+    set_label = getattr(node, "SetNthControlPointLabel", None)
+    if callable(get_count) and callable(get_label) and callable(set_label):
+        try:
+            count = int(get_count())
+        except (TypeError, ValueError):
+            count = 0
+        for idx in range(max(0, count)):
+            cur = get_label(idx)
+            if isinstance(cur, str):
+                cur_nfc = unicodedata.normalize("NFC", cur)
+                if cur_nfc.startswith(alt_base):
+                    set_label(idx, target_base + cur_nfc[len(alt_base):])
+    return font_ok
+
+
+def create_sinus_point_node(kind: str, *, font_path: str | None = None) -> Any:
+    """Create a sinus markups fiducial node with verified Vietnamese VTK font or ASCII fallback."""
+    node = sinus_step.create_point_node(SINUS_POINT_LABELS_VI[kind])
+    ensure_sinus_point_label_and_font(node, kind, font_path=font_path)
+    return node
+
+
+_AI_SINUS_RBH_BTN_TEXT = "AI đo sàn xoang & chiều cao xương RBH (Nháp)"
+_AI_GRAFT_SIM_BTN_TEXT = "Mô phỏng ghép xương xoang / hạ mào xương"
+_AI_DRAFT_HEADER = "BẢN NHÁP AI (draft_ai / ESTIMATED) · Cần bác sĩ xác nhận · CHƯA duyệt CS-2."
+_DOME_PROFILE_KEYS: tuple[str, ...] = ("ellipsoid", "paraboloid", "cylinder")
+_DOME_PROFILE_LABELS: tuple[str, ...] = (
+    "Elipxoit (ellipsoid)",
+    "Parabol (paraboloid)",
+    "Trụ (cylinder)",
+)
+_RBH_PROTOCOL_BADGES: dict[str, str] = {
+    PROTOCOL_STANDARD_IMPLANT: "[CHUẨN · Standard ≥8 mm]",
+    PROTOCOL_CRESTAL_SINUS_LIFT: "[NÂNG QUA MÀO · Crestal 4–8 mm]",
+    PROTOCOL_LATERAL_WINDOW_SINUS_LIFT: "[CỬA SỔ BÊN · Lateral <4 mm]",
+    PROTOCOL_NO_SINUS_OVERLYING: "[KHÔNG CÓ XOANG PHÍA TRÊN]",
+    PROTOCOL_NO_SUBANTRAL_BONE: "[KHÔNG CÓ XƯƠNG DƯỚI XOANG · UNKNOWN]",
+}
 
 
 def _sanitize_status(text: str) -> str:
@@ -25,7 +354,240 @@ def _sanitize_status(text: str) -> str:
     return _sanitize_ui_status_text(text)
 
 
+def _qt_current_index(combo: Any) -> int:
+    if combo is None:
+        return -1
+    raw = getattr(combo, "currentIndex", -1)
+    val = raw() if callable(raw) else raw
+    if isinstance(val, (bool, np.bool_)) or not isinstance(val, (int, np.integer)):
+        return -1
+    return int(val)
+
+
+def _qt_wrap_safe_button(qt: Any, button: Any, tooltip: str) -> None:
+    set_tip = getattr(button, "setToolTip", None)
+    if callable(set_tip):
+        set_tip(tooltip)
+    set_min_w = getattr(button, "setMinimumWidth", None)
+    if callable(set_min_w):
+        set_min_w(0)
+    sp_cls = getattr(qt, "QSizePolicy", None)
+    ignored = getattr(sp_cls, "Ignored", None) if sp_cls is not None else None
+    fixed = getattr(sp_cls, "Fixed", None) if sp_cls is not None else None
+    set_sp = getattr(button, "setSizePolicy", None)
+    if ignored is not None and fixed is not None and callable(set_sp):
+        set_sp(ignored, fixed)
+
+
+def _qt_wrap_safe_combo(qt: Any, combo: Any, tooltip: str = "") -> None:
+    if tooltip:
+        set_tip = getattr(combo, "setToolTip", None)
+        if callable(set_tip):
+            set_tip(tooltip)
+    set_min_w = getattr(combo, "setMinimumWidth", None)
+    if callable(set_min_w):
+        set_min_w(0)
+    sp_cls = getattr(qt, "QSizePolicy", None)
+    ignored = getattr(sp_cls, "Ignored", None) if sp_cls is not None else None
+    fixed = getattr(sp_cls, "Fixed", None) if sp_cls is not None else None
+    set_sp = getattr(combo, "setSizePolicy", None)
+    if ignored is not None and fixed is not None and callable(set_sp):
+        set_sp(ignored, fixed)
+    adj_cls = getattr(type(combo), "AdjustToMinimumContentsLengthWithIcon", None)
+    if adj_cls is None:
+        cb_cls = getattr(qt, "QComboBox", None)
+        adj_cls = getattr(cb_cls, "AdjustToMinimumContentsLengthWithIcon", None) if cb_cls is not None else None
+    set_adj = getattr(combo, "setSizeAdjustPolicy", None)
+    if adj_cls is not None and callable(set_adj):
+        set_adj(adj_cls)
+
+
+def _qt_wrap_form_rows(qt: Any, form_layout: Any) -> None:
+    wrap_cls = getattr(qt, "QFormLayout", None)
+    wrap_all = getattr(wrap_cls, "WrapAllRows", None) if wrap_cls is not None else None
+    set_policy = getattr(form_layout, "setRowWrapPolicy", None)
+    if wrap_all is not None and callable(set_policy):
+        set_policy(wrap_all)
+    if hasattr(form_layout, "setContentsMargins") and callable(form_layout.setContentsMargins):
+        form_layout.setContentsMargins(8, 10, 8, 10)
+    if hasattr(form_layout, "setVerticalSpacing") and callable(form_layout.setVerticalSpacing):
+        form_layout.setVerticalSpacing(6)
+    if hasattr(form_layout, "setHorizontalSpacing") and callable(form_layout.setHorizontalSpacing):
+        form_layout.setHorizontalSpacing(6)
+
+
+def _qt_wrap_safe_label(qt: Any, label: Any) -> None:
+    """Keep wrapped Vietnamese QLabels unclipped vertically inside narrow QFormLayouts."""
+    if label is None:
+        return
+    if hasattr(label, "setWordWrap") and callable(label.setWordWrap):
+        label.setWordWrap(True)
+    sp_cls = getattr(qt, "QSizePolicy", None)
+    if sp_cls is not None and hasattr(label, "setSizePolicy") and callable(label.setSizePolicy):
+        h_pol = getattr(sp_cls, "Ignored", None)
+        v_pol = getattr(sp_cls, "Minimum", getattr(sp_cls, "Preferred", None))
+        if h_pol is not None and v_pol is not None:
+            label.setSizePolicy(h_pol, v_pol)
+    if hasattr(label, "setMinimumHeight") and callable(label.setMinimumHeight):
+        label.setMinimumHeight(0)
+
+
+def _qt_set_wrapped_status_text(label: Any, text: str) -> None:
+    """Update a wrapped status QLabel and reserve vertical height when non-empty."""
+    if label is None or not hasattr(label, "setText"):
+        return
+    clean = str(text or "")
+    label.setText(clean)
+    if hasattr(label, "setWordWrap") and callable(label.setWordWrap):
+        label.setWordWrap(True)
+    if hasattr(label, "setMinimumHeight") and callable(label.setMinimumHeight):
+        if clean.strip():
+            # Conservative estimate for narrow ~340px inner sidebar width so text never slices.
+            est_lines = 0
+            for para in clean.splitlines() or [""]:
+                est_lines += max(1, (len(para) + 41) // 42)
+            label.setMinimumHeight(max(44, est_lines * 18 + 8))
+        else:
+            label.setMinimumHeight(0)
+    if hasattr(label, "updateGeometry") and callable(label.updateGeometry):
+        label.updateGeometry()
+
+
+def _make_collapsible_section(qt: Any, title_qt: str, title_ctk: str | None = None, *, collapsed: bool = True) -> Any:
+    ctk_cls = None
+    try:
+        import ctk  # type: ignore
+    except ImportError:
+        ctk = None
+    if ctk is not None:
+        ctk_cls = getattr(ctk, "ctkCollapsibleButton", None)
+    if ctk_cls is not None:
+        box = ctk_cls()
+        box.text = title_qt if title_ctk is None else title_ctk
+        _set_section_collapsed(box, collapsed)
+        return box
+    return qt.QGroupBox(title_qt)
+
+
+def _set_section_collapsed(box: Any, value: bool) -> None:
+    if box is None:
+        return
+    flag = bool(value)
+    if hasattr(box, "collapsed"):
+        try:
+            box.collapsed = flag
+            return
+        except (AttributeError, TypeError):
+            pass
+    setter = getattr(box, "setCollapsed", None)
+    if callable(setter):
+        setter(flag)
+
+
+def _qt_set_label_text(label: Any, text: str) -> None:
+    if label is not None and hasattr(label, "setText"):
+        label.setText(text)
+
+
+def _qt_set_enabled(widget: Any, flag: bool) -> None:
+    if widget is not None and hasattr(widget, "setEnabled"):
+        widget.setEnabled(bool(flag))
+
+
+def _qt_set_visible(widget: Any, flag: bool) -> None:
+    if widget is not None and hasattr(widget, "setVisible"):
+        widget.setVisible(bool(flag))
+
+
+def _real_scalar(value: Any, label: str, *, allow_zero: bool = False) -> float:
+    if isinstance(value, (bool, np.bool_)) or not isinstance(
+        value, (int, float, np.integer, np.floating)
+    ):
+        raise ValueError(f"{label}: không hợp lệ.")
+    if np.iscomplexobj(value):
+        raise ValueError(f"{label}: không chấp nhận số phức.")
+    out = float(value)
+    if not math.isfinite(out) or out < 0.0 or (out == 0.0 and not allow_zero):
+        op = "≥ 0" if allow_zero else "> 0"
+        raise ValueError(f"{label}: phải hữu hạn và {op}.")
+    return out
+
+
+def _point_vec3(values: Any, label: str) -> np.ndarray:
+    if values is None or sinus_step._has_bool_elements(values) or np.iscomplexobj(values):
+        raise ValueError(f"{label}: tọa độ không hợp lệ.")
+    try:
+        raw = np.asarray(values)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{label}: không chuyển được sang mảng số.") from exc
+    if raw.dtype == np.dtype(bool) or raw.dtype.kind not in "iuf" or np.iscomplexobj(raw):
+        raise ValueError(f"{label}: chỉ chấp nhận tọa độ số thực.")
+    arr = np.asarray(raw, dtype=np.float64)
+    if arr.shape != (3,) or not np.all(np.isfinite(arr)):
+        raise ValueError(f"{label}: cần 3 tọa độ hữu hạn.")
+    return arr
+
+
+def _is_real_affine_like(affine: Any) -> bool:
+    if affine is None:
+        return False
+    arr = np.asarray(affine)
+    if arr.dtype == np.dtype(bool) or arr.dtype.kind not in "iuf" or np.iscomplexobj(arr):
+        return False
+    return True
+
+
+def _unit_vec3(values: Any, label: str) -> np.ndarray:
+    arr = _point_vec3(values, label)
+    norm = float(np.linalg.norm(arr))
+    if not math.isfinite(norm) or norm <= 1e-9:
+        raise ValueError(f"{label}: vector suy biến.")
+    return arr / norm
+
+
+def _mask_bool_copy(label_map: LabelMap, label: str) -> np.ndarray:
+    raw = label_map.data
+    if not isinstance(raw, np.ndarray) or raw.ndim != 3:
+        raise ValueError(f"{label}: cần mặt nạ 3D [k, j, i].")
+    if np.iscomplexobj(raw) or raw.dtype.kind not in "biu":
+        raise ValueError(f"{label}: chỉ chấp nhận mặt nạ nhị phân hoặc số nguyên.")
+    if raw.dtype.kind == "i" and bool(np.any(raw < 0)):
+        raise ValueError(f"{label}: mặt nạ chứa nhãn âm không hợp lệ.")
+    if raw.dtype == np.dtype(bool):
+        return np.array(raw, dtype=bool, copy=True)
+    return np.array(raw > 0, dtype=bool, copy=True)
+
+
+def _mask_from_bundle(bundle: Any, keys: tuple[str, ...]) -> LabelMap | None:
+    if bundle is None:
+        return None
+    masks = getattr(bundle, "masks", None)
+    if not isinstance(masks, Mapping):
+        return None
+    for key in keys:
+        raw = masks.get(key)
+        if raw is None:
+            continue
+        if isinstance(raw, LabelMap):
+            return raw
+        data = getattr(raw, "data", None)
+        affine = getattr(raw, "affine_ijk_to_lps", None)
+        if isinstance(data, np.ndarray) and _is_real_affine_like(affine):
+            return LabelMap(data, affine)
+        vol_aff = getattr(bundle, "volume_affine_lps", None)
+        if isinstance(raw, np.ndarray) and _is_real_affine_like(vol_aff):
+            return LabelMap(raw, vol_aff)
+    return None
+
+
 class SinusPanel:
+    _sinus_executor: Any = None
+    _sinus_future: Any = None
+    _sinus_timer: Any = None
+    _sinus_job: Any = None
+    _sinus_gen: int = 0
+    _sinus_busy: bool = False
+    _sinus_cancel_button: Any = None
     last_lateral_window_qc: Any = None
     last_lateral_window_diagnostics: dict[str, Any] | None = None
     lateral_window_qc_error: str | None = None
@@ -41,6 +603,27 @@ class SinusPanel:
     _window_wall_thickness: Any = None
     _window_run_button: Any = None
     _window_fields: tuple[Any, ...] = ()
+    last_ai_sinus_rbh_profile: SinusFloorRBHProfile | None = None
+    ai_sinus_rbh_error: str | None = None
+    last_sinus_graft_dome: SinusGraftDomeResult | None = None
+    last_socket_jumping_gap: SocketJumpingGapResult | None = None
+    last_bone_reduction_sim: BoneReductionSimResult | None = None
+    bone_graft_sim_error: str | None = None
+    _get_sinus_mask: Callable[[], LabelMap | None] | None = None
+    _get_socket_mask: Callable[[], LabelMap | None] | None = None
+    _ai_sinus_box: Any = None
+    _ai_sinus_rbh_button: Any = None
+    _ai_sinus_rbh_status: Any = None
+    _ai_graft_box: Any = None
+    _ai_graft_elevation: Any = None
+    _ai_graft_radius: Any = None
+    _ai_graft_profile: Any = None
+    _ai_socket_apex_diam: Any = None
+    _ai_reduction_depth: Any = None
+    _ai_prosthetic_space: Any = None
+    _ai_graft_sim_button: Any = None
+    _ai_graft_sim_status: Any = None
+    _ai_graft_fields: tuple[Any, ...] = ()
 
     def __init__(
         self,
@@ -112,24 +695,100 @@ class SinusPanel:
         self._run = qt.QPushButton("Phân đoạn xoang và đo RBH")
         self._run.clicked.connect(lambda _checked=False: self.run())
         form.addRow(self._run)
+        self._sinus_cancel_button = qt.QPushButton("Hủy phân đoạn xoang")
+        _qt_set_visible(self._sinus_cancel_button, False)
+        _qt_set_enabled(self._sinus_cancel_button, False)
+        self._sinus_cancel_button.clicked.connect(lambda _checked=False: self.cancel_sinus())
+        form.addRow(self._sinus_cancel_button)
+
+        self._ai_sinus_box = _make_collapsible_section(
+            qt,
+            "AI sàn xoang & RBH (Nháp)",
+            "AI sàn xoang && RBH (Nháp)",
+            collapsed=True,
+        )
+        ai_sinus_form = qt.QFormLayout(self._ai_sinus_box)
+        _qt_wrap_form_rows(qt, ai_sinus_form)
+        ai_sinus_note = qt.QLabel(
+            "Đo RBH xuyên xương hàm trên tới sàn xương xoang theo trục +k của ảnh (draft_ai / ESTIMATED). "
+            "Cần bác sĩ xác nhận trên CBCT."
+        )
+        ai_sinus_note.setWordWrap(True)
+        ai_sinus_form.addRow(ai_sinus_note)
+        self._ai_sinus_rbh_button = qt.QPushButton(_AI_SINUS_RBH_BTN_TEXT)
+        _qt_wrap_safe_button(qt, self._ai_sinus_rbh_button, _AI_SINUS_RBH_BTN_TEXT)
+        self._ai_sinus_rbh_button.clicked.connect(lambda _checked=False: self.run_ai_sinus_rbh())
+        ai_sinus_form.addRow(self._ai_sinus_rbh_button)
+        self._ai_sinus_rbh_status = qt.QLabel("")
+        self._ai_sinus_rbh_status.setTextFormat(qt.Qt.PlainText)
+        self._ai_sinus_rbh_status.setWordWrap(True)
+        ai_sinus_form.addRow(self._ai_sinus_rbh_status)
+        form.addRow(self._ai_sinus_box)
+
+        self._ai_graft_box = _make_collapsible_section(
+            qt,
+            "Mô phỏng ghép xương xoang / hạ mào xương (Nháp)",
+            collapsed=True,
+        )
+        ai_graft_form = qt.QFormLayout(self._ai_graft_box)
+        _qt_wrap_form_rows(qt, ai_graft_form)
+        ai_graft_note = qt.QLabel(
+            "Ước lượng thể tích ghép vòm xoang, jumping-gap ổ nhổ và mặt cắt hạ mào xương "
+            "(guideline_default · ESTIMATED, không thay thế phê duyệt lâm sàng)."
+        )
+        ai_graft_note.setWordWrap(True)
+        ai_graft_form.addRow(ai_graft_note)
+        self._ai_graft_elevation = qt.QLineEdit()
+        self._ai_graft_radius = qt.QLineEdit()
+        self._ai_graft_profile = qt.QComboBox()
+        self._ai_graft_profile.addItems(list(_DOME_PROFILE_LABELS))
+        _qt_wrap_safe_combo(qt, self._ai_graft_profile, "Chọn dạng vòm ghép xoang")
+        self._ai_socket_apex_diam = qt.QLineEdit()
+        self._ai_reduction_depth = qt.QLineEdit()
+        self._ai_prosthetic_space = qt.QLineEdit()
+        ai_graft_form.addRow("Độ nâng xoang (mm)", self._ai_graft_elevation)
+        ai_graft_form.addRow("Bán kính vòm ghép (mm)", self._ai_graft_radius)
+        ai_graft_form.addRow("Dạng vòm ghép", self._ai_graft_profile)
+        ai_graft_form.addRow("Đường kính chóp (mm, tùy chọn)", self._ai_socket_apex_diam)
+        ai_graft_form.addRow("Sâu hạ mào xương (mm, tùy chọn)", self._ai_reduction_depth)
+        ai_graft_form.addRow(
+            f"Khoảng phục hình (mm, trống={DEFAULT_PROSTHETIC_SPACE_MM:g})",
+            self._ai_prosthetic_space,
+        )
+        self._ai_graft_sim_button = qt.QPushButton(_AI_GRAFT_SIM_BTN_TEXT)
+        _qt_wrap_safe_button(qt, self._ai_graft_sim_button, _AI_GRAFT_SIM_BTN_TEXT)
+        self._ai_graft_sim_button.clicked.connect(lambda _checked=False: self.run_bone_graft_reduction_sim())
+        ai_graft_form.addRow(self._ai_graft_sim_button)
+        self._ai_graft_sim_status = qt.QLabel("")
+        self._ai_graft_sim_status.setTextFormat(qt.Qt.PlainText)
+        self._ai_graft_sim_status.setWordWrap(True)
+        ai_graft_form.addRow(self._ai_graft_sim_status)
+        form.addRow(self._ai_graft_box)
         title = "Mô phỏng nâng màng xoang & vùng ghép xương · NHÁP"
+        ctk_cls = None
         try:
             import ctk
         except ImportError:  # standalone Qt
+            ctk = None
+        if ctk is not None:
+            ctk_cls = getattr(ctk, "ctkCollapsibleButton", None)
+        if ctk_cls is None:
             self._draft = qt.QGroupBox(title)
             self._set_draft_collapsed(True)
         else:
-            self._draft = ctk.ctkCollapsibleButton()
+            self._draft = ctk_cls()
             self._draft.text = title
             self._draft.collapsed = True
             self._draft.toggled.connect(self._toggle_draft)
         form.addRow(self._draft)
         draft_form = qt.QFormLayout(self._draft)
+        _qt_wrap_form_rows(qt, draft_form)
         hint = qt.QLabel("Cần vị trí implant. Chỉ ước lượng hình học, cần bác sĩ xác nhận.")
-        hint.setWordWrap(True)
+        _qt_wrap_safe_label(qt, hint)
         draft_form.addRow(hint)
         self._lift = qt.QGroupBox("Nâng xoang theo trục implant")
         lift_form = qt.QFormLayout(self._lift)
+        _qt_wrap_form_rows(qt, lift_form)
         self._lift_height = qt.QLineEdit()
         self._lift_radius = qt.QLineEdit()
         self._membrane = qt.QLineEdit()
@@ -139,14 +798,14 @@ class SinusPanel:
         lift_form.addRow("Bán kính vòm (mm)", self._lift_radius)
         lift_form.addRow("Dày màng tại đỉnh (mm)", self._membrane)
         membrane_note = qt.QLabel("Hai vòm cùng đáy. Phần dành cho màng giảm dần từ đỉnh về 0 ở mép.")
-        membrane_note.setWordWrap(True)
+        _qt_wrap_safe_label(qt, membrane_note)
         lift_form.addRow(membrane_note)
         lift_form.addRow("Đường tiếp cận", self._approach)
         ridge_note = qt.QLabel(
             "Khảo sát vỏ mào và ổ nhổ răng (nghiên cứu). Nhập hai mốc GV từ cùng ảnh CBCT "
             "và lùi từ platform dọc trục tới ngoài xương. Để trống cả ba ô nếu chưa khảo sát."
         )
-        ridge_note.setWordWrap(True)
+        _qt_wrap_safe_label(qt, ridge_note)
         lift_form.addRow(ridge_note)
         self._coronal_offset = qt.QLineEdit()
         self._air_gv = qt.QLineEdit()
@@ -161,9 +820,10 @@ class SinusPanel:
 
         self._graft = qt.QGroupBox("Ghép sống hàm quanh trụ")
         graft_form = qt.QFormLayout(self._graft)
+        _qt_wrap_form_rows(qt, graft_form)
         note = qt.QLabel("Chấm bên cần ghép để chọn hướng giữa cung. Vùng ghép từ platform về phía "
                          "chóp, ngoài thân trụ và trừ xương hiện có. Kéo mốc rồi xem lại để đổi hướng.")
-        note.setWordWrap(True)
+        _qt_wrap_safe_label(qt, note)
         graft_form.addRow(note)
         self._direction_button = qt.QPushButton("Đặt mốc hướng ghép")
         self._direction_button.clicked.connect(lambda _checked=False: self._place_point("direction"))
@@ -180,15 +840,23 @@ class SinusPanel:
         draft_form.addRow(self._graft)
 
         self._window_box = qt.QGroupBox("QC cửa sổ mở xoang bên (Caldwell-Luc · NHÁP)")
+        sp_cls = getattr(qt, "QSizePolicy", None)
+        if sp_cls is not None and hasattr(self._window_box, "setSizePolicy"):
+            h_pol = getattr(sp_cls, "Ignored", getattr(sp_cls, "Preferred", None))
+            v_pol = getattr(sp_cls, "Minimum", getattr(sp_cls, "Preferred", None))
+            if h_pol is not None and v_pol is not None:
+                self._window_box.setSizePolicy(h_pol, v_pol)
         window_form = qt.QFormLayout(self._window_box)
+        _qt_wrap_form_rows(qt, window_form)
         window_note = qt.QLabel(
             "Chỉ ước lượng hình học (ESTIMATED · draft_ai). Bề dày thành xương ngoài do bác sĩ đo trực tiếp. "
             "Chưa đánh giá mạch máu PSAA và vách ngăn hoặc chân răng. "
             "Hướng trên lấy theo trục implant nên implant đặt nghiêng sẽ làm nghiêng khung tham chiếu cửa sổ."
         )
-        window_note.setWordWrap(True)
+        _qt_wrap_safe_label(qt, window_note)
         window_form.addRow(window_note)
         self._window_center_button = qt.QPushButton("Đặt tâm cửa sổ bên")
+        _qt_wrap_safe_button(qt, self._window_center_button, "Đặt tâm cửa sổ bên")
         self._window_center_button.clicked.connect(lambda _checked=False: self._place_point("window_center"))
         window_form.addRow(self._window_center_button)
         self._window_width = qt.QLineEdit()
@@ -200,11 +868,12 @@ class SinusPanel:
         window_form.addRow("Bán kính bo góc (mm)", self._window_corner_radius)
         window_form.addRow("Bề dày thành xương ngoài (mm)", self._window_wall_thickness)
         self._window_run_button = qt.QPushButton("Kiểm tra QC cửa sổ bên")
+        _qt_wrap_safe_button(qt, self._window_run_button, "Kiểm tra QC cửa sổ bên")
         self._window_run_button.clicked.connect(lambda _checked=False: self.run_lateral_window_qc())
         window_form.addRow(self._window_run_button)
         self._window_status = qt.QLabel("")
         self._window_status.setTextFormat(qt.Qt.PlainText)
-        self._window_status.setWordWrap(True)
+        _qt_wrap_safe_label(qt, self._window_status)
         window_form.addRow(self._window_status)
         draft_form.addRow(self._window_box)
 
@@ -229,6 +898,16 @@ class SinusPanel:
         )
         for field in self._window_fields:
             field.textChanged.connect(self._clear_lateral_window_qc)
+        self._ai_graft_fields = (
+            self._ai_graft_elevation,
+            self._ai_graft_radius,
+            self._ai_socket_apex_diam,
+            self._ai_reduction_depth,
+            self._ai_prosthetic_space,
+        )
+        for field in self._ai_graft_fields:
+            field.textChanged.connect(self._clear_bone_graft_sim)
+        self._ai_graft_profile.currentIndexChanged.connect(self._clear_bone_graft_sim)
         self._approach.currentIndexChanged.connect(self._invalidate)
         self.refresh()
 
@@ -276,17 +955,102 @@ class SinusPanel:
         self.last_lateral_window_qc = None
         self.last_lateral_window_diagnostics = None
         self.lateral_window_qc_error = None
-        lbl = getattr(self, "_window_status", None)
-        if lbl is not None and hasattr(lbl, "setText"):
-            lbl.setText(text)
+        _qt_set_wrapped_status_text(getattr(self, "_window_status", None), text)
+
+    def _clear_ai_sinus_rbh(self, *_args: Any, text: str = "") -> None:
+        self.last_ai_sinus_rbh_profile = None
+        self.ai_sinus_rbh_error = None
+        _qt_set_label_text(getattr(self, "_ai_sinus_rbh_status", None), _sanitize_status(text) if text else "")
+
+    def _clear_bone_graft_sim(self, *_args: Any, text: str = "") -> None:
+        self.last_sinus_graft_dome = None
+        self.last_socket_jumping_gap = None
+        self.last_bone_reduction_sim = None
+        self.bone_graft_sim_error = None
+        _qt_set_label_text(getattr(self, "_ai_graft_sim_status", None), _sanitize_status(text) if text else "")
+
+    @property
+    def sinus_busy(self) -> bool:
+        """True while background sinus segmentation and RBH computation is running."""
+        return bool(getattr(self, "_sinus_busy", False)) or getattr(self, "_sinus_future", None) is not None
+
+    def _ensure_sinus_executor(self) -> ThreadPoolExecutor:
+        executor = getattr(self, "_sinus_executor", None)
+        if executor is None:
+            executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ivn-sinus")
+            self._sinus_executor = executor
+        return executor
+
+    def _can_run_sinus_async(self) -> bool:
+        qt_mod = sys.modules.get("qt")
+        return qt_mod is not None and callable(getattr(qt_mod, "QTimer", None))
+
+    def _start_sinus_timer(self) -> None:
+        qt_mod = sys.modules.get("qt")
+        if qt_mod is None or not callable(getattr(qt_mod, "QTimer", None)):
+            return
+        timer = getattr(self, "_sinus_timer", None)
+        if timer is None:
+            parent = getattr(self, "widget", None)
+            timer = qt_mod.QTimer(parent) if parent is not None else qt_mod.QTimer()
+            timer.setInterval(_SINUS_POLL_MS)
+            timer.timeout.connect(self._poll_sinus)
+            self._sinus_timer = timer
+        timer.start()
+
+    def _sync_run_controls(self) -> None:
+        active = getattr(self, "_active", False) is True and not getattr(self, "_disposed", False)
+        busy = self.sinus_busy
+        implant = self._implant() if active and callable(getattr(self, "_get_implant", None)) else None
+        _qt_set_enabled(getattr(self, "_run", None), active and not busy)
+        _qt_set_enabled(getattr(self, "_simulate", None), active and not busy)
+        _qt_set_enabled(getattr(self, "_lift", None), active and implant is not None and not busy)
+        cancel_btn = getattr(self, "_sinus_cancel_button", None)
+        _qt_set_visible(cancel_btn, busy)
+        _qt_set_enabled(cancel_btn, busy)
+
+    def _invalidate_sinus_job(self, *, re_enable: bool = True) -> bool:
+        was_busy = bool(getattr(self, "_sinus_busy", False)) or getattr(self, "_sinus_future", None) is not None
+        self._sinus_gen = int(getattr(self, "_sinus_gen", 0)) + 1
+        fut = getattr(self, "_sinus_future", None)
+        self._sinus_future = None
+        self._sinus_job = None
+        self._sinus_busy = False
+        timer = getattr(self, "_sinus_timer", None)
+        if timer is not None and callable(getattr(timer, "stop", None)):
+            timer.stop()
+        if fut is not None:
+            try:
+                fut.cancel()
+            except Exception as exc:  # noqa: BLE001 - best-effort future cancellation
+                _LOGGER.debug("SinusPanel._invalidate_sinus_job: cancel skipped (%s)", type(exc).__name__)
+        if re_enable:
+            self._sync_run_controls()
+        else:
+            _qt_set_enabled(getattr(self, "_run", None), False)
+            _qt_set_enabled(getattr(self, "_simulate", None), False)
+            cancel_btn = getattr(self, "_sinus_cancel_button", None)
+            _qt_set_visible(cancel_btn, False)
+            _qt_set_enabled(cancel_btn, False)
+        return was_busy
+
+    def cancel_sinus(self, *_args: Any) -> None:
+        """Cancel an in-flight background sinus segmentation job without mutating ReviewGraph."""
+        was_busy = self._invalidate_sinus_job()
+        if was_busy and not getattr(self, "_disposed", False):
+            self._status.setText(f"{sinus_step.UNKNOWN_RBH}\nĐã hủy phân đoạn xoang hàm.")
+            self._notify_sinus_change()
 
     def _invalidate(self, *_args: Any) -> None:
+        self._invalidate_sinus_job()
         nodes = self._preview, self._lift_preview, self._graft_preview
         self._preview = self._lift_preview = self._graft_preview = None
         self.result = self.graft_result = None
         for node in nodes:
             sinus_step.remove_draft_node(node)
         self._clear_lateral_window_qc()
+        self._clear_ai_sinus_rbh()
+        self._clear_bone_graft_sim()
         self._status.setText(sinus_step.UNKNOWN_RBH)
         # Seed moves arrive here through the point observers: let an open Step 7 editor re-read the sinus.
         self._notify_sinus_change()
@@ -336,12 +1100,29 @@ class SinusPanel:
 
     def _reset_fields(self) -> None:
         self._set_draft_collapsed(True)
+        _set_section_collapsed(getattr(self, "_ai_sinus_box", None), True)
+        _set_section_collapsed(getattr(self, "_ai_graft_box", None), True)
         for field in self._case_fields:
             field.clear()
         for field in getattr(self, "_window_fields", ()):
             if field is not None and hasattr(field, "clear"):
                 field.clear()
+        for field in getattr(self, "_ai_graft_fields", ()):
+            if field is not None and hasattr(field, "clear"):
+                field.clear()
+        prof_combo = getattr(self, "_ai_graft_profile", None)
+        if prof_combo is not None and hasattr(prof_combo, "setCurrentIndex"):
+            block = getattr(prof_combo, "blockSignals", None)
+            if callable(block):
+                block(True)
+            try:
+                prof_combo.setCurrentIndex(0)
+            finally:
+                if callable(block):
+                    block(False)
         self._clear_lateral_window_qc()
+        self._clear_ai_sinus_rbh()
+        self._clear_bone_graft_sim()
         self._approach.setCurrentIndex(0)
         preset = self._preset
         defaults = (*preset.roi_size_mm, preset.air_threshold, preset.bone_threshold, preset.error_budget_mm)
@@ -393,6 +1174,8 @@ class SinusPanel:
         self._graft.setEnabled(False)
         if self._window_box is not None and hasattr(self._window_box, "setEnabled"):
             self._window_box.setEnabled(False)
+        _qt_set_enabled(getattr(self, "_ai_sinus_box", None), False)
+        _qt_set_enabled(getattr(self, "_ai_graft_box", None), False)
         if hasattr(self._draft, "setEnabled"):
             self._draft.setEnabled(False)
 
@@ -409,9 +1192,7 @@ class SinusPanel:
         if volume is not None and volume.GetScene() is None:
             volume = None
         implant = self._implant()
-        implant_key = None if implant is None else (
-            tuple(implant.platform_lps), tuple(implant.axis_lps), implant.diameter_mm, implant.length_mm,
-        )
+        implant_key = _implant_pose_key(implant)
         volume_changed = volume != self._volume
         active = volume is not None and self._is_active() is True
         if volume_changed or (self._active and not active):
@@ -444,12 +1225,13 @@ class SinusPanel:
             self._invalidate()
         self._volume, self._implant_key = volume, implant_key
         self._seed_button.setEnabled(active)
-        self._run.setEnabled(active)
         self._site_button.setEnabled(active)
-        self._lift.setEnabled(active and implant is not None)
         self._graft.setEnabled(active and implant is not None)
+        self._sync_run_controls()
         if self._window_box is not None and hasattr(self._window_box, "setEnabled"):
             self._window_box.setEnabled(active and implant is not None)
+        _qt_set_enabled(getattr(self, "_ai_sinus_box", None), active)
+        _qt_set_enabled(getattr(self, "_ai_graft_box", None), active)
         if hasattr(self._draft, "setEnabled"):
             self._draft.setEnabled(active)
         if volume is None:
@@ -458,11 +1240,24 @@ class SinusPanel:
     def dispose(self) -> None:
         """Detach scene observers and remove the panel’s own MRML nodes."""
         self._disposed = True
+        self._invalidate_sinus_job(re_enable=False)
+        executor = getattr(self, "_sinus_executor", None)
+        if executor is not None:
+            self._sinus_executor = None
+            try:
+                executor.shutdown(wait=False, cancel_futures=True)
+            except Exception as exc:  # noqa: BLE001 - teardown must not raise
+                _LOGGER.debug("SinusPanel.dispose: executor shutdown skipped (%s)", type(exc).__name__)
         self._clear_sinus_cache()
         self._detach()
         self._clear_points()
         self._invalidate()
         self._clear_lateral_window_qc()
+        self._clear_ai_sinus_rbh()
+        self._clear_bone_graft_sim()
+        self._set_draft_collapsed(True)
+        _set_section_collapsed(getattr(self, "_ai_sinus_box", None), True)
+        _set_section_collapsed(getattr(self, "_ai_graft_box", None), True)
 
     def _place_point(self, kind: str) -> None:
         import slicer
@@ -472,15 +1267,11 @@ class SinusPanel:
             return
         node = self._points.get(kind)
         if node is None or node.GetScene() is None:
-            names = {
-                "seed": "ImplantVN • Hạt giống xoang",
-                "site": "ImplantVN • Điểm mào xương",
-                "direction": "ImplantVN • Hướng ghép sống hàm",
-                "window_center": "ImplantVN • Tâm cửa sổ xoang bên",
-            }
-            node = sinus_step.create_point_node(names[kind])
+            node = create_sinus_point_node(kind)
             self._watch_point(node, handler=self._point_handler(kind))
             self._points[kind] = node
+        else:
+            ensure_sinus_point_label_and_font(node, kind)
         node.RemoveAllControlPoints()
         if kind == "window_center":
             self._clear_lateral_window_qc()
@@ -521,6 +1312,120 @@ class SinusPanel:
             )
         return sinus_step.LiftDraft(spec, self._number(self._membrane))
 
+    def _apply_sinus_result(
+        self,
+        result: Any,
+        *,
+        seed: tuple[float, float, float],
+        site: tuple[float, float, float] | None,
+        implant_present: bool,
+        simulate: bool,
+        volume_node: Any,
+    ) -> None:
+        self._preview = sinus_step.create_sinus_preview(result)
+        if simulate and result.lift is not None and result.lift_graft is not None:
+            self._lift_preview = sinus_step.create_graft_preview(result.lift.graft_mask, membrane=True)
+            self._graft_preview = sinus_step.create_graft_preview(result.lift_graft.graft_mask)
+        self.result = result
+        self._accepted_sinus = (
+            sinus_step.accepted_sinus_labelmap(result),
+            tuple(float(c) for c in seed),
+            volume_node,
+        )
+        self._sinus_stale = None
+        self._notify_sinus_change()
+        axis = "Đo từ mào xương tới hạt giống" if site is not None else "Đo theo trục implant"
+        self._status.setText("\n".join(([axis] if site is not None or implant_present else []) + result.display_lines()))
+
+    def _handle_sinus_error(self, exc: BaseException) -> None:
+        # Wave20 R2 (P2-1): a failed re-run must not keep serving the previous run's mask.
+        self._mark_sinus_stale("Lần chạy lại phân đoạn xoang gần nhất lỗi: chạy lại thành công ở Bước 3.")
+        self._invalidate()
+        self._status.setText(_sanitize_status(f"{sinus_step.UNKNOWN_RBH}\nBLOCKED • {exc}"))
+
+    def _sinus_job_is_stale(self, job: dict[str, Any]) -> bool:
+        if (
+            job["gen"] != int(getattr(self, "_sinus_gen", 0))
+            or getattr(self, "_disposed", False)
+            or getattr(self, "_active", False) is not True
+            or self._get_volume() is not job["volume_node"]
+            or self._is_active() is not True
+            or self._implant_key != job["implant_key"]
+        ):
+            return True
+        try:
+            live_implant = self._implant() if callable(getattr(self, "_get_implant", None)) else None
+            live_implant_key = _implant_pose_key(live_implant)
+        except (TypeError, ValueError):
+            return True
+        if live_implant_key != job["implant_key"]:
+            return True
+        get_scene = getattr(job["volume_node"], "GetScene", None)
+        if callable(get_scene) and get_scene() is not getattr(self, "_scene", None):
+            return True
+        try:
+            cur_seed = sinus_step.point_node_to_lps(self._points.get("seed"))
+            cur_site = None if job["simulate"] else sinus_step.point_node_to_lps(self._points.get("site"))
+        except (SinusError, FrameError, GeometryError, RuntimeError, ValueError):
+            return True
+        if cur_seed is None or tuple(float(c) for c in cur_seed) != job["seed"]:
+            return True
+        if cur_site is None:
+            return job["site"] is not None
+        return job["site"] is None or tuple(float(c) for c in cur_site) != job["site"]
+
+    def _poll_sinus(self) -> None:
+        future = getattr(self, "_sinus_future", None)
+        job = getattr(self, "_sinus_job", None)
+        if future is None or job is None:
+            self._sinus_busy = False
+            timer = getattr(self, "_sinus_timer", None)
+            if timer is not None and callable(getattr(timer, "stop", None)):
+                timer.stop()
+            self._sync_run_controls()
+            return
+        if not future.done():
+            return
+        self._sinus_future = None
+        self._sinus_job = None
+        self._sinus_busy = False
+        timer = getattr(self, "_sinus_timer", None)
+        if timer is not None and callable(getattr(timer, "stop", None)):
+            timer.stop()
+        self._sync_run_controls()
+        if self._sinus_job_is_stale(job):
+            if not getattr(self, "_disposed", False) and getattr(self, "_active", False) is True:
+                self._status.setText(_STALE_SINUS_TEXT)
+            return
+        try:
+            result = future.result()
+            self._apply_sinus_result(
+                result,
+                seed=job["seed"],
+                site=job["site"],
+                implant_present=bool(job["implant_present"]),
+                simulate=bool(job["simulate"]),
+                volume_node=job["volume_node"],
+            )
+        except (SinusError, FrameError, GeometryError, RuntimeError, ValueError, ArithmeticError) as exc:
+            self._handle_sinus_error(exc)
+        except Exception as exc:  # noqa: BLE001 - UI must never hang busy on unexpected worker failure
+            self._handle_sinus_error(RuntimeError(f"{type(exc).__name__}: {exc}"))
+
+    def wait_sinus(self, timeout_s: float = 60.0) -> sinus_step.SinusStepResult | None:
+        """Wait for an in-flight background sinus computation while pumping Qt events."""
+        deadline = time.monotonic() + max(0.0, float(timeout_s))
+        while self.sinus_busy:
+            slicer_mod = sys.modules.get("slicer")
+            app = getattr(slicer_mod, "app", None) if slicer_mod is not None else None
+            if app is not None and callable(getattr(app, "processEvents", None)):
+                app.processEvents()
+            self._poll_sinus()
+            if not self.sinus_busy or time.monotonic() >= deadline:
+                break
+            time.sleep(0.02)
+        return getattr(self, "result", None)
+
     def run(self, *, simulate: bool = False) -> None:
         self.refresh()
         self._invalidate()
@@ -536,32 +1441,63 @@ class SinusPanel:
             seed = sinus_step.point_node_to_lps(self._points.get("seed"))
             if seed is None:
                 raise SinusError("Đặt một hạt giống trong khoang khí xoang.")
+            seed_tuple = tuple(float(c) for c in seed)
             site = None if simulate else sinus_step.point_node_to_lps(self._points.get("site"))
+            site_tuple = None if site is None else tuple(float(c) for c in site)
             implant = self._implant() if site is None else None
-            lift_spec = self._draft_lift(implant) if simulate else None
+            implant_snap = _snapshot_implant(implant)
+            lift_spec = self._draft_lift(implant_snap) if simulate else None
             volume = sinus_step.volume_from_mrml(self._volume)
-            result = sinus_step.run_sinus_step(
-                volume, seed_lps=seed, preset=preset, site_lps=site, implant=implant, lift_spec=lift_spec,
-            )
-            self._preview = sinus_step.create_sinus_preview(result)
-            if simulate and result.lift is not None and result.lift_graft is not None:
-                self._lift_preview = sinus_step.create_graft_preview(result.lift.graft_mask, membrane=True)
-                self._graft_preview = sinus_step.create_graft_preview(result.lift_graft.graft_mask)
-            self.result = result
-            self._accepted_sinus = (
-                sinus_step.accepted_sinus_labelmap(result),
-                tuple(float(c) for c in seed),
-                self._volume,
-            )
-            self._sinus_stale = None
-            self._notify_sinus_change()
-            axis = "Đo từ mào xương tới hạt giống" if site is not None else "Đo theo trục implant"
-            self._status.setText("\n".join(([axis] if site or implant else []) + result.display_lines()))
         except (SinusError, FrameError, GeometryError, RuntimeError, ValueError, ArithmeticError) as exc:
-            # Wave20 R2 (P2-1): a failed re-run must not keep serving the previous run's mask.
-            self._mark_sinus_stale("Lần chạy lại phân đoạn xoang gần nhất lỗi: chạy lại thành công ở Bước 3.")
-            self._invalidate()
-            self._status.setText(_sanitize_status(f"{sinus_step.UNKNOWN_RBH}\nBLOCKED • {exc}"))
+            self._handle_sinus_error(exc)
+            return
+
+        if not self._can_run_sinus_async():
+            try:
+                result = sinus_step.run_sinus_step(
+                    volume, seed_lps=seed_tuple, preset=preset, site_lps=site_tuple,
+                    implant=implant_snap, lift_spec=lift_spec,
+                )
+                self._apply_sinus_result(
+                    result,
+                    seed=seed_tuple,
+                    site=site_tuple,
+                    implant_present=implant_snap is not None,
+                    simulate=bool(simulate),
+                    volume_node=self._volume,
+                )
+            except (SinusError, FrameError, GeometryError, RuntimeError, ValueError, ArithmeticError) as exc:
+                self._handle_sinus_error(exc)
+            return
+
+        self._sinus_gen = int(getattr(self, "_sinus_gen", 0)) + 1
+        worker_job = {
+            "volume": volume,
+            "seed": seed_tuple,
+            "preset": preset,
+            "site": site_tuple,
+            "implant": implant_snap,
+            "lift_spec": lift_spec,
+        }
+        self._sinus_job = {
+            "gen": self._sinus_gen,
+            "volume_node": self._volume,
+            "seed": seed_tuple,
+            "site": site_tuple,
+            "implant_present": implant_snap is not None,
+            "implant_key": self._implant_key,
+            "simulate": bool(simulate),
+        }
+        self._sinus_busy = True
+        self._sync_run_controls()
+        self._status.setText(_BUSY_SINUS_TEXT)
+        try:
+            self._sinus_future = self._ensure_sinus_executor().submit(_compute_sinus_job, worker_job)
+        except (RuntimeError, OSError) as exc:
+            self._invalidate_sinus_job()
+            self._handle_sinus_error(exc)
+            return
+        self._start_sinus_timer()
 
     def run_graft(self) -> None:
         self.refresh()
@@ -619,9 +1555,7 @@ class SinusPanel:
         self.last_lateral_window_diagnostics = None
         self.lateral_window_qc_error = error_code
         text = lateral_sinus_window_step.format_lateral_sinus_window_qc_status(None, error_code=error_code)
-        lbl = getattr(self, "_window_status", None)
-        if lbl is not None and hasattr(lbl, "setText"):
-            lbl.setText(text)
+        _qt_set_wrapped_status_text(getattr(self, "_window_status", None), text)
 
     def run_lateral_window_qc(self) -> None:
         """Evaluate chairside lateral maxillary sinus-lift osteotomy window QC (draft_ai · ESTIMATED)."""
@@ -712,9 +1646,414 @@ class SinusPanel:
         self.last_lateral_window_qc = bundle["qc"]
         self.last_lateral_window_diagnostics = bundle["diagnostics"]
         self.lateral_window_qc_error = None
-        lbl = getattr(self, "_window_status", None)
-        if lbl is not None and hasattr(lbl, "setText"):
-            lbl.setText(status_text)
+        _qt_set_wrapped_status_text(getattr(self, "_window_status", None), status_text)
+
+    def _current_pathway(self) -> str | None:
+        getter = getattr(self, "_get_pathway", None)
+        raw = getter() if callable(getter) else None
+        return None if raw is None else str(raw)
+
+    def _resolve_sinus_mask_for_ai(self) -> LabelMap | None:
+        # Clinician mask takes precedence; if it went stale or moved, fail closed (never fall back to AI).
+        clinician_lm = self.clinician_sinus_mask()
+        if clinician_lm is not None:
+            return clinician_lm
+        getter = getattr(self, "_get_sinus_mask", None)
+        return getter() if callable(getter) else None
+
+    def _parse_optional_scalar(
+        self,
+        field: Any,
+        label: str,
+        *,
+        allow_zero: bool = False,
+        max_abs: float = 1.0e6,
+    ) -> float | None:
+        raw = self._field_text(field)
+        if not raw:
+            return None
+        try:
+            val = float(raw.replace(",", "."))
+        except ValueError as exc:
+            raise ValueError(f"{label}: phải là giá trị số hợp lệ.") from exc
+        if not math.isfinite(val) or abs(val) > max_abs:
+            raise ValueError(f"{label}: giá trị không hữu hạn hoặc vượt giới hạn.")
+        if val < 0.0 or (val == 0.0 and not allow_zero):
+            op = "≥ 0" if allow_zero else "> 0"
+            raise ValueError(f"{label}: phải {op}.")
+        return 0.0 if val == 0.0 else val
+
+    def _collect_rbh_stations(self) -> tuple[list[tuple[float, float, float]], list[str]]:
+        stations: list[tuple[float, float, float]] = []
+        labels: list[str] = []
+        site = sinus_step.point_node_to_lps(self._points.get("site"))
+        if site is not None:
+            stations.append(tuple(float(c) for c in site))
+            labels.append("Điểm mào xương")
+        implant = self._implant()
+        if implant is not None and getattr(implant, "platform_lps", None) is not None:
+            plat_vec = np.asarray(implant.platform_lps, dtype=np.float64)
+            if (
+                sinus_step._has_bool_elements(implant.platform_lps)
+                or np.iscomplexobj(plat_vec)
+                or plat_vec.shape != (3,)
+                or not np.all(np.isfinite(plat_vec))
+            ):
+                raise ValueError("Platform implant không hợp lệ.")
+            plat = (float(plat_vec[0]), float(plat_vec[1]), float(plat_vec[2]))
+            if not any(float(np.linalg.norm(np.asarray(plat) - np.asarray(s))) <= 1e-6 for s in stations):
+                stations.append(plat)
+                labels.append("Platform implant")
+        return stations, labels
+
+    def _format_ai_sinus_rbh_status(
+        self,
+        profile: SinusFloorRBHProfile,
+        station_labels: list[str],
+    ) -> str:
+        min_text = f"{profile.min_rbh_mm:.2f} mm" if profile.min_rbh_mm is not None else "UNKNOWN"
+        lines = [
+            _AI_DRAFT_HEADER,
+            f"Sàn xoang: Phải {profile.right_floor_point_count_total} điểm · "
+            f"Trái {profile.left_floor_point_count_total} điểm.",
+            f"RBH tối thiểu: {min_text} (đã đo {profile.measured_station_count}/{len(profile.stations)} trạm).",
+        ]
+        if profile.sinus_fov_truncated:
+            faces = ", ".join(profile.sinus_fov_touched_faces) or "FOV"
+            lines.append(f"⚠ Chạm biên FOV ({faces}): kiểm tra biên cắt trước khi tin RBH.")
+        combined_warnings: list[str] = list(profile.warnings)
+        for st in profile.stations:
+            label = station_labels[st.station_index] if st.station_index < len(station_labels) else f"Trạm {st.station_index + 1}"
+            badge = _RBH_PROTOCOL_BADGES.get(st.protocol_hint, f"[{st.protocol_hint}]")
+            rbh_str = f"{st.rbh_mm:.2f} mm" if st.rbh_mm is not None else "UNKNOWN"
+            mucosa_str = (
+                f" · khe niêm mạc {st.mucosa_gap_mm:.2f} mm"
+                if st.mucosa_gap_mm is not None and st.mucosa_gap_mm > 0.0
+                else ""
+            )
+            fov_str = " · ⚠ FOV" if st.fov_truncated else ""
+            lines.append(f"• {label}: RBH {rbh_str}{mucosa_str} {badge}{fov_str}")
+            if st.lateral_window_qc_recommended:
+                lines.append("  → Khuyến nghị chạy QC cửa sổ mở xoang bên (Caldwell-Luc).")
+            combined_warnings.extend(st.warnings)
+        lines.append(
+            f"Sai số tham khảo: {profile.sinus_error_budget_ref_mm:.2f} mm "
+            "(ivn_synthetic_check, KHÔNG phải ngưỡng BSR)."
+        )
+        dedup_warnings = list(dict.fromkeys(w for w in combined_warnings if str(w).strip()))
+        if dedup_warnings:
+            lines.append("Cảnh báo:")
+            for warning in dedup_warnings:
+                lines.append(f"• {warning}")
+        else:
+            lines.append(
+                "Cảnh báo: Chưa có cảnh báo tự động — UNKNOWN lâm sàng "
+                "(bắt buộc bác sĩ kiểm trên CBCT)."
+            )
+        return _sanitize_status("\n".join(lines))
+
+    def run_ai_sinus_rbh(self) -> SinusFloorRBHProfile | None:
+        """Extract draft maxillary sinus floor & bony RBH profile (never auto-approves CS-2)."""
+        self.refresh()
+        self._clear_ai_sinus_rbh()
+        self._clear_bone_graft_sim()
+        if not self._active:
+            return None
+        pathway = self._current_pathway()
+        if pathway == "mandible":
+            msg = "UNKNOWN · Chỉ hỗ trợ đo sàn xoang trên ca hàm trên / hai hàm."
+            self.ai_sinus_rbh_error = msg
+            _qt_set_label_text(self._ai_sinus_rbh_status, _sanitize_status(msg))
+            return None
+        try:
+            sinus_lm = self._resolve_sinus_mask_for_ai()
+            if sinus_lm is None:
+                msg = (
+                    "UNKNOWN · Thiếu mặt nạ xoang hàm (maxillary_sinus). "
+                    "Hãy chạy 'Phân đoạn xoang và đo RBH' hoặc nạp mặt nạ trước."
+                )
+                self.ai_sinus_rbh_error = msg
+                _qt_set_label_text(self._ai_sinus_rbh_status, _sanitize_status(msg))
+                return None
+            bone_lm = self._get_bone() if callable(self._get_bone) else None
+            if bone_lm is None:
+                msg = "UNKNOWN · Thiếu mặt nạ xương hàm trên (maxilla_skull / bone)."
+                self.ai_sinus_rbh_error = msg
+                _qt_set_label_text(self._ai_sinus_rbh_status, _sanitize_status(msg))
+                return None
+            assert_affine_matches(sinus_lm.affine, bone_lm.affine, "sinus/bone")
+            stations, labels = self._collect_rbh_stations()
+            if not stations:
+                msg = "UNKNOWN · Đặt điểm mào xương hoặc chọn vị trí implant trước khi AI đo RBH."
+                self.ai_sinus_rbh_error = msg
+                _qt_set_label_text(self._ai_sinus_rbh_status, _sanitize_status(msg))
+                return None
+            profile = extract_sinus_floor_rbh_profile(
+                sinus_lm,
+                bone_lm,
+                sinus_lm.affine,
+                np.asarray(stations, dtype=np.float64),
+            )
+        except (AnatomyExtractionError, SinusError, FrameError, GeometryError, ValueError, RuntimeError) as exc:
+            msg = _sanitize_status(f"BLOCKED · Không đo được sàn xoang/RBH AI: {exc}")
+            self.ai_sinus_rbh_error = msg
+            _qt_set_label_text(self._ai_sinus_rbh_status, msg)
+            return None
+
+        self.last_ai_sinus_rbh_profile = profile
+        self.ai_sinus_rbh_error = None
+        _qt_set_label_text(
+            self._ai_sinus_rbh_status,
+            self._format_ai_sinus_rbh_status(profile, labels),
+        )
+        return profile
+
+    def run_bone_graft_reduction_sim(self) -> dict[str, Any]:
+        """Run draft sinus graft dome, socket jumping-gap, and bone reduction plane sims."""
+        self.refresh()
+        self._clear_bone_graft_sim()
+        summary: dict[str, Any] = {
+            "sinus_graft_dome": None,
+            "socket_jumping_gap": None,
+            "bone_reduction": None,
+            "errors": [],
+        }
+        if not self._active:
+            return summary
+
+        pathway = self._current_pathway()
+        implant = self._implant()
+        lines: list[str] = [_AI_DRAFT_HEADER]
+        errors: list[str] = []
+        ran_any = False
+
+        # 1) Sinus graft dome volume simulation
+        try:
+            elev_mm = self._parse_optional_scalar(self._ai_graft_elevation, "Độ nâng xoang")
+            rad_mm = self._parse_optional_scalar(self._ai_graft_radius, "Bán kính vòm ghép")
+            if (elev_mm is None) != (rad_mm is None):
+                raise ValueError("Cần nhập đủ cả độ nâng xoang và bán kính vòm ghép.")
+            if elev_mm is None and rad_mm is None:
+                lines.append("• Vòm ghép xoang: chưa chạy (chưa nhập độ nâng & bán kính vòm).")
+            elif pathway == "mandible":
+                lines.append("• Vòm ghép xoang: UNKNOWN (chỉ hỗ trợ ca hàm trên / hai hàm).")
+            elif implant is None:
+                lines.append("• Vòm ghép xoang: UNKNOWN (cần vị trí implant).")
+            else:
+                sinus_lm = self._resolve_sinus_mask_for_ai()
+                if sinus_lm is None:
+                    lines.append("• Vòm ghép xoang: UNKNOWN (thiếu mặt nạ xoang hàm).")
+                else:
+                    sinus_bool = _mask_bool_copy(sinus_lm, "sinus_mask")
+                    axis_u = _unit_vec3(implant.axis_lps, "axis_lps")
+                    plat_v = _point_vec3(implant.platform_lps, "Platform implant")
+                    length_val = _real_scalar(implant.length_mm, "Chiều dài implant")
+                    apex_lps = plat_v + length_val * axis_u
+                    if self._ai_graft_profile is None:
+                        dome_profile = "ellipsoid"
+                    else:
+                        prof_idx = _qt_current_index(self._ai_graft_profile)
+                        if not (0 <= prof_idx < len(_DOME_PROFILE_KEYS)):
+                            raise ValueError("Chưa chọn dạng vòm ghép hợp lệ.")
+                        dome_profile = _DOME_PROFILE_KEYS[prof_idx]
+                    if dome_profile not in ALLOWED_DOME_PROFILES:
+                        raise ValueError("Dạng vòm ghép không được hỗ trợ.")
+                    dome_res = estimate_sinus_graft_dome_volume(
+                        sinus_bool,
+                        sinus_lm.affine,
+                        apex_lps,
+                        axis_u,
+                        elev_mm,
+                        rad_mm,
+                        dome_profile=dome_profile,
+                    )
+                    self.last_sinus_graft_dome = dome_res
+                    summary["sinus_graft_dome"] = dome_res
+                    ran_any = True
+                    vial_text = (
+                        f"lọ {dome_res.suggested_vial_cc:g} mL"
+                        if dome_res.suggested_vial_cc is not None
+                        else (
+                            "tổ hợp " + " + ".join(f"{v:g} mL" for v in dome_res.suggested_vial_combo_cc)
+                            if dome_res.suggested_vial_combo_cc
+                            else "UNKNOWN"
+                        )
+                    )
+                    perf_text = " · ⚠ NGUY CƠ THỦNG MÀNG" if dome_res.perforation_risk else ""
+                    lines.append(
+                        f"• Vòm ghép xoang ({dome_res.dome_profile}): "
+                        f"{dome_res.graft_volume_cc:.3f} mL ({dome_res.graft_volume_mm3:.1f} mm³) · "
+                        f"giải tích {dome_res.analytic_unclipped_dome_volume_cc:.3f} mL · "
+                        f"tỷ lệ lấp {dome_res.cavity_fill_ratio:.2f} · gợi ý {vial_text}{perf_text}"
+                    )
+                    if dome_res.flags:
+                        lines.append(f"  Cờ: {', '.join(dome_res.flags)}")
+                    lines.append(f"  {dome_res.note_vi}")
+        except (BoneGraftReductionError, SinusError, FrameError, GeometryError, ValueError, RuntimeError, ArithmeticError) as exc:
+            err = f"Vòm ghép xoang BLOCKED • {exc}"
+            errors.append(err)
+            lines.append(f"• {err}")
+
+        # 2) Immediate-socket jumping-gap volume simulation
+        try:
+            socket_getter = getattr(self, "_get_socket_mask", None)
+            socket_lm = socket_getter() if callable(socket_getter) else None
+            if socket_lm is None:
+                lines.append("• Jumping-gap ổ nhổ: UNKNOWN (thiếu mặt nạ ổ nhổ răng).")
+            elif implant is None:
+                lines.append("• Jumping-gap ổ nhổ: UNKNOWN (cần vị trí implant).")
+            else:
+                socket_bool = _mask_bool_copy(socket_lm, "socket_mask")
+                diam_val = _real_scalar(implant.diameter_mm, "Đường kính implant")
+                length_val = _real_scalar(implant.length_mm, "Chiều dài implant")
+                apex_diam_opt = self._parse_optional_scalar(
+                    self._ai_socket_apex_diam,
+                    "Đường kính chóp implant",
+                )
+                apex_diam = diam_val if apex_diam_opt is None else apex_diam_opt
+                apex_note = (
+                    f" (giả định trụ đều, đường kính chóp = thân {diam_val:.2f} mm)"
+                    if apex_diam_opt is None
+                    else ""
+                )
+                gap_res = estimate_socket_jumping_gap_volume(
+                    socket_bool,
+                    socket_lm.affine,
+                    _point_vec3(implant.platform_lps, "Platform implant"),
+                    _unit_vec3(implant.axis_lps, "axis_lps"),
+                    diam_val,
+                    apex_diam,
+                    length_val,
+                )
+                self.last_socket_jumping_gap = gap_res
+                summary["socket_jumping_gap"] = gap_res
+                ran_any = True
+                g1 = f"{gap_res.buccal_gap_1mm_mm:.2f} mm" if gap_res.buccal_gap_1mm_mm is not None else "UNKNOWN"
+                g3 = f"{gap_res.buccal_gap_3mm_mm:.2f} mm" if gap_res.buccal_gap_3mm_mm is not None else "UNKNOWN"
+                gmax = f"{gap_res.max_buccal_gap_mm:.2f} mm" if gap_res.max_buccal_gap_mm is not None else "UNKNOWN"
+                lines.append(
+                    f"• Jumping-gap ổ nhổ [{gap_res.graft_recommendation}]: "
+                    f"{gap_res.jumping_gap_volume_cc:.3f} mL ({gap_res.jumping_gap_volume_mm3:.1f} mm³) · "
+                    f"khe ngoài 1 mm={g1}, 3 mm={g3}, max={gmax}{apex_note}"
+                )
+                if gap_res.flags:
+                    lines.append(f"  Cờ: {', '.join(gap_res.flags)}")
+                lines.append(f"  {gap_res.recommendation_vi}")
+        except (BoneGraftReductionError, SinusError, FrameError, GeometryError, ValueError, RuntimeError, ArithmeticError) as exc:
+            err = f"Jumping-gap BLOCKED • {exc}"
+            errors.append(err)
+            lines.append(f"• {err}")
+
+        # 3) Bone reduction plane simulation
+        try:
+            bone_lm = self._get_bone() if callable(self._get_bone) else None
+            if bone_lm is None:
+                lines.append("• Mặt cắt hạ mào xương: UNKNOWN (thiếu mặt nạ xương).")
+            else:
+                site = sinus_step.point_node_to_lps(self._points.get("site"))
+                anchor: np.ndarray | None = None
+                n_occ: np.ndarray | None = None
+                if implant is not None and getattr(implant, "platform_lps", None) is not None:
+                    plat_v = _point_vec3(implant.platform_lps, "Platform implant")
+                    axis_u = _unit_vec3(implant.axis_lps, "axis_lps")
+                    anchor = plat_v
+                    # Implant axis points apically; negated unit axis points occlusally in both arches.
+                    n_occ = -axis_u
+                elif site is not None:
+                    anchor = np.asarray(site, dtype=np.float64)
+                    col_k = _unit_vec3(bone_lm.affine[:3, 2], "affine_k")
+                    n_occ = col_k if pathway == "mandible" else -col_k
+                if anchor is None or n_occ is None:
+                    lines.append("• Mặt cắt hạ mào xương: UNKNOWN (đặt điểm mào xương hoặc chọn implant).")
+                else:
+                    bone_bool = _mask_bool_copy(bone_lm, "bone_mask")
+                    depth_opt = self._parse_optional_scalar(
+                        self._ai_reduction_depth,
+                        "Chiều sâu hạ mào xương",
+                        allow_zero=True,
+                        max_abs=50.0,
+                    )
+                    depth_mm = 0.0 if depth_opt is None else depth_opt
+                    space_opt = self._parse_optional_scalar(
+                        self._ai_prosthetic_space,
+                        "Khoảng phục hình mục tiêu",
+                        allow_zero=False,
+                        max_abs=100.0,
+                    )
+                    target_space = DEFAULT_PROSTHETIC_SPACE_MM if space_opt is None else space_opt
+                    plane_origin = anchor - depth_mm * n_occ
+
+                    hazards: list[tuple[float, float, float]] | None = None
+                    rbh_prof = self.last_ai_sinus_rbh_profile
+                    stale = getattr(self, "_sinus_stale", None)
+                    if stale is not None and stale[1] is self._get_volume():
+                        raise SinusError(stale[0])
+                    if rbh_prof is not None:
+                        combined_floors: list[tuple[float, float, float]] = [
+                            st.sinus_floor_point_lps
+                            for st in rbh_prof.stations
+                            if st.sinus_floor_point_lps is not None
+                        ]
+                        combined_floors.extend(rbh_prof.left_floor_points_lps)
+                        combined_floors.extend(rbh_prof.right_floor_points_lps)
+                        dedup_floors = list(dict.fromkeys(combined_floors))
+                        if dedup_floors:
+                            hazards = dedup_floors
+
+                    red_res = simulate_bone_reduction_plane(
+                        bone_bool,
+                        bone_lm.affine,
+                        plane_origin,
+                        n_occ,
+                        hazard_points_lps=hazards,
+                        target_prosthetic_space_mm=target_space,
+                    )
+                    self.last_bone_reduction_sim = red_res
+                    summary["bone_reduction"] = red_res
+                    ran_any = True
+                    p_prof = red_res.plateau_width_profile
+                    plat_str = (
+                        f"{p_prof.min_mm:.2f}–{p_prof.max_mm:.2f} mm (trung vị {p_prof.median_mm:.2f} mm)"
+                        if p_prof is not None
+                        else "UNKNOWN"
+                    )
+                    haz_str = (
+                        f"{red_res.min_height_to_hazard_mm:.2f} mm"
+                        if red_res.min_height_to_hazard_mm is not None
+                        else "UNKNOWN (thiếu mốc sàn xoang/nguy hiểm)"
+                    )
+                    lines.append(
+                        f"• Mặt cắt hạ mào xương [{red_res.status}] ({red_res.frozen_cut_plane.plane_id}): "
+                        f"cắt {red_res.resected_bone_volume_cc:.3f} mL ({red_res.resected_bone_volume_mm3:.1f} mm³) · "
+                        f"sâu max {red_res.max_resection_depth_mm:.2f} mm / TB {red_res.mean_resection_depth_mm:.2f} mm."
+                    )
+                    lines.append(
+                        f"  Bề rộng plateau: {plat_str} · chiều cao còn lại tới mốc nguy hiểm: {haz_str} · "
+                        f"khoảng phục hình: {red_res.target_prosthetic_space_mm:.1f} mm ({red_res.preset_source})."
+                    )
+                    if rbh_prof is not None and rbh_prof.sinus_fov_truncated:
+                        lines.append(
+                            "  ⚠ Mốc sàn xoang tham khảo chạm biên FOV ảnh CBCT; kiểm tra trước khi tin chiều cao còn lại."
+                        )
+                    if pathway == "both":
+                        lines.append(
+                            "  ⚠ Ca hai hàm: mặt cắt này chỉ kiểm tra mốc sàn xoang hàm trên (CHƯA kiểm tra ống thần kinh IAN)."
+                        )
+                    if red_res.flags:
+                        lines.append(f"  Cờ: {', '.join(red_res.flags)}")
+                    lines.append(f"  {red_res.note_vi}")
+        except (BoneGraftReductionError, SinusError, FrameError, GeometryError, ValueError, RuntimeError, ArithmeticError) as exc:
+            err = f"Hạ mào xương BLOCKED • {exc}"
+            errors.append(err)
+            lines.append(f"• {err}")
+
+        if not ran_any and not errors:
+            errors.append("UNKNOWN · Chưa đủ dữ liệu đầu vào để chạy bất kỳ mô phỏng nào.")
+            lines.append("• " + errors[-1])
+        summary["errors"] = errors
+        self.bone_graft_sim_error = "; ".join(errors) if errors else None
+        _qt_set_label_text(self._ai_graft_sim_status, _sanitize_status("\n".join(lines)))
+        return summary
 
 
 def attach_sinus_panel(
@@ -796,4 +2135,10 @@ def register_sinus_step(session: Any, layout: Any) -> SinusPanel:
 
         panel._get_review_graph = lambda: getattr(getattr(session, "gate", None), "graph", None)
         panel._get_pathway = _get_pathway
+        panel._get_sinus_mask = lambda: _mask_from_bundle(
+            getattr(session, "demo_bundle", None), ("maxillary_sinus",)
+        )
+        panel._get_socket_mask = lambda: _mask_from_bundle(
+            getattr(session, "demo_bundle", None), ("extraction_socket", "socket_mask")
+        )
     return panel

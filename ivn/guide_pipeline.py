@@ -1713,6 +1713,61 @@ def _verify_open_ios_orientation(
             )
 
 
+def _undirected_boundary_edges(F: np.ndarray, nv: int) -> np.ndarray:
+    """Directed orientations of undirected edges with total multiplicity == 1 (no ``_unique_hash``)."""
+    nf = int(F.shape[0])
+    if nf == 0:
+        return np.empty((0, 2), dtype=np.int64)
+    m = 3 * nf
+    in_range = nv > 0 and int(F.min()) >= 0 and int(F.max()) < nv
+    if in_range and nv < 0x7FFFFFFF and m <= 0x7FFFFFFF and nv <= max(65536, 4 * m):
+        try:
+            from scipy.sparse import csr_matrix
+            u = np.empty(m, dtype=np.int32)
+            v = np.empty(m, dtype=np.int32)
+            u[:nf], v[:nf] = F[:, 0], F[:, 1]
+            u[nf:2 * nf], v[nf:2 * nf] = F[:, 1], F[:, 2]
+            u[2 * nf:], v[2 * nf:] = F[:, 2], F[:, 0]
+            lo = np.minimum(u, v)
+            hi = np.maximum(u, v)
+            # Pack forward count (u<=v) in low 32 bits and reverse count (u>v) in high 32 bits;
+            # m <= INT32_MAX guarantees neither lane can overflow or carry.
+            packed = np.where(u <= v, np.int64(1), np.int64(1) << 32)
+            mat = csr_matrix((packed, (lo, hi)), shape=(nv, nv)).tocoo()
+            fwd_c = mat.data & np.int64(0xFFFFFFFF)
+            rev_c = (mat.data >> 32) & np.int64(0xFFFFFFFF)
+            sel = (fwd_c + rev_c) == 1
+            if not np.any(sel):
+                return np.empty((0, 2), dtype=np.int64)
+            r = mat.row[sel].astype(np.int64, copy=False)
+            c = mat.col[sel].astype(np.int64, copy=False)
+            fwd = fwd_c[sel] == 1
+            out = np.empty((r.size, 2), dtype=np.int64)
+            out[:, 0] = np.where(fwd, r, c)
+            out[:, 1] = np.where(fwd, c, r)
+            return out
+        except Exception:  # noqa: BLE001 - fall back to pure NumPy
+            pass
+    edges = np.vstack([F[:, [0, 1]], F[:, [1, 2]], F[:, [2, 0]]])
+    if in_range and nv <= 3_037_000_499:
+        nv64 = np.int64(nv)
+        e0 = edges[:, 0].astype(np.int64, copy=False)
+        e1 = edges[:, 1].astype(np.int64, copy=False)
+        uk = np.minimum(e0, e1) * nv64 + np.maximum(e0, e1)
+        order = np.argsort(uk)
+        us = uk[order]
+        eq = np.empty(us.size, dtype=bool)
+        eq[0] = False
+        eq[1:] = us[1:] == us[:-1]
+        eq_r = np.empty(us.size, dtype=bool)
+        eq_r[-1] = False
+        eq_r[:-1] = eq[1:]
+        return edges[order[~(eq | eq_r)]]
+    undir = np.sort(edges, axis=1)
+    _, idx, counts = np.unique(undir, axis=0, return_index=True, return_counts=True)
+    return edges[idx[counts == 1]]
+
+
 def _open_mesh_outward_check(
     P: np.ndarray,
     F: np.ndarray,
@@ -1728,10 +1783,7 @@ def _open_mesh_outward_check(
     ``6*V = sum((a - o)·cr) - sum_L((c_L - o)·A_L)``. Lưới đảo chiều quấn (kể cả cắt hở mặt nhai + đảo
     ``F[:, ::-1]``) hoặc mặt phẳng suy biến đều cho ``v_closed6 <= 0`` -> fail closed.
     """
-    edges = np.vstack([F[:, [0, 1]], F[:, [1, 2]], F[:, [2, 0]]])
-    undir = np.sort(edges, axis=1)
-    _, idx, counts = np.unique(undir, axis=0, return_index=True, return_counts=True)
-    b_edges = edges[idx[counts == 1]]
+    b_edges = _undirected_boundary_edges(F, int(P.shape[0]))
     if len(b_edges) == 0:
         raise GuidePipelineError("Lưới hở thiếu cạnh biên hợp lệ để xác minh chiều quấn")
 

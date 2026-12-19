@@ -55,11 +55,13 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [InstallDelete]
-; R-PKG2-5 / P3-3: Clear stale Python/Slicer modules, presets/catalogs, and __pycache__ before copying an upgrade.
+; R-PKG2-5 / P3-3: Clear stale Python/Slicer modules, presets/catalogs, native DLLs, manuals, and __pycache__ before copying an upgrade.
 Type: filesandordirs; Name: "{app}\ivn"
 Type: filesandordirs; Name: "{app}\slicer\ImplantVN"
 Type: filesandordirs; Name: "{app}\scripts"
 Type: filesandordirs; Name: "{app}\config"
+Type: filesandordirs; Name: "{app}\native"
+Type: filesandordirs; Name: "{app}\docs\manual"
 
 [Files]
 ; R-PKG2-6/11: Strict exclusions; Slicer/Qt/VTK/ITK/DCMTK/PSF notices stay verbatim in slicer-runtime & licenses\.
@@ -71,6 +73,8 @@ Source: "{#StagingDir}\ivn\*"; DestDir: "{app}\ivn"; Excludes: "*.pyc,__pycache_
 Source: "{#StagingDir}\slicer\ImplantVN\*"; DestDir: "{app}\slicer\ImplantVN"; Excludes: "*.pyc,__pycache__,*.local.json,*.dcm,*.stl,*.npz,seg_tmp,seg_tmp\*,.venv,.git,cases,outputs"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#StagingDir}\config\*"; DestDir: "{app}\config"; Excludes: "*.local.json,catalogs\pdfs\*,catalogs\local\*,catalogs\staging\*,pdfs\*,pdfs,local\*,staging\*,*.dcm,*.stl,*.npz,seg_tmp,seg_tmp\*"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#StagingDir}\scripts\*"; DestDir: "{app}\scripts"; Excludes: "*.pyc,__pycache__,*.local.json,*.dcm,*.stl,*.npz,seg_tmp,seg_tmp\*"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#StagingDir}\native\*"; DestDir: "{app}\native"; Excludes: "*.obj,*.lib,*.exp,*.pdb,*.local.json,seg_tmp,seg_tmp\*"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
+Source: "{#StagingDir}\docs\manual\*.md"; DestDir: "{app}\docs\manual"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "{#StagingDir}\licenses\*"; DestDir: "{app}\licenses"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
 Source: "{#StagingDir}\THIRD_PARTY.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StagingDir}\LICENSE*"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
@@ -79,6 +83,8 @@ Source: "{#StagingDir}\LICENSE*"; DestDir: "{app}"; Flags: ignoreversion skipifs
 ; R-PKG2-13: Default launch mode is clinic; demo is only reachable via the Demo Start Menu shortcut.
 Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExeName}"; WorkingDir: "{app}"; IconFilename: "{app}\{#AppExeName}"
 Name: "{autoprograms}\{#AppName} (Demo)"; Filename: "{app}\{#AppExeName}"; Parameters: "--mode demo"; WorkingDir: "{app}"; IconFilename: "{app}\{#AppExeName}"
+Name: "{autoprograms}\{#AppName} Clinician Manual (VI)"; Filename: "{app}\docs\manual\DIBIX_IMPLANT_CLINICIAN_MANUAL_VI.md"; Check: FileExists(ExpandConstant('{app}\docs\manual\DIBIX_IMPLANT_CLINICIAN_MANUAL_VI.md'))
+Name: "{autoprograms}\{#AppName} Windows Deployment Guide (VI)"; Filename: "{app}\docs\manual\DIBIX_CLINIC_DEPLOYMENT_WINDOWS_VI.md"; Check: FileExists(ExpandConstant('{app}\docs\manual\DIBIX_CLINIC_DEPLOYMENT_WINDOWS_VI.md'))
 Name: "{autoprograms}\Uninstall {#AppName}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; WorkingDir: "{app}"; IconFilename: "{app}\{#AppExeName}"; Tasks: desktopicon
 
@@ -94,6 +100,8 @@ Type: filesandordirs; Name: "{app}\slicer"
 Type: filesandordirs; Name: "{app}\scripts"
 Type: filesandordirs; Name: "{app}\slicer-runtime"
 Type: filesandordirs; Name: "{app}\config"
+Type: filesandordirs; Name: "{app}\native"
+Type: filesandordirs; Name: "{app}\docs"
 Type: filesandordirs; Name: "{app}\licenses"
 Type: dirifempty; Name: "{app}"
 

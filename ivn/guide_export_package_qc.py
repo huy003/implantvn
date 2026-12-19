@@ -158,6 +158,9 @@ _np_min = np.min
 _np_abs = np.abs
 _np_diff = np.diff
 _np_arctan2 = np.arctan2
+_np_cos = np.cos
+_np_sin = np.sin
+_np_clip = np.clip
 _np_add_at = np.add.at
 _np_errstate = np.errstate
 
@@ -2085,7 +2088,7 @@ def _check_bore_slice_2d(
     comp_labels: Optional[np.ndarray],
     r_capture: float,
 ) -> Optional[Tuple[set, Optional[int], float, float]]:
-    """Exact 2D planar-arrangement visibility sweep at slice ``z = z_s``.
+    """Exact 2D planar-arrangement visibility sweep at slice ``z = z_s`` (NumPy-vectorized).
 
     Verifies continuous 360-degree inward bore enclosure (including sloped/beveled walls via
     normalized 2D inward normal) with zero open-air wedges, zero silhouette radial jump
@@ -2098,211 +2101,250 @@ def _check_bore_slice_2d(
     above = fz_c > z_s
     n_ab = above.sum(axis=1)
     straddle_idx = _np_flatnonzero((n_ab == 1) | (n_ab == 2))
-    if straddle_idx.size < 3:
+    n_strad = int(straddle_idx.size)
+    if n_strad < 3:
         return None
 
-    seg_ax_l: List[float] = []
-    seg_ay_l: List[float] = []
-    seg_bx_l: List[float] = []
-    seg_by_l: List[float] = []
-    seg_nx_l: List[float] = []
-    seg_ny_l: List[float] = []
-    seg_fi_l: List[int] = []
-    seg_cid_l: List[int] = []
-    end_thetas: List[float] = []
+    s_fids = cand_fids[straddle_idx]
+    s_fc = fc[straddle_idx]
+    s_ab = above[straddle_idx]
+    s_nab = n_ab[straddle_idx]
+
+    lone_mask = _np_where((s_nab == 1)[:, None], s_ab, ~s_ab)
+    lone_k = lone_mask.argmax(axis=1)
+    o1_k = (lone_k + 1) % 3
+    o2_k = (lone_k + 2) % 3
+    rows = _np_arange(n_strad, dtype=_NP_INT64)
+    i_l = s_fc[rows, lone_k]
+    i_1 = s_fc[rows, o1_k]
+    i_2 = s_fc[rows, o2_k]
+
+    # Canonical vertex-index order ensures bit-identical intersection coordinates across shared edges.
+    u1 = _np_minimum(i_l, i_1)
+    v1 = _np_maximum(i_l, i_1)
+    u2 = _np_minimum(i_l, i_2)
+    v2 = _np_maximum(i_l, i_2)
+
+    zu1 = vz[u1]
+    dz1 = vz[v1] - zu1
+    zero1 = dz1 == 0.0
+    safe_dz1 = _np_where(zero1, 1.0, dz1)
+    t1 = _np_where(zero1, 0.0, _np_clip((z_s - zu1) / safe_dz1, 0.0, 1.0))
+    ax_all = vx[u1] + t1 * (vx[v1] - vx[u1])
+    ay_all = vy[u1] + t1 * (vy[v1] - vy[u1])
+
+    zu2 = vz[u2]
+    dz2 = vz[v2] - zu2
+    zero2 = dz2 == 0.0
+    safe_dz2 = _np_where(zero2, 1.0, dz2)
+    t2 = _np_where(zero2, 0.0, _np_clip((z_s - zu2) / safe_dz2, 0.0, 1.0))
+    bx_all = vx[u2] + t2 * (vx[v2] - vx[u2])
+    by_all = vy[u2] + t2 * (vy[v2] - vy[u2])
 
     seg_len_min = 1e-13 * max(1.0, r_capture)
-    for local_i in straddle_idx.tolist():
-        fi = int(cand_fids[local_i])
-        tri_idx = (int(fc[local_i, 0]), int(fc[local_i, 1]), int(fc[local_i, 2]))
-        ab_t = (bool(above[local_i, 0]), bool(above[local_i, 1]), bool(above[local_i, 2]))
-        if int(n_ab[local_i]) == 1:
-            lone_k = 0 if ab_t[0] else (1 if ab_t[1] else 2)
-        else:
-            lone_k = 0 if (not ab_t[0]) else (1 if (not ab_t[1]) else 2)
-        o1_k = (lone_k + 1) % 3
-        o2_k = (lone_k + 2) % 3
-        i_l, i_1, i_2 = tri_idx[lone_k], tri_idx[o1_k], tri_idx[o2_k]
-
-        # Canonical vertex-index order ensures bit-identical intersection coordinates across shared edges.
-        pts_e: List[Tuple[float, float]] = []
-        for u_i, v_i in ((i_l, i_1), (i_l, i_2)):
-            if u_i > v_i:
-                u_i, v_i = v_i, u_i
-            zu, zv = float(vz[u_i]), float(vz[v_i])
-            dz_e = zv - zu
-            if dz_e == 0.0:
-                t_e = 0.0
-            else:
-                t_e = max(0.0, min(1.0, (z_s - zu) / dz_e))
-            px = float(vx[u_i]) + t_e * (float(vx[v_i]) - float(vx[u_i]))
-            py = float(vy[u_i]) + t_e * (float(vy[v_i]) - float(vy[u_i]))
-            pts_e.append((px, py))
-
-        ax, ay = pts_e[0]
-        bx, by = pts_e[1]
-        if _math_hypot(bx - ax, by - ay) <= seg_len_min:
-            continue
-
-        r_seg = _dist_origin_to_seg_2d(ax, ay, bx, by)
-        if r_seg <= 1e-6:
-            return None
-        if r_seg > r_capture:
-            continue
-
-        seg_ax_l.append(ax)
-        seg_ay_l.append(ay)
-        seg_bx_l.append(bx)
-        seg_by_l.append(by)
-        seg_nx_l.append(float(fn_nx[fi]))
-        seg_ny_l.append(float(fn_ny[fi]))
-        seg_fi_l.append(fi)
-        seg_cid_l.append(int(comp_labels[fi]) if comp_labels is not None else 0)
-        end_thetas.append(_math_atan2(ay, ax))
-        end_thetas.append(_math_atan2(by, bx))
-
-    m_seg = len(seg_fi_l)
-    if m_seg < 3:
+    ex_all = bx_all - ax_all
+    ey_all = by_all - ay_all
+    keep_len = _np_hypot(ex_all, ey_all) > seg_len_min
+    if not bool(_np_any(keep_len)):
         return None
 
-    # Deduplicate endpoint angles cyclically (100% SO(2) invariant).
-    end_thetas.sort()
-    dedup_th: List[float] = [end_thetas[0]]
+    ax_k = ax_all[keep_len]
+    ay_k = ay_all[keep_len]
+    bx_k = bx_all[keep_len]
+    by_k = by_all[keep_len]
+    ex_k = ex_all[keep_len]
+    ey_k = ey_all[keep_len]
+
+    e2 = ex_k * ex_k + ey_k * ey_k
+    sc2 = _np_maximum(1.0, _np_maximum(ax_k * ax_k + ay_k * ay_k, bx_k * bx_k + by_k * by_k))
+    small_e2 = e2 <= 1e-24 * sc2
+    safe_e2 = _np_where(small_e2, 1.0, e2)
+    t_seg = _np_where(small_e2, 0.0, _np_clip(-(ax_k * ex_k + ay_k * ey_k) / safe_e2, 0.0, 1.0))
+    r_seg = _np_where(
+        small_e2,
+        _np_hypot(ax_k, ay_k),
+        _np_hypot(ax_k + t_seg * ex_k, ay_k + t_seg * ey_k),
+    )
+    if bool(_np_any(r_seg <= 1e-6)):
+        return None
+
+    keep_cap = r_seg <= r_capture
+    if int(keep_cap.sum()) < 3:
+        return None
+
+    seg_ax = ax_k[keep_cap]
+    seg_ay = ay_k[keep_cap]
+    seg_bx = bx_k[keep_cap]
+    seg_by = by_k[keep_cap]
+    seg_ex = ex_k[keep_cap]
+    seg_ey = ey_k[keep_cap]
+    seg_r = r_seg[keep_cap]
+    seg_fi = s_fids[keep_len][keep_cap]
+    seg_nx = fn_nx[seg_fi]
+    seg_ny = fn_ny[seg_fi]
+    seg_cid = comp_labels[seg_fi] if comp_labels is not None else _np_zeros(seg_fi.size, dtype=_NP_INT64)
+    m_seg = int(seg_fi.size)
+
+    # Deduplicate endpoint angles cyclically (100% SO(2) invariant, exact greedy parity).
+    end_th_all = _np_sort(_np_concatenate((_np_arctan2(seg_ay, seg_ax), _np_arctan2(seg_by, seg_bx))))
     ang_eps = 1e-10
-    for th in end_thetas[1:]:
-        if th - dedup_th[-1] > ang_eps:
-            dedup_th.append(th)
-    while len(dedup_th) > 1 and (dedup_th[0] + _MATH_TWO_PI) - dedup_th[-1] <= ang_eps:
-        dedup_th.pop()
-    n_w = len(dedup_th)
-    if n_w < 3:
-        return None
+    uniq_mask = _np_empty(end_th_all.size, dtype=_NP_BOOL)
+    uniq_mask[0] = True
+    uniq_mask[1:] = end_th_all[1:] > end_th_all[:-1]
+    u_th = end_th_all[uniq_mask]
+    if u_th.size > 1 and bool(_np_all(_np_diff(u_th) > ang_eps)):
+        th0_arr = u_th
+    else:
+        dedup_th: List[float] = [float(u_th[0])]
+        for th_v in u_th[1:].tolist():
+            if th_v - dedup_th[-1] > ang_eps:
+                dedup_th.append(th_v)
+        th0_arr = _np_asarray(dedup_th, dtype=_NP_FLOAT64)
 
-    th0_arr = _np_asarray(dedup_th, dtype=_NP_FLOAT64)
+    n_keep = int(th0_arr.size)
+    while n_keep > 1 and (float(th0_arr[0]) + _MATH_TWO_PI) - float(th0_arr[n_keep - 1]) <= ang_eps:
+        n_keep -= 1
+    if n_keep < 3:
+        return None
+    if n_keep != int(th0_arr.size):
+        th0_arr = th0_arr[:n_keep]
+    n_w = n_keep
+
     th1_arr = _np_empty(n_w, dtype=_NP_FLOAT64)
     th1_arr[:-1] = th0_arr[1:]
     th1_arr[-1] = th0_arr[0] + _MATH_TWO_PI
     dth_arr = th1_arr - th0_arr
     th_mid = 0.5 * (th0_arr + th1_arr)
-    dx_arr = _np_asarray([_math_cos(float(t)) for t in th_mid], dtype=_NP_FLOAT64)
-    dy_arr = _np_asarray([_math_sin(float(t)) for t in th_mid], dtype=_NP_FLOAT64)
+    dx_arr = _np_cos(th_mid)
+    dy_arr = _np_sin(th_mid)
 
-    seg_ax = _np_asarray(seg_ax_l, dtype=_NP_FLOAT64)
-    seg_ay = _np_asarray(seg_ay_l, dtype=_NP_FLOAT64)
-    seg_bx = _np_asarray(seg_bx_l, dtype=_NP_FLOAT64)
-    seg_by = _np_asarray(seg_by_l, dtype=_NP_FLOAT64)
-    seg_nx = _np_asarray(seg_nx_l, dtype=_NP_FLOAT64)
-    seg_ny = _np_asarray(seg_ny_l, dtype=_NP_FLOAT64)
-    seg_cid = _np_asarray(seg_cid_l, dtype=_NP_INT64)
+    seg_nxy = _np_hypot(seg_nx, seg_ny)
+    has_other_cids = False
+    other_cids_arr: Optional[np.ndarray] = None
+    if comp_labels is not None:
+        uniq_cids = _np_unique(seg_cid)
+        has_other_cids = uniq_cids.size > 1
+    else:
+        uniq_cids = _np_zeros(1, dtype=_NP_INT64)
 
     # Chunked exact vectorized ray-segment visibility across all elementary angular wedges.
     best_k = _np_empty(n_w, dtype=_NP_INT64)
     slice_bore_cid: Optional[int] = None
     other_inward_ang: Dict[int, float] = {}
-    slice_wall_fids: set = set()
-    r_slice_min = _MATH_INF
-    r_slice_max = 0.0
 
-    chunk = 256
-    for w0 in range(0, n_w, chunk):
-        w1 = min(n_w, w0 + chunk)
-        dx = dx_arr[w0:w1, None]
-        dy = dy_arr[w0:w1, None]
-        cA = seg_ax[None, :] * dy - seg_ay[None, :] * dx
-        cB = seg_bx[None, :] * dy - seg_by[None, :] * dx
-        strad = (cA > 0.0) != (cB > 0.0)
-        denom = cA - cB
-        safe_den = _np_where(strad, denom, 1.0)
-        s = _np_where(strad, cA / safe_den, 0.0)
-        px = seg_ax[None, :] + s * (seg_bx[None, :] - seg_ax[None, :])
-        py = seg_ay[None, :] + s * (seg_by[None, :] - seg_ay[None, :])
-        t_hit = px * dx + py * dy
-        valid = strad & (t_hit > 0.0) & (t_hit <= r_capture)
-        t_masked = _np_where(valid, t_hit, _MATH_INF)
-        k_min = t_masked.argmin(axis=1)
+    chunk = 256 if m_seg <= 1024 else max(1, min(256, 262144 // m_seg))
+    with _np_errstate(divide="ignore", invalid="ignore"):
+        for w0 in range(0, n_w, chunk):
+            w1 = min(n_w, w0 + chunk)
+            dx = dx_arr[w0:w1, None]
+            dy = dy_arr[w0:w1, None]
+            cA = seg_ax[None, :] * dy - seg_ay[None, :] * dx
+            cB = seg_bx[None, :] * dy - seg_by[None, :] * dx
+            strad = (cA > 0.0) != (cB > 0.0)
+            denom = cA - cB
+            safe_den = _np_where(strad, denom, 1.0)
+            s = _np_where(strad, cA / safe_den, 0.0)
+            px = seg_ax[None, :] + s * seg_ex[None, :]
+            py = seg_ay[None, :] + s * seg_ey[None, :]
+            t_hit = px * dx + py * dy
+            valid = strad & (t_hit > 0.0) & (t_hit <= r_capture)
+            t_masked = _np_where(valid, t_hit, _MATH_INF)
+            k_min = t_masked.argmin(axis=1)
+            row_c = _np_arange(w1 - w0, dtype=_NP_INT64)
+            tb_arr = t_masked[row_c, k_min]
 
-        for loc in range(w1 - w0):
-            wj = w0 + loc
-            kb = int(k_min[loc])
-            tb = float(t_masked[loc, kb])
-            if not _math_isfinite(tb):
+            if not bool(_np_all(_np_isfinite(tb_arr))):
                 # Open-air angular wedge -> bore is NOT continuously 360-degree enclosed!
                 return None
+
             # Closest visible cross-section boundary must face INWARD in 2D (handles sloped/beveled walls!).
-            nx_k = float(seg_nx[kb])
-            ny_k = float(seg_ny[kb])
-            nxy_k = _math_hypot(nx_k, ny_k)
-            if nxy_k <= 1e-12:
+            nxy_b = seg_nxy[k_min]
+            if bool(_np_any(nxy_b <= 1e-12)):
                 return None
-            inw_2d = -(nx_k * float(dx_arr[wj]) + ny_k * float(dy_arr[wj])) / nxy_k
-            if inw_2d <= 1e-6:
-                return None
-            cid_b = int(seg_cid[kb])
-            if slice_bore_cid is None:
-                slice_bore_cid = cid_b
-            elif cid_b != slice_bore_cid:
+            inw_2d = -(seg_nx[k_min] * dx_arr[w0:w1] + seg_ny[k_min] * dy_arr[w0:w1]) / nxy_b
+            if bool(_np_any(inw_2d <= 1e-6)):
                 return None
 
-            best_k[wj] = kb
-            slice_wall_fids.add(seg_fi_l[kb])
+            cid_b_arr = seg_cid[k_min]
+            if slice_bore_cid is None:
+                slice_bore_cid = int(cid_b_arr[0])
+            if bool(_np_any(cid_b_arr != slice_bore_cid)):
+                return None
+
+            best_k[w0:w1] = k_min
 
             # Check behind closest bore wall for any concentric detached shell (other component enclosing axis).
-            if comp_labels is not None:
-                behind_mask = valid[loc] & (t_hit[loc] > tb + 1e-9) & (seg_cid != cid_b)
+            if has_other_cids:
+                behind_mask = valid & (t_hit > (tb_arr[:, None] + 1e-9)) & (seg_cid[None, :] != slice_bore_cid)
                 if bool(_np_any(behind_mask)):
-                    b_idxs = _np_flatnonzero(behind_mask)
-                    d_w = float(dth_arr[wj])
-                    seen_cids_wedge: set = set()
-                    for bi in b_idxs.tolist():
-                        ocid = int(seg_cid[bi])
-                        if ocid in seen_cids_wedge:
-                            continue
-                        inw_o = -(float(seg_nx[bi]) * float(dx_arr[wj]) + float(seg_ny[bi]) * float(dy_arr[wj]))
-                        if inw_o > 0.0:
-                            seen_cids_wedge.add(ocid)
-                            other_inward_ang[ocid] = other_inward_ang.get(ocid, 0.0) + d_w
+                    inw_o_all = -(dx * seg_nx[None, :] + dy * seg_ny[None, :])
+                    bw_mask = behind_mask & (inw_o_all > 0.0)
+                    if bool(_np_any(bw_mask)):
+                        if other_cids_arr is None:
+                            other_cids_arr = uniq_cids[uniq_cids != slice_bore_cid]
+                        d_w_chunk = dth_arr[w0:w1]
+                        for ocid_v in other_cids_arr.tolist():
+                            oc_cols = seg_cid == ocid_v
+                            oc_hit = _np_any(bw_mask[:, oc_cols], axis=1)
+                            if bool(_np_any(oc_hit)):
+                                other_inward_ang[ocid_v] = other_inward_ang.get(ocid_v, 0.0) + float(
+                                    _np_sum(d_w_chunk[oc_hit])
+                                )
 
-    if comp_labels is not None:
+    if has_other_cids:
         for ang_sum in other_inward_ang.values():
             if ang_sum >= _MATH_PI - 1e-6:
                 return None
 
     # Verify closed continuous radial profile across all adjacent wedges (zero silhouette jumps!).
-    r_starts = _np_empty(n_w, dtype=_NP_FLOAT64)
-    r_ends = _np_empty(n_w, dtype=_NP_FLOAT64)
-    for wj in range(n_w):
-        kb = int(best_k[wj])
-        ax, ay = float(seg_ax[kb]), float(seg_ay[kb])
-        bx, by = float(seg_bx[kb]), float(seg_by[kb])
-        for edge_idx, th_e in ((0, float(th0_arr[wj])), (1, float(th1_arr[wj]))):
-            ex_d, ey_d = _math_cos(th_e), _math_sin(th_e)
-            cA_e = ax * ey_d - ay * ex_d
-            cB_e = bx * ey_d - by * ex_d
-            den_e = cA_e - cB_e
-            if abs(den_e) <= 1e-18:
-                s_e = 0.0 if abs(cA_e) <= abs(cB_e) else 1.0
-            else:
-                s_e = max(0.0, min(1.0, cA_e / den_e))
-            rx_e = ax + s_e * (bx - ax)
-            ry_e = ay + s_e * (by - ay)
-            r_e = _math_hypot(rx_e, ry_e)
-            if edge_idx == 0:
-                r_starts[wj] = r_e
-            else:
-                r_ends[wj] = r_e
-        r_seg_w = _dist_origin_to_seg_2d(ax, ay, bx, by)
-        if r_seg_w < r_slice_min:
-            r_slice_min = r_seg_w
-        r_max_w = max(float(r_starts[wj]), float(r_ends[wj]))
-        if r_max_w > r_slice_max:
-            r_slice_max = r_max_w
+    ax_w = seg_ax[best_k]
+    ay_w = seg_ay[best_k]
+    bx_w = seg_bx[best_k]
+    by_w = seg_by[best_k]
+    ex_w = seg_ex[best_k]
+    ey_w = seg_ey[best_k]
 
-    for wj in range(n_w):
-        r_prev = float(r_ends[(wj - 1) % n_w])
-        r_cur = float(r_starts[wj])
-        if abs(r_cur - r_prev) > max(1e-4, 1e-4 * max(r_cur, r_prev)):
-            return None
+    ex0 = _np_cos(th0_arr)
+    ey0 = _np_sin(th0_arr)
+    ex1 = _np_empty(n_w, dtype=_NP_FLOAT64)
+    ey1 = _np_empty(n_w, dtype=_NP_FLOAT64)
+    ex1[:-1] = ex0[1:]
+    ey1[:-1] = ey0[1:]
+    ex1[-1] = ex0[0]
+    ey1[-1] = ey0[0]
 
+    with _np_errstate(divide="ignore", invalid="ignore"):
+        cA0 = ax_w * ey0 - ay_w * ex0
+        cB0 = bx_w * ey0 - by_w * ex0
+        den0 = cA0 - cB0
+        deg0 = _np_abs(den0) <= 1e-18
+        s0 = _np_where(
+            deg0,
+            _np_where(_np_abs(cA0) <= _np_abs(cB0), 0.0, 1.0),
+            _np_clip(cA0 / _np_where(deg0, 1.0, den0), 0.0, 1.0),
+        )
+        r_starts = _np_hypot(ax_w + s0 * ex_w, ay_w + s0 * ey_w)
+
+        cA1 = ax_w * ey1 - ay_w * ex1
+        cB1 = bx_w * ey1 - by_w * ex1
+        den1 = cA1 - cB1
+        deg1 = _np_abs(den1) <= 1e-18
+        s1 = _np_where(
+            deg1,
+            _np_where(_np_abs(cA1) <= _np_abs(cB1), 0.0, 1.0),
+            _np_clip(cA1 / _np_where(deg1, 1.0, den1), 0.0, 1.0),
+        )
+        r_ends = _np_hypot(ax_w + s1 * ex_w, ay_w + s1 * ey_w)
+
+    r_prev = _np_empty(n_w, dtype=_NP_FLOAT64)
+    r_prev[0] = r_ends[-1]
+    r_prev[1:] = r_ends[:-1]
+    if bool(_np_any(_np_abs(r_starts - r_prev) > _np_maximum(1e-4, 1e-4 * _np_maximum(r_starts, r_prev)))):
+        return None
+
+    r_slice_min = float(_np_min(seg_r[best_k]))
+    r_slice_max = float(_np_max(_np_maximum(r_starts, r_ends)))
+    slice_wall_fids = set(seg_fi[_np_unique(best_k)].tolist())
     return slice_wall_fids, slice_bore_cid, r_slice_min, r_slice_max
 
 
@@ -3165,6 +3207,26 @@ def evaluate_guide_export_package_qc(
     All coordinates are in ``CBCT_LPS`` (mm). Returns a self-verifying, tamper-evident
     :class:`GuideExportPackageQC` with deterministic ``mesh_sha256`` and ``manifest_sha256``.
     """
+    return _EVAL_GUIDE_EXPORT_PACKAGE_QC_IMPL_BOUND(
+        guide_vertices_lps,
+        guide_faces,
+        embossed_label=embossed_label,
+        sleeve_bom=sleeve_bom,
+        thresholds=thresholds,
+        case_id=case_id,
+    )
+
+
+def _evaluate_guide_export_package_qc_impl(
+    guide_vertices_lps: Any,
+    guide_faces: Any,
+    *,
+    embossed_label: EmbossedGuideLabelSpec,
+    sleeve_bom: Sequence[GuideSleeveBomEntry],
+    thresholds: GuideExportPackageThresholds,
+    case_id: str = "EXP-46",
+    _skip_bore_indices: FrozenSet[int] = frozenset(),
+) -> GuideExportPackageQC:
     clean_case_id = _guard_id(case_id, "case_id")
     if type(embossed_label) is not EmbossedGuideLabelSpec:
         raise GuideExportPackageError("embossed_label: INVALID_TYPE")
@@ -3191,6 +3253,11 @@ def evaluate_guide_export_package_qc(
         seen_sids.add(dk)
         bom_list.append(entry)
         bom_dicts.append(bd)
+
+    if type(_skip_bore_indices) is not frozenset or not all(
+        type(idx_s) is int and 0 <= idx_s < len(bom_dicts) for idx_s in _skip_bore_indices
+    ):
+        raise GuideExportPackageError("_skip_bore_indices: INVALID_SKIP_INDICES")
 
     v_raw = _coerce_vertices_n3(guide_vertices_lps, "guide_vertices_lps")
     f_raw = _coerce_faces_m3(guide_faces, int(v_raw.shape[0]), "guide_faces")
@@ -3239,7 +3306,11 @@ def evaluate_guide_export_package_qc(
             comp_labels_bvh = comp_labels[valid_f] if comp_labels is not None else None
             bvh = _TriangleBVH(v_weld, f_bvh)
             raw_matches: List[Tuple[SleeveBoreMatchResult, FrozenSet[int], Optional[int]]] = []
-            for bd in bom_dicts:
+            skip_set = _skip_bore_indices
+            for b_idx, bd in enumerate(bom_dicts):
+                if b_idx in skip_set:
+                    raw_matches.append((_make_obstructed_sleeve_result(bd), frozenset(), None))
+                    continue
                 raw_matches.append(
                     _evaluate_sleeve_bore(
                         bd,
@@ -3579,3 +3650,6 @@ def evaluate_guide_export_package_qc(
         phi_free=True,
         not_for_clinical_use=True,
     )
+
+
+_EVAL_GUIDE_EXPORT_PACKAGE_QC_IMPL_BOUND = _evaluate_guide_export_package_qc_impl

@@ -650,7 +650,9 @@ def test_panel_on_collision_pass_fail_unconfirmed_fdi_and_review_graph_immutabil
     pan_f, _, nodes_f = _make_panel_for_collision(monkeypatch, real_fdi_confirmed=46, height_mm=16.0)
     pan_f._on_collision()
     assert pan_f.last_ci_ratio_diagnostics["status"] == "FAIL"
-    assert "ANATOMICAL_CI_RATIO_EXCEEDED" in pan_f.ci_ratio_label.text
+    assert "ANATOMICAL_CI_RATIO_EXCEEDED" in pan_f.last_ci_ratio_diagnostics["failure_reasons"]
+    assert "tỷ lệ mão-implant giải phẫu vượt ngưỡng" in pan_f.ci_ratio_label.text
+    assert "ANATOMICAL_CI_RATIO_EXCEEDED" not in pan_f.ci_ratio_label.text
     assert pan_f.status_label.style == panel_mod._ERR_STYLE
     assert pan_f.status_label.style != panel_mod._OK_STYLE
     assert nodes_f[0].attrs["ImplantVN.CrownImplantRatioStatus"] == "FAIL"
