@@ -1,13 +1,16 @@
 """Compact Slicer navigation. A page selection is local to this view."""
 from __future__ import annotations
 
+import inspect
 import logging
+import math
 import os
 import re
+import time
 from concurrent.futures import Future
 from dataclasses import dataclass
 from pathlib import Path
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 from typing import Any, Dict, Optional, Tuple
 
 _LOGGER = logging.getLogger(__name__)
@@ -180,6 +183,64 @@ _READINESS_PATHWAYS: Dict[str, str] = {
     "maxilla": "Hàm trên",
     "both": "Hai hàm",
 }
+
+_SEG_STAGE_LABELS_VI: Dict[str, str] = {
+    "preprocess": "Tiền xử lý CBCT",
+    "predict": "Đang dự đoán AI",
+    "export": "Xuất mặt nạ",
+    "upsample": "Phóng lại kích thước gốc",
+    "retry_not_on_device": "Giảm VRAM (--not_on_device)",
+    "retry_cpu": "Chuyển sang CPU",
+    "cancelling": "Đang hủy…",
+}
+_SEG_ALLOWED_DEVICES = frozenset({"auto", "cpu", "cuda", "mps"})
+
+
+def _configured_seg_device_label() -> str:
+    raw = os.environ.get("IVN_SEG_DEVICE", "").strip().lower()
+    if raw in _SEG_ALLOWED_DEVICES:
+        return f"Thiết bị AI: {raw}"
+    return "Thiết bị AI: auto"
+
+
+def format_seg_progress_vi(event: Any, *, elapsed_override_s: Optional[float] = None) -> str:
+    """Format a strictly sanitized segmentation progress event for Qt display (zero raw text)."""
+    from ivn.seg_runner import sanitize_progress_event
+
+    clean = sanitize_progress_event(event)
+    if clean is None:
+        return ""
+    stage_label = _SEG_STAGE_LABELS_VI.get(clean["stage"], "")
+    if not stage_label:
+        return ""
+    parts = [stage_label]
+    if clean["pct"] is not None:
+        parts.append(f"{clean['pct']}%")
+    if elapsed_override_s is None:
+        elapsed = clean["elapsed_s"]
+    elif isinstance(elapsed_override_s, bool) or not isinstance(elapsed_override_s, (int, float)):
+        elapsed = clean["elapsed_s"]
+    else:
+        cand = float(elapsed_override_s)
+        elapsed = max(0.0, cand) if math.isfinite(cand) else clean["elapsed_s"]
+    parts.append(f"{int(elapsed)}s")
+    return " · ".join(parts)
+
+
+def _callable_accepts_kwarg(fn: Any, kwarg: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+        if param.name == kwarg and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            return True
+    return False
 
 
 @dataclass(frozen=True)
@@ -514,6 +575,11 @@ class ChairsidePanel:
         self._quick_box = None
         self._seg_job = None
         self._seg_thread = None
+        self._seg_cancelling_thread = None
+        self._seg_cancelling = False
+        self._seg_started_at: Optional[float] = None
+        self._seg_progress_event: Optional[Dict[str, Any]] = None
+        self._seg_progress_lock = Lock()
         self._quit_app = None
         self._quit_cb = self._on_app_about_to_quit
         app = qt.QCoreApplication.instance() if hasattr(qt, "QCoreApplication") else None
@@ -521,10 +587,11 @@ class ChairsidePanel:
             try:
                 app.aboutToQuit.connect(self._quit_cb)
                 self._quit_app = app
-            except Exception:
+            except (RuntimeError, TypeError, AttributeError) as exc:
+                _LOGGER.debug("ChairsidePanel: aboutToQuit connect skipped (%s)", type(exc).__name__)
                 self._quit_app = None
         self._seg_timer = qt.QTimer(shell._advanced)
-        self._seg_timer.setInterval(200)
+        self._seg_timer.setInterval(250)
         self._seg_timer.timeout.connect(self._finish_segmentation)
         self._syncing = False
         self.case = _label(layout, "CaseSummary")
@@ -571,6 +638,21 @@ class ChairsidePanel:
         self.open_clinic_button = _button(shell._case_picker.layout(), "OpenClinicCase",
                                           "Mở ca DICOM + IOS mới...", shell.open_clinic_case)
         self.segment = _button(self.intake_layout, "Segment", "Chạy lại phân đoạn", self._segment)
+        self.seg_progress_bar = None
+        if hasattr(qt, "QProgressBar"):
+            bar_widget = qt.QProgressBar()
+            bar_widget.setObjectName("ivnSegProgressBar")
+            bar_widget.setRange(0, 100)
+            bar_widget.setValue(0)
+            bar_widget.setTextVisible(True)
+            bar_widget.hide()
+            self.intake_layout.addWidget(bar_widget)
+            self.seg_progress_bar = bar_widget
+        self.seg_progress_label = _label(self.intake_layout, "SegProgressLabel")
+        self.seg_progress_label.hide()
+        self.seg_device_label = _label(self.intake_layout, "SegDeviceLabel")
+        self.seg_device_label.setText(_configured_seg_device_label())
+        self.seg_device_label.hide()
         self.readiness_card = _label(self.intake_layout, "ReadinessCard")
         self.readiness_card.setStyleSheet(
             "font-size: 11px; padding: 4px 6px; border: 1px solid #334155; border-radius: 4px;"
@@ -1007,12 +1089,88 @@ class ChairsidePanel:
                 and not self.advanced.checked):
             self._segment()
 
+    def _get_seg_progress_event(self) -> Optional[Dict[str, Any]]:
+        lock = getattr(self, "_seg_progress_lock", None)
+        if lock is None:
+            return getattr(self, "_seg_progress_event", None)
+        with lock:
+            ev = getattr(self, "_seg_progress_event", None)
+            return dict(ev) if isinstance(ev, dict) else None
+
+    def _set_seg_progress_event(self, event: Optional[Dict[str, Any]]) -> None:
+        lock = getattr(self, "_seg_progress_lock", None)
+        if lock is None:
+            lock = Lock()
+            self._seg_progress_lock = lock
+        with lock:
+            self._seg_progress_event = dict(event) if isinstance(event, dict) else None
+
+    def _update_seg_progress_ui(self) -> None:
+        bar = getattr(self, "seg_progress_bar", None)
+        lbl = getattr(self, "seg_progress_label", None)
+        dev_lbl = getattr(self, "seg_device_label", None)
+        cancel_btn = getattr(self, "cancel_btn", None)
+        active = bool(getattr(self, "_seg_job", None))
+        cancelling = bool(getattr(self, "_seg_cancelling", False))
+        show_progress = active or cancelling
+
+        if not show_progress:
+            if bar is not None:
+                bar.setVisible(False)
+            if lbl is not None:
+                lbl.setText("")
+                lbl.setVisible(False)
+            if dev_lbl is not None:
+                dev_lbl.setVisible(False)
+            if cancel_btn is not None:
+                cancel_btn.setText("Hủy tác vụ")
+                cancel_btn.setEnabled(True)
+            return
+
+        if dev_lbl is not None:
+            dev_lbl.setText(_configured_seg_device_label())
+            dev_lbl.setVisible(True)
+
+        started = getattr(self, "_seg_started_at", None)
+        elapsed_s = max(0.0, time.monotonic() - started) if isinstance(started, (int, float)) else 0.0
+        event = self._get_seg_progress_event()
+        if cancelling:
+            event = {"stage": "cancelling", "pct": None, "elapsed_s": elapsed_s}
+        else:
+            from ivn.seg_runner import sanitize_progress_event
+
+            event = sanitize_progress_event(event)
+            if event is None:
+                event = {"stage": "preprocess", "pct": None, "elapsed_s": elapsed_s}
+
+        pct = event.get("pct") if isinstance(event, dict) else None
+        if bar is not None:
+            if pct is None:
+                bar.setRange(0, 0)
+            else:
+                bar.setRange(0, 100)
+                bar.setValue(int(pct))
+            bar.setVisible(True)
+        if lbl is not None:
+            lbl.setText(format_seg_progress_vi(event, elapsed_override_s=elapsed_s))
+            lbl.setVisible(True)
+        if cancel_btn is not None:
+            if cancelling:
+                cancel_btn.setText("Đang hủy…")
+                cancel_btn.setEnabled(False)
+                cancel_btn.setVisible(True)
+            else:
+                cancel_btn.setText("Hủy tác vụ")
+                cancel_btn.setEnabled(True)
+
     def _segment(self):
+        from ivn.seg_runner import sanitize_progress_event
         from ..logic.clinic_case_import import segment_clinic_case
         from ..logic.real_segmentation import run_real_segmentation
 
         s, bundle = self.session, self.session.demo_bundle
-        if (self._seg_job or not (s.demo_mode or s.is_clinic_case()) or s.layers.mode != "clinician"
+        if (self._seg_job or getattr(self, "_seg_cancelling", False)
+                or not (s.demo_mode or s.is_clinic_case()) or s.layers.mode != "clinician"
                 or not s.is_real_case() or bundle.masks):
             return
         flag = Event()
@@ -1020,12 +1178,31 @@ class ChairsidePanel:
         home = Path(os.environ.get("IVN_SEG_HOME", Path.home() / "ImplantVN_seg"))
         run, source = ((segment_clinic_case, bundle) if s.is_clinic_case()
                        else (run_real_segmentation, bundle.case_key))
+        accepts_progress = _callable_accepts_kwarg(run, "progress_cb")
+
+        def _on_progress(event: Any) -> None:
+            clean = sanitize_progress_event(event)
+            if clean is not None:
+                self._set_seg_progress_event(clean)
+
+        self._set_seg_progress_event(None)
+        self._seg_cancelling = False
+        self._seg_cancelling_thread = None
+        self._seg_started_at = time.monotonic()
 
         def _worker():
             if not job.set_running_or_notify_cancel():
                 return
             try:
-                result = run(source, seg_home=home, cancel_requested=flag.is_set)
+                if accepts_progress:
+                    result = run(
+                        source,
+                        seg_home=home,
+                        cancel_requested=flag.is_set,
+                        progress_cb=_on_progress,
+                    )
+                else:
+                    result = run(source, seg_home=home, cancel_requested=flag.is_set)
             except BaseException as exc:  # noqa: BLE001
                 job.set_exception(exc)
             else:
@@ -1038,16 +1215,40 @@ class ChairsidePanel:
         thread.start()
         if s.is_clinic_case():
             self.shell._set_status("Đang phân đoạn CBCT tại máy bằng DentalSegmentator…")
+        self._update_seg_progress_ui()
         self._seg_timer.start()
         self.refresh()
 
     def _finish_segmentation(self):
-        if not self._seg_job or not self._seg_job[0].done():
+        if not self._seg_job:
+            cancelling_thread = getattr(self, "_seg_cancelling_thread", None)
+            if getattr(self, "_seg_cancelling", False):
+                if cancelling_thread is not None and cancelling_thread.is_alive():
+                    self._update_seg_progress_ui()
+                    return
+                self._seg_cancelling_thread = None
+                self._seg_cancelling = False
+                self._seg_started_at = None
+                self._set_seg_progress_event(None)
+                if getattr(self, "_seg_timer", None) is not None:
+                    self._seg_timer.stop()
+                self._update_seg_progress_ui()
+                if hasattr(self, "message"):
+                    self.show_message("Đã hủy tác vụ.")
+                self.refresh()
+            return
+        if not self._seg_job[0].done():
+            self._update_seg_progress_ui()
             return
         job, flag, bundle = self._seg_job
         self._seg_timer.stop()
         self._seg_job = None
         self._seg_thread = None
+        self._seg_cancelling_thread = None
+        self._seg_cancelling = False
+        self._seg_started_at = None
+        self._set_seg_progress_event(None)
+        self._update_seg_progress_ui()
         if flag.is_set() or self.session.demo_bundle is not bundle or self.session.layers.mode != "clinician":
             self.refresh()
             return
@@ -1063,11 +1264,14 @@ class ChairsidePanel:
                 self.shell.load_selected_demo()
         except Exception as exc:
             if self.session.is_clinic_case():
+                from ivn.seg_runner import HOST_OOM_MESSAGE_VI, SegmentationHostOutOfMemory
                 from ..logic.clinic_case_import import ClinicImportError
                 from ..logic.real_segmentation import SegmentationUnavailable
 
                 detail = "Phân đoạn thất bại. Kiểm tra DentalSegmentator tại máy và thử lại."
-                if isinstance(exc, SegmentationUnavailable):
+                if isinstance(exc, SegmentationHostOutOfMemory):
+                    detail = HOST_OOM_MESSAGE_VI
+                elif isinstance(exc, SegmentationUnavailable):
                     detail = "Kiểm tra cài đặt nnU-Net và trọng số DentalSegmentator tại máy."
                 elif isinstance(exc, ClinicImportError):
                     detail = _sanitize_ui_status_text(str(exc))
@@ -1098,16 +1302,24 @@ class ChairsidePanel:
                 self._last_dispose_error = type(exc).__name__
 
     def cancel(self, *, wait_seconds: float = 0.0):
-        thread = getattr(self, "_seg_thread", None)
+        thread = getattr(self, "_seg_thread", None) or getattr(self, "_seg_cancelling_thread", None)
         self._seg_thread = None
         if self._seg_job:
             job, flag, _ = self._seg_job
             self._seg_job = None
-            self._seg_timer.stop()
+            if getattr(self, "_seg_timer", None) is not None:
+                self._seg_timer.stop()
             flag.set()
             job.cancel()
         if wait_seconds > 0 and thread is not None and thread.is_alive():
             thread.join(timeout=wait_seconds)
+        if thread is not None and thread.is_alive():
+            self._seg_cancelling_thread = thread
+        else:
+            self._seg_cancelling_thread = None
+            self._seg_cancelling = False
+            self._seg_started_at = None
+            self._set_seg_progress_event(None)
         guide = self.shell.guide_export_panel
         guide.cancel_package()
         if guide._preview_future is not None:
@@ -1116,7 +1328,17 @@ class ChairsidePanel:
 
     def _cancel_clicked(self):
         self.cancel()
-        self.show_message("Đã hủy tác vụ.")
+        cancelling_thread = getattr(self, "_seg_cancelling_thread", None)
+        if cancelling_thread is not None and cancelling_thread.is_alive():
+            self._seg_cancelling = True
+            self._update_seg_progress_ui()
+            if getattr(self, "_seg_timer", None) is not None:
+                self._seg_timer.start()
+            self.show_message("Đang hủy tác vụ phân đoạn…")
+        else:
+            self._seg_cancelling = False
+            self._update_seg_progress_ui()
+            self.show_message("Đã hủy tác vụ.")
         self.shell.refresh()
 
     def before_load(self):
@@ -1261,7 +1483,7 @@ class ChairsidePanel:
             self.approve.setVisible(step != 8 and status.state != "approved")
             self.approve.setEnabled(s.step_available_strict(step))
         guide = shell.guide_export_panel
-        busy = bool(self._seg_job or guide._preview_future or guide._package_job)
+        busy = bool(self._seg_job or getattr(self, "_seg_cancelling", False) or guide._preview_future or guide._package_job)
         preview_ready = self.page >= 3 and s.demo_mode and self._preview_ready()
         self.next_action.setText(next_action_vi(s, self.page, preview_ready=preview_ready, busy=busy))
         show_quick = loaded and self.page in (3, 4)
@@ -1274,6 +1496,7 @@ class ChairsidePanel:
         self.quick_window.setEnabled(can_open and s.step_available(7))
         self.quick_print.setEnabled(can_open and s.is_real_case() and s.step_available(6))
         self.cancel_btn.setVisible(busy)
+        self._update_seg_progress_ui()
         self.primary.setEnabled(
             not busy
             and getattr(s.gate, "is_intake_blocked", None) is False

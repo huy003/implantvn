@@ -367,12 +367,13 @@ def test_win2_cuda_oom_auto_retries_once_on_cpu_and_records_seg_meta(
         model_version="v1",
     )
     res = seg_runner.run_segmentation(vol, cfg, runner_fn=oom_then_ok, cuda_available=True)
-    assert attempts == ["cuda", "cpu"]
+    assert attempts == ["cuda", "cuda", "cpu"]
     assert res.device_used == "cpu"
     assert res.metadata["device_used"] == "cpu"
     assert res.metadata["cuda_oom_fallback"] is True
+    assert res.metadata["ladder_stage_reached"] == 2
 
-    # 2. Double OOM (CUDA OOM then CPU OOM) -> raises after 2 attempts, no loop.
+    # 2. Triple OOM (stage 0 cuda -> stage 1 cuda --not_on_device -> stage 2 cpu) -> raises after 3 attempts, no loop.
     double_calls: list[str] = []
 
     def always_oom(in_vol: Volume, dev: str, cfg: seg_runner.SegRunnerConfig) -> np.ndarray:
@@ -387,9 +388,9 @@ def test_win2_cuda_oom_auto_retries_once_on_cpu_and_records_seg_meta(
     )
     with pytest.raises(seg_runner.SegmentationOutOfMemory):
         seg_runner.run_segmentation(vol, cfg2, runner_fn=always_oom, cuda_available=True)
-    assert double_calls == ["cuda", "cpu"]
+    assert double_calls == ["cuda", "cuda", "cpu"]
 
-    # 3. Explicit device="cuda" OOM -> fail closed (NO silent CPU fallback).
+    # 3. Explicit device="cuda" OOM -> stage 0 cuda + stage 1 cuda --not_on_device, then fail closed (NO silent CPU fallback).
     explicit_calls: list[str] = []
 
     def explicit_oom(in_vol: Volume, dev: str, cfg: seg_runner.SegRunnerConfig) -> np.ndarray:
@@ -404,7 +405,7 @@ def test_win2_cuda_oom_auto_retries_once_on_cpu_and_records_seg_meta(
     )
     with pytest.raises(seg_runner.SegmentationOutOfMemory):
         seg_runner.run_segmentation(vol, cfg3, runner_fn=explicit_oom, cuda_available=True)
-    assert explicit_calls == ["cuda"]
+    assert explicit_calls == ["cuda", "cuda"]
 
     # 4. End-to-end through run_real_segmentation -> seg_meta.json records fallback!
     bdir = tmp_path / "bundle_oom"
@@ -421,7 +422,7 @@ def test_win2_cuda_oom_auto_retries_once_on_cpu_and_records_seg_meta(
         return raw.copy()
 
     saved_meta = rseg.run_real_segmentation("real_lower", seg_home=tmp_path, runner_fn=real_oom_then_ok)
-    assert real_attempts == ["cuda", "cpu"]
+    assert real_attempts == ["cuda", "cuda", "cpu"]
     assert saved_meta["device_used"] == "cpu"
     assert saved_meta["cuda_oom_fallback"] is True
     loaded = rseg.load_segmentation(bdir)
@@ -681,11 +682,13 @@ def test_win2_subprocess_cuda_oom_retries_once_on_cpu(
     raw = np.zeros(vol.data.shape, dtype=np.uint8)
     raw[1:3, 1:3, 1:3] = 2
     seen_devices: list[str] = []
+    seen_cmds: list[list[str]] = []
 
     class _OomThenOkProc:
         def __init__(self, cmd: list[str], **kwargs: Any) -> None:
             dev = cmd[cmd.index("-device") + 1]
             seen_devices.append(dev)
+            seen_cmds.append(list(cmd))
             self.pid = 0
             if dev == "cuda":
                 self.returncode = 1
@@ -712,9 +715,13 @@ def test_win2_subprocess_cuda_oom_retries_once_on_cpu(
         model_version="v1",
     )
     res = seg_runner.run_segmentation(vol, cfg, cuda_available=True)
-    assert seen_devices == ["cuda", "cpu"]
+    assert seen_devices == ["cuda", "cuda", "cpu"]
+    assert "--not_on_device" not in seen_cmds[0]
+    assert "--not_on_device" in seen_cmds[1]
+    assert "--not_on_device" not in seen_cmds[2]
     assert res.device_used == "cpu"
     assert res.metadata["cuda_oom_fallback"] is True
+    assert res.metadata["ladder_stage_reached"] == 2
 
 
 def test_win3_chairside_panel_daemon_thread_and_about_to_quit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1257,11 +1264,13 @@ def test_audit_v259_p1_2_oom_after_50kb_tqdm_and_stdout_oom_retry_cpu(
     oom_tail = b"\nTraceback (most recent call last):\n  torch.cuda.OutOfMemoryError: CUDA out of memory\n"
 
     devices_1: list[str] = []
+    cmds_1: list[list[str]] = []
 
     class _NoisyStderrOomProc:
         def __init__(self, cmd: list[str], **kwargs: Any) -> None:
             dev = cmd[cmd.index("-device") + 1]
             devices_1.append(dev)
+            cmds_1.append(list(cmd))
             self.pid = 0
             if dev == "cuda":
                 self.returncode = 1
@@ -1283,16 +1292,20 @@ def test_audit_v259_p1_2_oom_after_50kb_tqdm_and_stdout_oom_retry_cpu(
     monkeypatch.setattr(seg_runner.subprocess, "Popen", _NoisyStderrOomProc)
     cfg1 = seg_runner.SegRunnerConfig(device="auto", backend="nnunet_cli", cache_dir=tmp_path / "c1", model_version="v1")
     res1 = seg_runner.run_segmentation(vol, cfg1, cuda_available=True)
-    assert devices_1 == ["cuda", "cpu"]
+    assert devices_1 == ["cuda", "cuda", "cpu"]
+    assert "--not_on_device" in cmds_1[1] and "--not_on_device" not in cmds_1[0]
     assert res1.device_used == "cpu" and res1.metadata["cuda_oom_fallback"] is True
+    assert res1.metadata["ladder_stage_reached"] == 2
 
-    # 2. UserWarning on stderr + CUDA out of memory on stdout must STILL trigger CPU fallback.
+    # 2. UserWarning on stderr + CUDA out of memory on stdout must STILL trigger 3-rung fallback.
     devices_2: list[str] = []
+    cmds_2: list[list[str]] = []
 
     class _WarnStderrStdoutOomProc:
         def __init__(self, cmd: list[str], **kwargs: Any) -> None:
             dev = cmd[cmd.index("-device") + 1]
             devices_2.append(dev)
+            cmds_2.append(list(cmd))
             self.pid = 0
             if dev == "cuda":
                 self.returncode = 1
@@ -1314,8 +1327,10 @@ def test_audit_v259_p1_2_oom_after_50kb_tqdm_and_stdout_oom_retry_cpu(
     monkeypatch.setattr(seg_runner.subprocess, "Popen", _WarnStderrStdoutOomProc)
     cfg2 = seg_runner.SegRunnerConfig(device="auto", backend="nnunet_cli", cache_dir=tmp_path / "c2", model_version="v1")
     res2 = seg_runner.run_segmentation(vol, cfg2, cuda_available=True)
-    assert devices_2 == ["cuda", "cpu"]
+    assert devices_2 == ["cuda", "cuda", "cpu"]
+    assert "--not_on_device" in cmds_2[1] and "--not_on_device" not in cmds_2[0]
     assert res2.device_used == "cpu" and res2.metadata["cuda_oom_fallback"] is True
+    assert res2.metadata["ladder_stage_reached"] == 2
 
 
 def test_audit_v259_p1_2_preflight_captures_marker_after_100kb_slicer_logs(

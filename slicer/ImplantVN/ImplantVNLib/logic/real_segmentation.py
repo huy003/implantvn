@@ -9,15 +9,17 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import logging
 import math
 import os
+import re
 import shutil
 import stat
 import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, Optional, Tuple
 
 import numpy as np
 
@@ -26,16 +28,22 @@ from ivn.seg_runner import (
     SegRunnerConfig,
     SegmentationError,
     WINDOWS_CMD_METACHARS,
+    _path_chain_has_symlink,
     check_cancelled,
     compute_volume_hash,
     get_configured_device,
     run_segmentation,
+    sanitize_progress_event,
+    verify_weights_manifest,
 )
 from .real_sample import RealSampleBundle, RealSampleError, _SUBDIR, _sha256, load_real_bundle, real_bundle_dir
 
 SEG_SOURCE_VI = "DentalSegmentator (AI, cần bác sĩ duyệt)"
 SEG_DATASET = "Dataset112_DentalSegmentator_v100"
 SEG_FILES = ("seg.npz", "seg_meta.json")
+DEFAULT_WEIGHTS_MANIFEST = (
+    Path(__file__).resolve().parents[4] / "config" / "models" / "dentalsegmentator_v100.json"
+)
 _PREDICTOR = "nnUNetv2_predict"
 # Native PE .exe is preferred on Windows; .cmd/.bat are allowed only after
 # strict cmd.exe metacharacter rejection (shared with ivn.seg_runner).
@@ -121,14 +129,19 @@ def _is_allowed_os_root_symlink(path: Path) -> bool:
 def _is_symlink_or_junction(path: Path) -> bool:
     """Return True for POSIX/Windows symlinks or Windows NTFS directory junctions."""
     try:
+        st = path.lstat()
+        if stat.S_ISLNK(st.st_mode):
+            return True
         if path.is_symlink():
             return True
         if callable(_IS_JUNCTION) and _IS_JUNCTION(path):
             return True
-        st = path.lstat()
     except (OSError, ValueError):
         return True
-    return getattr(st, "st_reparse_tag", 0) in _LINK_REPARSE_TAGS
+    if getattr(st, "st_reparse_tag", 0) in _LINK_REPARSE_TAGS:
+        return True
+    file_attrs = int(getattr(st, "st_file_attributes", 0) or 0)
+    return bool(file_attrs & 0x0400)
 
 
 def _has_symlink_in_chain(path: Path) -> bool:
@@ -196,16 +209,146 @@ def _resolve_nnunet_predict(venv: Path, *, platform: Optional[str] = None) -> Pa
         "(xem docs/RUNBOOK_SLICER.md, mục DentalSegmentator).")
 
 
-def _segmentator_paths(seg_home: Path, *, platform: Optional[str] = None) -> Dict[str, Path]:
+def check_weights_integrity(
+    results_dir: Path,
+    *,
+    manifest_path: Optional[Path] = None,
+    require_pinned: bool = False,
+) -> Optional[Dict[str, Any]]:
+    """Verify offline DentalSegmentator weights against checksum manifest (zero path echo).
+
+    - Always fails closed on symlinks/junctions or any SHA-256 / byte-size mismatch.
+    - When the manifest is pinned (or ``require_pinned=True``), fails closed on
+      missing files or unpinned status.
+    - When the manifest is ``UNPINNED`` and ``require_pinned=False``, proceeds
+      non-breakingly after confirming zero symlinks/mismatches.
+    """
+    chosen = DEFAULT_WEIGHTS_MANIFEST if manifest_path is None else Path(manifest_path)
+    try:
+        report = verify_weights_manifest(
+            Path(results_dir),
+            chosen,
+            require_pinned=require_pinned,
+        )
+    except SegmentationError:
+        raise SegmentationUnavailable(
+            "Manifest kiểm tra mã băm weights DentalSegmentator không hợp lệ (fail-closed)."
+        ) from None
+    status = report.get("status")
+    errors = report.get("errors", ())
+    if status == "MISSING" and "MANIFEST_NOT_FOUND" in errors:
+        if manifest_path is None and not require_pinned:
+            return None
+        raise SegmentationUnavailable(
+            "Thiếu tệp manifest kiểm tra mã băm weights DentalSegmentator."
+        )
+    if status == "SYMLINK_REJECTED":
+        raise SegmentationUnavailable(
+            "Từ chối liên kết tượng trưng (symlink/junction) ở thư mục hoặc tệp weights DentalSegmentator."
+        )
+    if status == "MISMATCH":
+        raise SegmentationUnavailable(
+            "Mã băm SHA-256 hoặc kích thước tệp weights DentalSegmentator không khớp manifest (fail-closed)."
+        )
+    if report.get("pinned") and status != "PASS":
+        raise SegmentationUnavailable(
+            f"Thiếu hoặc không đọc được tệp weights {SEG_DATASET} theo manifest đã khóa mã băm."
+        )
+    if require_pinned and not report.get("ok"):
+        raise SegmentationUnavailable(
+            "Manifest weights DentalSegmentator chưa khóa mã băm SHA-256 (UNPINNED)."
+        )
+    return report
+
+
+_LOGGER = logging.getLogger(__name__)
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _weights_profile_sha256(report: Optional[Dict[str, Any]]) -> Optional[str]:
+    """Derive a deterministic combined SHA-256 digest from a pinned PASS weights report."""
+    if not isinstance(report, dict):
+        return None
+    if report.get("status") != "PASS" or report.get("pinned") is not True:
+        return None
+    files = report.get("files")
+    if not isinstance(files, dict) or not files:
+        return None
+    pairs = []
+    for key in sorted(files):
+        entry = files.get(key)
+        sha = entry.get("actual_sha256") if isinstance(entry, dict) else None
+        if type(sha) is not str or not _SHA256_HEX_RE.fullmatch(sha):
+            return None
+        pairs.append((str(key), sha))
+    canonical = json.dumps(pairs, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(canonical.encode("ascii")).hexdigest()
+
+
+def _emit_sanitized_progress(
+    progress_cb: Optional[Callable[[Dict[str, Any]], None]],
+    stage: str,
+    pct: Optional[int],
+    start_monotonic: float,
+) -> None:
+    if progress_cb is None:
+        return
+    clean = sanitize_progress_event(
+        {"stage": stage, "pct": pct, "elapsed_s": max(0.0, time.monotonic() - start_monotonic)}
+    )
+    if clean is None:
+        return
+    try:
+        progress_cb(clean)
+    except Exception as exc:  # noqa: BLE001 - UI callback must never abort inference
+        _LOGGER.debug("real_segmentation: progress callback failed (%s)", type(exc).__name__)
+
+
+def _segmentator_paths_and_report(
+    seg_home: Path,
+    *,
+    platform: Optional[str] = None,
+    manifest_path: Optional[Path] = None,
+    require_pinned_weights: bool = False,
+) -> Tuple[Dict[str, Path], Optional[Dict[str, Any]]]:
     if "\x00" in str(seg_home):
         raise SegmentationUnavailable("Đường dẫn thư mục DentalSegmentator không hợp lệ.")
     exe = _resolve_nnunet_predict(Path(seg_home) / "venv", platform=platform)
     results = Path(seg_home) / "nnUNet_results"
-    if not (results / SEG_DATASET).is_dir():
+    ds_dir = results / SEG_DATASET
+    if _path_chain_has_symlink(ds_dir):
+        raise SegmentationUnavailable(
+            "Từ chối liên kết tượng trưng (symlink/junction) ở thư mục hoặc tệp weights DentalSegmentator."
+        )
+    if not ds_dir.is_dir():
         raise SegmentationUnavailable(
             f"Chưa có weights {SEG_DATASET} trong IVN_SEG_HOME/nnUNet_results (Zenodo 10829675, CC BY 4.0)."
         )
-    return {"exe": exe, "results": results}
+    report = check_weights_integrity(
+        results,
+        manifest_path=manifest_path,
+        require_pinned=require_pinned_weights,
+    )
+    return {"exe": exe, "results": results}, report
+
+
+def _segmentator_paths(
+    seg_home: Path,
+    *,
+    platform: Optional[str] = None,
+    manifest_path: Optional[Path] = None,
+    require_pinned_weights: bool = False,
+) -> Dict[str, Path]:
+    paths, _ = _segmentator_paths_and_report(
+        seg_home,
+        platform=platform,
+        manifest_path=manifest_path,
+        require_pinned_weights=require_pinned_weights,
+    )
+    return paths
+
+
+_DEFAULT_SEGMENTATOR_PATHS = _segmentator_paths
 
 
 def _input_volume(bundle: RealSampleBundle):
@@ -288,7 +431,11 @@ def _identity(d: Path, man: Dict[str, Any]) -> Dict[str, str]:
 def run_real_segmentation(
     case_key: str, *, seg_home: Path, device: Optional[str] = None, runner_fn: Any = None,
     cancel_requested: Optional[Callable[[], bool]] = None,
+    manifest_path: Optional[Path] = None,
+    require_pinned_weights: bool = False,
+    progress_cb: Optional[Callable[[Dict[str, Any]], None]] = None,
 ) -> Dict[str, Any]:
+    start_monotonic = time.monotonic()
     check_cancelled(cancel_requested)
     requested_device = get_configured_device(device)
     bdir = real_bundle_dir(case_key)
@@ -299,22 +446,50 @@ def run_real_segmentation(
         raise RealSampleError("Sai phiên volume")
     # Different full-resolution volumes can yield identical resampled tensors.
     cache = bdir / "seg_cache" / identity["volume_sha256"]
+    weights_sha256: Optional[str] = None
     if runner_fn is None:
-        paths = _segmentator_paths(Path(seg_home))
+        if _segmentator_paths is _DEFAULT_SEGMENTATOR_PATHS:
+            paths, w_report = _segmentator_paths_and_report(
+                Path(seg_home),
+                manifest_path=manifest_path,
+                require_pinned_weights=require_pinned_weights,
+            )
+            weights_sha256 = _weights_profile_sha256(w_report)
+        else:
+            paths = _segmentator_paths(
+                Path(seg_home),
+                manifest_path=manifest_path,
+                require_pinned_weights=require_pinned_weights,
+            )
         cfg = SegRunnerConfig(
             device=requested_device, backend="nnunet_cli", cache_dir=cache,
             model_version="DentalSegmentator@Zenodo10829675-v100",
             executable_path=paths["exe"], model_dir=paths["results"], dataset_name=SEG_DATASET,
             timeout_seconds=6 * 3600.0,
+            weights_sha256=weights_sha256,
         )
     else:  # test: runner giả
+        if manifest_path is not None or require_pinned_weights:
+            w_report = check_weights_integrity(
+                Path(seg_home) / "nnUNet_results",
+                manifest_path=manifest_path,
+                require_pinned=require_pinned_weights,
+            )
+            weights_sha256 = _weights_profile_sha256(w_report)
         cfg = SegRunnerConfig(
             device=requested_device, backend="nnunet_cli", cache_dir=cache,
             model_version="fake", dataset_name=SEG_DATASET,
+            weights_sha256=weights_sha256,
         )
     run_vol, shape_orig = _input_volume(bundle)
     check_cancelled(cancel_requested)
-    res = run_segmentation(run_vol, cfg, runner_fn=runner_fn, cancel_requested=cancel_requested)
+    res = run_segmentation(
+        run_vol,
+        cfg,
+        runner_fn=runner_fn,
+        cancel_requested=cancel_requested,
+        progress_cb=progress_cb,
+    )
     check_cancelled(cancel_requested)
     if (res.model_version != cfg.model_version or res.metadata.get("review_status") != "draft_ai"
             or res.metadata.get("series_sha256") != hashlib.sha256(bundle.case_id.encode("utf-8")).hexdigest()
@@ -322,6 +497,8 @@ def run_real_segmentation(
             or res.input_sha256 != compute_volume_hash(run_vol, model_version=cfg.model_version)):
         raise SegmentationUnavailable("Kết quả phân đoạn sai phiên hoặc mô hình")
     masks = {}
+    if shape_orig is not None:
+        _emit_sanitized_progress(progress_cb, "upsample", None, start_monotonic)
     for name, lm in res.labels.items():
         check_cancelled(cancel_requested)
         key = LABEL_TO_MASK_KEY.get(name)
@@ -329,6 +506,9 @@ def run_real_segmentation(
             raise SegmentationUnavailable(f"Nhãn lạ từ DentalSegmentator: {name!r} (từ chối, không đoán).")
         m = np.asarray(lm.data, dtype=bool)
         masks[key] = _upsample_mask(m, shape_orig) if shape_orig is not None else m
+    # S2-4 locked 15-key allowlist (14 keys here + mask_sha256 added in save_segmentation).
+    # Ladder telemetry (ladder_stage_reached, nnunet_internal_results_on_cpu) stays strictly
+    # in SegmentationResult.metadata / telemetry reports — NEVER added to seg_meta.json.
     meta = {
         **identity, "input_sha256": res.input_sha256,
         "source": SEG_SOURCE_VI, "review_status": "draft_ai", "model_version": res.model_version,
