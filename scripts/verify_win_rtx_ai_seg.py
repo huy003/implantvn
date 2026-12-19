@@ -12,9 +12,10 @@ Implements all 8 verification phases from Stage 3-4 Blueprint §1.3:
      ``PYTHONNOUSERSITE``, checks PyTorch/CUDA/cuDNN/arch/VRAM/fp16 matmul,
      ``nnunetv2`` version, and native ``nnUNetv2_predict.exe`` rejecting
      ``.cmd``/``.bat`` on Windows).
-  3. Offline weights integrity check on
-     ``Dataset112_DentalSegmentator_v100/.../fold_0/{checkpoint_final.pth,
-     plans.json,dataset.json}`` against optional
+  3. Offline weights integrity check (R-AI1-1 layout) on
+     ``Dataset112_DentalSegmentator_v100/<trainer>__<plans>__<config>/
+     {plans.json,dataset.json}`` and ``.../fold_0/checkpoint_final.pth``
+     (``dataset_fingerprint.json`` is ignored / optional) against optional
      ``config/models/dentalsegmentator_v100.json`` (reports ``UNPINNED``
      honestly when no manifest is pinned; never guesses hashes).
   4. Input preparation (``real_lower`` / ``real_upper`` via
@@ -122,6 +123,20 @@ _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _SAFE_ARCH_TOKEN_RE = re.compile(r"^(?:sm|compute)_\d{2,3}[a-z]?$")
 _SAFE_VERSION_TOKEN_RE = re.compile(r"^(?=[A-Za-z0-9._+-]{1,64}$)[0-9][A-Za-z0-9._+-]*$")
 _SAFE_STAGE_TOKEN_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+_GPU_ALLOWED_FALLBACK_STAGES: FrozenSet[str] = frozenset(
+    {"none", "not_on_device", "retry_not_on_device"}
+)
+# Fixed constant phrases for detecting nnU-Net's internal CPU-results fallback
+# without ever echoing raw subprocess text into reports or logs (Opus §A.5).
+_NNUNET_INTERNAL_CPU_RESULTS_CONSTANTS: Tuple[str, ...] = (
+    "nnunet_internal_results_on_cpu",
+    "perform_everything_on_device=false",
+    "performing everything on cpu",
+    "could not perform everything on device",
+    "predicted probabilities on cpu",
+    "results arrays on cpu",
+    "results on cpu",
+)
 _GPU_CHIP_ALLOWLIST_RE = re.compile(
     r"\b("
     r"(?:RTX|GTX|Quadro|Tesla)\s+(?:(?:RTX|GTX)\s+)?[A-Z]?\d{1,4}[A-Za-z]?(?:\s+(?:Ti|SUPER|Ada|Laptop|PRO|Max-Q)){0,2}"
@@ -763,18 +778,19 @@ def _extract_manifest_expectations(
             sha_val = raw_sha.strip().lower() if isinstance(raw_sha, str) else ""
             size_val: Optional[int] = None
             invalid_size = False
-            if "byte_size" in entry and entry["byte_size"] is not None:
-                raw_size = entry["byte_size"]
-                if type(raw_size) is int and raw_size >= 0:
-                    size_val = raw_size
-                else:
+            seen_sizes: List[int] = []
+            for size_key in ("byte_size", "size_bytes", "bytes"):
+                if size_key in entry and entry[size_key] is not None:
+                    raw_size = entry[size_key]
+                    if type(raw_size) is int and raw_size >= 0:
+                        seen_sizes.append(raw_size)
+                    else:
+                        invalid_size = True
+            if seen_sizes:
+                if len(set(seen_sizes)) > 1:
                     invalid_size = True
-            elif "size_bytes" in entry and entry["size_bytes"] is not None:
-                raw_size = entry["size_bytes"]
-                if type(raw_size) is int and raw_size >= 0:
-                    size_val = raw_size
                 else:
-                    invalid_size = True
+                    size_val = seen_sizes[0]
             candidate = {"sha256": sha_val, "byte_size": size_val, "invalid_size": invalid_size}
         else:
             return
@@ -821,18 +837,25 @@ def check_weights_integrity(
         else Path(manifest_path)
     )
 
-    fold_dir = (
+    config_dir = (
         Path(os.path.abspath(os.fspath(seg_home)))
         / "nnUNet_results"
         / dataset_name
         / f"{trainer}__{plans}__{configuration}"
-        / fold
     )
+    fold_dir = config_dir / fold
+    # R-AI1-1: plans.json and dataset.json live in config_dir; ONLY checkpoint_final.pth lives in fold_0/.
+    # dataset_fingerprint.json is intentionally ignored (not part of REQUIRED_WEIGHT_FILES).
+    weight_paths: Dict[str, Path] = {
+        "checkpoint_final.pth": fold_dir / "checkpoint_final.pth",
+        "plans.json": config_dir / "plans.json",
+        "dataset.json": config_dir / "dataset.json",
+    }
 
     manifest_has_link = seg_runner._path_chain_has_symlink(eff_manifest)
     manifest_ok_file = (not manifest_has_link) and _is_regular_file_no_link(eff_manifest)
-    fold_has_link = seg_runner._path_chain_has_symlink(fold_dir)
-    if fold_has_link:
+    config_has_link = seg_runner._path_chain_has_symlink(config_dir)
+    if config_has_link:
         return {
             "dataset_name": dataset_name,
             "weights_sha256_status": "SYMLINK_REJECTED",
@@ -844,7 +867,7 @@ def check_weights_integrity(
             "files": {},
         }
 
-    if not fold_dir.exists() or not fold_dir.is_dir():
+    if not config_dir.exists() or not config_dir.is_dir():
         return {
             "dataset_name": dataset_name,
             "weights_sha256_status": "MISSING",
@@ -860,7 +883,7 @@ def check_weights_integrity(
     computed: Dict[str, Dict[str, Any]] = {}
     link_rejected = False
     for fname in REQUIRED_WEIGHT_FILES:
-        fpath = fold_dir / fname
+        fpath = weight_paths[fname]
         if seg_runner._path_chain_has_symlink(fpath):
             link_rejected = True
             break
@@ -1243,6 +1266,53 @@ class _VramPeakSampler:
             self._record_sample(is_after=True)
 
 
+def _extract_ladder_stage_reached(
+    metadata: Mapping[str, Any],
+    *,
+    device_used: str,
+    cuda_oom_fallback: bool,
+    fallback_stage: str,
+) -> Optional[int]:
+    """Extract normalized OOM-ladder stage (0/1/2) or None if unknown/invalid."""
+    for key in ("ladder_stage_reached", "ladder_stage"):
+        if key not in metadata or metadata[key] is None:
+            continue
+        raw = metadata[key]
+        if type(raw) is int and raw in (0, 1, 2):
+            return raw
+        if isinstance(raw, str):
+            norm = raw.strip().lower()
+            if norm in ("0", "stage_0", "nominal"):
+                return 0
+            if norm in ("1", "stage_1", "not_on_device", "retry_not_on_device"):
+                return 1
+            if norm in ("2", "stage_2", "cpu", "retry_cpu", "cpu_oom_fallback"):
+                return 2
+        return None
+    if cuda_oom_fallback or device_used == "cpu":
+        return 2
+    if metadata.get("not_on_device") is True or fallback_stage in ("not_on_device", "retry_not_on_device"):
+        return 1
+    if device_used == "cuda":
+        return 0
+    return None
+
+
+def _detect_nnunet_internal_results_on_cpu(metadata: Mapping[str, Any]) -> bool:
+    """Detect nnU-Net internal CPU-results fallback via fixed constants only (never echoes text)."""
+    if metadata.get("nnunet_internal_results_on_cpu") is True:
+        return True
+    warnings = metadata.get("warnings")
+    if isinstance(warnings, (list, tuple)):
+        for entry in warnings:
+            if not isinstance(entry, str):
+                continue
+            low = entry.lower()
+            if any(phrase in low for phrase in _NNUNET_INTERNAL_CPU_RESULTS_CONSTANTS):
+                return True
+    return False
+
+
 def run_timed_inference(
     prepared: Dict[str, Any],
     *,
@@ -1273,6 +1343,8 @@ def run_timed_inference(
         "device_used": None,
         "cuda_oom_fallback": False,
         "fallback_stage": "none",
+        "ladder_stage_reached": None,
+        "nnunet_internal_results_on_cpu": False,
         "from_cache": None,
         "no_cache_fresh_ok": False,
         "gpu_execution_ok": False,
@@ -1400,16 +1472,32 @@ def run_timed_inference(
             fallback_stage = raw_stage.strip()
         else:
             fallback_stage = "unknown_fallback"
-        fallback_triggered = cuda_oom_fallback or (fallback_stage != "none")
+        ladder_stage_reached = _extract_ladder_stage_reached(
+            res.metadata,
+            device_used=res.device_used,
+            cuda_oom_fallback=cuda_oom_fallback,
+            fallback_stage=fallback_stage,
+        )
+        internal_results_cpu = _detect_nnunet_internal_results_on_cpu(res.metadata)
+        stage_2_or_cpu = (
+            (res.device_used != "cuda")
+            or cuda_oom_fallback
+            or (ladder_stage_reached == 2)
+            or (fallback_stage not in _GPU_ALLOWED_FALLBACK_STAGES)
+        )
         out["device_used"] = res.device_used
         out["cuda_oom_fallback"] = cuda_oom_fallback
         out["fallback_stage"] = fallback_stage
+        out["ladder_stage_reached"] = ladder_stage_reached
+        out["nnunet_internal_results_on_cpu"] = internal_results_cpu
         out["from_cache"] = bool(res.from_cache)
         out["runner_runtime_seconds"] = _safe_finite_nonneg_float(res.runtime_seconds, digits=4)
 
         no_cache_fresh_ok = (not res.from_cache) if no_cache else True
-        gpu_execution_ok = (res.device_used == "cuda") and (not fallback_triggered if require_gpu else True)
-        if require_gpu and (res.device_used != "cuda" or fallback_triggered):
+        gpu_execution_ok = (res.device_used == "cuda") and (
+            (not stage_2_or_cpu and ladder_stage_reached in (0, 1)) if require_gpu else True
+        )
+        if require_gpu and (stage_2_or_cpu or ladder_stage_reached not in (0, 1)):
             gpu_execution_ok = False
             out["error_code"] = "REQUIRE_GPU_CPU_FALLBACK_OR_NON_CUDA"
 
@@ -2144,6 +2232,8 @@ def run_verification(
             "device_used": None,
             "cuda_oom_fallback": False,
             "fallback_stage": "none",
+            "ladder_stage_reached": None,
+            "nnunet_internal_results_on_cpu": False,
             "from_cache": None,
             "no_cache_fresh_ok": False,
             "gpu_execution_ok": False,
@@ -2245,7 +2335,11 @@ def run_verification(
         "zero_phi_and_path_leaks": True,
     }
 
-    overall_ok = all(checks.values())
+    overall_ok = bool(
+        all(checks.values())
+        and host["windows_host"] is True
+        and weights["weights_sha256_status"] == "PASS"
+    )
     flags: List[str] = list(host["flags"])
     if cuda_probe.get("predictor_error_code") == "REJECTED_WINDOWS_BATCH_PREDICTOR":
         flags.append("REJECTED_WINDOWS_BATCH_PREDICTOR")
@@ -2283,6 +2377,8 @@ def run_verification(
             "device_used": inference["device_used"],
             "cuda_oom_fallback": inference["cuda_oom_fallback"],
             "fallback_stage": inference["fallback_stage"],
+            "ladder_stage_reached": inference["ladder_stage_reached"],
+            "nnunet_internal_results_on_cpu": inference["nnunet_internal_results_on_cpu"],
             "from_cache": inference["from_cache"],
             "peak_vram_mib": inference["peak_vram_mib"],
             "total_vram_mib": inference["total_vram_mib"],

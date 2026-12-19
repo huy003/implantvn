@@ -57,29 +57,28 @@ def _setup_mock_win_seg_home(
     if create_batch_cmd:
         (scripts_dir / "nnUNetv2_predict.cmd").write_text("@echo off\n", encoding="utf-8")
 
-    fold_dir = (
+    config_dir = (
         seg_home
         / "nnUNet_results"
         / verifier.DEFAULT_DATASET_NAME
         / f"{verifier.DEFAULT_TRAINER}__{verifier.DEFAULT_PLANS}__{verifier.DEFAULT_CONFIG}"
-        / verifier.DEFAULT_FOLD
     )
+    fold_dir = config_dir / verifier.DEFAULT_FOLD
     fold_dir.mkdir(parents=True, exist_ok=True)
 
     manifest_files: Dict[str, Dict[str, Any]] = {}
     if create_weights:
         payloads = {
-            "checkpoint_final.pth": b"stub-dentalsegmentator-checkpoint-bytes-v100",
-            "plans.json": b'{"dataset_name": "Dataset112_DentalSegmentator_v100"}\n',
-            "dataset.json": b'{"labels": {"background": 0, "mandible": 2, "lower_teeth": 4}}\n',
+            "checkpoint_final.pth": (fold_dir / "checkpoint_final.pth", b"stub-dentalsegmentator-checkpoint-bytes-v100"),
+            "plans.json": (config_dir / "plans.json", b'{"dataset_name": "Dataset112_DentalSegmentator_v100"}\n'),
+            "dataset.json": (config_dir / "dataset.json", b'{"labels": {"background": 0, "mandible": 2, "lower_teeth": 4}}\n'),
         }
-        for fname, content in payloads.items():
-            fpath = fold_dir / fname
+        for fname, (fpath, content) in payloads.items():
             fpath.write_bytes(content)
             sha = hashlib.sha256(content).hexdigest()
             if tamper_manifest_hash and fname == "checkpoint_final.pth":
                 sha = ("0" if sha[0] != "0" else "1") + sha[1:]
-            manifest_files[fname] = {"sha256": sha, "byte_size": len(content)}
+            manifest_files[fname] = {"sha256": sha, "bytes": len(content)}
 
     manifest_path = base / "dentalsegmentator_v100.json"
     if create_manifest:
@@ -265,6 +264,8 @@ def test_mocked_windows_rtx_cuda_pass_full_roundtrip_and_atomic_out(tmp_path: Pa
     assert report["cuda_probe"]["nnunetv2_version"] == "2.5.1"
     assert report["weights"]["weights_sha256_status"] == "PASS"
     assert report["telemetry"]["device_used"] == "cuda"
+    assert report["telemetry"]["ladder_stage_reached"] == 0
+    assert report["telemetry"]["nnunet_internal_results_on_cpu"] is False
     assert report["telemetry"]["from_cache"] is False
     assert report["telemetry"]["peak_vram_mib"] == 3456.0
     assert report["telemetry"]["total_vram_mib"] == 12288.0
@@ -378,6 +379,7 @@ def test_require_gpu_fails_on_cuda_oom_fallback_to_cpu(tmp_path: Path) -> None:
     )
     assert report["telemetry"]["device_used"] == "cpu"
     assert report["telemetry"]["cuda_oom_fallback"] is True
+    assert report["telemetry"]["ladder_stage_reached"] == 2
     assert report["checks"]["gpu_execution_ok"] is False
     assert report["overall_status"] == "FAIL"
 
@@ -592,6 +594,106 @@ def test_vram_missing_and_cancel_pid_query_missing_fail_closed(tmp_path: Path) -
     assert report["cancel_check"]["ok"] is False
     assert report["cancel_check"]["error_code"] == "CANCEL_ORPHAN_QUERY_UNAVAILABLE"
     assert report["overall_status"] == "FAIL"
+
+
+def test_weights_rejects_old_fold0_layout_for_plans_and_dataset(tmp_path: Path) -> None:
+    seg_home, manifest = _setup_mock_win_seg_home(tmp_path)
+    config_dir = (
+        seg_home
+        / "nnUNet_results"
+        / verifier.DEFAULT_DATASET_NAME
+        / f"{verifier.DEFAULT_TRAINER}__{verifier.DEFAULT_PLANS}__{verifier.DEFAULT_CONFIG}"
+    )
+    fold_dir = config_dir / verifier.DEFAULT_FOLD
+    # Move plans.json and dataset.json into fold_0/ (the old incorrect layout).
+    for fname in ("plans.json", "dataset.json"):
+        src = config_dir / fname
+        (fold_dir / fname).write_bytes(src.read_bytes())
+        src.unlink()
+    res = verifier.check_weights_integrity(seg_home, manifest_path=manifest)
+    assert res["weights_sha256_status"] == "MISSING"
+    assert res["missing_files"] == ["plans.json", "dataset.json"]
+    assert "checkpoint_final.pth" in res["files"]
+
+
+def test_ladder_stage_and_internal_cpu_results_telemetry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    seg_home, manifest = _setup_mock_win_seg_home(tmp_path)
+    orig_run = verifier.seg_runner.run_segmentation
+
+    def _stage1_run(vol: Any, cfg: Any, **kw: Any) -> Any:
+        res = orig_run(vol, cfg, **kw)
+        meta = dict(res.metadata)
+        meta["ladder_stage_reached"] = 1
+        meta["fallback_stage"] = "retry_not_on_device"
+        meta["warnings"] = list(meta.get("warnings", [])) + [
+            "Could not perform everything on device for /secret/host/path, retrying with results on CPU"
+        ]
+        return type(res)(
+            labels=res.labels,
+            label_ids=res.label_ids,
+            model_version=res.model_version,
+            device_used=res.device_used,
+            input_sha256=res.input_sha256,
+            from_cache=res.from_cache,
+            runtime_seconds=res.runtime_seconds,
+            metadata=meta,
+        )
+
+    monkeypatch.setattr(verifier.seg_runner, "run_segmentation", _stage1_run)
+    rep1 = verifier.run_verification(
+        seg_home=seg_home,
+        case_name="synthetic_cbct",
+        device="cuda",
+        require_gpu=True,
+        no_cache=True,
+        weights_manifest=manifest,
+        sys_platform="win32",
+        utf8_mode=True,
+        synthetic_shape=(20, 24, 24),
+        probe_runner=_ok_rtx_probe_runner,
+        runner_fn=_fake_lower_runner_fn,
+        vram_query_fn=_fake_vram_query,
+    )
+    assert rep1["telemetry"]["ladder_stage_reached"] == 1
+    assert rep1["telemetry"]["nnunet_internal_results_on_cpu"] is True
+    assert "/secret/host/path" not in json.dumps(rep1)
+    assert rep1["checks"]["gpu_execution_ok"] is True
+    assert rep1["overall_status"] == "PASS"
+
+    def _stage2_run(vol: Any, cfg: Any, **kw: Any) -> Any:
+        res = orig_run(vol, cfg, **kw)
+        meta = dict(res.metadata)
+        meta["ladder_stage_reached"] = 2
+        return type(res)(
+            labels=res.labels,
+            label_ids=res.label_ids,
+            model_version=res.model_version,
+            device_used=res.device_used,
+            input_sha256=res.input_sha256,
+            from_cache=res.from_cache,
+            runtime_seconds=res.runtime_seconds,
+            metadata=meta,
+        )
+
+    monkeypatch.setattr(verifier.seg_runner, "run_segmentation", _stage2_run)
+    rep2 = verifier.run_verification(
+        seg_home=seg_home,
+        case_name="synthetic_cbct",
+        device="cuda",
+        require_gpu=True,
+        no_cache=True,
+        weights_manifest=manifest,
+        sys_platform="win32",
+        utf8_mode=True,
+        synthetic_shape=(20, 24, 24),
+        probe_runner=_ok_rtx_probe_runner,
+        runner_fn=_fake_lower_runner_fn,
+        vram_query_fn=_fake_vram_query,
+    )
+    assert rep2["telemetry"]["ladder_stage_reached"] == 2
+    assert rep2["checks"]["gpu_execution_ok"] is False
+    assert "REQUIRE_GPU_FAILED" in rep2["flags"]
+    assert rep2["overall_status"] == "FAIL"
 
 
 def test_manifest_conflict_and_invalid_byte_size_rejected(tmp_path: Path) -> None:

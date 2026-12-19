@@ -18,12 +18,12 @@
 powershell -ExecutionPolicy Bypass -File scripts\setup_windows_nnunet_gpu.ps1 -CheckOnly -SegHome "$env:USERPROFILE\ImplantVN_seg"
 ```
 
-4. **Weights DentalSegmentator offline** (Zenodo `10829675`, license CC BY 4.0 — script **không** tự tải mạng) đã đặt đúng tại:
-   `%USERPROFILE%\ImplantVN_seg\nnUNet_results\Dataset112_DentalSegmentator_v100\nnUNetTrainer__nnUNetPlans__3d_fullres\fold_0\`
-   gồm đủ 3 file thường (không symlink):
-   - `checkpoint_final.pth`
-   - `plans.json`
-   - `dataset.json`
+4. **Weights DentalSegmentator offline** (Zenodo `10829675`, license CC BY 4.0 — script **không** tự tải mạng) đã đặt đúng theo cấu trúc nnU-Net v2 (`R-AI1-1`, không symlink, `dataset_fingerprint.json` không bắt buộc/được bỏ qua):
+   - Tại `%USERPROFILE%\ImplantVN_seg\nnUNet_results\Dataset112_DentalSegmentator_v100\nnUNetTrainer__nnUNetPlans__3d_fullres\`:
+     - `plans.json`
+     - `dataset.json`
+   - Tại `%USERPROFILE%\ImplantVN_seg\nnUNet_results\Dataset112_DentalSegmentator_v100\nnUNetTrainer__nnUNetPlans__3d_fullres\fold_0\`:
+     - `checkpoint_final.pth`
 
 ---
 
@@ -83,7 +83,7 @@ Dùng khi muốn thử toàn bộ đường ống CUDA + VRAM + hợp đồng `S
 | **2. Venv CUDA Probe** | Chạy `<seg_home>\venv\Scripts\python.exe` với môi trường cô lập (xóa `PYTHONHOME`/`PYTHONPATH`/`PYTHONNOUSERSITE`), đo PyTorch/CUDA/cuDNN/VRAM/FP16 matmul, phiên bản `nnunetv2`, kiểm tra `nnUNetv2_predict.exe` | `cuda_ok = true`, `fp16_matmul_ok = true`, `native_predictor_exe_ok = true` |
 | **3. Weights SHA-256** | Kiểm 3 file weights không symlink và đối chiếu SHA-256 với `config/models/dentalsegmentator_v100.json` | `weights_sha256_status = "PASS"` (nếu chưa có manifest sẽ báo trung thực `"UNPINNED"`, không đoán hash) |
 | **4. Chuẩn bị đầu vào** | Nạp `real_lower`/`real_upper` qua `real_sample.load_real_bundle` (hoặc phantom `synthetic_cbct` hệ `CBCT_LPS`) | `input_prepared_ok = true` |
-| **5. Chạy AI + đo VRAM** | Chạy `ivn.seg_runner.run_segmentation` (cache tạm sạch khi `--no-cache`) + lấy mẫu đỉnh VRAM qua `nvidia-smi` mỗi `0.5 s` | `device_used = "cuda"`, `cuda_oom_fallback = false`, `peak_vram_mib` & `total_vram_mib` đo được với `peak_vram_mib < total_vram_mib`, `review_status = "draft_ai"`, `sinus_segmented = false`, nhãn 5 không bị lọc đảo, affine khớp (`1e-4`), có đủ nhãn xương + răng |
+| **5. Chạy AI + đo VRAM** | Chạy `ivn.seg_runner.run_segmentation` (cache tạm sạch khi `--no-cache`) + lấy mẫu đỉnh VRAM qua `nvidia-smi` mỗi `0.5 s` | `device_used = "cuda"`, `cuda_oom_fallback = false`, `ladder_stage_reached` ∈ `{0, 1}` (stage `2`/CPU bị FAIL cứng với `--require-gpu`), ghi `nnunet_internal_results_on_cpu`, `peak_vram_mib` & `total_vram_mib` đo được với `peak_vram_mib < total_vram_mib`, `review_status = "draft_ai"`, `sinus_segmented = false`, nhãn 5 không bị lọc đảo, affine khớp (`1e-4`), có đủ nhãn xương + răng |
 | **6. Hợp đồng `S2-4`** | Ghi tạm `seg.npz` + `seg_meta.json` đúng 15 khóa rồi nạp ngược qua `clinic_case_import.attach_precomputed_segmentation` | `s2_4_contract_ok = true`, `meta_key_count = 15`, `allow_pickle=False`, `dtype=bool`, khớp từng voxel & `mask_sha256` & giá trị 15 khóa |
 | **7. Kiểm hủy (`--check-cancel`)** | Kích hoạt hủy giữa chừng sau `1 s`, đo thời gian dừng và số PID còn bám GPU (`nvidia-smi`) | Bắt đúng `SegmentationCancelled` trong `< 5 s`, đo được `orphan_pids_count = 0` (fail-closed nếu `nvidia-smi` không khả dụng) |
 | **8. Kiểm sạch PHI/Path** | Chạy bộ lọc chống rò đường dẫn/tên máy/PHI trước khi ghi nguyên tử (atomic replace) ra `--out` | `zero_phi_and_path_leaks = true`, mã thoát `0` |
