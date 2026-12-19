@@ -1032,6 +1032,8 @@ def resolve_sdf_backend(backend: Optional[str], n_nodes: Optional[int] = None) -
             try:
                 avail, _ = _probe_bvh_backend()
             except (_bvh_native.BVHUnavailableError, OSError) as exc:
+                if os.environ.get("IVN_BVH_LIB"):
+                    raise MeshOffsetError(f"sdf backend 'native_bvh' (IVN_BVH_LIB) không khả dụng: {exc}") from exc
                 _warn_bvh_sdf_fallback(exc)
             else:
                 if avail:
@@ -1273,7 +1275,7 @@ def _abs_distance_with_backend(
             d, n_eval = _bvh_abs_distance(v, f, origin, s, shape, w, max_pair_evals, bvh_lib_path=env_lib)
             return d, n_eval, "native_bvh"
         except (_bvh_native.BVHUnavailableError, OSError) as exc:
-            if not is_auto:
+            if not is_auto or env_lib:
                 raise MeshOffsetError(f"sdf backend 'native_bvh' không khả dụng: {exc}") from exc
             _warn_bvh_sdf_fallback(exc)
             used = _resolve_fallback_sdf_backend(n_nodes)
@@ -1512,8 +1514,10 @@ def signed_distance_grid(
     3 trục). Nút xa mặt hơn ``band_mm`` nhận ±band_mm. Lưới có thể chỉ phủ một phần mesh (số quấn vẫn đúng vì
     dùng toàn bộ tam giác). Fail closed như ``offset_mesh``.
 
-    ``backend`` (A11-08): ``None``/``"auto"`` = ``vtk_band`` khi VTK import được, ngược lại ``numpy``; hoặc một trong
-    ``SDF_BACKENDS``. Dấu luôn là số quấn 3 trục; backend đã dùng nằm ở ``SignedDistanceGrid.backend``.
+    ``backend`` (A11-08 / S3-PERF-15): ``None``/``"auto"`` = ``"native_bvh"`` khi thư viện C++17 ``ivn_bvh`` sẵn có
+    và không bị tắt (``IVN_BVH_LIB`` tường minh lỗi sẽ fail closed theo ``ENVIRONMENT.md``), ngược lại ``vtk_full`` /
+    ``vtk_band`` khi VTK import được, ngược lại ``numpy``; hoặc một trong ``SDF_BACKENDS``. Dấu luôn là số quấn 3 trục;
+    backend đã dùng nằm ở ``SignedDistanceGrid.backend``.
     """
     s = _scalar(spacing_mm, "spacing_mm")
     w = _scalar(band_mm, "band_mm")

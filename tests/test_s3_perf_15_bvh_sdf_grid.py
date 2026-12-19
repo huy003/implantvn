@@ -304,7 +304,7 @@ def test_explicit_native_bvh_fails_closed_and_auto_falls_back(
     corrupt = tmp_path / "corrupt_bvh.dylib"
     corrupt.write_bytes(b"corrupt native binary")
 
-    # 1) Missing or corrupt IVN_BVH_LIB: explicit raises MeshOffsetError, auto falls back cleanly.
+    # 1) Explicit missing or corrupt IVN_BVH_LIB: BOTH explicit native_bvh AND auto fail closed (ENVIRONMENT.md).
     for bad in (missing, corrupt):
         _reset_caches(monkeypatch)
         monkeypatch.delenv("IVN_DISABLE_NATIVE_BVH", raising=False)
@@ -314,9 +314,10 @@ def test_explicit_native_bvh_fails_closed_and_auto_falls_back(
             mo.resolve_sdf_backend("native_bvh")
         with pytest.raises(mo.MeshOffsetError, match="native_bvh"):
             mo.signed_distance_grid(V, F, origin=lo, shape=sh, spacing_mm=0.5, band_mm=1.0, backend="native_bvh")
-        assert mo.resolve_sdf_backend("auto", int(math.prod(sh))) == expected_fallback
-        g = mo.signed_distance_grid(V, F, origin=lo, shape=sh, spacing_mm=0.5, band_mm=1.0, backend=None)
-        assert g.backend == expected_fallback
+        with pytest.raises(mo.MeshOffsetError, match="native_bvh"):
+            mo.resolve_sdf_backend("auto", int(math.prod(sh)))
+        with pytest.raises(mo.MeshOffsetError, match="native_bvh"):
+            mo.signed_distance_grid(V, F, origin=lo, shape=sh, spacing_mm=0.5, band_mm=1.0, backend=None)
 
     # 2) Unset IVN_BVH_LIB with no default binary: explicit raises MeshOffsetError.
     _reset_caches(monkeypatch)
@@ -344,7 +345,9 @@ def test_explicit_native_bvh_fails_closed_and_auto_falls_back(
     with pytest.raises(mo.MeshOffsetError, match="native_bvh"):
         mo.resolve_sdf_backend("native_bvh")
 
-    # 4) Runtime BVHUnavailableError from batch_unsigned_distance: auto falls back, explicit fails closed.
+    # 4) Runtime BVHUnavailableError from batch_unsigned_distance:
+    #    - with explicit IVN_BVH_LIB set: BOTH explicit and auto fail closed (ENVIRONMENT.md)
+    #    - with auto-discovered default binary (IVN_BVH_LIB unset): auto falls back, explicit fails closed
     _enable_bvh(monkeypatch, native_bvh_lib)
 
     def _boom(*_args, **_kwargs):
@@ -353,6 +356,10 @@ def test_explicit_native_bvh_fails_closed_and_auto_falls_back(
     monkeypatch.setattr(_bvh_native, "batch_unsigned_distance", _boom)
     with pytest.raises(mo.MeshOffsetError, match="native_bvh"):
         mo.signed_distance_grid(V, F, origin=lo, shape=sh, spacing_mm=0.5, band_mm=1.0, backend="native_bvh")
+    with pytest.raises(mo.MeshOffsetError, match="native_bvh"):
+        mo.signed_distance_grid(V, F, origin=lo, shape=sh, spacing_mm=0.5, band_mm=1.0, backend="auto")
+    monkeypatch.delenv("IVN_BVH_LIB", raising=False)
+    monkeypatch.setattr(mo, "_probe_bvh_backend", lambda: (True, None))
     g_fb = mo.signed_distance_grid(V, F, origin=lo, shape=sh, spacing_mm=0.5, band_mm=1.0, backend="auto")
     assert g_fb.backend == expected_fallback
 
