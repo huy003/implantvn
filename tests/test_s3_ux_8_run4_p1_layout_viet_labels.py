@@ -1305,7 +1305,8 @@ def test_r2_p1_3_prosthetic_and_bridge_token_localization(monkeypatch: pytest.Mo
     vi_p = pp._localize_prosthetic_qc_text_vi(raw_p)
     for tok in ("bsr_observed", "sdf/flying_edges", "flying_edges", "vtk_loop", "vtk_boolean", "ANATOMICAL_CI_RATIO_EXCEEDED"):
         assert tok not in vi_p, tok
-    assert "thông số tham khảo BSR" in vi_p
+    assert "ngưỡng tham khảo kỹ thuật" in vi_p
+    assert "BSR" not in vi_p
     assert "tỷ lệ mão-implant giải phẫu vượt ngưỡng" in vi_p
 
     # Actual multi_implant_step.describe() output with real lowercase bridge:/tibase: violation codes

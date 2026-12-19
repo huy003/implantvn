@@ -931,7 +931,7 @@ QLabel#dibixBrandLabel {{
     border-radius: 5px;
     font-weight: bold;
     font-size: 13px;
-    padding: 4px 10px;
+    padding: 2px 9px;
 }}
 QLabel#dibixCaseStatus {{
     color: {p['text_primary']};
@@ -940,7 +940,7 @@ QLabel#dibixCaseStatus {{
     border-radius: 5px;
     font-weight: 600;
     font-size: 11px;
-    padding: 4px 9px;
+    padding: 2px 8px;
 }}
 QLabel#dibixResearchBadge {{
     color: {p['badge_text']};
@@ -949,15 +949,15 @@ QLabel#dibixResearchBadge {{
     border-radius: 5px;
     font-weight: bold;
     font-size: 11px;
-    padding: 4px 9px;
+    padding: 2px 8px;
 }}
 QPushButton#dibixLayoutBtn {{
     color: {p['text_secondary']};
     background-color: {p['bg_elevated']};
     border: 1px solid {p['border']};
     border-radius: 4px;
-    padding: 4px 10px;
-    min-height: 26px;
+    padding: 2px 8px;
+    min-height: 22px;
     font-weight: 600;
     font-size: 11px;
 }}
@@ -976,8 +976,8 @@ QPushButton#dibixActionBtn, QPushButton#dibixModeToggle {{
     background-color: {p['bg_elevated']};
     border: 1px solid {p['border']};
     border-radius: 4px;
-    padding: 4px 10px;
-    min-height: 26px;
+    padding: 2px 8px;
+    min-height: 22px;
     font-weight: 600;
     font-size: 11px;
 }}
@@ -995,8 +995,8 @@ QPushButton#dibixAppBtn {{
     background-color: {p['bg_input']};
     border: 1px solid {p['border']};
     border-radius: 4px;
-    padding: 4px 8px;
-    min-height: 26px;
+    padding: 2px 7px;
+    min-height: 22px;
     font-weight: 600;
     font-size: 11px;
 }}
@@ -1015,8 +1015,8 @@ QPushButton#dibixPdfBtn {{
     background-color: {p['accent_active']};
     border: 1px solid {p['border_focus']};
     border-radius: 4px;
-    padding: 4px 10px;
-    min-height: 26px;
+    padding: 2px 8px;
+    min-height: 22px;
     font-weight: bold;
     font-size: 11px;
 }}
@@ -1071,12 +1071,12 @@ QFrame#DibixWelcomeBanner {{
 }}
 QLabel#dibixWelcomeTitle {{
     color: #ffffff;
-    font-size: 16px;
+    font-size: 13px;
     font-weight: bold;
 }}
 QLabel#dibixWelcomeSubtitle {{
     color: {p['text_secondary']};
-    font-size: 12px;
+    font-size: 11px;
 }}
 QLabel#dibixWelcomeNote {{
     color: #fcd34d;
@@ -1086,11 +1086,11 @@ QPushButton#dibixWelcomePrimary {{
     background-color: {p['accent']};
     color: #ffffff;
     border: 1px solid {p['border_focus']};
-    border-radius: 5px;
-    padding: 6px 12px;
-    min-height: 30px;
+    border-radius: 4px;
+    padding: 3px 10px;
+    min-height: 24px;
     font-weight: bold;
-    font-size: 12px;
+    font-size: 11px;
 }}
 QPushButton#dibixWelcomePrimary:hover {{
     background-color: {p['accent_hover']};
@@ -1099,11 +1099,11 @@ QPushButton#dibixWelcomeSecondary {{
     background-color: {p['bg_elevated']};
     color: {p['text_primary']};
     border: 1px solid {p['border']};
-    border-radius: 5px;
-    padding: 6px 12px;
-    min-height: 30px;
+    border-radius: 4px;
+    padding: 3px 10px;
+    min-height: 24px;
     font-weight: 600;
-    font-size: 12px;
+    font-size: 11px;
 }}
 QPushButton#dibixWelcomeSecondary:hover {{
     border-color: {p['accent_hover']};
@@ -1124,7 +1124,7 @@ QLabel#dibixFooterHud {{
     border-radius: 4px;
     font-size: 11px;
     font-weight: 600;
-    padding: 1px 8px;
+    padding: 0px 8px;
 }}
 QSplitter::handle {{
     background-color: {p['border']};
@@ -1174,6 +1174,10 @@ QWidget#ImplantVNPanelRoot QDoubleSpinBox {{
     border-radius: 4px;
     padding: 3px 6px;
 }}
+QWidget#ImplantVNPanelRoot QComboBox {{
+    min-height: 26px;
+    padding: 4px 8px;
+}}
 QWidget#ImplantVNPanelRoot QComboBox QAbstractItemView {{
     background-color: {p['bg_elevated']};
     color: {p['text_primary']};
@@ -1196,6 +1200,18 @@ QWidget#ImplantVNPanelRoot QTabBar::tab:selected {{
 }}
 QWidget#ImplantVNPanelRoot QCheckBox {{
     color: {p['text_primary']};
+    spacing: 6px;
+}}
+QWidget#ImplantVNPanelRoot QCheckBox::indicator {{
+    width: 15px;
+    height: 15px;
+    border: 1.5px solid #64748b;
+    border-radius: 3px;
+    background: #0f172a;
+}}
+QWidget#ImplantVNPanelRoot QCheckBox::indicator:checked {{
+    border: 1.5px solid #38bdf8;
+    background: #0284c7;
 }}
 """
 
@@ -1242,9 +1258,9 @@ class StudioTopBar:
 
         self.widget = q.QFrame()
         self.widget.setObjectName("DibixStudioTopBar")
-        self.widget.setFixedHeight(44)
+        self.widget.setFixedHeight(38)
         row = q.QHBoxLayout(self.widget)
-        row.setContentsMargins(10, 4, 10, 4)
+        row.setContentsMargins(10, 2, 10, 2)
         row.setSpacing(6)
 
         self.brand_label = q.QLabel(brand.topbar_title)
@@ -1504,22 +1520,35 @@ class StudioWelcomeBanner:
 
         self.widget = q.QFrame()
         self.widget.setObjectName("DibixWelcomeBanner")
-        layout = q.QVBoxLayout(self.widget)
-        layout.setContentsMargins(16, 12, 16, 12)
-        layout.setSpacing(6)
+        if callable(getattr(self.widget, "setMaximumHeight", None)):
+            self.widget.setMaximumHeight(44)
+        layout = q.QHBoxLayout(self.widget)
+        layout.setContentsMargins(10, 4, 10, 4)
+        layout.setSpacing(8)
+
+        suite_line = " · ".join(brand.suite_modules)
+        subtitle_text = f"{brand.tagline} ({brand.publisher}) · {suite_line}"
+        note_text = f"{brand.research_badge_vi} — Tự động ẩn ngay khi mở ca. Không dùng thay thế chẩn đoán lâm sàng."
 
         self.title_label = q.QLabel(f"{brand.studio_name} — {brand.implant_module}")
         self.title_label.setObjectName("dibixWelcomeTitle")
+        if callable(getattr(self.title_label, "setToolTip", None)):
+            self.title_label.setToolTip(f"{subtitle_text}\n{note_text}")
         layout.addWidget(self.title_label)
 
-        suite_line = " · ".join(brand.suite_modules)
-        self.subtitle_label = q.QLabel(f"{brand.tagline} ({brand.publisher}) · {suite_line}")
+        self.subtitle_label = q.QLabel(subtitle_text)
         self.subtitle_label.setObjectName("dibixWelcomeSubtitle")
         self.subtitle_label.setWordWrap(True)
-        layout.addWidget(self.subtitle_label)
+        if callable(getattr(self.subtitle_label, "setVisible", None)):
+            self.subtitle_label.setVisible(False)
 
-        actions = q.QHBoxLayout()
-        actions.setSpacing(8)
+        self.note_label = q.QLabel(note_text)
+        self.note_label.setObjectName("dibixWelcomeNote")
+        self.note_label.setWordWrap(True)
+        if callable(getattr(self.note_label, "setVisible", None)):
+            self.note_label.setVisible(False)
+
+        layout.addStretch(1)
 
         self.open_lower_btn = q.QPushButton("Mở ca mẫu hàm dưới")
         self.open_lower_btn.setObjectName("dibixWelcomePrimary")
@@ -1527,7 +1556,7 @@ class StudioWelcomeBanner:
             "Mở ca mẫu hàm dưới (dữ liệu kiểm thử nội bộ tại máy, chỉ dùng nghiên cứu)."
         )
         self.open_lower_btn.clicked.connect(lambda _c=False: self._trigger_sample("real_lower"))
-        actions.addWidget(self.open_lower_btn)
+        layout.addWidget(self.open_lower_btn)
 
         self.open_upper_btn = q.QPushButton("Mở ca mẫu hàm trên")
         self.open_upper_btn.setObjectName("dibixWelcomePrimary")
@@ -1535,22 +1564,12 @@ class StudioWelcomeBanner:
             "Mở ca mẫu hàm trên (dữ liệu kiểm thử nội bộ tại máy, chỉ dùng nghiên cứu)."
         )
         self.open_upper_btn.clicked.connect(lambda _c=False: self._trigger_sample("real_upper"))
-        actions.addWidget(self.open_upper_btn)
+        layout.addWidget(self.open_upper_btn)
 
         self.open_clinic_btn = q.QPushButton("Mở thư mục ca DICOM + IOS...")
         self.open_clinic_btn.setObjectName("dibixWelcomeSecondary")
         self.open_clinic_btn.clicked.connect(lambda _c=False: self._trigger_clinic())
-        actions.addWidget(self.open_clinic_btn)
-
-        actions.addStretch(1)
-        layout.addLayout(actions)
-
-        self.note_label = q.QLabel(
-            f"{brand.research_badge_vi} — Tự động ẩn ngay khi mở ca. Không dùng thay thế chẩn đoán lâm sàng."
-        )
-        self.note_label.setObjectName("dibixWelcomeNote")
-        self.note_label.setWordWrap(True)
-        layout.addWidget(self.note_label)
+        layout.addWidget(self.open_clinic_btn)
 
     def _trigger_sample(self, case_key: str) -> None:
         if self._on_open_sample is not None:
@@ -1575,9 +1594,9 @@ class StudioFooter:
         q = _require_qt(qt_module)
         self.widget = q.QFrame()
         self.widget.setObjectName("DibixStudioFooter")
-        self.widget.setFixedHeight(26)
+        self.widget.setFixedHeight(22)
         row = q.QHBoxLayout(self.widget)
-        row.setContentsMargins(10, 2, 10, 2)
+        row.setContentsMargins(10, 1, 10, 1)
         row.setSpacing(8)
 
         self.left_label = q.QLabel(f"{brand.footer_title} (Nền tảng: {brand.internal_engine})")

@@ -50,6 +50,7 @@ _SINUS_POLL_MS = 80
 _BUSY_SINUS_TEXT = "Đang tính xoang hàm… (đang phân đoạn ROI và đo RBH)"
 _STALE_SINUS_TEXT = "Đầu vào đã thay đổi — vui lòng chạy lại phân đoạn xoang."
 
+SINUS_POINT_TEXT_SCALE: float = 2.4
 SINUS_POINT_LABELS_VI: dict[str, str] = {
     "seed": unicodedata.normalize("NFC", "ImplantVN • Hạt giống xoang"),
     "site": unicodedata.normalize("NFC", "ImplantVN • Điểm mào xương"),
@@ -61,6 +62,18 @@ SINUS_POINT_LABELS_ASCII: dict[str, str] = {
     "site": "ImplantVN - Diem mao xuong",
     "direction": "ImplantVN - Huong ghep song ham",
     "window_center": "ImplantVN - Tam cua so xoang ben",
+}
+SINUS_CONTROL_POINT_LABELS_VI: dict[str, str] = {
+    "seed": unicodedata.normalize("NFC", "Xoang"),
+    "site": unicodedata.normalize("NFC", "Mào"),
+    "direction": unicodedata.normalize("NFC", "Hướng"),
+    "window_center": unicodedata.normalize("NFC", "Cửa sổ"),
+}
+SINUS_CONTROL_POINT_LABELS_ASCII: dict[str, str] = {
+    "seed": "Xoang",
+    "site": "Mao",
+    "direction": "Huong",
+    "window_center": "Cua so",
 }
 _VTK_VIET_SENTINELS: tuple[str, ...] = tuple(
     dict.fromkeys(
@@ -123,6 +136,24 @@ def _compute_sinus_job(job: dict[str, Any]) -> sinus_step.SinusStepResult:
         implant=job["implant"],
         lift_spec=job["lift_spec"],
     )
+
+
+_SINUS_DRAFT_PASS_STYLE = "background-color: #115e59; color: #f0fdfa; border-left: 4px solid #2dd4bf; padding: 6px 8px; border-radius: 3px; font-weight: 600;"
+_SINUS_FAIL_STYLE = "background-color: #7f1d1d; color: #fef2f2; border-left: 4px solid #f87171; padding: 6px 8px; border-radius: 3px; font-weight: 600;"
+_SINUS_UNKNOWN_STYLE = "background-color: #78350f; color: #fffbeb; border-left: 4px solid #f59e0b; padding: 6px 8px; border-radius: 3px; font-weight: 600;"
+
+
+def _sinus_qc_pill_style(status_or_text: str) -> str:
+    s = str(status_or_text or "").upper()
+    if not s.strip():
+        return ""
+    if "FAIL" in s or "BLOCKED" in s or "NON_MAXILLA" in s:
+        return _SINUS_FAIL_STYLE
+    if "UNKNOWN" in s or "MISSING" in s or "INVALID" in s or "UNAVAILABLE" in s:
+        return _SINUS_UNKNOWN_STYLE
+    if "PASS" in s:
+        return _SINUS_DRAFT_PASS_STYLE
+    return _SINUS_UNKNOWN_STYLE
 
 
 def _candidate_vietnamese_font_paths() -> list[Path]:
@@ -254,6 +285,44 @@ def apply_vtk_vietnamese_font(display_node: Any, font_path: str | None = None) -
     return True
 
 
+def _apply_high_contrast_fiducial_text(display_node: Any, *, modify: bool = True) -> None:
+    """Style markups fiducial labels with bright white-cyan text + bold shadow so they pop over bone."""
+    if display_node is None:
+        return
+    set_sel_col = getattr(display_node, "SetSelectedColor", None)
+    if callable(set_sel_col):
+        set_sel_col(0.95, 0.98, 1.0)
+    get_tp = getattr(display_node, "GetTextProperty", None)
+    tp = get_tp() if callable(get_tp) else None
+    if tp is not None:
+        set_col = getattr(tp, "SetColor", None)
+        if callable(set_col):
+            set_col(0.95, 0.98, 1.0)
+        set_bold = getattr(tp, "SetBold", None)
+        if callable(set_bold):
+            set_bold(1)
+        elif callable(getattr(tp, "BoldOn", None)):
+            tp.BoldOn()
+        set_shadow = getattr(tp, "SetShadow", None)
+        if callable(set_shadow):
+            set_shadow(1)
+        elif callable(getattr(tp, "ShadowOn", None)):
+            tp.ShadowOn()
+        set_shadow_off = getattr(tp, "SetShadowOffset", None)
+        if callable(set_shadow_off):
+            set_shadow_off(1, -1)
+        set_bg = getattr(tp, "SetBackgroundColor", None)
+        if callable(set_bg):
+            set_bg(0.05, 0.09, 0.16)
+        set_bg_op = getattr(tp, "SetBackgroundOpacity", None)
+        if callable(set_bg_op):
+            set_bg_op(0.65)
+    if modify:
+        modified = getattr(display_node, "Modified", None)
+        if callable(modified):
+            modified()
+
+
 def ensure_sinus_point_label_and_font(
     node: Any,
     kind: str,
@@ -271,6 +340,7 @@ def ensure_sinus_point_label_and_font(
             create_dn()
             dn = get_dn() if callable(get_dn) else None
     font_ok = apply_vtk_vietnamese_font(dn, font_path=font_path)
+    reset_modified = False
     if not font_ok and dn is not None:
         get_tp = getattr(dn, "GetTextProperty", None)
         tp = get_tp() if callable(get_tp) else None
@@ -296,6 +366,12 @@ def ensure_sinus_point_label_and_font(
             modified = getattr(dn, "Modified", None)
             if changed and callable(modified):
                 modified()
+                reset_modified = True
+    if dn is not None:
+        set_text_scale = getattr(dn, "SetTextScale", None)
+        if callable(set_text_scale):
+            set_text_scale(SINUS_POINT_TEXT_SCALE)
+        _apply_high_contrast_fiducial_text(dn, modify=not (font_ok or reset_modified))
     vi_base = SINUS_POINT_LABELS_VI[kind]
     ascii_base = SINUS_POINT_LABELS_ASCII[kind]
     target_base = vi_base if font_ok else ascii_base
@@ -321,6 +397,77 @@ def ensure_sinus_point_label_and_font(
                 if cur_nfc.startswith(alt_base):
                     set_label(idx, target_base + cur_nfc[len(alt_base):])
     return font_ok
+
+
+def shorten_sinus_control_point_labels(
+    node: Any,
+    kind: str,
+    *,
+    font_ok: bool | None = None,
+) -> bool:
+    """Shorten on-slice/3D fiducial labels (e.g. ``Xoang-1``, ``Mào-1``) without altering node names."""
+    if node is None or kind not in SINUS_CONTROL_POINT_LABELS_VI:
+        return False
+    get_dn = getattr(node, "GetDisplayNode", None)
+    dn = get_dn() if callable(get_dn) else None
+    if dn is not None:
+        set_text_scale = getattr(dn, "SetTextScale", None)
+        if callable(set_text_scale):
+            set_text_scale(SINUS_POINT_TEXT_SCALE)
+        _apply_high_contrast_fiducial_text(dn)
+    if font_ok is None:
+        get_name = getattr(node, "GetName", None)
+        cur_name = get_name() if callable(get_name) else ""
+        if isinstance(cur_name, str) and cur_name == SINUS_POINT_LABELS_ASCII[kind]:
+            use_vi = False
+        elif dn is not None:
+            vtk_mod = sys.modules.get("vtk")
+            vtk_font_file = getattr(vtk_mod, "VTK_FONT_FILE", None) if vtk_mod is not None else None
+            get_tp = getattr(dn, "GetTextProperty", None)
+            tp = get_tp() if callable(get_tp) else None
+            get_family = getattr(tp, "GetFontFamily", None) if tp is not None else None
+            if vtk_font_file is not None and callable(get_family):
+                use_vi = get_family() == vtk_font_file
+            else:
+                use_vi = True
+        else:
+            use_vi = True
+    else:
+        use_vi = bool(font_ok)
+    short_base = SINUS_CONTROL_POINT_LABELS_VI[kind] if use_vi else SINUS_CONTROL_POINT_LABELS_ASCII[kind]
+    set_fmt = getattr(node, "SetControlPointLabelFormat", None)
+    if callable(set_fmt):
+        set_fmt(f"{short_base}-%d")
+    get_count = getattr(node, "GetNumberOfControlPoints", None)
+    get_label = getattr(node, "GetNthControlPointLabel", None)
+    set_label = getattr(node, "SetNthControlPointLabel", None)
+    if not (callable(get_count) and callable(get_label) and callable(set_label)):
+        return False
+    try:
+        count = int(get_count())
+    except (TypeError, ValueError):
+        count = 0
+    prefixes = (
+        SINUS_POINT_LABELS_VI[kind],
+        SINUS_POINT_LABELS_ASCII[kind],
+        SINUS_CONTROL_POINT_LABELS_ASCII[kind] if use_vi else SINUS_CONTROL_POINT_LABELS_VI[kind],
+    )
+    changed = False
+    for idx in range(max(0, count)):
+        cur = get_label(idx)
+        cur_nfc = unicodedata.normalize("NFC", cur) if isinstance(cur, str) else ""
+        target = None
+        for prefix in prefixes:
+            if cur_nfc.startswith(prefix):
+                suffix = cur_nfc[len(prefix):]
+                target = short_base + (suffix if suffix else f"-{idx + 1}")
+                break
+        if target is None and not cur_nfc:
+            target = f"{short_base}-{idx + 1}"
+        if target is not None and target != cur:
+            set_label(idx, target)
+            changed = True
+    return changed
 
 
 def create_sinus_point_node(kind: str, *, font_path: str | None = None) -> Any:
@@ -432,6 +579,126 @@ def _qt_wrap_safe_label(qt: Any, label: Any) -> None:
         label.setMinimumHeight(0)
 
 
+def _qt_int_prop(obj: Any, name: str, default: int = 0) -> int:
+    attr = getattr(obj, name, default)
+    try:
+        return int(attr() if callable(attr) else attr)
+    except (TypeError, ValueError):
+        return int(default)
+
+
+def _qt_is_visible(widget: Any) -> bool:
+    vis = getattr(widget, "visible", None)
+    if vis is None:
+        vis_fn = getattr(widget, "isVisible", None)
+        return bool(vis_fn()) if callable(vis_fn) else True
+    return bool(vis() if callable(vis) else vis)
+
+
+def _reveal_in_ancestor_scroll_areas(
+    qt_mod: Any,
+    target: Any,
+    *,
+    extra_bottom_px: int = 16,
+    guard: Callable[[], bool] | None = None,
+) -> None:
+    if target is None or qt_mod is None:
+        return
+
+    def _reveal() -> None:
+        if guard is not None and not guard():
+            return
+        if not _qt_is_visible(target):
+            return
+        node = target
+        seen_lay: set[int] = set()
+        for _ in range(16):
+            if node is None or id(node) in seen_lay:
+                break
+            seen_lay.add(id(node))
+            if callable(getattr(node, "updateGeometry", None)):
+                try:
+                    node.updateGeometry()
+                except (RuntimeError, TypeError, ValueError) as exc:
+                    _LOGGER.debug("SinusPanel: updateGeometry skipped (%s)", type(exc).__name__)
+            lay_fn = getattr(node, "layout", None)
+            lay = lay_fn() if callable(lay_fn) else None
+            if lay is not None and callable(getattr(lay, "activate", None)):
+                try:
+                    lay.activate()
+                except (RuntimeError, TypeError, ValueError) as exc:
+                    _LOGGER.debug("SinusPanel: layout.activate skipped (%s)", type(exc).__name__)
+            parent_fn = getattr(node, "parentWidget", None)
+            node = parent_fn() if callable(parent_fn) else None
+
+        scroll_areas: list[Any] = []
+        parent_fn = getattr(target, "parentWidget", None)
+        node = parent_fn() if callable(parent_fn) else None
+        seen_s: set[int] = set()
+        for _ in range(64):
+            if node is None or id(node) in seen_s:
+                break
+            seen_s.add(id(node))
+            if callable(getattr(node, "ensureWidgetVisible", None)) and _qt_is_visible(node):
+                scroll_areas.append(node)
+            parent_fn = getattr(node, "parentWidget", None)
+            node = parent_fn() if callable(parent_fn) else None
+
+        qpoint_cls = getattr(qt_mod, "QPoint", None)
+        for scroller in scroll_areas:
+            widget_fn = getattr(scroller, "widget", None)
+            inner_w = widget_fn() if callable(widget_fn) else None
+            lay_fn = getattr(inner_w, "layout", None) if inner_w is not None else None
+            inner_lay = lay_fn() if callable(lay_fn) else None
+            if inner_lay is not None and callable(getattr(inner_lay, "activate", None)):
+                try:
+                    inner_lay.activate()
+                except (RuntimeError, TypeError, ValueError) as exc:
+                    _LOGGER.debug("SinusPanel: inner layout.activate skipped (%s)", type(exc).__name__)
+            try:
+                scroller.ensureWidgetVisible(target, 0, extra_bottom_px)
+            except TypeError:
+                scroller.ensureWidgetVisible(target)
+            map_fn = getattr(target, "mapTo", None)
+            vbar_fn = getattr(scroller, "verticalScrollBar", None)
+            vbar = vbar_fn() if callable(vbar_fn) else None
+            if inner_w is not None and qpoint_cls is not None and callable(map_fn) and vbar is not None:
+                try:
+                    pos = map_fn(inner_w, qpoint_cls(0, 0))
+                    tgt_h = max(
+                        _qt_int_prop(target, "height", -1),
+                        _qt_int_prop(target, "minimumHeight", 0),
+                    )
+                    vp_fn = getattr(scroller, "viewport", None)
+                    vp = vp_fn() if callable(vp_fn) else None
+                    vp_h = _qt_int_prop(vp, "height", 0) if vp is not None else 0
+                    if pos is not None and tgt_h >= 0 and vp_h > 0 and callable(getattr(vbar, "setValue", None)):
+                        top_y = _qt_int_prop(pos, "y", 0)
+                        bottom_y = top_y + tgt_h + extra_bottom_px
+                        cur_v = _qt_int_prop(vbar, "value", 0)
+                        if tgt_h + 2 * extra_bottom_px > vp_h:
+                            want_v = max(0, top_y - extra_bottom_px)
+                        else:
+                            want_v = cur_v
+                            if bottom_y - vp_h > want_v:
+                                want_v = bottom_y - vp_h
+                            if top_y - extra_bottom_px < want_v:
+                                want_v = max(0, top_y - extra_bottom_px)
+                        lo_v = _qt_int_prop(vbar, "minimum", 0)
+                        hi_v = _qt_int_prop(vbar, "maximum", want_v)
+                        if hi_v >= lo_v:
+                            want_v = max(lo_v, min(want_v, hi_v))
+                        vbar.setValue(want_v)
+                except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+                    _LOGGER.debug("SinusPanel: scroll reveal skipped (%s)", type(exc).__name__)
+
+    _reveal()
+    qtimer = getattr(qt_mod, "QTimer", None)
+    single_shot = getattr(qtimer, "singleShot", None) if qtimer is not None else None
+    if callable(single_shot):
+        single_shot(0, _reveal)
+
+
 def _qt_set_wrapped_status_text(label: Any, text: str) -> None:
     """Update a wrapped status QLabel and reserve vertical height when non-empty."""
     if label is None or not hasattr(label, "setText"):
@@ -445,8 +712,8 @@ def _qt_set_wrapped_status_text(label: Any, text: str) -> None:
             # Conservative estimate for narrow ~340px inner sidebar width so text never slices.
             est_lines = 0
             for para in clean.splitlines() or [""]:
-                est_lines += max(1, (len(para) + 41) // 42)
-            label.setMinimumHeight(max(44, est_lines * 18 + 8))
+                est_lines += max(1, (len(para) + 39) // 40)
+            label.setMinimumHeight(max(48, est_lines * 20 + 12))
         else:
             label.setMinimumHeight(0)
     if hasattr(label, "updateGeometry") and callable(label.updateGeometry):
@@ -477,8 +744,8 @@ def _set_section_collapsed(box: Any, value: bool) -> None:
         try:
             box.collapsed = flag
             return
-        except (AttributeError, TypeError):
-            pass
+        except (AttributeError, TypeError) as exc:
+            _LOGGER.debug("SinusPanel: set section collapsed property skipped (%s)", type(exc).__name__)
     setter = getattr(box, "setCollapsed", None)
     if callable(setter):
         setter(flag)
@@ -831,6 +1098,15 @@ class SinusPanel:
         self._graft_height = qt.QLineEdit()
         self._graft_thickness = qt.QLineEdit()
         self._graft_angle = qt.QLineEdit()
+        for field, ph in (
+            (self._graft_height, "VD: 5.0 (mm)"),
+            (self._graft_thickness, "VD: 2.0 (mm)"),
+            (self._graft_angle, "VD: 30 (°)"),
+        ):
+            if callable(getattr(field, "setMinimumHeight", None)):
+                field.setMinimumHeight(26)
+            if callable(getattr(field, "setPlaceholderText", None)):
+                field.setPlaceholderText(ph)
         graft_form.addRow("Chiều cao (mm)", self._graft_height)
         graft_form.addRow("Dày ngoài trụ (mm)", self._graft_thickness)
         graft_form.addRow("Góc mở (°)", self._graft_angle)
@@ -940,8 +1216,8 @@ class SinusPanel:
     def _set_draft_collapsed(self, value: bool) -> None:
         try:
             self._draft.collapsed = value
-        except AttributeError:
-            pass
+        except AttributeError as exc:
+            _LOGGER.debug("SinusPanel: set draft collapsed skipped (%s)", type(exc).__name__)
 
     @staticmethod
     def _stop_placement(node: Any) -> None:
@@ -955,7 +1231,10 @@ class SinusPanel:
         self.last_lateral_window_qc = None
         self.last_lateral_window_diagnostics = None
         self.lateral_window_qc_error = None
-        _qt_set_wrapped_status_text(getattr(self, "_window_status", None), text)
+        status_label = getattr(self, "_window_status", None)
+        _qt_set_wrapped_status_text(status_label, text)
+        if status_label is not None and callable(getattr(status_label, "setStyleSheet", None)):
+            status_label.setStyleSheet(_sinus_qc_pill_style(text) if text.strip() else "")
 
     def _clear_ai_sinus_rbh(self, *_args: Any, text: str = "") -> None:
         self.last_ai_sinus_rbh_profile = None
@@ -1092,11 +1371,40 @@ class SinusPanel:
     def _point_handler(self, kind: str) -> Callable[..., Any]:
         return self._clear_lateral_window_qc if kind == "window_center" else self._invalidate
 
-    def _watch_point(self, node: Any, handler: Callable[..., Any] | None = None) -> None:
+    def _watch_point(
+        self,
+        node: Any,
+        handler: Callable[..., Any] | None = None,
+        *,
+        kind: str | None = None,
+    ) -> None:
         cb = self._invalidate if handler is None else handler
+
+        def _on_point_added(*args: Any, **kwargs: Any) -> Any:
+            if not getattr(self, "_shortening_label", False):
+                eff_kind = kind
+                if eff_kind is None:
+                    for k, n in getattr(self, "_points", {}).items():
+                        if n is node:
+                            eff_kind = k
+                            break
+                if eff_kind is not None:
+                    self._shortening_label = True
+                    try:
+                        shorten_sinus_control_point_labels(node, eff_kind)
+                    finally:
+                        self._shortening_label = False
+            return cb(*args, **kwargs)
+
+        def _on_point_event(*args: Any, **kwargs: Any) -> Any:
+            if getattr(self, "_shortening_label", False):
+                return None
+            return cb(*args, **kwargs)
+
         for event in (node.PointAddedEvent, node.PointModifiedEvent, node.PointRemovedEvent,
                       node.TransformModifiedEvent):
-            self._observers.append((node, node.AddObserver(event, cb)))
+            target_cb = _on_point_added if event == node.PointAddedEvent else _on_point_event
+            self._observers.append((node, node.AddObserver(event, target_cb)))
 
     def _reset_fields(self) -> None:
         self._set_draft_collapsed(True)
@@ -1215,11 +1523,24 @@ class SinusPanel:
                     self._observers.append((volume, volume.AddObserver(event, self._on_volume_modified)))
             for kind, node in self._points.items():
                 if node.GetScene() is not None:
-                    self._watch_point(node, handler=self._point_handler(kind))
+                    self._watch_point(node, handler=self._point_handler(kind), kind=kind)
+                    self._shortening_label = True
+                    try:
+                        shorten_sinus_control_point_labels(node, kind)
+                    finally:
+                        self._shortening_label = False
                     node.SetDisplayVisibility(
                         kind not in ("direction", "window_center") or not self._draft_collapsed()
                     )
             self._active = True
+        elif active:
+            for kind, node in self._points.items():
+                if node.GetScene() is not None:
+                    self._shortening_label = True
+                    try:
+                        shorten_sinus_control_point_labels(node, kind)
+                    finally:
+                        self._shortening_label = False
         if volume_changed or implant_key != self._implant_key:
             self._coronal_offset.clear()
             self._invalidate()
@@ -1268,10 +1589,15 @@ class SinusPanel:
         node = self._points.get(kind)
         if node is None or node.GetScene() is None:
             node = create_sinus_point_node(kind)
-            self._watch_point(node, handler=self._point_handler(kind))
+            self._watch_point(node, handler=self._point_handler(kind), kind=kind)
             self._points[kind] = node
         else:
             ensure_sinus_point_label_and_font(node, kind)
+        self._shortening_label = True
+        try:
+            shorten_sinus_control_point_labels(node, kind)
+        finally:
+            self._shortening_label = False
         node.RemoveAllControlPoints()
         if kind == "window_center":
             self._clear_lateral_window_qc()
@@ -1555,7 +1881,26 @@ class SinusPanel:
         self.last_lateral_window_diagnostics = None
         self.lateral_window_qc_error = error_code
         text = lateral_sinus_window_step.format_lateral_sinus_window_qc_status(None, error_code=error_code)
-        _qt_set_wrapped_status_text(getattr(self, "_window_status", None), text)
+        status_label = getattr(self, "_window_status", None)
+        _qt_set_wrapped_status_text(status_label, text)
+        if status_label is not None and callable(getattr(status_label, "setStyleSheet", None)):
+            status_label.setStyleSheet(_sinus_qc_pill_style(text))
+        self._reveal_window_status()
+
+    def _reveal_window_status(self) -> None:
+        status_label = getattr(self, "_window_status", None)
+        if status_label is None:
+            return
+        try:
+            import qt  # type: ignore
+        except ImportError:
+            return
+        _reveal_in_ancestor_scroll_areas(
+            qt,
+            status_label,
+            extra_bottom_px=16,
+            guard=lambda: not bool(getattr(self, "_disposed", False)),
+        )
 
     def run_lateral_window_qc(self) -> None:
         """Evaluate chairside lateral maxillary sinus-lift osteotomy window QC (draft_ai · ESTIMATED)."""
@@ -1646,7 +1991,12 @@ class SinusPanel:
         self.last_lateral_window_qc = bundle["qc"]
         self.last_lateral_window_diagnostics = bundle["diagnostics"]
         self.lateral_window_qc_error = None
-        _qt_set_wrapped_status_text(getattr(self, "_window_status", None), status_text)
+        status_label = getattr(self, "_window_status", None)
+        _qt_set_wrapped_status_text(status_label, status_text)
+        if status_label is not None and callable(getattr(status_label, "setStyleSheet", None)):
+            st_code = str(bundle["diagnostics"].get("status", "UNKNOWN"))
+            status_label.setStyleSheet(_sinus_qc_pill_style(st_code))
+        self._reveal_window_status()
 
     def _current_pathway(self) -> str | None:
         getter = getattr(self, "_get_pathway", None)
@@ -1738,7 +2088,7 @@ class SinusPanel:
             combined_warnings.extend(st.warnings)
         lines.append(
             f"Sai số tham khảo: {profile.sinus_error_budget_ref_mm:.2f} mm "
-            "(ivn_synthetic_check, KHÔNG phải ngưỡng BSR)."
+            "(kiểm tra nội bộ, KHÔNG phải ngưỡng đã duyệt)."
         )
         dedup_warnings = list(dict.fromkeys(w for w in combined_warnings if str(w).strip()))
         if dedup_warnings:

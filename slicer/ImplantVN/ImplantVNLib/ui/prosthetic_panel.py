@@ -57,9 +57,23 @@ _BUSY_TIBASE_TEXT = "Đang tính... tạo mão trên Ti-base và kiểm QC trụ
 _BUSY_COLLISION_TEXT = "Đang tính... kiểm & giải va chạm mão đơn."
 _STALE_INPUTS_TEXT = "Đầu vào đã thay đổi — vui lòng chạy lại."
 
-_ERR_STYLE = "background-color: #b91c1c; color: #ffffff; font-weight: bold; padding: 4px;"
-_WARN_STYLE = "background-color: #92400e; color: #ffffff; font-weight: bold; padding: 4px;"
+_ERR_STYLE = "background-color: #7f1d1d; color: #fef2f2; border-left: 4px solid #f87171; padding: 6px 8px; border-radius: 3px; font-weight: 600;"
+_WARN_STYLE = "background-color: #78350f; color: #fffbeb; border-left: 4px solid #f59e0b; padding: 6px 8px; border-radius: 3px; font-weight: 600;"
+_DRAFT_PASS_STYLE = "background-color: #115e59; color: #f0fdfa; border-left: 4px solid #2dd4bf; padding: 6px 8px; border-radius: 3px; font-weight: 600;"
 _OK_STYLE = "background-color: #1e3a8a; color: #ffffff; padding: 4px;"
+
+
+def _semantic_qc_pill_style(status_or_text: str) -> str:
+    s = str(status_or_text or "").upper()
+    if not s.strip():
+        return ""
+    if "FAIL" in s or "BLOCKED" in s or "KHÔNG ĐẠT" in s or "LỖI" in s:
+        return _ERR_STYLE
+    if "UNKNOWN" in s or "QC_UNAVAILABLE" in s or "WARNING" in s or "CẢNH BÁO" in s:
+        return _WARN_STYLE
+    if "PASS" in s or "ĐẠT" in s:
+        return _DRAFT_PASS_STYLE
+    return _WARN_STYLE
 _COLOR_MARGIN = (1.0, 0.2, 0.2)
 _COLOR_BOTTOM = (0.2, 0.7, 1.0)
 _COLOR_CROWN = (0.95, 0.9, 0.4)
@@ -81,9 +95,9 @@ _PROSTHETIC_QC_TOKEN_VI: tuple = (
     ("OFF_AXIS_LOAD_ANGLE_EXCEEDED", "góc lực lệch trục vượt ngưỡng"),
     ("BENDING_LEVER_INDEX_EXCEEDED", "chỉ số đòn bẩy uốn vượt ngưỡng"),
     ("CLINICAL_CI_RATIO_EXCEEDED", "tỷ lệ mão-implant lâm sàng vượt ngưỡng"),
-    ("preset bsr_observed", "thông số tham khảo BSR"),
+    ("preset bsr_observed", "ngưỡng tham khảo kỹ thuật"),
     ("ivn_estimated_no_bsr_formula", "ước lượng nội bộ ImplantVN"),
-    ("bsr_observed", "tham khảo BSR"),
+    ("bsr_observed", "tham khảo kỹ thuật"),
     ("sdf/flying_edges", "tạo khối trường khoảng cách (SDF)"),
     ("flying_edges", "lưới đẳng trị"),
     ("vtk_loop", "cắt lưới Loop"),
@@ -483,15 +497,15 @@ class ProstheticPanel:
         grid.addWidget(qt.QLabel("Khe xi măng (bắt buộc, > 0)"), 5, 0)
         grid.addWidget(self.cement_spin, 5, 1)
         self.min_thk_spin = self._spin(0.05, 2.5, 0.005, 0.5, 3)
-        grid.addWidget(qt.QLabel("Min thickness (BSR quan sát 0.5; miền 0.05–2.5)"), 6, 0)
+        grid.addWidget(qt.QLabel("Min thickness (tham khảo kỹ thuật 0.5; miền 0.05–2.5)"), 6, 0)
         grid.addWidget(self.min_thk_spin, 6, 1)
-        self.channel_check = qt.QCheckBox("Tạo kênh vít (mặc định bật theo BSR)")
+        self.channel_check = qt.QCheckBox("Tạo kênh vít (mặc định bật theo chuẩn)")
         self.channel_check.setChecked(True)
         grid.addWidget(self.channel_check, 7, 0)
         self.channel_d_spin = self._spin(0.0, 10.0, 0.1, 0.0, 2)
         grid.addWidget(qt.QLabel("Đường kính kênh vít D (bắt buộc khi bật)"), 8, 0)
         grid.addWidget(self.channel_d_spin, 8, 1)
-        self.emergence_check = qt.QCheckBox("Vát thoát cổ 45° Ti-base (BSR CAD!0x1802582e0)")
+        self.emergence_check = qt.QCheckBox("Vát thoát cổ 45° Ti-base (tự động)")
         self.emergence_check.setChecked(False)
         grid.addWidget(self.emergence_check, 9, 0, 1, 2)
         self.reach_combo = qt.QComboBox()
@@ -539,19 +553,149 @@ class ProstheticPanel:
         self.widget = box
         self.refresh()
 
+    def _configure_draft_label(self, label: Any) -> None:
+        if label is None:
+            return
+        qt_ns = getattr(qt, "Qt", None)
+        if qt_ns is not None and hasattr(label, "setAlignment") and callable(label.setAlignment):
+            align_left = getattr(qt_ns, "AlignLeft", None)
+            align_top = getattr(qt_ns, "AlignTop", None)
+            if align_left is not None and align_top is not None:
+                try:
+                    label.setAlignment(int(align_left) | int(align_top))
+                except (RuntimeError, TypeError, ValueError) as exc:
+                    _LOGGER.debug("ProstheticPanel: setAlignment skipped (%s)", type(exc).__name__)
+        if hasattr(label, "setWordWrap") and callable(label.setWordWrap):
+            label.setWordWrap(True)
+        if hasattr(label, "setContentsMargins") and callable(label.setContentsMargins):
+            label.setContentsMargins(2, 4, 2, 4)
+        if hasattr(label, "setStyleSheet") and callable(label.setStyleSheet):
+            label.setStyleSheet("padding: 4px 2px;")
+        if hasattr(label, "setMaximumHeight") and callable(label.setMaximumHeight):
+            label.setMaximumHeight(16777215)
+        sp_cls = getattr(qt, "QSizePolicy", None)
+        if sp_cls is not None and hasattr(label, "setSizePolicy") and callable(label.setSizePolicy):
+            h_pol = getattr(sp_cls, "Preferred", None)
+            v_pol = getattr(sp_cls, "MinimumExpanding", getattr(sp_cls, "Minimum", None))
+            if h_pol is not None and v_pol is not None:
+                label.setSizePolicy(h_pol, v_pol)
+
+    @staticmethod
+    def _measure_draft_label_height(label: Any, clean: str) -> int:
+        raw_w = getattr(label, "width", 0)
+        try:
+            w_val = raw_w() if callable(raw_w) else raw_w
+            w_int = int(w_val) if w_val is not None and not isinstance(w_val, bool) else 0
+        except (RuntimeError, TypeError, ValueError):
+            w_int = 0
+        # Inside the 374px rail -> QScrollArea -> draft_box -> pill border/padding (left 4px + 8px*2),
+        # real inner text wrap width is ~210-220px. Keep conservative width + vertical pad so wrapped
+        # lines NEVER collide with wall_row_widget below.
+        avail_w = min(215, max(165, w_int - 28)) if w_int > 20 else 205
+        fm_h = 0
+        fm_cls = getattr(qt, "QFontMetrics", None)
+        qt_ns = getattr(qt, "Qt", None)
+        wrap_flag = getattr(qt_ns, "TextWordWrap", None) if qt_ns is not None else None
+        raw_font = getattr(label, "font", None)
+        if callable(fm_cls) and wrap_flag is not None and raw_font is not None:
+            try:
+                font_obj = raw_font() if callable(raw_font) else raw_font
+                if font_obj is not None:
+                    rect = fm_cls(font_obj).boundingRect(
+                        0, 0, int(avail_w), 100000, int(wrap_flag), clean
+                    )
+                    raw_h = getattr(rect, "height", 0)
+                    h_val = raw_h() if callable(raw_h) else raw_h
+                    h_int = int(h_val) if h_val is not None and not isinstance(h_val, bool) else 0
+                    if h_int > 0:
+                        fm_h = h_int + 28
+            except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+                _LOGGER.debug("ProstheticPanel: QFontMetrics height fallback (%s)", type(exc).__name__)
+        hfw_h = 0
+        hfw_fn = getattr(label, "heightForWidth", None)
+        if callable(hfw_fn):
+            try:
+                raw_hfw = hfw_fn(int(avail_w))
+                hfw_int = int(raw_hfw) if raw_hfw is not None and not isinstance(raw_hfw, bool) else 0
+                if hfw_int > 0:
+                    hfw_h = hfw_int + 24
+            except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+                _LOGGER.debug("ProstheticPanel: heightForWidth fallback (%s)", type(exc).__name__)
+        fallback_h = sum(max(1, (len(p) + 27) // 28) for p in (clean.splitlines() or [""])) * 21 + 26
+        return max(30, fm_h, hfw_h, fallback_h)
+
+    def _set_draft_label_text(self, label: Any, text: str, *, style: Optional[str] = None) -> None:
+        if label is None:
+            return
+        clean = str(text or "")
+        if hasattr(label, "setText") and callable(label.setText):
+            label.setText(clean)
+        elif hasattr(label, "clear") and callable(label.clear) and not clean:
+            label.clear()
+        self._configure_draft_label(label)
+        if hasattr(label, "setStyleSheet") and callable(label.setStyleSheet):
+            if not clean.strip():
+                label.setStyleSheet("")
+            elif style is not None:
+                label.setStyleSheet(style)
+        if hasattr(label, "setMinimumHeight") and callable(label.setMinimumHeight):
+            if clean.strip():
+                label.setMinimumHeight(self._measure_draft_label_height(label, clean))
+            else:
+                label.setMinimumHeight(0)
+        if hasattr(label, "updateGeometry") and callable(label.updateGeometry):
+            label.updateGeometry()
+        draft_box = getattr(self, "draft_box", None)
+        if draft_box is not None and hasattr(draft_box, "updateGeometry") and callable(draft_box.updateGeometry):
+            draft_box.updateGeometry()
+        for owner in (draft_box, getattr(self, "widget", None)):
+            lay_fn = getattr(owner, "layout", None) if owner is not None else None
+            lay = lay_fn() if callable(lay_fn) else None
+            if lay is not None and callable(getattr(lay, "activate", None)):
+                try:
+                    lay.activate()
+                except (RuntimeError, TypeError, ValueError) as exc:
+                    _LOGGER.debug("ProstheticPanel: draft layout.activate skipped (%s)", type(exc).__name__)
+        seen: set[int] = set()
+        cur = draft_box if draft_box is not None else getattr(self, "widget", None)
+        for _ in range(24):
+            if cur is None or id(cur) in seen:
+                break
+            seen.add(id(cur))
+            if hasattr(cur, "updateGeometry") and callable(cur.updateGeometry):
+                try:
+                    cur.updateGeometry()
+                except (RuntimeError, TypeError, ValueError):
+                    break
+            parent_fn = getattr(cur, "parentWidget", None)
+            if not callable(parent_fn):
+                break
+            try:
+                cur = parent_fn()
+            except (RuntimeError, TypeError, ValueError):
+                break
+
     def _build_drafts(self, layout):
         import ctk
         from ..logic.demo_case import DEMO_CROWN_BUCCOLINGUAL_MM, DEMO_CROWN_MESIODISTAL_MM
 
         self.draft_box = ctk.ctkCollapsibleButton()
-        self.draft_box.text = "Hình thái mão, giải va chạm & Mẫu in 3D · NHÁP"
+        self.draft_box.text = "Hình thái mão, va chạm và Mẫu in 3D · NHÁP"
         self.draft_box.collapsed = True
         layout.addWidget(self.draft_box)
-        form = qt.QFormLayout(self.draft_box)
-        note = qt.QLabel("ESTIMATED · Mão, hai răng bên và đối khớp đều là mẫu minh họa. "
-                         "Khe âm mô phỏng xuyên lấn. Cần bác sĩ xác nhận.")
-        note.setWordWrap(True)
-        form.addRow(note)
+        draft_vbox = qt.QVBoxLayout(self.draft_box)
+        if hasattr(draft_vbox, "setContentsMargins") and callable(draft_vbox.setContentsMargins):
+            draft_vbox.setContentsMargins(6, 6, 6, 8)
+        if hasattr(draft_vbox, "setSpacing") and callable(draft_vbox.setSpacing):
+            draft_vbox.setSpacing(6)
+        note = qt.QLabel("")
+        self._set_draft_label_text(
+            note,
+            "ESTIMATED · Mão, hai răng bên và đối khớp đều là mẫu minh họa. "
+            "Khe âm mô phỏng xuyên lấn. Cần bác sĩ xác nhận.",
+        )
+        draft_vbox.addWidget(note)
+        form = qt.QFormLayout()
         self.shape_combo = qt.QComboBox()
         for label, key in (("Hình vuông", "square"), ("Hình bầu dục", "oval"), ("Tam giác", "triangle")):
             self.shape_combo.addItem(label, key)
@@ -566,28 +710,52 @@ class ProstheticPanel:
         form.addRow("Chiều cao", self.height_spin)
         form.addRow("Khe hai bên minh họa", self.proximal_spin)
         form.addRow("Khe đối khớp minh họa", self.gap_spin)
-        self.collision_btn = qt.QPushButton("Kiểm & giải va chạm mão đơn")
+        draft_vbox.addLayout(form)
+        self.collision_btn = qt.QPushButton("Kiểm && giải va chạm mão đơn")
+        if hasattr(self.collision_btn, "setMinimumHeight") and callable(self.collision_btn.setMinimumHeight):
+            self.collision_btn.setMinimumHeight(28)
         self.collision_btn.clicked.connect(lambda _c=False: self._run(self._start_collision))
-        form.addRow(self.collision_btn)
+        draft_vbox.addWidget(self.collision_btn)
         self.collision_label = qt.QLabel("")
-        self.collision_label.setWordWrap(True)
-        form.addRow(self.collision_label)
+        self._configure_draft_label(self.collision_label)
+        draft_vbox.addWidget(self.collision_label)
         self.ci_ratio_label = qt.QLabel("")
-        if hasattr(self.ci_ratio_label, "setWordWrap"):
-            self.ci_ratio_label.setWordWrap(True)
-        form.addRow(self.ci_ratio_label)
+        self._configure_draft_label(self.ci_ratio_label)
+        draft_vbox.addWidget(self.ci_ratio_label)
         self.shape_combo.connect("currentIndexChanged(int)", self._drop_crown)
         for spin in (self.md_spin, self.bl_spin, self.height_spin, self.gap_spin, self.proximal_spin, self.min_thk_spin):
             spin.connect("valueChanged(double)", self._drop_crown)
         self.wall_spin = self._spin(0., 10., 0.1, 0.)
         self.wall_spin.connect("valueChanged(double)", self._drop_print)
-        form.addRow("Thành mẫu in (bắt buộc)", self.wall_spin)
-        self.print_btn = qt.QPushButton("Làm rỗng mẫu in & QC")
+        if hasattr(draft_vbox, "addSpacing") and callable(draft_vbox.addSpacing):
+            draft_vbox.addSpacing(14)
+        if hasattr(qt, "QWidget") and callable(qt.QWidget):
+            self.wall_row_widget = qt.QWidget()
+            sp_cls = getattr(qt, "QSizePolicy", None)
+            if sp_cls is not None and hasattr(self.wall_row_widget, "setSizePolicy") and callable(self.wall_row_widget.setSizePolicy):
+                h_pol = getattr(sp_cls, "Preferred", None)
+                v_pol = getattr(sp_cls, "Fixed", None)
+                if h_pol is not None and v_pol is not None:
+                    self.wall_row_widget.setSizePolicy(h_pol, v_pol)
+            if hasattr(self.wall_row_widget, "setMinimumHeight") and callable(self.wall_row_widget.setMinimumHeight):
+                self.wall_row_widget.setMinimumHeight(38)
+            wall_form = qt.QFormLayout(self.wall_row_widget)
+            if hasattr(wall_form, "setContentsMargins") and callable(wall_form.setContentsMargins):
+                wall_form.setContentsMargins(0, 2, 0, 2)
+            wall_form.addRow("Thành mẫu in (bắt buộc)", self.wall_spin)
+            draft_vbox.addWidget(self.wall_row_widget)
+        else:
+            wall_form = qt.QFormLayout()
+            wall_form.addRow("Thành mẫu in (bắt buộc)", self.wall_spin)
+            draft_vbox.addLayout(wall_form)
+        self.print_btn = qt.QPushButton("Làm rỗng mẫu in && QC")
+        if hasattr(self.print_btn, "setMinimumHeight") and callable(self.print_btn.setMinimumHeight):
+            self.print_btn.setMinimumHeight(28)
         self.print_btn.clicked.connect(lambda _c=False: self._run(self._on_print))
-        form.addRow(self.print_btn)
+        draft_vbox.addWidget(self.print_btn)
         self.print_label = qt.QLabel("")
-        self.print_label.setWordWrap(True)
-        form.addRow(self.print_label)
+        self._configure_draft_label(self.print_label)
+        draft_vbox.addWidget(self.print_label)
         self._print_timer = qt.QTimer(self.draft_box)
         self._print_timer.setInterval(150)
         self._print_timer.timeout.connect(self._finish_print)
@@ -602,6 +770,83 @@ class ProstheticPanel:
             raise ProstheticStepError("Cần ghép IOS–CBCT ở Bước 4 trước khi tạo nháp")
         self._watch_ios()
         return mesh_from_model_node(model)
+
+    def _hide_ios_3d_for_print(self) -> None:
+        """Hide base registered IOS 3D surface and coplanar CBCT teeth 3D segment while keeping 2D MPR slices ON."""
+        if getattr(self, "_ios_3d_hidden_by_print", None) is None:
+            provider = getattr(self, "_ios_provider", None)
+            model = provider() if callable(provider) else None
+            if model is not None:
+                get_disp = getattr(model, "GetDisplayNode", None)
+                disp = get_disp() if callable(get_disp) else None
+                if disp is not None and callable(getattr(disp, "SetVisibility3D", None)):
+                    prev_vis = True
+                    get_vis = getattr(disp, "GetVisibility3D", None)
+                    if callable(get_vis):
+                        try:
+                            prev_vis = bool(get_vis())
+                        except Exception:  # noqa: BLE001
+                            prev_vis = True
+                    if prev_vis:
+                        disp.SetVisibility3D(False)
+                        self._ios_3d_hidden_by_print = (model, prev_vis)
+        if getattr(self, "_teeth_seg_3d_hidden_by_print", None) is None:
+            scene = getattr(getattr(self, "session", None), "demo_scene", None)
+            seg_node = getattr(scene, "segmentation_node", None) if scene is not None else None
+            get_disp = getattr(seg_node, "GetDisplayNode", None) if seg_node is not None else None
+            sdisp = get_disp() if callable(get_disp) else None
+            set_vis3d = getattr(sdisp, "SetSegmentVisibility3D", None) if sdisp is not None else None
+            if callable(set_vis3d):
+                get_seg = getattr(seg_node, "GetSegmentation", None)
+                seg = get_seg() if callable(get_seg) else None
+                get_vis3d = getattr(sdisp, "GetSegmentVisibility3D", None)
+                saved_segs: list[tuple[str, bool]] = []
+                for sid in ("ivn_lower_teeth", "ivn_upper_teeth"):
+                    if seg is not None and callable(getattr(seg, "GetSegment", None)) and seg.GetSegment(sid) is None:
+                        continue
+                    prev_s = True
+                    if callable(get_vis3d):
+                        try:
+                            prev_s = bool(get_vis3d(sid))
+                        except Exception:  # noqa: BLE001
+                            prev_s = True
+                    if prev_s:
+                        try:
+                            set_vis3d(sid, False)
+                            saved_segs.append((sid, prev_s))
+                        except Exception as exc:  # noqa: BLE001
+                            _LOGGER.debug("ProstheticPanel: hide teeth segment skipped (%s)", type(exc).__name__)
+                if saved_segs:
+                    self._teeth_seg_3d_hidden_by_print = (seg_node, tuple(saved_segs))
+
+    def _restore_ios_3d_for_print(self) -> None:
+        saved = getattr(self, "_ios_3d_hidden_by_print", None)
+        self._ios_3d_hidden_by_print = None
+        if saved is not None:
+            model, prev_vis = saved
+            if model is not None:
+                get_scene = getattr(model, "GetScene", None)
+                if not (callable(get_scene) and get_scene() is None):
+                    get_disp = getattr(model, "GetDisplayNode", None)
+                    disp = get_disp() if callable(get_disp) else None
+                    if disp is not None and callable(getattr(disp, "SetVisibility3D", None)):
+                        disp.SetVisibility3D(bool(prev_vis))
+        saved_segs = getattr(self, "_teeth_seg_3d_hidden_by_print", None)
+        self._teeth_seg_3d_hidden_by_print = None
+        if saved_segs is not None:
+            seg_node, items = saved_segs
+            if seg_node is not None:
+                get_scene = getattr(seg_node, "GetScene", None)
+                if not (callable(get_scene) and get_scene() is None):
+                    get_disp = getattr(seg_node, "GetDisplayNode", None)
+                    sdisp = get_disp() if callable(get_disp) else None
+                    set_vis3d = getattr(sdisp, "SetSegmentVisibility3D", None) if sdisp is not None else None
+                    if callable(set_vis3d):
+                        for sid, prev_s in items:
+                            try:
+                                set_vis3d(sid, bool(prev_s))
+                            except Exception as exc:  # noqa: BLE001
+                                _LOGGER.debug("ProstheticPanel: restore teeth segment skipped (%s)", type(exc).__name__)
 
     def _publish_draft(self, key, v, f, color):
         from ivn.frames import lps_to_ras_points
@@ -619,6 +864,8 @@ class ProstheticPanel:
             display = node.GetDisplayNode()
             if display is not None:
                 display.SetSaveWithScene(False)
+            if str(key).lower() in ("print", "printmodel"):
+                self._hide_ios_3d_for_print()
         except Exception:
             self._remove_draft(key)
             raise
@@ -658,7 +905,7 @@ class ProstheticPanel:
         if prev is not None:
             collision_label = getattr(self, "collision_label", None)
             if collision_label is not None and hasattr(collision_label, "setText"):
-                collision_label.setText(prev)
+                self._set_draft_label_text(collision_label, prev)
 
     def _invalidate_tibase_job(self) -> bool:
         was_busy = bool(getattr(self, "tibase_busy", False)) or getattr(self, "_tibase_future", None) is not None
@@ -859,13 +1106,16 @@ class ProstheticPanel:
         qc = result.qc_reports["collision"]
         collision_label = getattr(self, "collision_label", None)
         if collision_label is not None:
-            collision_label.setText(
+            self._set_draft_label_text(
+                collision_label,
                 f"ESTIMATED · {job['shape_text']} · {len(qc['modes'])} bước · "
                 f"dịch {qc['translation_mm']:.3f} mm · co M-D {100 * qc['shrink_fraction']:.2f}%. "
                 "Khe minh họa gần / xa / đối khớp "
                 f"{result.mesial_contact.min_signed_distance_mm:.3f} / "
                 f"{result.distal_contact.min_signed_distance_mm:.3f} / "
-                f"{result.occlusal_contact.min_signed_distance_mm:.3f} mm.")
+                f"{result.occlusal_contact.min_signed_distance_mm:.3f} mm.",
+                style=_DRAFT_PASS_STYLE,
+            )
         if ci_bundle is not None and ci_error is None:
             ci_txt = format_crown_implant_ratio_qc_status(ci_bundle)
             ci_status = ci_bundle["diagnostics"]["status"]
@@ -888,12 +1138,13 @@ class ProstheticPanel:
             except Exception:  # noqa: BLE001 - MRML metadata failure must not abort Step 6 draft or lose QC state
                 _LOGGER.debug("ProstheticPanel._publish_collision: SetAttribute skipped")
         if self.ci_ratio_label is not None:
-            self.ci_ratio_label.setText(_localize_prosthetic_qc_text_vi(ci_txt))
+            ci_style = _DRAFT_PASS_STYLE if ci_status == "PASS" else (_ERR_STYLE if ci_status == "FAIL" else _WARN_STYLE)
+            self._set_draft_label_text(self.ci_ratio_label, _localize_prosthetic_qc_text_vi(ci_txt), style=ci_style)
         if ci_status == "PASS":
             ci_src_vi = _localize_prosthetic_qc_text_vi(str(ci_src))
             self._show(
                 f"Mão minh họa · QC C-I PASS · nguồn {ci_src_vi} · ESTIMATED · không đánh giá khớp cắn thật, cần bác sĩ xác nhận.",
-                _WARN_STYLE,
+                _DRAFT_PASS_STYLE,
             )
         else:
             self._show(
@@ -1022,12 +1273,20 @@ class ProstheticPanel:
             f"nguồn {preset_source} · cần bác sĩ xác nhận={bool(model.requires_doctor_confirmation)}."
         )
         if self.print_label is not None:
-            self.print_label.setText(
-                f"ESTIMATED · Euler {t.euler_characteristic} · {t.n_components} mảnh · "
+            topo_txt = (
+                f"lưới kín hợp lệ (Euler {t.euler_characteristic})"
+                if t.euler_characteristic == 2
+                else f"Euler {t.euler_characteristic}"
+            )
+            print_style = _DRAFT_PASS_STYLE if qc_status == "PASS" else (_ERR_STYLE if qc_status == "FAIL" else _WARN_STYLE)
+            self._set_draft_label_text(
+                self.print_label,
+                f"ESTIMATED · {topo_txt} · {t.n_components} mảnh · "
                 f"{model.self_intersections} tự giao · {t.surface_area:.1f} mm² · {t.signed_volume:.1f} mm³. "
                 f"Thành yêu cầu {model.wall_mm:.2f} mm, nhỏ nhất lấy mẫu {model.min_wall_mm:.3f} mm. "
                 f"Lỗ thoát Ø{2*model.drain_radius_mm:.2f} mm. Đã bỏ {model.removed_scan_faces} mặt IOS, "
-                "chiếu mặt nhai và lấp vùng lẹm. Chỉ xem nháp." + qc_summary
+                "chiếu mặt nhai và lấp vùng lẹm. Chỉ xem nháp." + qc_summary,
+                style=print_style,
             )
         preset_src_vi = _localize_prosthetic_qc_text_vi(str(preset_source))
         qc_detail_vi = _localize_prosthetic_qc_text_vi(qc_detail)
@@ -1050,6 +1309,8 @@ class ProstheticPanel:
             scene.RemoveNode(node)
             if display is not None and display.GetScene() is not None:
                 scene.RemoveNode(display)
+        if str(key).lower() in ("print", "printmodel"):
+            self._restore_ios_3d_for_print()
 
     def _drop_crown(self, *_args):
         self._invalidate_collision_job()
@@ -1059,19 +1320,20 @@ class ProstheticPanel:
         self.last_ci_ratio_diagnostics = None
         self.ci_ratio_qc_error = None
         if self._print_timer is not None:
-            self.collision_label.clear()
+            self._set_draft_label_text(self.collision_label, "")
         if self.ci_ratio_label is not None:
-            self.ci_ratio_label.clear()
+            self._set_draft_label_text(self.ci_ratio_label, "")
 
     def _drop_print(self, *_args):
         if self._print_timer is not None:
             self._print_timer.stop()
             self.print_btn.enabled = True
-            self.print_label.clear()
+            self._set_draft_label_text(self.print_label, "")
         if self._print_future is not None:
             self._print_future.cancel()
             self._print_future = None
         self._remove_draft("PrintModel")
+        self._restore_ios_3d_for_print()
         self.last_print = None
 
     def _drop_custom_abutment_qc(self, *_args) -> None:
@@ -1081,6 +1343,8 @@ class ProstheticPanel:
         self.custom_abutment_qc_error = None
         if self.custom_abutment_qc_label is not None:
             self.custom_abutment_qc_label.clear()
+            if hasattr(self.custom_abutment_qc_label, "setStyleSheet"):
+                self.custom_abutment_qc_label.setStyleSheet("")
 
     def _registered_ios_gingival_mesh(self) -> Optional[tuple]:
         from ..logic.guide_export_step import mesh_from_model_node
@@ -1574,6 +1838,9 @@ class ProstheticPanel:
                 _LOGGER.debug("ProstheticPanel._publish_tibase: SetAttribute skipped")
         if self.custom_abutment_qc_label is not None:
             self.custom_abutment_qc_label.setText(_localize_prosthetic_qc_text_vi(abt_txt))
+            if hasattr(self.custom_abutment_qc_label, "setStyleSheet"):
+                abt_style = _DRAFT_PASS_STYLE if abt_status == "PASS" else (_ERR_STYLE if abt_status == "FAIL" else _WARN_STYLE)
+                self.custom_abutment_qc_label.setStyleSheet(abt_style)
         qc_note = f" QC trụ Ti-base: {abt_status}."
         if res.warnings:
             self._show("Đã tạo mão trên Ti-base (nháp). CÓ CẢNH BÁO — xem bên dưới." + qc_note, _WARN_STYLE)
@@ -1723,6 +1990,7 @@ class ProstheticPanel:
         self._invalidate_collision_job()
         self._drop_crown()
         self._drop_print()
+        self._restore_ios_3d_for_print()
         self._drop_custom_abutment_qc()
         self._drop_margin_preview(remove_owned_control=True)
         if self._fast_worker is not None:

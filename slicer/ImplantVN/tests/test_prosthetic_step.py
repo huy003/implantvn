@@ -242,7 +242,7 @@ def test_panel_buttons_run_chain_and_do_not_approve(monkeypatch):
     pan._run(pan._on_tibase)
     assert "Đã tạo mão trên Ti-base" in pan.status_label.text, pan.status_label.text
     assert published == ["ImplantVN_Margin_DRAFT", "ImplantVN_CrownBottom_DRAFT", "ImplantVN_CrownOnTiBase_DRAFT"]
-    for tag in ("ESTIMATED", "RESEARCH ONLY", "bsr_observed", "bác sĩ"):
+    for tag in ("ESTIMATED", "RESEARCH ONLY", "ngưỡng tham khảo kỹ thuật", "bác sĩ"):
         assert tag in pan.report_text.text
     assert pan.presenter.state.review_status == "draft"
     if before is not None:

@@ -725,8 +725,8 @@ def _detect_phi_or_f06_violation(text: str, *, allow_prose_slash: bool = False) 
             reject_quantitative_density({text: ""}, _path="qc_label")
         except BoneQualityError:
             return "f06_quantitative_density"
-    except ImportError:
-        pass
+    except ImportError as exc:
+        _LOGGER.debug("case_qc_dashboard: ivn.bone_quality import skipped (%s)", type(exc).__name__)
 
     # 4. Forbidden NaN / Inf / L7 clinical-clearance tokens
     if _FORBIDDEN_SPECIAL_TOKEN_RE.search(ascii_low):
@@ -2373,8 +2373,9 @@ class StudioCaseQcDashboard:
         on_navigate_step: Optional[Callable[[int], None]] = None,
         on_refresh_requested: Optional[Callable[[], None]] = None,
         qt_module: Any = None,
-        max_height: int = 180,
+        max_height: Optional[int] = 180,
         compact: bool = False,
+        use_inner_scroll: Optional[bool] = None,
     ) -> None:
         q = _require_qt(qt_module)
         self._qt = q
@@ -2383,34 +2384,65 @@ class StudioCaseQcDashboard:
         self._on_refresh_requested = on_refresh_requested
         self._disposed = False
         self._compact = bool(compact)
-        self._max_height = int(max_height)
+        self._max_height = None if max_height is None else int(max_height)
+        self._use_inner_scroll = (
+            (self._max_height is not None) if use_inner_scroll is None else bool(use_inner_scroll)
+        )
         self._last_state: Optional[CaseQcDashboardState] = None
 
         self.widget = q.QFrame()
         self.widget.setObjectName("DibixCaseQcDashboard")
-        if hasattr(self.widget, "setMaximumHeight") and callable(self.widget.setMaximumHeight):
+        if (
+            self._max_height is not None
+            and hasattr(self.widget, "setMaximumHeight")
+            and callable(self.widget.setMaximumHeight)
+        ):
             self.widget.setMaximumHeight(self._max_height)
         if (
-            not self._compact
+            self._max_height is not None
+            and not self._compact
             and self._max_height >= 260
             and hasattr(self.widget, "setMinimumHeight")
             and callable(self.widget.setMinimumHeight)
         ):
             self.widget.setMinimumHeight(min(self._max_height, 260))
+        elif self._max_height is None:
+            sp_cls = getattr(q, "QSizePolicy", None)
+            pref = getattr(sp_cls, "Preferred", None) if sp_cls is not None else None
+            min_p = getattr(sp_cls, "Minimum", pref) if sp_cls is not None else None
+            if pref is not None and min_p is not None and hasattr(self.widget, "setSizePolicy") and callable(self.widget.setSizePolicy):
+                self.widget.setSizePolicy(pref, min_p)
         root_layout = q.QVBoxLayout(self.widget)
         root_layout.setContentsMargins(10, 4 if not self._compact else 6, 10, 4 if not self._compact else 6)
-        root_layout.setSpacing(2 if not self._compact else 3)
+        root_layout.setSpacing(2 if not self._compact else 4)
+
+        sp_cls = getattr(q, "QSizePolicy", None)
+        pref_pol = getattr(sp_cls, "Preferred", None) if sp_cls is not None else None
+        max_pol = getattr(sp_cls, "Maximum", None) if sp_cls is not None else None
+        min_pol = getattr(sp_cls, "Minimum", pref_pol) if sp_cls is not None else None
+        min_exp_pol = getattr(sp_cls, "MinimumExpanding", min_pol) if sp_cls is not None else None
+
+        def _set_policy(w: Any, h_pol: Any, v_pol: Any) -> None:
+            if (
+                h_pol is not None
+                and v_pol is not None
+                and hasattr(w, "setSizePolicy")
+                and callable(w.setSizePolicy)
+            ):
+                w.setSizePolicy(h_pol, v_pol)
 
         header_row = q.QVBoxLayout() if self._compact else q.QHBoxLayout()
-        header_row.setSpacing(4 if self._compact else 8)
+        header_row.setSpacing(3 if self._compact else 8)
         self.title_label = q.QLabel(f"{brand.studio_name} — Bảng kiểm tra QC 7 phân hệ")
         self.title_label.setObjectName("dibixQcDashboardTitle")
         self.title_label.setWordWrap(True)
+        _set_policy(self.title_label, pref_pol, max_pol)
         header_row.addWidget(self.title_label)
 
         self.overall_badge = q.QLabel("QC: CHƯA ĐỦ DỮ LIỆU (0/7) · ESTIMATED")
         self.overall_badge.setObjectName("dibixQcOverallBadge")
         self.overall_badge.setWordWrap(True)
+        _set_policy(self.overall_badge, pref_pol, max_pol)
         header_row.addWidget(self.overall_badge)
 
         if not self._compact:
@@ -2427,11 +2459,13 @@ class StudioCaseQcDashboard:
         self.meta_label = q.QLabel("Chưa mở ca · Chưa xác định")
         self.meta_label.setObjectName("dibixQcMetaLabel")
         self.meta_label.setWordWrap(True)
+        _set_policy(self.meta_label, pref_pol, max_pol)
         root_layout.addWidget(self.meta_label)
 
         self.cards_scroll: Any = None
+        cards_container: Any = None
         cards_layout = root_layout
-        if hasattr(q, "QScrollArea") and hasattr(q, "QWidget"):
+        if self._use_inner_scroll and hasattr(q, "QScrollArea") and hasattr(q, "QWidget"):
             scroll = q.QScrollArea()
             if hasattr(scroll, "setObjectName") and callable(scroll.setObjectName):
                 scroll.setObjectName("dibixQcCardsScroll")
@@ -2452,7 +2486,10 @@ class StudioCaseQcDashboard:
                 if h_policy is not None and hasattr(scroll, "setHorizontalScrollBarPolicy"):
                     scroll.setHorizontalScrollBarPolicy(h_policy)
             if hasattr(scroll, "setMinimumHeight") and callable(scroll.setMinimumHeight):
-                if (self._compact and self._max_height >= 300) or (not self._compact and self._max_height >= 260):
+                if (
+                    self._max_height is not None
+                    and ((self._compact and self._max_height >= 300) or (not self._compact and self._max_height >= 260))
+                ):
                     scroll.setMinimumHeight(180)
                 else:
                     scroll.setMinimumHeight(0)
@@ -2468,26 +2505,59 @@ class StudioCaseQcDashboard:
                 cards_container.setObjectName("dibixQcCardsContainer")
             if hasattr(cards_container, "setAutoFillBackground") and callable(cards_container.setAutoFillBackground):
                 cards_container.setAutoFillBackground(False)
+            _set_policy(cards_container, pref_pol, min_exp_pol)
             cards_layout = q.QVBoxLayout(cards_container)
             cards_layout.setContentsMargins(0, 0, 0, 0)
-            cards_layout.setSpacing(2 if not self._compact else 3)
+            cards_layout.setSpacing(4 if not self._compact else 6)
             if hasattr(scroll, "setWidget") and callable(scroll.setWidget):
                 scroll.setWidget(cards_container)
             root_layout.addWidget(scroll, 1)
             self.cards_scroll = scroll
+        elif hasattr(q, "QWidget"):
+            cards_container = q.QWidget()
+            if hasattr(cards_container, "setObjectName") and callable(cards_container.setObjectName):
+                cards_container.setObjectName("dibixQcCardsContainer")
+            if hasattr(cards_container, "setAutoFillBackground") and callable(cards_container.setAutoFillBackground):
+                cards_container.setAutoFillBackground(False)
+            _set_policy(cards_container, pref_pol, min_exp_pol)
+            cards_layout = q.QVBoxLayout(cards_container)
+            cards_layout.setContentsMargins(0, 0, 0, 0)
+            cards_layout.setSpacing(4 if not self._compact else 6)
+            root_layout.addWidget(cards_container)
 
+        self.cards_container = cards_container
+        self._root_layout = root_layout
         self.card_rows: Dict[str, Dict[str, Any]] = {}
         for domain_key in QC_DOMAIN_KEYS:
             step_id = QC_DOMAIN_STEP_MAP[domain_key]
             row_frame = q.QFrame()
             row_frame.setObjectName(f"dibixQcRow_{domain_key}")
+            _set_policy(row_frame, pref_pol, min_exp_pol)
             domain_label = q.QLabel(QC_DOMAIN_TITLES_VI[domain_key])
             domain_label.setObjectName(f"dibixQcDomain_{domain_key}")
             domain_label.setWordWrap(True)
+            _set_policy(domain_label, pref_pol, min_exp_pol)
+            if hasattr(domain_label, "setContentsMargins") and callable(domain_label.setContentsMargins):
+                domain_label.setContentsMargins(2, 4, 2, 4)
+            if hasattr(domain_label, "setMinimumHeight") and callable(domain_label.setMinimumHeight):
+                domain_label.setMinimumHeight(28)
+            if hasattr(domain_label, "setMaximumHeight") and callable(domain_label.setMaximumHeight):
+                domain_label.setMaximumHeight(16777215)
+            if hasattr(domain_label, "setStyleSheet") and callable(domain_label.setStyleSheet):
+                domain_label.setStyleSheet("padding: 4px 2px;")
 
             status_label = q.QLabel("CHƯA ĐỦ DỮ LIỆU")
             status_label.setObjectName(f"dibixQcStatus_{domain_key}")
             status_label.setWordWrap(True)
+            _set_policy(status_label, pref_pol, min_exp_pol)
+            if hasattr(status_label, "setContentsMargins") and callable(status_label.setContentsMargins):
+                status_label.setContentsMargins(2, 4, 2, 4)
+            if hasattr(status_label, "setMinimumHeight") and callable(status_label.setMinimumHeight):
+                status_label.setMinimumHeight(28)
+            if hasattr(status_label, "setMaximumHeight") and callable(status_label.setMaximumHeight):
+                status_label.setMaximumHeight(16777215)
+            if hasattr(status_label, "setStyleSheet") and callable(status_label.setStyleSheet):
+                status_label.setStyleSheet("padding: 4px 2px;")
 
             nav_btn = q.QPushButton(f"Bước {step_id}")
             nav_btn.setObjectName("dibixActionBtn")
@@ -2497,8 +2567,8 @@ class StudioCaseQcDashboard:
 
             if self._compact:
                 row_layout = q.QVBoxLayout(row_frame)
-                row_layout.setContentsMargins(6, 3, 6, 3)
-                row_layout.setSpacing(2)
+                row_layout.setContentsMargins(10, 8, 10, 8)
+                row_layout.setSpacing(6)
                 top_row = q.QHBoxLayout()
                 top_row.setSpacing(6)
                 top_row.addWidget(domain_label)
@@ -2508,7 +2578,7 @@ class StudioCaseQcDashboard:
                 row_layout.addWidget(status_label)
             else:
                 row_layout = q.QHBoxLayout(row_frame)
-                row_layout.setContentsMargins(8, 1, 8, 1)
+                row_layout.setContentsMargins(10, 6, 10, 6)
                 row_layout.setSpacing(6)
                 row_layout.addWidget(domain_label)
                 row_layout.addWidget(status_label)
@@ -2526,6 +2596,7 @@ class StudioCaseQcDashboard:
         self.disclaimer_label = q.QLabel(DASHBOARD_DISCLAIMER_VI)
         self.disclaimer_label.setObjectName("dibixQcDisclaimer")
         self.disclaimer_label.setWordWrap(True)
+        _set_policy(self.disclaimer_label, pref_pol, max_pol)
         root_layout.addWidget(self.disclaimer_label)
 
         self.apply_state(build_case_qc_dashboard_state(None))
@@ -2549,6 +2620,40 @@ class StudioCaseQcDashboard:
             self._on_navigate_step(step_id)
         return step_id
 
+    def _compute_card_label_min_height(self, label: Any, text: str, *, avail_w: int) -> int:
+        clean = str(text or "")
+        if not clean.strip():
+            return 0
+        raw_w = getattr(label, "width", 0)
+        try:
+            w_val = raw_w() if callable(raw_w) else raw_w
+            w_int = int(w_val) if w_val is not None and not isinstance(w_val, bool) else 0
+        except (RuntimeError, TypeError, ValueError):
+            w_int = 0
+        eff_w = max(160, min(avail_w, w_int - 12)) if w_int > 20 else avail_w
+        fm_cls = getattr(self._qt, "QFontMetrics", None)
+        qt_ns = getattr(self._qt, "Qt", None)
+        wrap_flag = getattr(qt_ns, "TextWordWrap", None) if qt_ns is not None else None
+        raw_font = getattr(label, "font", None)
+        if callable(fm_cls) and wrap_flag is not None and raw_font is not None:
+            try:
+                font_obj = raw_font() if callable(raw_font) else raw_font
+                if font_obj is not None:
+                    rect = fm_cls(font_obj).boundingRect(
+                        0, 0, int(eff_w), 100000, int(wrap_flag), clean
+                    )
+                    raw_h = getattr(rect, "height", 0)
+                    h_val = raw_h() if callable(raw_h) else raw_h
+                    h_int = int(h_val) if h_val is not None and not isinstance(h_val, bool) else 0
+                    if h_int > 0:
+                        return max(28, h_int + 14)
+            except (AttributeError, RuntimeError, TypeError, ValueError):
+                pass
+        est_lines = 0
+        for para in clean.splitlines() or [""]:
+            est_lines += max(1, (len(para) + 21) // 22)
+        return max(28, est_lines * 22 + 16)
+
     def apply_state(self, state: CaseQcDashboardState) -> None:
         """Apply a validated ``CaseQcDashboardState`` to all 7 Qt domain cards."""
         if self._disposed:
@@ -2561,12 +2666,62 @@ class StudioCaseQcDashboard:
             f"QC: {_STATUS_BADGE_VI[state.overall_status]} ({passed}/{total}) · {state.evidence_tier}"
         )
         self.meta_label.setText(_format_meta_label_vi(state))
+        sp_cls = getattr(self._qt, "QSizePolicy", None)
+        pref_pol = getattr(sp_cls, "Preferred", None) if sp_cls is not None else None
+        min_exp_pol = getattr(sp_cls, "MinimumExpanding", getattr(sp_cls, "Minimum", pref_pol)) if sp_cls is not None else None
+        dom_avail = 240 if self._compact else 320
+        status_avail = 220 if self._compact else 360
         for card in state.cards:
             widgets = self.card_rows[card.domain_key]
-            widgets["domain_label"].setText(card.title_vi)
-            widgets["status_label"].setText(f"[{_STATUS_BADGE_VI[card.status]}] {card.reason_summary_vi}")
-            widgets["status_label"].setToolTip(card.reason_summary_vi)
+            dom_lbl = widgets["domain_label"]
+            st_lbl = widgets["status_label"]
+            status_text = f"[{_STATUS_BADGE_VI[card.status]}] {card.reason_summary_vi}"
+            dom_lbl.setText(card.title_vi)
+            st_lbl.setText(status_text)
+            st_lbl.setToolTip(card.reason_summary_vi)
             widgets["nav_btn"].setText(f"Bước {card.target_step_id}")
+            for lbl, txt, aw in (
+                (dom_lbl, card.title_vi, dom_avail),
+                (st_lbl, status_text, status_avail),
+            ):
+                if hasattr(lbl, "setMaximumHeight") and callable(lbl.setMaximumHeight):
+                    lbl.setMaximumHeight(16777215)
+                if hasattr(lbl, "setMinimumHeight") and callable(lbl.setMinimumHeight):
+                    lbl.setMinimumHeight(self._compute_card_label_min_height(lbl, txt, avail_w=aw))
+                if pref_pol is not None and min_exp_pol is not None and hasattr(lbl, "setSizePolicy") and callable(lbl.setSizePolicy):
+                    lbl.setSizePolicy(pref_pol, min_exp_pol)
+            detail_lbl = widgets.get("detail_label")
+            if detail_lbl is not None:
+                raw_dt = getattr(detail_lbl, "text", "")
+                dt_txt = raw_dt() if callable(raw_dt) else str(raw_dt or "")
+                if hasattr(detail_lbl, "setMaximumHeight") and callable(detail_lbl.setMaximumHeight):
+                    detail_lbl.setMaximumHeight(16777215)
+                if hasattr(detail_lbl, "setMinimumHeight") and callable(detail_lbl.setMinimumHeight):
+                    detail_lbl.setMinimumHeight(
+                        self._compute_card_label_min_height(detail_lbl, dt_txt, avail_w=dom_avail)
+                    )
+                if pref_pol is not None and min_exp_pol is not None and hasattr(detail_lbl, "setSizePolicy") and callable(detail_lbl.setSizePolicy):
+                    detail_lbl.setSizePolicy(pref_pol, min_exp_pol)
+            frame = widgets.get("frame")
+            if frame is not None and pref_pol is not None and min_exp_pol is not None and hasattr(frame, "setSizePolicy") and callable(frame.setSizePolicy):
+                frame.setSizePolicy(pref_pol, min_exp_pol)
+            for key in ("domain_label", "status_label", "detail_label", "frame"):
+                w = widgets.get(key)
+                if w is not None and callable(getattr(w, "updateGeometry", None)):
+                    w.updateGeometry()
+            frame_lay_fn = getattr(frame, "layout", None) if frame is not None else None
+            frame_lay = frame_lay_fn() if callable(frame_lay_fn) else None
+            if frame_lay is not None and callable(getattr(frame_lay, "activate", None)):
+                frame_lay.activate()
+        scroll = getattr(self, "cards_scroll", None)
+        if scroll is not None and hasattr(scroll, "setWidgetResizable") and callable(scroll.setWidgetResizable):
+            scroll.setWidgetResizable(True)
+        for obj in (getattr(self, "cards_container", None), scroll, getattr(self, "widget", None)):
+            if obj is not None and callable(getattr(obj, "updateGeometry", None)):
+                obj.updateGeometry()
+        root_lay = getattr(self, "_root_layout", None)
+        if root_lay is not None and callable(getattr(root_lay, "activate", None)):
+            root_lay.activate()
 
     def sync_from_session(self, session: Any, **kwargs: Any) -> CaseQcDashboardState:
         """Recompute dashboard state from *session* and apply it to the widget."""

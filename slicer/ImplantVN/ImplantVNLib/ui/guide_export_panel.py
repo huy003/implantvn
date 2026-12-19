@@ -3,10 +3,12 @@ from __future__ import annotations
 
 from copy import deepcopy
 import json
+import logging
 import math
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
+import shutil
 from tempfile import TemporaryDirectory
 from time import perf_counter
 from types import SimpleNamespace
@@ -154,6 +156,50 @@ def _sanitize_status(text: str) -> str:
     return _sanitize_ui_status_text(text)
 
 
+_GUIDE_DRAFT_PASS_STYLE = "background-color: #115e59; color: #f0fdfa; border-left: 4px solid #2dd4bf; padding: 6px 8px; border-radius: 3px; font-weight: 600;"
+_GUIDE_FAIL_STYLE = "background-color: #7f1d1d; color: #fef2f2; border-left: 4px solid #f87171; padding: 6px 8px; border-radius: 3px; font-weight: 600;"
+_GUIDE_UNKNOWN_STYLE = "background-color: #78350f; color: #fffbeb; border-left: 4px solid #f59e0b; padding: 6px 8px; border-radius: 3px; font-weight: 600;"
+_STEP6_DRAFT_NODE_NAMES = (
+    "ImplantVN_crown_DRAFT",
+    "ImplantVN_print_DRAFT",
+    "ImplantVN_CrownContact_DRAFT",
+    "ImplantVN_CrownOnTiBase_DRAFT",
+    "ImplantVN_PrintModel_DRAFT",
+    "ImplantVN_CrownBottom_DRAFT",
+)
+
+
+def _guide_qc_pill_style(status_or_text: str) -> str:
+    s = str(status_or_text or "").upper()
+    if not s.strip():
+        return ""
+    if "FAIL" in s or "BLOCKED" in s or "KHÔNG ĐẠT" in s or "COLLISION" in s or "CONTACT" in s:
+        return _GUIDE_FAIL_STYLE
+    if "UNKNOWN" in s or "QC_UNAVAILABLE" in s or "WARNING" in s or "CHƯA" in s or "ĐANG " in s:
+        return _GUIDE_UNKNOWN_STYLE
+    if "PASS" in s or "ĐẠT" in s or "AN TOÀN" in s or "CLEAR" in s:
+        return _GUIDE_DRAFT_PASS_STYLE
+    return _GUIDE_UNKNOWN_STYLE
+
+
+def _set_guide_qc_label(label: Any, text: str, *, explicit_status: Optional[str] = None) -> None:
+    if label is None:
+        return
+    clean = str(text or "")
+    if hasattr(label, "setText") and callable(label.setText):
+        label.setText(clean)
+    if hasattr(label, "setStyleSheet") and callable(label.setStyleSheet):
+        if not clean.strip() or clean in (
+            SLEEVE_QC_SYNC_STATIC_NOTE,
+            PRINT_SUPPORT_QC_SYNC_STATIC_NOTE,
+            EXPORT_PACKAGE_QC_SYNC_STATIC_NOTE,
+            IRRIGATION_STACKUP_QC_SYNC_STATIC_NOTE,
+        ):
+            label.setStyleSheet("")
+        else:
+            label.setStyleSheet(_guide_qc_pill_style(explicit_status if explicit_status is not None else clean))
+
+
 def _humanize_guide_ui_text(text: str) -> str:
     """Replace internal engineering/preset identifiers with clean Vietnamese UI wording."""
     return (
@@ -167,8 +213,23 @@ def _humanize_guide_ui_text(text: str) -> str:
         .replace("sleeve_clearance_mm", "khe hở ống dẫn")
         .replace(" (single_unsplinted)", "")
         .replace("single_unsplinted", "một trụ đơn lẻ không nẹp")
-        .replace("ivn_estimated_no_bsr_formula", "ước tính nội bộ (chưa có công thức BSR)")
-        .replace("bsr_observed", "tham số quan sát từ BSR")
+        .replace("ivn_estimated_no_bsr_formula", "ngưỡng ước tính nội bộ")
+        .replace("bsr_observed", "ngưỡng tham khảo kỹ thuật")
+        .replace("tự động BSR", "tự động theo chuẩn")
+        .replace("cữ tham khảo BSR", "cữ tham khảo kỹ thuật")
+        .replace("(CLEAR)", "(An toàn)")
+        .replace("UNVERIFIED", "Chưa kiểm chứng")
+    )
+
+
+def _candidate_arch_site_params() -> Tuple[Any, ...]:
+    """Multi-tooth occlusal seating span candidates in descending clinical extent (never mutates defaults)."""
+    base = default_arch_site_params()
+    return (
+        replace(base, arch_margin_mm=16.0, band_half_width_mm=8.5),
+        replace(base, arch_margin_mm=14.0, band_half_width_mm=7.0),
+        replace(base, arch_margin_mm=13.0, band_half_width_mm=8.0),
+        base,
     )
 
 
@@ -236,6 +297,8 @@ class GuideExportPanel:
     _package_job = None
     _package_plan: Any = None
     _suggestion_job = None
+    preview_node: Any = None
+    last_preview: Any = None
     undercut_heatmap_node: Any = None
     last_sleeve_check: Any = None
     last_sleeve_fit_qc: Any = None
@@ -382,7 +445,7 @@ class GuideExportPanel:
         draw.clicked.connect(self._draw_rim)
         form.addRow(draw)
         self.implant_axis = picker("Trục implant thủ công (platform đến chóp)", "vtkMRMLMarkupsLineNode")
-        self.window = picker("Cửa sổ (đường qua tâm, kích thước preset BSR)", "vtkMRMLMarkupsLineNode")
+        self.window = picker("Cửa sổ (đường qua tâm, kích thước tham khảo)", "vtkMRMLMarkupsLineNode")
 
         site_defaults = default_arch_site_params()
         preset_defaults = load_guide_preset()
@@ -414,7 +477,7 @@ class GuideExportPanel:
             ("offset", "Offset từ platform đến đáy sleeve (mm)"),
             ("shoulder", "Khoảng cách từ đáy sleeve đến vai hốc (mm)"),
             ("undercut", "Tỷ lệ undercut tối đa (0–1)"),
-            ("eps", "Epsilon tia (mm, quan sát BSR)"),
+            ("eps", "Epsilon tia (mm, tham khảo kỹ thuật)"),
             ("spacing", "Bước lưới CAD (mm)"),
         ):
             field = qt.QLineEdit()
@@ -437,20 +500,33 @@ class GuideExportPanel:
         if callable(getattr(directions, "setRowWrapPolicy", None)) and hasattr(qt, "QFormLayout") and hasattr(qt.QFormLayout, "WrapAllRows"):
             directions.setRowWrapPolicy(qt.QFormLayout.WrapAllRows)
         self.insertion_mode = qt.QComboBox()
-        self.insertion_mode.addItems(["Tự động theo trục implant", "Theo đường tham chiếu", "Tùy chỉnh vector LPS"])
+        self.insertion_mode.addItems(["Tự động theo trục implant", "Theo đường tham chiếu", "Tùy chỉnh hướng 3D"])
         _enforce_input_row_height(self.insertion_mode, qt, min_px=26)
         directions.addRow("Hướng từ miệng vào mô", self.insertion_mode)
         self.direction = picker("Đường tham chiếu", "vtkMRMLMarkupsLineNode", directions)
         self.direction_spins = (qt.QDoubleSpinBox(), qt.QDoubleSpinBox(), qt.QDoubleSpinBox())
-        for name, spin in zip(("dx", "dy", "dz"), self.direction_spins):
-            spin.setPrefix(name + " ")
-            spin.setDecimals(6)
+        self.direction_vector_row = qt.QWidget() if hasattr(qt, "QWidget") and callable(qt.QWidget) else None
+        if self.direction_vector_row is not None:
+            vec_form = qt.QFormLayout(self.direction_vector_row)
+            if callable(getattr(vec_form, "setContentsMargins", None)):
+                vec_form.setContentsMargins(0, 0, 0, 0)
+            if callable(getattr(vec_form, "setSpacing", None)):
+                vec_form.setSpacing(4)
+            target_form = vec_form
+        else:
+            target_form = directions
+        for axis_label, spin in zip(("X", "Y", "Z"), self.direction_spins):
+            spin.setDecimals(3)
             spin.setRange(-_COMPONENT_BOUND, _COMPONENT_BOUND)
-            spin.setToolTip("Nhập thành phần từ −1000 đến 1000, không gồm hai đầu. Có thể thu nhỏ cả vector.")
+            spin.setToolTip("Nhập thành phần hướng từ −1000 đến 1000 (không gồm hai đầu). Có thể thu nhỏ cả vector.")
             spin.setSingleStep(.01)
             _enforce_input_row_height(spin, qt, min_px=26, expand_horiz=True)
             spin.connect("valueChanged(double)", self._input_changed)
-            directions.addRow(spin)
+            target_form.addRow(axis_label, spin)
+        if self.direction_vector_row is not None:
+            directions.addRow(self.direction_vector_row)
+            if callable(getattr(self.direction_vector_row, "setVisible", None)):
+                self.direction_vector_row.setVisible(False)
         self.insertion_button = qt.QPushButton("Kiểm hướng lắp && vùng lẹm")
         if callable(getattr(self.insertion_button, "setMinimumHeight", None)):
             self.insertion_button.setMinimumHeight(26)
@@ -602,10 +678,70 @@ class GuideExportPanel:
         if getattr(self, "on_change", None):
             self.on_change()
 
+    def _drill_box_layout(self) -> Any:
+        box = getattr(self, "drill_box", None)
+        lay_fn = getattr(box, "layout", None) if box is not None else None
+        return lay_fn() if callable(lay_fn) else None
+
+    @staticmethod
+    def _detach_drill_widget(w: Any, layout: Any = None) -> None:
+        if w is None:
+            return
+        if layout is not None and callable(getattr(layout, "removeWidget", None)):
+            layout.removeWidget(w)
+        if callable(getattr(w, "hide", None)):
+            w.hide()
+        if callable(getattr(w, "setVisible", None)):
+            w.setVisible(False)
+        if callable(getattr(w, "setParent", None)):
+            w.setParent(None)
+
+    @staticmethod
+    def _is_drill_panel_widget(w: Any) -> bool:
+        if w is None:
+            return False
+        raw = getattr(w, "objectName", "")
+        name = raw() if callable(raw) else raw
+        return str(name or "") == "DrillProtocolPanelWidget"
+
+    def _sweep_orphan_drill_widgets(self, keep: Any = None) -> None:
+        layout = self._drill_box_layout()
+        if layout is None:
+            return
+        count_fn = getattr(layout, "count", None)
+        item_at_fn = getattr(layout, "itemAt", None)
+        if not (callable(count_fn) and callable(item_at_fn)):
+            return
+        raw_count = count_fn()
+        if isinstance(raw_count, bool) or not isinstance(raw_count, int):
+            return
+        strays = []
+        for idx in range(raw_count - 1, -1, -1):
+            item = item_at_fn(idx)
+            w_fn = getattr(item, "widget", None) if item is not None else None
+            w = w_fn() if callable(w_fn) else None
+            if w is None or w is keep:
+                continue
+            if self._is_drill_panel_widget(w):
+                strays.append(w)
+        for w in strays:
+            self._detach_drill_widget(w, layout)
+            if callable(getattr(w, "deleteLater", None)):
+                w.deleteLater()
+        if strays and callable(getattr(layout, "activate", None)):
+            layout.activate()
+
     def _dispose_drill(self, *_args):
+        layout = self._drill_box_layout()
         panel, self.drill_panel = self.drill_panel, None
         if panel is not None:
+            w = getattr(panel, "widget", None)
+            if w is not None:
+                self._detach_drill_widget(w, layout)
             panel.dispose()
+        self._sweep_orphan_drill_widgets(keep=None)
+        if layout is not None and callable(getattr(layout, "activate", None)):
+            layout.activate()
 
     def _clinician_allowed(self) -> bool:
         gate = getattr(self.session, "gate", None)
@@ -692,13 +828,42 @@ class GuideExportPanel:
             )
         )
 
+    def _cached_teeth_and_jaw(self, bundle: Any, plan: Any) -> tuple:
+        """Cache extracted CBCT teeth surface cloud per immutable mask identity to eliminate ~0.9s UI stalls."""
+        jaw = {"mandible": "lower", "maxilla": "upper"}.get(getattr(bundle, "pathway", None))
+        if jaw is not None and getattr(plan, "catalog_ref", None) is None:
+            masks = getattr(bundle, "masks", None) or {}
+            mask = masks.get(f"{jaw}_teeth")
+            aff = getattr(bundle, "volume_affine_lps", None)
+            seg_meta = getattr(bundle, "seg_meta", None) or {}
+            mask_sha = seg_meta.get("mask_sha256")
+            if mask is not None and aff is not None and mask_sha:
+                try:
+                    aff_bytes = np.asarray(aff, dtype=np.float64).tobytes()
+                    m_arr = getattr(mask, "data", mask)
+                    cache_key = (id(bundle), jaw, str(mask_sha), id(mask), tuple(np.asarray(m_arr).shape), aff_bytes)
+                    cached = getattr(self, "_teeth_jaw_cache", None)
+                    if cached is not None and cached[0] == cache_key:
+                        return cached[1]
+                    res = self._teeth_and_jaw(bundle, plan)
+                    self._teeth_jaw_cache = (cache_key, res)
+                    return res
+                except Exception as exc:  # noqa: BLE001 - fall back to uncached path on unexpected types
+                    logging.getLogger(__name__).debug("GuideExportPanel: teeth/jaw cache fallback (%s)", type(exc).__name__)
+        return self._teeth_and_jaw(bundle, plan)
+
     def _refresh_drill(self, *_args):
         if self._disposed or self.drill_box.collapsed or self.session.current_step != 7:
             self._dispose_drill()
             return
-        if self.drill_panel is None:
+        if self.drill_panel is None or getattr(self.drill_panel, "widget", None) is None:
+            if self.drill_panel is not None:
+                self._dispose_drill()
+            else:
+                self._sweep_orphan_drill_widgets(keep=None)
             self.drill_panel = DrillProtocolPanel(self.drill_box)
             self.drill_box.layout().addWidget(self.drill_panel.widget)
+        self._sweep_orphan_drill_widgets(keep=getattr(self.drill_panel, "widget", None))
         panel = self.drill_panel
         panel.clear()
         try:
@@ -717,7 +882,7 @@ class GuideExportPanel:
             if pose is None or self.implant_axis.currentNode() is not None:
                 raise GuidePipelineError("Cần vị trí implant ở Bước 7.")
             plan = pose.to_plan()
-            teeth, jaw = self._teeth_and_jaw(s.demo_bundle, plan)
+            teeth, jaw = self._cached_teeth_and_jaw(s.demo_bundle, plan)
             demo, sleeve, kit, review, opening = simulated_drill_inputs(plan, teeth, jaw)
             panel.refresh(demo, sleeve, kit, review, opening_direction_lps=opening)
         except Exception as exc:  # No partial table or collar on missing catalog/preset data.
@@ -829,12 +994,16 @@ class GuideExportPanel:
             )
             self.last_sleeve_check = diag
             if hasattr(self, "sleeve_check_status"):
-                self.sleeve_check_status.setText(_humanize_guide_ui_text(format_sleeve_diagnostic(diag)))
+                _set_guide_qc_label(
+                    self.sleeve_check_status,
+                    _humanize_guide_ui_text(format_sleeve_diagnostic(diag)),
+                    explicit_status=getattr(diag, "clearance_status", "UNKNOWN"),
+                )
             return diag
         except (DecisionError, GuideError, MeshError, WorkflowGateError, frames.FrameError, ValueError, RuntimeError, TypeError) as exc:
             self.last_sleeve_check = None
             if hasattr(self, "sleeve_check_status"):
-                self.sleeve_check_status.setText(_format_step7_blocked_status(exc))
+                _set_guide_qc_label(self.sleeve_check_status, _format_step7_blocked_status(exc), explicit_status="BLOCKED")
             return None
 
     def _clear_insertion_busy_status(self) -> None:
@@ -877,15 +1046,21 @@ class GuideExportPanel:
                 text = f"Cần ghép IOS–CBCT ở Bước 4 trước khi đo vùng lẹm. {source.get(mode, '')}"
             else:
                 text = f"Chưa đo vùng lẹm trên IOS đã ghép. {source.get(mode, '')}"
-            self.insertion_status.setText(text)
+            _set_guide_qc_label(self.insertion_status, text, explicit_status="BLOCKED" if self._insertion_error else "")
+            if hasattr(self.insertion_status, "setToolTip") and callable(self.insertion_status.setToolTip):
+                self.insertion_status.setToolTip("")
         if hasattr(self, "sleeve_check_status"):
             if missing_ios:
-                self.sleeve_check_status.setText(
-                    "Cần ghép IOS–CBCT ở Bước 4 trước khi kiểm tra sleeve offset & khe hở ống dẫn."
+                _set_guide_qc_label(
+                    self.sleeve_check_status,
+                    "Cần ghép IOS–CBCT ở Bước 4 trước khi kiểm tra sleeve offset & khe hở ống dẫn.",
+                    explicit_status="",
                 )
             else:
-                self.sleeve_check_status.setText(
-                    "Chưa kiểm tra trực tiếp độ lệch sleeve và khe hở ống dẫn (ESTIMATED)."
+                _set_guide_qc_label(
+                    self.sleeve_check_status,
+                    "Chưa kiểm tra trực tiếp độ lệch sleeve và khe hở ống dẫn (ESTIMATED).",
+                    explicit_status="",
                 )
 
     @staticmethod
@@ -928,7 +1103,7 @@ class GuideExportPanel:
         safe_reason = _sanitize_status(str(reason))
         self._insertion_error = safe_reason
         self._reset()
-        self.insertion_status.setText(_format_step7_blocked_status(safe_reason))
+        _set_guide_qc_label(self.insertion_status, _format_step7_blocked_status(safe_reason), explicit_status="BLOCKED")
 
     def _finish_insertion(self):
         job = self._insertion_job
@@ -969,17 +1144,24 @@ class GuideExportPanel:
                 extra += "."
             message = (f"ESTIMATED · Vùng lẹm cần block-out {check.fraction:.3%} "
                        f"({check.undercut_area_mm2:.2f}/{check.region_area_mm2:.2f} mm²), "
-                       f"giới hạn {check.max_fraction:.3%}.{extra}\nLPS ({vector}) · Cần bác sĩ xác nhận.")
+                       f"giới hạn {check.max_fraction:.3%}.{extra}\n"
+                       "Hướng lắp trục máng: đã chọn (di chuột xem vector LPS) · Cần bác sĩ xác nhận.")
+            if hasattr(self.insertion_status, "setToolTip") and callable(self.insertion_status.setToolTip):
+                self.insertion_status.setToolTip(f"Vector hướng lắp LPS (đơn vị): ({vector})")
             if hasattr(self, "sleeve_check_status") and self.last_sleeve_check is not None:
-                self.sleeve_check_status.setText(
-                    _humanize_guide_ui_text(format_sleeve_diagnostic(self.last_sleeve_check))
+                _set_guide_qc_label(
+                    self.sleeve_check_status,
+                    _humanize_guide_ui_text(format_sleeve_diagnostic(self.last_sleeve_check)),
+                    explicit_status=getattr(self.last_sleeve_check, "clearance_status", "UNKNOWN"),
                 )
             if not check.passed:
                 self._block_insertion(message)
             else:
-                self.insertion_status.setText(message)
+                _set_guide_qc_label(self.insertion_status, message, explicit_status="PASS")
                 self._sync_undercut_heatmap()
         except Exception as exc:
+            if hasattr(self.insertion_status, "setToolTip") and callable(self.insertion_status.setToolTip):
+                self.insertion_status.setToolTip("")
             self._block_insertion(str(exc))
         finally:
             self._input_changed()
@@ -1396,29 +1578,67 @@ class GuideExportPanel:
         options = options or getattr(bundle, "guide_options", None)
         extra_plans = tuple(getattr(bundle, "extra_plans", ()) or ())
         window_drafts = tuple(getattr(bundle, "window_drafts", ()) or ())
-        if (options and options.active) or extra_plans or window_drafts:
-            settings = GuidePipelineSettings(jaw, undercut, eps, spacing, 1e-6, 1., thin_opening=True)
-            return run_pose_with_options(
-                mesh,
-                plan,
-                teeth,
-                settings,
-                output_dir,
-                preset_path,
-                publish,
-                options or GuideOptions(),
-                reference_up_lps=ref_up,
-                extra_plans=extra_plans,
-                windows=window_drafts,
-                preview=(not publish and spacing >= PREVIEW_SPACING_MM),
-            )
-        return run_guide_from_pose(
-            *mesh, platform_lps=plan.platform_lps, axis_lps=plan.axis_lps, diameter_mm=plan.diameter_mm,
-            length_mm=plan.length_mm, teeth_points_lps=teeth, jaw=jaw, output_dir=output_dir,
-            max_undercut_fraction=undercut, insertion_eps_mm=eps, spacing_mm=spacing,
-            site_params=default_arch_site_params(), guide_preset_path=preset_path,
-            reference_up_lps=ref_up, prepare_only=not publish,
+        manual_rim = bool(options and (options.gingival_curve is not None or options.edited_rim is not None))
+        use_options_path = bool((options and options.active) or extra_plans or window_drafts)
+        candidates = (
+            (default_arch_site_params(),)
+            if (extra_plans or window_drafts or manual_rim)
+            else _candidate_arch_site_params()
         )
+        last_exc: Optional[Exception] = None
+        parent_dir = output_dir.parent if (output_dir is not None and output_dir.parent.exists()) else None
+        with TemporaryDirectory(prefix=".ivn-span-", dir=parent_dir) as span_root:
+            for idx, cand_prm in enumerate(candidates):
+                attempt_dir = Path(span_root) / f"attempt_{idx}"
+                try:
+                    if use_options_path:
+                        settings = GuidePipelineSettings(jaw, undercut, eps, spacing, 1e-6, 1., thin_opening=True)
+                        res = run_pose_with_options(
+                            mesh,
+                            plan,
+                            teeth,
+                            settings,
+                            attempt_dir,
+                            preset_path,
+                            publish,
+                            options or GuideOptions(),
+                            reference_up_lps=ref_up,
+                            extra_plans=extra_plans,
+                            windows=window_drafts,
+                            preview=(not publish and spacing >= PREVIEW_SPACING_MM),
+                            site_params=cand_prm,
+                        )
+                    else:
+                        res = run_guide_from_pose(
+                            *mesh, platform_lps=plan.platform_lps, axis_lps=plan.axis_lps, diameter_mm=plan.diameter_mm,
+                            length_mm=plan.length_mm, teeth_points_lps=teeth, jaw=jaw, output_dir=attempt_dir,
+                            max_undercut_fraction=undercut, insertion_eps_mm=eps, spacing_mm=spacing,
+                            site_params=cand_prm, guide_preset_path=preset_path,
+                            reference_up_lps=ref_up, prepare_only=not publish,
+                        )
+                    if publish and attempt_dir.exists():
+                        if output_dir.exists() or output_dir.is_symlink():
+                            raise GuidePipelineError("Thư mục xuất đã tồn tại")
+                        output_dir.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.move(str(attempt_dir), str(output_dir))
+                        stl_p = getattr(res, "stl_path", None)
+                        md_p = getattr(res, "metadata_path", None)
+                        if stl_p is not None or md_p is not None:
+                            updates = {}
+                            if stl_p is not None and Path(stl_p).parent == attempt_dir:
+                                updates["stl_path"] = output_dir / Path(stl_p).name
+                            if md_p is not None and Path(md_p).parent == attempt_dir:
+                                updates["metadata_path"] = output_dir / Path(md_p).name
+                            if updates:
+                                res = replace(res, **updates)
+                    return res
+                except (GuidePipelineError, GuideError) as exc:
+                    last_exc = exc
+                    if idx + 1 >= len(candidates):
+                        raise
+            if last_exc is not None:
+                raise last_exc
+            raise GuidePipelineError("Không dựng được máng từ vị trí implant")
 
     def _run_preview(self, bundle: Any, plan: ImplantPlan, mesh: tuple, output_dir: Path,
                      undercut: float, eps: float) -> Any:
@@ -1611,7 +1831,7 @@ class GuideExportPanel:
         self.last_sleeve_fit_diagnostics = None
         self.sleeve_fit_qc_error = None
         if hasattr(self, "sleeve_fit_qc_status"):
-            self.sleeve_fit_qc_status.setText(text)
+            _set_guide_qc_label(self.sleeve_fit_qc_status, text)
 
     def _live_review_graph(self) -> Optional[Any]:
         gate = getattr(getattr(self, "session", None), "gate", None)
@@ -1634,8 +1854,10 @@ class GuideExportPanel:
             self.last_sleeve_fit_diagnostics = None
             self.sleeve_fit_qc_error = "QC_UNAVAILABLE"
             if hasattr(self, "sleeve_fit_qc_status"):
-                self.sleeve_fit_qc_status.setText(
-                    format_guide_sleeve_qc_status(None, error_code="QC_UNAVAILABLE")
+                _set_guide_qc_label(
+                    self.sleeve_fit_qc_status,
+                    format_guide_sleeve_qc_status(None, error_code="QC_UNAVAILABLE"),
+                    explicit_status="UNKNOWN",
                 )
             return
         try:
@@ -1652,14 +1874,17 @@ class GuideExportPanel:
             self.last_sleeve_fit_diagnostics = diag_ui
             self.sleeve_fit_qc_error = None
             if hasattr(self, "sleeve_fit_qc_status"):
-                self.sleeve_fit_qc_status.setText(status_text)
+                st_code = str(diag_ui.get("overall_status") or diag_ui.get("status") or status_text)
+                _set_guide_qc_label(self.sleeve_fit_qc_status, status_text, explicit_status=st_code)
         except Exception:  # noqa: BLE001 - fail closed with zero echo on UI thread
             self.last_sleeve_fit_qc = None
             self.last_sleeve_fit_diagnostics = None
             self.sleeve_fit_qc_error = "QC_UNAVAILABLE"
             if hasattr(self, "sleeve_fit_qc_status"):
-                self.sleeve_fit_qc_status.setText(
-                    format_guide_sleeve_qc_status(None, error_code="QC_UNAVAILABLE")
+                _set_guide_qc_label(
+                    self.sleeve_fit_qc_status,
+                    format_guide_sleeve_qc_status(None, error_code="QC_UNAVAILABLE"),
+                    explicit_status="UNKNOWN",
                 )
 
     def _clear_print_support_qc(self, *, text: str = "") -> None:
@@ -1667,7 +1892,7 @@ class GuideExportPanel:
         self.last_print_support_diagnostics = None
         self.print_support_qc_error = None
         if self.print_support_qc_status is not None:
-            self.print_support_qc_status.setText(text)
+            _set_guide_qc_label(self.print_support_qc_status, text)
 
     def _apply_print_support_qc_outcome(
         self,
@@ -1685,8 +1910,10 @@ class GuideExportPanel:
             self.last_print_support_diagnostics = None
             self.print_support_qc_error = "QC_UNAVAILABLE"
             if self.print_support_qc_status is not None:
-                self.print_support_qc_status.setText(
-                    format_guide_print_support_qc_status(None, error_code="QC_UNAVAILABLE")
+                _set_guide_qc_label(
+                    self.print_support_qc_status,
+                    format_guide_print_support_qc_status(None, error_code="QC_UNAVAILABLE"),
+                    explicit_status="UNKNOWN",
                 )
             return
         try:
@@ -1703,14 +1930,17 @@ class GuideExportPanel:
             self.last_print_support_diagnostics = diag_ui
             self.print_support_qc_error = None
             if self.print_support_qc_status is not None:
-                self.print_support_qc_status.setText(status_text)
+                st_code = str(diag_ui.get("overall_status") or diag_ui.get("status") or status_text)
+                _set_guide_qc_label(self.print_support_qc_status, status_text, explicit_status=st_code)
         except Exception:  # noqa: BLE001 - fail closed with zero echo on UI thread
             self.last_print_support_qc = None
             self.last_print_support_diagnostics = None
             self.print_support_qc_error = "QC_UNAVAILABLE"
             if self.print_support_qc_status is not None:
-                self.print_support_qc_status.setText(
-                    format_guide_print_support_qc_status(None, error_code="QC_UNAVAILABLE")
+                _set_guide_qc_label(
+                    self.print_support_qc_status,
+                    format_guide_print_support_qc_status(None, error_code="QC_UNAVAILABLE"),
+                    explicit_status="UNKNOWN",
                 )
 
     @staticmethod
@@ -1928,21 +2158,21 @@ class GuideExportPanel:
         self.last_export_package_diagnostics = None
         self.export_package_qc_error = None
         if self.export_package_qc_status is not None:
-            self.export_package_qc_status.setText(text)
+            _set_guide_qc_label(self.export_package_qc_status, text)
 
     def _clear_irrigation_stackup_qc(self, *, text: str = "") -> None:
         self.last_irrigation_stackup_qc = None
         self.last_irrigation_stackup_diagnostics = None
         self.irrigation_stackup_qc_error = None
         if self.irrigation_stackup_qc_status is not None:
-            self.irrigation_stackup_qc_status.setText(text)
+            _set_guide_qc_label(self.irrigation_stackup_qc_status, text)
 
     def _clear_sterilization_qc(self) -> None:
         self.last_sterilization_qc = None
         self.last_sterilization_diagnostics = None
         self.sterilization_qc_error = None
         if self.sterilization_qc_banner is not None:
-            self.sterilization_qc_banner.setText("")
+            _set_guide_qc_label(self.sterilization_qc_banner, "")
             if hasattr(self.sterilization_qc_banner, "setVisible"):
                 self.sterilization_qc_banner.setVisible(False)
 
@@ -1951,7 +2181,7 @@ class GuideExportPanel:
         self.last_shrinkage_diagnostics = None
         self.shrinkage_qc_error = None
         if self.shrinkage_qc_banner is not None:
-            self.shrinkage_qc_banner.setText("")
+            _set_guide_qc_label(self.shrinkage_qc_banner, "")
             if hasattr(self.shrinkage_qc_banner, "setVisible"):
                 self.shrinkage_qc_banner.setVisible(False)
 
@@ -2019,7 +2249,7 @@ class GuideExportPanel:
             }
             self.export_package_qc_error = None
             if self.export_package_qc_status is not None:
-                self.export_package_qc_status.setText(status_line)
+                _set_guide_qc_label(self.export_package_qc_status, status_line, explicit_status=overall)
         except Exception:  # noqa: BLE001 - fail closed with zero echo on UI thread
             self.last_export_package_qc = None
             self.last_export_package_diagnostics = None
@@ -2088,7 +2318,7 @@ class GuideExportPanel:
             }
             self.irrigation_stackup_qc_error = None
             if self.irrigation_stackup_qc_status is not None:
-                self.irrigation_stackup_qc_status.setText(status_line)
+                _set_guide_qc_label(self.irrigation_stackup_qc_status, status_line, explicit_status=eff_status)
         except Exception:  # noqa: BLE001 - fail closed with zero echo on UI thread
             self.last_irrigation_stackup_qc = None
             self.last_irrigation_stackup_diagnostics = None
@@ -2153,11 +2383,11 @@ class GuideExportPanel:
             self.sterilization_qc_error = None
             if self.sterilization_qc_banner is not None:
                 if eff_status == "FAIL":
-                    self.sterilization_qc_banner.setText(status_text)
+                    _set_guide_qc_label(self.sterilization_qc_banner, status_text, explicit_status="FAIL")
                     if hasattr(self.sterilization_qc_banner, "setVisible"):
                         self.sterilization_qc_banner.setVisible(True)
                 else:
-                    self.sterilization_qc_banner.setText("")
+                    _set_guide_qc_label(self.sterilization_qc_banner, "")
                     if hasattr(self.sterilization_qc_banner, "setVisible"):
                         self.sterilization_qc_banner.setVisible(False)
         except Exception:  # noqa: BLE001 - fail closed silently on UI thread
@@ -2220,11 +2450,11 @@ class GuideExportPanel:
             self.shrinkage_qc_error = None
             if self.shrinkage_qc_banner is not None:
                 if eff_status == "FAIL":
-                    self.shrinkage_qc_banner.setText(status_text)
+                    _set_guide_qc_label(self.shrinkage_qc_banner, status_text, explicit_status="FAIL")
                     if hasattr(self.shrinkage_qc_banner, "setVisible"):
                         self.shrinkage_qc_banner.setVisible(True)
                 else:
-                    self.shrinkage_qc_banner.setText("")
+                    _set_guide_qc_label(self.shrinkage_qc_banner, "")
                     if hasattr(self.shrinkage_qc_banner, "setVisible"):
                         self.shrinkage_qc_banner.setVisible(False)
         except Exception:  # noqa: BLE001 - fail closed silently on UI thread
@@ -2492,10 +2722,14 @@ class GuideExportPanel:
             if hasattr(self.export_button, "setToolTip"):
                 self.export_button.setToolTip(export_tip)
         if hasattr(self, "insertion_mode"):
+            is_custom_vec = self.insertion_mode.currentIndex == 2
             self.insertion_box.setEnabled(allowed)
             self.direction.setEnabled(self.insertion_mode.currentIndex == 1)
             for spin in self.direction_spins:
-                spin.setEnabled(self.insertion_mode.currentIndex == 2)
+                spin.setEnabled(is_custom_vec)
+            vec_row = getattr(self, "direction_vector_row", None)
+            if vec_row is not None and callable(getattr(vec_row, "setVisible", None)):
+                vec_row.setVisible(is_custom_vec)
             # Only the automatic pose path with a registered IOS can measure undercuts.
             # A manual direction is compatible; manual mesh/rim/axis/window inputs aren't.
             can_measure = ready and context[2] is not None and context[3] is not None and not context[5]
@@ -2568,6 +2802,7 @@ class GuideExportPanel:
         self._executor.shutdown(wait=False)
 
     def clear_scene(self) -> None:
+        self._teeth_jaw_cache = None
         self._cancel_insertion()
         self._dispose_drill()
         self.drill_box.collapsed = True
@@ -2587,6 +2822,70 @@ class GuideExportPanel:
         self.step.reset()
         self.status.setText("")
 
+    def _hide_step6_drafts_for_preview(self) -> None:
+        """Hide Step 6 virtual crown/print draft models while Step 7 surgical guide preview is active."""
+        self._restore_step6_drafts_for_preview()
+        try:
+            import slicer
+        except Exception:  # noqa: BLE001
+            return
+        scene = getattr(slicer, "mrmlScene", None)
+        if scene is None:
+            return
+        found: list = []
+        seen_ids: set = set()
+        for node_name in _STEP6_DRAFT_NODE_NAMES:
+            getter = getattr(scene, "GetFirstNodeByName", None)
+            if callable(getter):
+                node = getter(node_name)
+                if node is not None and id(node) not in seen_ids:
+                    seen_ids.add(id(node))
+                    found.append(node)
+        get_by_class = getattr(scene, "GetNodesByClass", None)
+        if callable(get_by_class):
+            try:
+                col = get_by_class("vtkMRMLModelNode")
+                if col is not None and callable(getattr(col, "GetNumberOfItems", None)):
+                    for i in range(int(col.GetNumberOfItems())):
+                        node = col.GetItemAsObject(i)
+                        if node is None or id(node) in seen_ids:
+                            continue
+                        nname = node.GetName() if callable(getattr(node, "GetName", None)) else ""
+                        if nname in _STEP6_DRAFT_NODE_NAMES:
+                            seen_ids.add(id(node))
+                            found.append(node)
+            except Exception as exc:  # noqa: BLE001
+                logging.getLogger(__name__).debug("GuideExportPanel: scan draft nodes skipped (%s)", type(exc).__name__)
+        hidden: list = []
+        for node in found:
+            set_vis = getattr(node, "SetDisplayVisibility", None)
+            if not callable(set_vis):
+                continue
+            get_vis = getattr(node, "GetDisplayVisibility", None)
+            was_vis = True
+            if callable(get_vis):
+                try:
+                    was_vis = bool(get_vis())
+                except Exception:  # noqa: BLE001
+                    was_vis = True
+            if was_vis:
+                set_vis(False)
+                hidden.append(node)
+        self._hidden_draft_nodes_by_preview = hidden
+
+    def _restore_step6_drafts_for_preview(self) -> None:
+        hidden = list(getattr(self, "_hidden_draft_nodes_by_preview", ()) or ())
+        self._hidden_draft_nodes_by_preview = []
+        for node in hidden:
+            if node is None:
+                continue
+            get_scene = getattr(node, "GetScene", None)
+            if callable(get_scene) and get_scene() is None:
+                continue
+            set_vis = getattr(node, "SetDisplayVisibility", None)
+            if callable(set_vis):
+                set_vis(True)
+
     def _clear_preview(self) -> None:
         self._preview_timer.stop()
         self._preview_inputs = None
@@ -2604,6 +2903,7 @@ class GuideExportPanel:
         if self.preview_node is not None and self.preview_node.GetScene() is not None:
             self.preview_node.GetScene().RemoveNode(self.preview_node)
         self.preview_node = self.last_preview = None
+        self._restore_step6_drafts_for_preview()
         self._clear_sleeve_fit_qc()
         self._clear_print_support_qc()
         self._clear_extended_qc()
@@ -2712,8 +3012,15 @@ class GuideExportPanel:
             self.preview_node = node
             node.SetAttribute("ImplantVN.Provenance", PREVIEW_LABEL)
             node.SetSaveWithScene(False)
+            self._hide_step6_drafts_for_preview()
             self.last_preview = result
             self.status.setText("\n".join([PREVIEW_LABEL, "Đã hiển thị máng xem thử trong cảnh 3D.", *details]))
+            focus_cb = getattr(self, "on_preview_published", None)
+            if callable(focus_cb):
+                try:
+                    focus_cb(self.session.current_real_pose())
+                except Exception as exc:  # noqa: BLE001 - camera focus failure must never drop guide preview
+                    logging.getLogger(__name__).debug("GuideExportPanel: preview camera focus skipped (%s)", type(exc).__name__)
             self._apply_sleeve_fit_qc_outcome(qc_outcome, case_tag="guide_step7_preview")
             if print_qc_outcome is not None:
                 self._apply_print_support_qc_outcome(print_qc_outcome, case_tag="guide_step7_preview_print")

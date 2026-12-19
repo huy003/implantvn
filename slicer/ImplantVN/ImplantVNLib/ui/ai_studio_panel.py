@@ -1034,7 +1034,7 @@ class AIStudioPanel:
         self._connect_signal(self.extract_btn.clicked, lambda _c=False: self._handle_extract_click())
         ext_btn_row.addWidget(self.extract_btn)
 
-        self.bone_profile_btn = q.QPushButton("Phân tích sống hàm & mật độ")
+        self.bone_profile_btn = q.QPushButton("Phân tích sống hàm && mật độ")
         self.bone_profile_btn.setObjectName("dibixAIBoneProfileBtn")
         _set_tooltip(self.bone_profile_btn, "Đo bề rộng ngoài–trong (1/3/5 mm) và chiều cao tới cấu trúc nguy hiểm.")
         self.bone_profile_btn.setStyleSheet(_PRIMARY_BTN_QSS)

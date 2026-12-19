@@ -37,7 +37,11 @@ class RealSeedPanel:
         self.platform = [spin(-5000, 5000, 0.5) for _ in range(3)]
         self.axis = [spin(-1, 1, 0.05) for _ in range(3)]
         self.diameter, self.length = spin(0.1, 100, 0.1), spin(0.1, 100, 0.5)
-        lay.addWidget(qt.QLabel("Nền implant CBCT_LPS (X / Y / Z, mm)"), 0, 0, 1, 3)
+        lay.addWidget(qt.QLabel("Nền implant tọa độ 3D (X / Y / Z, mm)"), 0, 0, 1, 3)
+        frame_tip = "Hệ tọa độ CBCT_LPS (mm)"
+        for spin_w in self.platform:
+            if hasattr(spin_w, "setToolTip"):
+                spin_w.setToolTip(frame_tip)
         lay.addWidget(qt.QLabel("Hướng từ nền đến chóp (X / Y / Z)"), 2, 0, 1, 3)
         lay.addWidget(qt.QLabel("Đường kính / chiều dài (mm)"), 4, 0, 1, 3)
         for i in range(3):

@@ -573,7 +573,13 @@ def _format_audit_step_button_text(status: Any, available: bool) -> Tuple[str, s
     """Return compact button text + full tooltip for Audit-mode step buttons."""
     lock_prefix = "🔓" if available else "🔒"
     raw_title = str(getattr(status, "title_vi", "") or "").strip()
-    short_title = raw_title if len(raw_title) <= 24 else raw_title[:23].rstrip() + "…"
+    if len(raw_title) <= 29:
+        short_title = raw_title
+    else:
+        head = raw_title[:28]
+        if " " in head and not raw_title[28:29].isspace():
+            head = head.rsplit(" ", 1)[0]
+        short_title = head.rstrip(" ,;-–—·") + "…"
     state_label = str(getattr(status, "state_label_vi", "") or "").strip()
     short_badge = _AUDIT_STATE_BADGE_SHORT_VI.get(state_label, state_label)
     if not available and short_badge not in ("Khóa", "Từ chối"):
@@ -914,7 +920,7 @@ class ImplantVNShellView:
         flow_layout.addWidget(sess_box)
 
         # Chú giải lớp (10 lớp) + Trước/Sau ghép xương: gập sẵn.
-        layers_box = self._collapsible("Lớp hiển thị 3D/MPR & Trước/Sau ghép xương", collapsed=True)
+        layers_box = self._collapsible(_mn("Lớp hiển thị 3D/MPR & Trước/Sau ghép xương"), collapsed=True)
         layers_layout = layers_box.layout()
         self._margin_status_label = qt.QLabel("")
         self._margin_status_label.setWordWrap(True)
@@ -972,8 +978,9 @@ class ImplantVNShellView:
             on_navigate_step=self.go_step,
             on_refresh_requested=self._refresh_case_qc_dashboard,
             qt_module=qt,
-            max_height=460,
+            max_height=None,
             compact=True,
+            use_inner_scroll=False,
         )
         audit_layout.addWidget(self.case_qc_dashboard.widget)
         audit_layout.addWidget(qt.QLabel("Lịch sử phiên bản & kiểm định:"))
@@ -1066,7 +1073,7 @@ class ImplantVNShellView:
             layout.addWidget(box)
             self._demo_texts[step.index] = text
         if step.index == 2:
-            self.pano_box = self._collapsible("Cung hàm & Pano / CPR · NHÁP", collapsed=True)
+            self.pano_box = self._collapsible(_mn("Cung hàm & Pano / CPR · NHÁP"), collapsed=True)
             self.pano_box.toggled.connect(self._refresh_pano)
             layout.addWidget(self.pano_box)
             self._build_real_fdi_box(layout)
@@ -1098,6 +1105,7 @@ class ImplantVNShellView:
                 actor_provider=self._actor_id,
                 drilling_sequence_provider=self._provide_drilling_sequence,
             )
+            self.guide_export_panel.on_preview_published = self._focus_3d_camera_on_pose
         if step.index == 3:  # A10-03: sửa ống thần kinh hàm dưới (panel riêng ở ui/canal_panel.py)
             from .canal_panel import attach_canal_panel
 
@@ -1125,7 +1133,7 @@ class ImplantVNShellView:
         if step.index == 4:  # A11-07: đóng lưới IOS hở (ESTIMATED) + V2-46: nhập/xuất & QC lưới tùy chọn
             self.ios_close_panel = IOSClosePanel(self.session, self.request_refresh)
             layout.addWidget(self.ios_close_panel.widget)
-            self.mesh_io_box = self._collapsible("Nhập / Xuất & QC lưới (STL / PLY / OBJ · NHÁP)", collapsed=True)
+            self.mesh_io_box = self._collapsible(_mn("Nhập / Xuất & QC lưới (STL / PLY / OBJ · NHÁP)"), collapsed=True)
             self.mesh_io_box.toggled.connect(self._refresh_mesh_io)
             layout.addWidget(self.mesh_io_box)
         if step.index == 8 and self.decision_panel.widget is not None:
@@ -1863,6 +1871,7 @@ class ImplantVNShellView:
             self._cancel_shell_async_jobs(include_open=True)
         self._bone_opacity_user_adjusted = False
         self._case_picker_expanded = False
+        self._restore_unregistered_ios_from_step3()
         self._ai_studio_bundle_ref = None
         if self.ai_studio_panel is not None and hasattr(self.ai_studio_panel, "reset_case_state"):
             self.ai_studio_panel.reset_case_state()
@@ -1922,17 +1931,366 @@ class ImplantVNShellView:
     def _registered_ios_model(self) -> Any:
         return getattr(getattr(self, "reg_panel", None), "_model", None)
 
+    def _restore_unregistered_ios_from_step3(self) -> None:
+        hidden = list(getattr(self, "_hidden_unreg_ios_step3", ()) or ())
+        self._hidden_unreg_ios_step3 = []
+        for entry in hidden:
+            node, used_vis3d = entry
+            if node is None:
+                continue
+            get_scene = getattr(node, "GetScene", None)
+            if callable(get_scene) and get_scene() is None:
+                continue
+            if used_vis3d:
+                get_disp = getattr(node, "GetDisplayNode", None)
+                disp = get_disp() if callable(get_disp) else None
+                if disp is not None and callable(getattr(disp, "SetVisibility3D", None)):
+                    disp.SetVisibility3D(True)
+            elif callable(getattr(node, "SetDisplayVisibility", None)):
+                node.SetDisplayVisibility(True)
+
+    def _hide_unregistered_ios_for_step3(self) -> None:
+        """Hide unregistered raw IOS model nodes in 3D while inspecting Step 3 anatomy ROI."""
+        self._restore_unregistered_ios_from_step3()
+        reg_model = self._registered_ios_model()
+        try:
+            from ..logic.guide_export_step import registered_ios_key as _reg_key
+
+            if _reg_key(reg_model) is not None:
+                return
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.debug("ImplantVNShellView: registered_ios_key check skipped (%s)", type(exc).__name__)
+        candidates: List[Any] = []
+        seen_ids: set = set()
+        scene = getattr(getattr(self, "session", None), "demo_scene", None)
+        for node in (getattr(scene, "mesh_nodes", None) or ()):
+            if node is not None and id(node) not in seen_ids:
+                seen_ids.add(id(node))
+                candidates.append(node)
+        if reg_model is not None and id(reg_model) not in seen_ids:
+            seen_ids.add(id(reg_model))
+            candidates.append(reg_model)
+        hidden: List[Tuple[Any, bool]] = []
+        for node in candidates:
+            get_parent = getattr(node, "GetParentTransformNode", None)
+            if callable(get_parent) and get_parent() is not None:
+                continue  # already registered — keep visible!
+            get_disp = getattr(node, "GetDisplayNode", None)
+            disp = get_disp() if callable(get_disp) else None
+            if disp is not None and callable(getattr(disp, "SetVisibility3D", None)):
+                was_vis = True
+                if callable(getattr(disp, "GetVisibility3D", None)):
+                    try:
+                        was_vis = bool(disp.GetVisibility3D())
+                    except Exception:  # noqa: BLE001
+                        was_vis = True
+                if was_vis:
+                    disp.SetVisibility3D(False)
+                    hidden.append((node, True))
+            elif callable(getattr(node, "SetDisplayVisibility", None)):
+                was_vis = True
+                if callable(getattr(node, "GetDisplayVisibility", None)):
+                    try:
+                        was_vis = bool(node.GetDisplayVisibility())
+                    except Exception:  # noqa: BLE001
+                        was_vis = True
+                if was_vis:
+                    node.SetDisplayVisibility(False)
+                    hidden.append((node, False))
+        self._hidden_unreg_ios_step3 = hidden
+
+    def _focus_3d_camera_on_step3_roi(self) -> bool:
+        """Frame the 3D camera onto the active jaw / canal / sinus segmentation ROI at Step 3."""
+        try:
+            import math
+            import numpy as np
+            import slicer as _slicer  # type: ignore
+
+            lm_fn = getattr(getattr(_slicer, "app", None), "layoutManager", None)
+            lm = lm_fn() if callable(lm_fn) else None
+            w3 = lm.threeDWidget(0) if lm is not None and callable(getattr(lm, "threeDWidget", None)) else None
+            view = w3.threeDView() if w3 is not None and callable(getattr(w3, "threeDView", None)) else None
+            if view is None:
+                return False
+            ren = view.renderWindow().GetRenderers().GetFirstRenderer()
+            cam = ren.GetActiveCamera() if ren is not None else None
+            if ren is None or cam is None:
+                return False
+
+            bundle = getattr(getattr(self, "session", None), "demo_bundle", None)
+            pathway = getattr(bundle, "pathway", None)
+            scene = getattr(getattr(self, "session", None), "demo_scene", None)
+            seg_node = getattr(scene, "segmentation_node", None) if scene is not None else None
+            # Hide opposing-jaw 3D anatomy at Step 3 (including ivn_canal on maxilla) so Step 3
+            # renders only the active jaw + nerve/sinus ROI without detached opposing tubes.
+            if pathway in ("mandible", "maxilla") and seg_node is not None:
+                get_disp = getattr(seg_node, "GetDisplayNode", None)
+                sdisp = get_disp() if callable(get_disp) else None
+                set_vis3d = getattr(sdisp, "SetSegmentVisibility3D", None) if sdisp is not None else None
+                if callable(set_vis3d):
+                    seg_obj = seg_node.GetSegmentation() if callable(getattr(seg_node, "GetSegmentation", None)) else None
+                    s3_hide = ("ivn_upper_teeth", "ivn_maxilla") if pathway == "mandible" else ("ivn_lower_teeth", "ivn_mandible", "ivn_canal")
+                    s3_show = ("ivn_lower_teeth", "ivn_mandible", "ivn_canal") if pathway == "mandible" else ("ivn_upper_teeth", "ivn_maxilla", "ivn_sinus")
+                    for sid in s3_hide:
+                        if seg_obj is not None and callable(getattr(seg_obj, "GetSegment", None)) and seg_obj.GetSegment(sid) is None:
+                            continue
+                        set_vis3d(sid, False)
+                    for sid in s3_show:
+                        if seg_obj is not None and callable(getattr(seg_obj, "GetSegment", None)) and seg_obj.GetSegment(sid) is None:
+                            continue
+                        set_vis3d(sid, True)
+            target_ids = (
+                ("ivn_mandible", "ivn_canal", "ivn_lower_teeth")
+                if pathway == "mandible"
+                else ("ivn_sinus", "ivn_upper_teeth")
+            )
+            fallback_ids = ("ivn_maxilla",) if pathway == "maxilla" else ()
+            bounds_list: List[List[float]] = []
+            if seg_node is not None and callable(getattr(seg_node, "GetSegmentBounds", None)):
+                seg = seg_node.GetSegmentation() if callable(getattr(seg_node, "GetSegmentation", None)) else None
+                for id_group in (target_ids, fallback_ids):
+                    for sid in id_group:
+                        if seg is not None and callable(getattr(seg, "GetSegment", None)) and seg.GetSegment(sid) is None:
+                            continue
+                        b = [0.0] * 6
+                        seg_node.GetSegmentBounds(sid, b)
+                        if all(math.isfinite(x) for x in b) and b[1] > b[0] and b[3] > b[2] and b[5] > b[4]:
+                            bounds_list.append(b)
+                    if bounds_list:
+                        break
+            if bounds_list:
+                xmin = min(b[0] for b in bounds_list)
+                xmax = max(b[1] for b in bounds_list)
+                ymin = min(b[2] for b in bounds_list)
+                ymax = max(b[3] for b in bounds_list)
+                zmin = min(b[4] for b in bounds_list)
+                zmax = max(b[5] for b in bounds_list)
+                center = np.array([(xmin + xmax) * 0.5, (ymin + ymax) * 0.5, (zmin + zmax) * 0.5], dtype=np.float64)
+                span = max(xmax - xmin, ymax - ymin, zmax - zmin, 36.0)
+                az = math.radians(32.0)
+                el = math.radians(20.0 if pathway == "mandible" else -14.0)
+                dist = 1.08 * span
+                cam_dir = np.array([math.cos(el) * math.sin(az), -math.cos(el) * math.cos(az), math.sin(el)], dtype=np.float64)
+                pos = center + dist * cam_dir
+                cam.SetFocalPoint(float(center[0]), float(center[1]), float(center[2]))
+                cam.SetPosition(float(pos[0]), float(pos[1]), float(pos[2]))
+                cam.SetViewUp(0.0, 0.0, 1.0)
+                ren.ResetCameraClippingRange()
+            else:
+                ren.ResetCamera()
+                ren.ResetCameraClippingRange()
+            force_render = getattr(view, "forceRender", None)
+            if callable(force_render):
+                force_render()
+            return True
+        except Exception as exc:  # noqa: BLE001 - pure UX framing
+            _LOGGER.debug("ImplantVNShellView._focus_3d_camera_on_step3_roi skipped (%s)", type(exc).__name__)
+            return False
+
+    def _sync_step3_ios_and_camera(self, step_idx: int) -> None:
+        if step_idx == 3:
+            self._hide_unregistered_ios_for_step3()
+            self._focus_3d_camera_on_step3_roi()
+        else:
+            self._restore_unregistered_ios_from_step3()
+
+    def _focus_3d_camera_on_pose(self, pose: Any) -> bool:
+        """Safely frame the 3D camera on the active implant platform at an oblique anterolateral-occlusal angle."""
+        if pose is None:
+            return False
+        try:
+            import math
+            import numpy as np
+            import slicer as _slicer  # type: ignore
+
+            from ivn.frames import lps_to_ras_points
+
+            plat_lps = np.asarray(getattr(pose, "platform_lps", None), dtype=np.float64).reshape(3)
+            if not np.all(np.isfinite(plat_lps)):
+                return False
+            lm_fn = getattr(getattr(_slicer, "app", None), "layoutManager", None)
+            lm = lm_fn() if callable(lm_fn) else None
+            if lm is None:
+                return False
+            w3_fn = getattr(lm, "threeDWidget", None)
+            w3 = w3_fn(0) if callable(w3_fn) else None
+            if w3 is None:
+                return False
+            view_fn = getattr(w3, "threeDView", None)
+            view = view_fn() if callable(view_fn) else None
+            if view is None:
+                return False
+            ren = view.renderWindow().GetRenderers().GetFirstRenderer()
+            cam = ren.GetActiveCamera() if ren is not None else None
+            if ren is None or cam is None:
+                return False
+
+            plat_ras = np.asarray(lps_to_ras_points([plat_lps])[0], dtype=np.float64).reshape(3)
+            if not np.all(np.isfinite(plat_ras)):
+                return False
+            side = 1.0 if float(plat_ras[0]) >= 0.0 else -1.0
+            bundle = getattr(getattr(self, "session", None), "demo_bundle", None)
+            pathway = getattr(bundle, "pathway", None)
+
+            # Ghost/hide opposing-arch 3D segmentation so foreground antagonist teeth never
+            # occlude the active jaw implant/collar/guide ROI (2D MPR slices remain untouched).
+            if pathway in ("mandible", "maxilla"):
+                scene = getattr(getattr(self, "session", None), "demo_scene", None)
+                seg_node = getattr(scene, "segmentation_node", None) if scene is not None else None
+                get_disp = getattr(seg_node, "GetDisplayNode", None) if seg_node is not None else None
+                disp = get_disp() if callable(get_disp) else None
+                if disp is not None:
+                    get_seg = getattr(seg_node, "GetSegmentation", None)
+                    seg = get_seg() if callable(get_seg) else None
+                    hide_ids = (
+                        ("ivn_upper_teeth", "ivn_maxilla")
+                        if pathway == "mandible"
+                        else ("ivn_lower_teeth", "ivn_mandible", "ivn_canal")
+                    )
+                    show_ids = (
+                        ("ivn_lower_teeth", "ivn_mandible", "ivn_canal")
+                        if pathway == "mandible"
+                        else ("ivn_upper_teeth", "ivn_maxilla", "ivn_sinus")
+                    )
+                    set_vis3d = getattr(disp, "SetSegmentVisibility3D", None)
+                    set_op3d = getattr(disp, "SetSegmentOpacity3D", None)
+                    for sid in hide_ids:
+                        if seg is not None and callable(getattr(seg, "GetSegment", None)) and seg.GetSegment(sid) is None:
+                            continue
+                        if callable(set_vis3d):
+                            set_vis3d(sid, False)
+                        elif callable(set_op3d):
+                            set_op3d(sid, 0.0)
+                    for sid in show_ids:
+                        if seg is not None and callable(getattr(seg, "GetSegment", None)) and seg.GetSegment(sid) is None:
+                            continue
+                        if callable(set_vis3d):
+                            set_vis3d(sid, True)
+
+            elev_sign = -1.0 if pathway == "maxilla" else 1.0
+            az_rad = math.radians(65.0)
+            el_rad = math.radians(30.0)
+            horiz = math.cos(el_rad)
+            offset_dir = np.array(
+                [horiz * side * math.sin(az_rad), horiz * math.cos(az_rad), elev_sign * math.sin(el_rad)],
+                dtype=np.float64,
+            )
+            cam_pos = plat_ras + 105.0 * offset_dir
+            cam.SetFocalPoint(float(plat_ras[0]), float(plat_ras[1]), float(plat_ras[2]))
+            cam.SetPosition(float(cam_pos[0]), float(cam_pos[1]), float(cam_pos[2]))
+            cam.SetViewUp(0.0, 0.0, 1.0)
+            ren.ResetCameraClippingRange()
+            force_render = getattr(view, "forceRender", None)
+            if callable(force_render):
+                force_render()
+            return True
+        except Exception as exc:  # noqa: BLE001 - camera focus is pure UX and must never fail workflow/headless mocks
+            _LOGGER.debug("ImplantVNShellView._focus_3d_camera_on_pose skipped (%s)", type(exc).__name__)
+            return False
+
+    def _begin_sync_busy(self, message: Optional[str] = None) -> None:
+        """Refcounted WaitCursor + painted busy bar for short synchronous UI operations (no processEvents)."""
+        depth = int(getattr(self, "_sync_busy_depth", 0) or 0) + 1
+        self._sync_busy_depth = depth
+        if depth > 1:
+            return
+        bar = getattr(self, "_busy_progress", None)
+        if bar is not None and callable(getattr(bar, "setVisible", None)):
+            try:
+                bar.setVisible(True)
+                repaint_bar = getattr(bar, "repaint", None)
+                if callable(repaint_bar):
+                    repaint_bar()
+            except (RuntimeError, ValueError) as exc:
+                _LOGGER.debug("ImplantVNShellView._begin_sync_busy: setVisible skipped (%s)", type(exc).__name__)
+        status_lbl = getattr(self, "_status_label", None)
+        self._sync_busy_prev_status = None
+        self._sync_busy_active_message = None
+        if message and status_lbl is not None and callable(getattr(status_lbl, "setText", None)):
+            try:
+                raw_prev = getattr(status_lbl, "text", "")
+                self._sync_busy_prev_status = str(raw_prev() if callable(raw_prev) else raw_prev or "")
+                self._sync_busy_active_message = str(message)
+                status_lbl.setText(str(message))
+                repaint_lbl = getattr(status_lbl, "repaint", None)
+                if callable(repaint_lbl):
+                    repaint_lbl()
+            except (RuntimeError, TypeError, ValueError) as exc:
+                _LOGGER.debug("ImplantVNShellView._begin_sync_busy: status skipped (%s)", type(exc).__name__)
+                self._sync_busy_prev_status = None
+                self._sync_busy_active_message = None
+        app = getattr(qt, "QApplication", None) if qt is not None else None
+        qt_ns = getattr(qt, "Qt", None) if qt is not None else None
+        wait_cursor = getattr(qt_ns, "WaitCursor", None)
+        set_cursor = getattr(app, "setOverrideCursor", None)
+        if wait_cursor is not None and callable(set_cursor):
+            cursor_arg = wait_cursor
+            qcursor_cls = getattr(qt, "QCursor", None)
+            if callable(qcursor_cls):
+                try:
+                    cursor_arg = qcursor_cls(wait_cursor)
+                except (RuntimeError, TypeError, ValueError):
+                    cursor_arg = wait_cursor
+            try:
+                set_cursor(cursor_arg)
+                self._sync_busy_cursor_set = True
+            except (RuntimeError, TypeError, ValueError, AttributeError) as exc:
+                _LOGGER.debug("ImplantVNShellView._begin_sync_busy: setOverrideCursor skipped (%s)", type(exc).__name__)
+
+    def _end_sync_busy(self) -> None:
+        depth = int(getattr(self, "_sync_busy_depth", 0) or 0)
+        if depth <= 0:
+            self._sync_busy_depth = 0
+            return
+        depth -= 1
+        self._sync_busy_depth = depth
+        if depth > 0:
+            return
+        prev_status = getattr(self, "_sync_busy_prev_status", None)
+        active_msg = getattr(self, "_sync_busy_active_message", None)
+        self._sync_busy_prev_status = None
+        self._sync_busy_active_message = None
+        if prev_status is not None and active_msg is not None:
+            status_lbl = getattr(self, "_status_label", None)
+            if status_lbl is not None and callable(getattr(status_lbl, "setText", None)):
+                try:
+                    raw_cur = getattr(status_lbl, "text", "")
+                    cur_txt = str(raw_cur() if callable(raw_cur) else raw_cur or "")
+                    if cur_txt == active_msg:
+                        status_lbl.setText(prev_status)
+                except (RuntimeError, TypeError, ValueError):
+                    pass
+        app = getattr(qt, "QApplication", None) if qt is not None else None
+        restore_cursor = getattr(app, "restoreOverrideCursor", None)
+        if getattr(self, "_sync_busy_cursor_set", False) and callable(restore_cursor):
+            try:
+                restore_cursor()
+            except (RuntimeError, TypeError, ValueError, AttributeError) as exc:
+                _LOGGER.debug("ImplantVNShellView._end_sync_busy: restoreOverrideCursor skipped (%s)", type(exc).__name__)
+            self._sync_busy_cursor_set = False
+        if int(getattr(self, "_busy_depth", 0) or 0) == 0:
+            bar = getattr(self, "_busy_progress", None)
+            if bar is not None and callable(getattr(bar, "setVisible", None)):
+                try:
+                    bar.setVisible(False)
+                except (RuntimeError, ValueError) as exc:
+                    _LOGGER.debug("ImplantVNShellView._end_sync_busy: setVisible skipped (%s)", type(exc).__name__)
+
     def _on_pose_change(self) -> None:
-        # Invalidate now, even if drag and Undo occur in the same Qt event loop.
-        if self.session.is_real_case() and (
-            self.session.real_decision_pose is not None
-            or getattr(self.decision_panel, "context", None) is not None
-        ):
-            self.session.clear_decision()
-            self.decision_panel.clear()
-        if self.guide_export_panel is not None:
-            self.guide_export_panel.refresh()
-        self.request_refresh()
+        self._begin_sync_busy("Đang tính lại vùng an toàn sau khi chỉnh vị trí…")
+        try:
+            # Invalidate now, even if drag and Undo occur in the same Qt event loop.
+            if self.session.is_real_case() and (
+                self.session.real_decision_pose is not None
+                or getattr(self.decision_panel, "context", None) is not None
+            ):
+                self.session.clear_decision()
+                self.decision_panel.clear()
+            if self.guide_export_panel is not None:
+                self.guide_export_panel.refresh()
+            self.request_refresh()
+        finally:
+            self._end_sync_busy()
 
     def _on_windows_changed(self) -> None:
         if self.session_adapter is not None:
@@ -2094,8 +2452,8 @@ class ImplantVNShellView:
                 self._load_stage_timer = t
             try:
                 t.timeout.disconnect()
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # noqa: BLE001
+                _LOGGER.debug("ImplantVNShellView: timer disconnect skipped (%s)", type(exc).__name__)
             t.timeout.connect(fn)
             t.start()
 
@@ -2862,8 +3220,8 @@ class ImplantVNShellView:
                 if partial is not None and callable(getattr(partial, "remove_all", None)):
                     try:
                         partial.remove_all()
-                    except Exception:  # noqa: BLE001
-                        pass
+                    except Exception as cleanup_exc:  # noqa: BLE001
+                        _LOGGER.debug("ImplantVNShellView: partial scene cleanup skipped (%s)", type(cleanup_exc).__name__)
                 self._loading = False
                 self._set_load_busy(False)
                 self._set_status(f"BLOCKED: không nạp được ca demo: {exc}")
@@ -3043,33 +3401,48 @@ class ImplantVNShellView:
         """Open/focus the guarded Step 7 drill protocol panel (called by StudioTopBar)."""
         if self._loading or self._closing:
             return False
-        if self.chairside is not None and hasattr(self.chairside, "open_drill_protocol"):
-            return bool(self.chairside.open_drill_protocol())
-        if self.session is None or self.session.demo_bundle is None:
-            self._set_status("Chưa mở ca: hãy mở ca mẫu hoặc ca phòng khám trước khi xem Bảng khoan.")
-            return False
-        if self.session.layers.mode != "clinician" or self.session.gate.is_intake_blocked is not False:
-            self._set_status("Bảng khoan chỉ khả dụng ở chế độ bác sĩ khi hồ sơ không bị khóa QC.")
-            return False
-        self._on_select_step(7)
-        if self.session.current_step != 7:
-            return False
-        guide = self.guide_export_panel
-        if guide is not None:
-            drill_avail_fn = getattr(guide, "_drill_available", None)
-            can_drill = bool(drill_avail_fn()) if callable(drill_avail_fn) else False
-            drill_box = getattr(guide, "drill_box", None)
-            if can_drill and drill_box is not None:
-                drill_box.collapsed = False
-                refresh_drill = getattr(guide, "_refresh_drill", None)
-                if callable(refresh_drill) and getattr(guide, "drill_panel", None) is None:
-                    refresh_drill()
-            elif not can_drill:
-                self._set_status(
-                    "Đã mở Bước 7 · Bảng khoan: ca phòng khám / kiểm định cần bộ kit hãng đã đối chiếu "
-                    "(không tự kích hoạt kit mô phỏng V2-03)."
-                )
-        return True
+        prev_step = getattr(self.session, "current_step", None) if self.session is not None else None
+        self._begin_sync_busy("Đang xử lý trình tự mũi khoan & cữ 3D…")
+        try:
+            if self.chairside is not None and hasattr(self.chairside, "open_drill_protocol"):
+                opened = bool(self.chairside.open_drill_protocol())
+                now_step = getattr(self.session, "current_step", None) if self.session is not None else None
+                if (
+                    opened
+                    and not (prev_step != 7 and now_step == 7)
+                    and callable(getattr(self.session, "current_real_pose", None))
+                ):
+                    self._focus_3d_camera_on_pose(self.session.current_real_pose())
+                return opened
+            if self.session is None or self.session.demo_bundle is None:
+                self._set_status("Chưa mở ca: hãy mở ca mẫu hoặc ca phòng khám trước khi xem Bảng khoan.")
+                return False
+            if self.session.layers.mode != "clinician" or self.session.gate.is_intake_blocked is not False:
+                self._set_status("Bảng khoan chỉ khả dụng ở chế độ bác sĩ khi hồ sơ không bị khóa QC.")
+                return False
+            self._on_select_step(7)
+            if self.session.current_step != 7:
+                return False
+            guide = self.guide_export_panel
+            if guide is not None:
+                drill_avail_fn = getattr(guide, "_drill_available", None)
+                can_drill = bool(drill_avail_fn()) if callable(drill_avail_fn) else False
+                drill_box = getattr(guide, "drill_box", None)
+                if can_drill and drill_box is not None:
+                    drill_box.collapsed = False
+                    refresh_drill = getattr(guide, "_refresh_drill", None)
+                    if callable(refresh_drill) and getattr(guide, "drill_panel", None) is None:
+                        refresh_drill()
+                elif not can_drill:
+                    self._set_status(
+                        "Đã mở Bước 7 · Bảng khoan: ca phòng khám / kiểm định cần bộ kit hãng đã đối chiếu "
+                        "(không tự kích hoạt kit mô phỏng V2-03)."
+                    )
+            if callable(getattr(self.session, "current_real_pose", None)):
+                self._focus_3d_camera_on_pose(self.session.current_real_pose())
+            return True
+        finally:
+            self._end_sync_busy()
 
     def _poll_export_pdf(self) -> None:
         import time
@@ -3115,7 +3488,12 @@ class ImplantVNShellView:
 
                 sections, case_id, target = future.result()
                 out = _render_draft_pdf(sections, case_id, target)
-                self._set_status(f"Đã xuất PDF Nháp (Trải nghiệm): {Path(out).name}")
+                self._set_status(
+                    self._format_draft_pdf_status_vi(
+                        out,
+                        bundle=getattr(self.session, "demo_bundle", None),
+                    )
+                )
             except Exception as exc:  # noqa: BLE001
                 self._set_status(self._export_blocked_text(exc))
             finally:
@@ -3200,7 +3578,12 @@ class ImplantVNShellView:
                 return None
             if is_draft_pdf:
                 out = self.session.export_draft_report(self.pdf_output_dir)
-                self._set_status(f"Đã xuất PDF Nháp (Trải nghiệm): {Path(out).name}")
+                self._set_status(
+                    self._format_draft_pdf_status_vi(
+                        out,
+                        bundle=getattr(self.session, "demo_bundle", None),
+                    )
+                )
                 return out
             actor = self._actor_id()
             seq_provider = getattr(self, "drilling_sequence_provider", None)
@@ -3223,6 +3606,18 @@ class ImplantVNShellView:
         finally:
             self._loading = False
             self._set_pdf_busy(False)
+
+    @staticmethod
+    def _format_draft_pdf_status_vi(out_path: Any, bundle: Any = None) -> str:
+        """Clinician-facing draft PDF status banner without leaking raw bundle slugs."""
+        name_low = Path(out_path).name.lower() if out_path is not None else ""
+        case_key = str(getattr(bundle, "case_key", "") or "").lower()
+        pathway = str(getattr(bundle, "pathway", "") or "").lower()
+        if case_key == "real_lower" or "real_lower" in name_low or pathway == "mandible":
+            return "Đã xuất PDF Nháp (Ca mẫu hàm dưới · chưa duyệt)"
+        if case_key == "real_upper" or "real_upper" in name_low or pathway == "maxilla":
+            return "Đã xuất PDF Nháp (Ca mẫu hàm trên · chưa duyệt)"
+        return "Đã xuất PDF Nháp (Trải nghiệm · chưa duyệt)"
 
     def _on_export_xnav(self) -> None:
         if (
@@ -3291,6 +3686,12 @@ class ImplantVNShellView:
         except Exception as exc:  # noqa: BLE001
             self._set_status(f"BLOCKED: {exc}")
         self.refresh()
+        if step_idx == 3:
+            self._sync_step3_ios_and_camera(3)
+        else:
+            self._restore_unregistered_ios_from_step3()
+        if step_idx == 7 and callable(getattr(self.session, "current_real_pose", None)):
+            self._focus_3d_camera_on_pose(self.session.current_real_pose())
 
     def _on_begin_review(self, step_idx: int) -> None:
         if not self._review_allowed():
@@ -3417,6 +3818,7 @@ class ImplantVNShellView:
         self._cancel_shell_async_jobs()
         self._bone_opacity_user_adjusted = False
         self._case_picker_expanded = False
+        self._restore_unregistered_ios_from_step3()
         self._ai_studio_bundle_ref = None
         if self.ai_studio_panel is not None and hasattr(self.ai_studio_panel, "reset_case_state"):
             self.ai_studio_panel.reset_case_state()
@@ -3494,6 +3896,22 @@ class ImplantVNShellView:
             widget.setPlainText(text)
 
     def _refresh_impl(self) -> None:
+        session = getattr(self, "session", None)
+        if session is not None:
+            try:
+                setattr(session, "_shell_refreshing", True)
+            except Exception as exc:  # noqa: BLE001
+                _LOGGER.debug("ImplantVNShellView: set _shell_refreshing=True skipped (%s)", type(exc).__name__)
+        try:
+            self._refresh_impl_body()
+        finally:
+            if session is not None:
+                try:
+                    setattr(session, "_shell_refreshing", False)
+                except Exception as exc:  # noqa: BLE001
+                    _LOGGER.debug("ImplantVNShellView: set _shell_refreshing=False skipped (%s)", type(exc).__name__)
+
+    def _refresh_impl_body(self) -> None:
         demo = self.session.demo_mode
         is_patient = self.session.layers.mode == "patient_consultation"
         busy = self.is_busy

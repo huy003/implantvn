@@ -179,10 +179,21 @@ def compute_reslice_matrices(
     a_ras = frame.T_ras[:3, 2]
     c_ras = frame.T_ras[:3, 3]
 
-    # Slice_BL: X=u_ras, Y=-a_ras (crest up, apex down), N=u_ras x (-a_ras) = v_ras
-    slice_bl = _build_slice_matrix(u_ras, -a_ras, v_ras, c_ras, name="Slice_BL")
-    # Slice_MD: X=v_ras, Y=-a_ras (crest up, apex down), N=v_ras x (-a_ras) = -u_ras
-    slice_md = _build_slice_matrix(v_ras, -a_ras, -u_ras, c_ras, name="Slice_MD")
+    # Enforce world-Superior (+Z in RAS / +S in LPS) vertical view-up on longitudinal
+    # slices (Slice_BL / Green, Slice_MD / Yellow) regardless of jaw arch.
+    # On mandible implants (a_ras[2] <= 0), -a_ras points up; on maxilla implants
+    # (a_ras[2] > 0), +a_ras points up. Negating N when flipping Y preserves right-handed
+    # det(R) = +1 and keeps horizontal slice axis X (no left/right mirror).
+    if float(a_ras[2]) > 0.0:
+        # Slice_BL: X=u_ras, Y=+a_ras (Superior up), N=u_ras x a_ras = -v_ras
+        slice_bl = _build_slice_matrix(u_ras, a_ras, -v_ras, c_ras, name="Slice_BL")
+        # Slice_MD: X=v_ras, Y=+a_ras (Superior up), N=v_ras x a_ras = u_ras
+        slice_md = _build_slice_matrix(v_ras, a_ras, u_ras, c_ras, name="Slice_MD")
+    else:
+        # Slice_BL: X=u_ras, Y=-a_ras (crest up, apex down), N=u_ras x (-a_ras) = v_ras
+        slice_bl = _build_slice_matrix(u_ras, -a_ras, v_ras, c_ras, name="Slice_BL")
+        # Slice_MD: X=v_ras, Y=-a_ras (crest up, apex down), N=v_ras x (-a_ras) = -u_ras
+        slice_md = _build_slice_matrix(v_ras, -a_ras, -u_ras, c_ras, name="Slice_MD")
     # Slice_AxialImplant: X=u_ras, Y=v_ras, N=a_ras
     slice_axial = _build_slice_matrix(u_ras, v_ras, a_ras, c_ras, name="Slice_AxialImplant")
 

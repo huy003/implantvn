@@ -273,6 +273,7 @@ def prepare_poses(
     direction=None,
     reference_up_lps=None,
     extra_anchor_points_lps: Sequence[Any] = (),
+    site_params: Any = None,
 ):
     """Prepare closed IOS ROI and footprint for one or more implant poses (plus optional window anchors)."""
     plan_list = tuple(plans)
@@ -298,7 +299,7 @@ def prepare_poses(
             raise GuidePipelineError("Hướng lắp phải đi từ mặt nhai vào mô.")
         up = -np.asarray(direction)
     vertices, faces = ios_close._check_input(*mesh)
-    prm = gp.default_arch_site_params()
+    prm = site_params if site_params is not None else gp.default_arch_site_params()
     surfaces = [gp.axis_point_at_surface(p.platform_lps, p.axis_lps, vertices, prm) for p in plan_list]
     win_pts = [np.asarray(pt, dtype=np.float64) for pt in extra_anchor_points_lps]
     offset = gp.PREVIEW_SPACING_MM if preview else preset.value("guide.offset_mm")
@@ -563,7 +564,7 @@ def format_sleeve_diagnostic(diag: Optional[SleeveOffsetDiagnostic]) -> str:
     if diag is None or diag.sleeve_offset_mm is None:
         reason = "Chưa có dữ liệu" if diag is None else diag.reason
         return f"UNKNOWN · Chưa xác định khe hở ống dẫn: {reason}"
-    src_note = "nhập tay" if diag.source == "manual_offset_override" else "tự động BSR"
+    src_note = "nhập tay" if diag.source == "manual_offset_override" else "tự động theo chuẩn"
     tissue_txt = (
         ""
         if diag.tissue_thickness_along_axis_mm is None
@@ -765,6 +766,40 @@ def build_undercut_heatmap_polydata_ras(
     return poly, lut, (0.0, vmax), active_name
 
 
+_UNDERCUT_HEATMAP_LIFT_MM = 0.06
+
+
+def _offset_vertices_along_outward_normals(
+    vertices_lps: np.ndarray,
+    faces: np.ndarray,
+    offset_mm: float = _UNDERCUT_HEATMAP_LIFT_MM,
+) -> np.ndarray:
+    """Displace closed-mesh overlay vertices slightly outward to eliminate 3D coplanar Z-fighting."""
+    verts = np.asarray(vertices_lps, dtype=np.float64)
+    tris = np.asarray(faces, dtype=np.int64)
+    if verts.ndim != 2 or verts.shape[1] != 3 or tris.ndim != 2 or tris.shape[1] != 3 or len(tris) == 0:
+        return verts
+    if not math.isfinite(offset_mm) or offset_mm <= 0.0:
+        return verts
+    v0 = verts[tris[:, 0]]
+    v1 = verts[tris[:, 1]]
+    v2 = verts[tris[:, 2]]
+    fn = np.cross(v1 - v0, v2 - v0)
+    # Orient outward for consistently wound closed meshes using signed volume sign.
+    vol6 = float(np.sum(np.einsum("ij,ij->i", v0, fn)))
+    if math.isfinite(vol6) and vol6 < 0.0:
+        fn = -fn
+    vnorm = np.zeros_like(verts)
+    np.add.at(vnorm, tris[:, 0], fn)
+    np.add.at(vnorm, tris[:, 1], fn)
+    np.add.at(vnorm, tris[:, 2], fn)
+    lens = np.linalg.norm(vnorm, axis=1)
+    good = np.isfinite(lens) & (lens > 1e-12)
+    out = verts.copy()
+    out[good] += (vnorm[good] / lens[good, None]) * float(offset_mm)
+    return out
+
+
 def publish_undercut_heatmap_node(
     vertices_lps: Any,
     faces: Any,
@@ -773,14 +808,30 @@ def publish_undercut_heatmap_node(
     name: str = UNDERCUT_HEATMAP_NAME,
     scalar_mode: str = "undercut_angle_deg",
     opacity: float = 0.92,
+    normal_offset_mm: float = _UNDERCUT_HEATMAP_LIFT_MM,
 ) -> Any:
     """Publish a non-persistent MRML 3D scalar heatmap model node for Step 7 undercut inspection."""
     import slicer
 
+    verts_disp = vertices_lps
+    if normal_offset_mm and float(normal_offset_mm) > 0.0:
+        try:
+            v_chk = gp._strict_points_3d(vertices_lps, min_points=3, name="Đỉnh lưới bản đồ vùng lẹm")
+            f_chk = _strict_heatmap_faces(faces, len(v_chk))
+            verts_disp = _offset_vertices_along_outward_normals(v_chk, f_chk, float(normal_offset_mm))
+        except GuidePipelineError:
+            verts_disp = vertices_lps
     poly, lut, srange, active_name = build_undercut_heatmap_polydata_ras(
-        vertices_lps, faces, undercut_scalars, scalar_mode=scalar_mode,
+        verts_disp, faces, undercut_scalars, scalar_mode=scalar_mode,
     )
     scene = slicer.mrmlScene
+    try:
+        from vtkmodules.vtkRenderingCore import vtkMapper
+
+        if hasattr(vtkMapper, "SetResolveCoincidentTopologyToPolygonOffset"):
+            vtkMapper.SetResolveCoincidentTopologyToPolygonOffset()
+    except Exception:  # noqa: BLE001 - optional in headless stubs
+        pass
     color_node = scene.GetFirstNodeByName(_UNDERCUT_COLOR_NODE_NAME) if hasattr(scene, "GetFirstNodeByName") else None
     if color_node is None and hasattr(scene, "AddNewNodeByClass"):
         try:
@@ -912,7 +963,7 @@ def simulated_drill_inputs(plan, teeth, jaw, *, reference_up_lps=None):
     kit = ProtocolKitSpec(
         .5, (18, 26), hp.kit_ref, (demo.catalog_ref,), hp,
         implant_ref=demo.catalog_ref, sleeve_ref="sim-S", catalog_version="simulation",
-        source="Mô phỏng V2-03 · Ø mẫu Blue Sky Bio · cữ bsr_observed",
+        source="Mô phỏng V2-03 · Ø mẫu tham khảo · cữ tham khảo kỹ thuật",
         drills=(DrillSpec("sim-P", "pilot", 2, 18), DrillSpec("sim-T", "twist", 2.5, 26),
                 DrillSpec("sim-F", "final", 3, 26)), drill_stop=stop)
     return demo, sleeve, kit, review_catalog(saved, catalog), opening
@@ -1098,12 +1149,13 @@ def run_pose_with_options(
     extra_plans: Sequence[ImplantPlan] = (),
     windows: Sequence[Any] = (),
     preview: bool = False,
+    site_params: Any = None,
 ):
     """The pose shortcut fixes its own footprint. Supply V2-08, multi-sleeve & windows at the common CAD entry."""
     start = perf_counter()
     options = options or GuideOptions()
     preset = load_guide_preset(preset_path)
-    prm = gp.default_arch_site_params()
+    prm = site_params if site_params is not None else gp.default_arch_site_params()
     ref_up = (
         reference_up_lps
         if reference_up_lps is not None
@@ -1133,6 +1185,7 @@ def run_pose_with_options(
         direction=options.insertion_direction,
         reference_up_lps=ref_up,
         extra_anchor_points_lps=window_centers,
+        site_params=prm,
     )
     direction, rim = _pose_footprint(closed, options)
     site = closed.site
