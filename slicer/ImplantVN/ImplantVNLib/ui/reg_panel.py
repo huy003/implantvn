@@ -154,12 +154,13 @@ class RegistrationPanel:
         layout.addWidget(auto)
         self._auto_btn = auto
         auto_cancel = qt.QPushButton("Hủy ghép tự động")
-        auto_cancel.clicked.connect(self.cancel_auto)
+        auto_cancel.clicked.connect(lambda _c=False: self.cancel_auto(user_initiated=True))
         auto_cancel.setVisible(False)
         layout.addWidget(auto_cancel)
         self._auto_cancel_btn = auto_cancel
         self._auto_pose = None
         self._auto_done_for = None
+        self._auto_cancelled_by_user = False
         self.last_proposal = None
         self._run_btn = qt.QPushButton("Chạy khớp IOS ↔ CBCT")
         self._run_btn.clicked.connect(self._run)
@@ -194,7 +195,7 @@ class RegistrationPanel:
         layout.addWidget(self._manual)
         self._manual.setEnabled(False)
 
-        self._status = qt.QLabel("Chọn lưới IOS để bắt đầu.")
+        self._status = qt.QLabel("Chưa chạy ghép tự động. Chọn lưới IOS để bắt đầu.")
         self._status.setWordWrap(True)
         layout.addWidget(self._status)
         self._build_bite(layout)
@@ -576,7 +577,8 @@ class RegistrationPanel:
             self._tooth_count.setValue(0)
             self._tooth_count.blockSignals(False)
             if self._preset is not None:
-                self._status.setText("Chọn lưới IOS để bắt đầu.")
+                self._auto_cancelled_by_user = False
+                self._status.setText("Chưa chạy ghép tự động. Chọn lưới IOS để bắt đầu.")
             self._sync_ios_mesh_visibility()
         enabled = self._enabled()
         self.widget.setVisible(self.session.is_real_case())
@@ -642,13 +644,18 @@ class RegistrationPanel:
         self._sync_auto_controls()
         return was_busy
 
-    def cancel_auto(self, *_args: Any) -> None:
+    def cancel_auto(self, *_args: Any, user_initiated: bool = True) -> None:
         """Hủy đề xuất ghép tự động đang chạy bằng cách tăng bộ đếm thế hệ; không chạm ReviewGraph."""
         was_busy = self._invalidate_auto_job()
         if was_busy and not getattr(self, "_disposed", False):
             status = getattr(self, "_status", None)
             if status is not None and hasattr(status, "setText"):
-                status.setText("Đã hủy ghép tự động. Bấm 'Ghép tự động' hoặc đặt mốc để thử lại.")
+                if user_initiated:
+                    self._auto_cancelled_by_user = True
+                    status.setText("Đã hủy ghép tự động. Bấm 'Ghép tự động' hoặc đặt mốc để thử lại.")
+                else:
+                    self._auto_cancelled_by_user = False
+                    status.setText("Chưa chạy ghép tự động. Chọn lưới IOS hoặc bấm 'Ghép tự động'.")
             shell_refresh = getattr(self, "_shell_refresh", None)
             if callable(shell_refresh):
                 shell_refresh()
@@ -1310,6 +1317,7 @@ class RegistrationPanel:
             workflow_mode = self.session.workflow_mode
             preset = self._preset
             context = (bundle, model, mesh_index, workflow_mode, generation)
+            self._auto_cancelled_by_user = False
 
             self._status.setText(_AUTO_BUSY_STATUS)
             executor = self._ensure_auto_executor()

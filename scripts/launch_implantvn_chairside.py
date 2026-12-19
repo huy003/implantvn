@@ -597,7 +597,7 @@ class ChairsideWindow:
             self.window.showMaximized()
         self.slicer.app.processEvents()
         if args.case:
-            shell.open_case(args.case)
+            shell.open_case(args.case, async_load=False)
             self.slicer.app.processEvents()
             session = shell.session
             if (getattr(session.demo_bundle, "case_key", None) != args.case

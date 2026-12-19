@@ -59,6 +59,54 @@ from ..logic.reslice_measure_step import (
 from ..logic.workflow_gate import WorkflowGateError, is_ai_actor
 
 _VIEW_NAMES = {"long_mesiodistal": "Yellow", "long_buccolingual": "Green", "cross_axial": "Red"}
+_STANDARD_SLICE_ORIENTATIONS: tuple[tuple[str, str], ...] = (
+    ("Red", "SetOrientationToAxial"),
+    ("Green", "SetOrientationToCoronal"),
+    ("Yellow", "SetOrientationToSagittal"),
+)
+
+
+def _humanize_mpr_warning(text: str) -> str:
+    """Remove raw parameter identifiers from clinician-facing Vietnamese MPR status text."""
+    return (
+        str(text or "")
+        .replace(" (bl_dir_lps)", "")
+        .replace("(bl_dir_lps)", "")
+        .replace("bl_dir_lps", "hướng ngoài–trong")
+    )
+
+
+def reset_slice_orientations_to_standard(nodes_by_name: dict[str, Any] | None = None) -> list[str]:
+    """Reset Red/Green/Yellow slice nodes to Axial/Coronal/Sagittal before fit_views()."""
+    if nodes_by_name is None:
+        try:
+            import slicer  # type: ignore
+
+            app = getattr(slicer, "app", None)
+            lm = app.layoutManager() if app is not None and callable(getattr(app, "layoutManager", None)) else None
+        except ImportError:
+            return []
+        if lm is None:
+            return []
+        nodes_by_name = {}
+        for name, _setter in _STANDARD_SLICE_ORIENTATIONS:
+            sw = lm.sliceWidget(name) if callable(getattr(lm, "sliceWidget", None)) else None
+            node = sw.mrmlSliceNode() if sw is not None and callable(getattr(sw, "mrmlSliceNode", None)) else None
+            if node is not None:
+                nodes_by_name[name] = node
+    reset_names: list[str] = []
+    for name, setter_name in _STANDARD_SLICE_ORIENTATIONS:
+        node = nodes_by_name.get(name)
+        if node is None:
+            continue
+        setter = getattr(node, setter_name, None)
+        if callable(setter):
+            setter()
+            upd = getattr(node, "UpdateMatrices", None)
+            if callable(upd):
+                upd()
+            reset_names.append(name)
+    return reset_names
 _RULERS = {
     "distance": ("vtkMRMLMarkupsLineNode", 2, "Đo khoảng cách thẳng giữa 2 điểm bề mặt (mm)"),
     "angle": ("vtkMRMLMarkupsFiducialNode", 4, "Đặt 4 điểm theo thứ tự hai đoạn 1→2 và 3→4"),
@@ -626,6 +674,7 @@ class ResliceMeasurePanel:
         self.profile = qt.QPlainTextEdit()
         self.profile.setReadOnly(True)
         self.profile.setPlaceholderText(GRAY_VALUE_LABEL)
+        self.profile.setMinimumHeight(88)
         self.profile.setMaximumHeight(130)
         layout.addRow(self.profile)
 
@@ -1017,7 +1066,7 @@ class ResliceMeasurePanel:
     def refresh(self) -> None:
         if self.step.sync_case():
             _qt_set_checked(self.follow, False)
-            self._restore_views()
+            self._restore_views(reset_standard=True)
             self._drop_rulers_internal()
             self._drop_tool_markups_internal()
             self._reset_measurements_internal()
@@ -1124,10 +1173,10 @@ class ResliceMeasurePanel:
                 if composite.GetBackgroundVolumeID() != volume_id:
                     composite.SetBackgroundVolumeID(volume_id)
             self._mpr_key = key
-            self.mpr_status.setText(warning or planes.frame.warning or "")
+            self.mpr_status.setText(_humanize_mpr_warning(warning or planes.frame.warning or ""))
         except _GEOMETRY_ERRORS as exc:
             self._restore_views()
-            self.mpr_status.setText(str(exc))
+            self.mpr_status.setText(_humanize_mpr_warning(str(exc)))
 
     def _capture_views(self, widgets: dict[str, Any]) -> None:
         import vtk  # type: ignore
@@ -1141,7 +1190,15 @@ class ResliceMeasurePanel:
             old.DeepCopy(node.GetSliceToRAS())
             self._views.append((node, old, composite, composite.GetBackgroundVolumeID(), volume.GetID()))
 
-    def _restore_views(self) -> None:
+    def _restore_views(self, *, reset_standard: bool = False) -> None:
+        if reset_standard:
+            # Case switch/reopen: discard stale oblique SliceToRAS and restore Axial/Coronal/Sagittal.
+            if self._views:
+                self.step.session.last_reslice = None
+            self._views.clear()
+            self._mpr_key = None
+            reset_slice_orientations_to_standard()
+            return
         for node, matrix, composite, background, volume_id in self._views:
             if composite.GetBackgroundVolumeID() == volume_id:
                 node.GetSliceToRAS().DeepCopy(matrix)

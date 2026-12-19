@@ -1449,6 +1449,7 @@ def _make_shell_fake_qt_and_ctk():
         def __init__(self, *args, **kwargs) -> None:
             super().__init__(*args, **kwargs)
             self._tabs: List[Tuple[_W, str]] = []
+            self._tab_tooltips: dict[int, str] = {}
             self._cur = -1
             self.currentChanged = _Sig()
 
@@ -1461,6 +1462,12 @@ def _make_shell_fake_qt_and_ctk():
 
         def tabText(self, idx: int) -> str:
             return self._tabs[idx][1]
+
+        def setTabToolTip(self, idx: int, tip: str) -> None:
+            self._tab_tooltips[idx] = str(tip)
+
+        def tabToolTip(self, idx: int) -> str:
+            return self._tab_tooltips.get(idx, "")
 
         def widget(self, idx: int):
             return self._tabs[idx][0]
@@ -1661,7 +1668,8 @@ def test_main_shell_wires_ai_studio_panel_tab_indices_and_guarded_flow(
     # 1. Existing tab indices 0 and 1 MUST be unchanged; AI Studio sits at tab 2.
     assert shell._tabs.count == 3
     assert shell._tabs.tabText(0) == "Quy trình"
-    assert shell._tabs.tabText(1) == "Kiểm định / Audit"
+    assert shell._tabs.tabText(1) == "Kiểm định"
+    assert shell._tabs.tabToolTip(1) == "Kiểm định / Audit"
     assert shell._tabs.tabText(2) == "AI Đề xuất (Nháp)"
     shell._tabs.setCurrentIndex(1)
     assert shell._tabs.currentIndex == 1

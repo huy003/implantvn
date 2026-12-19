@@ -6,6 +6,7 @@ are delegated to ``logic.shell_logic.ShellSession`` and ``ivn.*``.
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import logging
 import math
@@ -688,6 +689,19 @@ class ImplantVNShellView:
         self.chairside: Any = None
         self._loading = False
         self._closing = False
+        self._shell_executor: Optional[ThreadPoolExecutor] = None
+        self._load_gen: int = 0
+        self._load_job: Any = None
+        self._load_timer: Any = None
+        self._load_stage_fn: Optional[Callable[[], None]] = None
+        self._load_stage_timer: Any = None
+        self._load_busy_held: bool = False
+        self._pdf_gen: int = 0
+        self._pdf_job: Any = None
+        self._pdf_timer: Any = None
+        self._pdf_busy_held: bool = False
+        self._busy_depth: int = 0
+        self._last_max_main_thread_tick_ms: float = 0.0
         self._text_cache: Dict[int, str] = {}
         self._demo_texts: Dict[int, Any] = {}
         self._syncing_step_buttons = False
@@ -831,7 +845,7 @@ class ImplantVNShellView:
         for key, text in (("real_lower", "Mở Ca Mẫu Thật: Hàm dưới"), ("real_upper", "Mở Ca Mẫu Thật: Hàm trên")):
             b = qt.QPushButton(text)
             b.setSizePolicy(qt.QSizePolicy.Ignored, qt.QSizePolicy.Fixed)
-            b.clicked.connect(lambda _c=False, k=key: self.open_case(k))
+            b.clicked.connect(lambda _c=False, k=key: self.open_case_async(k))
             quick.addWidget(b)
             self._quick_buttons[key] = b
             b.setVisible(self._demo_case_combo.findData(key) >= 0)
@@ -843,7 +857,7 @@ class ImplantVNShellView:
         advanced.addWidget(self._case_picker_toggle_btn)
         advanced.addWidget(self._quick_row_widget)
         self._load_btn = qt.QPushButton("Nạp ca đã chọn")
-        self._load_btn.clicked.connect(lambda _c=False: self._on_load_demo())
+        self._load_btn.clicked.connect(lambda _c=False: self._on_load_demo(allow_async=True))
         picker.addWidget(self._load_btn)
         advanced.addWidget(self._case_picker)
 
@@ -969,7 +983,9 @@ class ImplantVNShellView:
         audit_layout.addWidget(self._audit_text)
         self._debug_layout = audit_layout
         audit_layout.addStretch(1)
-        self._tabs.addTab(audit_tab, "Kiểm định / Audit")
+        self._tabs.addTab(audit_tab, "Kiểm định")
+        if hasattr(self._tabs, "setTabToolTip"):
+            self._tabs.setTabToolTip(1, "Kiểm định / Audit")
 
         def _on_tab_changed(_i: int) -> None:
             self._refresh_audit_text()
@@ -1836,7 +1852,15 @@ class ImplantVNShellView:
         )
         self.request_refresh()
 
-    def _before_case_change(self, *, opening_clinic: bool = False) -> None:
+    def _before_case_change(
+        self,
+        *,
+        opening_clinic: bool = False,
+        cancel_async: bool = True,
+        reset_mpr: bool = True,
+    ) -> None:
+        if cancel_async:
+            self._cancel_shell_async_jobs(include_open=True)
         self._bone_opacity_user_adjusted = False
         self._case_picker_expanded = False
         self._ai_studio_bundle_ref = None
@@ -1845,22 +1869,51 @@ class ImplantVNShellView:
         self._drop_pano()
         self._drop_tooth_seg()
         self._drop_mesh_io()
+        # Clear panel observers/nodes on EVERY case switch/reopen (prevents stale MRML churn & leaks).
+        guide = self.guide_export_panel
+        if guide is not None:
+            guide.clear_scene()
+            if opening_clinic or self.session.is_clinic_case():
+                for selector in (guide.ios, guide.rim, guide.implant_axis, guide.direction, guide.window):
+                    selector.setCurrentNode(None)
+        edit = self.implant_edit_panel
+        if edit is not None and callable(getattr(edit, "_drop_editor", None)):
+            edit._drop_editor()
+        reg = self.reg_panel
+        if reg is not None and callable(getattr(reg, "clear_scene", None)):
+            reg._auto_cancelled_by_user = False
+            reg.clear_scene()
+        reslice = self.reslice_measure_panel
+        if reslice is not None and callable(getattr(reslice, "_restore_views", None)):
+            try:
+                reslice._restore_views(reset_standard=reset_mpr)
+            except TypeError:
+                reslice._restore_views()
+        if reset_mpr:
+            self._reset_slice_orientations_safe()
         if self.chairside is not None:
             self.chairside.before_load()
+        pro = self.prosthetic_panel
+        if pro is not None and callable(getattr(pro, "dispose", None)):
+            pro.dispose()
         if not (opening_clinic or self.session.is_clinic_case()):
             return
         # User-created markups may outlive their volume. Detach the selectors
         # without deleting unrelated nodes from the user's Slicer scene.
-        guide = self.guide_export_panel
-        if guide is not None:
-            guide.clear_scene()
-            for selector in (guide.ios, guide.rim, guide.implant_axis, guide.direction, guide.window):
-                selector.setCurrentNode(None)
         if self.prosthetic_panel is not None:
             for selector in self.prosthetic_panel.combos.values():
                 selector.setCurrentNode(None)
         if self.ios_close_panel is not None and self.ios_close_panel.report_text is not None:
             self.ios_close_panel.report_text.clear()
+
+    @staticmethod
+    def _reset_slice_orientations_safe() -> None:
+        from .reslice_measure_panel import reset_slice_orientations_to_standard
+
+        try:
+            reset_slice_orientations_to_standard()
+        except Exception as exc:  # noqa: BLE001 - best-effort orientation reset
+            _LOGGER.debug("ImplantVNShellView: reset slice orientations skipped (%s)", type(exc).__name__)
 
     def _on_implant_commit(self, pose: Any) -> None:
         if self.session_adapter is not None:
@@ -1871,17 +1924,14 @@ class ImplantVNShellView:
 
     def _on_pose_change(self) -> None:
         # Invalidate now, even if drag and Undo occur in the same Qt event loop.
-        if self.session.is_real_case() and self.session.real_decision_pose is not None:
+        if self.session.is_real_case() and (
+            self.session.real_decision_pose is not None
+            or getattr(self.decision_panel, "context", None) is not None
+        ):
             self.session.clear_decision()
             self.decision_panel.clear()
         if self.guide_export_panel is not None:
             self.guide_export_panel.refresh()
-        if self.guide_window_panel is not None and hasattr(self.guide_window_panel, "refresh"):
-            self.guide_window_panel.refresh()
-        if self.prosthetic_panel is not None:
-            self.prosthetic_panel.refresh()
-        if self.chairside is not None:
-            self.chairside.refresh()
         self.request_refresh()
 
     def _on_windows_changed(self) -> None:
@@ -2016,14 +2066,170 @@ class ImplantVNShellView:
         if idx >= 0:
             self._workflow_combo.setCurrentIndex(idx)  # kích hoạt _on_workflow_changed
 
-    def open_case(self, key: str) -> None:
-        """Nút mở nhanh: chọn ca trong ô rồi nạp (tránh nạp trùng ca đang mở)."""
+    def _adapter_open_busy(self) -> bool:
+        adapter = getattr(self, "session_adapter", None)
+        return bool(adapter is not None and getattr(adapter, "is_open_busy", False))
+
+    def _record_main_thread_tick(self, elapsed_ms: float) -> None:
+        cur = float(getattr(self, "_last_max_main_thread_tick_ms", 0.0) or 0.0)
+        val = float(elapsed_ms)
+        if val > cur:
+            self._last_max_main_thread_tick_ms = val
+
+    def _schedule_stage_callback(self, fn: Callable[[], None]) -> None:
+        self._load_stage_fn = fn
+        timer_cls = getattr(qt, "QTimer", None) if qt is not None else None
+        single_shot = getattr(timer_cls, "singleShot", None) if timer_cls is not None else None
+        if callable(single_shot):
+            single_shot(0, fn)
+            return
+        if callable(timer_cls):
+            t = getattr(self, "_load_stage_timer", None)
+            if t is None:
+                t = timer_cls(self.root_widget) if self.root_widget is not None else timer_cls()
+                if hasattr(t, "setSingleShot"):
+                    t.setSingleShot(True)
+                if hasattr(t, "setInterval"):
+                    t.setInterval(0)
+                self._load_stage_timer = t
+            try:
+                t.timeout.disconnect()
+            except Exception:  # noqa: BLE001
+                pass
+            t.timeout.connect(fn)
+            t.start()
+
+    def _set_load_busy(self, active: bool, message: Optional[str] = None) -> None:
+        held = bool(getattr(self, "_load_busy_held", False))
+        if active:
+            if not held:
+                self._load_busy_held = True
+                self._set_busy_indicator(True, message)
+        else:
+            if held:
+                self._load_busy_held = False
+                self._set_busy_indicator(False)
+
+    def _set_pdf_busy(self, active: bool, message: Optional[str] = None) -> None:
+        held = bool(getattr(self, "_pdf_busy_held", False))
+        if active:
+            if not held:
+                self._pdf_busy_held = True
+                self._set_busy_indicator(True, message)
+        else:
+            if held:
+                self._pdf_busy_held = False
+                self._set_busy_indicator(False)
+
+    @property
+    def is_busy(self) -> bool:
+        """True while an async case load, staged MRML install, session open, or draft PDF worker is in flight."""
+        return bool(
+            getattr(self, "_loading", False)
+            or getattr(self, "_load_job", None) is not None
+            or getattr(self, "_load_stage_fn", None) is not None
+            or getattr(self, "_pdf_job", None) is not None
+            or self._adapter_open_busy()
+        )
+
+    def _ensure_shell_executor(self) -> ThreadPoolExecutor:
+        executor = getattr(self, "_shell_executor", None)
+        if executor is None:
+            executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ivn-shell")
+            self._shell_executor = executor
+        return executor
+
+    def _can_run_shell_async(self) -> bool:
+        return (
+            qt is not None
+            and callable(getattr(qt, "QTimer", None))
+            and not getattr(self, "_closing", False)
+        )
+
+    def _cancel_shell_async_jobs(self, *, include_open: bool = True) -> None:
+        self._load_gen = int(getattr(self, "_load_gen", 0)) + 1
+        self._pdf_gen = int(getattr(self, "_pdf_gen", 0)) + 1
+        stage_timer = getattr(self, "_load_stage_timer", None)
+        if stage_timer is not None and callable(getattr(stage_timer, "stop", None)):
+            stage_timer.stop()
+        self._load_stage_fn = None
+        for timer_attr, job_attr in (("_load_timer", "_load_job"), ("_pdf_timer", "_pdf_job")):
+            timer = getattr(self, timer_attr, None)
+            if timer is not None and callable(getattr(timer, "stop", None)):
+                timer.stop()
+            job = getattr(self, job_attr, None)
+            setattr(self, job_attr, None)
+            if job is not None:
+                try:
+                    job[0].cancel()
+                except Exception as exc:  # noqa: BLE001
+                    _LOGGER.debug("ImplantVNShellView: cancel async job skipped (%s)", type(exc).__name__)
+        if include_open:
+            adapter = getattr(self, "session_adapter", None)
+            cancel_open = getattr(adapter, "_cancel_open_job", None) if adapter is not None else None
+            if callable(cancel_open):
+                cancel_open()
+        self._loading = False
+        self._set_load_busy(False)
+        self._set_pdf_busy(False)
+        if include_open:
+            try:
+                self._set_busy_indicator(False, force_reset=True)
+            except TypeError:
+                self._set_busy_indicator(False)
+
+    def wait_async(self, timeout_s: float = 180.0) -> None:
+        """Wait for any in-flight async case load, staged install, session open, or draft PDF job."""
+        import time
+
+        deadline = time.monotonic() + max(0.0, float(timeout_s))
+        adapter = getattr(self, "session_adapter", None)
+        while (
+            getattr(self, "_load_job", None) is not None
+            or getattr(self, "_load_stage_fn", None) is not None
+            or getattr(self, "_pdf_job", None) is not None
+            or (adapter is not None and bool(getattr(adapter, "is_open_busy", False)))
+        ):
+            app = getattr(qt, "QApplication", None) if qt is not None else None
+            proc = getattr(app, "processEvents", None) if app is not None else None
+            if callable(proc):
+                proc()
+            if getattr(self, "_load_job", None) is not None:
+                self._poll_load_demo()
+            stage_fn = getattr(self, "_load_stage_fn", None)
+            if stage_fn is not None and getattr(self, "_load_job", None) is None:
+                self._load_stage_fn = None
+                stage_fn()
+            if getattr(self, "_pdf_job", None) is not None:
+                self._poll_export_pdf()
+            if adapter is not None and bool(getattr(adapter, "is_open_busy", False)):
+                poll_open = getattr(adapter, "_poll_open_session", None)
+                if callable(poll_open):
+                    poll_open()
+            if (
+                getattr(self, "_load_job", None) is None
+                and getattr(self, "_load_stage_fn", None) is None
+                and getattr(self, "_pdf_job", None) is None
+                and not (adapter is not None and bool(getattr(adapter, "is_open_busy", False)))
+            ) or time.monotonic() >= deadline:
+                break
+            time.sleep(0.02)
+
+    def open_case(self, key: str, *, async_load: Optional[bool] = None) -> None:
+        """Nút mở nhanh: chọn ca trong ô rồi nạp (mặc định async khi có Qt; tránh nạp trùng ca đang mở)."""
+        if self.is_busy or getattr(self, "_closing", False):
+            return
         bundle = self.session.demo_bundle
         if bundle is not None and getattr(bundle, "case_key", None) == key:
             self._set_status("Ca này đang mở.")
             return
         self.select_demo_case(key)
-        self._on_load_demo()
+        use_async = self._can_run_shell_async() if async_load is None else bool(async_load)
+        self._on_load_demo(allow_async=use_async)
+
+    def open_case_async(self, key: str) -> None:
+        """Mở ca không chặn luồng UI (dùng ThreadPoolExecutor + QTimer khi sẵn sàng)."""
+        self.open_case(key, async_load=True)
 
     def case_readiness_summary(self) -> CaseReadinessSummary:
         """Return a strictly PHI-safe DICOM/IOS & workflow readiness snapshot (read-only)."""
@@ -2285,7 +2491,7 @@ class ImplantVNShellView:
         from ..logic.clinic_case_import import validate_clinic_identity
         from ..logic.view_fit import fit_views
 
-        if self._loading or self._closing or self.session.layers.mode != "clinician":
+        if self._loading or self._closing or self._adapter_open_busy() or self.session.layers.mode != "clinician":
             return
         validate_clinic_identity(bundle)
         self._loading = True
@@ -2295,7 +2501,10 @@ class ImplantVNShellView:
         try:
             if self._closing:
                 return
-            self._before_case_change(opening_clinic=True)
+            try:
+                self._before_case_change(opening_clinic=True, cancel_async=True, reset_mpr=False)
+            except TypeError:
+                self._before_case_change(opening_clinic=True)
             scene = self._scene_loader(bundle) if self._scene_loader else None
             self.session.load_real_bundle(bundle, scene)
             self.decision_panel.clear()
@@ -2320,6 +2529,7 @@ class ImplantVNShellView:
         if loaded and scene is not None and getattr(scene, "volume_node", None) is not None and self._scene_sync is not None:
             self._flush_ui_events()
             if not self._closing:
+                self._reset_slice_orientations_safe()
                 fit_views(scene.volume_node, _visible_fit_meshes(scene))
         if loaded and self.chairside is not None:
             if callable(getattr(self.chairside, "reset_scroll", None)):
@@ -2327,17 +2537,40 @@ class ImplantVNShellView:
         if self.chairside is not None and self.session.demo_bundle is bundle:
             self.chairside.prepare_masks()
 
-    def _set_busy_indicator(self, active: bool, message: Optional[str] = None) -> None:
-        if active and getattr(self, "_closing", False):
-            return
+    def _set_busy_indicator(
+        self,
+        active: bool,
+        message: Optional[str] = None,
+        *,
+        force_reset: bool = False,
+    ) -> None:
+        depth = int(getattr(self, "_busy_depth", 0) or 0)
+        if force_reset:
+            self._busy_depth = 0
+            active = False
+        elif active:
+            if getattr(self, "_closing", False):
+                return
+            depth += 1
+            self._busy_depth = depth
+            if message:
+                self._set_status(message)
+            if depth > 1:
+                return
+        else:
+            if depth > 0:
+                depth -= 1
+                self._busy_depth = depth
+                if depth > 0:
+                    return
+            else:
+                self._busy_depth = 0
         bar = getattr(self, "_busy_progress", None)
         if bar is not None and callable(getattr(bar, "setVisible", None)):
             try:
                 bar.setVisible(bool(active))
             except (RuntimeError, ValueError) as exc:
                 _LOGGER.debug("ImplantVNShellView._set_busy_indicator: setVisible skipped (%s)", type(exc).__name__)
-        if active and message:
-            self._set_status(message)
         app = getattr(qt, "QApplication", None) if qt is not None else None
         qt_ns = getattr(qt, "Qt", None) if qt is not None else None
         if active:
@@ -2395,54 +2628,411 @@ class ImplantVNShellView:
                     _LOGGER.debug("ImplantVNShellView._flush_ui_events: processEvents(flags) skipped (%s)", type(exc).__name__)
             proc()
 
-    def _on_load_demo(self) -> None:
-        if self._loading or self._closing or self.session.layers.mode != "clinician":
-            return
-        if self.demo_loader is None or self._demo_case_combo is None:
-            self._set_status("BLOCKED: chưa cấu hình trình nạp ca demo.")
-            return
-        key = self._demo_case_combo.currentData
-        self._loading = True
-        loaded = False
-        scene = None
-        try:
-            self._set_busy_indicator(True, f"Đang nạp ca {str(key).upper()}… (~10–20 giây)")
-            if self._closing:
-                return
-            self._before_case_change()
-            self.demo_loader(key)
-            scene = getattr(self.session, "demo_scene", None)
-            self.decision_panel.clear()  # ca mới: bỏ bảng quyết định của ca cũ
-            self._bind_session_case()  # A11-09: lịch sử Hoàn tác mới cho ca vừa nạp
-            loaded = True
-            self._set_status(
-                f"Đã nạp ca {str(key).upper()} — {self._loaded_disclaimer()}. "
-                + (
-                    "Chế độ Trải nghiệm: bấm bước bất kỳ để xem; chưa có gì được duyệt."
-                    if self.session.demo_mode
-                    else "Mọi bước vẫn chờ bác sĩ rà soát và duyệt."
-                    + (" Các bước thiếu dữ liệu đang khóa (bấm bước để xem lý do)." if self.session.is_real_case() else "")
-                )
-            )
-        except Exception as exc:  # noqa: BLE001
-            self._set_status(f"BLOCKED: không nạp được ca demo: {exc}")
-        finally:
-            self._loading = False
-            self._set_busy_indicator(False)
+    def _finalize_loaded_case(self, key: str, scene: Any) -> None:
         self.refresh()
-        if loaded and scene is not None and getattr(scene, "volume_node", None) is not None:
+        if scene is not None and getattr(scene, "volume_node", None) is not None:
             from ..logic.view_fit import fit_views
 
             try:
                 self._flush_ui_events()
                 if not self._closing:
+                    self._reset_slice_orientations_safe()
                     fit_views(scene.volume_node, _visible_fit_meshes(scene))
             except ImportError as exc:
-                _LOGGER.debug("ImplantVNShellView._on_load_demo: fit_views skipped (%s)", type(exc).__name__)
-        if loaded and self.chairside is not None:
+                _LOGGER.debug("ImplantVNShellView._finalize_loaded_case: fit_views skipped (%s)", type(exc).__name__)
+        if self._closing:
+            return
+        if self.chairside is not None:
             if callable(getattr(self.chairside, "reset_scroll", None)):
                 self.chairside.reset_scroll()
             self.chairside.prepare_masks()
+
+    def _loaded_case_status(self, key: str) -> str:
+        return (
+            f"Đã nạp ca {str(key).upper()} — {self._loaded_disclaimer()}. "
+            + (
+                "Chế độ Trải nghiệm: bấm bước bất kỳ để xem; chưa có gì được duyệt."
+                if self.session.demo_mode
+                else "Mọi bước vẫn chờ bác sĩ rà soát và duyệt."
+                + (" Các bước thiếu dữ liệu đang khóa (bấm bước để xem lý do)." if self.session.is_real_case() else "")
+            )
+        )
+
+    def _build_staged_scene_steps(
+        self,
+        bundle: Any,
+        scene_box: Dict[str, Any],
+        *,
+        loader: Optional[Callable[[Any], Any]] = None,
+    ) -> List[Callable[[], None]]:
+        """Split real Slicer MRML creation across short QTimer ticks (volume, meshes, seg, closed surface)."""
+        import sys
+
+        loader_fn = self._scene_loader if loader is None else loader
+        slicer_mod = sys.modules.get("slicer")
+        can_stage_mrml = (
+            getattr(bundle, "is_real", False)
+            and slicer_mod is not None
+            and hasattr(slicer_mod, "mrmlScene")
+            and getattr(loader_fn, "__name__", "") == "stageBundleScene"
+            and getattr(bundle, "volume_data", None) is not None
+            and getattr(bundle, "volume_affine_lps", None) is not None
+        )
+        if not can_stage_mrml:
+            if loader_fn is None:
+                return []
+            return [lambda: scene_box.__setitem__("scene", loader_fn(bundle))]
+
+        steps: List[Callable[[], None]] = []
+        prefix = f"ImplantVN_{str(bundle.case_key).upper()}"
+
+        def _step_clear_and_volume() -> None:
+            from ..logic.mrml_bridge import array_and_affine_lps_to_volume_node
+            from ..logic.real_sample_scene import RealSampleSceneRefs
+
+            old_scene = getattr(self.session, "demo_scene", None)
+            if old_scene is not None:
+                old_scene.remove_all()
+                if hasattr(old_scene, "segmentation_node"):
+                    old_scene.segmentation_node = None
+            refs = RealSampleSceneRefs(disclaimer=bundle.disclaimer_vi)
+            scene_box["scene"] = refs
+            refs.volume_node = array_and_affine_lps_to_volume_node(
+                bundle.volume_data,
+                bundle.volume_affine_lps,
+                name=f"{prefix}_CBCT",
+            )
+            refs.groups = {"volume": [refs.volume_node], "meshes": list(refs.mesh_nodes)}
+
+        steps.append(_step_clear_and_volume)
+
+        for idx, mesh in enumerate(tuple(getattr(bundle, "meshes", ()) or ())):
+            def _step_mesh(i: int = idx, m: Any = mesh) -> None:
+                from ..logic.real_sample_scene import _COLORS, _fast_model_node
+
+                refs = scene_box["scene"]
+                node = _fast_model_node(
+                    m.vertices_lps,
+                    m.faces,
+                    name=f"{prefix}_{m.name}_CHUA_DANG_KY",
+                    color=_COLORS[i % len(_COLORS)],
+                    opacity=0.7,
+                )
+                refs.mesh_nodes.append(node)
+                refs.groups["meshes"] = list(refs.mesh_nodes)
+
+            steps.append(_step_mesh)
+
+        masks_dict = getattr(bundle, "masks", None) or {}
+        if masks_dict:
+            from ..logic.real_sample_scene import REAL_SEGMENT_SPECS
+
+            valid_items = [(k, masks_dict[k]) for k in masks_dict if k in REAL_SEGMENT_SPECS]
+            if valid_items:
+                def _step_create_seg() -> None:
+                    refs = scene_box["scene"]
+                    seg_node = slicer_mod.mrmlScene.AddNewNodeByClass(
+                        "vtkMRMLSegmentationNode",
+                        f"{prefix}_Segmentation_DentalSegmentator_AI_NHAP",
+                    )
+                    seg_node.CreateDefaultDisplayNodes()
+                    seg_node.SetReferenceImageGeometryParameterFromVolumeNode(refs.volume_node)
+                    refs.segmentation_node = seg_node
+                    refs.groups["segmentation"] = [seg_node]
+
+                steps.append(_step_create_seg)
+
+                for seg_key, seg_mask in valid_items:
+                    def _step_add_segment(k: str = seg_key, mask_arr: Any = seg_mask) -> None:
+                        import numpy as np
+
+                        refs = scene_box["scene"]
+                        spec = REAL_SEGMENT_SPECS[k]
+                        seg_node = refs.segmentation_node
+                        segmentation = seg_node.GetSegmentation()
+                        segmentation.AddEmptySegment(spec.segment_id, spec.name_vi)
+                        segment = segmentation.GetSegment(spec.segment_id)
+                        segment.SetColor(*[float(c) for c in spec.color_rgb])
+                        slicer_mod.util.updateSegmentBinaryLabelmapFromArray(
+                            np.asarray(mask_arr, dtype=np.uint8),
+                            seg_node,
+                            spec.segment_id,
+                            refs.volume_node,
+                        )
+
+                    steps.append(_step_add_segment)
+
+                def _step_closed_surface() -> None:
+                    refs = scene_box["scene"]
+                    if refs.segmentation_node is not None:
+                        refs.segmentation_node.CreateClosedSurfaceRepresentation()
+
+                steps.append(_step_closed_surface)
+
+        return steps
+
+    def _install_real_bundle_on_main_thread(self, key: str, bundle: Any) -> Any:
+        try:
+            self._before_case_change(cancel_async=False, reset_mpr=False)
+        except TypeError:
+            self._before_case_change()
+        scene = self._scene_loader(bundle)
+        self.session.load_real_bundle(bundle, scene)
+        if scene is not None:
+            self._scene_sync(scene)
+        self.decision_panel.clear()
+        self._bind_session_case()
+        self._set_status(self._loaded_case_status(key))
+        return scene
+
+    def _run_staged_real_load(self, key: str, bundle: Any, gen: int) -> None:
+        import time
+
+        scene_box: Dict[str, Any] = {"scene": None}
+        steps: List[Callable[[], None]] = []
+
+        def _step_before() -> None:
+            try:
+                self._before_case_change(cancel_async=False, reset_mpr=False)
+            except TypeError:
+                self._before_case_change()
+
+        steps.append(_step_before)
+        steps.extend(self._build_staged_scene_steps(bundle, scene_box, loader=self._scene_loader))
+
+        def _step_bind() -> None:
+            scene = scene_box["scene"]
+            self.session.load_real_bundle(bundle, scene)
+            if scene is not None:
+                self._scene_sync(scene)
+            self.decision_panel.clear()
+            self._bind_session_case()
+            self._set_status(self._loaded_case_status(key))
+
+        steps.append(_step_bind)
+
+        def _step_finalize_views() -> None:
+            scene = scene_box["scene"]
+            if scene is not None and getattr(scene, "volume_node", None) is not None:
+                from ..logic.view_fit import fit_views
+
+                try:
+                    self._flush_ui_events()
+                    if not self._closing and gen == int(getattr(self, "_load_gen", 0)):
+                        self._reset_slice_orientations_safe()
+                        fit_views(scene.volume_node, _visible_fit_meshes(scene))
+                except ImportError as exc:
+                    _LOGGER.debug("ImplantVNShellView._run_staged_real_load: fit_views skipped (%s)", type(exc).__name__)
+            else:
+                self._reset_slice_orientations_safe()
+            if self._closing or gen != int(getattr(self, "_load_gen", 0)):
+                return
+            if self.chairside is not None:
+                if callable(getattr(self.chairside, "reset_scroll", None)):
+                    self.chairside.reset_scroll()
+                self.chairside.prepare_masks()
+
+        steps.append(_step_finalize_views)
+
+        def _pump_next() -> None:
+            t0 = time.perf_counter()
+            self._load_stage_fn = None
+            if (
+                gen != int(getattr(self, "_load_gen", 0))
+                or self._closing
+                or self.session.layers.mode != "clinician"
+            ):
+                steps.clear()
+                self._loading = False
+                self._set_load_busy(False)
+                self._record_main_thread_tick((time.perf_counter() - t0) * 1000.0)
+                return
+            if not steps:
+                self._loading = False
+                self._set_load_busy(False)
+                self.refresh()
+                self._record_main_thread_tick((time.perf_counter() - t0) * 1000.0)
+                return
+            step = steps.pop(0)
+            try:
+                step()
+            except Exception as exc:  # noqa: BLE001
+                steps.clear()
+                partial = scene_box.get("scene")
+                if partial is not None and callable(getattr(partial, "remove_all", None)):
+                    try:
+                        partial.remove_all()
+                    except Exception:  # noqa: BLE001
+                        pass
+                self._loading = False
+                self._set_load_busy(False)
+                self._set_status(f"BLOCKED: không nạp được ca demo: {exc}")
+                self.refresh()
+                self._record_main_thread_tick((time.perf_counter() - t0) * 1000.0)
+                return
+            if (
+                gen != int(getattr(self, "_load_gen", 0))
+                or self._closing
+                or self.session.layers.mode != "clinician"
+            ):
+                steps.clear()
+                self._loading = False
+                self._set_load_busy(False)
+                self._record_main_thread_tick((time.perf_counter() - t0) * 1000.0)
+                return
+            if steps:
+                self._schedule_stage_callback(_pump_next)
+            else:
+                self._loading = False
+                self._set_load_busy(False)
+                self.refresh()
+            self._record_main_thread_tick((time.perf_counter() - t0) * 1000.0)
+
+        self._schedule_stage_callback(_pump_next)
+
+    def _start_async_real_load(self, key: str) -> bool:
+        from ..logic.real_sample import get_real_bundle, is_real_key
+
+        if not (
+            self._can_run_shell_async()
+            and is_real_key(key)
+            and callable(getattr(self, "_scene_loader", None))
+            and callable(getattr(self, "_scene_sync", None))
+            and getattr(self, "_load_job", None) is None
+            and getattr(self, "_load_stage_fn", None) is None
+            and not self._adapter_open_busy()
+        ):
+            return False
+        self._last_max_main_thread_tick_ms = 0.0
+        self._load_gen = int(getattr(self, "_load_gen", 0)) + 1
+        gen = self._load_gen
+        self._loading = True
+        self._set_load_busy(True, f"Đang nạp ca {str(key).upper()}… (~10–20 giây)")
+        self.refresh()
+        if (
+            self._closing
+            or gen != int(getattr(self, "_load_gen", 0))
+            or self.session.layers.mode != "clinician"
+            or self._adapter_open_busy()
+        ):
+            self._loading = False
+            self._set_load_busy(False)
+            return True
+        try:
+            future = self._ensure_shell_executor().submit(get_real_bundle, key)
+        except Exception as exc:  # noqa: BLE001
+            self._load_job = None
+            self._loading = False
+            self._set_load_busy(False)
+            self._set_status(f"BLOCKED: không nạp được ca demo: {exc}")
+            self.refresh()
+            return True
+        self._load_job = (future, gen, key)
+        timer = getattr(self, "_load_timer", None)
+        if timer is None:
+            timer = qt.QTimer(self.root_widget) if self.root_widget is not None else qt.QTimer()
+            timer.setInterval(60)
+            timer.timeout.connect(self._poll_load_demo)
+            self._load_timer = timer
+        timer.start()
+        return True
+
+    def _poll_load_demo(self) -> None:
+        import time
+
+        stage_fn = getattr(self, "_load_stage_fn", None)
+        if stage_fn is not None and getattr(self, "_load_job", None) is None:
+            self._load_stage_fn = None
+            stage_fn()
+            return
+        job = getattr(self, "_load_job", None)
+        if job is None:
+            timer = getattr(self, "_load_timer", None)
+            if timer is not None and callable(getattr(timer, "stop", None)):
+                timer.stop()
+            return
+        t0 = time.perf_counter()
+        try:
+            future, gen, key = job
+            if gen != int(getattr(self, "_load_gen", 0)) or self._closing or self.session.layers.mode != "clinician":
+                self._load_job = None
+                timer = getattr(self, "_load_timer", None)
+                if timer is not None and callable(getattr(timer, "stop", None)):
+                    timer.stop()
+                self._loading = False
+                self._set_load_busy(False)
+                return
+            if not future.done():
+                return
+            self._load_job = None
+            timer = getattr(self, "_load_timer", None)
+            if timer is not None and callable(getattr(timer, "stop", None)):
+                timer.stop()
+            try:
+                bundle = future.result()
+                self._run_staged_real_load(key, bundle, gen)
+            except Exception as exc:  # noqa: BLE001
+                self._loading = False
+                self._set_load_busy(False)
+                self._set_status(f"BLOCKED: không nạp được ca demo: {exc}")
+                self.refresh()
+        finally:
+            self._record_main_thread_tick((time.perf_counter() - t0) * 1000.0)
+
+    def _on_load_demo(self, *, allow_async: Optional[bool] = None) -> None:
+        if (
+            self._loading
+            or self._closing
+            or getattr(self, "_load_job", None) is not None
+            or getattr(self, "_load_stage_fn", None) is not None
+            or self._adapter_open_busy()
+            or self.session.layers.mode != "clinician"
+        ):
+            return
+        if self.demo_loader is None or self._demo_case_combo is None:
+            self._set_status("BLOCKED: chưa cấu hình trình nạp ca demo.")
+            return
+        key = self._demo_case_combo.currentData
+        use_async = self._can_run_shell_async() if allow_async is None else bool(allow_async)
+        if use_async and self._start_async_real_load(str(key)):
+            return
+        self._loading = True
+        loaded = False
+        scene = None
+        try:
+            self._set_load_busy(True, f"Đang nạp ca {str(key).upper()}… (~10–20 giây)")
+            if self._closing:
+                return
+            from ..logic.real_sample import get_real_bundle, is_real_key
+
+            if (
+                is_real_key(key)
+                and callable(getattr(self, "_scene_loader", None))
+                and callable(getattr(self, "_scene_sync", None))
+            ):
+                # Avoid duplicate fit_views() inside loadRealSampleCase + _finalize_loaded_case.
+                bundle = get_real_bundle(str(key))
+                scene = self._install_real_bundle_on_main_thread(str(key), bundle)
+            else:
+                try:
+                    self._before_case_change(reset_mpr=False)
+                except TypeError:
+                    self._before_case_change()
+                self.demo_loader(key)
+                scene = getattr(self.session, "demo_scene", None)
+                self.decision_panel.clear()  # ca mới: bỏ bảng quyết định của ca cũ
+                self._bind_session_case()  # A11-09: lịch sử Hoàn tác mới cho ca vừa nạp
+                self._set_status(self._loaded_case_status(str(key)))
+            loaded = True
+        except Exception as exc:  # noqa: BLE001
+            self._set_status(f"BLOCKED: không nạp được ca demo: {exc}")
+        finally:
+            self._loading = False
+            self._set_load_busy(False)
+        if loaded:
+            self._finalize_loaded_case(str(key), scene)
+        else:
+            self.refresh()
 
     def _export_blocked_text(self, exc: Exception) -> str:
         safe_exc = _sanitize_ui_status_text(str(exc))
@@ -2481,8 +3071,67 @@ class ImplantVNShellView:
                 )
         return True
 
+    def _poll_export_pdf(self) -> None:
+        import time
+
+        job = getattr(self, "_pdf_job", None)
+        if job is None:
+            timer = getattr(self, "_pdf_timer", None)
+            if timer is not None and callable(getattr(timer, "stop", None)):
+                timer.stop()
+            return
+        t0 = time.perf_counter()
+        try:
+            future, gen, bundle_ref, pose_snap, fdi_snap = job
+            live_pose_fn = getattr(self.session, "current_real_pose", None)
+            live_pose = live_pose_fn() if callable(live_pose_fn) else None
+            live_fdi = getattr(self.session, "real_fdi_confirmed", None)
+            if (
+                gen != int(getattr(self, "_pdf_gen", 0))
+                or self._closing
+                or self.session.demo_bundle is not bundle_ref
+                or not self.session.demo_mode
+                or self.session.layers.mode != "clinician"
+                or getattr(self.session.gate, "is_intake_blocked", None) is not False
+                or live_pose != pose_snap
+                or live_fdi != fdi_snap
+            ):
+                self._pdf_job = None
+                timer = getattr(self, "_pdf_timer", None)
+                if timer is not None and callable(getattr(timer, "stop", None)):
+                    timer.stop()
+                self._loading = False
+                self._set_pdf_busy(False)
+                self.refresh()
+                return
+            if not future.done():
+                return
+            self._pdf_job = None
+            timer = getattr(self, "_pdf_timer", None)
+            if timer is not None and callable(getattr(timer, "stop", None)):
+                timer.stop()
+            try:
+                from ..logic.shell_logic import _render_draft_pdf
+
+                sections, case_id, target = future.result()
+                out = _render_draft_pdf(sections, case_id, target)
+                self._set_status(f"Đã xuất PDF Nháp (Trải nghiệm): {Path(out).name}")
+            except Exception as exc:  # noqa: BLE001
+                self._set_status(self._export_blocked_text(exc))
+            finally:
+                self._loading = False
+                self._set_pdf_busy(False)
+                self.refresh()
+        finally:
+            self._record_main_thread_tick((time.perf_counter() - t0) * 1000.0)
+
     def _on_export_pdf(self) -> Optional[Path]:
-        if getattr(self, "_loading", False) or getattr(self, "_closing", False):
+        if (
+            getattr(self, "_loading", False)
+            or getattr(self, "_closing", False)
+            or getattr(self, "_load_stage_fn", None) is not None
+            or self._adapter_open_busy()
+        ):
             return None
         if (
             self.session.layers.mode != "clinician"
@@ -2492,9 +3141,61 @@ class ImplantVNShellView:
             return None
         is_draft_pdf = bool(self.session.demo_mode and self.session.is_real_case() and not self.session.is_clinic_case())
         busy_msg = "Đang xử lý xuất PDF nháp…" if is_draft_pdf else "Đang xử lý xuất báo cáo PDF…"
+        if (
+            is_draft_pdf
+            and self._can_run_shell_async()
+            and callable(getattr(self.session, "prepare_draft_report_payload", None))
+            and getattr(self, "_pdf_job", None) is None
+        ):
+            self._last_max_main_thread_tick_ms = 0.0
+            self._pdf_gen = int(getattr(self, "_pdf_gen", 0)) + 1
+            gen = self._pdf_gen
+            bundle_ref = getattr(self.session, "demo_bundle", None)
+            pose_fn = getattr(self.session, "current_real_pose", None)
+            pose_snap = pose_fn() if callable(pose_fn) else None
+            fdi_snap = getattr(self.session, "real_fdi_confirmed", None)
+            dest_dir = Path(self.pdf_output_dir)
+            self._loading = True
+            self._set_pdf_busy(True, busy_msg)
+            self.refresh()
+            live_pose = pose_fn() if callable(pose_fn) else None
+            live_fdi = getattr(self.session, "real_fdi_confirmed", None)
+            if (
+                getattr(self, "_closing", False)
+                or gen != int(getattr(self, "_pdf_gen", 0))
+                or self._adapter_open_busy()
+                or getattr(self.session, "demo_bundle", None) is not bundle_ref
+                or not self.session.demo_mode
+                or self.session.layers.mode != "clinician"
+                or getattr(self.session.gate, "is_intake_blocked", None) is not False
+                or live_pose != pose_snap
+                or live_fdi != fdi_snap
+            ):
+                self._loading = False
+                self._set_pdf_busy(False)
+                self.refresh()
+                return None
+            try:
+                future = self._ensure_shell_executor().submit(self.session.prepare_draft_report_payload, dest_dir)
+            except Exception as exc:  # noqa: BLE001
+                self._pdf_job = None
+                self._loading = False
+                self._set_pdf_busy(False)
+                self._set_status(self._export_blocked_text(exc))
+                self.refresh()
+                return None
+            self._pdf_job = (future, gen, bundle_ref, pose_snap, fdi_snap)
+            timer = getattr(self, "_pdf_timer", None)
+            if timer is None:
+                timer = qt.QTimer(self.root_widget) if self.root_widget is not None else qt.QTimer()
+                timer.setInterval(60)
+                timer.timeout.connect(self._poll_export_pdf)
+                self._pdf_timer = timer
+            timer.start()
+            return None
         self._loading = True
         try:
-            self._set_busy_indicator(True, busy_msg)
+            self._set_pdf_busy(True, busy_msg)
             if getattr(self, "_closing", False):
                 return None
             if is_draft_pdf:
@@ -2521,7 +3222,7 @@ class ImplantVNShellView:
             return None
         finally:
             self._loading = False
-            self._set_busy_indicator(False)
+            self._set_pdf_busy(False)
 
     def _on_export_xnav(self) -> None:
         if (
@@ -2713,6 +3414,7 @@ class ImplantVNShellView:
 
     def scene_closing(self) -> None:
         self._closing = True
+        self._cancel_shell_async_jobs()
         self._bone_opacity_user_adjusted = False
         self._case_picker_expanded = False
         self._ai_studio_bundle_ref = None
@@ -2743,6 +3445,16 @@ class ImplantVNShellView:
     def dispose_panels(self) -> None:
         """Gỡ node MRML/observer của các panel bước (gọi từ cleanup của module)."""
         self._closing = True
+        self._cancel_shell_async_jobs()
+        executor = getattr(self, "_shell_executor", None)
+        self._shell_executor = None
+        if executor is not None:
+            executor.shutdown(wait=False)
+        adapter = getattr(self, "session_adapter", None)
+        open_exec = getattr(adapter, "_open_executor", None) if adapter is not None else None
+        if open_exec is not None:
+            adapter._open_executor = None
+            open_exec.shutdown(wait=False)
         self._drop_pano()
         self._drop_tooth_seg()
         self._drop_mesh_io()
@@ -2784,6 +3496,7 @@ class ImplantVNShellView:
     def _refresh_impl(self) -> None:
         demo = self.session.demo_mode
         is_patient = self.session.layers.mode == "patient_consultation"
+        busy = self.is_busy
         if self.chairside is not None:
             # The portable session format accepts only phantoms and anonymized samples.
             # Never relabel local clinic volumes to make them exportable.
@@ -2791,9 +3504,11 @@ class ImplantVNShellView:
             clinic = self.session.is_clinic_case()
             save.setVisible(not clinic)
             self._load_btn.setText("Nạp ca mẫu đã chọn" if clinic else "Nạp ca đã chọn")
+            if hasattr(self._load_btn, "setEnabled"):
+                self._load_btn.setEnabled(not is_patient and not busy)
             for widget in (self._case_picker, self._workflow_combo, self._step_stack,
                            self.session_panel.widget, *self._quick_buttons.values()):
-                widget.setEnabled(not is_patient)
+                widget.setEnabled(not is_patient and not busy)
         for ctrl in self._edit_controls:
             ctrl.setEnabled(not is_patient)
         for ctrl in self._review_controls:

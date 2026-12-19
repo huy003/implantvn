@@ -54,6 +54,17 @@ _DEMO_PREVIEW_BLOCK_VI = (
 )
 
 
+def _humanize_primary_stability_text(text: str) -> str:
+    """Replace internal preset/mode tokens with clinician-facing Vietnamese wording."""
+    return (
+        str(text or "")
+        .replace(" (single_unsplinted)", "")
+        .replace("single_unsplinted", "một trụ đơn lẻ không nẹp")
+        .replace("ivn_estimated_no_bsr_formula", "ước tính nội bộ (chưa có công thức BSR)")
+        .replace("bsr_observed", "tham số quan sát từ BSR")
+    )
+
+
 def bundle_drafts_token(bundle: Any) -> Optional[Tuple[int, str, str]]:
     """Stable per-loaded-case token binding ``session.multi_implant_drafts`` to one bundle."""
     if bundle is None:
@@ -119,6 +130,10 @@ class ImplantEditPanel:
     major_graft_check: Any = None
     stability_btn: Any = None
     primary_stability_label: Any = None
+    info_label: Any = None
+    report_text: Any = None
+    history_label: Any = None
+    history_text: Any = None
     _seed_ref: Any = None
     _preview_mode_ref: Optional[bool] = None
     _demo_step_return_rebind: bool = False
@@ -318,7 +333,8 @@ class ImplantEditPanel:
         self.report_text.setReadOnly(True)
         self.report_text.setMinimumHeight(150)
         lay.addWidget(self.report_text)
-        lay.addWidget(qt.QLabel("Lịch sử chỉnh tay (phiên bản):"))
+        self.history_label = qt.QLabel("Lịch sử chỉnh tay (phiên bản):")
+        lay.addWidget(self.history_label)
         self.history_text = qt.QPlainTextEdit()
         self.history_text.setReadOnly(True)
         self.history_text.setMaximumHeight(80)
@@ -916,7 +932,7 @@ class ImplantEditPanel:
         self.primary_stability_qc_error = None
         self._primary_stability_pose_key = self._stability_pose_key(editor)
         status = outcome["diagnostics"].get("status", "UNKNOWN")
-        text = format_primary_stability_qc_status(outcome)
+        text = _humanize_primary_stability_text(format_primary_stability_qc_status(outcome))
         self._set_primary_stability_label(text, status=status)
         return outcome
 
@@ -980,7 +996,9 @@ class ImplantEditPanel:
             self._primary_stability_pose_key = new_key
         if editor.preview_only:
             self._clear_autoplan()
-            if not getattr(self.session, "demo_mode", False):
+            if not getattr(self.session, "demo_mode", False) or (
+                callable(getattr(self.session, "is_clinic_case", None)) and self.session.is_clinic_case()
+            ):
                 return
             self.session.draft_implant_pose = editor.current_pose
         elif (panel := getattr(self, "multi_panel", None)) is not None:
@@ -1022,6 +1040,15 @@ class ImplantEditPanel:
                 w.setEnabled(False)
             self.verdict_label.setText("")
             self.report_text.setPlainText("")
+            if hasattr(self.report_text, "setVisible"):
+                self.report_text.setVisible(False)
+            hist_lbl = getattr(self, "history_label", None)
+            if hist_lbl is not None and hasattr(hist_lbl, "setVisible"):
+                hist_lbl.setVisible(False)
+            if self.history_text is not None:
+                self.history_text.setPlainText("")
+                if hasattr(self.history_text, "setVisible"):
+                    self.history_text.setVisible(False)
             return
         blocker = editor.edit_blocker()
         can_edit = blocker is None and self.session.layers.mode == "clinician"
@@ -1070,18 +1097,45 @@ class ImplantEditPanel:
             self._syncing = False
 
         rep = editor.last_report
-        if editor.preview_only:
+        hist_text = "\n".join(editor.history_lines_vi())
+        hist_lbl = getattr(self, "history_label", None)
+        if editor.pending or (not editor.preview_only and not editor.report_is_current):
+            self.verdict_label.setText("Đang tính toán kiểm tra an toàn sau chỉnh sửa... (kết quả cũ không còn hiệu lực)")
+            self.verdict_label.setStyleSheet(_UNKNOWN_STYLE)
+            self.report_text.setPlainText("")
+            if hasattr(self.report_text, "setVisible"):
+                self.report_text.setVisible(not editor.preview_only)
+            if editor.preview_only:
+                self.history_text.setPlainText(hist_text)
+                show_hist = bool(hist_text.strip())
+                if hist_lbl is not None and hasattr(hist_lbl, "setVisible"):
+                    hist_lbl.setVisible(show_hist)
+                if hasattr(self.history_text, "setVisible"):
+                    self.history_text.setVisible(show_hist)
+                return
+        elif editor.preview_only:
             self.verdict_label.setText(f"{ESTIMATED_POSE_VI} · An toàn: UNKNOWN")
             self.verdict_label.setStyleSheet(_UNKNOWN_STYLE)
             self.report_text.setPlainText("")
-        elif editor.pending or not editor.report_is_current:
-            self.verdict_label.setText("Đang kiểm tra an toàn sau chỉnh sửa... (kết quả cũ không còn hiệu lực)")
-            self.verdict_label.setStyleSheet(_UNKNOWN_STYLE)
-            self.report_text.setPlainText("")
+            if hasattr(self.report_text, "setVisible"):
+                self.report_text.setVisible(False)
+            self.history_text.setPlainText(hist_text)
+            show_hist = bool(hist_text.strip())
+            if hist_lbl is not None and hasattr(hist_lbl, "setVisible"):
+                hist_lbl.setVisible(show_hist)
+            if hasattr(self.history_text, "setVisible"):
+                self.history_text.setVisible(show_hist)
+            return
         elif rep is not None:
             source = "[MỐC L8] " if real else "[ĐỀ XUẤT AI] "
             self.verdict_label.setText(("[ĐÃ CHỈNH TAY] " if editor.is_edited else source) + "KẾT LUẬN: " + rep.verdict_vi)
             estimated = rep.verdict == PASS and (real or self.session.demo_mode)
             self.verdict_label.setStyleSheet(_UNKNOWN_STYLE if estimated else _VERDICT_STYLE.get(rep.verdict, _UNKNOWN_STYLE))
             self.report_text.setPlainText("\n".join(rep.lines_vi()))
-        self.history_text.setPlainText("\n".join(editor.history_lines_vi()))
+            if hasattr(self.report_text, "setVisible"):
+                self.report_text.setVisible(True)
+        if hist_lbl is not None and hasattr(hist_lbl, "setVisible"):
+            hist_lbl.setVisible(True)
+        if hasattr(self.history_text, "setVisible"):
+            self.history_text.setVisible(True)
+        self.history_text.setPlainText(hist_text)
