@@ -39,15 +39,24 @@ Zero patient PHI, zero bone-density claims, zero network calls.
 """
 from __future__ import annotations
 
+import json
 import math
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import connected_components
 
+from ivn.crown_eval import CrownEvalError, check_generated_crown, load_crown_size_preset
 from ivn.mesh_selfint import self_intersections
+
+_PRESET_DIR = Path(__file__).resolve().parents[1] / "config" / "presets"
+_CROWN_SIZE_PRESET_PATH = _PRESET_DIR / "crown_size_bsr_observed.json"
+_CROWN_TIBASE_PRESET_PATH = _PRESET_DIR / "crown_tibase_bsr_observed.json"
+_PROSTHETIC_PRESET_PATH = _PRESET_DIR / "prosthetic_bsr_observed.json"
+PRESET_SOURCE_BSR_OBSERVED = "bsr_observed"
 
 __all__ = [
     "VirtualWaxupError",
@@ -55,6 +64,7 @@ __all__ = [
     "FDI_ANATOMICAL_PRIORS",
     "ProstheticAxisAnalysis",
     "VirtualWaxupProposal",
+    "load_waxup_bsr_presets",
     "contralateral_fdi",
     "get_fdi_prior",
     "verify_watertight_manifold",
@@ -65,6 +75,74 @@ __all__ = [
 
 class VirtualWaxupError(ValueError):
     """Fail-closed domain error for invalid wax-up inputs, geometry, or topology."""
+
+
+def load_waxup_bsr_presets(preset_dir: Optional[Path] = None) -> Dict[str, Any]:
+    """Load verified BSR-observed crown size, Ti-base, and prosthetic presets.
+
+    Fail-closed: requires ``preset_source == "bsr_observed"`` and
+    ``requires_doctor_confirmation is True`` on every JSON file.
+    """
+    base = _PRESET_DIR if preset_dir is None else Path(preset_dir)
+    size_preset = load_crown_size_preset(base / "crown_size_bsr_observed.json")
+    try:
+        tibase_data = json.loads((base / "crown_tibase_bsr_observed.json").read_text(encoding="utf-8"))
+        prosth_data = json.loads((base / "prosthetic_bsr_observed.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise VirtualWaxupError(f"Failed to load wax-up/prosthetic BSR presets: {exc}") from exc
+
+    for label, data in (
+        ("crown_tibase_bsr_observed.json", tibase_data),
+        ("prosthetic_bsr_observed.json", prosth_data),
+    ):
+        if (
+            not isinstance(data, dict)
+            or data.get("preset_source") != PRESET_SOURCE_BSR_OBSERVED
+            or data.get("requires_doctor_confirmation") is not True
+        ):
+            raise VirtualWaxupError(
+                f"{label}: requires preset_source='bsr_observed' and requires_doctor_confirmation=true"
+            )
+
+    tibase_params = tibase_data["bsr_observations"]["crown_tibase"]["parameters"]
+    tibase_bevel = tibase_data["bsr_observations"]["crown_tibase"]["emergence_profile"]["parameters"]
+    margin_obs = prosth_data["bsr_observations"]["margin"]["parameters"]
+    bottom_obs = prosth_data["bsr_observations"]["crown_bottom"]["parameters"]
+    margin_ivn = prosth_data["ivn_parameters"]["margin"]["parameters"]
+
+    return {
+        "preset_source": PRESET_SOURCE_BSR_OBSERVED,
+        "requires_doctor_confirmation": True,
+        "crown_size": {
+            "min_xyz_mm": size_preset.min_xyz_mm,
+            "max_xyz_mm": size_preset.max_xyz_mm,
+            "x_correction_mm": size_preset.x_correction_mm,
+            "max_shift_mm": size_preset.max_shift_mm,
+            "preset_source": size_preset.preset_source,
+        },
+        "crown_tibase": {
+            "min_thickness_mm": float(tibase_params["min_thickness_mm"]["value"]),
+            "bsr_r08_observed_h_mm": float(tibase_params["min_thickness_mm"]["bsr_r08_observed_h_mm"]),
+            "tibase_margin_mm": float(tibase_params["tibase_margin_mm"]["value"]),
+            "chimney_cut_below_top_mm": float(tibase_params["chimney_cut_below_top_mm"]["value"]),
+            "chimney_extension_mm": float(tibase_params["chimney_extension_mm"]["value"]),
+            "screw_channel_enabled": bool(tibase_params["screw_channel_enabled"]["value"]),
+            "screw_channel_polygon_sides": int(tibase_params["screw_channel_polygon_sides"]["value"]),
+            "bevel_height_h_mm": float(tibase_bevel["bevel_height_h_mm"]["value"]),
+            "bevel_factor": float(tibase_bevel["bevel_factor"]["value"]),
+            "margin_z_offset_mm": float(tibase_bevel["margin_z_offset_mm"]["value"]),
+            "bevel_sides": int(tibase_bevel["sides"]["value"]),
+        },
+        "prosthetic": {
+            "margin_snap_radius_mm": float(margin_obs["snap_radius_mm"]),
+            "margin_subdivision_max_edge_mm": float(margin_obs["subdivision_max_edge_mm"]),
+            "margin_min_perimeter_mm": float(margin_ivn["min_perimeter_mm"]),
+            "margin_max_perimeter_mm": float(margin_ivn["max_perimeter_mm"]),
+            "crown_bottom_bias_c": float(bottom_obs["bias_c"]),
+            "crown_bottom_no_cement_gap_mm": float(bottom_obs["no_cement_gap_mm"]),
+            "crown_bottom_transition_len_mm": float(bottom_obs["transition_len_mm"]),
+        },
+    }
 
 
 # Default prosthetic wax-up design parameters (ESTIMATED, draft_ai — NOT clinical approval gates).
@@ -109,6 +187,9 @@ class FdiCrownPrior:
 # Wheeler/Nelson permanent tooth average crown dimensions (mm), strictly symmetric left/right.
 # screw_lingual_offset_ratio shifts the screw exit palatally/lingually (-buccal_normal_lps)
 # as a fraction of the buccolingual half-width for incisors and canines; posterior teeth use 0.0.
+# Note: kept intentionally distinct from BSR EXE!14143d420 1D missing-tooth-counting tables
+# (used in ivn.fdi_assign / ivn.ai_bone_site_analyzer), whose jaw selector flag is unverified
+# statically (R-11 §3) and which lack BL width, height, emergence offset, and screw ratios.
 _QUADRANT_SPECS: Dict[Tuple[str, int], Tuple[str, float, float, float, float, float]] = {
     # (arch, slot) -> (tooth_class, md_mm, bl_mm, height_mm, emergence_offset_mm, lingual_ratio)
     ("maxillary", 1): ("incisor", 8.5, 7.0, 10.5, 1.4, 0.42),
@@ -200,6 +281,9 @@ class VirtualWaxupProposal:
     clinician_approval_required: bool = True
     warnings_vi: Tuple[str, ...] = ()
     frame: str = "CBCT_LPS"
+    crown_size_preset_source: str = PRESET_SOURCE_BSR_OBSERVED
+    crown_size_checked_mm: Optional[Tuple[float, float, float]] = None
+    crown_size_shift_mm: Optional[float] = None
 
     def __post_init__(self) -> None:
         if self.draft_ai is not True or self.clinician_approval_required is not True:
@@ -240,6 +324,11 @@ class VirtualWaxupProposal:
                 None if self.mesial_distal_clearance_mm is None else _clean_zero(self.mesial_distal_clearance_mm)
             ),
             "evidence_label": "ESTIMATED",
+            "crown_size_preset_source": str(self.crown_size_preset_source),
+            "crown_size_checked_mm": (
+                None if self.crown_size_checked_mm is None else [_clean_zero(v) for v in self.crown_size_checked_mm]
+            ),
+            "crown_size_shift_mm": None if self.crown_size_shift_mm is None else _clean_zero(self.crown_size_shift_mm),
             "draft_ai": bool(self.draft_ai),
             "clinician_approval_required": bool(self.clinician_approval_required),
             "warnings_vi": list(self.warnings_vi),
@@ -1568,10 +1657,32 @@ def propose_virtual_waxup(
     )
 
     # Exact measured bounding extents over referenced vertices in the site frame (SE(3)-invariant).
-    rel_out = v_chk[np.unique(f_chk)] - site_center
-    md_width = _clean_zero(float(np.max(rel_out @ t_hat) - np.min(rel_out @ t_hat)))
-    bl_width = _clean_zero(float(np.max(rel_out @ b_hat) - np.min(rel_out @ b_hat)))
-    crown_height = _clean_zero(float(np.max(rel_out @ u_hat) - np.min(rel_out @ u_hat)))
+    used_out = v_chk[np.unique(f_chk)]
+    rel_out = used_out - site_center
+    proj_t = rel_out @ t_hat
+    proj_b = rel_out @ b_hat
+    proj_u = rel_out @ u_hat
+    md_width = _clean_zero(float(np.max(proj_t) - np.min(proj_t)))
+    bl_width = _clean_zero(float(np.max(proj_b) - np.min(proj_b)))
+    crown_height = _clean_zero(float(np.max(proj_u) - np.min(proj_u)))
+
+    # BSR-observed generated-crown bounds guard (R11-CROWN-SIZE-GUARD, EXE!1414444d0,
+    # config/presets/crown_size_bsr_observed.json): checks local (BL, MD, height) with
+    # x_correction_mm applied ONLY to measured BL, plus 3D shift from site_center.
+    out_center_lps = (
+        site_center
+        + 0.5 * (float(np.min(proj_t)) + float(np.max(proj_t))) * t_hat
+        + 0.5 * (float(np.min(proj_b)) + float(np.max(proj_b))) * b_hat
+        + 0.5 * (float(np.min(proj_u)) + float(np.max(proj_u))) * u_hat
+    )
+    try:
+        size_audit = check_generated_crown(
+            (bl_width, md_width, crown_height),
+            out_center_lps,
+            site_center,
+        )
+    except CrownEvalError as exc:
+        raise VirtualWaxupError(str(exc)) from exc
 
     axis_info = _compute_prosthetic_target_axis_checked(
         prior,
@@ -1615,4 +1726,7 @@ def propose_virtual_waxup(
         clinician_approval_required=True,
         warnings_vi=tuple(warnings),
         frame="CBCT_LPS",
+        crown_size_preset_source=size_audit.preset_source,
+        crown_size_checked_mm=tuple(_clean_zero(v) for v in size_audit.checked_size_mm),
+        crown_size_shift_mm=_clean_zero(size_audit.shift_mm),
     )

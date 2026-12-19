@@ -30,6 +30,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, fields as dc_fields
 import json
 import math
+from pathlib import Path
 import re
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
@@ -54,6 +55,69 @@ UPPER_FDI = frozenset(list(range(11, 19)) + list(range(21, 29)))
 LOWER_FDI = frozenset(list(range(31, 39)) + list(range(41, 49)))
 
 # Mac dinh ky thuat co gan nhan nguon ro rang — bac si phai xac nhan truoc khi duyet.
+# Doi chieu voi config/presets/{planning_vns,canal,sinus}_bsr_observed.json:
+# - canal: 2.0 mm (CImplantValidator, R-11 §6 / R-14 §3.4 / R-16 §2)
+# - adjacent root: 1.5 mm (CImplantValidator guide-tube tol / dentistry-implant-planner)
+# - sinus: 1.0 mm (OSS Dental-CBCT-Viewer guideValidate.ts; R-08 §1 xac nhan BSR khong co thuat toan xoang)
+# - angle_soft_deg: 15.0 deg (CImplantValidator, R-11 §6 / R-14 §3.4)
+# - canal_bsr_observed.json radius_mm = 1.25 mm (vi du huong dan BSR tr.76; truyen qua bsr_observed_proposer_config)
+_PRESET_DIR = Path(__file__).resolve().parents[1] / "config" / "presets"
+
+
+def load_proposer_bsr_presets(preset_dir: Optional[Path] = None) -> Dict[str, Any]:
+    """Load canonical VNS, canal, and sinus preset values from ``config/presets/``.
+
+    Fail-closed on missing files or invalid provenance. Preserves ``sinus_bsr_observed.json``
+    as ``preset_source="ivn_synthetic_check"`` (R-08 §1 confirmed BSR has zero sinus algorithms).
+    """
+    base = _PRESET_DIR if preset_dir is None else Path(preset_dir)
+    try:
+        vns_data = json.loads((base / "planning_vns_bsr_observed.json").read_text(encoding="utf-8"))
+        canal_data = json.loads((base / "canal_bsr_observed.json").read_text(encoding="utf-8"))
+        sinus_data = json.loads((base / "sinus_bsr_observed.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise AIProposerError(f"khong doc duoc preset BSR cho proposer: {exc}") from exc
+
+    if (
+        not isinstance(vns_data, dict)
+        or vns_data.get("preset_source") != "bsr_observed"
+        or vns_data.get("requires_doctor_confirmation") is not True
+    ):
+        raise AIProposerError("planning_vns_bsr_observed.json: thieu nhan bsr_observed hoac requires_doctor_confirmation")
+    if (
+        not isinstance(canal_data, dict)
+        or canal_data.get("preset_source") != "bsr_observed"
+        or canal_data.get("requires_doctor_confirmation") is not True
+    ):
+        raise AIProposerError("canal_bsr_observed.json: thieu nhan bsr_observed hoac requires_doctor_confirmation")
+    if (
+        not isinstance(sinus_data, dict)
+        or sinus_data.get("preset_source") not in ("ivn_synthetic_check", "bsr_observed")
+        or sinus_data.get("requires_doctor_confirmation") is not True
+    ):
+        raise AIProposerError("sinus_bsr_observed.json: nhan nguon khong hop le")
+
+    vvals = vns_data["values"]
+    return {
+        "vns_preset_source": str(vns_data["preset_source"]),
+        "vns_kmax": int(vvals["vns.kmax"]["value"]),
+        "vns_max_stall_rounds": int(vvals["vns.max_stall_rounds"]["value"]),
+        "vns_epsilon": float(vvals["vns.epsilon"]["value"]),
+        "vns_pos_large_mm": float(vvals["vns.pos_large_mm"]["value"]),
+        "vns_pos_small_mm": float(vvals["vns.pos_small_mm"]["value"]),
+        "vns_ang_large_deg": float(vvals["vns.ang_large_deg"]["value"]),
+        "vns_ang_small_deg": float(vvals["vns.ang_small_deg"]["value"]),
+        "vns_shake_pos_mm": float(vvals["vns.shake_pos_mm"]["value"]),
+        "vns_shake_ang_deg": float(vvals["vns.shake_ang_deg"]["value"]),
+        "canal_preset_source": str(canal_data["preset_source"]),
+        "canal_example_radius_mm": float(canal_data["radius_mm"]),
+        "sinus_preset_source": str(sinus_data["preset_source"]),
+        "sinus_error_budget_mm": float(sinus_data["error_budget_mm"]),
+        "requires_doctor_confirmation": True,
+    }
+
+
+_PROPOSER_BSR_PRESETS = load_proposer_bsr_presets()
 DEFAULT_MIN_CANAL_MM = 2.0
 DEFAULT_MIN_SINUS_MM = 1.0
 DEFAULT_MIN_ROOT_MM = 1.5
@@ -61,7 +125,21 @@ DEFAULT_MIN_BONE_WALL_MM = 1.0
 DEFAULT_ANGLE_SOFT_DEG = 15.0
 DEFAULT_ANGLE_STEEP_DEG = 25.0
 DEFAULT_TOP_K = 3
+DEFAULT_BSR_CANAL_RADIUS_MM = float(_PROPOSER_BSR_PRESETS["canal_example_radius_mm"])
 THRESHOLD_SOURCE_LABEL = "ivn_proposer_default_requires_doctor_confirmation"
+BSR_THRESHOLD_SOURCE_LABEL = "bsr_observed_preset_requires_doctor_confirmation"
+
+
+def bsr_observed_proposer_config(**overrides: Any) -> "AIProposerConfig":
+    """Build an ``AIProposerConfig`` seeded from ``canal_bsr_observed.json`` (radius 1.25 mm)."""
+    presets = load_proposer_bsr_presets()
+    kwargs: Dict[str, Any] = {
+        "canal_radius_mm": float(presets["canal_example_radius_mm"]),
+        "threshold_source": BSR_THRESHOLD_SOURCE_LABEL,
+        "requires_doctor_confirmation": True,
+    }
+    kwargs.update(overrides)
+    return AIProposerConfig(**kwargs)
 
 _MAX_COORD_ABS_MM = 1.0e6
 _MAX_SIZE_MM = 1.0e3
@@ -2155,7 +2233,9 @@ def _optimize_from_seed(
         return res
 
     cur = seed_eval
-    steps = [0.5, 0.5, 0.4, 2.0, 2.0]
+    pos_step = float(_PROPOSER_BSR_PRESETS["vns_pos_small_mm"])
+    ang_step = 0.5 * float(_PROPOSER_BSR_PRESETS["vns_ang_large_deg"])
+    steps = [pos_step, pos_step, 0.4, ang_step, ang_step]
     min_steps = [0.02, 0.02, 0.05, 0.1, 0.1]
     evals_used = 0
     max_evals = max(20, max_iter * 4)
@@ -2603,6 +2683,15 @@ def propose_implant_placements(
         unknown_reason = "Thiếu dữ liệu bề mặt xương (bone_points_lps hoặc bone_mesh)"
 
     thresholds_dict = cfg.to_dict()
+    thresholds_dict["vns_preset_source"] = str(_PROPOSER_BSR_PRESETS["vns_preset_source"])
+    thresholds_dict["canal_preset_source"] = str(_PROPOSER_BSR_PRESETS["canal_preset_source"])
+    thresholds_dict["sinus_preset_source"] = str(_PROPOSER_BSR_PRESETS["sinus_preset_source"])
+    thresholds_dict["bsr_example_canal_radius_mm"] = float(_PROPOSER_BSR_PRESETS["canal_example_radius_mm"])
+    thresholds_dict["canal_radius_mode"] = (
+        "surface_radius_subtracted"
+        if cfg.canal_radius_mm > 0.0
+        else ("centerline_only_unpadded" if canal_poly_loc is not None else "no_canal_supplied")
+    )
     if bone_res is None:
         reason = unknown_reason or "Không đủ dữ liệu giải phẫu xương để lập đề xuất an toàn"
         return AIImplantProposalReport(
@@ -2734,6 +2823,12 @@ def propose_implant_placements(
     )
     top = candidates[0]
     blocked_summary = _dedupe_reason_categories(blocked_evals) if blocked_evals else ()
+    canal_note = ""
+    if canal_poly_loc is not None and cfg.canal_radius_mm == 0.0:
+        canal_note = (
+            f" (ống thần kinh đang đo theo tâm: canal_radius_mm=0.0; "
+            f"có thể đặt bán kính ví dụ bsr_observed={DEFAULT_BSR_CANAL_RADIUS_MM:.2f} mm nếu nhập polyline tâm)."
+        )
     return AIImplantProposalReport(
         status="ESTIMATED",
         jaw=jaw_v,
@@ -2749,7 +2844,7 @@ def propose_implant_placements(
         summary_vi=(
             f"Đã đề xuất {len(candidates)} phương án nháp AI an toàn về mặt hình học tại răng {fdi_v} "
             f"(đứng đầu {top.plan.diameter_mm:g}×{top.plan.length_mm:g} mm, lệch trục {top.prosthetic_angle_deg:.1f}°). "
-            f"Kết quả chỉ ở mức ước lượng nháp AI và bắt buộc bác sĩ xác nhận trước khi quyết định."
+            f"Kết quả chỉ ở mức ước lượng nháp AI và bắt buộc bác sĩ xác nhận trước khi quyết định.{canal_note}"
         ),
     )
 
@@ -2763,7 +2858,11 @@ __all__ = [
     "DEFAULT_ANGLE_SOFT_DEG",
     "DEFAULT_ANGLE_STEEP_DEG",
     "DEFAULT_TOP_K",
+    "DEFAULT_BSR_CANAL_RADIUS_MM",
     "THRESHOLD_SOURCE_LABEL",
+    "BSR_THRESHOLD_SOURCE_LABEL",
+    "load_proposer_bsr_presets",
+    "bsr_observed_proposer_config",
     "AIProposerError",
     "AIProposerConfig",
     "ImplantSizeOption",

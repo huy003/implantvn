@@ -48,7 +48,9 @@ Governance & Safety:
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
 import math
+from pathlib import Path
 from typing import Any, Optional, Sequence, Tuple, Union
 
 import numpy as np
@@ -78,6 +80,7 @@ __all__ = [
     "MIN_STEP_MM",
     "MIN_TEETH_POINTS",
     "ArchCrossSectionError",
+    "load_canal_bsr_preset_radius_mm",
     "CanalCrossSectionHit",
     "CrossSectionPlane",
     "CrossSectionSet",
@@ -107,6 +110,32 @@ DEFAULT_MIN_RADIUS_MM = 5.0
 MIN_TEETH_POINTS = 500
 
 # Numerical tolerances (algorithmic precision, NOT clinical thresholds)
+# BSR dossier parity notes:
+# - Right-handed (T, N, B) matches BSR CCurvedPlaneImplantVisualizer flat normal (Ty, -Tx, 0)
+#   when u_up=+Z (R-09 §1, 0x140e79810), while 16-pt Gauss-Legendre arc length surpasses BSR's
+#   64-chord approximation and natural cubic spline avoids CDentalCurve [0.0001, 0.9999] clamp (R-26 §2.4).
+# - Out-of-volume pixels use explicit boolean masks / NaN instead of BSR CCurvedSlice -1 sentinel (R-16 §3).
+# - R31-02 (EXE!140d4e2d0 int16 >527/>749 raw-intensity filter) is intentionally excluded under F06
+#   because extract_arch_control_points_from_teeth operates on segmented teeth point clouds.
+_PRESET_DIR = Path(__file__).resolve().parents[1] / "config" / "presets"
+
+
+def load_canal_bsr_preset_radius_mm(preset_path: Optional[Path] = None) -> float:
+    """Load the observed example mandibular canal radius (1.25 mm) from ``canal_bsr_observed.json``."""
+    target = _PRESET_DIR / "canal_bsr_observed.json" if preset_path is None else Path(preset_path)
+    try:
+        data = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ArchCrossSectionError(f"Failed to load canal_bsr_observed.json: {exc}") from exc
+    if (
+        not isinstance(data, dict)
+        or data.get("preset_source") != "bsr_observed"
+        or data.get("requires_doctor_confirmation") is not True
+    ):
+        raise ArchCrossSectionError("canal_bsr_observed.json: invalid preset provenance")
+    return _as_positive_float(data.get("radius_mm"), "canal_bsr_observed.radius_mm")
+
+
 _DUP_POINT_EPS_MM = 1e-9
 _DEGENERATE_EPS = 1e-9
 _COLLINEAR_RATIO_MIN = 1e-4

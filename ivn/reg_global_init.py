@@ -23,8 +23,10 @@ Safety & Governance Guarantees:
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
 import math
-from typing import List, Optional, Sequence, Tuple
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 from scipy.spatial import cKDTree
@@ -35,11 +37,92 @@ STATUS_ESTIMATED = "ESTIMATED"
 STATUS_AMBIGUOUS_FAIL_CLOSED = "AMBIGUOUS_FAIL_CLOSED"
 STATUS_FAILED = "FAILED"
 REVIEW_STATUS_DRAFT_AUTO = "draft_auto"
+PRESET_SOURCE_BSR_OBSERVED = "bsr_observed"
+
+_PRESET_DIR = Path(__file__).resolve().parents[1] / "config" / "presets"
+_REGISTRATION_PRESET_PATH = _PRESET_DIR / "registration_bsr_observed.json"
+_BITE_PRESET_PATH = _PRESET_DIR / "bite_bsr_observed.json"
 
 _SE3_TOL = 1e-9
 _AMBIGUITY_RMS_FLOOR_MM = 1e-3
 _START_DEDUP_ANGLE_DEG = 5.0
 _MIN_DEGENERATE_STD_MM = 1e-3
+
+
+def load_registration_bsr_preset(
+    registration_preset_path: Optional[Path] = None,
+    bite_preset_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Load canonical registration/ICP parameters from ``config/presets/*_bsr_observed.json``.
+
+    Fail-closed: requires ``preset_source == "bsr_observed"`` and
+    ``requires_doctor_confirmation is True`` on both files. No silent fallbacks.
+    """
+    reg_path = _REGISTRATION_PRESET_PATH if registration_preset_path is None else Path(registration_preset_path)
+    bite_path = _BITE_PRESET_PATH if bite_preset_path is None else Path(bite_preset_path)
+    try:
+        reg_data = json.loads(reg_path.read_text(encoding="utf-8"))
+        bite_data = json.loads(bite_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"Failed to load registration BSR preset: {exc}") from exc
+
+    for label, data in (("registration_bsr_observed.json", reg_data), ("bite_bsr_observed.json", bite_data)):
+        if (
+            not isinstance(data, dict)
+            or data.get("preset_source") != PRESET_SOURCE_BSR_OBSERVED
+            or data.get("requires_doctor_confirmation") is not True
+        ):
+            raise ValueError(f"{label}: requires preset_source='bsr_observed' and requires_doctor_confirmation=true")
+
+    ivn_params = reg_data["ivn_parameters"]
+    reg_sec = ivn_params["registration"]
+    stab_sec = ivn_params["stability"]
+    auto_cfg = ivn_params["auto"]["config"]
+    bsr_triplet = reg_data["bsr_observations"]["triplet"]
+    bsr_scanbody = bite_data["bsr_observations"]["scanbody"]
+    bsr_bite = bite_data["bsr_observations"]["buccal_bite"]
+
+    return {
+        "preset_source": PRESET_SOURCE_BSR_OBSERVED,
+        "requires_doctor_confirmation": True,
+        "default_mode": str(reg_data["default_mode"]),
+        "bsr_triplet_method": str(bsr_triplet["method"]),
+        "bsr_triplet_match_tol_mm": float(bsr_triplet["match_tol_mm"]),
+        "bsr_triplet_normal_angle_tol_deg": float(bsr_triplet["normal_angle_tol_deg"]),
+        "max_surface_rms_mm": float(reg_sec["max_surface_rms_mm"]),
+        "min_icp_fitness": float(reg_sec["min_icp_fitness"]),
+        "surface_match_radius_mm": float(ivn_params["surface_match_radius_mm"]),
+        "crown_mask_match_radius_mm": float(ivn_params["crown_mask_match_radius_mm"]),
+        "coarse_ios_points": int(auto_cfg["coarse_ios_points"]),
+        "coarse_target_points": int(auto_cfg["coarse_target_points"]),
+        "final_ios_points": int(auto_cfg["final_ios_points"]),
+        "max_target_points": int(stab_sec["max_target_points"]),
+        "auto_yaw_step_deg": float(auto_cfg["yaw_step_deg"]),
+        "auto_coarse_trim_fraction": float(auto_cfg["coarse_trim_fraction"]),
+        "auto_ambiguity_score_ratio": float(auto_cfg["ambiguity_score_ratio"]),
+        "auto_mirror_score_ratio": float(auto_cfg["mirror_score_ratio"]),
+        "distinct_angle_deg": float(auto_cfg["distinct_angle_deg"]),
+        "auto_distinct_shift_mm": float(auto_cfg["distinct_shift_mm"]),
+        "scanbody_icp_max_iterations": int(bsr_scanbody["icp_max_iterations"]),
+        "scanbody_icp_max_correspondence_mm": float(bsr_scanbody["icp_max_correspondence_mm"]),
+        "buccal_bite_max_icp_iterations": int(bsr_bite["max_icp_iterations"]),
+    }
+
+
+_REG_BSR_PRESET = load_registration_bsr_preset()
+DEFAULT_MAX_RMS_MM = float(_REG_BSR_PRESET["max_surface_rms_mm"])
+DEFAULT_INLIER_DISTANCE_THRESHOLD_MM = float(_REG_BSR_PRESET["surface_match_radius_mm"])
+DEFAULT_MAX_COARSE_SOURCE_POINTS = int(_REG_BSR_PRESET["coarse_ios_points"])
+DEFAULT_MAX_COARSE_TARGET_POINTS = int(_REG_BSR_PRESET["coarse_target_points"])
+DEFAULT_MAX_FINE_SOURCE_POINTS = int(_REG_BSR_PRESET["final_ios_points"])
+DEFAULT_MAX_FINE_TARGET_POINTS = int(_REG_BSR_PRESET["max_target_points"])
+DEFAULT_DISTINCT_ANGLE_DEG = float(_REG_BSR_PRESET["distinct_angle_deg"])
+DEFAULT_FINE_MAX_ITERS = int(_REG_BSR_PRESET["scanbody_icp_max_iterations"])
+# Intentionally stricter than registration_bsr_observed.json (0.4 fitness, 1/0.9=1.111 ambiguity,
+# 8.0 mm shift) so competing 1-tooth shifts and low-fitness overlaps stay fail-closed.
+DEFAULT_MIN_INLIER_FRACTION = 0.55
+DEFAULT_MIN_AMBIGUITY_RATIO = 1.15
+DEFAULT_DISTINCT_TRANSLATION_MM = 2.0
 
 _PROPER_PCA_SIGNS: Tuple[np.ndarray, ...] = (
     np.array([1.0, 1.0, 1.0], dtype=np.float64),
@@ -74,6 +157,7 @@ class GlobalRegProposal:
     fine_iterations: int
     reasons: Tuple[str, ...]
     frame: str = "CBCT_LPS"
+    preset_source: str = PRESET_SOURCE_BSR_OBSERVED
     review_status: str = REVIEW_STATUS_DRAFT_AUTO
     requires_doctor_confirmation: bool = True
     approval_implied: bool = False
@@ -750,21 +834,33 @@ def global_init_rigid_icp(
     coarse_max_iters: int = 15,
     top_k_basins: int = 3,
     fine_trim_fraction: float = 0.80,
-    fine_max_iters: int = 40,
+    fine_max_iters: int = DEFAULT_FINE_MAX_ITERS,
     fine_convergence_tol_mm: float = 1e-5,
-    inlier_distance_threshold_mm: float = 2.0,
-    max_rms_mm: float = 1.0,
-    min_inlier_fraction: float = 0.55,
-    min_ambiguity_ratio: float = 1.15,
-    distinct_angle_deg: float = 10.0,
-    distinct_translation_mm: float = 2.0,
+    inlier_distance_threshold_mm: float = DEFAULT_INLIER_DISTANCE_THRESHOLD_MM,
+    max_rms_mm: float = DEFAULT_MAX_RMS_MM,
+    min_inlier_fraction: float = DEFAULT_MIN_INLIER_FRACTION,
+    min_ambiguity_ratio: float = DEFAULT_MIN_AMBIGUITY_RATIO,
+    distinct_angle_deg: float = DEFAULT_DISTINCT_ANGLE_DEG,
+    distinct_translation_mm: float = DEFAULT_DISTINCT_TRANSLATION_MM,
     min_points: int = 30,
-    max_coarse_source_points: int = 500,
-    max_coarse_target_points: int = 2000,
-    max_fine_source_points: int = 4000,
-    max_fine_target_points: int = 40000,
+    max_coarse_source_points: int = DEFAULT_MAX_COARSE_SOURCE_POINTS,
+    max_coarse_target_points: int = DEFAULT_MAX_COARSE_TARGET_POINTS,
+    max_fine_source_points: int = DEFAULT_MAX_FINE_SOURCE_POINTS,
+    max_fine_target_points: int = DEFAULT_MAX_FINE_TARGET_POINTS,
 ) -> GlobalRegProposal:
     """Multi-start deterministic SO(3) global initializer + fine Trimmed-ICP in ``CBCT_LPS`` (mm).
+
+    Defaults are loaded from ``config/presets/registration_bsr_observed.json`` and
+    ``config/presets/bite_bsr_observed.json`` (``max_rms_mm=0.5``,
+    ``inlier_distance_threshold_mm=1.0``, ``fine_max_iters=150``,
+    ``max_coarse_source_points=600``, ``max_coarse_target_points=8000``,
+    ``max_fine_source_points=4000``, ``max_fine_target_points=30000``,
+    ``distinct_angle_deg=10.0``), while keeping strictly tighter IVN consensus gates
+    (``min_inlier_fraction=0.55`` vs 0.4, ``min_ambiguity_ratio=1.15`` vs 1/0.9,
+    ``distinct_translation_mm=2.0`` vs 8.0). Unlike BSR Worker's unweighted bbox-center
+    pre-shift (``R-17 §2`` ``0x140049420``), coarse alignment uses mass-preserving
+    voxel-weighted centroids so sparse outliers cannot skew initialization. Normal-based
+    ``bsr_d2_perm`` triplet matching remains available in ``ivn.reg_init_triplet``.
 
     Parameters
     ----------

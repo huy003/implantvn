@@ -51,6 +51,7 @@ __all__ = [
     "ALLOWED_STATUSES",
     "CopilotFinding",
     "ClinicalCopilotBrief",
+    "bsr_validator_flag_reason_codes",
     "sanitize_copilot_context",
     "sanitize_copilot_context_with_stats",
     "explain_case_qc_state",
@@ -192,14 +193,18 @@ _ALLOWED_REASON_CODES: FrozenSet[str] = frozenset(
         "SINUS_TENTING_FAIL",
         "REGISTRATION_TRE_FAIL",
         "ARCH_FDI_MISMATCH",
+        "ARCH_ORIENTATION_MISMATCH",
         "PARALLELISM_FAIL",
         "BONE_ENVELOPE_FAIL",
         "DRILL_KINEMATICS_FAIL",
+        "DRILL_KIT_INCOMPATIBLE",
+        "CATALOG_ITEM_MISMATCH",
         "GUIDE_TRIPOD_FAIL",
         "GUIDE_RETENTION_FAIL",
         "FIXATION_PIN_FAIL",
         "GUIDE_WINDOW_WALL_FAIL",
         "GUIDE_PRINTABILITY_FAIL",
+        "SLEEVE_MODEL_COLLISION_FAIL",
         "CROWN_CONTACT_FAIL",
         "BRIDGE_CONNECTOR_FAIL",
         "TIBASE_SEATING_FAIL",
@@ -255,14 +260,18 @@ _SAFE_REASON_TEXT_VI: Mapping[str, str] = MappingProxyType(
         "SINUS_TENTING_FAIL": "độ dốc nâng màng xoang vượt ngưỡng hình học",
         "REGISTRATION_TRE_FAIL": "sai số đăng ký CBCT–IOS vượt ngưỡng cho phép",
         "ARCH_FDI_MISMATCH": "mâu thuẫn giữa cung hàm và mã vị trí răng FDI",
+        "ARCH_ORIENTATION_MISMATCH": "hướng trục implant không khớp cung hàm khai báo (cần xác nhận hàm trên hoặc hàm dưới)",
         "PARALLELISM_FAIL": "độ song song đa trụ hoặc khoảng cách cổ trụ không đạt",
         "BONE_ENVELOPE_FAIL": "độ dày vách xương quanh implant dưới ngưỡng",
         "DRILL_KINEMATICS_FAIL": "động học mũi khoan hoặc độ rơ ống dẫn không đạt",
+        "DRILL_KIT_INCOMPATIBLE": "bộ kit khoan đã chọn không tương thích với toàn bộ implant",
+        "CATALOG_ITEM_MISMATCH": "thông số linh kiện của ca khác với danh mục đang mở",
         "GUIDE_TRIPOD_FAIL": "độ ổn định tựa ba điểm của máng phẫu thuật không đạt",
         "GUIDE_RETENTION_FAIL": "cân bằng vùng lẹm hoặc hướng lắp máng không đạt",
         "FIXATION_PIN_FAIL": "vít cố định máng không đạt khoảng cách an toàn hoặc độ bám xương",
         "GUIDE_WINDOW_WALL_FAIL": "bề dày thành máng hoặc cửa sổ kiểm tra không đạt",
         "GUIDE_PRINTABILITY_FAIL": "lưới máng phẫu thuật chưa kín hoặc còn tự cắt",
+        "SLEEVE_MODEL_COLLISION_FAIL": "ống dẫn phần mềm (sleeve) va chạm với mô hình răng hoặc mô mềm",
         "CROWN_CONTACT_FAIL": "tiếp xúc bên, khớp cắn tĩnh hoặc kênh vít mão không đạt",
         "BRIDGE_CONNECTOR_FAIL": "tiết diện cầu nối hoặc nhịp cầu đè nướu không đạt",
         "TIBASE_SEATING_FAIL": "độ khít trục hoặc thành chụp trên bệ Ti-base không đạt",
@@ -292,8 +301,31 @@ _EXPORT_KIT_STEP7_REASONS: FrozenSet[str] = frozenset(
     {
         "MISSING_VENDOR_DRILL_KIT",
         "SIMULATED_DRILL_KIT_FORBIDDEN",
+        "DRILL_KIT_INCOMPATIBLE",
+        "CATALOG_ITEM_MISMATCH",
     }
 )
+
+# BSR CImplantValidator warning bitmask mapping (R-08 §5.1, R-16 §2; EXE!1405eb930/140b2b240).
+_BSR_VALIDATOR_FLAG_CODES: Tuple[Tuple[int, str], ...] = (
+    (0x02, "BONE_ENVELOPE_FAIL"),
+    (0x04, "PARALLELISM_FAIL"),
+    (0x08, "CANAL_CLEARANCE_FAIL"),
+    (0x10, "DRILL_KINEMATICS_FAIL"),
+    (0x20, "DRILL_KIT_INCOMPATIBLE"),
+    (0x40, "SLEEVE_MODEL_COLLISION_FAIL"),
+)
+
+
+def bsr_validator_flag_reason_codes(bitmask: int) -> Tuple[str, ...]:
+    """Translate BSR ``CImplantValidator`` warning bitmask (R-08 §5.1, R-16 §2) to reason codes."""
+    if type(bitmask) is not int or bitmask < 0:
+        raise ValueError("bitmask must be a non-negative exact int")
+    out: List[str] = []
+    for bit, code in _BSR_VALIDATOR_FLAG_CODES:
+        if (bitmask & bit) and code not in out:
+            out.append(code)
+    return tuple(out)
 
 _FAIL_STATUS_ALIASES: FrozenSet[str] = frozenset(
     {"COLLISION", "INSUFFICIENT_BONE", "BELOW_MARGIN", "TOO_CLOSE", "ERROR", "INVALID"}

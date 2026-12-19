@@ -22,6 +22,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import json
 import math
+from pathlib import Path
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -30,7 +31,10 @@ from scipy.interpolate import CubicSpline
 from scipy.optimize import minimize_scalar
 from scipy.spatial import cKDTree
 
+from ivn.fdi_assign import _OBSERVED_WIDTHS as _BSR_OBSERVED_SLOT_WIDTHS
 from ivn.frames import FrameError, assert_rigid
+
+_PRESET_DIR = Path(__file__).resolve().parents[1] / "config" / "presets"
 
 __all__ = [
     "UPPER_ARCH_FDI",
@@ -42,6 +46,7 @@ __all__ = [
     "VirtualExtractionResult",
     "ImmediateSocketEngagement",
     "BoneSiteProfile",
+    "load_bone_site_preset_metadata",
     "detect_edentulous_sites",
     "apply_virtual_extraction",
     "estimate_immediate_socket_engagement",
@@ -60,17 +65,22 @@ LOWER_ARCH_FDI: Tuple[int, ...] = (
 _UPPER_FDI_SET = frozenset(UPPER_ARCH_FDI)
 _LOWER_FDI_SET = frozenset(LOWER_ARCH_FDI)
 
-# Observed permanent tooth mesiodistal reference widths (mm) keyed by slot 1..8
-# (preset_source="bsr_observed"; matches reference magnitude in ivn.fdi_assign._OBSERVED_WIDTHS).
-# Used ONLY to estimate missing FDI slot counts along distal free-end saddles.
-_REF_SLOT_WIDTH_UPPER_MM: Tuple[float, ...] = (8.5, 6.5, 7.5, 6.6, 6.3, 9.9, 8.5, 8.5)
-_REF_SLOT_WIDTH_LOWER_MM: Tuple[float, ...] = (5.2, 5.6, 6.6, 6.7, 6.7, 10.7, 9.0, 9.0)
+# Single source of truth reused from ivn.fdi_assign (R-11 §3, EXE!14143d420, bsr_observed).
+# WARNING (R-11 §3 / unverified_table_jaw): BSR Table A/B jaw selector flag was NOT verified
+# statically; mapping A->upper, B->lower is inferred by magnitude only and emits a caveat.
+_REF_SLOT_WIDTH_UPPER_MM: Tuple[float, ...] = _BSR_OBSERVED_SLOT_WIDTHS["A"]
+_REF_SLOT_WIDTH_LOWER_MM: Tuple[float, ...] = _BSR_OBSERVED_SLOT_WIDTHS["B"]
 
 SUBCRESTAL_DEPTHS_MM: Tuple[float, ...] = (1.0, 3.0, 5.0, 8.0)
 NON_CALIBRATED_MISCH_CLASS = "UNVERIFIED_NON_CALIBRATED_CBCT"
 INSUFFICIENT_SAMPLES_MISCH_CLASS = "UNVERIFIED_INSUFFICIENT_SAMPLES"
 
 # Clinical & geometric defaults (explicitly surfaced in returned records).
+# Note: _DEFAULT_HAZARD_SAFETY_MARGIN_MM = 2.0 aligns with BSR CImplantValidator nerve clearance (R-14 §3.4).
+# BSR raw-grey heuristics (500/1200 in R-15 §5.1, 600/1000 in R-32, COIDensity -1000 OOB in R-08 §2)
+# are strictly EXCLUDED under F06; _DEFAULT_BONE/CORTICAL_THRESHOLD_HU apply to calibrated CT unless
+# overridden, and sinus_bsr_observed.json is honestly labeled preset_source="ivn_synthetic_check"
+# because R-08 §1 proved BSR has zero sinus/bone-graft algorithms.
 _DEFAULT_HAZARD_SAFETY_MARGIN_MM = 2.0
 _DEFAULT_MIN_APICAL_ENGAGEMENT_MM = 3.0
 _DEFAULT_MIN_BUCCAL_PLATE_MM = 1.5
@@ -79,6 +89,34 @@ _DEFAULT_CORTICAL_THRESHOLD_HU = 800.0
 _MAX_PROBE_STEPS = 4000
 _FOV_EPS = 1e-9
 _DEGENERATE_TOL = 1e-6
+
+
+def load_bone_site_preset_metadata(preset_dir: Optional[Path] = None) -> Dict[str, Any]:
+    """Load canal and sinus preset provenance metadata without mislabeling synthetic sinus checks.
+
+    R-08 §1 confirmed BlueSky Plan has zero maxillary-sinus or bone-graft algorithms, so
+    ``sinus_bsr_observed.json`` carries ``preset_source="ivn_synthetic_check"`` (preserved verbatim).
+    """
+    base = _PRESET_DIR if preset_dir is None else Path(preset_dir)
+    try:
+        canal = json.loads((base / "canal_bsr_observed.json").read_text(encoding="utf-8"))
+        sinus = json.loads((base / "sinus_bsr_observed.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"Failed to load canal/sinus preset metadata: {exc}") from exc
+    if not isinstance(canal, dict) or canal.get("preset_source") != "bsr_observed" or canal.get("requires_doctor_confirmation") is not True:
+        raise ValueError("canal_bsr_observed.json: invalid preset provenance")
+    if not isinstance(sinus, dict) or sinus.get("preset_source") not in ("ivn_synthetic_check", "bsr_observed") or sinus.get("requires_doctor_confirmation") is not True:
+        raise ValueError("sinus_bsr_observed.json: invalid preset provenance")
+    return {
+        "canal_preset_source": str(canal["preset_source"]),
+        "canal_example_radius_mm": float(canal["radius_mm"]),
+        "sinus_preset_source": str(sinus["preset_source"]),
+        "sinus_air_threshold": float(sinus["air_threshold"]),
+        "sinus_bone_threshold": float(sinus["bone_threshold"]),
+        "sinus_error_budget_mm": float(sinus["error_budget_mm"]),
+        "requires_doctor_confirmation": True,
+        "bsr_missing_tooth_table_jaw_verified": False,
+    }
 
 _SUSPICIOUS_PATH_RE = re.compile(
     r"(?:[/](?:Users|home|Volumes|var|tmp|private|mnt|media|opt|root)[/]"
@@ -1013,7 +1051,8 @@ def detect_edentulous_sites(
                 s_mid = 0.5 * end_right
                 center, t_hat, b_hat, o_hat = _eval_arch_frame(spline, total_len, s_mid, superior_hat, arch_norm)
                 w_list: List[str] = [
-                    "Mất răng yên tự do phía xa (distal free-end): số lượng răng mất được ước lượng từ chiều dài cung hàm."
+                    "Mất răng yên tự do phía xa (distal free-end): số lượng răng mất được ước lượng từ chiều dài cung hàm "
+                    "(bảng bề rộng tham chiếu bsr_observed chưa xác minh cờ chọn hàm trên và hàm dưới ở R-11 §3 — cần bác sĩ xác nhận)."
                 ]
                 conf = 0.78
                 if not tooth_has_w[first_fdi]:
@@ -1147,7 +1186,8 @@ def detect_edentulous_sites(
                 s_mid = 0.5 * (start_left + total_len)
                 center, t_hat, b_hat, o_hat = _eval_arch_frame(spline, total_len, s_mid, superior_hat, arch_norm)
                 w_list = [
-                    "Mất răng yên tự do phía xa (distal free-end): số lượng răng mất được ước lượng từ chiều dài cung hàm."
+                    "Mất răng yên tự do phía xa (distal free-end): số lượng răng mất được ước lượng từ chiều dài cung hàm "
+                    "(bảng bề rộng tham chiếu bsr_observed chưa xác minh cờ chọn hàm trên và hàm dưới ở R-11 §3 — cần bác sĩ xác nhận)."
                 ]
                 conf = 0.78
                 if not tooth_has_w[last_fdi]:

@@ -35,6 +35,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import json
 import math
+from pathlib import Path
 import re
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
@@ -100,6 +101,9 @@ from ivn.phi_f06_guard import (
 )
 from ivn.report_guard import check_narrative_phi
 from ivn.reg_global_init import (
+    DEFAULT_MAX_RMS_MM,
+    DEFAULT_MIN_AMBIGUITY_RATIO,
+    DEFAULT_MIN_INLIER_FRACTION,
     STATUS_AMBIGUOUS_FAIL_CLOSED,
     STATUS_ESTIMATED,
     STATUS_FAILED,
@@ -107,10 +111,48 @@ from ivn.reg_global_init import (
     global_init_rigid_icp,
 )
 
+_PRESET_DIR = Path(__file__).resolve().parents[1] / "config" / "presets"
+_ALL_BSR_PRESET_FILES: Tuple[str, ...] = (
+    "bite_bsr_observed.json",
+    "canal_bsr_observed.json",
+    "crown_size_bsr_observed.json",
+    "crown_tibase_bsr_observed.json",
+    "guide_bsr_observed.json",
+    "planning_vns_bsr_observed.json",
+    "prosthetic_bsr_observed.json",
+    "registration_bsr_observed.json",
+    "sinus_bsr_observed.json",
+)
+
+
+def load_cluster_f_bsr_presets(preset_dir: Optional[Path] = None) -> Dict[str, Dict[str, Any]]:
+    """Load provenance summaries for all 9 ``config/presets/*_bsr_observed.json`` files.
+
+    Fail-closed on missing files, malformed JSON, or missing ``requires_doctor_confirmation=true``.
+    Honestly preserves ``sinus_bsr_observed.json`` as ``preset_source="ivn_synthetic_check"``.
+    """
+    base = _PRESET_DIR if preset_dir is None else Path(preset_dir)
+    out: Dict[str, Dict[str, Any]] = {}
+    for fname in _ALL_BSR_PRESET_FILES:
+        path = base / fname
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise AIImplantPipelineError(f"Failed to load preset {fname}: {exc}") from exc
+        if not isinstance(data, dict) or data.get("requires_doctor_confirmation") is not True:
+            raise AIImplantPipelineError(f"Preset {fname}: requires_doctor_confirmation=true is mandatory")
+        src = data.get("preset_source")
+        if src not in ("bsr_observed", "ivn_synthetic_check"):
+            raise AIImplantPipelineError(f"Preset {fname}: invalid preset_source {src!r}")
+        out[fname] = data
+    return out
+
+
 __all__ = [
     "CANONICAL_FRAME",
     "PIPELINE_DISCLAIMER_VI",
     "AIImplantPipelineError",
+    "load_cluster_f_bsr_presets",
     "AutoRegHandoffResult",
     "SiteCrossSectionInspection",
     "SingleSitePipelineResult",
@@ -1106,9 +1148,9 @@ def run_cbct_ios_auto_reg_handoff(
     *,
     ios_present_teeth: Optional[Mapping[int, Mapping[str, Any]]] = None,
     occlusal_up_hint_lps: Optional[Sequence[float]] = None,
-    max_rms_mm: float = 1.0,
-    min_inlier_fraction: float = 0.55,
-    min_ambiguity_ratio: float = 1.15,
+    max_rms_mm: float = DEFAULT_MAX_RMS_MM,
+    min_inlier_fraction: float = DEFAULT_MIN_INLIER_FRACTION,
+    min_ambiguity_ratio: float = DEFAULT_MIN_AMBIGUITY_RATIO,
     **reg_kwargs: Any,
 ) -> AutoRegHandoffResult:
     """Run ``global_init_rigid_icp`` with strict fail-closed downstream handoff gating.
@@ -1406,6 +1448,12 @@ def run_single_site_ai_workflow(
         selected_fdi = int(selected_site.missing_fdi[0])
 
     warnings_vi.extend(selected_site.warnings_vi)
+    # R-14 §4 (help.pdf): BSR wizard auto-adds virtual crowns only when consecutive missing teeth <= 3.
+    if len(selected_site.missing_fdi) > 3:
+        warnings_vi.append(
+            f"Vùng mất răng có {len(selected_site.missing_fdi)} răng liên tiếp (> 3 răng — vượt phạm vi "
+            "tự sinh mão đơn theo quan sát BSR R-14 §4); cần bác sĩ đánh giá cầu răng hoặc All-on-X."
+        )
 
     # Stage 3: Misch D1-D4 / uncalibrated CBCT ridge profiling & immediate socket engagement.
     bone_profile: Optional[BoneSiteProfile] = None
@@ -1551,6 +1599,13 @@ def run_single_site_ai_workflow(
         inspect_plan = implant_report.top_blocked_diagnostics[0].plan
 
     eff_canal_rad = canal_radius_mm if canal_radius_mm > 0.0 else cfg.canal_radius_mm
+    if canal_polys and eff_canal_rad == 0.0:
+        canal_presets = load_cluster_f_bsr_presets()["canal_bsr_observed.json"]
+        ex_rad = float(canal_presets["radius_mm"])
+        warnings_vi.append(
+            f"Khoảng cách tới ống thần kinh đang tính theo đường tâm (canal_radius_mm=0.0; "
+            f"tham khảo bán kính ví dụ bsr_observed={ex_rad:.2f} mm từ canal_bsr_observed.json nếu chưa trừ bán kính ống)."
+        )
     cross_section_inspection = _inspect_implant_on_cross_section(
         site_id=selected_site.site_id,
         implant_plan=inspect_plan,
@@ -1911,6 +1966,10 @@ def run_full_arch_allonx_ai_workflow(
     allonx_res = propose_allonx_plans(request)
 
     # Stage 3: Synchronized cross-sections at every proposed fixture of the top-ranked plan.
+    if hasattr(allonx_res, "warnings_vi"):
+        for msg in allonx_res.warnings_vi:
+            if msg not in warnings_vi:
+                warnings_vi.append(msg)
     do_slice = bool(slice_volume_for_cross_section and hu_volume is not None and affine_lps is not None)
     cross_sections = generate_cross_section_planes(
         arch_curve,

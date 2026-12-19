@@ -2104,7 +2104,9 @@ class AIStudioPanel:
         mode_vi = _RESTORATION_MODE_VI.get(proposal.restoration_mode)
         mode_label = mode_vi if mode_vi is not None else _sanitize_text(proposal.restoration_mode, max_len=60)
 
-        self.waxup_source_label.setText(f"R{proposal.fdi} · Nguồn: {src_label} (draft_ai)")
+        preset_src = getattr(proposal, "crown_size_preset_source", None)
+        preset_note = f" · kiểm kích thước: {preset_src}" if preset_src == "bsr_observed" else ""
+        self.waxup_source_label.setText(f"R{proposal.fdi} · Nguồn: {src_label} (draft_ai{preset_note})")
         self.waxup_dims_label.setText(
             f"MD: {_fmt_mm(proposal.md_width_mm)} · BL: {_fmt_mm(proposal.bl_width_mm)} · "
             f"Cao mão: {_fmt_mm(proposal.crown_height_mm)} · "
@@ -2674,6 +2676,8 @@ class AIStudioPanel:
                 parts.append(f"cách bề mặt implant {_fmt_mm(ian_clr_imp)}")
             elif ian_ctr_imp is not None:
                 parts.append(f"cách tâm implant {_fmt_mm(ian_ctr_imp)}")
+            if self._station_canal_radius_mm is None:
+                parts.append("chưa nhập bán kính ống (chỉ tâm)")
             parts.append(F06_INTENSITY_NOTE)
             self.ian_readout_label.setText(" · ".join(parts))
 

@@ -1020,3 +1020,205 @@ def test_copilot_raw_imaging_f06_contradiction_blocks_even_after_scrub() -> None
     assert brief.intensity_mode == "F06_BLOCKED"
     assert brief.prioritized_findings[0].domain == "imaging_f06"
     assert brief.prioritized_findings[0].status == "BLOCKED"
+
+
+def test_cluster_f_bsr_preset_and_dossier_parity() -> None:
+    """Verify Cluster F loads canonical BSR-observed presets and enforces key dossier guards."""
+    from ivn.ai_allonx_optimizer import AllOnXRequest, load_allonx_bsr_presets, propose_allonx_plans
+    from ivn.ai_bone_site_analyzer import (
+        _REF_SLOT_WIDTH_LOWER_MM,
+        _REF_SLOT_WIDTH_UPPER_MM,
+        detect_edentulous_sites,
+        load_bone_site_preset_metadata,
+    )
+    from ivn.ai_implant_pipeline import load_cluster_f_bsr_presets
+    from ivn.ai_implant_proposer import (
+        AIProposerConfig,
+        bsr_observed_proposer_config,
+        load_proposer_bsr_presets,
+        propose_implant_placements,
+    )
+    from ivn.ai_virtual_waxup import VirtualWaxupError, load_waxup_bsr_presets, propose_virtual_waxup
+    from ivn.arch_cross_section import load_canal_bsr_preset_radius_mm
+    from ivn.clinical_copilot import bsr_validator_flag_reason_codes, explain_case_qc_state, format_brief_text_vi
+    from ivn.fdi_assign import _OBSERVED_WIDTHS
+    from ivn.reg_global_init import (
+        DEFAULT_DISTINCT_ANGLE_DEG,
+        DEFAULT_DISTINCT_TRANSLATION_MM,
+        DEFAULT_FINE_MAX_ITERS,
+        DEFAULT_INLIER_DISTANCE_THRESHOLD_MM,
+        DEFAULT_MAX_COARSE_SOURCE_POINTS,
+        DEFAULT_MAX_COARSE_TARGET_POINTS,
+        DEFAULT_MAX_FINE_SOURCE_POINTS,
+        DEFAULT_MAX_FINE_TARGET_POINTS,
+        DEFAULT_MAX_RMS_MM,
+        DEFAULT_MIN_AMBIGUITY_RATIO,
+        DEFAULT_MIN_INLIER_FRACTION,
+        load_registration_bsr_preset,
+    )
+
+    # 1. All 9 presets load cleanly; sinus honestly preserves ivn_synthetic_check (R-08 §1).
+    all_presets = load_cluster_f_bsr_presets()
+    assert len(all_presets) == 9
+    assert all_presets["sinus_bsr_observed.json"]["preset_source"] == "ivn_synthetic_check"
+    assert all_presets["canal_bsr_observed.json"]["radius_mm"] == pytest.approx(1.25)
+
+    # 2. Registration preset alignment (never weaker than canonical presets).
+    reg_p = load_registration_bsr_preset()
+    assert DEFAULT_MAX_RMS_MM == pytest.approx(reg_p["max_surface_rms_mm"]) == pytest.approx(0.5)
+    assert DEFAULT_INLIER_DISTANCE_THRESHOLD_MM == pytest.approx(reg_p["surface_match_radius_mm"]) == pytest.approx(1.0)
+    assert DEFAULT_MAX_COARSE_SOURCE_POINTS == reg_p["coarse_ios_points"] == 600
+    assert DEFAULT_MAX_COARSE_TARGET_POINTS == reg_p["coarse_target_points"] == 8000
+    assert DEFAULT_MAX_FINE_SOURCE_POINTS == reg_p["final_ios_points"] == 4000
+    assert DEFAULT_MAX_FINE_TARGET_POINTS == reg_p["max_target_points"] == 30000
+    assert DEFAULT_DISTINCT_ANGLE_DEG == pytest.approx(reg_p["distinct_angle_deg"]) == pytest.approx(10.0)
+    assert DEFAULT_FINE_MAX_ITERS == reg_p["scanbody_icp_max_iterations"] == 150
+    assert DEFAULT_MIN_INLIER_FRACTION >= reg_p["min_icp_fitness"]
+    assert DEFAULT_MIN_AMBIGUITY_RATIO >= 1.0 / reg_p["auto_ambiguity_score_ratio"]
+    assert DEFAULT_DISTINCT_TRANSLATION_MM <= reg_p["auto_distinct_shift_mm"]
+
+    # 3. Wax-up preset loader & R11-CROWN-SIZE-GUARD (crown_size_bsr_observed.json).
+    wx_p = load_waxup_bsr_presets()
+    assert wx_p["crown_size"]["x_correction_mm"] == pytest.approx(-0.2)
+    assert wx_p["crown_tibase"]["screw_channel_polygon_sides"] == 100
+    assert wx_p["prosthetic"]["crown_bottom_bias_c"] == pytest.approx(-0.28)
+    ok_wx = propose_virtual_waxup(
+        46, (0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)
+    )
+    assert ok_wx.crown_size_preset_source == "bsr_observed"
+    assert ok_wx.crown_size_checked_mm is not None
+    assert ok_wx.crown_size_shift_mm == pytest.approx(0.0)
+    with pytest.raises(VirtualWaxupError):
+        propose_virtual_waxup(
+            46, (0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0),
+            available_height_mm=30.0,  # 29.5 mm > 25.0 mm BSR bound
+        )
+    with pytest.raises(VirtualWaxupError):
+        propose_virtual_waxup(
+            46, (0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0),
+            buccolingual_width_mm=2.6,  # 2.6 - 0.2 = 2.4 < 2.5 mm BSR bound
+        )
+
+    # 4. Bone site analyzer reuses ivn.fdi_assign._OBSERVED_WIDTHS & warns on distal free-end.
+    assert _REF_SLOT_WIDTH_UPPER_MM == _OBSERVED_WIDTHS["A"]
+    assert _REF_SLOT_WIDTH_LOWER_MM == _OBSERVED_WIDTHS["B"]
+    bs_meta = load_bone_site_preset_metadata()
+    assert bs_meta["sinus_preset_source"] == "ivn_synthetic_check"
+    assert bs_meta["bsr_missing_tooth_table_jaw_verified"] is False
+    teeth_full, pts_curve = _make_horseshoe_teeth_and_curve("lower")
+    teeth_map = {k: v for k, v in teeth_full.items() if k not in (46, 47, 48)}
+    # Extend curve distally past tooth 45 so distal free-end detection triggers.
+    distal_sites = detect_edentulous_sites(teeth_map, arch="lower", arch_curve_lps_mm=pts_curve)
+    assert any(
+        s.site_kind == "distal_free_end" and any("R-11 §3" in w for w in s.warnings_vi)
+        for s in distal_sites
+    )
+
+    # 5. Proposer BSR presets & canal_radius_mm=1.25 subtraction.
+    prop_p = load_proposer_bsr_presets()
+    assert prop_p["canal_example_radius_mm"] == pytest.approx(1.25)
+    assert prop_p["sinus_preset_source"] == "ivn_synthetic_check"
+    cfg_bsr = bsr_observed_proposer_config()
+    assert cfg_bsr.canal_radius_mm == pytest.approx(1.25)
+    xs = np.linspace(-10.0, 10.0, 21)
+    ys = np.linspace(-4.0, 4.0, 9)
+    zs = np.linspace(-16.0, 0.0, 17)
+    gx, gy, gz = np.meshgrid(xs, ys, zs, indexing="ij")
+    bone_pts = np.column_stack([gx.ravel(), gy.ravel(), gz.ravel()])
+    canal_line = np.array([[-10.0, 0.0, -14.0], [10.0, 0.0, -14.0]])
+    rep_cl = propose_implant_placements(
+        site_center_lps=(0.0, 0.0, 0.0), arch_tangent_lps=(1.0, 0.0, 0.0), occlusal_up_lps=(0.0, 0.0, 1.0),
+        jaw="lower", site_fdi=46, implant_sizes=[(4.0, 10.0)], bone_points_lps=bone_pts,
+        canal_points_lps=canal_line, config=AIProposerConfig(),
+    )
+    rep_bsr = propose_implant_placements(
+        site_center_lps=(0.0, 0.0, 0.0), arch_tangent_lps=(1.0, 0.0, 0.0), occlusal_up_lps=(0.0, 0.0, 1.0),
+        jaw="lower", site_fdi=46, implant_sizes=[(4.0, 10.0)], bone_points_lps=bone_pts,
+        canal_points_lps=canal_line, config=bsr_observed_proposer_config(),
+    )
+    assert rep_cl.thresholds_used["canal_radius_mode"] == "centerline_only_unpadded"
+    assert rep_bsr.thresholds_used["canal_radius_mode"] == "surface_radius_subtracted"
+    assert rep_cl.candidates[0].canal_clearance_mm is not None
+    assert rep_bsr.candidates[0].canal_clearance_mm is not None
+    assert rep_cl.candidates[0].canal_clearance_mm - rep_bsr.candidates[0].canal_clearance_mm == pytest.approx(1.25, abs=1e-6)
+
+    # 6. All-on-X preset loader & hazard_radius_mm subtraction + lower-arch caveat.
+    ax_p = load_allonx_bsr_presets()
+    assert ax_p["canal_example_radius_mm"] == pytest.approx(1.25)
+    assert ax_p["sinus_preset_source"] == "ivn_synthetic_check"
+    centerline, occ_normal, heights, widths, haz_pts, ends = _make_allonx_horseshoe("lower")
+    ax_res0 = propose_allonx_plans(AllOnXRequest(
+        arch="lower", protocol="all_on_4", ridge_centerline_lps_mm=centerline,
+        occlusal_normal_lps=occ_normal, ridge_bone_height_mm=heights,
+        ridge_bone_width_mm=widths, hazard_points_lps_mm=haz_pts,
+        posterior_prosthesis_end_lps_mm=ends,
+    ))
+    assert ax_res0.status == "FEASIBLE"
+    assert any("hazard_radius_mm=0.0" in w for w in ax_res0.proposals[0].warnings_vi)
+    ax_res_r = propose_allonx_plans(AllOnXRequest(
+        arch="lower", protocol="all_on_4", ridge_centerline_lps_mm=centerline,
+        occlusal_normal_lps=occ_normal, ridge_bone_height_mm=heights,
+        ridge_bone_width_mm=widths, hazard_points_lps_mm=haz_pts,
+        posterior_prosthesis_end_lps_mm=ends,
+        hazard_radius_mm=1.25,
+    ))
+    assert ax_res_r.status == "FEASIBLE"
+    assert not any("hazard_radius_mm=0.0" in w for w in ax_res_r.proposals[0].warnings_vi)
+
+    # 7. Cross-section canal preset helper.
+    assert load_canal_bsr_preset_radius_mm() == pytest.approx(1.25)
+
+    # 8. Clinical Copilot BSR validator bitmask & R-26 / R31-03 routing (no self-redaction).
+    codes = bsr_validator_flag_reason_codes(0x02 | 0x04 | 0x08 | 0x10 | 0x20 | 0x40)
+    assert codes == (
+        "BONE_ENVELOPE_FAIL",
+        "PARALLELISM_FAIL",
+        "CANAL_CLEARANCE_FAIL",
+        "DRILL_KINEMATICS_FAIL",
+        "DRILL_KIT_INCOMPATIBLE",
+        "SLEEVE_MODEL_COLLISION_FAIL",
+    )
+    brief = explain_case_qc_state(
+        qc_state={
+            "cards": [
+                {"domain_key": "surgical_guide", "status": "FAIL", "reason_codes": ["SLEEVE_MODEL_COLLISION_FAIL"]},
+                {"domain_key": "implant_bone", "status": "FAIL", "reason_codes": ["CATALOG_ITEM_MISMATCH", "DRILL_KIT_INCOMPATIBLE"]},
+                {"domain_key": "registration_arch", "status": "FAIL", "reason_codes": ["ARCH_ORIENTATION_MISMATCH"]},
+            ]
+        }
+    )
+    text = format_brief_text_vi(brief)
+    assert "<đã ẩn>" not in text
+    by_dom = {f.domain: f for f in brief.prioritized_findings}
+    assert by_dom["surgical_guide"].target_step == 7
+    assert by_dom["implant_bone"].target_step == 7
+    assert by_dom["registration_arch"].target_step == 4
+
+    # 9. Single-site pipeline emits >3 missing teeth warning (R-14 §4) & centerline canal caveat.
+    teeth_all, curve = _make_horseshoe_teeth_and_curve("lower")
+    # Remove 43, 44, 45, 46 so a bounded 4-tooth span (> 3 consecutive missing teeth) is guaranteed.
+    teeth_4 = {k: v for k, v in teeth_all.items() if k not in (43, 44, 45, 46)}
+    site_pt = np.asarray(teeth_all[45]["centroid_lps_mm"], dtype=np.float64)
+    t_hat, b_hat, o_hat = _site_frame_from_curve(curve, site_pt, "lower")
+    geom = _make_local_site_volume_and_geometry(
+        site_center_lps=site_pt,
+        t_hat=t_hat,
+        b_hat=b_hat,
+        o_hat=o_hat,
+    )
+    pipe_res = run_single_site_ai_workflow(
+        present_teeth=teeth_4,
+        arch="lower",
+        target_fdi=45,
+        arch_curve_lps_mm=curve,
+        hu_volume=geom["hu_volume"],
+        affine_lps=geom["affine_lps"],
+        bone_mask=geom["bone_mask"],
+        canal_polylines_lps=[geom["canal_poly"]],
+        adjacent_roots_lps=geom["adjacent_roots"],
+        case_label="bsr_parity_4",
+    )
+    assert any("R-14 §4" in w for w in pipe_res.warnings_vi)
+    assert any("canal_radius_mm=0.0" in w for w in pipe_res.warnings_vi)
+    assert pipe_res.copilot_brief.redaction_count == 0
+    _assert_clean_json_and_governance(pipe_res.to_dict())

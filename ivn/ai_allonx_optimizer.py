@@ -27,7 +27,9 @@ RESEARCH ONLY — ESTIMATED / ``draft_ai`` — requires clinician confirmation.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
 import math
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -51,6 +53,39 @@ from ivn.multi_implant import (
 )
 from ivn.phi_f06_guard import PhiF06GuardError, validate_clean_identifier
 
+_PRESET_DIR = Path(__file__).resolve().parents[1] / "config" / "presets"
+
+
+def load_allonx_bsr_presets(preset_dir: Optional[Path] = None) -> Dict[str, Any]:
+    """Load canal, sinus, and VNS preset metadata for All-on-X planning.
+
+    Preserves ``sinus_bsr_observed.json`` as ``preset_source="ivn_synthetic_check"``
+    (R-08 §1 confirmed BSR has zero sinus/bone-graft algorithms).
+    """
+    base = _PRESET_DIR if preset_dir is None else Path(preset_dir)
+    try:
+        canal = json.loads((base / "canal_bsr_observed.json").read_text(encoding="utf-8"))
+        sinus = json.loads((base / "sinus_bsr_observed.json").read_text(encoding="utf-8"))
+        vns = json.loads((base / "planning_vns_bsr_observed.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise AllOnXOptimizerError(f"Failed to load All-on-X preset metadata: {exc}") from exc
+    if not isinstance(canal, dict) or canal.get("preset_source") != "bsr_observed" or canal.get("requires_doctor_confirmation") is not True:
+        raise AllOnXOptimizerError("canal_bsr_observed.json: invalid preset provenance")
+    if not isinstance(sinus, dict) or sinus.get("preset_source") not in ("ivn_synthetic_check", "bsr_observed") or sinus.get("requires_doctor_confirmation") is not True:
+        raise AllOnXOptimizerError("sinus_bsr_observed.json: invalid preset provenance")
+    if not isinstance(vns, dict) or vns.get("preset_source") != "bsr_observed" or vns.get("requires_doctor_confirmation") is not True:
+        raise AllOnXOptimizerError("planning_vns_bsr_observed.json: invalid preset provenance")
+    return {
+        "canal_preset_source": str(canal["preset_source"]),
+        "canal_example_radius_mm": float(canal["radius_mm"]),
+        "sinus_preset_source": str(sinus["preset_source"]),
+        "vns_preset_source": str(vns["preset_source"]),
+        "requires_doctor_confirmation": True,
+    }
+
+
+_ALLONX_BSR_PRESETS = load_allonx_bsr_presets()
+
 __all__ = [
     "AllOnXOptimizerError",
     "IntrinsicArchFrame",
@@ -58,6 +93,7 @@ __all__ = [
     "AllOnXImplantProposal",
     "AllOnXPlanProposal",
     "AllOnXResult",
+    "load_allonx_bsr_presets",
     "build_intrinsic_arch_frame",
     "point_to_cylinder_distance_mm",
     "solve_optimal_mua",
@@ -697,6 +733,7 @@ class AllOnXRequest:
     mua_platform_radius_mm: float = 2.2
     prosthetic_screw_head_radius_mm: float = 0.9
     driver_access_length_mm: float = 15.0
+    hazard_radius_mm: float = 0.0
     case_tag: str = "allonx_case"
 
     def __post_init__(self) -> None:
@@ -804,6 +841,7 @@ class AllOnXRequest:
             self.prosthetic_screw_head_radius_mm, "prosthetic_screw_head_radius_mm", allow_zero=False, max_val=5.0
         )
         drv_len = _strict_float(self.driver_access_length_mm, "driver_access_length_mm", allow_zero=False, max_val=100.0)
+        haz_rad = _strict_float(self.hazard_radius_mm, "hazard_radius_mm", allow_zero=True, max_val=10.0)
 
         if prosthesis_ends is not None:
             prosthesis_ends = (
@@ -836,6 +874,7 @@ class AllOnXRequest:
         object.__setattr__(self, "mua_platform_radius_mm", mua_r)
         object.__setattr__(self, "prosthetic_screw_head_radius_mm", screw_r)
         object.__setattr__(self, "driver_access_length_mm", drv_len)
+        object.__setattr__(self, "hazard_radius_mm", haz_rad)
         object.__setattr__(self, "case_tag", clean_tag)
 
 
@@ -1259,11 +1298,11 @@ def _evaluate_single_implant(
     min_wall_margin = max(0.0, min_wall_margin)
     narrow_warning = min_wall_margin < req.min_buccolingual_bone_wall_mm - _BOUNDARY_TOL_MM
 
-    # 2. Exact analytical point-to-cylinder hazard clearance.
+    # 2. Exact analytical point-to-cylinder hazard clearance (subtracting optional tube radius).
     haz_clear: Optional[float] = None
     if hazards_local is not None and hazards_local.shape[0] > 0:
         dists = _point_to_cylinder_distance_core(hazards_local, pos, axis_p2a, length_mm, radius_mm)
-        haz_clear = float(np.min(dists))
+        haz_clear = float(np.min(dists)) - float(req.hazard_radius_mm)
         if haz_clear < req.min_hazard_clearance_mm - _BOUNDARY_TOL_MM:
             reject_counts["hazard_clearance"] += 1
             return None
@@ -2362,6 +2401,16 @@ def propose_allonx_plans(request: AllOnXRequest) -> AllOnXResult:
             cant_l_exact = float(qc_l.max_cantilever_mm)
 
         summary_vi, warnings_vi = _format_strategy_summary_vi(strat, layout, request.protocol)
+        if (
+            request.arch == "lower"
+            and request.hazard_points_lps_mm is not None
+            and request.hazard_radius_mm == 0.0
+        ):
+            ex_r = float(_ALLONX_BSR_PRESETS["canal_example_radius_mm"])
+            warnings_vi = warnings_vi + (
+                f"Khoảng cách vùng nguy hiểm hàm dưới chưa trừ bán kính ống thần kinh (hazard_radius_mm=0.0; "
+                f"nếu nhập trục giữa, tham khảo bsr_observed={ex_r:.2f} mm).",
+            )
         proposals_out.append(
             AllOnXPlanProposal(
                 rank=rank_idx,
