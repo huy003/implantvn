@@ -48,12 +48,14 @@ from ivn.mesh_selfint import self_intersections as _self_intersections
 __all__ = [
     "ClinicIntakeError",
     "DicomSliceHeader",
+    "CbctSeriesCandidate",
     "CbctSeriesPreflightReport",
     "IosPreflightReport",
     "DENTAL_CBCT_MANUFACTURER_TOKENS",
     "hash_series_uid",
     "slice_header_from_pydicom",
     "read_dicom_bytes_safe",
+    "list_cbct_series_candidates",
     "audit_cbct_dicom_series",
     "preflight_and_repair_ios_mesh",
 ]
@@ -71,8 +73,22 @@ DEFAULT_AREA_TOL_MM2: float = 1e-12
 DEFAULT_MAX_REMOVED_AREA_RATIO: float = 0.25
 DEFAULT_MIN_IOS_BBOX_MM: float = 10.0
 DEFAULT_MAX_IOS_BBOX_MM: float = 300.0
+DEFAULT_MIN_TYPICAL_VOXEL_MM: float = 0.05
+DEFAULT_MAX_TYPICAL_VOXEL_MM: float = 5.0
+DEFAULT_HIGH_MEMORY_BYTES: int = 2 * 1024 * 1024 * 1024
 _MAX_SAFE_ABS_COORD: float = 1e100
 _MIN_CT_CANDIDATE_INTERCEPT: float = -500.0
+_ALLOWED_PHOTOMETRIC: FrozenSet[str] = frozenset({"MONOCHROME1", "MONOCHROME2"})
+_ALLOWED_RESCALE_TYPES_CLOSED: FrozenSet[str] = frozenset({"HU", "US", "OD"})
+_LOSSY_TRANSFER_SYNTAXES: FrozenSet[str] = frozenset(
+    {
+        "1.2.840.10008.1.2.4.50",
+        "1.2.840.10008.1.2.4.51",
+        "1.2.840.10008.1.2.4.81",
+        "1.2.840.10008.1.2.4.91",
+    }
+)
+_SUPPORTED_BITS_ALLOCATED: FrozenSet[int] = frozenset({8, 16})
 
 # Dental CBCT signatures covering all DoD #1 manufacturers plus generic cone-beam tokens.
 # Combined with ivn.bone_quality.detect_cbct_vendor_family() (which also covers homoglyphs).
@@ -122,26 +138,46 @@ DENTAL_CBCT_MANUFACTURER_TOKENS: Tuple[str, ...] = (
     "point3d",
 )
 
-# Extra homoglyph map used alongside bone_quality.detect_cbct_vendor_family for supplemental tokens.
-_VENDOR_HOMOGLYPH_MAP = str.maketrans(
+# Extra homoglyph maps (aligned with bone_quality confusable tables) for supplemental tokens.
+_VENDOR_HOMOGLYPH_BASE: Dict[int, str] = {
+    0x0130: "i", 0x0131: "i", 0x0141: "l", 0x0142: "l",
+    0x00D8: "o", 0x00F8: "o", 0x0110: "d", 0x0111: "d",
+    0x00DF: "ss", 0x017F: "s",
+    0x0410: "a", 0x0430: "a", 0x0412: "b", 0x0432: "b",
+    0x0421: "c", 0x0441: "c", 0x0415: "e", 0x0435: "e",
+    0x0401: "e", 0x0451: "e", 0x0454: "e",
+    0x041D: "h", 0x043D: "h", 0x04BA: "h", 0x04BB: "h",
+    0x0406: "i", 0x0456: "i", 0x0407: "i", 0x0457: "i",
+    0x0419: "i", 0x0439: "i", 0x0408: "j", 0x0458: "j",
+    0x041A: "k", 0x043A: "k", 0x049A: "k", 0x049B: "k",
+    0x041C: "m", 0x043C: "m", 0x041E: "o", 0x043E: "o",
+    0x0420: "p", 0x0440: "p", 0x0405: "s", 0x0455: "s",
+    0x0422: "t", 0x0442: "t", 0x0423: "y", 0x0443: "y",
+    0x04AE: "y", 0x04AF: "y", 0x0425: "x", 0x0445: "x",
+    0x0474: "v", 0x0475: "v", 0x04CF: "l", 0x04C0: "i",
+    0x0501: "d", 0x051B: "q", 0x051D: "w",
+    0x0391: "a", 0x03B1: "a", 0x0392: "b", 0x03B2: "b",
+    0x0395: "e", 0x03B5: "e", 0x0396: "z", 0x03B6: "z",
+    0x0397: "h", 0x03B7: "n", 0x0399: "i", 0x03B9: "i",
+    0x039A: "k", 0x03BA: "k", 0x039C: "m", 0x03BC: "m",
+    0x039D: "n", 0x03BD: "v", 0x039F: "o", 0x03BF: "o",
+    0x03A1: "p", 0x03C1: "p", 0x03A4: "t", 0x03C4: "t",
+    0x03A5: "u", 0x03C5: "u", 0x03A7: "x", 0x03C7: "x",
+    0x03F2: "c", 0x03F9: "c", 0x03F3: "j", 0x03C3: "s", 0x03C2: "s",
+    0x0561: "a", 0x0570: "h", 0x0575: "j", 0x0578: "n", 0x057D: "u", 0x0585: "o",
+}
+_VENDOR_HOMOGLYPH_MAP = str.maketrans(_VENDOR_HOMOGLYPH_BASE)
+_VENDOR_HOMOGLYPH_MAP_ALT = str.maketrans(
     {
-        "\u0130": "i", "\u0131": "i", "\u0141": "l", "\u0142": "l",
-        "\u00d8": "o", "\u00f8": "o", "\u0110": "d", "\u0111": "d",
-        "\u0410": "a", "\u0430": "a", "\u0412": "b", "\u0432": "b",
-        "\u0421": "c", "\u0441": "c", "\u0415": "e", "\u0435": "e",
-        "\u041d": "h", "\u043d": "h", "\u04ba": "h", "\u04bb": "h",
-        "\u0406": "i", "\u0456": "i", "\u041a": "k", "\u043a": "k",
-        "\u041c": "m", "\u043c": "m", "\u041e": "o", "\u043e": "o",
-        "\u0420": "p", "\u0440": "p", "\u0405": "s", "\u0455": "s",
-        "\u0422": "t", "\u0442": "t", "\u0423": "y", "\u0443": "y",
-        "\u0425": "x", "\u0445": "x", "\u04cf": "l", "\u04c0": "i",
-        "\u0391": "a", "\u03b1": "a", "\u0392": "b", "\u03b2": "b",
-        "\u0395": "e", "\u03b5": "e", "\u0397": "h", "\u03b7": "h",
-        "\u0399": "i", "\u03b9": "i", "\u039a": "k", "\u03ba": "k",
-        "\u039c": "m", "\u03bc": "m", "\u039d": "n", "\u03bd": "n",
-        "\u039f": "o", "\u03bf": "o", "\u03a1": "p", "\u03c1": "p",
-        "\u03a4": "t", "\u03c4": "t", "\u03a5": "u", "\u03c5": "u",
-        "\u03a7": "x", "\u03c7": "x",
+        **_VENDOR_HOMOGLYPH_BASE,
+        0x04CF: "i",
+        0x04C0: "l",
+        0x0406: "l",
+        0x0456: "l",
+        0x0399: "l",
+        0x03B9: "l",
+        0x03B7: "h",
+        0x03BD: "n",
     }
 )
 _NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
@@ -211,6 +247,12 @@ _EXTRA_PHI_KEY_TOKENS: Tuple[str, ...] = (
     "hoten",
     "benhnhan",
     "ngaysinh",
+    "sdt",
+    "dienthoai",
+    "diachi",
+    "mabenhan",
+    "sohoso",
+    "bacsi",
     "uid",
 )
 
@@ -229,6 +271,10 @@ _SLICE_HEADER_FIELDS: FrozenSet[str] = frozenset(
         "rescale_intercept",
         "gantry_tilt_deg",
         "series_uid_hash",
+        "manufacturer_model_name",
+        "rescale_type",
+        "photometric_interpretation",
+        "lossy_compression",
     }
 )
 _REQUIRED_SLICE_HEADER_KEYS: FrozenSet[str] = frozenset(
@@ -252,6 +298,23 @@ _ALLOWED_CALIBRATION_STATUSES: FrozenSet[str] = frozenset(
 _ALLOWED_IOS_STATUSES: FrozenSet[str] = frozenset({"PASS", "WARN"})
 _REPARSE_ATTR = int(getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400))
 _READ_CHUNK_BYTES: int = 1024 * 1024
+_CBCT_SERIES_CANDIDATE_FIELDS: FrozenSet[str] = frozenset(
+    {
+        "series_uid_hash",
+        "has_consistent_uid",
+        "n_slices",
+        "rows",
+        "cols",
+        "modality",
+        "vendor_family",
+        "pixel_spacing_mm",
+        "estimated_volume_bytes_f32",
+        "is_3d_candidate",
+        "phi_free",
+        "review_status",
+        "requires_doctor_confirmation",
+    }
+)
 _CBCT_REPORT_FIELDS: FrozenSet[str] = frozenset(
     {
         "n_slices",
@@ -518,6 +581,50 @@ def _validate_manufacturer(value: Any) -> str:
     return stripped
 
 
+def _validate_opt_manufacturer_model(value: Any) -> Optional[str]:
+    if value is None:
+        return None
+    cleaned = _validate_manufacturer(value)
+    return cleaned or None
+
+
+def _validate_opt_rescale_type(value: Any) -> Optional[str]:
+    if value is None:
+        return None
+    if type(value) is not str:
+        raise ClinicIntakeError("INVALID_SLICE_HEADER", "rescale_type phải là chuỗi str thuần hoặc None")
+    if len(value) > 32:
+        raise ClinicIntakeError("INVALID_SLICE_HEADER", "rescale_type vượt giới hạn độ dài")
+    if _has_forbidden_unicode(value) or _has_forbidden_unicode(unicodedata.normalize("NFKC", value)):
+        raise ClinicIntakeError("PHI_FIELD_REJECTED", "rescale_type chứa ký tự điều khiển hoặc Unicode bị cấm")
+    stripped = value.strip()
+    if not stripped:
+        return None
+    _reject_path_or_phi_text(stripped, "rescale_type", allow_slash_separator=False)
+    upper = stripped.upper()
+    if stripped.isascii() and upper in _ALLOWED_RESCALE_TYPES_CLOSED:
+        return upper
+    return "OTHER"
+
+
+def _validate_opt_photometric(value: Any) -> Optional[str]:
+    if value is None:
+        return None
+    if type(value) is not str:
+        raise ClinicIntakeError("UNSUPPORTED_PIXEL_FORMAT", "photometric_interpretation phải là str thuần hoặc None")
+    if _has_forbidden_unicode(value) or _has_forbidden_unicode(unicodedata.normalize("NFKC", value)):
+        raise ClinicIntakeError("PHI_FIELD_REJECTED", "photometric_interpretation chứa ký tự Unicode bị cấm")
+    stripped = value.strip()
+    if not stripped:
+        return None
+    if not stripped.isascii() or stripped.upper() not in _ALLOWED_PHOTOMETRIC:
+        raise ClinicIntakeError(
+            "UNSUPPORTED_PIXEL_FORMAT",
+            "PhotometricInterpretation không được hỗ trợ (chỉ chấp nhận MONOCHROME1/MONOCHROME2)",
+        )
+    return stripped.upper()
+
+
 def _validate_series_uid_hash(value: Any) -> Optional[str]:
     if value is None:
         return None
@@ -615,29 +722,43 @@ def _contains_nested_phi_or_spoof(value: Any) -> bool:
     return False
 
 
-def _fold_vendor_compact(text: str) -> str:
+def _fold_vendor_variants_compact(text: str) -> Tuple[str, ...]:
     no_cf = "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
     nfkd = unicodedata.normalize("NFKD", no_cf)
     stripped_mn = "".join(ch for ch in nfkd if unicodedata.category(ch) != "Mn")
-    mapped = stripped_mn.translate(_VENDOR_HOMOGLYPH_MAP).lower()
-    cleaned = "".join(ch for ch in unicodedata.normalize("NFKD", mapped) if unicodedata.category(ch) != "Mn")
-    return _NON_ALNUM_RE.sub("", cleaned)
+    out: List[str] = []
+    for cmap in (_VENDOR_HOMOGLYPH_MAP, _VENDOR_HOMOGLYPH_MAP_ALT):
+        mapped = stripped_mn.translate(cmap).lower()
+        cleaned = "".join(ch for ch in unicodedata.normalize("NFKD", mapped) if unicodedata.category(ch) != "Mn")
+        compact = _NON_ALNUM_RE.sub("", cleaned)
+        if compact not in out:
+            out.append(compact)
+    return tuple(out)
 
 
-def _is_dental_cbct_manufacturer(manufacturer: str) -> Tuple[bool, str]:
+def _fold_vendor_compact(text: str) -> str:
+    return _fold_vendor_variants_compact(text)[0]
+
+
+def _is_dental_cbct_manufacturer(
+    manufacturer: str,
+    model_name: Optional[str] = None,
+) -> Tuple[bool, str]:
     """Return ``(is_cbct, vendor_family_enum)`` combining ``bone_quality`` + DoD #1 tokens."""
-    if not manufacturer:
+    parts = [p for p in (manufacturer, model_name) if p]
+    if not parts:
         return False, "unknown"
     try:
-        vfam = bone_quality.detect_cbct_vendor_family(manufacturer)
+        vfam = bone_quality.detect_cbct_vendor_family(manufacturer or None, model_name or None)
     except bone_quality.BoneQualityError:
         return True, "cbct_other"
     if vfam != "unknown":
         return True, vfam
-    compact = _fold_vendor_compact(manufacturer)
-    for tok in DENTAL_CBCT_MANUFACTURER_TOKENS:
-        if tok in compact:
-            return True, "cbct_other"
+    combined = " ".join(parts)
+    for compact in _fold_vendor_variants_compact(combined):
+        for tok in DENTAL_CBCT_MANUFACTURER_TOKENS:
+            if tok in compact:
+                return True, "cbct_other"
     return False, "unknown"
 
 
@@ -658,6 +779,10 @@ class DicomSliceHeader:
     rescale_intercept: Optional[float]
     gantry_tilt_deg: Optional[float] = 0.0
     series_uid_hash: Optional[str] = None
+    manufacturer_model_name: Optional[str] = None
+    rescale_type: Optional[str] = None
+    photometric_interpretation: Optional[str] = None
+    lossy_compression: bool = False
 
     def __post_init__(self) -> None:
         try:
@@ -684,6 +809,11 @@ class DicomSliceHeader:
         cols = _strict_int(self.cols, "cols", allow_none=False, min_value=1)
         mod = _validate_modality(self.modality)
         mfr = _validate_manufacturer(self.manufacturer)
+        mdl = _validate_opt_manufacturer_model(self.manufacturer_model_name)
+        rtype = _validate_opt_rescale_type(self.rescale_type)
+        photo = _validate_opt_photometric(self.photometric_interpretation)
+        if type(self.lossy_compression) is not bool:
+            raise ClinicIntakeError("INVALID_SLICE_HEADER", "lossy_compression phải là bool thuần")
         slope = _strict_float(
             self.rescale_slope,
             "rescale_slope",
@@ -718,6 +848,10 @@ class DicomSliceHeader:
         object.__setattr__(self, "cols", cols)
         object.__setattr__(self, "modality", mod)
         object.__setattr__(self, "manufacturer", mfr)
+        object.__setattr__(self, "manufacturer_model_name", mdl)
+        object.__setattr__(self, "rescale_type", rtype)
+        object.__setattr__(self, "photometric_interpretation", photo)
+        object.__setattr__(self, "lossy_compression", self.lossy_compression)
         object.__setattr__(self, "rescale_slope", slope)
         object.__setattr__(self, "rescale_intercept", icpt)
         object.__setattr__(self, "gantry_tilt_deg", 0.0 if tilt is None else tilt)
@@ -747,6 +881,10 @@ def _coerce_slice_header(record: Any) -> DicomSliceHeader:
             rescale_intercept=record.rescale_intercept,
             gantry_tilt_deg=record.gantry_tilt_deg,
             series_uid_hash=record.series_uid_hash,
+            manufacturer_model_name=record.manufacturer_model_name,
+            rescale_type=record.rescale_type,
+            photometric_interpretation=record.photometric_interpretation,
+            lossy_compression=record.lossy_compression,
         )
 
     if type(record) is not dict:
@@ -784,6 +922,10 @@ def _coerce_slice_header(record: Any) -> DicomSliceHeader:
         rescale_intercept=record.get("rescale_intercept"),
         gantry_tilt_deg=record.get("gantry_tilt_deg", 0.0),
         series_uid_hash=record.get("series_uid_hash"),
+        manufacturer_model_name=record.get("manufacturer_model_name"),
+        rescale_type=record.get("rescale_type"),
+        photometric_interpretation=record.get("photometric_interpretation"),
+        lossy_compression=record.get("lossy_compression", False),
     )
 
 
@@ -877,6 +1019,102 @@ def slice_header_from_pydicom(ds: Any, *, series_uid_salt: Optional[bytes] = Non
         except (TypeError, ValueError, OverflowError):
             raise ClinicIntakeError("INVALID_SLICE_HEADER", f"Tag DICOM {label} không phải số nguyên") from None
 
+    # Reject multi-frame / Enhanced CT cleanly (use ivn.geom.dicom_io.load_series for multi-frame).
+    pffg = ds.get("PerFrameFunctionalGroupsSequence", None)
+    if pffg is not None:
+        try:
+            if len(pffg) > 0:
+                raise ClinicIntakeError(
+                    "MULTIFRAME_UNSUPPORTED",
+                    "Không hỗ trợ DICOM multi-frame/Enhanced CT trong preflight đơn khung",
+                )
+        except TypeError:
+            raise ClinicIntakeError(
+                "MULTIFRAME_UNSUPPORTED",
+                "PerFrameFunctionalGroupsSequence không hợp lệ trong DICOM dataset",
+            ) from None
+    raw_nf = ds.get("NumberOfFrames", None)
+    nf_val = _to_opt_int(raw_nf, "NumberOfFrames")
+    if nf_val is not None and nf_val != 1:
+        raise ClinicIntakeError(
+            "MULTIFRAME_UNSUPPORTED",
+            "NumberOfFrames != 1; không hỗ trợ multi-frame trong preflight đơn khung",
+        )
+
+    # Pixel format safety checks (K1 §4 #3, R-32: reject BitsStored=0, non-grayscale, ModalityLUTSequence).
+    spp = _to_opt_int(ds.get("SamplesPerPixel", None), "SamplesPerPixel")
+    if spp is not None and spp != 1:
+        raise ClinicIntakeError("UNSUPPORTED_PIXEL_FORMAT", "Chỉ hỗ trợ ảnh xám SamplesPerPixel=1")
+
+    raw_photo = ds.get("PhotometricInterpretation", None)
+    if raw_photo is None:
+        photo_str: Optional[str] = None
+    elif isinstance(raw_photo, str):
+        photo_str = _validate_opt_photometric(str.__str__(raw_photo))
+    else:
+        raise ClinicIntakeError("UNSUPPORTED_PIXEL_FORMAT", "PhotometricInterpretation phải là chuỗi str hoặc None")
+
+    bits_alloc = _to_opt_int(ds.get("BitsAllocated", None), "BitsAllocated")
+    if bits_alloc is not None and bits_alloc not in _SUPPORTED_BITS_ALLOCATED:
+        raise ClinicIntakeError("UNSUPPORTED_PIXEL_FORMAT", "BitsAllocated không được hỗ trợ (chỉ 8 hoặc 16)")
+    bits_stored = _to_opt_int(ds.get("BitsStored", None), "BitsStored")
+    if bits_stored is not None:
+        max_bits = bits_alloc if bits_alloc is not None else 16
+        if not (1 <= bits_stored <= max_bits):
+            raise ClinicIntakeError("UNSUPPORTED_PIXEL_FORMAT", "BitsStored không hợp lệ (từ chối 0 hoặc > BitsAllocated)")
+    high_bit = _to_opt_int(ds.get("HighBit", None), "HighBit")
+    if high_bit is not None:
+        if high_bit < 0 or (bits_stored is not None and high_bit != bits_stored - 1):
+            raise ClinicIntakeError("UNSUPPORTED_PIXEL_FORMAT", "HighBit phải bằng BitsStored - 1")
+    pix_rep = _to_opt_int(ds.get("PixelRepresentation", None), "PixelRepresentation")
+    if pix_rep is not None and pix_rep not in (0, 1):
+        raise ClinicIntakeError("UNSUPPORTED_PIXEL_FORMAT", "PixelRepresentation phải là 0 hoặc 1")
+    mlut = ds.get("ModalityLUTSequence", None)
+    if mlut is not None:
+        try:
+            has_mlut = len(mlut) > 0
+        except TypeError:
+            has_mlut = True
+        if has_mlut:
+            raise ClinicIntakeError("UNSUPPORTED_PIXEL_FORMAT", "Không hỗ trợ ModalityLUTSequence phi tuyến")
+
+    # Read ManufacturerModelName and RescaleType without exposing raw untrusted tags.
+    raw_mdl = ds.get("ManufacturerModelName", None)
+    if raw_mdl is None:
+        mdl_str: Optional[str] = None
+    elif isinstance(raw_mdl, str):
+        mdl_str = str.__str__(raw_mdl)
+    else:
+        raise ClinicIntakeError("INVALID_SLICE_HEADER", "ManufacturerModelName phải là chuỗi str hoặc None")
+
+    raw_rt = ds.get("RescaleType", None)
+    if raw_rt is None:
+        rt_str: Optional[str] = None
+    elif isinstance(raw_rt, str):
+        rt_str = str.__str__(raw_rt)
+    elif isinstance(raw_rt, (list, tuple)):
+        rt_parts: List[str] = []
+        for elem in raw_rt:
+            if not isinstance(elem, str):
+                raise ClinicIntakeError("INVALID_SLICE_HEADER", "RescaleType chứa phần tử không phải str")
+            tok = str.__str__(elem).strip()
+            if tok and tok not in rt_parts:
+                rt_parts.append(tok)
+        rt_str = " ".join(rt_parts) or None
+    else:
+        raise ClinicIntakeError("INVALID_SLICE_HEADER", "RescaleType phải là chuỗi str hoặc dãy str")
+
+    # Lossy compression detection (never stores raw TransferSyntaxUID in header/report).
+    lossy_flag = False
+    raw_lossy = ds.get("LossyImageCompression", None)
+    if isinstance(raw_lossy, str) and str.__str__(raw_lossy).strip() == "01":
+        lossy_flag = True
+    file_meta = getattr(ds, "file_meta", None)
+    if file_meta is not None:
+        ts_uid = getattr(file_meta, "TransferSyntaxUID", None)
+        if ts_uid is not None and str(ts_uid).strip() in _LOSSY_TRANSFER_SYNTAXES:
+            lossy_flag = True
+
     ipp = _to_seq_floats(raw_ipp, 3, "ImagePositionPatient")
     iop = _to_seq_floats(raw_iop, 6, "ImageOrientationPatient")
     ps = _to_seq_floats(raw_ps, 2, "PixelSpacing")
@@ -899,6 +1137,10 @@ def slice_header_from_pydicom(ds: Any, *, series_uid_salt: Optional[bytes] = Non
         rescale_intercept=_to_opt_float(raw_icpt, "RescaleIntercept"),
         gantry_tilt_deg=_to_opt_float(raw_tilt, "GantryDetectorTilt"),
         series_uid_hash=uid_hash,
+        manufacturer_model_name=mdl_str,
+        rescale_type=rt_str,
+        photometric_interpretation=photo_str,
+        lossy_compression=lossy_flag,
     )
 
 
@@ -1237,9 +1479,147 @@ class CbctSeriesPreflightReport:
         return payload
 
 
+def _normalize_modality_enum(raw_modality: str) -> str:
+    mod_upper = raw_modality.upper()
+    mod_compact = _fold_vendor_compact(raw_modality)
+    if raw_modality.isascii() and mod_upper == "CT":
+        return "CT"
+    if "cbct" in mod_compact or "conebeam" in mod_compact:
+        return "CBCT"
+    if raw_modality.isascii() and mod_upper in bone_quality.ALLOWED_CALIBRATION_MODALITIES:
+        return mod_upper
+    return "OTHER_NON_CT"
+
+
+@dataclass(frozen=True)
+class CbctSeriesCandidate:
+    """Zero-PHI summary of one DICOM series candidate for explicit multi-series selection."""
+
+    series_uid_hash: Optional[str]
+    has_consistent_uid: bool
+    n_slices: int
+    rows: int
+    cols: int
+    modality: str
+    vendor_family: str
+    pixel_spacing_mm: Optional[Tuple[float, float]]
+    estimated_volume_bytes_f32: int
+    is_3d_candidate: bool
+    phi_free: bool = True
+    review_status: str = "draft_ai"
+    requires_doctor_confirmation: bool = True
+
+    def __post_init__(self) -> None:
+        try:
+            phi_f06_guard.validate_strict_dataclass_dict(
+                self,
+                _CBCT_SERIES_CANDIDATE_FIELDS,
+                label="cbct_series_candidate",
+                expected_type=CbctSeriesCandidate,
+            )
+        except phi_f06_guard.PhiF06GuardError:
+            raise ClinicIntakeError("INVARIANT_VIOLATION", "CbctSeriesCandidate chứa trường lạ hoặc sai cấu trúc") from None
+        if self.phi_free is not True or self.review_status != "draft_ai" or self.requires_doctor_confirmation is not True:
+            raise ClinicIntakeError("INVARIANT_VIOLATION", "CbctSeriesCandidate bắt buộc phi_free=True, draft_ai")
+        if self.modality not in bone_quality.ALLOWED_CALIBRATION_MODALITIES:
+            raise ClinicIntakeError("INVARIANT_VIOLATION", "modality trong CbctSeriesCandidate không hợp lệ")
+        if self.vendor_family not in bone_quality.ALLOWED_VENDOR_FAMILIES:
+            raise ClinicIntakeError("INVARIANT_VIOLATION", "vendor_family trong CbctSeriesCandidate không hợp lệ")
+        _validate_series_uid_hash(self.series_uid_hash)
+
+    def to_dict(self) -> Dict[str, Any]:
+        self.__post_init__()
+        payload: Dict[str, Any] = {
+            "series_uid_hash": self.series_uid_hash,
+            "has_consistent_uid": bool(self.has_consistent_uid),
+            "n_slices": int(self.n_slices),
+            "rows": int(self.rows),
+            "cols": int(self.cols),
+            "modality": self.modality,
+            "vendor_family": self.vendor_family,
+            "pixel_spacing_mm": None if self.pixel_spacing_mm is None else list(self.pixel_spacing_mm),
+            "estimated_volume_bytes_f32": int(self.estimated_volume_bytes_f32),
+            "is_3d_candidate": bool(self.is_3d_candidate),
+            "phi_free": self.phi_free,
+            "review_status": self.review_status,
+            "requires_doctor_confirmation": self.requires_doctor_confirmation,
+        }
+        json.dumps(payload, allow_nan=False, ensure_ascii=False)
+        return payload
+
+
+def list_cbct_series_candidates(
+    headers: Sequence[Union[DicomSliceHeader, Mapping[str, Any]]],
+) -> Tuple[CbctSeriesCandidate, ...]:
+    """Group validated zero-PHI DICOM slice headers into selectable series summaries.
+
+    Never auto-selects a series; callers/clinicians must choose explicitly via
+    ``audit_cbct_dicom_series(..., selected_series_uid_hash=...)``.
+    """
+    if isinstance(headers, (str, bytes, bytearray, dict)) or not isinstance(headers, Sequence):
+        raise ClinicIntakeError("INVALID_SLICE_HEADER", "headers phải là dãy các DicomSliceHeader hoặc dict")
+    if len(headers) == 0:
+        raise ClinicIntakeError("INSUFFICIENT_SLICES", "Không có header lát cắt DICOM nào để liệt kê series")
+    parsed: List[DicomSliceHeader] = [_coerce_slice_header(rec) for rec in headers]
+    groups: Dict[Optional[str], List[DicomSliceHeader]] = {}
+    for h in parsed:
+        groups.setdefault(h.series_uid_hash, []).append(h)
+
+    summaries: List[CbctSeriesCandidate] = []
+    for uid_hash, items in groups.items():
+        n_sl = len(items)
+        rows0, cols0 = items[0].rows, items[0].cols
+        uniform_shape = all(h.rows == rows0 and h.cols == cols0 for h in items[1:])
+        ps_arr = np.asarray([h.pixel_spacing_mm for h in items], dtype=np.float64)
+        ps_min = np.min(ps_arr, axis=0)
+        ps_max = np.max(ps_arr, axis=0)
+        uniform_ps = bool(np.all(ps_max - ps_min <= 1e-8 + 1e-5 * ps_min))
+        ps_val: Optional[Tuple[float, float]] = (
+            (float(np.median(ps_arr[:, 0])), float(np.median(ps_arr[:, 1])))
+            if (uniform_ps and bool(np.all(np.isfinite(ps_arr))))
+            else None
+        )
+        mod_set = {_normalize_modality_enum(h.modality) for h in items}
+        mod_enum = next(iter(mod_set)) if len(mod_set) == 1 else "OTHER_NON_CT"
+        cbct_fams = set()
+        for h in items:
+            is_c, vfam = _is_dental_cbct_manufacturer(h.manufacturer, h.manufacturer_model_name)
+            if is_c:
+                cbct_fams.add(vfam)
+        vfam_enum = next(iter(cbct_fams)) if len(cbct_fams) == 1 else ("cbct_other" if cbct_fams else "unknown")
+        est_bytes = sum(h.rows * h.cols for h in items) * 4
+        is_cand = bool(
+            uid_hash is not None
+            and n_sl >= 2
+            and uniform_shape
+            and uniform_ps
+            and mod_enum in ("CT", "CBCT")
+        )
+        summaries.append(
+            CbctSeriesCandidate(
+                series_uid_hash=uid_hash,
+                has_consistent_uid=(uid_hash is not None),
+                n_slices=n_sl,
+                rows=rows0,
+                cols=cols0,
+                modality=mod_enum,
+                vendor_family=vfam_enum,
+                pixel_spacing_mm=ps_val,
+                estimated_volume_bytes_f32=est_bytes,
+                is_3d_candidate=is_cand,
+                phi_free=True,
+                review_status="draft_ai",
+                requires_doctor_confirmation=True,
+            )
+        )
+    summaries.sort(key=lambda s: (-s.n_slices, s.series_uid_hash is None, s.series_uid_hash or ""))
+    return tuple(summaries)
+
+
 def audit_cbct_dicom_series(
     headers: Sequence[Union[DicomSliceHeader, Mapping[str, Any]]],
     *,
+    selected_series_uid_hash: Optional[str] = None,
     max_gantry_tilt_deg: float = DEFAULT_MAX_GANTRY_TILT_DEG,
     max_orthonormality_tol: float = DEFAULT_MAX_ORTHONORMALITY_TOL,
     max_shear_cos: float = DEFAULT_MAX_SHEAR_COS,
@@ -1274,12 +1654,18 @@ def audit_cbct_dicom_series(
     ):
         raise ClinicIntakeError("INVALID_PARAMETER", "Tham số ngưỡng kiểm định DICOM ngoài miền hợp lệ")
 
+    sel_hash = _validate_series_uid_hash(selected_series_uid_hash)
     if isinstance(headers, (str, bytes, bytearray, dict)) or not isinstance(headers, Sequence):
         raise ClinicIntakeError("INVALID_SLICE_HEADER", "headers phải là dãy các DicomSliceHeader hoặc dict")
-    if len(headers) < 2:
+    if sel_hash is None and len(headers) < 2:
         raise ClinicIntakeError("INSUFFICIENT_SLICES", "Cần ít nhất 2 lát cắt DICOM để kiểm định hình học 3D")
 
+    # Always validate ALL headers first so PHI in an unselected series never slips past.
     parsed: List[DicomSliceHeader] = [_coerce_slice_header(rec) for rec in headers]
+    if sel_hash is not None:
+        parsed = [h for h in parsed if h.series_uid_hash == sel_hash]
+        if not parsed:
+            raise ClinicIntakeError("SERIES_NOT_FOUND", "Không tìm thấy series_uid_hash đã chọn trong tập lát cắt")
     if len(parsed) < 2:
         raise ClinicIntakeError("INSUFFICIENT_SLICES", "Cần ít nhất 2 lát cắt DICOM để kiểm định hình học 3D")
     n_slices = len(parsed)
@@ -1287,7 +1673,7 @@ def audit_cbct_dicom_series(
     warnings: List[str] = []
     warnings_vi: List[str] = []
 
-    # 1. Check consistent matrix size, PixelSpacing, IOP, gantry tilt, modality, and series hash.
+    # 1. Check consistent matrix size, PixelSpacing, IOP, gantry tilt, modality, photometric, and series hash.
     rows0, cols0 = parsed[0].rows, parsed[0].cols
     if any(h.rows != rows0 or h.cols != cols0 for h in parsed[1:]):
         raise ClinicIntakeError(
@@ -1301,7 +1687,26 @@ def audit_cbct_dicom_series(
             "INCONSISTENT_SLICE_GEOMETRY",
             "Phát hiện trộn lẫn nhiều series (series_uid_hash không đồng nhất)",
         )
+    if present_uid_hashes and any(h.series_uid_hash is None for h in parsed):
+        raise ClinicIntakeError(
+            "INCONSISTENT_SLICE_GEOMETRY",
+            "Phát hiện lát cắt thiếu series_uid_hash trong series có định danh",
+        )
     series_uid_hash: Optional[str] = next(iter(present_uid_hashes)) if present_uid_hashes else None
+
+    present_photos = {h.photometric_interpretation for h in parsed if h.photometric_interpretation is not None}
+    if len(present_photos) > 1 or (present_photos and any(h.photometric_interpretation is None for h in parsed)):
+        raise ClinicIntakeError(
+            "INCONSISTENT_SLICE_GEOMETRY",
+            "PhotometricInterpretation không đồng nhất giữa các lát cắt trong cùng series",
+        )
+    if "MONOCHROME1" in present_photos:
+        warnings.append("MONOCHROME1_DISPLAY_INVERTED")
+        warnings_vi.append("Ảnh có PhotometricInterpretation=MONOCHROME1 (hiển thị đảo; không đảo giá trị đo).")
+
+    if any(h.lossy_compression for h in parsed):
+        warnings.append("LOSSY_COMPRESSION")
+        warnings_vi.append("Phát hiện nén lossy trên ít nhất một lát cắt DICOM — cần thận trọng khi đo lường.")
 
     iop_arr = np.asarray([h.image_orientation_patient for h in parsed], dtype=np.float64)
     ps_arr = np.asarray([h.pixel_spacing_mm for h in parsed], dtype=np.float64)
@@ -1356,17 +1761,7 @@ def audit_cbct_dicom_series(
             "INCONSISTENT_SLICE_GEOMETRY",
             "Modality không đồng nhất giữa các lát cắt trong cùng series",
         )
-    raw_modality = parsed[0].modality
-    mod_upper = raw_modality.upper()
-    mod_compact = _fold_vendor_compact(raw_modality)
-    if raw_modality.isascii() and mod_upper == "CT":
-        report_modality = "CT"
-    elif "cbct" in mod_compact or "conebeam" in mod_compact:
-        report_modality = "CBCT"
-    elif raw_modality.isascii() and mod_upper in bone_quality.ALLOWED_CALIBRATION_MODALITIES:
-        report_modality = mod_upper
-    else:
-        report_modality = "OTHER_NON_CT"
+    report_modality = _normalize_modality_enum(parsed[0].modality)
 
     # 2. Construct exact permutation-invariant right-handed CBCT_LPS basis (row x col).
     with np.errstate(over="ignore", invalid="ignore"):
@@ -1473,6 +1868,9 @@ def audit_cbct_dicom_series(
             "GANTRY_TILT_UNSUPPORTED",
             f"Phát hiện nghiêng/trượt (shear) giữa các lát vượt ngưỡng ({observed_shear:.4g} > {shear_tol:.4g})",
         )
+    if abs(gantry_tilt_deg) > 0.1 and observed_shear < 0.25 * math.tan(math.radians(abs(gantry_tilt_deg))):
+        warnings.append("GANTRY_TILT_TAG_GEOMETRY_MISMATCH")
+        warnings_vi.append("GantryDetectorTilt khác 0 nhưng độ trượt IPP quan sát được thấp hơn nhiều.")
 
     # PixelSpacing DICOM convention: [row_spacing (sy), col_spacing (sx)].
     sy, sx, sz = float(ps_ref[0]), float(ps_ref[1]), median_dz
@@ -1486,11 +1884,28 @@ def audit_cbct_dicom_series(
             f"Voxel bất đẳng hướng cao (tỷ số {anisotropy_ratio:.2f} > {aniso_tol:.2f}); "
             "cần lưu ý sai số tái tạo đa mặt phẳng."
         )
+    if min(sx, sy, sz) < DEFAULT_MIN_TYPICAL_VOXEL_MM or max(sx, sy, sz) > DEFAULT_MAX_TYPICAL_VOXEL_MM:
+        warnings.append("VOXEL_SPACING_OUT_OF_TYPICAL_BOUNDS")
+        warnings_vi.append(
+            f"Kích thước voxel ngoài miền CBCT/CT thường gặp [{DEFAULT_MIN_TYPICAL_VOXEL_MM}, "
+            f"{DEFAULT_MAX_TYPICAL_VOXEL_MM}] mm — kiểm tra lại đơn vị DICOM."
+        )
+    if n_slices * rows0 * cols0 * 4 > DEFAULT_HIGH_MEMORY_BYTES:
+        warnings.append("HIGH_MEMORY_VOLUME_WARNING")
+        warnings_vi.append("Ước lượng bộ nhớ volume float32 > 2 GiB; cân nhắc cắt ROI trước khi nạp toàn bộ.")
 
     thicknesses = [h.slice_thickness_mm for h in parsed if h.slice_thickness_mm is not None]
     if thicknesses:
+        if len(thicknesses) < n_slices:
+            warnings.append("PARTIAL_SLICE_THICKNESS_MISSING")
+            warnings_vi.append("Thiếu SliceThickness trên một số lát cắt trong series.")
         med_thick = float(np.median(thicknesses))
-        if abs(med_thick - sz) / sz > 0.25:
+        min_thick = float(min(thicknesses))
+        max_thick = float(max(thicknesses))
+        if len(thicknesses) >= 2 and (max_thick - min_thick) > 1e-6 + 0.05 * med_thick:
+            warnings.append("VARIABLE_SLICE_THICKNESS_WARNING")
+            warnings_vi.append("SliceThickness thay đổi giữa các lát cắt trong cùng series.")
+        if abs(med_thick - sz) / sz > 0.25 or max(abs(t - sz) for t in thicknesses) / sz > 0.25:
             warnings.append("SLICE_THICKNESS_SPACING_MISMATCH")
             warnings_vi.append("SliceThickness khác biệt >25% so với bước lát vật lý đo được từ IPP.")
 
@@ -1532,24 +1947,36 @@ def audit_cbct_dicom_series(
     any_empty_mfr = False
     cbct_families = set()
     non_empty_mfrs: List[str] = []
+    present_rtypes = [h.rescale_type for h in parsed if h.rescale_type is not None]
+    rescale_type_ok = (len(present_rtypes) == 0) or (
+        len(present_rtypes) == n_slices and all(rt == "HU" for rt in present_rtypes)
+    )
+    if not rescale_type_ok:
+        warnings.append("NON_HU_OR_MIXED_RESCALE_TYPE")
+        warnings_vi.append("RescaleType không phải 'HU' hoặc không đồng nhất giữa các lát — khóa về GV chưa hiệu chuẩn.")
+
     for h in parsed:
         mfr = h.manufacturer
+        mdl = h.manufacturer_model_name
         if not mfr:
             any_empty_mfr = True
-            continue
-        non_empty_mfrs.append(mfr)
-        if not mfr.isascii():
+        else:
+            non_empty_mfrs.append(mfr)
+            if not mfr.isascii():
+                any_non_ascii_mfr = True
+        if mdl and not mdl.isascii():
             any_non_ascii_mfr = True
-        is_cbct_mfr, vfam = _is_dental_cbct_manufacturer(mfr)
-        if is_cbct_mfr:
-            any_cbct_vendor = True
-            cbct_families.add(vfam)
+        if mfr or mdl:
+            is_cbct_mfr, vfam = _is_dental_cbct_manufacturer(mfr, mdl)
+            if is_cbct_mfr:
+                any_cbct_vendor = True
+                cbct_families.add(vfam)
 
     vendor_family = next(iter(cbct_families)) if len(cbct_families) == 1 else ("cbct_other" if cbct_families else "unknown")
 
     if any_non_ascii_mfr:
         warnings.append("NON_ASCII_MANUFACTURER_UNVERIFIED")
-        warnings_vi.append("Tên nhà sản xuất chứa ký tự non-ASCII chưa xác minh — khóa về GV chưa hiệu chuẩn.")
+        warnings_vi.append("Tên nhà sản xuất/model chứa ký tự non-ASCII chưa xác minh — khóa về GV chưa hiệu chuẩn.")
 
     unique_non_empty_mfrs = {m.upper() for m in non_empty_mfrs}
     if not any_cbct_vendor and len(unique_non_empty_mfrs) > 1:
@@ -1569,18 +1996,22 @@ def audit_cbct_dicom_series(
         and not any_non_ascii_mfr
         and not any_empty_mfr
         and rescale_uniform
+        and rescale_type_ok
         and slope_range is not None
         and icpt_range is not None
         and slope_range[0] > 0.0
         and icpt_range[1] <= _MIN_CT_CANDIDATE_INTERCEPT
     ):
         probe_mfr = non_empty_mfrs[0]
+        unique_mdls = sorted({h.manufacturer_model_name for h in parsed if h.manufacturer_model_name})
+        probe_mdl = " ".join(unique_mdls) if unique_mdls else None
+        probe_label = f"{probe_mfr} {probe_mdl}".strip() if probe_mdl else probe_mfr
         # Probe ivn.bone_quality public API without modifying it or claiming HU calibration.
         probe = bone_quality.classify_intensity_calibration(
             modality="CT",
             rescale_type="HU",
             phantom_calibrated=False,
-            manufacturer=probe_mfr,
+            manufacturer=probe_label,
             rescale_slope=slope_range[0],
             rescale_intercept=icpt_range[0],
         )
@@ -1709,11 +2140,16 @@ def _edge_connected_components(faces: np.ndarray, n_vertices: int) -> Tuple[int,
         return n_faces, np.zeros(n_faces, dtype=np.int64)
     a = faces.reshape(-1)
     b = np.roll(faces, -1, axis=1).reshape(-1)
-    nv = np.int64(n_vertices)
-    keys = np.minimum(a, b) * nv + np.maximum(a, b)
-    order = np.argsort(keys, kind="stable")
-    ks = keys[order]
-    same = ks[1:] == ks[:-1]
+    u = np.minimum(a, b)
+    w = np.maximum(a, b)
+    if n_vertices < (1 << 32):
+        keys = (u.astype(np.uint64) << np.uint64(32)) | w.astype(np.uint64)
+        order = np.argsort(keys, kind="stable")
+        ks = keys[order]
+        same = ks[1:] == ks[:-1]
+    else:
+        order = np.lexsort((w, u))
+        same = (u[order][1:] == u[order][:-1]) & (w[order][1:] == w[order][:-1])
     if not bool(np.any(same)):
         return n_faces, np.arange(n_faces, dtype=np.int64)
     f1 = order[:-1][same] // 3
@@ -1721,6 +2157,109 @@ def _edge_connected_components(faces: np.ndarray, n_vertices: int) -> Tuple[int,
     adj = sparse.coo_matrix((np.ones(len(f1), dtype=np.int8), (f1, f2)), shape=(n_faces, n_faces))
     n_comp, labels = connected_components(adj, directed=False)
     return int(n_comp), labels.astype(np.int64, copy=False)
+
+
+def _weld_coincident_vertices(
+    v: np.ndarray,
+    f: np.ndarray,
+    *,
+    rel_tol: float = 1e-9,
+) -> Tuple[np.ndarray, np.ndarray, int]:
+    """SE(3)-invariant coincident-vertex welding (handles un-welded STL triangle soups & seams).
+
+    Computes distances in two-pass centered, scale-normalized coordinates so translation
+    and extreme valid coordinates cannot overflow ``cKDTree``. Exact-only duplicates keep
+    original vertex coordinates bit-identical; near-coincident clusters use the mean.
+    """
+    n_v = int(len(v))
+    if n_v <= 1:
+        return v, f, 0
+    with np.errstate(over="ignore", invalid="ignore"):
+        v_min = v.min(axis=0)
+        v_max = v.max(axis=0)
+        ext = v_max - v_min
+        max_ext = float(np.max(ext))
+        scale = max(1.0, max_ext)
+        v_scaled_in = v / scale
+        c0 = v_scaled_in.mean(axis=0, dtype=np.float64)
+        c_scaled = c0 + (v_scaled_in - c0).mean(axis=0, dtype=np.float64)
+        v_unit = v_scaled_in - c_scaled
+    if not (math.isfinite(max_ext) and bool(np.all(np.isfinite(v_unit)))):
+        raise ClinicIntakeError("NON_FINITE_GEOMETRY", "Tọa độ lưới không hữu hạn khi hàn đỉnh trùng")
+
+    uniq_unit, first_idx, inv_exact = np.unique(v_unit, axis=0, return_index=True, return_inverse=True)
+    n_uniq = int(len(uniq_unit))
+    query_r = rel_tol * (1.0 + 1e-12)
+    if n_uniq <= 1:
+        # Degenerate single point (will fail unit-scale check cleanly).
+        return v[first_idx[:1]].copy(), inv_exact[f].astype(np.int64, copy=False), n_v - n_uniq
+
+    from scipy.spatial import cKDTree
+
+    pairs = cKDTree(uniq_unit).query_pairs(r=query_r, output_type="ndarray")
+    if len(pairs) == 0:
+        if n_uniq == n_v:
+            return v, f, 0
+        # Exact duplicates only: preserve coordinates bit-identically.
+        return (
+            np.ascontiguousarray(v[first_idx], dtype=np.float64),
+            np.ascontiguousarray(inv_exact[f], dtype=np.int64),
+            n_v - n_uniq,
+        )
+
+    with np.errstate(over="ignore", invalid="ignore"):
+        dists = np.linalg.norm(uniq_unit[pairs[:, 0]] - uniq_unit[pairs[:, 1]], axis=1)
+    if not bool(np.all(np.isfinite(dists))):
+        raise ClinicIntakeError("NON_FINITE_GEOMETRY", "Khoảng cách đỉnh không hữu hạn khi hàn đỉnh trùng")
+    pairs = pairs[dists <= query_r]
+    if len(pairs) == 0:
+        if n_uniq == n_v:
+            return v, f, 0
+        return (
+            np.ascontiguousarray(v[first_idx], dtype=np.float64),
+            np.ascontiguousarray(inv_exact[f], dtype=np.int64),
+            n_v - n_uniq,
+        )
+
+    parent = np.arange(n_uniq, dtype=np.int64)
+
+    def _find(x: int) -> int:
+        root = x
+        while int(parent[root]) != root:
+            root = int(parent[root])
+        cur = x
+        while cur != root:
+            nxt = int(parent[cur])
+            parent[cur] = root
+            cur = nxt
+        return root
+
+    for a_raw, b_raw in pairs:
+        ra = _find(int(a_raw))
+        rb = _find(int(b_raw))
+        if ra != rb:
+            if ra < rb:
+                parent[rb] = ra
+            else:
+                parent[ra] = rb
+    roots_uniq = np.array([_find(i) for i in range(n_uniq)], dtype=np.int64)
+    uniq_roots, inv_roots = np.unique(roots_uniq, return_inverse=True)
+    n_out = int(len(uniq_roots))
+    inv_all = inv_roots[inv_exact]
+
+    # Order-independent cluster centroid computed in normalized coordinates to prevent overflow.
+    counts = np.bincount(inv_all, minlength=n_out).astype(np.float64)
+    v_sum = np.zeros((n_out, 3), dtype=np.float64)
+    np.add.at(v_sum, inv_all, v_unit)
+    with np.errstate(over="ignore", invalid="ignore"):
+        v_welded = (v_sum / counts[:, None] + c_scaled) * scale
+    if not bool(np.all(np.isfinite(v_welded))):
+        raise ClinicIntakeError("NON_FINITE_GEOMETRY", "Tọa độ lưới sau khi hàn đỉnh trùng không hữu hạn")
+    return (
+        np.ascontiguousarray(v_welded, dtype=np.float64),
+        np.ascontiguousarray(inv_all[f], dtype=np.int64),
+        n_v - n_out,
+    )
 
 
 def _compact_mesh(v: np.ndarray, f: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
@@ -1930,8 +2469,48 @@ def preflight_and_repair_ios_mesh(
             f"(trùng đỉnh: {removed_repeated_vertex_faces}, diện tích=0: {removed_zero_area_faces})."
         )
 
-    # Compact to referenced finite vertices before component & topology analysis.
+    # Compact to referenced finite vertices and weld coincident STL/seam duplicates (SE(3)-invariant).
     v_comp, f_comp = _compact_mesh(v_in, f_clean)
+    v_comp, f_comp, n_welded_vertices = _weld_coincident_vertices(v_comp, f_comp)
+    if n_welded_vertices > 0:
+        warnings.append("DUPLICATE_VERTICES_WELDED")
+        warnings_vi.append(
+            f"Đã hàn {n_welded_vertices} đỉnh trùng/gần trùng (phổ biến với tệp STL rời cạnh)."
+        )
+        # Re-check for sliver triangles collapsed by welding.
+        dup_post = (f_comp[:, 0] == f_comp[:, 1]) | (f_comp[:, 1] == f_comp[:, 2]) | (f_comp[:, 0] == f_comp[:, 2])
+        areas_post = _scale_safe_triangle_areas(v_comp, f_comp)
+        zero_post = areas_post <= tol_area
+        deg_post = dup_post | zero_post
+        if bool(np.any(deg_post)):
+            add_rep = int(np.sum(dup_post))
+            add_zero = int(np.sum(~dup_post & zero_post))
+            add_deg = int(np.sum(deg_post))
+            removed_repeated_vertex_faces += add_rep
+            removed_zero_area_faces += add_zero
+            removed_degenerate_faces += add_deg
+            deg_msg_vi = (
+                f"Đã loại bỏ {removed_degenerate_faces} mặt suy biến "
+                f"(trùng đỉnh: {removed_repeated_vertex_faces}, diện tích=0: {removed_zero_area_faces})."
+            )
+            if "DEGENERATE_FACES_REMOVED" not in warnings:
+                warnings.append("DEGENERATE_FACES_REMOVED")
+                warnings_vi.append(deg_msg_vi)
+            else:
+                deg_idx = warnings.index("DEGENERATE_FACES_REMOVED")
+                warnings_vi[deg_idx] = deg_msg_vi
+            f_comp = f_comp[~deg_post]
+            areas_clean = areas_post[~deg_post]
+            if len(f_comp) == 0:
+                if math.isfinite(pre_deg_max_ext) and 0.0 < pre_deg_max_ext < min_ext:
+                    raise ClinicIntakeError(
+                        "SUSPECT_UNIT_SCALE_NOT_MM",
+                        f"Kích thước hộp bao {pre_deg_max_ext:.4g} < {min_ext:g} mm — nghi sai đơn vị (mét/cm/inch)",
+                    )
+                raise ClinicIntakeError("EMPTY_REPAIRED_MESH", "Không còn tam giác hợp lệ sau khi hàn đỉnh trùng")
+            v_comp, f_comp = _compact_mesh(v_comp, f_comp)
+        else:
+            areas_clean = areas_post
 
     # 3. Connected components: keep largest edge-connected arch component by surface area.
     n_components_initial, labels = _edge_connected_components(f_comp, len(v_comp))
@@ -2042,11 +2621,23 @@ def preflight_and_repair_ios_mesh(
     if non_manifold_edges > 0:
         warnings.append("NON_MANIFOLD_EDGES_DETECTED")
         warnings_vi.append(f"Phát hiện {non_manifold_edges} cạnh non-manifold (>2 mặt dùng chung cạnh).")
-    if int(topo.n_nonmanifold_vertices) > 0 and non_manifold_edges == 0:
+    if int(topo.n_pinch_vertices) > 0 or (int(topo.n_nonmanifold_vertices) > 0 and non_manifold_edges == 0):
         warnings.append("NON_MANIFOLD_VERTICES_DETECTED")
         warnings_vi.append(
             f"Phát hiện {int(topo.n_nonmanifold_vertices)} đỉnh non-manifold (pinch vertex)."
         )
+    # Detect duplicate unordered faces (e.g., doubled/opposite-wound sheets) without silently deleting them.
+    sorted_faces = np.sort(f_rep, axis=1)
+    if len(sorted_faces) > 1:
+        f_order = np.lexsort((sorted_faces[:, 2], sorted_faces[:, 1], sorted_faces[:, 0]))
+        sf_ord = sorted_faces[f_order]
+        n_dup_faces = int(np.sum(np.all(sf_ord[1:] == sf_ord[:-1], axis=1)))
+        if n_dup_faces > 0:
+            warnings.append("DUPLICATE_FACES_DETECTED")
+            warnings_vi.append(f"Phát hiện {n_dup_faces} cặp mặt tam giác trùng lặp trên cùng bộ đỉnh.")
+    if float(np.min(bbox_size)) <= 1e-6:
+        warnings.append("DEGENERATE_FLAT_BBOX_WARNING")
+        warnings_vi.append("Lưới bị dẹt 2D (một chiều hộp bao <= 1e-6 mm) — kiểm tra dữ liệu scan.")
     if inconsistent_edges > 0:
         warnings.append("INCONSISTENT_WINDING_DETECTED")
         warnings_vi.append(f"Phát hiện {inconsistent_edges} cạnh có hướng mặt mâu thuẫn.")

@@ -16,12 +16,14 @@ import pytest
 
 import ivn.clinic_intake_hardening as cih
 from ivn.clinic_intake_hardening import (
+    CbctSeriesCandidate,
     CbctSeriesPreflightReport,
     ClinicIntakeError,
     DicomSliceHeader,
     IosPreflightReport,
     audit_cbct_dicom_series,
     hash_series_uid,
+    list_cbct_series_candidates,
     preflight_and_repair_ios_mesh,
     read_dicom_bytes_safe,
     slice_header_from_pydicom,
@@ -1174,3 +1176,364 @@ def test_adversarial_ios_pinch_vertex_never_passes_and_report_tamper() -> None:
         with pytest.raises(ClinicIntakeError) as exc_sc:
             preflight_and_repair_ios_mesh(v_b, f_b)
         assert exc_sc.value.reason_code == "SUSPECT_UNIT_SCALE_NOT_MM"
+
+
+# ---------------------------------------------------------------------------
+# 6. 4-archive BSR + 13-OSS parity regression tests
+# ---------------------------------------------------------------------------
+def test_parity_f06_model_name_rescale_type_and_homoglyphs() -> None:
+    # Siemens host + CBCT ManufacturerModelName -> strictly locked to UNVERIFIED_CBCT_GRAYSCALE
+    for mdl in ("Artis zee DynaCT", "CS 9300", "OP3D", "PaX-i3D", "i-CAT FLX"):
+        ds_list = [
+            {
+                "ImagePositionPatient": [0.0, 0.0, i * 0.5],
+                "ImageOrientationPatient": [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+                "PixelSpacing": [0.5, 0.5],
+                "Rows": 512,
+                "Columns": 512,
+                "Modality": "CT",
+                "Manufacturer": "Siemens Healthineers",
+                "ManufacturerModelName": mdl,
+                "RescaleSlope": 1.0,
+                "RescaleIntercept": -1024.0,
+                "RescaleType": "HU",
+            }
+            for i in range(3)
+        ]
+        hdrs = [slice_header_from_pydicom(d) for d in ds_list]
+        rep = audit_cbct_dicom_series(hdrs)
+        assert rep.intensity_calibration_status == "UNVERIFIED_CBCT_GRAYSCALE", mdl
+        assert rep.hu_calibrated is False
+        assert rep.f06_block_quantitative_hu is True
+
+    # Non-HU RescaleType (US / OD / GV) and mixed HU+None lock Siemens CT to UNVERIFIED_CBCT_GRAYSCALE
+    for rtype in ("US", "OD", "GV"):
+        slices = [
+            dict(
+                _make_slice_dict(
+                    i, i * 0.5, modality="CT", manufacturer="Siemens Healthineers", rescale_intercept=-1024.0
+                ),
+                rescale_type=rtype,
+            )
+            for i in range(3)
+        ]
+        rep = audit_cbct_dicom_series(slices)
+        assert rep.intensity_calibration_status == "UNVERIFIED_CBCT_GRAYSCALE"
+        assert "NON_HU_OR_MIXED_RESCALE_TYPE" in rep.warnings
+
+    mixed_rt = [
+        dict(
+            _make_slice_dict(
+                i, i * 0.5, modality="CT", manufacturer="Siemens Healthineers", rescale_intercept=-1024.0
+            ),
+            rescale_type=("HU" if i != 1 else None),
+        )
+        for i in range(3)
+    ]
+    rep_mix_rt = audit_cbct_dicom_series(mixed_rt)
+    assert rep_mix_rt.intensity_calibration_status == "UNVERIFIED_CBCT_GRAYSCALE"
+    assert "NON_HU_OR_MIXED_RESCALE_TYPE" in rep_mix_rt.warnings
+
+    # RescaleType=["HU"] MultiValue-like list works & zero-PHI rejects raw UID/path in model name or rescale_type
+    hdr_mv = slice_header_from_pydicom(
+        {
+            "ImagePositionPatient": [0.0, 0.0, 0.0],
+            "ImageOrientationPatient": [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            "PixelSpacing": [0.5, 0.5],
+            "Rows": 512,
+            "Columns": 512,
+            "Modality": "CT",
+            "Manufacturer": "Siemens Healthineers",
+            "RescaleType": ["HU"],
+            "RescaleSlope": 1.0,
+            "RescaleIntercept": -1024.0,
+        }
+    )
+    assert hdr_mv.rescale_type == "HU"
+
+    with pytest.raises(ClinicIntakeError) as exc_mdl_phi:
+        audit_cbct_dicom_series(
+            [
+                dict(_make_slice_dict(0, 0.0), manufacturer_model_name="1.2.840.113619.2.55"),
+                dict(_make_slice_dict(1, 0.3), manufacturer_model_name="1.2.840.113619.2.55"),
+            ]
+        )
+    assert exc_mdl_phi.value.reason_code == "PHI_FIELD_REJECTED"
+    assert "1.2.840" not in str(exc_mdl_phi.value)
+
+    # Armenian/Cyrillic spoofed supplemental token (HDX) classified as cbct_other and locked
+    rep_arm = audit_cbct_dicom_series([
+        _make_slice_dict(i, i * 0.5, modality="CT", manufacturer="\u0570DX")
+        for i in range(3)
+    ])
+    assert rep_arm.vendor_family == "cbct_other"
+    assert rep_arm.intensity_calibration_status == "UNVERIFIED_CBCT_GRAYSCALE"
+
+    # Extra Vietnamese PHI wrapper keys rejected with zero echo
+    for key in ("sdt", "dien_thoai", "dia_chi", "ma_benh_an", "bac_si"):
+        s0 = _make_slice_dict(0, 0.0)
+        s0[key] = "secret_value_0909"
+        with pytest.raises(ClinicIntakeError) as exc_vn:
+            audit_cbct_dicom_series([s0, _make_slice_dict(1, 0.3)])
+        assert exc_vn.value.reason_code == "PHI_FIELD_REJECTED"
+        assert "secret_value_0909" not in str(exc_vn.value)
+
+
+def test_parity_pydicom_multiframe_pixel_format_monochrome1_and_lossy() -> None:
+    base_ds: Dict[str, Any] = {
+        "ImagePositionPatient": [0.0, 0.0, 0.0],
+        "ImageOrientationPatient": [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+        "PixelSpacing": [0.3, 0.3],
+        "Rows": 512,
+        "Columns": 512,
+        "Modality": "CBCT",
+        "Manufacturer": "Vatech",
+    }
+    # Multi-frame / Enhanced CT rejected explicitly
+    for mf_patch in (
+        {"NumberOfFrames": 4},
+        {"PerFrameFunctionalGroupsSequence": [{}]},
+    ):
+        with pytest.raises(ClinicIntakeError) as exc_mf:
+            slice_header_from_pydicom(dict(base_ds, **mf_patch))
+        assert exc_mf.value.reason_code == "MULTIFRAME_UNSUPPORTED"
+
+    # Invalid pixel formats (incl. BSR R-32 BitsStored=0 quirk) rejected
+    for bad_fmt in (
+        {"SamplesPerPixel": 3},
+        {"PhotometricInterpretation": "RGB"},
+        {"BitsAllocated": 24},
+        {"BitsAllocated": 16, "BitsStored": 0},
+        {"BitsAllocated": 16, "BitsStored": 12, "HighBit": 15},
+        {"PixelRepresentation": 2},
+        {"ModalityLUTSequence": [{"LUTDescriptor": [1, 0, 16]}]},
+    ):
+        with pytest.raises(ClinicIntakeError) as exc_pf:
+            slice_header_from_pydicom(dict(base_ds, **bad_fmt))
+        assert exc_pf.value.reason_code == "UNSUPPORTED_PIXEL_FORMAT", bad_fmt
+
+    # MONOCHROME1 accepted with display-inversion warning; mixed MONOCHROME1/2 fails closed
+    class _FakeMeta:
+        TransferSyntaxUID = "1.2.840.10008.1.2.4.91"
+
+    class _FakeDS(dict):
+        file_meta = _FakeMeta()
+
+    h0 = slice_header_from_pydicom(
+        _FakeDS(
+            dict(
+                base_ds,
+                PhotometricInterpretation="MONOCHROME1",
+                BitsAllocated=16,
+                BitsStored=12,
+                HighBit=11,
+                PixelRepresentation=0,
+            )
+        )
+    )
+    h1 = slice_header_from_pydicom(
+        dict(base_ds, ImagePositionPatient=[0.0, 0.0, 0.3], PhotometricInterpretation="MONOCHROME1")
+    )
+    rep_m1 = audit_cbct_dicom_series([h0, h1])
+    assert "MONOCHROME1_DISPLAY_INVERTED" in rep_m1.warnings
+    assert "LOSSY_COMPRESSION" in rep_m1.warnings
+
+    h2 = slice_header_from_pydicom(
+        dict(base_ds, ImagePositionPatient=[0.0, 0.0, 0.6], PhotometricInterpretation="MONOCHROME2")
+    )
+    with pytest.raises(ClinicIntakeError) as exc_mix_p:
+        audit_cbct_dicom_series([h0, h1, h2])
+    assert exc_mix_p.value.reason_code == "INCONSISTENT_SLICE_GEOMETRY"
+
+
+def test_parity_multi_series_candidates_and_explicit_selection() -> None:
+    h_scout = hash_series_uid("1.2.840.113619.2.55.1")
+    h_cbct = hash_series_uid("1.2.840.113619.2.55.2")
+    mixed = [
+        _make_slice_dict(0, 0.0, modality="SC", series_uid_hash=h_scout, rows=256, cols=256),
+        *[_make_slice_dict(i, i * 0.3, series_uid_hash=h_cbct) for i in range(4)],
+    ]
+    cands = list_cbct_series_candidates(mixed)
+    assert len(cands) == 2
+    assert isinstance(cands[0], CbctSeriesCandidate)
+    assert cands[0].series_uid_hash == h_cbct
+    assert cands[0].is_3d_candidate is True
+    assert cands[0].estimated_volume_bytes_f32 == 4 * 512 * 512 * 4
+    assert cands[1].series_uid_hash == h_scout
+    assert cands[1].is_3d_candidate is False
+    dumped = json.dumps([c.to_dict() for c in cands], allow_nan=False, ensure_ascii=False)
+    assert "1.2.840" not in dumped
+
+    # Mixed without explicit selection still fails closed
+    with pytest.raises(ClinicIntakeError) as exc_mix:
+        audit_cbct_dicom_series(mixed)
+    assert exc_mix.value.reason_code == "INCONSISTENT_SLICE_GEOMETRY"
+
+    # Explicit selection succeeds; missing hash fails closed
+    rep = audit_cbct_dicom_series(mixed, selected_series_uid_hash=h_cbct)
+    assert rep.n_slices == 4
+    assert rep.series_uid_hash == h_cbct
+
+    with pytest.raises(ClinicIntakeError) as exc_nf:
+        audit_cbct_dicom_series(mixed, selected_series_uid_hash=hash_series_uid("1.2.840.9999"))
+    assert exc_nf.value.reason_code == "SERIES_NOT_FOUND"
+
+    # Mixing hashed + missing series_uid_hash fails closed
+    partial_uid = [
+        _make_slice_dict(0, 0.0, series_uid_hash=h_cbct),
+        _make_slice_dict(1, 0.3, series_uid_hash=None),
+    ]
+    with pytest.raises(ClinicIntakeError) as exc_pu:
+        audit_cbct_dicom_series(partial_uid)
+    assert exc_pu.value.reason_code == "INCONSISTENT_SLICE_GEOMETRY"
+
+    # PHI in an unselected series still fails closed before filtering
+    poison = list(mixed)
+    poison[0] = dict(poison[0], PatientName="Nguyễn Văn Bí Mật")
+    with pytest.raises(ClinicIntakeError) as exc_phi:
+        audit_cbct_dicom_series(poison, selected_series_uid_hash=h_cbct)
+    assert exc_phi.value.reason_code == "PHI_FIELD_REJECTED"
+    assert "Bí Mật" not in str(exc_phi.value)
+
+
+def test_parity_variable_slice_thickness_voxel_bounds_memory_and_tilt_mismatch() -> None:
+    var_th = [
+        _make_slice_dict(i, i * 0.5, pixel_spacing=(0.5, 0.5), slice_thickness=t)
+        for i, t in enumerate([0.5, 0.5, 1.5, 0.5])
+    ]
+    rep_vt = audit_cbct_dicom_series(var_th)
+    assert "VARIABLE_SLICE_THICKNESS_WARNING" in rep_vt.warnings
+    assert "SLICE_THICKNESS_SPACING_MISMATCH" in rep_vt.warnings
+
+    part_th = [
+        _make_slice_dict(i, i * 0.5, pixel_spacing=(0.5, 0.5), slice_thickness=(None if i == 1 else 0.5))
+        for i in range(3)
+    ]
+    assert "PARTIAL_SLICE_THICKNESS_MISSING" in audit_cbct_dicom_series(part_th).warnings
+
+    tiny_vox = [_make_slice_dict(i, i * 0.01, pixel_spacing=(0.01, 0.01), slice_thickness=0.01) for i in range(3)]
+    assert "VOXEL_SPACING_OUT_OF_TYPICAL_BOUNDS" in audit_cbct_dicom_series(tiny_vox).warnings
+
+    big_mem = [_make_slice_dict(i, i * 0.5, rows=2048, cols=2048) for i in range(130)]
+    assert "HIGH_MEMORY_VOLUME_WARNING" in audit_cbct_dicom_series(big_mem).warnings
+
+    tilt_mismatch = [_make_slice_dict(i, i * 0.5, gantry_tilt_deg=0.8) for i in range(4)]
+    assert "GANTRY_TILT_TAG_GEOMETRY_MISMATCH" in audit_cbct_dicom_series(tilt_mismatch).warnings
+
+
+def test_parity_ios_unwelded_stl_triangle_soup_and_duplicate_faces_and_pinch_with_nm() -> None:
+    # Un-welded inverted STL triangle soup (36 vertices, 12 faces)
+    v_box, f_box = _make_box_mesh(60.0, 40.0, 30.0, invert=True)
+    v_soup = v_box[f_box.reshape(-1)].copy()
+    f_soup = np.arange(len(v_soup), dtype=np.int64).reshape(-1, 3)
+
+    # Exact duplicate soup (also rotated & translated so float rounding creates 1e-13 jitter)
+    rot = _rotation_matrix_zyx(22.0, -17.0, 31.0)
+    trans = np.array([150.0, -90.0, 45.0], dtype=np.float64)
+    for v_test in (v_soup, v_soup @ rot.T + trans):
+        rep, v_out, f_out = preflight_and_repair_ios_mesh(v_test, f_soup)
+        assert rep.output_vertices == 8
+        assert rep.output_faces == 12
+        assert rep.n_components_initial == 1
+        assert rep.is_watertight is True
+        assert rep.winding_flipped is True
+        assert math.isclose(rep.signed_volume_mm3 or 0.0, 72000.0, rel_tol=1e-11)
+        assert "DUPLICATE_VERTICES_WELDED" in rep.warnings
+        assert "CLOSED_MESH_WINDING_FLIPPED" in rep.warnings
+        assert rep.status == "WARN"
+        assert len(v_out) == 8 and len(f_out) == 12
+
+    # Doubled face warning without silently deleting geometry
+    v_dup, f_dup = _make_box_mesh(40.0, 30.0, 20.0)
+    f_doubled = np.vstack([f_dup, f_dup[:1]])
+    rep_dup, _, f_dup_out = preflight_and_repair_ios_mesh(v_dup, f_doubled)
+    assert "DUPLICATE_FACES_DETECTED" in rep_dup.warnings
+    assert "NON_MANIFOLD_EDGES_DETECTED" in rep_dup.warnings
+    assert len(f_dup_out) == len(f_doubled)
+    assert rep_dup.status == "WARN"
+
+    # Horn torus pinch vertex + fin on an existing edge -> BOTH warnings reported (never masked)
+    n_seg, m_seg = 6, 4
+    radius = 15.0
+    v_list: List[List[float]] = [[0.0, 0.0, 0.0]]
+    ring_idx: Dict[Tuple[int, int], int] = {}
+    for i in range(n_seg):
+        phi = 2.0 * math.pi * i / n_seg
+        for j in range(1, m_seg):
+            th = math.pi + 2.0 * math.pi * j / m_seg
+            rad = radius + radius * math.cos(th)
+            v_list.append([rad * math.cos(phi), rad * math.sin(phi), radius * math.sin(th)])
+            ring_idx[(i, j)] = len(v_list) - 1
+
+    def _vid(i: int, j: int) -> int:
+        return 0 if (j % m_seg == 0) else ring_idx[(i % n_seg, j % m_seg)]
+
+    f_list: List[List[int]] = []
+    for i in range(n_seg):
+        for j in range(m_seg):
+            a, b, c, d = _vid(i, j), _vid(i + 1, j), _vid(i + 1, j + 1), _vid(i, j + 1)
+            if a != b and b != c and a != c:
+                f_list.append([a, b, c])
+            if a != c and c != d and a != d:
+                f_list.append([a, c, d])
+    # Add a fin sharing edge (1, 2) of the horn torus (non-manifold edge) while preserving pinch vertex 0.
+    fin_vid = len(v_list)
+    v_list.append([45.0, 0.0, 20.0])
+    e0, e1 = f_list[0][1], f_list[0][2]
+    f_list.append([e0, e1, fin_vid])
+    rep_both, _, _ = preflight_and_repair_ios_mesh(
+        np.asarray(v_list, dtype=np.float64), np.asarray(f_list, dtype=np.int64)
+    )
+    assert "NON_MANIFOLD_EDGES_DETECTED" in rep_both.warnings
+    assert "NON_MANIFOLD_VERTICES_DETECTED" in rep_both.warnings
+    assert rep_both.status == "WARN"
+
+    # Near-coincident seam jitter (2e-10 mm) exercises cKDTree union-find + centroid welding branch
+    # plus sliver face collapse caused by welding (updating DEGENERATE_FACES_REMOVED count).
+    v_jit = v_soup.copy()
+    v_jit[0] = v_jit[0] + np.array([2e-10, 0.0, 0.0], dtype=np.float64)
+    # Add a micro-sliver triangle whose two corners sit 2e-10 mm apart (collapses when welded)
+    base_i = len(v_jit)
+    v_jit = np.vstack([
+        v_jit,
+        np.array([
+            [0.0, 0.0, 0.0],
+            [2e-10, 0.0, 0.0],
+            [0.0, 40.0, 0.0],
+        ], dtype=np.float64),
+    ])
+    f_jit = np.vstack([f_soup, np.array([[base_i, base_i + 1, base_i + 2]], dtype=np.int64)])
+    rep_jit, _, _ = preflight_and_repair_ios_mesh(v_jit, f_jit)
+    assert rep_jit.output_vertices == 8
+    assert rep_jit.output_faces == 12
+    assert rep_jit.is_watertight is True
+    assert rep_jit.winding_flipped is True
+    assert rep_jit.removed_repeated_vertex_faces == 1
+    assert "DUPLICATE_VERTICES_WELDED" in rep_jit.warnings
+    assert "DEGENERATE_FACES_REMOVED" in rep_jit.warnings
+
+    # Raw dotted UID passed as selected_series_uid_hash is rejected with zero echo
+    raw_sel_uid = "1.2.840.113619.2.55.99999"
+    with pytest.raises(ClinicIntakeError) as exc_sel:
+        audit_cbct_dicom_series(
+            [_make_slice_dict(0, 0.0), _make_slice_dict(1, 0.3)],
+            selected_series_uid_hash=raw_sel_uid,
+        )
+    assert exc_sel.value.reason_code == "PHI_FIELD_REJECTED"
+    assert raw_sel_uid not in str(exc_sel.value)
+
+    # Empty Manufacturer + CBCT ManufacturerModelName still locks F06
+    rep_m_only = audit_cbct_dicom_series([
+        dict(_make_slice_dict(i, i * 0.5, modality="CT", manufacturer="", rescale_intercept=-1024.0),
+             manufacturer_model_name="PaX-i3D")
+        for i in range(3)
+    ])
+    assert rep_m_only.vendor_family == "vatech"
+    assert rep_m_only.intensity_calibration_status == "UNVERIFIED_CBCT_GRAYSCALE"
+
+    # Flat 2D open patch emits DEGENERATE_FLAT_BBOX_WARNING
+    v_flat = np.array([[0.0, 0.0, 0.0], [20.0, 0.0, 0.0], [0.0, 20.0, 0.0]], dtype=np.float64)
+    f_flat = np.array([[0, 1, 2]], dtype=np.int64)
+    rep_flat, _, _ = preflight_and_repair_ios_mesh(v_flat, f_flat)
+    assert "DEGENERATE_FLAT_BBOX_WARNING" in rep_flat.warnings
+    assert rep_flat.status == "WARN"
