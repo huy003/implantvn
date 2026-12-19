@@ -1,8 +1,11 @@
 """Collect non-PHI diagnostic logs into a portable zip archive.
 
 Enforces a strict text-extension allowlist (``TEXT_EXTENSIONS``), excludes
-anything under ``cases/`` and forbidden clinical/imaging/mesh extensions, and
-rejects any file with DICOM ``DICM`` magic bytes at offset 128-131.
+anything under ``cases/`` or ``seg_tmp/``, excludes raw 3D Slicer session logs
+(``Slicer_*.log``, ``SlicerQT*.log``) and forbidden clinical/imaging/mesh/array
+extensions (including ``*.npz``, ``*.nii*``, ``*.dcm``, ``*.stl``), scrubs any
+collected launcher/crash log lines of host paths and PHI, and rejects any file
+with DICOM ``DICM`` magic bytes at offset 128-131.
 """
 
 from __future__ import annotations
@@ -37,6 +40,10 @@ FORBIDDEN_EXTENSIONS: frozenset[str] = frozenset(
         ".nhdr",
         ".mha",
         ".mhd",
+        ".npz",
+        ".npy",
+        ".mrml",
+        ".mrb",
         ".png",
         ".jpg",
         ".jpeg",
@@ -45,6 +52,54 @@ FORBIDDEN_EXTENSIONS: frozenset[str] = frozenset(
         ".tiff",
     }
 )
+
+FORBIDDEN_DIR_NAMES: frozenset[str] = frozenset({"cases", "seg_tmp"})
+
+_RAW_SLICER_LOG_EXTS: frozenset[str] = frozenset(
+    {
+        ".log",
+        ".txt",
+        ".json",
+        ".md",
+        ".yaml",
+        ".yml",
+        ".toml",
+        ".ini",
+        ".cfg",
+        ".csv",
+        ".out",
+        ".err",
+        ".bak",
+        ".old",
+        ".tmp",
+    }
+)
+_RAW_SLICER_LOG_PREFIX_RE: re.Pattern[str] = re.compile(
+    r"(?i)^slicer(?:[_\s.-]|(?=\d)|qt|app)"
+)
+_RAW_SLICER_LOG_TOKEN_RE: re.Pattern[str] = re.compile(
+    r"(?i)(?:^|[\s_.-])slicer(?:$|[\s_.-]|\d|qt|app)"
+)
+_RAW_SLICER_LOG_EMBED_RE: re.Pattern[str] = re.compile(
+    r"(?i)(?:^|[\s_.-])slicer(?:"
+    r"qt|app"
+    r"|[_\s.-]+(?:\d|session|stdout|stderr|console|debug|log)"
+    r")"
+)
+_MATCH_EXTRA_NORM_TABLE: dict[int, int] = {
+    0x0130: ord("I"),  # Latin capital I with dot above
+    0x034F: None,  # Combining grapheme joiner (not Cf)
+    0x051A: ord("Q"),  # Cyrillic Qa
+    0x051B: ord("q"),  # Cyrillic qa
+    0x115F: None,  # Hangul choseong filler
+    0x1160: None,  # Hangul jungseong filler
+    0x17B4: None,  # Khmer vowel inherent aq
+    0x17B5: None,  # Khmer vowel inherent aa
+    0x180E: None,  # Mongolian vowel separator
+    0x2113: ord("l"),  # Script small l (also folded by NFKC)
+    0x3164: None,  # Hangul filler
+    0xFFA0: None,  # Halfwidth Hangul filler
+}  # type: ignore[dict-item]
 
 TEXT_EXTENSIONS: frozenset[str] = frozenset(
     {".txt", ".log", ".json", ".md", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".csv"}
@@ -153,9 +208,14 @@ _APFS_DATA_SEGMENTS = ("System", "Volumes", "Data")
 _APFS_DATA_PREFIX_PAT = r"(?:/" + "/".join(_APFS_DATA_SEGMENTS) + r")?"
 _APFS_URI_PREFIX_PAT = r"(?:" + "/+".join(_APFS_DATA_SEGMENTS) + r"/+)?"
 _ENV_HOME_ROOT_PAT = (
-    r"%(?:USERPROFILE|HOMEPATH|LOCALAPPDATA|APPDATA|TEMP|TMP)%"
-    r"|\$(?:HOME|\{HOME\})"
+    r"%(?:USERPROFILE|HOMEPATH|LOCALAPPDATA|APPDATA|TEMP|TMP|TMPDIR)%"
+    r"|\$(?:HOME|TMPDIR|TEMP|TMP|\{(?:HOME|TMPDIR|TEMP|TMP)\})"
 )
+_ENV_ANY_ROOT_PAT = (
+    r"%[A-Za-z_][A-Za-z0-9_]{1,63}%"
+    r"|\$(?:[A-Za-z_][A-Za-z0-9_]{1,63}|\{[A-Za-z_][A-Za-z0-9_]{1,63}\})"
+)
+_WIN_DEVICE_PREFIX_PAT = r"(?:(?:\\\\+|//)[?.][\\/]+)"
 _POSIX_SCRUB_ROOTS = (
     "System",
     "Applications",
@@ -273,7 +333,9 @@ _QUOTED_HOME_PATH_RE = re.compile(
     + r"(?:"
     + "|".join(_POSIX_HOME_ROOTS)
     + r")(?=[\\/\"])|/*[A-Za-z][:|](?:\\+|/+)Users(?![A-Za-z0-9_]))"
-    r"|[A-Za-z]:(?:\\+|/+)Users(?![A-Za-z0-9_])"
+    r"|(?:"
+    + _WIN_DEVICE_PREFIX_PAT
+    + r")?[A-Za-z]:(?:\\+|/+)Users(?![A-Za-z0-9_])"
     r"|"
     + _APFS_DATA_PREFIX_PAT
     + r"/(?:"
@@ -289,12 +351,20 @@ _QUOTED_HOME_PATH_RE = re.compile(
 _QUOTED_PATH_RE = re.compile(
     r"(?i)(?<=\")(?:"
     r"file://(?:[\\/]+|[^\\/\s\r\n\"'<>|;\]}:]+[\\/]+)"
+    r"|"
+    + _WIN_DEVICE_PREFIX_PAT
+    + r"(?:UNC(?:\\+|/+)|Volume\{[0-9A-Fa-f-]+\}(?:\\+|/+)|[A-Za-z]:(?:\\+|/+))"
     r"|[A-Za-z]:(?:\\+|/+)"
-    r"|\\\\+[^\\/\s\r\n\"'<>|;\]}:]+(?:\\+|/+)"
-    r"|//[^/\s\r\n\"'<>|;\]}:]+/"
+    r"|\\\\+(?![?.][\\/])[^\\/\s\r\n\"'<>|;\]}:?]+(?:\\+|/+)"
+    r"|//(?![?.]/)[^/\s\r\n\"'<>|;\]}:?]+/"
+    r"|(?:"
+    + _ENV_ANY_ROOT_PAT
+    + r")[\\/]"
     r"|/(?:"
     + "|".join(_POSIX_SCRUB_ROOTS)
     + r")(?=[\\/])"
+    r"|/[A-Za-z_.][A-Za-z0-9_.-]{0,63}/(?=[A-Za-z0-9_.\u00C0-\u1EFF~-])"
+    r"|(?:cases|patients?|benh[_-]?nhan|bệnh[_-]?nhân|seg_tmp|ivn_seg_[A-Za-z0-9_.-]{0,64})[\\/]"
     r")"
     + _QUOTED_BODY_PAT
 )
@@ -318,7 +388,9 @@ _SQUOTED_HOME_PATH_RE = re.compile(
     + r"(?:"
     + "|".join(_POSIX_HOME_ROOTS)
     + r")(?=[\\/'])|/*[A-Za-z][:|](?:\\+|/+)Users(?![A-Za-z0-9_]))"
-    r"|[A-Za-z]:(?:\\+|/+)Users(?![A-Za-z0-9_])"
+    r"|(?:"
+    + _WIN_DEVICE_PREFIX_PAT
+    + r")?[A-Za-z]:(?:\\+|/+)Users(?![A-Za-z0-9_])"
     r"|"
     + _APFS_DATA_PREFIX_PAT
     + r"/(?:"
@@ -334,12 +406,20 @@ _SQUOTED_HOME_PATH_RE = re.compile(
 _SQUOTED_PATH_RE = re.compile(
     r"(?i)'(?:"
     r"file://(?:[\\/]+|[^\\/\s\r\n\"'<>|;\]}:]+[\\/]+)"
+    r"|"
+    + _WIN_DEVICE_PREFIX_PAT
+    + r"(?:UNC(?:\\+|/+)|Volume\{[0-9A-Fa-f-]+\}(?:\\+|/+)|[A-Za-z]:(?:\\+|/+))"
     r"|[A-Za-z]:(?:\\+|/+)"
-    r"|\\\\+[^\\/\s\r\n\"'<>|;\]}:]+(?:\\+|/+)"
-    r"|//[^/\s\r\n\"'<>|;\]}:]+/"
+    r"|\\\\+(?![?.][\\/])[^\\/\s\r\n\"'<>|;\]}:?]+(?:\\+|/+)"
+    r"|//(?![?.]/)[^/\s\r\n\"'<>|;\]}:?]+/"
+    r"|(?:"
+    + _ENV_ANY_ROOT_PAT
+    + r")[\\/]"
     r"|/(?:"
     + "|".join(_POSIX_SCRUB_ROOTS)
     + r")(?=[\\/])"
+    r"|/[A-Za-z_.][A-Za-z0-9_.-]{0,63}/(?=[A-Za-z0-9_.\u00C0-\u1EFF~-])"
+    r"|(?:cases|patients?|benh[_-]?nhan|bệnh[_-]?nhân|seg_tmp|ivn_seg_[A-Za-z0-9_.-]{0,64})[\\/]"
     r")"
     + _SQUOTED_BODY_PAT
 )
@@ -368,7 +448,9 @@ _FILE_URI_RE = re.compile(
     + r")"
 )
 _HOME_PATH_RE = re.compile(
-    r"(?:(?<![A-Za-z0-9_])[A-Za-z]:[\\/]+"
+    r"(?:(?:"
+    + _WIN_DEVICE_PREFIX_PAT
+    + r"|(?<![A-Za-z0-9_]))[A-Za-z]:[\\/]+"
     + "Users"
     + r"(?![A-Za-z0-9_])(?:[\\/]+"
     + _PATH_CONT_PAT
@@ -388,21 +470,81 @@ _HOME_PATH_RE = re.compile(
     re.IGNORECASE,
 )
 _UNC_PATH_RE = re.compile(
-    r"(?:\\\\+[^\\/\s\r\n\"'<>|;\]}:]+[\\/]+"
+    r"(?:"
+    + _WIN_DEVICE_PREFIX_PAT
+    + r"UNC[\\/]+[^\\/\s\r\n\"'<>|;\]}:?]+[\\/]+"
     + _PATH_CONT_REQ_PAT
-    + r"|(?<![A-Za-z0-9_:])//[^/\s\r\n\"'<>|;\]}:]+/[\\/]*"
+    + r"|\\\\+(?![?.][\\/])[^\\/\s\r\n\"'<>|;\]}:?]+[\\/]+"
     + _PATH_CONT_REQ_PAT
-    + r")"
+    + r"|(?<![A-Za-z0-9_:])//(?![?.]/)[^/\s\r\n\"'<>|;\]}:?]+/[\\/]*"
+    + _PATH_CONT_REQ_PAT
+    + r")",
+    re.IGNORECASE,
 )
 _WIN_ABS_PATH_RE = re.compile(
-    r"(?<![A-Za-z0-9_])[A-Za-z]:[\\/]+" + _PATH_CONT_REQ_PAT,
+    r"(?:"
+    + _WIN_DEVICE_PREFIX_PAT
+    + r"(?:Volume\{[0-9A-Fa-f-]+\}[\\/]+|[A-Za-z]:[\\/]+)"
+    + r"|(?<![A-Za-z0-9_])[A-Za-z]:[\\/]+"
+    + r")"
+    + _PATH_CONT_REQ_PAT,
+)
+_ENV_ANY_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:" + _ENV_ANY_ROOT_PAT + r")[\\/]+" + _PATH_CONT_REQ_PAT,
 )
 _POSIX_PATIENT_PATH_RE = re.compile(
-    r"(?<![A-Za-z0-9_.\u00C0-\u1EFF:/])/(?:"
+    r"(?<![A-Za-z0-9_.\u00C0-\u1EFF:/<\\-])/(?:"
     + "|".join(_POSIX_SCRUB_ROOTS)
     + r")/[\\/]*"
     + _PATH_CONT_REQ_PAT,
     re.IGNORECASE,
+)
+_POSIX_ABS_MULTI_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_.\u00C0-\u1EFF:/<\\-])/[A-Za-z_][A-Za-z0-9_.-]{0,63}/[\\/]*"
+    + _PATH_CONT_REQ_PAT,
+)
+_REL_FORBIDDEN_CONTAINER_PATH_RE = re.compile(
+    r"(?i)(?:"
+    r"(?<![A-Za-z0-9_.\u00C0-\u1EFF:/\\-])"
+    r"(?:[A-Za-z0-9_.\u00C0-\u1EFF-]{1,64}[\\/]+){0,8}"
+    r"|(?<=[\\/])"
+    r")"
+    r"(?:cases|patients?|benh[_-]?nhan|bệnh[_-]?nhân|seg_tmp|ivn_seg_[A-Za-z0-9_.-]{0,64})"
+    r"[\\/]+"
+    + _PATH_CONT_REQ_PAT,
+)
+_CLINICAL_EXT_PAT = (
+    r"(?i:[.](?:nii[.]gz|dcm|dicom|nii|nrrd|nhdr|mha|mhd|stl|ply|obj|mrml|mrb|npz|npy))"
+)
+_QUOTED_CLINICAL_FILE_RE = re.compile(
+    r"(?:\"(?:[^\"\\\r\n]|\\[^\"\r\n]){1,240}"
+    + _CLINICAL_EXT_PAT
+    + r"\"|'(?:[^'\\\r\n]|\\[^'\r\n]){1,240}"
+    + _CLINICAL_EXT_PAT
+    + r"')"
+)
+_BARE_CLINICAL_FILE_RE = re.compile(
+    r"(?<![A-Za-z0-9_<\u00C0-\u1EFF])"
+    r"(?:[A-Za-z0-9_\u00C0-\u1EFF][A-Za-z0-9_.\u00C0-\u1EFF-]{0,120}[\\/]+)*"
+    r"[A-Za-z0-9_\u00C0-\u1EFF][A-Za-z0-9_.\u00C0-\u1EFF-]{0,120}"
+    + _CLINICAL_EXT_PAT
+    + r"(?=$|[\s\r\n\"'<>|;\]}),:?#])"
+)
+_CLINICAL_EXT_FAST_NEEDLES: tuple[str, ...] = (
+    ".dcm",
+    ".dicom",
+    ".nii",
+    ".nrrd",
+    ".nhdr",
+    ".mha",
+    ".mhd",
+    ".stl",
+    ".ply",
+    ".obj",
+    ".mrml",
+    ".mrb",
+    ".npz",
+    ".npy",
 )
 _EMAIL_RE = re.compile(
     r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+(?![A-Za-z0-9.-])"
@@ -428,19 +570,21 @@ _PHI_KEY_CORE_PAT = (
     r"(?:other[\s_.-]*)?patient(?:'s|s)?(?:[\s_.-]*(?:names?|ids?|uids?|codes?"
     r"|birth[\s_.-]*(?:date|name|time)|mother[\s_.-]*birth[\s_.-]*name|dob"
     r"|phones?|telephone(?:[\s_.-]*numbers?)?|tel|mobile|emails?|address(?:es)?"
-    r"|mrn|ssn|sex|gender|age|size|weight|comments?|info|notes?|institution[\s_.-]*residence))?"
+    r"|mrn|ssn|sex|gender|age|size|weight|comments?|info|notes?|institution[\s_.-]*residence"
+    r"|folders?|dirs?|director(?:y|ies)|paths?|files?|cases?|records?|charts?|studies|study|series))?"
     r"(?:[\s_.-]+(?:PN|LO|DA|SH|CS|AS|LT|ST|UT))?"
     r"|(?:referring|performing|requesting)[\s_.-]*physician"
     r"(?:[\s_.-]*(?:names?|address(?:es)?|telephone(?:[\s_.-]*numbers?)?))?"
     r"|physicians?[\s_.-]*of[\s_.-]*record"
     r"|name[\s_.-]*of[\s_.-]*physicians?[\s_.-]*reading[\s_.-]*study"
     r"|operators?[\s_.-]*name|reviewer[\s_.-]*name"
+    r"|user(?:[\s_.-]*name)?|(?:computer|host)[\s_.-]*name|user[\s_.-]*domain|log[\s_.-]*name"
     r"|institution(?:al)?[\s_.-]*(?:department[\s_.-]*)?(?:name|address)"
     r"|issuer[\s_.-]*of[\s_.-]*patient[\s_.-]*id|medical[\s_.-]*record[\s_.-]*locator"
     r"|current[\s_.-]*patient[\s_.-]*location|accession[\s_.-]*number"
     r"|person[\s_.-]*names?"
     r"|(?:mã[\s_.-]*|ma[\s_.-]*|tên[\s_.-]*|ten[\s_.-]*)?(?:bệnh[\s_.-]*nhân|benh[\s_.-]*nhan)"
-    r"|(?:mã|ma|tên|ten)[\s_.-]*bn"
+    r"|(?:(?:mã|ma|tên|ten)[\s_.-]*)?bn"
     r"|họ[\s_.-]*(?:và[\s_.-]*)?tên|ho[\s_.-]*(?:va[\s_.-]*)?ten"
     r"|ngày[\s_.-]*sinh|ngay[\s_.-]*sinh|năm[\s_.-]*sinh|nam[\s_.-]*sinh"
     r"|birth[\s_.-]*(?:date|name|time)"
@@ -475,7 +619,13 @@ _UQ_VALUE_PAT = (
     r"(?:[^\s()\r\n,;}\]|<>\"'{[]|\([^()\r\n]*\))"
     r"(?:" + _UQ_CHAR_NO_SPACE + r"|[ \t]+" + _UQ_NEXT_KEY_GUARD + _UQ_CHAR_NO_SPACE + r")*"
 )
-_SIMPLE_TYPE_PAT = r"[A-Za-z_][A-Za-z0-9_.]*(?:\[[A-Za-z0-9_.\[\]|, \t'\"]{1,48}\])?"
+_SIMPLE_TYPE_PAT = (
+    r"(?:[A-Za-z_][A-Za-z0-9_]*\.)?"
+    r"(?:str|int|float|bool|bytes|object|Any|None|NoneType|Optional|Union|Final|ClassVar"
+    r"|Literal|Annotated|List|list|Tuple|tuple|Set|set|FrozenSet|frozenset|Dict|dict"
+    r"|Sequence|MutableSequence|Iterable|Collection|Mapping|MutableMapping)"
+    r"(?:\[[A-Za-z0-9_.\[\]|, \t'\"]{1,64}\])?"
+)
 _TYPE_ANN_SEP_PAT = (
     r":[ \t]*"
     + _SIMPLE_TYPE_PAT
@@ -517,7 +667,7 @@ _PHI_KV_STEMS: tuple[str, ...] = (
     "medical", "person", "bệnh", "benh", "bn", "tên", "ten", "sinh", "birth",
     "name", "cước", "cuoc", "thoại", "thoai", "chỉ", "chi", "address", "phone",
     "tel", "mail", "cccd", "cmnd", "mrn", "ssn", "dob", "sđt", "sdt", "mobile",
-    "hsba",
+    "hsba", "user", "computer", "host", "domain", "logname",
 )
 _PREFIXED_ID_STEMS: tuple[str, ...] = (
     "cccd", "cmnd", "mrn", "ssn", "hsba", "patient", "pid", "bn", "id",
@@ -533,6 +683,8 @@ _HOME_FAST_NEEDLES: tuple[str, ...] = (
     "%",
     "$home",
     "${home}",
+    "$tmp",
+    "${tmp",
 )
 _POSIX_SCRUB_NEEDLES: tuple[str, ...] = tuple(
     "/" + root.lower() + "/" for root in _POSIX_SCRUB_ROOTS
@@ -604,6 +756,12 @@ _PHI_SINGLE_TOKENS: frozenset[str] = frozenset(
         "operatorname",
         "operatorsname",
         "reviewername",
+        "username",
+        "user",
+        "computername",
+        "hostname",
+        "userdomain",
+        "logname",
         "accessionnumber",
         "medicalrecordlocator",
     }
@@ -649,6 +807,11 @@ _PHI_TOKEN_BIGRAMS: frozenset[tuple[str, str]] = frozenset(
         ("operator", "name"),
         ("operators", "name"),
         ("reviewer", "name"),
+        ("user", "name"),
+        ("computer", "name"),
+        ("host", "name"),
+        ("user", "domain"),
+        ("log", "name"),
         ("accession", "number"),
         ("medical", "record"),
     }
@@ -848,41 +1011,117 @@ def _lexically_starts_inside(path: Path, root: Path) -> bool:
     return tuple(x.lower() for x in p_parts[: len(r_parts)]) == tuple(x.lower() for x in r_parts)
 
 
+def _split_cross_platform_parts(raw: str) -> tuple[str, ...]:
+    """Split a path string on both POSIX '/' and Windows '\\' separators."""
+    return tuple(seg for seg in raw.replace("\\", "/").split("/") if seg and seg != ".")
+
+
+def _strip_ads_and_trailing(name: str) -> str:
+    """Strip Windows trailing dots/spaces and NTFS alternate data stream suffixes from a basename."""
+    cleaned = name.strip()
+    if ":" in cleaned:
+        colon_idx = cleaned.find(":")
+        if colon_idx > 1:
+            cleaned = cleaned[:colon_idx]
+    return cleaned.rstrip(" .")
+
+
+def is_raw_slicer_log_name(name: str) -> bool:
+    """Return True if *name* is a raw 3D Slicer or SlicerQT session log (R-PKG2-10)."""
+    norm = _strip_ads_and_trailing(_normalize_for_match(name))
+    if not norm:
+        return False
+    low = norm.lower()
+    if low == "slicer.log" or low == "slicer.txt":
+        return True
+    tokens = [tok.strip() for tok in low.split(".") if tok.strip()]
+    has_log_token = re.search(r"\.log(?:$|[\s._()\[\]-])", low) is not None
+    if has_log_token and _RAW_SLICER_LOG_TOKEN_RE.search(low) is not None:
+        return True
+    if len(tokens) < 2:
+        return False
+    last_ext = f".{tokens[-1]}"
+    is_text_or_backup = (
+        last_ext in _RAW_SLICER_LOG_EXTS
+        or last_ext in TEXT_EXTENSIONS
+        or tokens[-1].isdigit()
+    )
+    if not is_text_or_backup:
+        return False
+    if _RAW_SLICER_LOG_PREFIX_RE.match(low) is not None:
+        return True
+    if _RAW_SLICER_LOG_EMBED_RE.search(low) is not None:
+        return True
+    return False
+
+
+def _is_forbidden_dir_segment(segment: str) -> tuple[bool, str | None]:
+    """Return (True, reason) if a directory component is a forbidden clinical/temp tree."""
+    low = _strip_ads_and_trailing(_normalize_for_match(segment)).lower()
+    if low == "cases":
+        return True, "inside cases/ directory"
+    if low == "seg_tmp" or low.startswith(("seg_tmp_", "ivn_seg_")):
+        return True, "inside seg_tmp/ directory"
+    return False, None
+
+
 def is_forbidden_path(path: Path, repo_root: Path | None = None) -> tuple[bool, str | None]:
-    """Return (True, reason) if path is inside cases/ or has a forbidden extension."""
+    """Return (True, reason) if path is inside cases//seg_tmp/, a raw Slicer log, or forbidden ext."""
     parts_to_check: list[tuple[str, ...]] = []
-    if repo_root is not None:
-        try:
-            rel = path.resolve().relative_to(repo_root.resolve())
-            parts_to_check.append(rel.parts)
-        except (ValueError, OSError):
-            parts_to_check.append(path.parts)
-            try:
-                parts_to_check.append(path.resolve().parts)
-            except OSError:
-                pass
+    names_to_check: list[str] = []
+    raw_parts = _split_cross_platform_parts(str(path))
+    if raw_parts:
+        names_to_check.append(raw_parts[-1])
     else:
-        parts_to_check.append(path.parts)
+        names_to_check.append(path.name)
+
+    resolved_path: Path | None = None
+    try:
+        resolved_path = path.resolve()
+        res_parts = _split_cross_platform_parts(str(resolved_path))
+        if res_parts:
+            names_to_check.append(res_parts[-1])
+    except OSError:
+        resolved_path = None
+
+    if repo_root is not None and resolved_path is not None:
         try:
-            parts_to_check.append(path.resolve().parts)
-        except OSError:
-            pass
+            rel = resolved_path.relative_to(repo_root.resolve())
+            parts_to_check.append(_split_cross_platform_parts(str(rel)))
+        except (ValueError, OSError):
+            parts_to_check.append(raw_parts)
+            parts_to_check.append(_split_cross_platform_parts(str(resolved_path)))
+    else:
+        parts_to_check.append(raw_parts)
+        if resolved_path is not None:
+            parts_to_check.append(_split_cross_platform_parts(str(resolved_path)))
 
     for parts in parts_to_check:
-        if any(part.lower() == "cases" for part in parts):
-            return True, "inside cases/ directory"
+        for part in parts:
+            bad_dir, dir_reason = _is_forbidden_dir_segment(part)
+            if bad_dir:
+                return True, dir_reason
 
-    name_stripped = path.name.strip()
-    name_lower = name_stripped.lower()
-    if re.search(r"\.nii\s*\.gz(?=$|\s|\.)", name_lower):
-        return True, "forbidden extension .nii.gz"
+    seen_names: set[str] = set()
+    for raw_name in names_to_check:
+        if raw_name in seen_names:
+            continue
+        seen_names.add(raw_name)
+        norm_name = _strip_ads_and_trailing(_normalize_for_match(raw_name))
+        name_lower = norm_name.lower()
+        if is_raw_slicer_log_name(norm_name):
+            return True, "forbidden raw Slicer log"
+        if re.search(r"\.nii\s*\.gz(?=$|\s|\.)", name_lower):
+            return True, "forbidden extension .nii.gz"
 
-    for tok in name_stripped.split(".")[1:]:
-        clean_tok = tok.strip().lower()
-        if clean_tok:
-            clean_sfx = f".{clean_tok}"
-            if clean_sfx in FORBIDDEN_EXTENSIONS:
-                return True, f"forbidden extension {clean_sfx}"
+        for tok in norm_name.split(".")[1:]:
+            clean_tok = tok.strip().lower()
+            if clean_tok:
+                clean_sfx = f".{clean_tok}"
+                if clean_sfx in FORBIDDEN_EXTENSIONS:
+                    return True, f"forbidden extension {clean_sfx}"
+                if clean_tok.startswith("nii"):
+                    return True, "forbidden extension .nii*"
 
     return False, None
 
@@ -934,9 +1173,12 @@ def _check_candidate_file(
 
 
 def _normalize_for_match(text: str) -> str:
-    """Apply NFC, strip invisible zero-width/bidi format chars, and 1-to-1 homoglyph/fullwidth fold."""
-    norm = unicodedata.normalize("NFC", text).translate(_ZERO_WIDTH_STRIP_TABLE)
-    return norm if norm.isascii() else norm.translate(_SCRUB_NORM_TABLE)
+    """Apply NFKC, strip all Unicode Cf/invisible filler chars, and fold homoglyphs for matching."""
+    norm = unicodedata.normalize("NFKC", text).translate(_ZERO_WIDTH_STRIP_TABLE)
+    if not norm.isascii():
+        norm = "".join(ch for ch in norm if unicodedata.category(ch) != "Cf")
+        norm = norm.translate(_SCRUB_NORM_TABLE).translate(_MATCH_EXTRA_NORM_TABLE)
+    return norm
 
 
 def _sub_via_mirror(
@@ -1380,12 +1622,26 @@ def _sanitize_text_core(text: str) -> str:
         result = _sub_via_mirror(_UNC_PATH_RE, "<REDACTED_PATH>", result)
         mirror = result if result.isascii() else result.translate(_SCRUB_NORM_TABLE)
         low_mirror = mirror.lower()
-    if ":" in mirror and ("\\" in mirror or "/" in mirror):
+    if (":" in mirror or "volume{" in low_mirror) and ("\\" in mirror or "/" in mirror):
         result = _sub_via_mirror(_WIN_ABS_PATH_RE, "<REDACTED_PATH>", result)
         mirror = result if result.isascii() else result.translate(_SCRUB_NORM_TABLE)
         low_mirror = mirror.lower()
-    if "/" in low_mirror and any(tok in low_mirror for tok in _POSIX_SCRUB_NEEDLES):
-        result = _sub_via_mirror(_POSIX_PATIENT_PATH_RE, "<REDACTED_PATH>", result)
+    if ("%" in mirror or "$" in mirror) and ("\\" in mirror or "/" in mirror):
+        result = _sub_via_mirror(_ENV_ANY_PATH_RE, "<REDACTED_PATH>", result)
+        mirror = result if result.isascii() else result.translate(_SCRUB_NORM_TABLE)
+        low_mirror = mirror.lower()
+    if "/" in low_mirror:
+        if any(tok in low_mirror for tok in _POSIX_SCRUB_NEEDLES):
+            result = _sub_via_mirror(_POSIX_PATIENT_PATH_RE, "<REDACTED_PATH>", result)
+            mirror = result if result.isascii() else result.translate(_SCRUB_NORM_TABLE)
+            low_mirror = mirror.lower()
+        result = _sub_via_mirror(_POSIX_ABS_MULTI_PATH_RE, "<REDACTED_PATH>", result)
+        mirror = result if result.isascii() else result.translate(_SCRUB_NORM_TABLE)
+        low_mirror = mirror.lower()
+    if ("\\" in mirror or "/" in mirror) and any(
+        tok in low_mirror for tok in ("cases", "patient", "benh", "bệnh", "seg_tmp", "ivn_seg_")
+    ):
+        result = _sub_via_mirror(_REL_FORBIDDEN_CONTAINER_PATH_RE, "<REDACTED_PATH>", result)
         mirror = result if result.isascii() else result.translate(_SCRUB_NORM_TABLE)
         low_mirror = mirror.lower()
 
@@ -1399,11 +1655,33 @@ def _sanitize_text_core(text: str) -> str:
     return result
 
 
+def _scrub_clinical_file_refs(text: str) -> str:
+    """Scrub relative or bare clinical media/mesh/scene/array filenames inside log content."""
+    if not text or "." not in text:
+        return text
+    mirror = text if text.isascii() else text.translate(_SCRUB_NORM_TABLE)
+    low = mirror.lower()
+    if not any(ext in low for ext in _CLINICAL_EXT_FAST_NEEDLES):
+        return text
+    out = text
+    if '"' in mirror or "'" in mirror:
+        out = _sub_via_mirror(
+            _QUOTED_CLINICAL_FILE_RE,
+            lambda m, src=None: (
+                f'{(src[m.start()] if src is not None else m.group(0)[0])}'
+                f'<REDACTED_CLINICAL_FILE>'
+                f'{(src[m.end() - 1] if src is not None else m.group(0)[-1])}'
+            ),
+            out,
+        )
+    return _sub_via_mirror(_BARE_CLINICAL_FILE_RE, "<REDACTED_CLINICAL_FILE>", out)
+
+
 def sanitize_text(text: str) -> str:
     """Redact PHI KV/DICOM/XML/YAML markers, home/UNC/file-URI/clinical paths, emails, phones, and IDs."""
     norm = unicodedata.normalize("NFC", text).translate(_ZERO_WIDTH_STRIP_TABLE)
     pre_json = _try_sanitize_embedded_json(norm)
-    return _sanitize_text_core(pre_json)
+    return _scrub_clinical_file_refs(_sanitize_text_core(pre_json))
 
 
 def _safe_single_extension(name: str) -> str:
@@ -1478,6 +1756,8 @@ def _safe_skipped_display(raw_path: str) -> str:
     name = p.name or PurePath(raw_path).name or "<REDACTED>"
     if name.startswith("<REDACTED_FILE>"):
         return name
+    if is_raw_slicer_log_name(name):
+        return "<REDACTED_SLICER_LOG>"
     if _is_phi_filename(name):
         return f"<REDACTED_FILE>{_safe_single_extension(name)}"
     return _sanitize_text_core(name)
@@ -1529,7 +1809,7 @@ def _sanitize_json_value_inner(value: Any, *, _depth: int = 0) -> Any:
         norm = unicodedata.normalize("NFC", value).translate(_ZERO_WIDTH_STRIP_TABLE)
         if "{" in norm and _depth < 3:
             norm = _try_sanitize_embedded_json(norm, _depth=_depth)
-        return _sanitize_text_core(norm)
+        return _scrub_clinical_file_refs(_sanitize_text_core(norm))
     if isinstance(value, list):
         return [_sanitize_json_value_inner(item, _depth=_depth) for item in value]
     if isinstance(value, tuple):
@@ -1733,6 +2013,7 @@ def _default_workstation_report_candidates(repo_root: Path) -> list[Path]:
                 base_local = Path(raw_local)
             except (NotImplementedError, OSError):
                 base_local = _HOST_PATH_CLS(raw_local)
+        candidates.append(base_local / "DIBIXStudio" / "logs" / "workstation_report.json")
         candidates.append(base_local / "DIBIX Studio" / "logs" / "workstation_report.json")
     try:
         try:
@@ -1960,10 +2241,15 @@ def _load_workstation_report(
     explicit_path: Path | None,
     skipped: list[tuple[str, str]],
     already_handled: set[Path] | None = None,
+    *,
+    allow_repo_local: bool = True,
 ) -> bytes | None:
-    candidates: list[Path] = (
-        [explicit_path] if explicit_path is not None else _default_workstation_report_candidates(repo_root)
-    )
+    if explicit_path is not None:
+        candidates: list[Path] = [explicit_path]
+    else:
+        candidates = _default_workstation_report_candidates(repo_root)
+        if not allow_repo_local:
+            candidates = candidates[2:]
 
     for candidate in candidates:
         if _has_dotdot(candidate):
@@ -2057,8 +2343,12 @@ def _walk_safe_dir_files(
             sub_dir = root_p / dname
             if _is_reparse_or_symlink(sub_dir):
                 skipped.append((_safe_skipped_display(str(sub_dir)), "symlink_rejected"))
-            else:
-                safe_dirs.append(dname)
+                continue
+            bad_dir, dir_reason = _is_forbidden_dir_segment(dname)
+            if bad_dir:
+                skipped.append((_safe_skipped_display(str(sub_dir)), dir_reason or "forbidden"))
+                continue
+            safe_dirs.append(dname)
         dirnames[:] = safe_dirs
         for fname in sorted(filenames):
             fpath = root_p / fname
@@ -2186,7 +2476,11 @@ def build_bundle(
     now_utc: datetime | None = None,
 ) -> dict[str, Any]:
     """Assemble safe log entries and write zip unless dry_run is True."""
-    repo_root = repo_root.resolve()
+    raw_repo_root = repo_root
+    repo_root_has_dotdot = _has_dotdot(raw_repo_root)
+    repo_root_has_symlink = _has_symlink_in_chain(raw_repo_root)
+    repo_root_unsafe = repo_root_has_dotdot or repo_root_has_symlink
+    repo_root = raw_repo_root.resolve()
     now = now_utc or datetime.now(timezone.utc)
     timestamp_tag = now.strftime("%Y%m%d-%H%M")
 
@@ -2200,7 +2494,13 @@ def build_bundle(
     skipped: list[tuple[str, str]] = []
     already_handled: set[Path] = set()
 
-    ws_bytes = _load_workstation_report(repo_root, workstation_report, skipped, already_handled)
+    ws_bytes = _load_workstation_report(
+        repo_root,
+        workstation_report,
+        skipped,
+        already_handled,
+        allow_repo_local=not repo_root_unsafe,
+    )
     if ws_bytes is not None:
         entries["workstation_report.json"] = ws_bytes
 
@@ -2214,7 +2514,16 @@ def build_bundle(
     if tb_bytes is not None:
         entries["traceback.txt"] = tb_bytes
 
-    scanned_dirs = [repo_root / "logs"]
+    if repo_root_unsafe:
+        skipped.append(
+            (
+                _safe_skipped_display(str(raw_repo_root / "logs")),
+                "outside_allowed_root" if repo_root_has_dotdot else "symlink_rejected",
+            )
+        )
+        scanned_dirs: list[Path] = []
+    else:
+        scanned_dirs = [raw_repo_root / "logs"]
     extra_entries = _collect_extra_files(
         extra_inputs=extra or [],
         scanned_dirs=scanned_dirs,
@@ -2248,7 +2557,9 @@ def build_bundle(
         "included_files": included_list,
         "excluded_count": len(skipped),
         "allowed_extensions": sorted(TEXT_EXTENSIONS),
-        "excluded_extensions": sorted([*FORBIDDEN_EXTENSIONS, ".nii.gz"]),
+        "excluded_extensions": sorted([*FORBIDDEN_EXTENSIONS, ".nii.gz", ".nii*"]),
+        "excluded_directories": sorted(FORBIDDEN_DIR_NAMES),
+        "excluded_log_patterns": ["Slicer_*.log", "SlicerQT*.log"],
     }
     safe_entries["manifest.json"] = (
         json.dumps(manifest, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
@@ -2344,12 +2655,11 @@ def main(argv: list[str] | None = None) -> int:
     ):
         print("Error: unsafe output directory rejected.", file=sys.stderr)
         return 1
-    repo_root = raw_repo_root.resolve()
-    out_dir = args.out if args.out is not None else (repo_root / "logs")
+    out_dir = args.out if args.out is not None else (raw_repo_root.resolve() / "logs")
 
     try:
         result = build_bundle(
-            repo_root=repo_root,
+            repo_root=raw_repo_root,
             out_dir=out_dir,
             workstation_report=args.workstation_report,
             pytest_log=args.pytest_log,
