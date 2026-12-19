@@ -14,7 +14,7 @@ NGUYEN TAC AN TOAN:
 - Tuan thu nghiem ngat F06: khong dung mat do xuong dinh luong CBCT (HU, Misch, Lekholm-Zarb, GV).
 - Bat bien voi phep bien doi cung SE(3): toan bo uoc luong song ham, sinh ung vien, tinh chinh,
   loc cong cung va xep hang deu chay trong he truc truc chuan cuc bo ``(m_hat, b_hat, a_hat)``
-  thuan tay phai dat tai ``site_center_lps``.
+  dat tai ``site_center_lps`` (``b_hat`` duoc dinh huong theo ``buccal_dir_lps`` khi duoc cung cap).
 - Fail-closed o cong kiem dinh toan hoc: moi ung vien vi pham khoang cach an toan toi ong than
   kinh rang duoi, san xoang ham tren (tru khi co co ``allow_sinus_lift=True``), chan rang ke can,
   hoac do day thanh xuong ngoai-trong deu bi danh dau ``BLOCKED`` va khong bao gio duoc dua vao
@@ -34,7 +34,7 @@ import re
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
-from scipy.spatial import cKDTree
+from scipy.spatial import Delaunay, QhullError, cKDTree
 
 from ivn.bone_quality import BoneQualityError, reject_quantitative_density
 from ivn.canal import _segment_to_segments_distance_mm
@@ -42,6 +42,7 @@ from ivn.catalog import CatalogItem
 from ivn.decision.model import ImplantPlan
 from ivn.knowledge.corrections import angle_deg
 from ivn.multi_implant import ImplantSolid, _frustum_sd_local, _solid_mesh_distance_mm
+from ivn.phi_f06_guard import has_explicit_phi_text
 
 FRAME = "CBCT_LPS"
 VALID_JAW_VALUES: Tuple[str, ...] = ("lower", "upper")
@@ -248,15 +249,26 @@ def _as_mesh(mesh: Any, name: str) -> Tuple[np.ndarray, np.ndarray, Tuple[np.nda
     max_e2 = np.maximum(np.sum(e01 * e01, axis=1), np.sum(e02 * e02, axis=1))
     if not np.all(np.isfinite(area2)) or bool(np.any(area2 <= (1.0e-12 * max_e2) ** 2)):
         raise AIProposerError(f"{name}.faces: tam giac suy bien dien tich gan 0")
-    closed_components = _detect_closed_components(faces, nv)
+    closed_components = _detect_closed_components(verts, faces, nv, name)
     return verts, faces, closed_components
 
 
-def _detect_closed_components(faces: np.ndarray, nv: int) -> Tuple[np.ndarray, ...]:
-    """Tach thanh phan lien thong va tra cac thanh phan da tap kin (moi canh dung 2 mat)."""
+def _detect_closed_components(
+    verts: np.ndarray,
+    faces: np.ndarray,
+    nv: int,
+    name: str = "mesh",
+) -> Tuple[np.ndarray, ...]:
+    """Kiem tra da tap/dinh huong canh, tach thanh phan lien thong va tra cac thanh phan kin duong."""
     nf = int(faces.shape[0])
     d_edges = np.concatenate([faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]], axis=0)
+    dkey = d_edges[:, 0] * nv + d_edges[:, 1]
+    if np.unique(dkey).shape[0] != dkey.shape[0]:
+        raise AIProposerError(f"{name}.faces: luoi khong da tap hoac dinh huong canh khong nhat quan")
     ukey = np.minimum(d_edges[:, 0], d_edges[:, 1]) * nv + np.maximum(d_edges[:, 0], d_edges[:, 1])
+    _, u_counts = np.unique(ukey, return_counts=True)
+    if bool(np.any(u_counts > 2)):
+        raise AIProposerError(f"{name}.faces: canh khong da tap (>2 mat)")
     order = np.argsort(ukey, kind="mergesort")
     uk_sorted = ukey[order]
     parent = list(range(nf))
@@ -284,8 +296,14 @@ def _detect_closed_components(faces: np.ndarray, nv: int) -> Tuple[np.ndarray, .
         fc = faces[comp_map[comp_idx]]
         dc = np.concatenate([fc[:, [0, 1]], fc[:, [1, 2]], fc[:, [2, 0]]], axis=0)
         ukc = np.minimum(dc[:, 0], dc[:, 1]) * nv + np.maximum(dc[:, 0], dc[:, 1])
-        _, counts = np.unique(ukc, return_counts=True)
-        if bool(np.all(counts == 2)):
+        if np.unique(ukc).shape[0] * 2 == dc.shape[0]:
+            used_c = np.unique(fc)
+            vc = verts - verts[used_c].mean(axis=0)
+            vol = float(
+                np.einsum("ij,ij->", vc[fc[:, 0]], np.cross(vc[fc[:, 1]], vc[fc[:, 2]])) / 6.0
+            )
+            if not math.isfinite(vol) or vol <= 0.0:
+                raise AIProposerError(f"{name}.faces: luoi kin co the tich co dau <= 0 hoac khong huu han")
             closed.append(fc)
     return tuple(closed)
 
@@ -300,6 +318,41 @@ def _check_f06_text(text: str, field_name: str) -> str:
     except BoneQualityError as exc:
         raise AIProposerError(f"{field_name}: vi pham F06") from exc
     return text
+
+
+def _check_clean_text(text: str, field_name: str) -> str:
+    _check_f06_text(text, field_name)
+    if has_explicit_phi_text(text):
+        raise AIProposerError(f"{field_name}: chua thong tin dinh danh/PHI hoac duong dan cam")
+    return text
+
+
+def _check_clean_mapping(obj: Any, field_name: str, depth: int = 0) -> None:
+    if depth > 6:
+        raise AIProposerError(f"{field_name}: cau truc long qua sau")
+    if type(obj) is dict:
+        for k, v in obj.items():
+            if type(k) is not str or not k.strip():
+                raise AIProposerError(f"{field_name}: khoa phai la chuoi khong rong")
+            _check_clean_text(k, f"{field_name}.key")
+            _check_clean_mapping(v, f"{field_name}.{k}", depth + 1)
+    elif isinstance(obj, (list, tuple)):
+        for idx, item in enumerate(obj):
+            _check_clean_mapping(item, f"{field_name}[{idx}]", depth + 1)
+    elif type(obj) is str:
+        _check_clean_text(obj, field_name)
+    elif obj is None or type(obj) is bool or type(obj) is int:
+        return
+    elif type(obj) is float:
+        if not math.isfinite(obj):
+            raise AIProposerError(f"{field_name}: gia tri so khong huu han")
+    elif isinstance(obj, (np.bool_, np.integer)):
+        return
+    elif isinstance(obj, np.floating):
+        if not math.isfinite(float(obj)):
+            raise AIProposerError(f"{field_name}: gia tri so khong huu han")
+    else:
+        raise AIProposerError(f"{field_name}: kieu gia tri khong duoc phep ({type(obj).__name__})")
 
 
 def _validate_jaw_and_fdi(jaw: Any, site_fdi: Any) -> Tuple[str, int]:
@@ -438,6 +491,7 @@ class AIProposerConfig:
         )
         if type(self.threshold_source) is not str or not self.threshold_source.strip():
             raise AIProposerError("threshold_source phai la chuoi khong rong")
+        _check_clean_text(self.threshold_source, "threshold_source")
         if _require_bool(self.requires_doctor_confirmation, "requires_doctor_confirmation") is not True:
             raise AIProposerError("requires_doctor_confirmation bat buoc la True")
 
@@ -477,8 +531,11 @@ class ImplantSizeOption:
         ln = _require_finite_float(self.length_mm, "length_mm", strictly_positive=True, max_value=_MAX_SIZE_MM)
         if type(self.implant_kind) is not str or not self.implant_kind.strip():
             raise AIProposerError("implant_kind phai la chuoi khong rong")
-        if self.catalog_ref is not None and (type(self.catalog_ref) is not str or not self.catalog_ref.strip()):
-            raise AIProposerError("catalog_ref phai la chuoi khong rong hoac None")
+        _check_clean_text(self.implant_kind, "implant_kind")
+        if self.catalog_ref is not None:
+            if type(self.catalog_ref) is not str or not self.catalog_ref.strip():
+                raise AIProposerError("catalog_ref phai la chuoi khong rong hoac None")
+            _check_clean_text(self.catalog_ref, "catalog_ref")
         apex_d: Optional[float] = None
         if self.apex_diameter_mm is not None:
             apex_d = _require_finite_float(
@@ -529,7 +586,15 @@ def _normalize_size_options(
         if key not in seen:
             seen.add(key)
             out.append(opt)
-    out.sort(key=lambda o: (o.diameter_mm, o.length_mm, o.catalog_ref or "", o.implant_kind))
+    out.sort(
+        key=lambda o: (
+            o.diameter_mm,
+            o.length_mm,
+            o.apex_diameter_mm if o.apex_diameter_mm is not None else o.diameter_mm,
+            o.catalog_ref or "",
+            o.implant_kind,
+        )
+    )
     return tuple(out)
 
 
@@ -589,12 +654,30 @@ class AIImplantCandidate:
     approval_implied: bool = False
 
     def __post_init__(self) -> None:
+        if type(self) is not AIImplantCandidate:
+            raise AIProposerError("khong chap nhan lop con cua AIImplantCandidate")
+        expected = {f.name for f in dc_fields(AIImplantCandidate)}
+        if set(object.__getattribute__(self, "__dict__").keys()) != expected:
+            raise AIProposerError("AIImplantCandidate chua thuoc tinh la")
         if type(self.plan) is not ImplantPlan:
             raise AIProposerError("plan phai la ivn.decision.model.ImplantPlan")
+        _check_clean_text(self.plan.implant_kind, "plan.implant_kind")
+        _check_clean_text(self.plan.graft_type, "plan.graft_type")
+        if self.plan.catalog_ref is not None:
+            _check_clean_text(self.plan.catalog_ref, "plan.catalog_ref")
         if type(self.status) is not str or self.status not in VALID_CANDIDATE_STATUSES:
             raise AIProposerError(f"status ung vien khong hop le: {self.status!r}")
         if type(self.rank) is not int or self.rank < 0:
             raise AIProposerError("rank phai la int >= 0")
+        if type(self.blocking_reasons) is not tuple:
+            raise AIProposerError("blocking_reasons phai la tuple")
+        if type(self.score_breakdown) is not dict:
+            raise AIProposerError("score_breakdown phai la dict thuan")
+        for sk, sv in self.score_breakdown.items():
+            if type(sk) is not str or not sk.strip():
+                raise AIProposerError("score_breakdown khoa phai la chuoi khong rong")
+            _check_clean_text(sk, "score_breakdown.key")
+            _require_finite_float(sv, f"score_breakdown[{sk}]")
         if self.status == "SAFE_ESTIMATED" and self.blocking_reasons:
             raise AIProposerError("ung vien SAFE_ESTIMATED khong duoc co blocking_reasons")
         if self.status == "BLOCKED" and (self.rank != 0 or not self.blocking_reasons):
@@ -691,19 +774,72 @@ class AIImplantProposalReport:
             raise AIProposerError("f06_compliant bat buoc la True")
         if type(self.candidates) is not tuple:
             raise AIProposerError("candidates phai la tuple")
+        if type(self.blocked_summary) is not tuple:
+            raise AIProposerError("blocked_summary phai la tuple")
         if type(self.top_blocked_diagnostics) is not tuple:
             raise AIProposerError("top_blocked_diagnostics phai la tuple")
+        if self.ridge_estimate is not None and type(self.ridge_estimate) is not BoneRidgeEstimate:
+            raise AIProposerError("ridge_estimate phai la BoneRidgeEstimate hoac None")
+        for cnt_name in ("evaluated_candidate_count", "safe_candidate_count", "blocked_candidate_count"):
+            cnt_val = getattr(self, cnt_name)
+            if type(cnt_val) is not int or cnt_val < 0:
+                raise AIProposerError(f"{cnt_name} phai la int >= 0")
+        if self.safe_candidate_count + self.blocked_candidate_count != self.evaluated_candidate_count:
+            raise AIProposerError("tong safe_candidate_count + blocked_candidate_count phai bang evaluated_candidate_count")
+        if type(self.thresholds_used) is not dict:
+            raise AIProposerError("thresholds_used phai la dict thuan")
+        _check_clean_mapping(self.thresholds_used, "thresholds_used")
         if self.status == "ESTIMATED":
             if len(self.candidates) == 0:
                 raise AIProposerError("status='ESTIMATED' yeu cau it nhat 1 ung vien an toan")
+            if self.safe_candidate_count < len(self.candidates):
+                raise AIProposerError("safe_candidate_count khong duoc nho hon so luong candidates")
+            t_canal = self.thresholds_used.get("min_canal_mm")
+            t_sinus = self.thresholds_used.get("min_sinus_mm")
+            t_root = self.thresholds_used.get("min_root_mm")
+            t_wall = self.thresholds_used.get("min_bone_wall_mm")
+            allow_lift = self.thresholds_used.get("allow_sinus_lift", False)
             for idx, cand in enumerate(self.candidates, 1):
                 if type(cand) is not AIImplantCandidate or cand.status != "SAFE_ESTIMATED":
                     raise AIProposerError("candidates chi duoc chua ung vien SAFE_ESTIMATED")
                 if cand.rank != idx:
                     raise AIProposerError("rank cua candidates phai danh so lien tuc tu 1")
+                if (
+                    isinstance(t_canal, (int, float))
+                    and not isinstance(t_canal, bool)
+                    and cand.canal_clearance_mm is not None
+                    and cand.canal_clearance_mm < float(t_canal)
+                ):
+                    raise AIProposerError("ung vien SAFE_ESTIMATED vi pham nguong min_canal_mm")
+                if (
+                    isinstance(t_root, (int, float))
+                    and not isinstance(t_root, bool)
+                    and cand.adjacent_root_clearance_mm is not None
+                    and cand.adjacent_root_clearance_mm < float(t_root)
+                ):
+                    raise AIProposerError("ung vien SAFE_ESTIMATED vi pham nguong min_root_mm")
+                if (
+                    isinstance(t_sinus, (int, float))
+                    and not isinstance(t_sinus, bool)
+                    and allow_lift is not True
+                    and cand.sinus_clearance_mm is not None
+                    and cand.sinus_clearance_mm < float(t_sinus)
+                ):
+                    raise AIProposerError("ung vien SAFE_ESTIMATED vi pham nguong min_sinus_mm")
+                if isinstance(t_wall, (int, float)) and not isinstance(t_wall, bool):
+                    if cand.buccal_wall_mm is None or cand.lingual_wall_mm is None or cand.min_bone_wall_mm is None:
+                        raise AIProposerError("ung vien SAFE_ESTIMATED thieu so do thanh xuong")
+                    if (
+                        cand.buccal_wall_mm < float(t_wall)
+                        or cand.lingual_wall_mm < float(t_wall)
+                        or cand.min_bone_wall_mm < float(t_wall)
+                    ):
+                        raise AIProposerError("ung vien SAFE_ESTIMATED vi pham nguong min_bone_wall_mm")
         else:
             if len(self.candidates) != 0:
                 raise AIProposerError("status != 'ESTIMATED' khong duoc phep dua ung vien vao candidates")
+            if self.safe_candidate_count != 0:
+                raise AIProposerError("status != 'ESTIMATED' yeu cau safe_candidate_count == 0")
             if len(self.blocked_summary) == 0:
                 raise AIProposerError("status != 'ESTIMATED' bat buoc co ly do trong blocked_summary")
         for diag in self.top_blocked_diagnostics:
@@ -799,7 +935,10 @@ def _build_canonical_frame(
         bu_norm = float(np.linalg.norm(bu_proj))
         if not math.isfinite(bu_norm) or bu_norm <= _PARALLEL_TOL:
             raise AIProposerError("buccal_dir_lps song song voi occlusal_up_lps")
-        if float(np.dot(bu_proj, b_hat)) < 0.0:
+        bu_dot = float(np.dot(bu_proj / bu_norm, b_hat))
+        if abs(bu_dot) <= _PARALLEL_TOL:
+            raise AIProposerError("buccal_dir_lps vuong goc voi truc ngoai-trong (khong xac dinh chieu)")
+        if bu_dot < 0.0:
             b_hat = -b_hat
 
     basis_cols = np.column_stack([m_hat, b_hat, a_hat])
@@ -930,7 +1069,8 @@ def _frustum_to_polyline_clearance_mm(
                     f_star = fv
                     t_star = tv
 
-            # Tinh chinh golden-section quanh t_star de dat chinh xac ~1e-12 mm.
+            # Tinh chinh golden-section quanh t_star de dat chinh xac <= 1e-11 mm ca voi doan dai.
+            seg_len = math.sqrt(seg_len2)
             lo = max(0.0, t_star - 1.0 / 16.0)
             hi = min(1.0, t_star + 1.0 / 16.0)
             x1 = hi - phi * (hi - lo)
@@ -943,7 +1083,9 @@ def _frustum_to_polyline_clearance_mm(
                 ax + x2 * sx, ay + x2 * sy, az + x2 * sz,
                 ux, uy, uz, length_mm, r0, r1, dr, inv_seg_l2,
             )
-            for _ in range(44):
+            for _ in range(64):
+                if (hi - lo) * seg_len <= 1.0e-11:
+                    break
                 if f1 <= f2:
                     hi, x2, f2 = x2, x1, f1
                     x1 = hi - phi * (hi - lo)
@@ -986,6 +1128,25 @@ def _frustum_to_points_clearance_mm(
     return val
 
 
+def _local_transverse_basis(u: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """Dung cap truc truc chuan vuong goc voi ``u`` trong he cuc bo ``_LocalFrame`` (bat bien SE(3))."""
+    b_ref = np.array([0.0, 1.0, 0.0], dtype=np.float64)
+    b_perp = b_ref - float(np.dot(b_ref, u)) * u
+    b_norm = float(np.linalg.norm(b_perp))
+    if b_norm <= _PARALLEL_TOL:
+        b_ref = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+        b_perp = b_ref - float(np.dot(b_ref, u)) * u
+        b_norm = float(np.linalg.norm(b_perp))
+        if b_norm <= _PARALLEL_TOL:
+            raise AIProposerError("khong dung duoc co so vuong goc voi truc implant")
+    b_perp = b_perp / b_norm
+    m_perp = np.cross(u, b_perp)
+    m_norm = float(np.linalg.norm(m_perp))
+    if m_norm <= _PARALLEL_TOL:
+        raise AIProposerError("khong dung duoc co so vuong goc voi truc implant")
+    return m_perp / m_norm, b_perp
+
+
 def _frustum_to_sinus_points_clearance_mm(
     p0: np.ndarray,
     u: np.ndarray,
@@ -993,21 +1154,107 @@ def _frustum_to_sinus_points_clearance_mm(
     r0: float,
     r1: float,
     pts: np.ndarray,
+    median_spacing_mm: Optional[float] = None,
 ) -> float:
-    """Khoang cach Euclid chinh xac toi diem san xoang; chan them xuyen qua mat san duoi day chop."""
+    """Khoang cach Euclid chinh xac toi diem san xoang; chan ca xuyen san voi dam diem thua."""
     rel = pts - p0[None, :]
     d_euclid = float(np.min(_frustum_sd_local(rel, u, length_mm, r0, r1)))
     t_ax = rel @ u
-    rho = np.linalg.norm(rel - t_ax[:, None] * u[None, :], axis=1)
-    footprint = rho <= (max(r0, r1) + 0.25)
+    r_vec = rel - t_ax[:, None] * u[None, :]
+    rho = np.linalg.norm(r_vec, axis=1)
+    r_max = max(r0, r1)
+    footprint = rho <= (r_max + 0.25)
     if bool(np.any(footprint)):
         # Neu chop implant vuot qua san xoang ngay tren footprint, do am theo truc doc.
         floor_min = float(np.min(t_ax[footprint]))
-        signed_axial = floor_min - length_mm
-        d_euclid = min(d_euclid, signed_axial)
+        d_euclid = min(d_euclid, floor_min - length_mm)
+    else:
+        h_nn = median_spacing_mm if median_spacing_mm is not None else _median_nn_spacing_mm(pts)
+        search_r = max(r_max + 0.25, 2.0 * min(max(h_nn, 0.5), 6.0))
+        near_idx = np.flatnonzero(rho <= search_r)
+        if near_idx.size >= 2:
+            if near_idx.size > 16:
+                ord_n = np.argsort(rho[near_idx], kind="mergesort")[:16]
+                near_idx = near_idx[ord_n]
+            m_perp, b_perp = _local_transverse_basis(u)
+            xy = np.column_stack([r_vec[near_idx] @ m_perp, r_vec[near_idx] @ b_perp])
+            t_near = t_ax[near_idx]
+            interp_floor: Optional[float] = None
+            if xy.shape[0] >= 3:
+                try:
+                    tri = Delaunay(xy)
+                    simp = int(tri.find_simplex(np.array([[0.0, 0.0]], dtype=np.float64))[0])
+                    if simp >= 0:
+                        verts_i = tri.simplices[simp]
+                        t_mat = tri.transform[simp, :2, :]
+                        r_orig = -tri.transform[simp, 2, :]
+                        b01 = t_mat @ r_orig
+                        weights = np.array([b01[0], b01[1], 1.0 - b01[0] - b01[1]], dtype=np.float64)
+                        interp_floor = float(np.dot(weights, t_near[verts_i]))
+                except QhullError:
+                    interp_floor = None
+            if interp_floor is None:
+                # Truong hop diem thua thang hang (collinear) qua truc implant.
+                xy_c = xy - np.mean(xy, axis=0, keepdims=True)
+                _, svals, vt = np.linalg.svd(xy_c, full_matrices=False)
+                if svals[0] > 1.0e-9:
+                    d_dir = vt[0]
+                    n_dir = np.array([-d_dir[1], d_dir[0]], dtype=np.float64)
+                    if float(np.max(np.abs(xy @ n_dir))) <= max(r_max, 0.5):
+                        s_proj = xy @ d_dir
+                        neg = np.flatnonzero(s_proj <= 1.0e-9)
+                        pos = np.flatnonzero(s_proj >= -1.0e-9)
+                        if neg.size > 0 and pos.size > 0:
+                            i_neg = int(neg[int(np.argmax(s_proj[neg]))])
+                            i_pos = int(pos[int(np.argmin(s_proj[pos]))])
+                            denom = float(s_proj[i_pos] - s_proj[i_neg])
+                            if abs(denom) <= 1.0e-12:
+                                interp_floor = float(min(t_near[i_neg], t_near[i_pos]))
+                            else:
+                                alpha = max(0.0, min(1.0, float(-s_proj[i_neg] / denom)))
+                                interp_floor = float((1.0 - alpha) * t_near[i_neg] + alpha * t_near[i_pos])
+            if interp_floor is not None:
+                d_euclid = min(d_euclid, interp_floor - length_mm)
     if not math.isfinite(d_euclid):
         raise AIProposerError("khoang cach toi san xoang khong huu han")
     return d_euclid
+
+
+def _ray_mesh_all_hits_mm(
+    origin: np.ndarray,
+    direction: np.ndarray,
+    tri_a: np.ndarray,
+    tri_e1: np.ndarray,
+    tri_e2: np.ndarray,
+) -> np.ndarray:
+    """Giao tia Moller-Trumbore vector hoa; tra mang t_hit duong da sap xep va khu trung."""
+    pvec = np.cross(direction[None, :], tri_e2)
+    det = np.einsum("ij,ij->i", tri_e1, pvec)
+    valid = np.abs(det) > 1.0e-12
+    if not bool(np.any(valid)):
+        return np.empty(0, dtype=np.float64)
+    inv_det = np.zeros_like(det)
+    inv_det[valid] = 1.0 / det[valid]
+    tvec = origin[None, :] - tri_a
+    u = np.einsum("ij,ij->i", tvec, pvec) * inv_det
+    mask = valid & (u >= -1.0e-9) & (u <= 1.0 + 1.0e-9)
+    if not bool(np.any(mask)):
+        return np.empty(0, dtype=np.float64)
+    qvec = np.cross(tvec[mask], tri_e1[mask])
+    v = (qvec @ direction) * inv_det[mask]
+    u_m = u[mask]
+    mask2 = (v >= -1.0e-9) & ((u_m + v) <= 1.0 + 1.0e-9)
+    if not bool(np.any(mask2)):
+        return np.empty(0, dtype=np.float64)
+    t_hit = np.einsum("ij,ij->i", tri_e2[mask][mask2], qvec[mask2]) * inv_det[mask][mask2]
+    pos = np.sort(t_hit[t_hit > 1.0e-12])
+    if pos.size <= 1:
+        return pos
+    keep = [float(pos[0])]
+    for val in pos[1:].tolist():
+        if val - keep[-1] > 1.0e-7:
+            keep.append(float(val))
+    return np.asarray(keep, dtype=np.float64)
 
 
 def _ray_mesh_min_hit_mm(
@@ -1018,29 +1265,47 @@ def _ray_mesh_min_hit_mm(
     tri_e2: np.ndarray,
 ) -> Optional[float]:
     """Giao tia Moller-Trumbore vector hoa; tra t_hit duong nho nhat hoac None."""
-    pvec = np.cross(direction[None, :], tri_e2)
-    det = np.einsum("ij,ij->i", tri_e1, pvec)
-    valid = np.abs(det) > 1.0e-12
-    if not bool(np.any(valid)):
+    hits = _ray_mesh_all_hits_mm(origin, direction, tri_a, tri_e1, tri_e2)
+    if hits.size == 0:
         return None
+    return float(hits[0])
+
+
+def _ray_mesh_radial_min_hits_mm(
+    origin: np.ndarray,
+    directions: np.ndarray,
+    tri_a: np.ndarray,
+    tri_e1: np.ndarray,
+    tri_e2: np.ndarray,
+    tri_n: np.ndarray,
+) -> Optional[np.ndarray]:
+    """Ban lo K tia dong goc ``origin`` (K, 3) bang Moller-Trumbore da rut gon tich hon tap.
+
+    Tra mang shape ``(K,)`` chua ``t_hit > 1e-12`` nho nhat theo tung tia, hoac ``None`` neu co tia khong trung.
+    """
+    tvec = origin[None, :] - tri_a
+    cross_e2t = np.cross(tri_e2, tvec)
+    qvec = np.cross(tvec, tri_e1)
+    t_raw = np.einsum("ij,ij->i", tri_e2, qvec)
+    det = -(tri_n @ directions.T)
+    valid = np.abs(det) > 1.0e-12
     inv_det = np.zeros_like(det)
     inv_det[valid] = 1.0 / det[valid]
-    tvec = origin[None, :] - tri_a
-    u = np.einsum("ij,ij->i", tvec, pvec) * inv_det
-    mask = valid & (u >= -1.0e-9) & (u <= 1.0 + 1.0e-9)
-    if not bool(np.any(mask)):
+    u = (cross_e2t @ directions.T) * inv_det
+    v = (qvec @ directions.T) * inv_det
+    t_hit = t_raw[:, None] * inv_det
+    hit_mask = (
+        valid
+        & (u >= -1.0e-9)
+        & (u <= 1.0 + 1.0e-9)
+        & (v >= -1.0e-9)
+        & ((u + v) <= 1.0 + 1.0e-9)
+        & (t_hit > 1.0e-12)
+    )
+    if not bool(np.all(np.any(hit_mask, axis=0))):
         return None
-    qvec = np.cross(tvec[mask], tri_e1[mask])
-    v = (qvec @ direction) * inv_det[mask]
-    u_m = u[mask]
-    mask2 = (v >= -1.0e-9) & ((u_m + v) <= 1.0 + 1.0e-9)
-    if not bool(np.any(mask2)):
-        return None
-    t_hit = np.einsum("ij,ij->i", tri_e2[mask][mask2], qvec[mask2]) * inv_det[mask][mask2]
-    pos = t_hit[t_hit > 1.0e-12]
-    if pos.size == 0:
-        return None
-    return float(np.min(pos))
+    masked = np.where(hit_mask, t_hit, np.inf)
+    return np.min(masked, axis=0)
 
 
 def _winding_inside_closed(pt: np.ndarray, verts: np.ndarray, closed_components: Tuple[np.ndarray, ...]) -> bool:
@@ -1096,9 +1361,27 @@ def _frustum_to_mesh_clearance_mm(
         tri_a = verts[faces[:, 0]]
         tri_e1 = verts[faces[:, 1]] - tri_a
         tri_e2 = verts[faces[:, 2]] - tri_a
-        hit = _ray_mesh_min_hit_mm(p0, u, tri_a, tri_e1, tri_e2)
-        if hit is not None:
-            dist = min(dist, hit - length_mm)
+        m_perp, b_perp = _local_transverse_basis(u)
+        # Kiem tra ca chieu tien (+u) va chieu lui (-u) tren truc tam va 4 duong sinh bien
+        # de chan truong hop implant da xuyen han qua mat san xoang mo.
+        hit_fwd = _ray_mesh_min_hit_mm(p0, u, tri_a, tri_e1, tri_e2)
+        if hit_fwd is not None:
+            dist = min(dist, hit_fwd - length_mm)
+        hit_back = _ray_mesh_min_hit_mm(p0, -u, tri_a, tri_e1, tri_e2)
+        if hit_back is not None:
+            dist = min(dist, -hit_back - length_mm)
+        dr = r1 - r0
+        l_gen = math.hypot(length_mm, dr)
+        ax_scale = length_mm / l_gen
+        for radial in (m_perp, -m_perp, b_perp, -b_perp):
+            rim_p0 = p0 + r0 * radial
+            g_vec = (length_mm * u + dr * radial) / l_gen
+            hf = _ray_mesh_min_hit_mm(rim_p0, g_vec, tri_a, tri_e1, tri_e2)
+            if hf is not None:
+                dist = min(dist, (hf - l_gen) * ax_scale)
+            hb = _ray_mesh_min_hit_mm(rim_p0, -g_vec, tri_a, tri_e1, tri_e2)
+            if hb is not None:
+                dist = min(dist, (-hb - l_gen) * ax_scale)
     return dist
 
 
@@ -1117,6 +1400,7 @@ class _BoneContext:
     tri_a: Optional[np.ndarray]
     tri_e1: Optional[np.ndarray]
     tri_e2: Optional[np.ndarray]
+    tri_n: Optional[np.ndarray]
     a_crest_mm: float
     a_base_mm: float
     b_crest_min_mm: float
@@ -1215,6 +1499,7 @@ def _estimate_ridge_from_points(
         tri_a=None,
         tri_e1=None,
         tri_e2=None,
+        tri_n=None,
         a_crest_mm=a_crest,
         a_base_mm=a_base,
         b_crest_min_mm=crest_b_min,
@@ -1247,34 +1532,54 @@ def _estimate_ridge_from_mesh(
     tri_a = verts_loc[faces[:, 0]]
     tri_e1 = verts_loc[faces[:, 1]] - tri_a
     tri_e2 = verts_loc[faces[:, 2]] - tri_a
+    tri_n = np.cross(tri_e1, tri_e2)
+
+    # Neu co nhieu thanh phan kin (vi du cung ham 2 ben), chon thanh phan gan goc (0,0,0) nhat
+    # de uoc luong mao xuong/do sau khong bi dinh ham doi dien.
+    if len(closed_components) > 1:
+        best_fc = closed_components[0]
+        best_d = math.inf
+        for fc in closed_components:
+            uc = np.unique(fc)
+            d_comp = float(np.min(np.linalg.norm(verts_loc[uc], axis=1)))
+            if d_comp < best_d:
+                best_d = d_comp
+                best_fc = fc
+        r_faces = best_fc
+        r_verts = verts_loc[np.unique(best_fc)]
+    else:
+        r_faces = faces
+        r_verts = verts_loc
+    r_tri_a = verts_loc[r_faces[:, 0]]
+    r_tri_e1 = verts_loc[r_faces[:, 1]] - r_tri_a
+    r_tri_e2 = verts_loc[r_faces[:, 2]] - r_tri_a
 
     # Ban tia doc truc chuan tu phia mat nhai va tu phia day de tim mao xuong va day xuong.
-    a_min_all = float(np.min(verts_loc[:, 2])) - 5.0
-    a_max_all = float(np.max(verts_loc[:, 2])) + 5.0
-    b_mid = 0.5 * (float(np.min(verts_loc[:, 1])) + float(np.max(verts_loc[:, 1])))
-    b_half = max(1.0, 0.5 * (float(np.max(verts_loc[:, 1])) - float(np.min(verts_loc[:, 1]))))
+    a_min_all = float(np.min(r_verts[:, 2])) - 5.0
+    a_max_all = float(np.max(r_verts[:, 2])) + 5.0
+    b_mid = 0.5 * (float(np.min(r_verts[:, 1])) + float(np.max(r_verts[:, 1])))
+    b_half = max(1.0, 0.5 * (float(np.max(r_verts[:, 1])) - float(np.min(r_verts[:, 1]))))
 
     crest_hits: List[float] = []
     base_hits: List[float] = []
     dir_down = np.array([0.0, 0.0, 1.0], dtype=np.float64)
     dir_up = np.array([0.0, 0.0, -1.0], dtype=np.float64)
     for b_probe in np.linspace(b_mid - 0.6 * b_half, b_mid + 0.6 * b_half, 5):
-        h_top = _ray_mesh_min_hit_mm(np.array([0.0, float(b_probe), a_min_all]), dir_down, tri_a, tri_e1, tri_e2)
+        h_top = _ray_mesh_min_hit_mm(np.array([0.0, float(b_probe), a_min_all]), dir_down, r_tri_a, r_tri_e1, r_tri_e2)
         if h_top is not None:
             crest_hits.append(a_min_all + h_top)
-        h_bot = _ray_mesh_min_hit_mm(np.array([0.0, float(b_probe), a_max_all]), dir_up, tri_a, tri_e1, tri_e2)
+        h_bot = _ray_mesh_min_hit_mm(np.array([0.0, float(b_probe), a_max_all]), dir_up, r_tri_a, r_tri_e1, r_tri_e2)
         if h_bot is not None:
             base_hits.append(a_max_all - h_bot)
 
-    a_crest = min(crest_hits) if crest_hits else float(np.min(verts_loc[:, 2]))
-    a_base = max(base_hits) if base_hits else float(np.max(verts_loc[:, 2]))
+    a_crest = min(crest_hits) if crest_hits else float(np.min(r_verts[:, 2]))
+    a_base = max(base_hits) if base_hits else float(np.max(r_verts[:, 2]))
     height = a_base - a_crest
     if not math.isfinite(height) or height <= 1.0e-3:
         return None
 
-    # Do be rong ngoai-trong bang cap tia nguoc chieu o 5 do sau trong song ham.
-    b_far_neg = float(np.min(verts_loc[:, 1])) - 5.0
-    b_far_pos = float(np.max(verts_loc[:, 1])) + 5.0
+    # Do be rong ngoai-trong quanh b=0 (hoac khoang giao gan b=0 nhat) de tranh dinh ben doi dien tren cung chu U.
+    b_far_neg = float(np.min(r_verts[:, 1])) - 5.0
     dir_pos_b = np.array([0.0, 1.0, 0.0], dtype=np.float64)
     dir_neg_b = np.array([0.0, -1.0, 0.0], dtype=np.float64)
     centers_a: List[float] = []
@@ -1283,12 +1588,25 @@ def _estimate_ridge_from_mesh(
     crest_b_max: Optional[float] = None
     for idx_s, frac in enumerate((0.05, 0.25, 0.45, 0.65, 0.85)):
         a_val = a_crest + frac * height
-        h_l = _ray_mesh_min_hit_mm(np.array([0.0, b_far_neg, a_val]), dir_pos_b, tri_a, tri_e1, tri_e2)
-        h_r = _ray_mesh_min_hit_mm(np.array([0.0, b_far_pos, a_val]), dir_neg_b, tri_a, tri_e1, tri_e2)
-        if h_l is None or h_r is None:
-            continue
-        b_lo = b_far_neg + h_l
-        b_hi = b_far_pos - h_r
+        b_lo: Optional[float] = None
+        b_hi: Optional[float] = None
+        hits_all = _ray_mesh_all_hits_mm(np.array([0.0, b_far_neg, a_val]), dir_pos_b, r_tri_a, r_tri_e1, r_tri_e2)
+        if hits_all.size >= 2:
+            ys = b_far_neg + hits_all
+            pairs = [(float(ys[2 * k]), float(ys[2 * k + 1])) for k in range(ys.size // 2) if ys[2 * k + 1] > ys[2 * k] + 1.0e-3]
+            if pairs:
+                # Uu tien khoang chua b=0; neu khong thi chon khoang co tam gan b=0 nhat.
+                containing = [p for p in pairs if p[0] <= 0.0 <= p[1]]
+                chosen = containing[0] if containing else min(pairs, key=lambda p: abs(0.5 * (p[0] + p[1])))
+                b_lo, b_hi = chosen
+        if b_lo is None or b_hi is None:
+            # Du phong cho luoi mo: ban tia tu tam (0,0,a_val) ra hai huong.
+            h_neg = _ray_mesh_min_hit_mm(np.array([0.0, 0.0, a_val]), dir_neg_b, r_tri_a, r_tri_e1, r_tri_e2)
+            h_pos = _ray_mesh_min_hit_mm(np.array([0.0, 0.0, a_val]), dir_pos_b, r_tri_a, r_tri_e1, r_tri_e2)
+            if h_neg is None or h_pos is None:
+                continue
+            b_lo = -h_neg
+            b_hi = h_pos
         if b_hi <= b_lo + 1.0e-3:
             continue
         if idx_s == 0 or crest_b_min is None or crest_b_max is None:
@@ -1321,6 +1639,7 @@ def _estimate_ridge_from_mesh(
         tri_a=tri_a,
         tri_e1=tri_e1,
         tri_e2=tri_e2,
+        tri_n=tri_n,
         a_crest_mm=a_crest,
         a_base_mm=a_base,
         b_crest_min_mm=crest_b_min,
@@ -1351,30 +1670,23 @@ def _measure_bone_walls_mm(
     length_mm: float,
     r0: float,
     r1: float,
-) -> Tuple[Optional[float], Optional[float], bool]:
-    """Do chinh xac be day thanh xuong ngoai (+b) va trong (-b) doc toan bo chieu dai implant.
+    min_wall_req_mm: float = 0.0,
+) -> Tuple[Optional[float], Optional[float], Optional[float], bool]:
+    """Do chinh xac be day thanh xuong ngoai (+b), trong (-b) va chu vi 360 do doc toan bo chieu dai.
 
-    Tra ``(buccal_wall_mm, lingual_wall_mm, inside_vertical_bounds)``.
+    Tra ``(buccal_wall_mm, lingual_wall_mm, min_radial_wall_mm, inside_vertical_bounds)``.
     Tra ``None`` khi khong du bang chung hinh hoc de do (fail closed).
     """
-    b_ref = np.array([0.0, 1.0, 0.0], dtype=np.float64)
-    b_perp = b_ref - float(np.dot(b_ref, u)) * u
-    b_norm = float(np.linalg.norm(b_perp))
-    if b_norm <= _PARALLEL_TOL:
-        return None, None, False
-    b_perp = b_perp / b_norm
-    m_perp = np.cross(u, b_perp)
-    m_norm = float(np.linalg.norm(m_perp))
-    if m_norm <= _PARALLEL_TOL:
-        return None, None, False
-    m_perp = m_perp / m_norm
+    m_perp, b_perp = _local_transverse_basis(u)
 
     apex = p0 + length_mm * u
+    # Tinh chinh xac gioi han dung cua hai vanh tron platform va chop khi implant nghieng.
+    sin_theta = math.sqrt(max(0.0, 1.0 - min(1.0, float(u[2]) * float(u[2]))))
+    z_min_solid = min(float(p0[2]) - r0 * sin_theta, float(apex[2]) - r1 * sin_theta)
+    z_max_solid = max(float(p0[2]) + r0 * sin_theta, float(apex[2]) + r1 * sin_theta)
     inside_vert = (
-        p0[2] >= ctx.a_crest_mm - 1.0e-6
-        and apex[2] >= ctx.a_crest_mm - 1.0e-6
-        and p0[2] <= ctx.a_base_mm + 1.0e-6
-        and apex[2] <= ctx.a_base_mm + 1.0e-6
+        z_min_solid >= ctx.a_crest_mm - 1.0e-6
+        and z_max_solid <= ctx.a_base_mm + 1.0e-6
     )
 
     if ctx.source == "mesh":
@@ -1383,10 +1695,15 @@ def _measure_bone_walls_mm(
             and ctx.tri_a is not None
             and ctx.tri_e1 is not None
             and ctx.tri_e2 is not None
+            and ctx.tri_n is not None
         )
         fracs = (0.002, 0.05, 0.15, 0.25, 0.35, 0.5, 0.65, 0.75, 0.85, 0.95, 0.998)
+        # 16 tia phan bo deu 360 do trong mat phang vuong goc truc implant (bat ca MD va goc cheo lom).
+        angles = np.linspace(0.0, 2.0 * math.pi, 16, endpoint=False)
+        radial_dirs = np.cos(angles)[:, None] * b_perp[None, :] + np.sin(angles)[:, None] * m_perp[None, :]
         min_buccal = math.inf
         min_lingual = math.inf
+        min_radial = math.inf
         is_closed = len(ctx.closed_components) > 0
         for f_t in fracs:
             c_k = p0 + (f_t * length_mm) * u
@@ -1395,42 +1712,89 @@ def _measure_bone_walls_mm(
                 # Tam implant da ra ngoai khoi xuong kin.
                 d_out = float(np.min(_frustum_sd_local(ctx.verts_local - p0[None, :], u, length_mm, r0, r1)))
                 pen = -max(r_k + 0.01, abs(d_out))
-                return pen, pen, False
-            d_b = _ray_mesh_min_hit_mm(c_k, b_perp, ctx.tri_a, ctx.tri_e1, ctx.tri_e2)
-            d_l = _ray_mesh_min_hit_mm(c_k, -b_perp, ctx.tri_a, ctx.tri_e1, ctx.tri_e2)
-            if d_b is None or d_l is None:
-                return None, None, inside_vert
-            min_buccal = min(min_buccal, d_b - r_k)
-            min_lingual = min(min_lingual, d_l - r_k)
-        return float(min_buccal), float(min_lingual), inside_vert
+                return pen, pen, pen, False
+            hits = _ray_mesh_radial_min_hits_mm(c_k, radial_dirs, ctx.tri_a, ctx.tri_e1, ctx.tri_e2, ctx.tri_n)
+            if hits is None:
+                return None, None, None, inside_vert
+            walls = hits - r_k
+            min_buccal = min(min_buccal, float(walls[0]))
+            min_lingual = min(min_lingual, float(walls[8]))
+            w_min = float(np.min(walls))
+            if w_min < min_radial:
+                min_radial = w_min
+        return float(min_buccal), float(min_lingual), float(min_radial), inside_vert
 
-    # Point-cloud mode: chieu mot lan duy nhat vao he truc implant de do nhanh va chinh xac 11 lat cat.
+    # Point-cloud mode: kiem tra thanh ngoai-trong theo dai gan-xa doi xung (bat cho eo hep cuc bo)
+    # va bien gan-xa tong the quanh implant.
     pts = ctx.points_local
     assert pts is not None
     r_max = max(r0, r1)
     slice_half = min(2.5, max(0.75, 0.85 * ctx.median_spacing_mm))
-    md_half = min(4.0, max(r_max + 0.5, 0.85 * ctx.median_spacing_mm))
+    # Giu md_half vuot xa (r_max + min_wall_req_mm) hon it nhat 2 buoc luoi de khong cat nham
+    # bien gan-xa do nhieu so hoc SE(3) tren dam diem deu.
+    md_half = max(
+        r_max + min_wall_req_mm + 2.0 * ctx.median_spacing_mm + 1.0,
+        4.0 * ctx.median_spacing_mm,
+    )
+    bin_w = max(0.5, 1.05 * ctx.median_spacing_mm)
     rel0 = pts - p0[None, :]
     m_all = rel0 @ m_perp
     in_md = np.abs(m_all) <= md_half
     if int(np.count_nonzero(in_md)) < 2:
-        return None, None, False
+        return None, None, None, False
     rel_md = rel0[in_md]
     t_ax = rel_md @ u
+    m_sub = m_all[in_md]
     b_all = rel_md @ b_perp
     min_buccal = math.inf
     min_lingual = math.inf
+    min_radial = math.inf
     for i in range(11):
         f_t = i / 10.0
         t_k = f_t * length_mm
         r_k = r0 + (r1 - r0) * f_t
         sl_mask = np.abs(t_ax - t_k) <= slice_half
         if int(np.count_nonzero(sl_mask)) < 2:
-            return None, None, False
-        b_vals = b_all[sl_mask]
-        min_buccal = min(min_buccal, float(np.max(b_vals)) - r_k)
-        min_lingual = min(min_lingual, float(-np.min(b_vals)) - r_k)
-    return float(min_buccal), float(min_lingual), inside_vert
+            return None, None, None, False
+        m_sl = m_sub[sl_mask]
+        b_sl = b_all[sl_mask]
+        # Bien gan-xa (mesiodistal).
+        md_pos = float(np.max(m_sl)) - r_k
+        md_neg = float(-np.min(m_sl)) - r_k
+        min_radial = min(min_radial, md_pos, md_neg)
+        # Dai trung tam de bao cao thanh ngoai (+b) va trong (-b).
+        center_mask = np.abs(m_sl) <= max(0.55 * bin_w, 0.5)
+        if int(np.count_nonzero(center_mask)) >= 2:
+            b_ctr = b_sl[center_mask]
+            cb_w = float(np.max(b_ctr)) - r_k
+            cl_w = float(-np.min(b_ctr)) - r_k
+            min_buccal = min(min_buccal, cb_w)
+            min_lingual = min(min_lingual, cl_w)
+            min_radial = min(min_radial, cb_w, cl_w)
+        else:
+            cb_w = float(np.max(b_sl)) - r_k
+            cl_w = float(-np.min(b_sl)) - r_k
+            min_buccal = min(min_buccal, cb_w)
+            min_lingual = min(min_lingual, cl_w)
+            min_radial = min(min_radial, cb_w, cl_w)
+        # Kiem tra cac dai gan-xa ben canh chong lap len than implant (bat eo xuong cuc bo).
+        k_max = int(math.ceil(r_k / bin_w))
+        for k_bin in range(1, k_max + 1):
+            m_lo = (k_bin - 0.5) * bin_w
+            m_hi = (k_bin + 0.5) * bin_w
+            if m_lo >= r_k:
+                break
+            chord_half = math.sqrt(max(0.0, r_k * r_k - m_lo * m_lo))
+            for sgn in (1.0, -1.0):
+                b_mask = (sgn * m_sl > m_lo) & (sgn * m_sl <= m_hi)
+                if int(np.count_nonzero(b_mask)) >= 2:
+                    b_bin = b_sl[b_mask]
+                    min_radial = min(
+                        min_radial,
+                        float(np.max(b_bin)) - chord_half,
+                        float(-np.min(b_bin)) - chord_half,
+                    )
+    return float(min_buccal), float(min_lingual), float(min_radial), inside_vert
 
 
 # ---------------------------------------------------------------------------
@@ -1441,6 +1805,7 @@ def _measure_bone_walls_mm(
 class _HazardContext:
     canal_poly: Optional[np.ndarray]
     sinus_pts: Optional[np.ndarray]
+    sinus_median_spacing_mm: Optional[float]
     sinus_mesh: Optional[Tuple[np.ndarray, np.ndarray, Tuple[np.ndarray, ...]]]
     roots_pts: Optional[np.ndarray]
     root_meshes: Tuple[Tuple[np.ndarray, np.ndarray, Tuple[np.ndarray, ...]], ...]
@@ -1492,6 +1857,8 @@ def _evaluate_pose(
     bone: _BoneContext,
     hazards: _HazardContext,
     config: AIProposerConfig,
+    *,
+    exact_closed_bone_check: bool = False,
 ) -> _PoseEval:
     dm, db, da, alpha_deg, beta_deg = q
     p0 = anchor_local + np.array([dm, db, da], dtype=np.float64)
@@ -1500,11 +1867,13 @@ def _evaluate_pose(
     r1 = 0.5 * (size.apex_diameter_mm if size.apex_diameter_mm is not None else size.diameter_mm)
     length_mm = size.length_mm
 
-    # 1. Exact bone wall measurements.
-    buccal_w, lingual_w, inside_vert = _measure_bone_walls_mm(bone, p0, u, length_mm, r0, r1)
+    # 1. Exact bone wall measurements (including tilted rims & 360-degree radial / MD walls).
+    buccal_w, lingual_w, radial_w, inside_vert = _measure_bone_walls_mm(
+        bone, p0, u, length_mm, r0, r1, min_wall_req_mm=config.min_bone_wall_mm
+    )
     min_wall: Optional[float] = None
-    if buccal_w is not None and lingual_w is not None:
-        min_wall = min(buccal_w, lingual_w)
+    if buccal_w is not None and lingual_w is not None and radial_w is not None:
+        min_wall = min(buccal_w, lingual_w, radial_w)
 
     # 2. Exact hazard clearances.
     canal_clr: Optional[float] = None
@@ -1516,7 +1885,17 @@ def _evaluate_pose(
     sinus_clr: Optional[float] = None
     sinus_vals: List[float] = []
     if hazards.sinus_pts is not None:
-        sinus_vals.append(_frustum_to_sinus_points_clearance_mm(p0, u, length_mm, r0, r1, hazards.sinus_pts))
+        sinus_vals.append(
+            _frustum_to_sinus_points_clearance_mm(
+                p0,
+                u,
+                length_mm,
+                r0,
+                r1,
+                hazards.sinus_pts,
+                median_spacing_mm=hazards.sinus_median_spacing_mm,
+            )
+        )
     if hazards.sinus_mesh is not None:
         sv, sf, sc = hazards.sinus_mesh
         sinus_vals.append(
@@ -1547,8 +1926,11 @@ def _evaluate_pose(
 
     if not inside_vert:
         reasons.append("Chiều dài hoặc vị trí implant vượt ngoài biên xương theo trục đứng")
-        apex_over = max(0.0, float(p0[2] + length_mm * u[2] - bone.a_base_mm))
-        crest_over = max(0.0, float(bone.a_crest_mm - p0[2]))
+        sin_theta = math.sqrt(max(0.0, 1.0 - min(1.0, float(u[2]) * float(u[2]))))
+        z_min_solid = min(float(p0[2]) - r0 * sin_theta, float(p0[2] + length_mm * u[2]) - r1 * sin_theta)
+        z_max_solid = max(float(p0[2]) + r0 * sin_theta, float(p0[2] + length_mm * u[2]) + r1 * sin_theta)
+        apex_over = max(0.0, z_max_solid - bone.a_base_mm)
+        crest_over = max(0.0, bone.a_crest_mm - z_min_solid)
         violation += 5.0 + apex_over + crest_over
 
     if buccal_w is None or lingual_w is None or min_wall is None:
@@ -1565,6 +1947,39 @@ def _evaluate_pose(
                 f"Thành xương trong mỏng ({lingual_w:.2f} mm < {config.min_bone_wall_mm:.2f} mm)"
             )
             violation += 3.0 * (config.min_bone_wall_mm - lingual_w)
+        if min_wall < config.min_bone_wall_mm and buccal_w >= config.min_bone_wall_mm and lingual_w >= config.min_bone_wall_mm:
+            reasons.append(
+                f"Thành xương chu vi và gần-xa mỏng ({min_wall:.2f} mm < {config.min_bone_wall_mm:.2f} mm)"
+            )
+            violation += 3.0 * (config.min_bone_wall_mm - min_wall)
+
+    # Kiem tra chong lan chinh xac voi tam giac bien cua luoi xuong kin o buoc re-audit
+    # (truyen closed_components=() vi tam implant da duoc xac nhan nam trong khoi xuong;
+    # chi bat truong hop than implant cham/xuyen qua mat bien vo xuong giua cac tia).
+    if (
+        exact_closed_bone_check
+        and len(reasons) == 0
+        and bone.source == "mesh"
+        and len(bone.closed_components) > 0
+        and bone.verts_local is not None
+        and bone.faces is not None
+    ):
+        eps = min(0.05, 0.01 * length_mm)
+        if length_mm > 2.0 * eps:
+            p0_in = p0 + eps * u
+            dr_f = (r1 - r0) * (eps / length_mm)
+            solid_in = ImplantSolid(
+                "candidate_inset",
+                (float(p0_in[0]), float(p0_in[1]), float(p0_in[2])),
+                (float(u[0]), float(u[1]), float(u[2])),
+                length_mm - 2.0 * eps,
+                2.0 * (r0 + dr_f),
+                2.0 * (r1 - dr_f),
+            )
+            res_bone = _solid_mesh_distance_mm(solid_in, bone.verts_local, bone.faces, ())
+            if res_bone.overlap:
+                reasons.append("Thân implant xuyên thủng bề mặt lưới xương kín")
+                violation += 8.0
 
     if canal_clr is not None and canal_clr < config.min_canal_mm:
         reasons.append(
@@ -1672,11 +2087,12 @@ def _evaluate_pose(
     )
 
 
-def _rank_key_eval(ev: _PoseEval) -> Tuple[int, float, float, float, float, Tuple[float, ...]]:
+def _rank_key_eval(ev: _PoseEval) -> Tuple[int, float, float, float, float, float, Tuple[float, ...]]:
     q_key = tuple(round(x, 6) for x in ev.q)
+    apex_d = ev.size.apex_diameter_mm if ev.size.apex_diameter_mm is not None else ev.size.diameter_mm
     if ev.is_safe:
-        return (0, -round(ev.composite_score, 9), ev.size.diameter_mm, ev.size.length_mm, round(ev.prosthetic_angle_deg, 6), q_key)
-    return (1, round(ev.violation_penalty, 9), -round(ev.composite_score, 9), ev.size.diameter_mm, ev.size.length_mm, q_key)
+        return (0, -round(ev.composite_score, 9), ev.size.diameter_mm, ev.size.length_mm, apex_d, round(ev.prosthetic_angle_deg, 6), q_key)
+    return (1, round(ev.violation_penalty, 9), -round(ev.composite_score, 9), ev.size.diameter_mm, ev.size.length_mm, apex_d, q_key)
 
 
 def _is_strictly_better(cand: _PoseEval, current: _PoseEval) -> bool:
@@ -2000,7 +2416,13 @@ def _select_top_k_diverse(safe_evals: List[_PoseEval], top_k: int) -> List[_Pose
     seen_sizes = set()
     # Uu tien moi kich thuoc implant mot phuong an tot nhat truoc.
     for ev in ordered:
-        skey = (ev.size.diameter_mm, ev.size.length_mm, ev.size.catalog_ref or "", ev.size.implant_kind)
+        skey = (
+            ev.size.diameter_mm,
+            ev.size.length_mm,
+            ev.size.apex_diameter_mm if ev.size.apex_diameter_mm is not None else ev.size.diameter_mm,
+            ev.size.catalog_ref or "",
+            ev.size.implant_kind,
+        )
         if skey in seen_sizes:
             continue
         chosen.append(ev)
@@ -2143,8 +2565,10 @@ def propose_implant_placements(
             root_meshes_loc.append((frame.to_local(rv), rf, rc))
 
     sinus_pts_loc: Optional[np.ndarray] = None
+    sinus_median_spacing_mm: Optional[float] = None
     if sinus_points_lps is not None:
         sinus_pts_loc = frame.to_local(_as_points_nx3(sinus_points_lps, "sinus_points_lps", min_points=1))
+        sinus_median_spacing_mm = _median_nn_spacing_mm(sinus_pts_loc)
 
     sinus_mesh_loc: Optional[Tuple[np.ndarray, np.ndarray, Tuple[np.ndarray, ...]]] = None
     if sinus_mesh is not None:
@@ -2154,6 +2578,7 @@ def propose_implant_placements(
     hazards = _HazardContext(
         canal_poly=canal_poly_loc,
         sinus_pts=sinus_pts_loc,
+        sinus_median_spacing_mm=sinus_median_spacing_mm,
         sinus_mesh=sinus_mesh_loc,
         roots_pts=roots_pts_loc,
         root_meshes=tuple(root_meshes_loc),
@@ -2268,10 +2693,12 @@ def propose_implant_placements(
             else:
                 blocked_evals.append(ev)
 
-    # Stage 2: Re-audit doc lap de dam bao tuyet doi khong ung vien nao lot cong cung.
+    # Stage 2: Re-audit doc lap (kem kiem tra chong lan chinh xac voi luoi xuong kin).
     verified_safe: List[_PoseEval] = []
     for ev in safe_evals:
-        re_ev = _evaluate_pose(ev.size, ev.q, anchor_local, bone_ctx, hazards, cfg)
+        re_ev = _evaluate_pose(
+            ev.size, ev.q, anchor_local, bone_ctx, hazards, cfg, exact_closed_bone_check=True
+        )
         if re_ev.is_safe:
             verified_safe.append(re_ev)
         else:
