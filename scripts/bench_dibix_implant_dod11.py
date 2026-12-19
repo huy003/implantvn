@@ -39,6 +39,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from ivn import _bvh_native  # noqa: E402
 from ivn import atomic_io  # noqa: E402
+from ivn import bone_quality  # noqa: E402
 from ivn import frames  # noqa: E402
 from ivn import guide_pipeline as gp  # noqa: E402
 from ivn import ios_close  # noqa: E402
@@ -112,6 +113,7 @@ _ALLOWED_ERROR_CODES = frozenset(
         "GUIDE_PIPELINE_BLOCKED",
         "REAL_BUNDLE_UNAVAILABLE",
         "REAL_BUNDLE_LOAD_ERROR",
+        "REGISTRATION_UNVERIFIED",
         "SELFINT_QC_ERROR",
         "TOPOLOGY_QC_ERROR",
         "SYNTHETIC_FIXTURE_ERROR",
@@ -314,16 +316,54 @@ def atomic_write_text(dst_path: Path, content: str) -> Path:
                 pass
 
 
+def _snapshot_existing_file(dst: Path) -> Optional[Path]:
+    """Snapshot an existing regular file into a sibling fsynced backup for pair rollback."""
+    try:
+        st = os.lstat(dst)
+    except FileNotFoundError:
+        return None
+    if _is_symlink_or_reparse(st):
+        raise ValueError(f"Refusing symlink or reparse-point output file: {dst.name}")
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"Output target exists and is not a regular file: {dst.name}")
+    backup_path: Optional[Path] = None
+    try:
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        with os.fdopen(os.open(str(dst), flags), "rb") as src_h:
+            data = src_h.read()
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            prefix=f".{dst.stem}-bak-",
+            suffix=".tmp",
+            dir=str(dst.parent),
+            delete=False,
+        ) as bak_h:
+            backup_path = Path(bak_h.name)
+            bak_h.write(data)
+            bak_h.flush()
+            os.fsync(bak_h.fileno())
+        return backup_path
+    except BaseException:
+        if backup_path is not None:
+            try:
+                backup_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
+
+
 def _write_outputs_atomically(target_dir: Path, pairs: Sequence[Tuple[Path, str]]) -> List[Path]:
-    """Write all temp files and fsync before replacing targets so partial write failures preserve prior outputs."""
+    """Write all temp files and fsync before replacing targets, rolling back on partial failure."""
     lex_dir = _uncollapsed_lex_path(target_dir, expand_user=False)
     _reject_symlink_dir_chain(lex_dir, allow_missing=False)
     staged: List[Tuple[Path, Path]] = []
+    backups: Dict[Path, Optional[Path]] = {}
     try:
         for dst, content in pairs:
             lex_dst = _uncollapsed_lex_path(dst, expand_user=False)
             _reject_symlink_dir_chain(lex_dst.parent, allow_missing=False)
             _reject_symlink_file(lex_dst)
+            backups[lex_dst] = _snapshot_existing_file(lex_dst)
             tmp_path = _write_temp_utf8(lex_dst.parent, lex_dst.stem, content)
             staged.append((tmp_path, lex_dst))
         _reject_symlink_dir_chain(lex_dir, allow_missing=False)
@@ -339,6 +379,18 @@ def _write_outputs_atomically(target_dir: Path, pairs: Sequence[Tuple[Path, str]
                 written.append(lex_dst)
             except BaseException:
                 staged = [(tmp_path, lex_dst), *remaining]
+                for prev_dst in reversed(written):
+                    bak_path = backups.get(prev_dst)
+                    try:
+                        _reject_symlink_dir_chain(prev_dst.parent, allow_missing=False)
+                        _reject_symlink_file(prev_dst)
+                        if bak_path is not None:
+                            atomic_io.atomic_replace_with_retry(bak_path, prev_dst)
+                            backups[prev_dst] = None
+                        else:
+                            prev_dst.unlink(missing_ok=True)
+                    except (OSError, ValueError):
+                        continue
                 raise
         staged = []
         return written
@@ -348,6 +400,12 @@ def _write_outputs_atomically(target_dir: Path, pairs: Sequence[Tuple[Path, str]
                 tmp_path.unlink(missing_ok=True)
             except OSError:
                 pass
+        for bak_path in backups.values():
+            if bak_path is not None:
+                try:
+                    bak_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
 
 def _detect_ram_gb() -> Optional[float]:
@@ -695,7 +753,8 @@ def _collect_guide_metrology(
 
     checks = result.guide.body.checks if isinstance(result.guide.body.checks, dict) else {}
     ins_meta = md.get("insertion") if isinstance(md.get("insertion"), dict) else {}
-    sleeves = md.get("sleeves") if isinstance(md.get("sleeves"), (list, tuple)) else ()
+    raw_sleeves = md.get("sleeves")
+    sleeve_count: Optional[int] = len(raw_sleeves) if isinstance(raw_sleeves, (list, tuple)) else None
 
     volume_val = _opt_float(topo.signed_volume, decimals=4)
     min_wall_val = _opt_float(md.get("min_thickness_mm"), decimals=6)
@@ -734,7 +793,7 @@ def _collect_guide_metrology(
             "watertight_manifold_ok": bool(topo.is_closed_manifold),
             "n_components": int(topo.n_components),
             "volume_mm3": volume_val,
-            "sleeve_count": int(len(sleeves)),
+            "sleeve_count": sleeve_count,
         },
         "bsr_comparison": _empty_bsr_comparison(),
     }
@@ -923,14 +982,34 @@ def _run_real_case(
             )
 
         bundle = real_sample.get_real_bundle(case_key)
-        jaw = "lower" if bundle.pathway == "mandible" else "upper"
+        pathway = getattr(bundle, "pathway", None)
+        if type(pathway) is not str or pathway not in ("mandible", "maxilla"):
+            raise ValueError("Invalid bundle pathway")
+        jaw = "lower" if pathway == "mandible" else "upper"
         idx = reg_step.auto_mesh_index(bundle)
+        if isinstance(idx, (bool, np.bool_)) or not isinstance(idx, (int, np.integer)) or int(idx) < 0:
+            raise ValueError("IOS mesh index could not be uniquely resolved")
+        mesh_idx = int(idx)
         preset = reg_step.load_registration_preset()
-        prop = reg_step.propose_auto_registration(bundle, idx, preset)
-        pose = prop.transform_ios_to_cbct if prop.transform_ios_to_cbct is not None else prop.best_candidate
+        prop = reg_step.propose_auto_registration(bundle, mesh_idx, preset)
+        prop_status = getattr(prop, "status", None)
+        pose = getattr(prop, "transform_ios_to_cbct", None)
+        if pose is None or prop_status == "UNKNOWN":
+            # Never apply diagnostic-only AutoRegProposal.best_candidate when registration abstained.
+            return _make_blocked_case_record(
+                case_key=case_key,
+                jaw=jaw,
+                evidence_tier=evidence_tier,
+                spacing_mm=spacing_mm,
+                bvh_backend=bvh_backend,
+                selfint_backend=selfint_backend_expected,
+                error_code="REGISTRATION_UNVERIFIED",
+                bundle_load_s=time.perf_counter() - t_load0,
+                total_pipeline_s=time.perf_counter() - total_started,
+            )
+        frames.assert_rigid(pose)
         pose_arr = np.asarray(pose, dtype=np.float64)
-        frames.assert_rigid(pose_arr)
-        mesh = bundle.meshes[idx]
+        mesh = bundle.meshes[mesh_idx]
         verts = np.asarray(mesh.vertices_lps, dtype=np.float64) @ pose_arr[:3, :3].T + pose_arr[:3, 3]
         faces = np.asarray(mesh.faces, dtype=np.int64)
         teeth, _, _ = reg_step.teeth_target_from_bundle(bundle, preset)
@@ -939,7 +1018,18 @@ def _run_real_case(
         site = gp.find_arch_site(teeth, prm, up)
         bone_key = "mandible" if jaw == "lower" else "maxilla_skull"
         bone = bundle.masks[bone_key]
+        bone_aff = getattr(bone, "affine", getattr(bone, "affine_ijk_to_lps", None))
+        if bone_aff is not None:
+            from ivn.geom.grid import assert_affine_matches
+
+            assert_affine_matches(
+                np.asarray(bone_aff, dtype=np.float64),
+                np.asarray(bundle.volume_affine_lps, dtype=np.float64),
+                bone_key,
+            )
         bone_arr = np.asarray(getattr(bone, "data", bone)).astype(bool)
+        if bone_arr.ndim != 3 or bone_arr.size == 0:
+            raise ValueError("Invalid bone mask shape")
         crest = gp.bone_crest_height(bone_arr, bundle.volume_affine_lps, site, prm.bone_window_mm)
         platform_lps = site.center_lps + crest * site.up_lps
         axis_lps = -site.up_lps
@@ -1050,7 +1140,7 @@ def render_markdown(payload: Dict[str, Any]) -> str:
     summary = payload["summary"]
 
     lines: List[str] = [
-        "# DIBIX Implant DoD #11 Baseline Scorecard",
+        "# DIBIX Implant Definition of Done 11 Baseline Scorecard",
         "",
         f"> **{STATUS_NOTE}**",
         ">",
@@ -1168,6 +1258,7 @@ def _assert_honest_scorecard(payload: Dict[str, Any]) -> None:
         or payload.get("requires_doctor_confirmation") is not True
         or payload.get("approval_implied") is not False
         or payload.get("review_status") != "draft"
+        or payload.get("status_note") != STATUS_NOTE
     ):
         raise ValueError("Scorecard governance flags must remain draft/non-clinical")
     backend = payload.get("backend")
@@ -1176,12 +1267,19 @@ def _assert_honest_scorecard(payload: Dict[str, Any]) -> None:
     cases = payload.get("cases")
     if not isinstance(cases, list):
         raise ValueError("Scorecard cases must be a list")
+    expected_bsr_keys = frozenset(("status", *BSR_COMPARISON_FIELDS))
     for rec in cases:
         bsr = rec.get("bsr_comparison") if isinstance(rec, dict) else None
-        if not isinstance(bsr, dict) or bsr.get("status") != BSR_PENDING:
+        if (
+            not isinstance(bsr, dict)
+            or frozenset(bsr.keys()) != expected_bsr_keys
+            or type(bsr.get("status")) is not str
+            or bsr.get("status") != BSR_PENDING
+        ):
             raise ValueError("Blue Sky Plan comparison status must remain PENDING_LIVE_BSR_RUN")
         for field in BSR_COMPARISON_FIELDS:
-            if bsr.get(field) != BSR_PENDING:
+            val = bsr.get(field)
+            if type(val) is not str or val != BSR_PENDING:
                 raise ValueError("Blue Sky Plan comparison cells must remain PENDING_LIVE_BSR_RUN")
 
 
@@ -1192,6 +1290,10 @@ def _assert_zero_phi_outputs(payload: Dict[str, Any], markdown: str) -> None:
         raise phi_f06_guard.PhiF06GuardError("markdown: EXPLICIT_PATH_DETECTED")
     if phi_f06_guard.has_explicit_phi_text(markdown):
         raise phi_f06_guard.PhiF06GuardError("markdown: PHI_MARKER_DETECTED")
+    try:
+        bone_quality.reject_quantitative_density(markdown)
+    except bone_quality.BoneQualityError:
+        raise phi_f06_guard.PhiF06GuardError("markdown: F06_DENSITY_CLAIM_DETECTED") from None
 
     texts_lower = [s.lower() for s in _iter_payload_strings(payload)]
     texts_lower.append(markdown.lower())

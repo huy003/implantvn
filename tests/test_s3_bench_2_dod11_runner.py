@@ -322,6 +322,8 @@ def test_atomic_write_text_uses_retry_and_cleans_tmp_on_error(
     assert not out_md.exists()
     assert [p for p in tmp_path.iterdir() if p.suffix == ".tmp"] == []
 
+    out_json.write_text('{"prev": true}\n', encoding="utf-8")
+    out_md.write_text("# prev\n", encoding="utf-8")
     monkeypatch.setattr(runner, "_write_temp_utf8", orig_write_tmp)
     replace_count = []
 
@@ -334,7 +336,21 @@ def test_atomic_write_text_uses_retry_and_cleans_tmp_on_error(
     monkeypatch.setattr(runner.atomic_io, "atomic_replace_with_retry", fail_second_replace)
     with pytest.raises(OSError, match="simulated replace error"):
         runner._write_outputs_atomically(tmp_path, [(out_json, '{"v2": true}\n'), (out_md, "# v2\n")])
+    assert out_json.read_text(encoding="utf-8") == '{"prev": true}\n'
+    assert out_md.read_text(encoding="utf-8") == "# prev\n"
     assert [p for p in tmp_path.iterdir() if p.suffix == ".tmp"] == []
+
+    # Rollback also removes a newly created first file when replacing the second fails.
+    fresh_dir = tmp_path / "fresh_pair"
+    fresh_dir.mkdir()
+    fresh_json = fresh_dir / runner.JSON_FILENAME
+    fresh_md = fresh_dir / runner.MD_FILENAME
+    replace_count.clear()
+    with pytest.raises(OSError, match="simulated replace error"):
+        runner._write_outputs_atomically(fresh_dir, [(fresh_json, '{"v2": true}\n'), (fresh_md, "# v2\n")])
+    assert not fresh_json.exists()
+    assert not fresh_md.exists()
+    assert [p for p in fresh_dir.iterdir() if p.suffix == ".tmp"] == []
 
 
 def test_cli_validation_and_native_cpp_resolution(
@@ -455,6 +471,26 @@ def test_cpp_bvh_probe_calls_native_kernel_when_active(tmp_path: Path, monkeypat
     assert rec["status"] == "MEASURED"
     assert rec["timings_s"]["bvh_probe_s"] is None
 
+    # Missing sleeves metadata must report None (UNKNOWN), never fabricated 0.
+    fake_result_no_sleeves = SimpleNamespace(
+        guide=SimpleNamespace(body=SimpleNamespace(checks={"sdf_backend": "numpy", "iso_method": "marching_tets"})),
+        stl_path=fake_stl,
+        metadata={"min_thickness_mm": 2.0, "insertion": {"backend": "numpy"}, "timings_s": {}},
+    )
+    rec_no_sleeves = runner._collect_guide_metrology(
+        result=fake_result_no_sleeves,
+        case_key="synthetic_box_arch",
+        jaw="upper",
+        evidence_tier="SYNTHETIC_UNIT",
+        spacing_mm=0.38,
+        bvh_backend="python_kdtree",
+        selfint_backend_expected="numpy",
+        bundle_load_s=0.01,
+        pipeline_call_s=0.02,
+        total_started=0.0,
+    )
+    assert rec_no_sleeves["metrology"]["sleeve_count"] is None
+
 
 def test_zero_phi_guard_and_pending_bsr_markdown(monkeypatch: pytest.MonkeyPatch) -> None:
     payload = _sample_measured_payload()
@@ -511,6 +547,14 @@ def test_zero_phi_guard_and_pending_bsr_markdown(monkeypatch: pytest.MonkeyPatch
     tampered_bsr["cases"][0]["bsr_comparison"]["total_pipeline_s"] = 12.3
     with pytest.raises(ValueError, match="PENDING_LIVE_BSR_RUN"):
         runner._assert_honest_scorecard(tampered_bsr)
+    tampered_bsr_extra = _sample_measured_payload()
+    tampered_bsr_extra["cases"][0]["bsr_comparison"]["hausdorff_mm"] = 0.12
+    with pytest.raises(ValueError, match="PENDING_LIVE_BSR_RUN"):
+        runner._assert_honest_scorecard(tampered_bsr_extra)
+    tampered_note = _sample_measured_payload()
+    tampered_note["status_note"] = "CLINICAL READY"
+    with pytest.raises(ValueError, match="draft/non-clinical"):
+        runner._assert_honest_scorecard(tampered_note)
 
     # Home path leak rejected (including Windows backslash form).
     bad_home = _sample_measured_payload()
@@ -535,6 +579,9 @@ def test_zero_phi_guard_and_pending_bsr_markdown(monkeypatch: pytest.MonkeyPatch
         runner._assert_zero_phi_outputs(payload, md + "\ncontact@clinic.org\n")
     with pytest.raises(runner.phi_f06_guard.PhiF06GuardError):
         runner._assert_zero_phi_outputs(payload, md + "\nPatientName Alice\n")
+    for leaked_f06 in ("850 HU", "Misch D2", "Lekholm-Zarb D1", "Hounsfield 600"):
+        with pytest.raises(runner.phi_f06_guard.PhiF06GuardError, match="F06_DENSITY_CLAIM_DETECTED"):
+            runner._assert_zero_phi_outputs(payload, md + f"\n{leaked_f06}\n")
 
     # Case-insensitive username, COMPUTERNAME, and FQDN short hostname leaks rejected.
     monkeypatch.setenv("USER", "UniqueAuditUser")
@@ -686,7 +733,9 @@ def test_real_case_mocked_pipeline_merges_research_prepare_timing(
     monkeypatch.setattr(
         reg_step,
         "propose_auto_registration",
-        lambda b, idx, p: SimpleNamespace(transform_ios_to_cbct=2.0 * np.eye(4), best_candidate=np.eye(4)),
+        lambda b, idx, p: SimpleNamespace(
+            status="ESTIMATED", transform_ios_to_cbct=2.0 * np.eye(4), best_candidate=np.eye(4)
+        ),
     )
     rc_nr, payload_nr, _, _ = runner.run_benchmark(
         synthetic=False,
@@ -698,6 +747,72 @@ def test_real_case_mocked_pipeline_merges_research_prepare_timing(
     assert rc_nr == 1
     assert payload_nr["cases"][0]["status"] == "BLOCKED_FAIL_CLOSED"
     assert payload_nr["cases"][0]["error_reason"] == "REAL_BUNDLE_LOAD_ERROR"
+
+    # Bool registration matrix must fail closed via frames.assert_rigid before float64 coercion.
+    bool_eye = np.eye(4, dtype=bool)
+    monkeypatch.setattr(
+        reg_step,
+        "propose_auto_registration",
+        lambda b, idx, p: SimpleNamespace(
+            status="ESTIMATED", transform_ios_to_cbct=bool_eye, best_candidate=np.eye(4)
+        ),
+    )
+    rc_bool, payload_bool, _, _ = runner.run_benchmark(
+        synthetic=False,
+        cases=["real_lower"],
+        spacing_mm=0.23,
+        native_cpp="off",
+        out_dir=tmp_path / "out_bool_pose",
+    )
+    assert rc_bool == 1
+    assert payload_bool["cases"][0]["status"] == "BLOCKED_FAIL_CLOSED"
+    assert payload_bool["cases"][0]["error_reason"] == "REAL_BUNDLE_LOAD_ERROR"
+
+    # UNKNOWN registration with diagnostic-only best_candidate must NEVER be applied.
+    monkeypatch.setattr(
+        reg_step,
+        "propose_auto_registration",
+        lambda b, idx, p: SimpleNamespace(
+            status="UNKNOWN", transform_ios_to_cbct=None, best_candidate=np.eye(4)
+        ),
+    )
+    rc_unk, payload_unk, _, _ = runner.run_benchmark(
+        synthetic=False,
+        cases=["real_lower"],
+        spacing_mm=0.23,
+        native_cpp="off",
+        out_dir=tmp_path / "out_unknown_reg",
+    )
+    assert rc_unk == 1
+    assert payload_unk["cases"][0]["status"] == "BLOCKED_FAIL_CLOSED"
+    assert payload_unk["cases"][0]["error_reason"] == "REGISTRATION_UNVERIFIED"
+
+    # Mismatched bone mask affine must fail closed via assert_affine_matches.
+    bad_bone = SimpleNamespace(data=np.ones((4, 4, 4), dtype=bool), affine=np.diag([2.0, 2.0, 2.0, 1.0]))
+    bad_affine_bundle = SimpleNamespace(
+        pathway="mandible",
+        meshes=[SimpleNamespace(vertices_lps=v, faces=f)],
+        masks={"mandible": bad_bone},
+        volume_affine_lps=np.eye(4, dtype=np.float64),
+    )
+    monkeypatch.setattr(real_sample, "get_real_bundle", lambda key: bad_affine_bundle)
+    monkeypatch.setattr(
+        reg_step,
+        "propose_auto_registration",
+        lambda b, idx, p: SimpleNamespace(
+            status="ESTIMATED", transform_ios_to_cbct=np.eye(4), best_candidate=np.eye(4)
+        ),
+    )
+    rc_aff, payload_aff, _, _ = runner.run_benchmark(
+        synthetic=False,
+        cases=["real_lower"],
+        spacing_mm=0.23,
+        native_cpp="off",
+        out_dir=tmp_path / "out_bad_affine",
+    )
+    assert rc_aff == 1
+    assert payload_aff["cases"][0]["status"] == "BLOCKED_FAIL_CLOSED"
+    assert payload_aff["cases"][0]["error_reason"] == "REAL_BUNDLE_LOAD_ERROR"
 
 
 def test_cli_synthetic_end_to_end_zero_phi(tmp_path: Path) -> None:
