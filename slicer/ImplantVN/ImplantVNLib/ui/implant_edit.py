@@ -18,7 +18,10 @@ except ImportError:
     qt = None  # type: ignore
     _HAS_QT = False
 
+from ivn.guide_pipeline import GuidePipelineError
 from ivn.review import ReviewGraph as _REVIEW_GRAPH_CLS
+
+from ..logic.workflow_gate import WorkflowGateError
 
 from ..logic.implant_edit import (
     ESTIMATED_POSE_VI,
@@ -78,6 +81,28 @@ def set_mpr_projection_visible(scene: Any, visible: bool) -> None:
         disp.SetSliceIntersectionThickness(2)
 
 
+def tune_mpr_interaction_ring(scene: Any, *, show_slice_ring: bool = False) -> None:
+    """Hide or slim Slicer's oversized 2D transform interaction ring on MPR slices.
+
+    Preserves 3D drag/rotate handles and the 2px cyan implant cylinder cross-section
+    from ``set_mpr_projection_visible``.
+    """
+    tf = getattr(scene, "transform_node", None)
+    if tf is None or not hasattr(tf, "GetDisplayNode"):
+        return
+    disp = tf.GetDisplayNode()
+    if disp is None:
+        return
+    if hasattr(disp, "SetEditorSliceIntersectionVisibility") and callable(
+        disp.SetEditorSliceIntersectionVisibility
+    ):
+        disp.SetEditorSliceIntersectionVisibility(bool(show_slice_ring))
+    if show_slice_ring and hasattr(disp, "SetLineWidth") and callable(disp.SetLineWidth):
+        disp.SetLineWidth(1)
+    if hasattr(disp, "SetEditorScalingSliceEnabled") and callable(disp.SetEditorScalingSliceEnabled):
+        disp.SetEditorScalingSliceEnabled(False)
+
+
 class ImplantEditPanel:
     """Widget chỉnh tay implant; tạo editor khi ca đang nạp đủ điều kiện hiển thị."""
 
@@ -104,6 +129,19 @@ class ImplantEditPanel:
         if "reviewgraph" in low or "chế độ trải nghiệm (demo) không được thay đổi" in low:
             return _DEMO_PREVIEW_BLOCK_VI
         return text
+
+    @classmethod
+    def _format_blocked_status(cls, exc: Any) -> str:
+        raw = str(exc or "").strip()
+        low = raw.lower()
+        if (
+            "không có đỉnh ios quanh" in low
+            or "chưa có model ios đã ghép cbct" in low
+            or "cần kiểm tra lại lưới và phép ghép ios" in low
+            or "ghép ios–cbct ở bước 4" in low
+        ):
+            return cls._sanitize_clinician_error(f"BLOCKED · Cần ghép IOS–CBCT ở Bước 4 ({raw})")
+        return "BLOCKED: " + cls._sanitize_clinician_error(raw)
 
     @staticmethod
     def _enable_mpr_projection(scene: Any, visible: bool) -> None:
@@ -198,7 +236,11 @@ class ImplantEditPanel:
         self.info_label.setWordWrap(True)
         lay.addWidget(self.info_label)
 
-        self.handles_check = qt.QCheckBox("Hiện tay kéo/xoay 3D và MPR")
+        self.handles_check = qt.QCheckBox("Hiện tay kéo/xoay 3D (MPR hiện mặt cắt)")
+        if callable(getattr(self.handles_check, "setToolTip", None)):
+            self.handles_check.setToolTip(
+                "Hiện tay kéo/xoay trong khung 3D; ẩn vòng trắng lớn trên MPR để giữ rõ lát cắt xương và ống thần kinh."
+            )
         self.handles_check.setChecked(True)
         self.handles_check.toggled.connect(self._on_handles_toggled)
         lay.addWidget(self.handles_check)
@@ -580,6 +622,7 @@ class ImplantEditPanel:
         self._error = ""
         if self.editor.scene is not None:
             self._enable_mpr_projection(self.editor.scene, True)
+            tune_mpr_interaction_ring(self.editor.scene, show_slice_ring=False)
         if self.editor.preview_only:
             # Keep demo edits out of plan_edit (review, ledger and session history).
             saved = self.session.draft_implant_pose
@@ -647,9 +690,12 @@ class ImplantEditPanel:
             return
         try:
             fn()
-        except PlacementEditError as exc:
-            self._set_info("BLOCKED: " + self._sanitize_clinician_error(exc))
-        self.refresh()
+        except (PlacementEditError, GuidePipelineError, WorkflowGateError) as exc:
+            self._set_info(self._format_blocked_status(exc))
+        try:
+            self.refresh()
+        except (GuidePipelineError, WorkflowGateError) as exc:
+            self._set_info(self._format_blocked_status(exc))
 
     def _on_platform(self) -> None:
         self._guard(lambda: self.editor.set_platform([s.value for s in self.platform_spins]))
@@ -914,6 +960,7 @@ class ImplantEditPanel:
         editor = getattr(self, "editor", None)
         if editor is not None and editor.scene is not None:
             editor.scene.set_handles_visible(bool(checked) and self._handles_allowed(editor))
+            tune_mpr_interaction_ring(editor.scene, show_slice_ring=False)
 
     def _on_editor_change(self) -> None:
         editor = getattr(self, "editor", None)
@@ -930,8 +977,11 @@ class ImplantEditPanel:
             self.session.draft_implant_pose = editor.current_pose
         elif (panel := getattr(self, "multi_panel", None)) is not None:
             panel.invalidate()
-        self._shell_refresh()
-        self.refresh()
+        try:
+            self._shell_refresh()
+            self.refresh()
+        except (GuidePipelineError, WorkflowGateError) as exc:
+            self._set_info(self._format_blocked_status(exc))
 
     def _handles_allowed(self, editor: PlacementEditor) -> bool:
         return (self.session.layers.mode == "clinician" and editor.edit_blocker() is None
@@ -981,6 +1031,7 @@ class ImplantEditPanel:
                 editor.scene.set_model_visible(model_vis)
             self._enable_mpr_projection(editor.scene, model_vis)
             self._on_handles_toggled(self.handles_check.checked)
+            tune_mpr_interaction_ring(editor.scene, show_slice_ring=False)
         safe_blocker = self._sanitize_clinician_error(blocker) if blocker else None
         safe_last_error = self._sanitize_clinician_error(editor.last_error) if editor.last_error else ""
         info = safe_blocker or "Bước 7 mở: kéo/xoay mô hình implant hoặc nhập số. Mỗi chỉnh sửa tạo phiên bản mới cần rà soát → duyệt lại."

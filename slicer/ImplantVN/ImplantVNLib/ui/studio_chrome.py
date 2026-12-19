@@ -1670,6 +1670,7 @@ class StudioChrome:
             on_navigate_step=_nav_step,
             on_refresh_requested=_refresh_qc,
             qt_module=qt_module,
+            max_height=280,
         )
         self.qc_drawer.widget.setVisible(False)
         self.footer = StudioFooter(brand=brand, qt_module=qt_module)
