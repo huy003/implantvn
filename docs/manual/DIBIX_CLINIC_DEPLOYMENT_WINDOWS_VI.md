@@ -15,7 +15,7 @@
 > 3. **Minh bạch kiểm chứng độc lập:** Không tuyên bố vượt trội hay tương đương lâm sàng với **Blue Sky Plan**. Hai mốc kiểm chứng thực địa gồm **DoD #11** (benchmark đối đầu trực tiếp với Blue Sky Plan trên cùng bộ dữ liệu) và **DoD #12** (in 3D vật lý kiểm tra độ khít máng và dung sai lỗ gắn sleeve trên mẫu hàm thực) hiện **đang chờ xác nhận thực tế**.
 
 ### 1.1. Chính sách bảo mật dữ liệu bệnh nhân (Zero-PHI) & Chữ ký số bản cài đặt
-- **100% xử lý cục bộ (Offline-First):** Dữ liệu DICOM CBCT, tệp quét IOS (`.stl`, `.ply`, `.obj`) và kế hoạch của bệnh nhân chỉ lưu tại ổ đĩa cục bộ được phân quyền ACL trên máy trạm phòng khám. Không có bất kỳ kết nối API đám mây hay tải ngầm trọng số AI nào khi vận hành.
+- **100% xử lý cục bộ (Offline-First):** Dữ liệu DICOM CBCT, tệp quét IOS (`.stl`, `.ply`; backend `clinic_case_import.py` chấp nhận thêm `.obj` nhưng hộp thoại Bước 1 hiện lọc `*.stl *.ply`) và kế hoạch của bệnh nhân chỉ lưu tại ổ đĩa cục bộ được phân quyền ACL trên máy trạm phòng khám. Không có bất kỳ kết nối API đám mây hay tải ngầm trọng số AI nào khi vận hành.
 - **Quy định phân phối bộ cài (R-PKG2-12):**
   - Bản cài đặt nội bộ chưa ký số Authenticode (đi kèm tệp đối chiếu mã băm `.sha256`) **chỉ được phép cài đặt trên máy trạm thử nghiệm nội bộ** của nhóm nghiên cứu và bác sĩ đồng kiểm thử.
   - Mọi bản triển khai ra máy trạm phòng khám bên ngoài **bắt buộc phải được ký số Authenticode** trên cả `DIBIXStudio.exe` lẫn tệp bộ cài `Setup.exe` (xác minh đạt `signtool verify /pa`) và giữ nguyên màn hình cam kết *"Nguyên mẫu nghiên cứu — chưa đăng ký thiết bị y tế"*.
@@ -122,16 +122,10 @@ Mở **Windows PowerShell** tại thư mục gốc ứng dụng (`<ThuMucCaiDat>
    powershell -ExecutionPolicy Bypass -File scripts\setup_windows_nnunet_gpu.ps1 -CudaTag cu124
    ```
 
-3. **Phương án 2 — Cài đặt Offline 100% (Air-gapped Clinic PC) từ thư mục gói `.whl` tải sẵn (`-WheelDir`):**
-   - Trên máy kỹ thuật có mạng, tải trước bộ wheel Windows x64 (`cp311-win_amd64`) gồm `torch`, `torchvision` (từ kho `https://download.pytorch.org/whl/cu124`), `nnunetv2==2.8.1` và các gói phụ thuộc vào USB triển khai (ví dụ `D:\DIBIX_AI_Offline\wheels_cu124`).
-   - Trên máy trạm phòng khám không có Internet, chạy lệnh cài đặt cục bộ (`--no-index --find-links`):
-     ```powershell
-     powershell -ExecutionPolicy Bypass -File scripts\setup_windows_nnunet_gpu.ps1 `
-         -SegHome "$env:IVN_SEG_HOME" `
-         -WheelDir "D:\DIBIX_AI_Offline\wheels_cu124"
-     ```
-   - Kịch bản hỗ trợ thêm `-PrintCommandsOnly` (in lệnh thủ công mà không chạy `pip`) và khi dùng `-WheelDir` sẽ tự nâng cấp `pip` offline nếu trong thư mục có sẵn gói `pip-*.whl`.
-   - Kịch bản tự động kiểm tra: tệp thực thi gốc `venv\Scripts\nnUNetv2_predict.exe` (từ chối các tệp `.cmd`/`.bat` để phòng chống lỗ hổng thực thi lệnh Windows `CVE-2024-24576 / BatBadBut`), `torch.cuda.is_available() == True`, kiến trúc GPU `sm_86` / `sm_89` và chạy phép nhân ma trận `fp16` thử nghiệm trực tiếp trên GPU.
+3. **Trạng thái nhánh AI Offline (`-WheelDir` / `fp16` / ghim `nnunetv2`):**
+   - Trên nhánh **`main` (`b65d31dd`)**, `scripts\setup_windows_nnunet_gpu.ps1` hiện hỗ trợ `-SegHome`, `-CudaTag` (`cu124` mặc định / `cu121`), `-CheckOnly` và `-PrintCommandsOnly`; lệnh cài tự động chạy `pip install torch torchvision --index-url ...` và `pip install nnunetv2` (chưa có cờ `-WheelDir`, chưa ghim `nnunetv2==2.8.1`, chưa chạy phép thử `fp16`).
+   - Hỗ trợ cài đặt offline 100% qua **`-WheelDir`**, nâng cấp `pip` từ wheel nội bộ và phép thử `CUDA fp16 matmul smoke test` đang nằm trên nhánh chờ hợp nhất **`team/S3-AI-1-SEG-WEIGHTS-OFFLINE`** (chưa có trên `main`).
+   - Kịch bản trên `main` kiểm tra tệp thực thi gốc `venv\Scripts\nnUNetv2_predict.exe` (từ chối `.cmd`/`.bat` để phòng chống lỗ hổng `CVE-2024-24576 / BatBadBut`), `torch.cuda.is_available() == True` và kiến trúc GPU `sm_86` / `sm_89`.
 
 ### 4.3. Chép Gói Trọng Số `Dataset112_DentalSegmentator_v100` Offline & Kiểm Tra Mã Băm
 Theo chính sách bảo mật phòng khám, phần mềm **không bao giờ tự động tải trọng số mô hình từ mạng**. Quản trị viên chép thủ công bộ trọng số **DentalSegmentator v1.0.0** (nguồn Zenodo record `10829675` / concept `10829674`, giấy phép **CC BY 4.0**) vào đúng cấu trúc thư mục sau dưới `<IVN_SEG_HOME>`:
@@ -148,13 +142,13 @@ Theo chính sách bảo mật phòng khám, phần mềm **không bao giờ tự
 ```
 
 > [!NOTE]
-> **Lưu ý đúng cấu trúc thư mục `nnUNetv2`:** Hai tệp cấu hình `dataset.json` và `plans.json` nằm trực tiếp trong thư mục `nnUNetTrainer__nnUNetPlans__3d_fullres\`, còn tệp trọng số `checkpoint_final.pth` (`~247 MB`) nằm bên trong thư mục con `fold_0\` *(tệp `dataset_fingerprint.json` là metadata huấn luyện, không bắt buộc cho suy luận)*.
-> Sau khi chép xong, chạy lại lệnh `-CheckOnly` ở mục 4.2: bảng tóm tắt in 9 dòng (trong đó **8 hạng mục bắt buộc** gồm cả phép thử **`CUDA fp16 matmul smoke test`** phải báo **`[PASS]`**, cùng dòng `nvidia-smi` báo `[PASS]` hoặc `[WARN]`) và kết luận **`OVERALL: PASS`**.
-> Tệp manifest `config\models\dentalsegmentator_v100.json` hiện ghi nhận trạng thái **`MEASURED_LOCAL_COPY_UNVERIFIED_AGAINST_ZENODO`** (các trường `files.*.sha256` vẫn là `null` nên `verify_win_rtx_ai_seg.py` báo `UNPINNED`). Để đạt nghiệm thu chính thức (DoD #2), các mã băm SHA-256 đối chiếu từ bản lưu trữ gốc Zenodo phải được xác minh và ghim vào `files.*.sha256`.
+> **Lưu ý đúng cấu trúc thư mục `nnUNetv2`:** Hai tệp cấu hình `dataset.json` và `plans.json` nằm trực tiếp trong thư mục `nnUNetTrainer__nnUNetPlans__3d_fullres\`, còn tệp trọng số `checkpoint_final.pth` nằm bên trong thư mục con `fold_0\` *(tệp `dataset_fingerprint.json` là metadata huấn luyện, không bắt buộc cho suy luận)*.
+> Sau khi chép xong, chạy lại lệnh `-CheckOnly` ở mục 4.2: trên **`main` (`b65d31dd`)**, bảng tóm tắt in **8 dòng** (gồm **7 hạng mục bắt buộc** `[PASS]/[FAIL]` và dòng `nvidia-smi` `[PASS]/[WARN]`) và kết luận **`OVERALL: PASS`** *(phép thử `CUDA fp16 matmul smoke test` sẽ bổ sung khi hợp nhất nhánh `team/S3-AI-1-SEG-WEIGHTS-OFFLINE`)*.
+> Trên **`main` (`b65d31dd`)**, tệp `config\models\dentalsegmentator_v100.json` **chưa tồn tại** nên `verify_win_rtx_ai_seg.py` báo trạng thái **`UNPINNED`** (`WEIGHTS_UNPINNED`). Bản nháp manifest ghi nhận **`MEASURED_LOCAL_COPY_UNVERIFIED_AGAINST_ZENODO`** (các trường `files.*.sha256` còn là `null`, `checkpoint_final.pth` ~247 MB) hiện nằm trên nhánh chờ hợp nhất **`team/S3-AI-1-SEG-WEIGHTS-OFFLINE`**. Để đạt nghiệm thu chính thức (DoD #2), các mã băm SHA-256 đối chiếu từ bản lưu trữ gốc Zenodo phải được xác minh và ghim vào `files.*.sha256`.
 
-### 4.4. Cơ chế xử lý bộ nhớ VRAM an toàn trên RTX 3060 / 4070 (thang OOM 3 nấc)
+### 4.4. Cơ chế xử lý bộ nhớ VRAM trên RTX 3060 / 4070
 - Trình chạy phân đoạn `ivn/seg_runner.py` luôn giữ cố định bước trượt cửa sổ **`-step_size 0.5`** (tuyệt đối không tự động nới bước trượt hay hạ độ phân giải đầu vào làm nhòe ranh giới ống thần kinh hàm dưới).
-- Nếu thiếu VRAM (`CUDA Out Of Memory`), hệ thống thực thi thang thử lại 3 nấc có kiểm soát: **(0)** CUDA bình thường → **(1)** CUDA với cờ `--not_on_device` (đẩy bộ đệm hợp nhất logits sang RAM hệ thống nhưng vẫn chạy mạng nơ-ron trên GPU với kết quả số học không đổi, giai đoạn `retry_not_on_device`) → **(2)** chuyển về CPU (`retry_cpu`) **chỉ khi** cấu hình cho phép `device="auto"`. Ngược lại, nếu thiếu RAM hệ thống (`Host Out Of Memory`) — kể cả lỗi nối tiếp sau khi fallback nội bộ của nnU-Net chạm `MemoryError` — hệ thống **dừng ngay an toàn (fail-closed)** kèm thông báo tiếng Việt, tuyệt đối không thử lại trên CPU.
+- Trên **`main` (`b65d31dd`)**, khi gặp lỗi thiếu bộ nhớ (OOM), `ivn/seg_runner.py` phân loại `SegmentationOutOfMemory` và dừng an toàn fail-closed. **Thang thử lại OOM 3 nấc có `--not_on_device` / `retry_not_on_device` → `retry_cpu`** (cũng như chặn thử lại CPU khi gặp `Host Out Of Memory` / `MemoryError`) hiện nằm trên nhánh chờ hợp nhất **`team/S3-AI-2-OOM-LADDER-PROGRESS`**, chưa có trên `main`.
 
 ---
 
@@ -185,13 +179,13 @@ Mở 4 tệp vừa tạo (`vendor_bundle.json`, `vendor_implants.csv`, `vendor_s
    - **Không bỏ trống bất kỳ ô bắt buộc nào** (công cụ tuyệt đối không tự điền `0.0`).
    - Không bắt đầu các ô văn bản bằng ký tự công thức bảng tính (`=`, `+`, `-`, `@`, `\t`, `\r`, dấu trừ Unicode `−` hoặc ký tự toàn độ rộng tương đương).
    - Mọi dòng trụ, ống sleeve và mũi khoan phải ghi rõ số trang tài liệu gốc `pdf_page` (số nguyên `>= 1`).
-2. **Quy tắc hình học trình tự mũi khoan & ống dẫn hướng:**
-   - Mỗi quy trình khoan phải có **tối thiểu `≥ 3` bước khoan**, thứ tự bước trùng khớp thứ tự **đường kính tăng nghiêm ngặt** (`diameter_mm <= implant_diameter` và `< min(sleeve_inner_diameter, drill_stop_inner_diameter)`).
-   - Chiều dài làm việc của mỗi mũi khoan phải **lớn hơn nghiêm ngặt** tổng chiều sâu từ mặt trên ống sleeve tới chóp mũi (`working_length_mm > exact_total_reach`) để cữ chặn in 3D (`C-collar`) luôn có chiều cao dương (mũi khoan bằng mặt `collar = 0` bị từ chối với mã `DRILL_FLUSH_SHOULDER_NO_COLLAR`).
-   - Chỉ sử dụng các vai trò mũi khoan toàn chiều sâu đã được mô hình hóa (`initial`, `lance`, `pilot`, `twist`, `shaping`, `tap`, `final`). Các mũi chỉ mở loe mào xương như `cortical` hoặc `countersink` hiện bị chặn an toàn (`DRILL_PARTIAL_DEPTH_ROLE_UNMODELLED`) để tránh khoan rộng quá mức xuống tận chóp trụ.
+2. **Quy tắc hình học trình tự mũi khoan & ống dẫn hướng (trên `main` `b65d31dd`):**
+   - Trong `ivn/catalog.py`, mỗi `drill_protocol` yêu cầu **tối thiểu `≥ 2` bước** (cảnh báo `SHORT_DRILL_PROTOCOL` nếu `< 3`; khuyến nghị `≥ 3` bước), còn trình tạo trình tự khoan `ivn/drill_protocol.py` bắt buộc nghiêm ngặt **`≥ 3` bước** (`pilot`, `twist`, và `shaping`/`final`). Đường kính tăng nghiêm ngặt (`diameter_mm <= implant_diameter` và `< min(sleeve_inner_diameter, drill_stop_inner_diameter)`).
+   - **Kiểm tra chiều dài mũi khoan & bệ phẳng (flush shoulder):** Trong `ivn/catalog.py` trên `main`, chiều dài làm việc ngắn hơn tổng chiều sâu (`working_length_mm < exact_total_reach`) bị từ chối với mã `DRILL_WORKING_LENGTH_INSUFFICIENT`; **tuy nhiên tại `ivn/drill_protocol.py`**, điều kiện bắt buộc là **`working_length_mm > exact_total_reach`** (so sánh phân số chính xác `Fraction`), từ chối mũi bằng mặt (`collar = 0`) bằng `GuideError("Chiều dài mũi ngoài kit hoặc không đủ cho chóp và cữ")`. *(Mã lỗi riêng `DRILL_FLUSH_SHOULDER_NO_COLLAR` đang nằm trên nhánh chờ hợp nhất `team/S3-CAT-1-PROVENANCE-DRILL-ALIGN`.)*
+   - **Vai trò mũi khoan (`role`):** `ivn/catalog.py` trên `main` hiện chấp nhận 9 vai trò (`initial`, `lance`, `pilot`, `twist`, `cortical`, `countersink`, `shaping`, `tap`, `final`), còn `ivn/drill_protocol.py` chỉ chấp nhận chuỗi `pilot` → `twist` → `shaping`/`final`. *(Chặn sớm vai trò khoan nửa chiều sâu `cortical`/`countersink` với mã `DRILL_PARTIAL_DEPTH_ROLE_UNMODELLED` hiện nằm trên nhánh chờ hợp nhất `team/S3-CAT-1-PROVENANCE-DRILL-ALIGN`.)*
    - Nếu hãng công bố chiều dài chóp mũi nhọn (`drill_tip_length_mm`) khác nhau giữa các mũi trong cùng một bộ kit, phải nhập **giá trị lớn nhất** cho cấp bộ kit nhằm bảo đảm điểm sâu nhất của mũi khoan luôn nằm trong biên an toàn trên ống thần kinh.
 3. **Điền khối nguồn gốc tài liệu (`provenance`) trong `vendor_bundle.json`:**
-   - `manufacturer_pdf_url`: **Bắt buộc là URL `https://` không rỗng**, thuần ASCII, không dùng địa chỉ IP hay tên miền nội bộ/dự phòng, không chứa thông tin đăng nhập, chuỗi truy vấn `?token=...`, mảnh `#...` hay chuỗi chữ số dài `≥ 9` số (nếu đường dẫn tải PDF của hãng có mã số dài hoặc query string, hãy ghi URL trang danh mục tài liệu chính thức `https://...` của hãng và định danh bản tài liệu qua `document_code` + `revision` + `pdf_sha256`).
+   - `manufacturer_pdf_url`: **Bắt buộc là URL `https://` không rỗng**, thuần ASCII (`<= 512` ký tự), không khoảng trắng/dấu `\`, không dùng địa chỉ IP hay tên miền nội bộ/dự phòng, không chứa thông tin đăng nhập/`@`, chuỗi truy vấn `?token=...` hay mảnh `#...` *(ngoài ra, bộ kiểm `phi_f06_guard` quét chặn chuỗi `≥ 9` chữ số trong các trường văn bản của catalog để phòng lọt số định danh; nếu đường dẫn hãng chứa mã số dài hoặc query string, hãy ghi URL trang danh mục chính thức `https://...` và định danh bản tài liệu qua `document_code` + `revision` + `pdf_sha256`)*.
    - `document_code`, `revision`, `publication_date` (`YYYY-MM-DD`), `transcribed_by` (mã định danh người nhập liệu, cấm các tên AI/agent).
 
 ### Bước 3: Biên dịch gói catalog kết hợp & Băm đối chiếu tệp PDF (`build`)
@@ -245,7 +239,7 @@ Sau khi hoàn tất cài đặt ứng dụng và gói AI, quản trị viên CNT
 .\slicer-runtime\bin\PythonSlicer.exe -X utf8 scripts\dibix_windows_package_check.py --json
 .\slicer-runtime\bin\PythonSlicer.exe -X utf8 scripts\clinic_preflight.py
 ```
-- Xác nhận tất cả entrypoint bắt buộc đều hiện diện, chế độ mã hóa `utf8_ok: true`, phân hạng phần cứng đạt `GPU_ACCELERATED` (trên máy RTX 3060 / 4070) và `local_predictor: true`. *(Lưu ý: `clinic_preflight.py` kiểm tra ngưỡng tổng quát Slicer `>= 5.8`, trong khi bộ cài độc lập Path A cố định nghiêm ngặt bản **3D Slicer `5.8.1`**.)*
+- `dibix_windows_package_check.py --json` xác nhận các entrypoint bắt buộc, chế độ mã hóa và phân hạng phần cứng đạt `GPU_ACCELERATED` (trên máy RTX 3060 / 4070); còn `clinic_preflight.py` kiểm tra `utf8_ok: true`, `local_predictor: true` và ngưỡng tổng quát Slicer `>= 5.8` *(bộ cài độc lập Path A cố định nghiêm ngặt bản **3D Slicer `5.8.1`**)*.
 
 ### 6.3. Kiểm định 1-Lệnh Toàn Trình AI Phân Đoạn CBCT Trên GPU RTX (`verify_win_rtx_ai_seg.py` — Nghiệm thu DoD #2)
 
@@ -309,7 +303,7 @@ Khi cần gửi thông tin kỹ thuật từ máy trạm phòng khám về nhóm
 
 **Các lớp bảo vệ chống rò rỉ PHI tự động của `collect_logs.py`:**
 - Chỉ chấp nhận danh sách trắng tệp văn bản cấu hình/nhật ký (`.txt`, `.log`, `.json`, `.md`, `.yaml`, `.yml`, `.toml`, `.ini`, `.cfg`, `.csv`, giới hạn đọc an toàn tối đa `2 MiB` mỗi tệp).
-- **Loại trừ tuyệt đối** toàn bộ thư mục `cases\` và `seg_tmp\`, mọi tệp hình ảnh/lưới 3D (`.dcm`, `.dicom`, `.stl`, `.ply`, `.obj`, `.nii`, `.nrrd`, `.png`, `.jpg`...) và loại trừ tệp nhật ký thô **`Slicer_*.log`** lẫn **`SlicerQT*.log`** của Slicer (vốn có thể ghi lại đường dẫn thư mục mở ca).
+- **Loại trừ bắt buộc hiện có trên `main`:** toàn bộ thư mục **`cases\`** và mọi tệp hình ảnh/lưới 3D (`.dcm`, `.dicom`, `.stl`, `.ply`, `.obj`, `.nii`, `.nii.gz`, `.nrrd`, `.nhdr`, `.mha`, `.mhd`, `.png`, `.jpg`, `.jpeg`, `.bmp`, `.tif`, `.tiff`). *(**Lưu ý quan trọng:** `scripts\collect_logs.py` trên `main` `b65d31dd` **CHƯA** có quy tắc loại trừ tự động theo tên đối với thư mục `seg_tmp\` hay tệp **`Slicer_*.log` / `SlicerQT*.log`** — vì hai loại tệp `.log` đó khớp đuôi văn bản `TEXT_EXTENSIONS`, quản trị viên **tuyệt đối KHÔNG truyền** thư mục `seg_tmp\` hoặc tệp `Slicer_*.log` / `SlicerQT*.log` vào `--extra`.)*
 - Mở kiểm tra từng tệp để chặn mọi tệp có chứa 4 byte định danh **`DICM`** tại vị trí byte `128..131` (phòng trường hợp tệp DICOM bị đổi đuôi thành `.txt`/`.log`).
 - Chạy bộ chuẩn hóa chống giả dạng ký tự Unicode (Cyrillic/Greek/Fullwidth) và tự động tẩy sạch mọi đường dẫn thư mục người dùng, thẻ DICOM PS3.15, số điện thoại, số định danh cá nhân, email và chuỗi vi phạm F06 trước khi ghi vào tệp `.zip`.
 

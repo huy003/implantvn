@@ -123,11 +123,11 @@ Từ trái sang phải, thanh công cụ gồm các thành phần:
 2. **Nhập ca lâm sàng từ phòng khám:**
    - Nhấp **`Mở thư mục ca DICOM + IOS...`** (trên màn hình chào mừng) hoặc **`Mở ca DICOM + IOS mới...`** (ở Bước 1).
    - **Chọn DICOM:** Chọn **`Thư mục chứa một series DICOM CBCT`** (thư mục chứa đúng một chuỗi lát cắt liên tục, khoảng cách lát đồng nhất).
-   - **Chọn lưới IOS:** Chọn tệp **`Lưới IOS cùng ca (mm)`** định dạng `.stl`, `.ply` hoặc `.obj` (kích thước tính theo đơn vị milimét).
+   - **Chọn lưới IOS:** Chọn tệp **`Lưới IOS cùng ca (mm)`** định dạng `.stl` hoặc `.ply` trên hộp thoại nhập ca *(kích thước tính theo đơn vị milimét; backend `clinic_case_import.py` và ngăn nhập lưới ở Bước 4 chấp nhận thêm `.obj`, nhưng hộp thoại chọn tệp Bước 1 hiện lọc `*.stl *.ply`)*.
    - **Hộp thoại `Xác định hàm của IOS`:**
      - Chọn **`Hàm của IOS`**: **`Hàm dưới`** hoặc **`Hàm trên`** (nút `OK` chỉ sáng sau khi chọn rõ hàm; hãy kiểm tra kỹ chiều trái/phải của ca).
      - Chọn **`FDI (tùy chọn, chưa xác nhận)`**: chỉ là ghi chú ban đầu, bác sĩ vẫn phải xác nhận chính thức ở Bước 2.
-     - *(Tùy chọn)* Nếu ca đã được chạy phân đoạn trước trên máy trạm GPU RTX nội bộ bằng cùng công cụ của hệ thống, bấm **`Chọn thư mục phân đoạn IVN…`** để đính kèm cặp tệp `seg.npz` + `seg_meta.json` khớp mã băm SHA-256 của chính thể tích CBCT đó.
+     - *(Ghi chú kỹ thuật)* Hộp thoại Bước 1 hiện **chưa có nút đính kèm thư mục phân đoạn sẵn trên giao diện**; việc gắn cặp tệp `seg.npz` + `seg_meta.json` đã chạy sẵn từ máy trạm GPU RTX nội bộ (khớp mã băm SHA-256 của chính thể tích CBCT đó) hiện thực hiện qua API backend `clinic_case_import.attach_precomputed_segmentation`.
 3. **Cổng QC đầu vào & Thẻ sẵn sàng hồ sơ:**
    - Phần mềm tự động kiểm tra tính liên tục hình học DICOM, kiểm tra lưới IOS và khử toàn bộ thẻ định danh PHI trên giao diện. Nếu tệp đầu vào lỗi hoặc người dùng hủy hộp thoại, hệ thống **fail-closed** (báo lý do và giữ nguyên ca cũ đang mở).
    - Xem tóm tắt trực quan trên thẻ sẵn sàng: trạng thái CBCT (kích thước lưới voxel), số lưới IOS, trạng thái phân đoạn và trạng thái ghép IOS–CBCT.
@@ -159,7 +159,7 @@ Từ trái sang phải, thanh công cụ gồm các thành phần:
 
 **Mục tiêu:** Kiểm tra mặt nạ xương và chân răng kế cận; vẽ hoặc tinh chỉnh đường đi ống thần kinh hàm dưới (ca hàm dưới) hoặc phân đoạn khoang khí xoang hàm & đo chiều cao xương còn lại RBH (ca hàm trên).
 
-- Khi bước vào Bước 3, độ mờ 3D của lớp xương hàm được điều chỉnh bán trong suốt (`~40%`) để bác sĩ quan sát rõ cấu trúc giải phẫu bên trong xương (có thể tùy chỉnh thêm tại ngăn **`Lớp hiển thị 3D/MPR & Trước/Sau ghép xương`**).
+- Lớp xương hàm 3D có độ mờ mặc định bán trong suốt (`45%`, cấu hình `default_opacity=0.45` trong `layers.py`) để bác sĩ quan sát rõ cấu trúc giải phẫu bên trong xương (có thể tùy chỉnh thêm tại ngăn **`Lớp hiển thị 3D/MPR & Trước/Sau ghép xương`**; phần mềm không tự đổi lại độ mờ xương khi bấm chuyển sang Bước 3).
 
 #### A. Đường hàm dưới — `Vẽ / Sửa ống thần kinh hàm dưới`
 1. Nhấp **`Đặt điểm trên lát cắt`** (nút chuyển sang trạng thái **`Dừng đặt điểm`**). Chấm tuần tự các điểm tâm dọc theo lòng ống thần kinh răng dưới (IAN) và lỗ cằm trên các lát cắt MPR.
@@ -173,7 +173,7 @@ Từ trái sang phải, thanh công cụ gồm các thành phần:
 #### B. Đường hàm trên — `Vùng xoang hàm và chiều cao xương (RBH)`
 1. Nhấp **`Đặt hạt giống trong khoang khí`**, sau đó chấm 1 điểm nằm rõ trong lòng khoang khí xoang hàm trên ở vùng mất răng.
 2. Nhấp **`Đặt điểm mào xương (đo về phía hạt giống)`**, chấm 1 điểm tại đỉnh mào xương ổ răng ngay vị trí dự kiến cấy trụ.
-3. Kiểm tra các tham số **`Hộp ROI X × Y × Z (mm)`**, **`Ngưỡng khí (giá trị xám ≤)`**, **`Ngưỡng xương (giá trị xám ≥)`** và **`Sai số RBH (mm)`** (được nạp từ preset quan sát `bsr_observed`, bác sĩ có thể chỉnh theo độ tương phản CBCT thực tế).
+3. Kiểm tra các tham số **`Hộp ROI X × Y × Z (mm)`**, **`Ngưỡng khí (giá trị xám ≤)`**, **`Ngưỡng xương (giá trị xám ≥)`** và **`Sai số RBH (mm)`** (được nạp từ tệp `config/presets/sinus_bsr_observed.json` — **lưu ý nguồn thật ghi trong tệp là `preset_source: "ivn_synthetic_check"` / `ESTIMATED`, KHÔNG phải ngưỡng quan sát từ BSR**, vì hồ sơ BSR K5 không cung cấp các ngưỡng xoang hàm này; bác sĩ cần xác nhận và chỉnh theo độ tương phản CBCT thực tế).
 4. Nhấp **`Phân đoạn xoang và đo RBH`** để tách vùng khí xoang hàm trong hộp ROI và nhận kết quả chiều cao xương còn lại dưới đáy xoang (`RBH`, gắn nhãn `ESTIMATED`). Mặt nạ xoang được giữ lại xuyên suốt phiên để Bước 7/8/9 kiểm tra an toàn đáy xoang.
 5. *(Tùy chọn nâng cao sau khi đã có trục trụ nháp)* Mở ngăn **`Mô phỏng nâng màng xoang & vùng ghép xương · NHÁP`**:
    - **`Nâng xoang theo trục implant`**: Nhập **`Chiều cao nâng (mm)`**, **`Bán kính vòm (mm)`**, **`Dày màng tại đỉnh (mm)`**, chọn **`Đường tiếp cận`** (**`Qua mào xương`** hoặc **`Cửa sổ bên`**) và bấm **`Đo lại RBH và xem vòm nâng`**.
@@ -252,7 +252,7 @@ Trong hộp **`Phục hình (NHÁP nghiên cứu): margin → đáy mão → mã
 1. **Chế độ tự động hoặc chọn Node thủ công:** Nếu để trống các ô chọn model/trục, chế độ Trải nghiệm sẽ tự dùng lưới IOS đã ghép ở Bước 4 và trục trụ ở Bước 7 kèm hình dạng mão/Ti-base minh họa. Khi thiết kế chi tiết, chọn rõ **`Mesh trụ mài (model)`**, **`Điểm margin (markups, theo thứ tự quanh vòng)`**, **`Trục (đường 2 điểm: gốc → hướng +)`**, **`Mão ngoài (model kín)`** và **`Ti-base (model kín)`**.
 2. **Nhập thông số kỹ thuật bắt buộc (không ẩn mặc định lâm sàng):**
    - **`Khe xi măng (bắt buộc, > 0)`** (`mm`): Bắt buộc bác sĩ/kỹ thuật viên nhập giá trị dương cụ thể.
-   - **`Min thickness`** (`mm`): Độ dày vách chụp tối thiểu (hiển thị giá trị tham chiếu quan sát BSR `0.500 mm`, miền `0.05–2.5 mm`).
+   - **`Min thickness`** (`mm`): Độ dày vách chụp tối thiểu (nhãn giao diện hiện ghi **`Min thickness (BSR quan sát 0.5; miền 0.05–2.5)`**; *đính chính theo R-08 §4.3 & `crown_tibase_bsr_observed.json`:* giá trị `0.5 [0.05–2.5]` thực tế quan sát từ mục **Titanium base margin** `+0x2a0..+0x2b0`, còn **`Minimal thickness`** `+0x3f0` ghi nhận `0.3 mm [S]` — giữ `0.5` để tương thích ngược và bắt buộc bác sĩ xác nhận).
    - Tích **`Tạo kênh vít (mặc định bật theo BSR)`** và nhập **`Đường kính kênh vít D (bắt buộc khi bật)`** (`mm`).
    - Tùy chọn bật **`Vát thoát cổ 45° Ti-base`**, chọn giới hạn chiều cao **`Ống khói`** và **`Backend CSG`** (`SDF + FlyingEdges (mặc định)`).
 3. **Thực thi chuỗi 4 nút CAD phục hình nháp:**
@@ -283,7 +283,7 @@ Bước 7 là trung tâm điều phối hình học của toàn bộ ca cấy gh
 
 #### 7.2. Đặt Đa trụ & Phục hình Toàn hàm All-on-X Tối đa 8 Trụ (`Đa-Implant & All-on-X`)
 - Mở ngăn gập **`Đa-Implant & All-on-X`** ở cuối hộp `Chỉnh tay implant` (từ giao diện Cơ bản Trang 2, bấm **`Tọa độ`** để mở Bước 7 rồi cuộn xuống ngăn gập này).
-- Hỗ trợ lập kế hoạch đồng thời **tối đa 8 trụ (`MAX_MULTI_SITES = 8`)** trên cùng cung hàm. Danh sách trụ nháp được bảo toàn nguyên vẹn khi bác sĩ chuyển sang Bước 6/8 rồi quay lại Bước 7 trong cùng ca, cũng như khi lưu/mở tệp phiên `.ivnsess.json` v2.
+- Hỗ trợ lập kế hoạch đồng thời **tối đa 8 trụ (`MAX_MULTI_SITES = 8`)** trên cùng cung hàm. Danh sách trụ nháp được bảo toàn trong bộ nhớ (`session.multi_implant_drafts`) khi bác sĩ chuyển sang Bước 6/8 rồi quay lại Bước 7 trong cùng ca (tự xóa khi đổi ca để chống rò dữ liệu chéo), **nhưng hiện chưa được lưu vào tệp phiên `.ivnsess.json` (`SESSION_VERSION = 1`)**.
 1. **Chọn bộ kit & chế độ phục hình đa trụ:**
    - Chọn nguồn kit (**`Catalog tại máy`**; riêng chế độ Demo trên ca mẫu có thêm `sim-kit · MÔ PHỎNG V2-21`), chọn dòng trụ và ống sleeve tương ứng.
    - Chọn **`Chế độ phục hình đa trụ`**:
@@ -296,7 +296,7 @@ Bước 7 là trung tâm điều phối hình học của toàn bộ ca cấy gh
    - Chọn **`Hướng lắp chung`** (**`Hướng lắp tự động (trục trung bình · ESTIMATED)`** hoặc **`3 mốc hướng lắp thủ công (Markups)`**), kiểm tra ngăn **`Giới hạn đánh giá (mm, °) · gợi ý ESTIMATED`** (khe trụ tối thiểu, góc phân kỳ tối đa, lệch trục tối đa, khe sleeve, khe ống thần kinh/xoang, thành xương tối thiểu), rồi nhấp **`Đánh giá các trụ`**.
 3. **Xem trước cầu ảo (`Cầu ảo và kiểm va chạm`):**
    - Mở ngăn **`Cầu ảo và kiểm va chạm`**, khai báo các mốc tâm đơn vị / nướu / hàm đối / răng kề (nếu có), tích **`Xác nhận mốc và cỡ mão ảo cho bản nháp`** và bấm **`Xem trước cầu phục hình (ESTIMATED)`** (bấm **`Hủy / xóa kết quả`** để dọn bản xem thử).
-   - **Giới hạn an toàn CS-2 cho đa trụ:** Máng phẫu thuật nhiều ống dẫn (> 1 sleeve) hiện chỉ xuất ở chế độ xem trước nghiên cứu (`ESTIMATED · RESEARCH ONLY`, gắn cờ `secondary_implants_unapproved: true`). Khi xuất gói kiểm định chính thức (`audit` / ca phòng khám), cổng CS-2 sẽ chặn fail-closed nếu có trụ phụ chưa qua quy trình duyệt Bước 8.
+   - **Giới hạn hiện tại của giao diện xuất máng đa trụ:** Trình dựng máng Bước 7 (`guide_export_panel.py`) hiện dựng và xuất máng **một ống dẫn (single-sleeve)** từ trụ chính đang chọn (`pose_provider`); mô-đun **`Đa-Implant & All-on-X`** phục vụ đánh giá QC song song/MUA/Bar/Locator và xem trước cầu ảo (`ESTIMATED`), chưa xuất máng nhiều ống dẫn trực tiếp từ UI (và cổng `CS-2` kiểm tra kế hoạch đơn trụ đã duyệt).
 
 #### 7.3. Thiết kế Cửa sổ kiểm tra độ khít máng (`Cửa sổ kiểm tra máng · NHÁP`)
 Cửa sổ kiểm tra (*inspection window*) giúp phẫu thuật viên quan sát trực tiếp bằng mắt thường xem máng phẫu thuật đã ấn sát hoàn toàn lên rìa cắn/múi răng thật chưa trước khi khoan:
@@ -316,11 +316,11 @@ Cửa sổ kiểm tra (*inspection window*) giúp phẫu thuật viên quan sát
    - Nhấp **`Kiểm tra sleeve offset & khe hở ống dẫn`** để chắc chắn đáy ống dẫn hướng không cấn vào mô nướu/múi răng đã ghép.
 3. **Xem Bảng trình tự mũi khoan & Cữ khoan 3D (`Trình tự mũi khoan & Cữ 3D · NHÁP` / `Ctrl+D`):**
    - Nhấp nút **`Bảng khoan`** trên thanh công cụ trên cùng (hoặc nhấn `Ctrl+D`, hoặc mở ngăn **`Trình tự mũi khoan & Cữ 3D · NHÁP`**).
-   - **Trên ca phòng khám hoặc chế độ Kiểm định chặt:** Hệ thống chỉ chấp nhận **bộ kit khoan hãng thật đã đối chiếu catalog** (`READY_FOR_L6`), tuyệt đối **không** tự động dùng bộ mô phỏng `sim-K`. Nếu chưa cài catalog hãng khớp mã trụ, bảng báo `MISSING_KIT` để bảo vệ an toàn.
-   - **Trên ca mẫu ở chế độ Trải nghiệm:** Có thể chọn `Mô phỏng V2-03 (sim-K)` để xem bảng thông số từng bước khoan (vai trò mũi, đường kính, chiều dài mũi, tổng tầm với, chiều cao cổ chặn) và **nhấp vào từng dòng bước khoan** để hiển thị mô hình 3D cữ chặn (`C-collar`) màu cam trực tiếp trên cảnh 3D.
+   - **Trên ca phòng khám hoặc chế độ Kiểm định chặt:** Ngăn **`Trình tự mũi khoan & Cữ 3D · NHÁP`** hiện **khóa cứng và không nạp bộ mô phỏng `sim-K`** (báo `"Cần ca mẫu và kit mô phỏng V2-03."`); ngăn này chưa hiển thị bảng mũi khoan của catalog hãng thật. Riêng **cổng xuất PDF `CS-2`** (`main_shell.py` / `studio_chrome.py` / `real_plan.py`) sẽ kiểm tra **bộ kit khoan hãng thật đã đối chiếu catalog** (`READY_FOR_L6`) và khóa xuất với mã `MISSING_KIT` nếu thiếu.
+   - **Trên ca mẫu ở chế độ Trải nghiệm:** Có thể chọn `Mô phỏng V2-03 (sim-K)` để xem bảng thông số từng bước khoan (vai trò mũi, đường kính, chiều dài mũi, tổng tầm với, chiều cao cổ chặn) và **nhấp vào từng dòng bước khoan** để hiển thị mô hình 3D cữ chặn (`C-collar`) màu cam (`RGB 1.0, 0.65, 0.1`) trực tiếp trên cảnh 3D.
 4. **Xem trước và Xuất gói STL Máng phẫu thuật:**
    - Nhấp **`Xem trước nhanh (nháp)`** để dựng nhanh lưới máng xem thử (`PREVIEW`, không dùng để in 3D) kèm kết quả **QC độ khít lỗ gắn sleeve**.
-   - Nhấp **`Xuất máng (RESEARCH ONLY)`** để chạy dựng CAD độ phân giải xuất file, kiểm định lưới kín đa tạp (*watertight manifold*, không tự cắt *self-intersection*), chạy **QC hướng đặt in 3D & chân đỡ (print support)** và ghi gói STL + `metadata.json` ra thư mục đích.
+   - Nhấp **`Xuất máng (RESEARCH ONLY)`** để chạy dựng CAD độ phân giải xuất file (`guide_body.py` kiểm tự cắt iso-surface `self_intersections`; khi có cửa sổ kiểm tra, `guide_pipeline.py` kiểm lưới kín đa tạp `is_closed_manifold` và genus sau khi làm tròn float32), chạy **QC hướng đặt in 3D & chân đỡ (`guide_print_support_qc`)** và ghi cặp tệp `guide.stl` + `metadata.json` ra thư mục đích.
 
 ---
 
@@ -356,13 +356,13 @@ Tại Bước 8, phần mềm nhúng bảng ra quyết định theo đặc tả 
 
 ---
 
-### Bước 9: Lưu/Mở Phiên `.ivnsess.json` v2, Xuất Báo Cáo Tiếng Việt (`F14`) & Chế Độ Tư Vấn Bệnh Nhân
+### Bước 9: Lưu/Mở Phiên `.ivnsess.json` (Schema v1), Xuất Báo Cáo Tiếng Việt (`F14`) & Chế Độ Tư Vấn Bệnh Nhân
 
-#### 9.1. Lưu và Mở lại phiên làm việc (`.ivnsess.json` v2)
+#### 9.1. Lưu và Mở lại phiên làm việc (`.ivnsess.json` v1)
 Trong ngăn **`Phiên ca: Lưu / Mở / Hoàn tác`** (hoặc thanh công cụ nhanh / phím tắt):
-- **Lưu phiên (`Lưu phiên` / `Ctrl+S`):** Lưu toàn bộ trạng thái làm việc ra tệp có đuôi **`.ivnsess.json`** (định dạng schema **v2**, đồng thời trình đọc hỗ trợ mở tương thích ngược 100% các tệp phiên **v1** cũ).
-  - Dữ liệu được bảo toàn chính xác tuyệt đối trong hệ `CBCT_LPS (mm)`: vị trí trụ đơn chính thức & trụ xem thử, danh sách đa trụ All-on-X (`multi_implant_drafts`, tối đa 8 trụ), đường ống thần kinh & bán kính ống, mốc xoang hàm, ma trận ghép IOS–CBCT 4×4 cùng 4 nhóm mốc đăng ký, danh sách cửa sổ kiểm tra máng, tùy chọn máng, chế độ quy trình (`demo` / `audit`), mã FDI đã xác nhận và toàn bộ nhật ký `ReviewGraph` kèm chữ ký kiểm toàn vẹn `bundle_manifest_sha256` & `content_sha256`.
-  - **Quy tắc bảo mật PHI cho phiên ca:** Tệp `.ivnsess.json` không bao giờ lưu đường dẫn tuyệt đối của ổ đĩa máy trạm hay thông tin bệnh nhân. Với ca mẫu (`real_lower`, `real_upper`), schema v2 hỗ trợ lưu tệp phiên ra thư mục làm việc bên ngoài thông qua khóa tham chiếu an toàn `sample:<mã_ca>` khớp mã băm SHA-256 của bundle. Với ca phòng khám (`LOCAL_CLINIC_CBCT`), phần mềm ẩn nút xuất phiên di động và bắt buộc lưu tệp tham chiếu cục bộ nằm ngoài thư mục chứa DICOM/IOS gốc.
+- **Lưu phiên (`Lưu phiên` / `Ctrl+S`):** Lưu trạng thái làm việc ra tệp có đuôi **`.ivnsess.json`** (hiện tại `session_state.py` dùng **schema `SESSION_VERSION = 1`**).
+  - Dữ liệu được bảo toàn trong hệ `CBCT_LPS (mm)`: tư thế trụ đơn (`implant_pose`), điểm & bán kính ống thần kinh (`canal_points_lps`, `canal_radius_mm`), ma trận ghép IOS–CBCT 4×4, chỉ số lưới IOS và 4 nhóm mốc đăng ký (`registration_matrix_lps`, `registration_mesh_index`, `registration_landmarks_lps`), danh sách cửa sổ kiểm tra máng (`guide_windows`), bước hiện tại, mã FDI đã xác nhận (`site_fdi`, `real_fdi_confirmed_by`) và toàn bộ nhật ký `ReviewGraph` kèm chữ ký kiểm toàn vẹn `bundle_manifest_sha256` & `content_sha256`. *(Lưu ý: `multi_implant_drafts`, mốc xoang hàm, tùy chọn máng và chế độ `demo`/`audit` hiện **không** nằm trong lược đồ `SESSION_VERSION = 1`.)*
+  - **Quy tắc bảo mật PHI cho phiên ca:** Tệp `.ivnsess.json` không bao giờ lưu đường dẫn tuyệt đối của ổ đĩa máy trạm hay thông tin bệnh nhân. Với ca mẫu (`real_lower`, `real_upper`), `bundle_reference` lưu **đường dẫn tương đối** so với thư mục chứa tệp phiên (bắt buộc lưu tệp phiên trong thư mục bundle hoặc thư mục cha của bundle; chưa có khóa tham chiếu `sample:<mã_ca>` lưu tùy ý ra ngoài). Với ca phòng khám (`LOCAL_CLINIC_CBCT`), phần mềm ẩn nút xuất phiên di động **`Lưu phiên`** và hiển thị nút riêng **`Lưu phiên tại máy`** (`session_adapter.py`), chỉ lưu mã tham chiếu cục bộ ẩn danh (`clinic_lower_*` / `clinic_upper_*`) cần đúng kho ca tại máy để mở lại.
 - **Mở phiên (`Mở phiên` trong ngăn `Phiên ca: Lưu / Mở / Hoàn tác`):** Xác thực chữ ký `content_sha256` và `bundle_manifest_sha256` trước khi dựng lại cảnh 3D/MPR.
   - **Chống giả mạo phê duyệt khi mở lại phiên:** Tệp phiên không lưu cứng một trường "tư thế đã duyệt" tách rời; khi mở lại, phần mềm chỉ suy dẫn lại phương án đã duyệt nếu và chỉ nếu cả `implant_candidates` và `approved_plan` đều đã được bác sĩ người thật duyệt trong lịch sử hợp lệ, không có chỉnh sửa nào phát sinh sau thời điểm duyệt, và **luôn buộc chạy lại bộ kiểm tra an toàn hình học trực tiếp** trước khi cho phép xuất hồ sơ.
 
@@ -378,7 +378,7 @@ Tại Bước 9 (hoặc nút **`Xuất PDF`** / `Ctrl+P` trên thanh công cụ 
      2. Hồ sơ không bị khóa QC đầu vào và **đã được bác sĩ duyệt đủ chuỗi Bước 1 → Bước 9** (`Duyệt 9/9`).
      3. Vị trí trụ hiện tại khớp chính xác với phương án đã chốt duyệt ở Bước 8 và không có bất kỳ vi phạm an toàn giải phẫu nào.
      4. Đã gắn **bộ kit khoan hãng thật hợp lệ** khớp mã trụ và catalog tại máy (`READY_FOR_L6`; cấm dùng bộ kit mô phỏng `sim-K`, thiếu kit sẽ chặn với mã `MISSING_KIT`).
-   - Toàn bộ văn bản trong PDF đều đi qua cổng kiểm soát `ivn.report_guard` (mọi con số phải khớp dữ liệu JSON của ca; tuyệt đối không có PHI, đường dẫn máy trạm hay đơn vị `HU`/`D1–D4`). Trên bản cài độc lập **Path A** (`DIBIX_DATA_ROOT`), tệp báo cáo mặc định lưu tại `<DIBIX_DATA_ROOT>\reports\` (`DIBIX_REPORTS_DIR`); khi chạy môi trường dev không đặt biến này, thư mục dự phòng là `ImplantVN_demo_reports` trong thư mục người dùng.
+   - Toàn bộ văn bản trong PDF đều đi qua cổng kiểm soát `ivn.report_guard` (mọi con số phải khớp dữ liệu JSON của ca; tuyệt đối không có PHI, đường dẫn máy trạm hay đơn vị `HU`/`D1–D4`). Hiện tại `main_shell.py` lưu mặc định tệp PDF và XNav vào **`Path.home() / "ImplantVN_demo_reports"`** *(biến môi trường `DIBIX_REPORTS_DIR` đã được tầng khởi chạy Path A `app_paths.py` / `dibix_launcher.c` thiết lập sẵn tới `<DIBIX_DATA_ROOT>\reports\`, nhưng `main_shell.py` chưa nối đọc biến này)*.
 3. **Xuất gói tọa độ nghiên cứu XNav (`Xuất XNav (NGHIÊN CỨU)`):**
    - Đi qua cùng cổng kiểm định nghiêm ngặt như báo cáo PDF ở Bước 9, sinh gói tệp đóng dấu cứng **`RESEARCH ONLY`** chỉ dùng cho mục đích nghiên cứu đối chiếu kỹ thuật nội bộ — **tuyệt đối không dùng để dẫn đường phẫu thuật trên bệnh nhân**.
 
