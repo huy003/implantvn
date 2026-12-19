@@ -5,6 +5,7 @@ Khi mở phiên, giữ nguyên lịch sử duyệt và tạo ngăn xếp lệnh 
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from copy import copy
 from dataclasses import replace
 from pathlib import Path
@@ -13,6 +14,7 @@ from typing import Any, Callable, Optional
 from ..logic.implant_edit import Debouncer, EditPose
 from ..logic.real_sample import CLINIC_DATA_KIND
 from ..logic.session_state import (
+    CADCommandStack,
     CADState,
     SessionState,
     SessionStateError,
@@ -20,6 +22,7 @@ from ..logic.session_state import (
     _encode,
     _manifest_sha256,
     bundle_reference,
+    load_session,
     load_session_bundle,
     sample_bundle_reference,
 )
@@ -171,6 +174,10 @@ class ShellSessionAdapter:
         self._versions = {}
         self._recording_inputs = False
         self.suppressed = False
+        self._open_executor: Optional[ThreadPoolExecutor] = None
+        self._open_gen: int = 0
+        self._open_job: Any = None
+        self._open_timer: Any = None
         self.panel = _ShellPanel(
             capture=self.capture,
             install=self.install,
@@ -611,28 +618,150 @@ class ShellSessionAdapter:
                                 s.current_step, s.site_fdi, s.real_fdi_confirmed_by, workflow_mode=wf)
         return capture_shell_session(s, path, self._bundle_dir(bundle), cad)
 
-    def install(self, state: SessionState, bundle: Any) -> None:
-        if self._sync_timer is not None:
-            self._sync_timer.stop()
-            self._shell._before_case_change(opening_clinic=state.data_kind == CLINIC_DATA_KIND)
-            # The saved IOS transform wins over automatic demo registration.
-            self._reg._auto_done_for = bundle
-        scene = None
-        if self._scene_loader is not None:
-            scene = self._scene_loader(bundle)
-        restore_shell_session(self.session, state, bundle, scene)
-        want_patient = self.session.layers.mode == "patient_consultation"
-        if want_patient:
-            self.session.switch_mode("clinician")
+    @property
+    def is_open_busy(self) -> bool:
+        """True while a background session open (load + bundle verify) is in flight."""
+        return getattr(self, "_open_job", None) is not None
+
+    def _cancel_open_job(self) -> None:
+        self._open_gen = int(getattr(self, "_open_gen", 0)) + 1
+        timer = getattr(self, "_open_timer", None)
+        if timer is not None and callable(getattr(timer, "stop", None)):
+            timer.stop()
+        job = getattr(self, "_open_job", None)
+        self._open_job = None
+        if job is not None:
+            try:
+                job[0].cancel()
+            except Exception:  # noqa: BLE001
+                pass
+
+    @staticmethod
+    def _load_session_and_bundle(path: Path) -> tuple:
+        target = Path(path)
+        state = load_session(target)
+        bundle = load_session_bundle(target, state)
+        return state, bundle
+
+    def open_session_async(self, path: Path) -> Optional[SessionState]:
+        """Open a .ivnsess.json without stalling Qt main thread on bundle I/O + SHA-256 verification."""
+        import sys
+
+        qt_mod = sys.modules.get("qt")
+        if qt_mod is None or not callable(getattr(qt_mod, "QTimer", None)):
+            return self.panel.open(Path(path))
+        if self.is_open_busy:
+            return None
+        shell = self._shell
+        busy_fn = getattr(shell, "_set_busy_indicator", None) if shell is not None else None
+        target = Path(path)
+        self._open_gen = int(getattr(self, "_open_gen", 0)) + 1
+        gen = self._open_gen
+        if callable(busy_fn):
+            busy_fn(True, "Đang nạp ca từ phiên…")
+        if self._open_executor is None:
+            self._open_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ivn-sessopen")
+        future = self._open_executor.submit(self._load_session_and_bundle, target)
+        self._open_job = (future, gen, target)
+        timer = getattr(self, "_open_timer", None)
+        if timer is None:
+            parent = getattr(shell, "root_widget", None) if shell is not None else None
+            timer = qt_mod.QTimer(parent) if parent is not None else qt_mod.QTimer()
+            timer.setInterval(60)
+            timer.timeout.connect(self._poll_open_session)
+            self._open_timer = timer
+        timer.start()
+        return None
+
+    def _poll_open_session(self) -> None:
+        job = getattr(self, "_open_job", None)
+        if job is None:
+            timer = getattr(self, "_open_timer", None)
+            if timer is not None and callable(getattr(timer, "stop", None)):
+                timer.stop()
+            return
+        future, gen, target = job
+        shell = self._shell
+        if gen != int(getattr(self, "_open_gen", 0)) or (shell is not None and getattr(shell, "_closing", False)):
+            self._open_job = None
+            timer = getattr(self, "_open_timer", None)
+            if timer is not None and callable(getattr(timer, "stop", None)):
+                timer.stop()
+            busy_fn = getattr(shell, "_set_busy_indicator", None) if shell is not None else None
+            if callable(busy_fn):
+                busy_fn(False)
+            return
+        if not future.done():
+            return
+        self._open_job = None
+        timer = getattr(self, "_open_timer", None)
+        if timer is not None and callable(getattr(timer, "stop", None)):
+            timer.stop()
+        busy_fn = getattr(shell, "_set_busy_indicator", None) if shell is not None else None
+        panel = self.panel
         try:
-            if self._scene_sync is not None and scene is not None:
-                self._scene_sync(scene)
-            if self._on_installed is not None:
-                self._on_installed()
-            self.apply_cad(state.cad)
+            state, bundle = future.result()
+            stack = CADCommandStack(state.cad, state.gate, panel._apply_cad)
+            try:
+                panel._install(state, bundle)
+            except BaseException:
+                panel._stack = panel._bound = None
+                panel._pending_recovery = None
+                panel._stop_autosave_timer()
+                try:
+                    panel._notify_shell()
+                except Exception:  # noqa: BLE001
+                    pass
+                raise
+            panel._stack, panel._bound = stack, state
+            panel._last_saved_path = Path(target)
+            panel._dirty_since_save = False
+            panel._pending_recovery = None
+            panel._last_checkpoint_utc = None
+            panel._last_checkpoint_sha256 = None
+            panel._last_autosave_error = None
+            panel._autosave_case_key = panel._resolve_case_key(state)
+            panel._autosave_manager = panel._resolve_manager_for_case(panel._autosave_case_key)
+            panel._baseline_payload = panel._build_baseline_payload(state)
+            panel.check_for_recovery(notify=True)
+            panel._start_autosave_timer()
+            panel._notify_shell()
+        except Exception as exc:  # noqa: BLE001
+            self._status(f"BLOCKED: {exc}")
         finally:
-            if want_patient and self.session.gate.can_enter_patient_mode():
-                self.session.switch_mode("patient_consultation")
+            if callable(busy_fn):
+                busy_fn(False)
+
+    def install(self, state: SessionState, bundle: Any) -> None:
+        shell = self._shell
+        busy_fn = getattr(shell, "_set_busy_indicator", None) if shell is not None else None
+        if callable(busy_fn):
+            busy_fn(True, "Đang nạp ca từ phiên…")
+        try:
+            if self._sync_timer is not None:
+                self._sync_timer.stop()
+                self._shell._before_case_change(opening_clinic=state.data_kind == CLINIC_DATA_KIND)
+                # The saved IOS transform wins over automatic demo registration.
+                self._reg._auto_done_for = bundle
+            scene = None
+            if self._scene_loader is not None:
+                scene = self._scene_loader(bundle)
+            restore_shell_session(self.session, state, bundle, scene)
+            want_patient = self.session.layers.mode == "patient_consultation"
+            if want_patient:
+                self.session.switch_mode("clinician")
+            try:
+                if self._scene_sync is not None and scene is not None:
+                    self._scene_sync(scene)
+                if self._on_installed is not None:
+                    self._on_installed()
+                self.apply_cad(state.cad)
+            finally:
+                if want_patient and self.session.gate.can_enter_patient_mode():
+                    self.session.switch_mode("patient_consultation")
+        finally:
+            if callable(busy_fn):
+                busy_fn(False)
 
     def _set_windows(self, windows: Any) -> None:
         step = self._windows()

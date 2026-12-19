@@ -1305,6 +1305,9 @@ class _InSlicerDoctorQARunner:
                 return True
         ie_panel = getattr(shell, "implant_edit_panel", None)
         multi_panel = getattr(ie_panel, "multi_panel", None)
+        busy_bar = getattr(shell, "_busy_progress", None)
+        if busy_bar is not None and bool(_qt_attr_value(busy_bar, "visible", False)):
+            return True
         texts: List[str] = []
         for obj, attr in (
             (shell, "_status_label"),
@@ -1317,6 +1320,7 @@ class _InSlicerDoctorQARunner:
             (getattr(shell, "prosthetic_panel", None), "custom_abutment_qc_label"),
             (getattr(shell, "prosthetic_panel", None), "collision_label"),
             (ie_panel, "autoplan_label"),
+            (ie_panel, "verdict_label"),
             (multi_panel, "status"),
             (multi_panel, "papilla_label"),
             (multi_panel, "allonx_label"),
@@ -1527,16 +1531,32 @@ class _InSlicerDoctorQARunner:
         self._active_layout = "FourUp"
         checks: Dict[str, bool] = {}
 
+        shell_wait_timeout = max(180.0, float(self.args.step_timeout))
+        wait_shell = getattr(shell, "wait_async", None)
+        shell_wait_fn = (
+            (lambda: wait_shell(timeout_s=shell_wait_timeout))
+            if callable(wait_shell)
+            else None
+        )
         if is_first:
             if key == "real_lower" and chrome.welcome.open_lower_btn.enabled:
                 self._run_timed(
                     f"persona_a.{key}.open_case",
                     chrome.welcome.open_lower_btn.click,
+                    wait_fn=shell_wait_fn,
                 )
             else:
-                self._run_timed(f"persona_a.{key}.open_case", lambda: shell.open_case(key))
+                self._run_timed(
+                    f"persona_a.{key}.open_case",
+                    lambda: shell.open_case(key),
+                    wait_fn=shell_wait_fn,
+                )
         else:
-            self._run_timed(f"persona_a.{key}.open_case", lambda: shell.open_case(key))
+            self._run_timed(
+                f"persona_a.{key}.open_case",
+                lambda: shell.open_case(key),
+                wait_fn=shell_wait_fn,
+            )
         _pump(self.slicer, cycles=3)
 
         reg = shell.reg_panel
@@ -1953,7 +1973,11 @@ class _InSlicerDoctorQARunner:
 
         # Step 9 Draft PDF via StudioChrome TopBar & Audit tab + 7-domain QC dashboard
         self._click_step(9)
-        self._run_timed(f"persona_a.{key}.export_draft_pdf", chrome.topbar.pdf_btn.click)
+        self._run_timed(
+            f"persona_a.{key}.export_draft_pdf",
+            chrome.topbar.pdf_btn.click,
+            wait_fn=shell_wait_fn,
+        )
         _pump(self.slicer, cycles=2)
         pdf_path = Path(shell.pdf_output_dir) / f"report_{key}_DRAFT.pdf"
         pdf_ok = False
@@ -2036,9 +2060,12 @@ class _InSlicerDoctorQARunner:
                 self.slicer.mrmlScene.Clear(0)
                 _pump(self.slicer, cycles=3)
 
+                adapter_obj = getattr(shell, "session_adapter", None)
+                open_async = getattr(adapter_obj, "open_session_async", None) if adapter_obj is not None else None
                 self._run_timed(
                     f"persona_a.{key}.dod7_reopen_session",
-                    lambda: shell.session_panel.open(saved_path),
+                    (lambda: open_async(saved_path)) if callable(open_async) else (lambda: shell.session_panel.open(saved_path)),
+                    wait_fn=shell_wait_fn if callable(open_async) else None,
                 )
                 _pump(self.slicer, cycles=3)
                 reg_after = shell.reg_panel
@@ -2113,7 +2140,12 @@ class _InSlicerDoctorQARunner:
         self._active_layout = "FourUp"
 
         if getattr(shell.session.demo_bundle, "case_key", None) != key:
-            self._run_timed(f"persona_b.{key}.reopen_case", lambda: shell.open_case(key))
+            wait_shell = getattr(shell, "wait_async", None)
+            self._run_timed(
+                f"persona_b.{key}.reopen_case",
+                lambda: shell.open_case(key),
+                wait_fn=(lambda: wait_shell(timeout_s=max(180.0, float(self.args.step_timeout)))) if callable(wait_shell) else None,
+            )
             _pump(self.slicer, cycles=2)
 
         pb_dir = self.work_root / "persona_b_isolated"
@@ -2129,7 +2161,12 @@ class _InSlicerDoctorQARunner:
 
             # DQA-10: verify case still open & demo_mode is False (reopen via open_case if closed)
             if shell.session.demo_bundle is None:
-                self._run_timed(f"persona_b.{key}.reopen_in_audit", lambda: shell.open_case(key))
+                wait_shell = getattr(shell, "wait_async", None)
+                self._run_timed(
+                    f"persona_b.{key}.reopen_in_audit",
+                    lambda: shell.open_case(key),
+                    wait_fn=(lambda: wait_shell(timeout_s=max(180.0, float(self.args.step_timeout)))) if callable(wait_shell) else None,
+                )
                 _pump(self.slicer, cycles=2)
             audit_active = (shell.session.demo_mode is False) and (
                 getattr(shell.session.demo_bundle, "case_key", None) == key
@@ -2227,7 +2264,12 @@ class _InSlicerDoctorQARunner:
         self._run_timed(f"persona_c.{key}.switch_demo_mode", lambda: shell.set_workflow_mode("demo"))
         _pump(self.slicer, cycles=2)
         if getattr(shell.session.demo_bundle, "case_key", None) != key:
-            self._run_timed(f"persona_c.{key}.reopen_case", lambda: shell.open_case(key))
+            wait_shell = getattr(shell, "wait_async", None)
+            self._run_timed(
+                f"persona_c.{key}.reopen_case",
+                lambda: shell.open_case(key),
+                wait_fn=(lambda: wait_shell(timeout_s=max(180.0, float(self.args.step_timeout)))) if callable(wait_shell) else None,
+            )
             _pump(self.slicer, cycles=2)
 
         # Ensure Step 4 auto-registration completed with an applied transform before _drag_pose
@@ -2502,6 +2544,8 @@ class _InSlicerDoctorQARunner:
         if split is not None and hasattr(split, "setSizes"):
             split.setSizes([left, 1440 - left])
         self.cw.start(types.SimpleNamespace(mode="demo", case=None, headless_smoke=True))
+        if hasattr(self.cw.shell, "_prefer_async_open"):
+            self.cw.shell._prefer_async_open = True
 
         # DQA-05: Redirect ALL output providers BEFORE first click
         self._redirect_temp_providers(self.work_root)

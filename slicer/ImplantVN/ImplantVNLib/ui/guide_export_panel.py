@@ -78,6 +78,7 @@ from ..logic.guide_shrinkage_step import (
 )
 from ..logic.chairside_export import (
     Package,
+    _readonly_cs2_session_status,
     approval_required,
     is_clinic_case,
     require_export,
@@ -151,6 +152,24 @@ def _sanitize_status(text: str) -> str:
     from .chairside_panel import _sanitize_ui_status_text
 
     return _sanitize_ui_status_text(text)
+
+
+def _humanize_guide_ui_text(text: str) -> str:
+    """Replace internal engineering/preset identifiers with clean Vietnamese UI wording."""
+    return (
+        str(text or "")
+        .replace(" (sim-K)", " (chỉ mô phỏng)")
+        .replace("sim-K", "bộ mô phỏng")
+        .replace("sim-I", "trụ mô phỏng")
+        .replace("sim-S", "ống dẫn mô phỏng")
+        .replace("sdf/flying_edges", "lưới SDF/mặt đẳng trị")
+        .replace(" (sleeve_clearance_mm)", "")
+        .replace("sleeve_clearance_mm", "khe hở ống dẫn")
+        .replace(" (single_unsplinted)", "")
+        .replace("single_unsplinted", "một trụ đơn lẻ không nẹp")
+        .replace("ivn_estimated_no_bsr_formula", "ước tính nội bộ (chưa có công thức BSR)")
+        .replace("bsr_observed", "tham số quan sát từ BSR")
+    )
 
 
 def _is_ios_registration_error(message: Any) -> bool:
@@ -475,7 +494,7 @@ class GuideExportPanel:
         self._drill_warning = warning
         drill_layout.addWidget(warning)
         self.drill_kit = qt.QComboBox()
-        self.drill_kit.addItems(["Mô phỏng V2-03 (sim-K)", "Chưa chọn kit"])
+        self.drill_kit.addItems(["Mô phỏng V2-03 (chỉ mô phỏng)", "Chưa chọn kit"])
         _enforce_input_row_height(self.drill_kit, qt, min_px=26)
         drill_layout.addWidget(self.drill_kit)
         self.drill_kit.connect("currentIndexChanged(int)", self._refresh_drill)
@@ -516,11 +535,11 @@ class GuideExportPanel:
         self.export_button = qt.QPushButton(EXPORT_BUTTON_TEXT)
         if callable(getattr(self.export_button, "setToolTip", None)):
             self.export_button.setToolTip(EXPORT_BUTTON_TEXT)
-        self.export_button.clicked.connect(self._on_export)
+        self.export_button.clicked.connect(self._on_export_clicked)
         self.preview_button = qt.QPushButton("Xem trước nhanh (nháp)")
         if callable(getattr(self.preview_button, "setToolTip", None)):
             self.preview_button.setToolTip("Xem trước nhanh máng phẫu thuật (bản nháp, không dùng in STL)")
-        self.preview_button.clicked.connect(self._on_preview)
+        self.preview_button.clicked.connect(self._on_preview_clicked)
         buttons = qt.QVBoxLayout()
         if callable(getattr(buttons, "setSpacing", None)):
             buttons.setSpacing(4)
@@ -810,7 +829,7 @@ class GuideExportPanel:
             )
             self.last_sleeve_check = diag
             if hasattr(self, "sleeve_check_status"):
-                self.sleeve_check_status.setText(format_sleeve_diagnostic(diag))
+                self.sleeve_check_status.setText(_humanize_guide_ui_text(format_sleeve_diagnostic(diag)))
             return diag
         except (DecisionError, GuideError, MeshError, WorkflowGateError, frames.FrameError, ValueError, RuntimeError, TypeError) as exc:
             self.last_sleeve_check = None
@@ -952,7 +971,9 @@ class GuideExportPanel:
                        f"({check.undercut_area_mm2:.2f}/{check.region_area_mm2:.2f} mm²), "
                        f"giới hạn {check.max_fraction:.3%}.{extra}\nLPS ({vector}) · Cần bác sĩ xác nhận.")
             if hasattr(self, "sleeve_check_status") and self.last_sleeve_check is not None:
-                self.sleeve_check_status.setText(format_sleeve_diagnostic(self.last_sleeve_check))
+                self.sleeve_check_status.setText(
+                    _humanize_guide_ui_text(format_sleeve_diagnostic(self.last_sleeve_check))
+                )
             if not check.passed:
                 self._block_insertion(message)
             else:
@@ -1626,7 +1647,7 @@ class GuideExportPanel:
             )
             bundle_ui = dict(bundle)
             bundle_ui["diagnostics"] = diag_ui
-            status_text = format_guide_sleeve_qc_status(bundle_ui)
+            status_text = _humanize_guide_ui_text(format_guide_sleeve_qc_status(bundle_ui))
             self.last_sleeve_fit_qc = qc_items
             self.last_sleeve_fit_diagnostics = diag_ui
             self.sleeve_fit_qc_error = None
@@ -1677,7 +1698,7 @@ class GuideExportPanel:
             )
             bundle_ui = dict(bundle)
             bundle_ui["diagnostics"] = diag_ui
-            status_text = format_guide_print_support_qc_status(bundle_ui)
+            status_text = _humanize_guide_ui_text(format_guide_print_support_qc_status(bundle_ui))
             self.last_print_support_qc = qc_obj
             self.last_print_support_diagnostics = diag_ui
             self.print_support_qc_error = None
@@ -1970,7 +1991,7 @@ class GuideExportPanel:
             )
             bundle_ui = dict(bundle)
             bundle_ui["diagnostics"] = diag_ui
-            status_line = _first_status_line(format_guide_export_package_qc_status(bundle_ui))
+            status_line = _humanize_guide_ui_text(_first_status_line(format_guide_export_package_qc_status(bundle_ui)))
             overall = str(bundle_ui["overall_status"])
             metrics = diag_ui.get("metrics") if isinstance(diag_ui, dict) else {}
             f32_sec = diag_ui.get("stl_float32") if isinstance(diag_ui, dict) else {}
@@ -2038,7 +2059,7 @@ class GuideExportPanel:
                 )
             bundle_ui = dict(bundle)
             bundle_ui["diagnostics"] = diag_ui
-            status_line = _first_status_line(format_irrigation_drill_stackup_qc_status(bundle_ui))
+            status_line = _humanize_guide_ui_text(_first_status_line(format_irrigation_drill_stackup_qc_status(bundle_ui)))
             eff_status = str(bundle_ui["status"])
             self.last_irrigation_stackup_qc = qc_results
             self.last_irrigation_stackup_diagnostics = {
@@ -2103,7 +2124,7 @@ class GuideExportPanel:
             bundle_ui = dict(bundle)
             bundle_ui["diagnostics"] = diag_ui
             eff_status = str(bundle_ui["status"])
-            status_text = format_guide_sterilization_qc_status(bundle_ui)
+            status_text = _humanize_guide_ui_text(format_guide_sterilization_qc_status(bundle_ui))
             self.last_sterilization_qc = qc_results
             self.last_sterilization_diagnostics = {
                 "qc_kind": "guide_sterilization",
@@ -2169,7 +2190,7 @@ class GuideExportPanel:
             bundle_ui = dict(bundle)
             bundle_ui["diagnostics"] = diag_ui
             eff_status = str(bundle_ui["status"])
-            status_text = format_guide_shrinkage_qc_status(bundle_ui)
+            status_text = _humanize_guide_ui_text(format_guide_shrinkage_qc_status(bundle_ui))
             metrics = diag_ui.get("metrics") if isinstance(diag_ui, dict) else {}
             self.last_shrinkage_qc = qc_obj
             self.last_shrinkage_diagnostics = {
@@ -2377,6 +2398,51 @@ class GuideExportPanel:
         key = self._export_key()
         return key if key[2] is not None and key[3] is not None and not key[5] else None
 
+    def _export_gate_tooltip_and_enabled(self, ready: bool) -> Tuple[bool, str]:
+        """Read-only CS-2 export gate evaluation for export_button (never mutates ReviewGraph)."""
+        if not ready:
+            return False, EXPORT_BUTTON_TEXT
+        try:
+            needs_approval = bool(approval_required(self.session))
+        except Exception:  # noqa: BLE001 - fail closed
+            return False, "BLOCKED — Chưa kiểm tra được cổng duyệt CS-2."
+        if not needs_approval:
+            return True, EXPORT_BUTTON_TEXT
+        if self._has_multi_sleeve():
+            return False, MULTI_SLEEVE_CS2_BLOCK_MSG
+        try:
+            gate_state = _readonly_cs2_session_status(self.session)
+        except Exception:  # noqa: BLE001 - fail closed
+            return False, "BLOCKED — Chưa kiểm tra được cổng duyệt CS-2."
+        if gate_state.get("blocked", True):
+            reasons = gate_state.get("reasons") or ()
+            reason_txt = "; ".join(str(r) for r in reasons if r) or "Chưa đủ điều kiện duyệt CS-2."
+            return False, _sanitize_status(f"BLOCKED — {reason_txt}")
+        return True, EXPORT_BUTTON_TEXT
+
+    def _set_blocked_status(self, exc: Any) -> None:
+        if hasattr(self, "status") and hasattr(self.status, "setText"):
+            self.status.setText(_sanitize_status(f"BLOCKED — {exc}"))
+
+    def _on_preview_clicked(self, _checked: bool = False) -> None:
+        """Qt clicked slot wrapper: catches WorkflowGateError cleanly instead of raising into C++ event loop."""
+        try:
+            self._on_preview()
+        except WorkflowGateError as exc:
+            self._clear_preview()
+            self._set_blocked_status(exc)
+            if not self._disposed:
+                self.refresh()
+
+    def _on_export_clicked(self, _checked: bool = False) -> None:
+        """Qt clicked slot wrapper: catches WorkflowGateError cleanly instead of raising into C++ event loop."""
+        try:
+            self._on_export()
+        except WorkflowGateError as exc:
+            self._set_blocked_status(exc)
+            if not self._disposed:
+                self.refresh()
+
     def refresh(self) -> None:
         if self._disposed:
             return
@@ -2405,6 +2471,13 @@ class GuideExportPanel:
                 self.drill_box.collapsed = True
             self.step.reset()
             self.status.setText("")
+            # Only clear preview here if _preview_inputs wasn't tracked; otherwise the
+            # explicit mismatch check below preserves a freshly finished preview whose
+            # _preview_inputs already matches context (test_audit_a1121_22).
+            if self._preview_inputs is None and (
+                self.preview_node is not None or self.last_preview is not None
+            ):
+                self._clear_preview()
             self._clear_sleeve_fit_qc()
             self._clear_print_support_qc()
             self._clear_extended_qc()
@@ -2417,7 +2490,10 @@ class GuideExportPanel:
         ready = allowed and idle and not self._insertion_error
         self.preview_button.setEnabled(demo and ready)
         if hasattr(self, "export_button"):
-            self.export_button.setEnabled(ready)
+            export_enabled, export_tip = self._export_gate_tooltip_and_enabled(ready)
+            self.export_button.setEnabled(export_enabled)
+            if hasattr(self.export_button, "setToolTip"):
+                self.export_button.setToolTip(export_tip)
         if hasattr(self, "insertion_mode"):
             self.insertion_box.setEnabled(allowed)
             self.direction.setEnabled(self.insertion_mode.currentIndex == 1)

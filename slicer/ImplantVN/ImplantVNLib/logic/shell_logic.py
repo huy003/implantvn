@@ -692,9 +692,11 @@ class ShellSession:
             return None
         if self.plan_edit is not None:
             return self.plan_edit.current_pose
+        if self.demo_mode and not self.is_clinic_case() and self.draft_implant_pose is not None:
+            return self.draft_implant_pose
         if self.real_seed is not None:
             return EditPose.from_pose(self.real_seed)
-        return self.draft_implant_pose if self.demo_mode else None
+        return None
 
     def step_lock_reason(self, step_idx: int) -> Optional[str]:
         """Lý do khóa vì THIẾU DỮ LIỆU (ca thật); None nếu không có khóa này. Bước 4–9: danh sách thiếu tính được."""
@@ -977,14 +979,14 @@ class ShellSession:
         shutil.copy2(self.demo_bundle.pdf_path, out)
         return out
 
-    def export_draft_report(
+    def prepare_draft_report_payload(
         self,
         dest_dir: Path,
         *,
         drilling_sequence: Any = None,
         drill_protocol_inputs: Optional[Sequence[Any]] = None,
-    ) -> Path:
-        """PDF nháp ca thật, dùng pose hiện tại và không ghi trạng thái duyệt."""
+    ) -> Tuple[List[Dict[str, Any]], str, Path]:
+        """Pure-Python/NumPy draft PDF data builder (thread-safe; zero Qt calls)."""
         if self.layers.mode != "clinician":
             raise WorkflowGateError("Chế độ tư vấn bệnh nhân chỉ cho phép xem: không xuất PDF nháp")
         if self.gate.is_intake_blocked:
@@ -1037,7 +1039,22 @@ class ShellSession:
              "items": _draft_measurement_items(b, pose)},
             drill_section,
         ]
-        return _render_draft_pdf(sections, b.case_id, Path(dest_dir) / f"report_{b.case_key}_DRAFT.pdf")
+        return sections, b.case_id, Path(dest_dir) / f"report_{b.case_key}_DRAFT.pdf"
+
+    def export_draft_report(
+        self,
+        dest_dir: Path,
+        *,
+        drilling_sequence: Any = None,
+        drill_protocol_inputs: Optional[Sequence[Any]] = None,
+    ) -> Path:
+        """PDF nháp ca thật, dùng pose hiện tại và không ghi trạng thái duyệt."""
+        sections, case_id, target = self.prepare_draft_report_payload(
+            dest_dir,
+            drilling_sequence=drilling_sequence,
+            drill_protocol_inputs=drill_protocol_inputs,
+        )
+        return _render_draft_pdf(sections, case_id, target)
 
     def export_xnav_research(self, dest_dir: Path, actor: str) -> Dict[str, Path]:
         """G02/G05: xuất gói XNav NGHIÊN CỨU (RESEARCH ONLY) của implant đã chọn; cùng cổng duyệt như xuất PDF."""
