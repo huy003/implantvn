@@ -6,7 +6,7 @@ import logging
 import math
 import re
 from threading import Event
-from typing import Any, Dict, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from ivn.phi_f06_guard import PhiF06GuardError, validate_clean_identifier
 from ivn.review import ReviewGraph
@@ -154,8 +154,15 @@ def _resolve_index_node_uid(index: Any, combo_box: Any, qt_mod: Any) -> str:
                 _LOG.debug("MultiImplantPanel._resolve_index_node_uid slicer unavailable (%s)", type(exc).__name__)
             qt_ns = getattr(qt_mod, "Qt", None)
             user_role = getattr(qt_ns, "UserRole", None) if qt_ns is not None else None
-            if user_role is not None and user_role not in roles:
-                roles.append(user_role)
+            if user_role is not None:
+                try:
+                    uid_role_fallback = int(user_role) + 1
+                    if uid_role_fallback not in roles:
+                        roles.append(uid_role_fallback)
+                except (TypeError, ValueError) as exc:
+                    _LOG.debug("MultiImplantPanel._resolve_index_node_uid UserRole+1 skipped (%s)", type(exc).__name__)
+                if user_role not in roles:
+                    roles.append(user_role)
             for role in roles:
                 try:
                     val = data_fn(role)
@@ -167,12 +174,17 @@ def _resolve_index_node_uid(index: Any, combo_box: Any, qt_mod: Any) -> str:
         node_fn = getattr(combo_box, "nodeFromIndex", None)
         if callable(node_fn):
             try:
-                node = node_fn(index)
-                get_id = getattr(node, "GetID", None) if node is not None else None
-                if callable(get_id):
-                    nid = get_id()
-                    if isinstance(nid, str) and nid.strip():
-                        return str.__str__(nid).strip()
+                row_attr = getattr(index, "row", None)
+                raw_row = row_attr() if callable(row_attr) else row_attr
+                if raw_row is not None and not isinstance(raw_row, bool):
+                    row_idx = int(raw_row)
+                    if row_idx >= 0:
+                        node = node_fn(row_idx)
+                        get_id = getattr(node, "GetID", None) if node is not None else None
+                        if callable(get_id):
+                            nid = get_id()
+                            if isinstance(nid, str) and nid.strip():
+                                return str.__str__(nid).strip()
             except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
                 _LOG.debug("MultiImplantPanel._resolve_index_node_uid nodeFromIndex skipped (%s)", type(exc).__name__)
     return ""

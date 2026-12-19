@@ -901,12 +901,18 @@ def test_r2_p0_1_and_p2_1_mrml_phi_f06_html_sanitization_and_rename_observer() -
             return str(value)
 
     class _FakeIndex:
-        def __init__(self, text: str, uid: str) -> None:
+        def __init__(self, text: str, uid: Optional[str], row: int = 0) -> None:
             self._text = text
             self._uid = uid
+            self._row = row
 
-        def data(self, role: Any) -> str:
-            if role == 256:  # UserRole / UIDRole
+        def row(self) -> int:
+            return self._row
+
+        def data(self, role: Any) -> Any:
+            if role == 256:  # Real Slicer 5.8.1 PythonQt: Qt.UserRole returns None!
+                return None
+            if role == 257:  # Real Slicer 5.8.1 PythonQt: Qt.UserRole + 1 holds MRML node ID!
                 return self._uid
             return self._text
 
@@ -984,6 +990,20 @@ def test_r2_p0_1_and_p2_1_mrml_phi_f06_html_sanitization_and_rename_observer() -
     opt_known = NS(text="samples")
     delegate.initStyleOption(opt_known, _FakeIndex("samples", "vtkMRMLMarkupsFiducialNode_S"))
     assert opt_known.text == "Điểm thành trong Ti-base"
+
+    # Real Slicer 5.8.1 fallback: data(UserRole) is None, data(UserRole+1) is None,
+    # box.nodeFromIndex(QModelIndex) raises ValueError, box.nodeFromIndex(int_row) succeeds!
+    row_nodes = {0: NS(GetID=lambda: "vtkMRMLModelNode12")}
+
+    def _node_from_index(arg: Any) -> Any:
+        if not isinstance(arg, int) or isinstance(arg, bool):
+            raise ValueError("nodeFromIndex requires int row in Slicer 5.8.1 PythonQt")
+        return row_nodes.get(arg)
+
+    row_box = NS(nodeFromIndex=_node_from_index)
+    qt_ns = NS(Qt=NS(UserRole=256))
+    assert mip._resolve_index_node_uid(_FakeIndex("PatientID=X", "vtkMRMLModelNode12", row=0), row_box, qt_ns) == "vtkMRMLModelNode12"
+    assert mip._resolve_index_node_uid(_FakeIndex("PatientID=X", None, row=0), row_box, qt_ns) == "vtkMRMLModelNode12"
 
     # P2-1: Rename observer re-applies safe Vietnamese label, verifies node ID on deferred timer, removes on switch/dispose
     class _ObservableNode:
