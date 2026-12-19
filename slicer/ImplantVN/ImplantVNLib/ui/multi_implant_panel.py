@@ -42,6 +42,30 @@ ALLONX_QC_KEYS: Tuple[str, ...] = (
     "provisional_pickup",
 )
 
+_BUSY_TEXT_VI = "Đang tính..."
+_QUIET_MARKUPS_KEYS = frozenset({"axis", "samples"})
+
+
+def _widget_text(lbl: Any) -> str:
+    val = getattr(lbl, "text", "")
+    return str((val() if callable(val) else val) or "")
+
+
+def _quiet_markups_display(node: Any, key: str) -> None:
+    """Hide overlapping 2D/3D text callouts on auxiliary markups nodes."""
+    if key not in _QUIET_MARKUPS_KEYS or node is None:
+        return
+    get_disp = getattr(node, "GetDisplayNode", None)
+    disp = get_disp() if callable(get_disp) else None
+    if disp is None:
+        return
+    if hasattr(disp, "SetTextScale") and callable(disp.SetTextScale):
+        disp.SetTextScale(0.0)
+    if hasattr(disp, "SetPropertiesLabelVisibility") and callable(disp.SetPropertiesLabelVisibility):
+        disp.SetPropertiesLabelVisibility(False)
+    if hasattr(disp, "SetPointLabelsVisibility") and callable(disp.SetPointLabelsVisibility):
+        disp.SetPointLabelsVisibility(False)
+
 _TOKEN_VI_MAP: Tuple[Tuple[str, str], ...] = (
     ("ivn_estimated_no_bsr_formula", "ước lượng ImplantVN"),
     ("bsr_observed", "tham khảo BSR"),
@@ -236,11 +260,13 @@ _CAD = (
 class MultiImplantPanel:
     _papilla_future = None
     _papilla_cancel = None
+    _papilla_prev_label_text = None
     papilla_qc_bundle = None
     papilla_qc_error = None
     papilla_label = None
     _allonx_future = None
     _allonx_cancel = None
+    _allonx_prev_label_text = None
     _allonx_generation = 0
     _allonx_submitted_gen = None
     allonx_qc_bundles = None
@@ -264,10 +290,12 @@ class MultiImplantPanel:
         self.preview_node = None
         self._papilla_future = None
         self._papilla_cancel = None
+        self._papilla_prev_label_text = None
         self.papilla_qc_bundle = None
         self.papilla_qc_error = None
         self._allonx_future = None
         self._allonx_cancel = None
+        self._allonx_prev_label_text = None
         self._allonx_generation = 0
         self._allonx_submitted_gen = None
         self.allonx_qc_bundles = _empty_allonx_bundles()
@@ -319,7 +347,13 @@ class MultiImplantPanel:
             box.noneEnabled = True
             box.setMRMLScene(slicer.mrmlScene)
             box.setCurrentNode(None)
-            box.connect("currentNodeChanged(vtkMRMLNode*)", self.invalidate)
+            if key in _QUIET_MARKUPS_KEYS:
+                box.connect(
+                    "currentNodeChanged(vtkMRMLNode*)",
+                    lambda selected=None, _k=key, _b=box: self._on_aux_node_changed(_k, selected, _b),
+                )
+            else:
+                box.connect("currentNodeChanged(vtkMRMLNode*)", self.invalidate)
             parent.addWidget(box)
             self.nodes[key] = box
 
@@ -787,8 +821,16 @@ class MultiImplantPanel:
                 self._observers.append((node, node.AddObserver(event, self.invalidate)))
         return node
 
+    def _on_aux_node_changed(self, key: str, selected: Any = None, box: Any = None) -> None:
+        node = selected if selected is not None else (
+            box.currentNode() if box is not None and callable(getattr(box, "currentNode", None)) else None
+        )
+        _quiet_markups_display(node, key)
+        self.invalidate()
+
     def _points(self, key, minimum):
         node = self._watch(self.nodes[key].currentNode())
+        _quiet_markups_display(node, key)
         points = points_from_markups_node(node, minimum=minimum)
         if len(points) != node.GetNumberOfControlPoints():
             raise ValueError("Còn mốc chưa đặt")
@@ -899,9 +941,15 @@ class MultiImplantPanel:
                 cancel_event,
                 "step7_multi_implant",
             )
+            pap_lbl = getattr(self, "papilla_label", None)
+            if pap_lbl is not None and callable(getattr(pap_lbl, "setText", None)):
+                if getattr(self, "_papilla_prev_label_text", None) is None:
+                    self._papilla_prev_label_text = _widget_text(pap_lbl)
+                pap_lbl.setText(_BUSY_TEXT_VI)
         except Exception:
             self._papilla_future = None
             self._papilla_cancel = None
+            self._papilla_prev_label_text = None
             self.papilla_qc_bundle = None
             self.papilla_qc_error = "QC_UNAVAILABLE"
             if getattr(self, "papilla_label", None) is not None:
@@ -910,6 +958,34 @@ class MultiImplantPanel:
                         None, error_code="QC_UNAVAILABLE"
                     )
                 )
+
+    def _restore_papilla_busy_label(self) -> None:
+        prev = getattr(self, "_papilla_prev_label_text", None)
+        self._papilla_prev_label_text = None
+        lbl = getattr(self, "papilla_label", None)
+        if lbl is None or not callable(getattr(lbl, "setText", None)):
+            return
+        if prev is not None:
+            lbl.setText(prev)
+        elif _widget_text(lbl) == _BUSY_TEXT_VI:
+            lbl.setText("")
+
+    def _restore_allonx_busy_label(self) -> None:
+        prev = getattr(self, "_allonx_prev_label_text", None)
+        self._allonx_prev_label_text = None
+        lbl = getattr(self, "allonx_label", None)
+        if lbl is None or not callable(getattr(lbl, "setText", None)):
+            return
+        if prev is not None:
+            lbl.setText(prev)
+        elif _widget_text(lbl) == _BUSY_TEXT_VI:
+            lbl.setText("")
+
+    def _clear_busy_label_only(self, label_attr: str, prev_attr: str) -> None:
+        setattr(self, prev_attr, None)
+        lbl = getattr(self, label_attr, None)
+        if lbl is not None and callable(getattr(lbl, "setText", None)) and _widget_text(lbl) == _BUSY_TEXT_VI:
+            lbl.setText("")
 
     def _start_allonx_qc(self):
         """Submit decoupled Wave 25/26 multi-unit / All-on-X QC on background worker (zero MRML/ReviewGraph)."""
@@ -932,10 +1008,16 @@ class MultiImplantPanel:
                 cantilever_pair,
                 cancel_event,
             )
+            allonx_lbl = getattr(self, "allonx_label", None)
+            if allonx_lbl is not None and callable(getattr(allonx_lbl, "setText", None)):
+                if getattr(self, "_allonx_prev_label_text", None) is None:
+                    self._allonx_prev_label_text = _widget_text(allonx_lbl)
+                allonx_lbl.setText(_BUSY_TEXT_VI)
         except Exception:
             self._allonx_future = None
             self._allonx_cancel = None
             self._allonx_submitted_gen = None
+            self._allonx_prev_label_text = None
             if getattr(self, "allonx_label", None) is not None:
                 self.allonx_label.setText("QC đa trụ / All-on-X: UNKNOWN (chưa tính được)")
 
@@ -950,6 +1032,7 @@ class MultiImplantPanel:
         self._allonx_future = None
         if af is not None:
             af.cancel()
+        self._allonx_prev_label_text = None
         self.allonx_qc_bundles = _empty_allonx_bundles()
         self._allonx_raw_bundles = {}
         if getattr(self, "allonx_label", None) is not None:
@@ -1045,6 +1128,7 @@ class MultiImplantPanel:
         self._papilla_future = None
         if pf is not None:
             pf.cancel()
+        self._papilla_prev_label_text = None
         self.papilla_qc_bundle = None
         self.papilla_qc_error = None
         if getattr(self, "papilla_label", None) is not None:
@@ -1085,19 +1169,31 @@ class MultiImplantPanel:
             or (cancel_ev is not None and cancel_ev.is_set())
             or submitted_gen != getattr(self, "_allonx_generation", 0)
         ):
+            self._clear_busy_label_only("allonx_label", "_allonx_prev_label_text")
             self._stop_timer_if_idle()
             return
         try:
             raw_results = af.result()
         except Exception:
-            raw_results = None
+            self._allonx_prev_label_text = None
+            if getattr(self, "allonx_label", None) is not None:
+                self.allonx_label.setText("QC đa trụ / All-on-X: UNKNOWN (chưa tính được)")
+            self._stop_timer_if_idle()
+            return
         if (
             getattr(self, "_disposed", False)
             or submitted_gen != getattr(self, "_allonx_generation", 0)
-            or not isinstance(raw_results, dict)
         ):
+            self._clear_busy_label_only("allonx_label", "_allonx_prev_label_text")
             self._stop_timer_if_idle()
             return
+        if not isinstance(raw_results, dict) or not raw_results:
+            self._restore_allonx_busy_label()
+            self._stop_timer_if_idle()
+            if hasattr(self, "editors") and hasattr(self, "add_button"):
+                self._sync()
+            return
+        self._allonx_prev_label_text = None
         bundles = _empty_allonx_bundles()
         for key in ("passive_fit", "mua_drawpath", "bar_framework", "overdenture_locator"):
             if key in raw_results:
@@ -1106,6 +1202,7 @@ class MultiImplantPanel:
         self.allonx_qc_bundles = bundles
         self._allonx_raw_bundles = raw_results
         self._apply_allonx_to_report()
+        self._clear_busy_label_only("allonx_label", "_allonx_prev_label_text")
         self._stop_timer_if_idle()
         if hasattr(self, "editors") and hasattr(self, "add_button"):
             self._sync()
@@ -1119,11 +1216,13 @@ class MultiImplantPanel:
         cancel_ev = getattr(self, "_papilla_cancel", None)
         self._papilla_cancel = None
         if cancel_ev is not None and cancel_ev.is_set():
+            self._clear_busy_label_only("papilla_label", "_papilla_prev_label_text")
             self._stop_timer_if_idle()
             return
         try:
             worker_bundle = pf.result()
             if worker_bundle is None:
+                self._restore_papilla_busy_label()
                 self._stop_timer_if_idle()
                 return
             session = getattr(self, "session", None)
@@ -1143,6 +1242,7 @@ class MultiImplantPanel:
             pap_text = papilla_step.format_papilla_platform_qc_status(
                 None, error_code="QC_UNAVAILABLE"
             )
+        self._papilla_prev_label_text = None
         if getattr(self, "papilla_label", None) is not None:
             self.papilla_label.setText(pap_text)
         if getattr(getattr(self, "step", None), "result", None) is not None:

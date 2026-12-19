@@ -999,6 +999,8 @@ class ChairsidePanel:
         drill_box = getattr(guide, "drill_box", None)
         drill_kit = getattr(guide, "drill_kit", None)
         if not can_drill:
+            if is_advanced and getattr(self, "_quick_box", None) is drill_box:
+                self._quick_box = None
             msg = (
                 "Đã mở Bước 7 · Bảng khoan: ca phòng khám / kiểm định cần bộ kit hãng đã đối chiếu "
                 "(không tự kích hoạt kit mô phỏng V2-03)."
@@ -1009,21 +1011,56 @@ class ChairsidePanel:
             self.refresh()
             return True
         if drill_box is not None:
-            self._quick_box = drill_box
+            if not is_advanced:
+                self._quick_box = drill_box
+            elif getattr(self, "_quick_box", None) is drill_box:
+                self._quick_box = None
             drill_box.collapsed = False
+            set_vis = getattr(drill_box, "setVisible", None)
+            if callable(set_vis):
+                set_vis(True)
             refresh_drill = getattr(guide, "_refresh_drill", None)
             if callable(refresh_drill) and getattr(guide, "drill_panel", None) is None:
                 refresh_drill()
         self.refresh()
+        if is_advanced and drill_box is not None:
+            drill_box.collapsed = False
+            set_vis = getattr(drill_box, "setVisible", None)
+            if callable(set_vis):
+                set_vis(True)
         focus_target = drill_kit if drill_kit is not None else drill_box
-        if focus_target is not None and hasattr(focus_target, "setFocus"):
+        if focus_target is not None and callable(getattr(focus_target, "setFocus", None)):
             focus_target.setFocus()
         try:
             import qt
 
+            def _resolve_scroll_area():
+                if is_advanced and focus_target is not None:
+                    parent_fn = getattr(focus_target, "parentWidget", None)
+                    node = parent_fn() if callable(parent_fn) else None
+                    seen = set()
+                    for _ in range(64):
+                        if node is None or id(node) in seen:
+                            break
+                        seen.add(id(node))
+                        if callable(getattr(node, "ensureWidgetVisible", None)):
+                            vis = getattr(node, "visible", True)
+                            if bool(vis() if callable(vis) else vis):
+                                return node
+                        parent_fn = getattr(node, "parentWidget", None)
+                        node = parent_fn() if callable(parent_fn) else None
+                return getattr(self, "scroll", None)
+
             def reveal():
-                if not getattr(shell, "_closing", False) and focus_target is not None and hasattr(self, "scroll"):
-                    self.scroll.ensureWidgetVisible(focus_target)
+                if getattr(shell, "_closing", False) or getattr(guide, "_disposed", False):
+                    return
+                scroller = _resolve_scroll_area()
+                if (
+                    focus_target is not None
+                    and scroller is not None
+                    and callable(getattr(scroller, "ensureWidgetVisible", None))
+                ):
+                    scroller.ensureWidgetVisible(focus_target)
 
             if hasattr(qt, "QTimer") and hasattr(qt.QTimer, "singleShot"):
                 qt.QTimer.singleShot(0, reveal)

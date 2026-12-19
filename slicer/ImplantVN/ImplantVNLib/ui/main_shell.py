@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 import math
 import os
+import re
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
@@ -297,19 +298,35 @@ def _format_clinician_gate_note(note_vi: str) -> str:
     return text
 
 
+_CATALOG_PATH_WITH_FILE_RE = re.compile(
+    r"\bfile\s+config/catalogs/real_catalog\.local\.json",
+    re.IGNORECASE,
+)
+
+
+def _sanitize_catalog_path_note(text: str) -> str:
+    """Replace raw local catalog paths with Vietnamese copy without duplicating ``file``."""
+    out = text.replace(
+        "Thiếu catalog implant tại máy: config/catalogs/real_catalog.local.json",
+        "Thiếu catalog implant thật tại máy (cần nạp file cấu hình catalog hãng)",
+    )
+    out = _CATALOG_PATH_WITH_FILE_RE.sub(
+        lambda m: f"{m.group(0)[:4]} cấu hình catalog hãng tại máy",
+        out,
+    )
+    out = out.replace(
+        "config/catalogs/real_catalog.local.json",
+        "file cấu hình catalog hãng tại máy",
+    )
+    return out
+
+
 def _format_clinician_missing_note(step_idx: int, note: str) -> str:
     """Sanitize raw catalog paths and deduplicate nested ``Bước X đang khóa`` prefixes."""
     text = str(note or "").strip()
     if not text:
         return ""
-    text = text.replace(
-        "Thiếu catalog implant tại máy: config/catalogs/real_catalog.local.json",
-        "Thiếu catalog implant thật tại máy (cần nạp file cấu hình catalog hãng)",
-    )
-    text = text.replace(
-        "config/catalogs/real_catalog.local.json",
-        "file cấu hình catalog hãng tại máy",
-    )
+    text = _sanitize_catalog_path_note(text)
     dup_prefix = f"Bước {step_idx} đang khóa vì thiếu dữ liệu: "
     if text.startswith(dup_prefix):
         rest = text[len(dup_prefix):].strip()
@@ -1152,15 +1169,7 @@ class ImplantVNShellView:
 
     def _set_status(self, message: str) -> None:
         if self._status_label is not None:
-            raw = str(message)
-            raw = raw.replace(
-                "Thiếu catalog implant tại máy: config/catalogs/real_catalog.local.json",
-                "Thiếu catalog implant thật tại máy (cần nạp file cấu hình catalog hãng)",
-            )
-            raw = raw.replace(
-                "config/catalogs/real_catalog.local.json",
-                "file cấu hình catalog hãng tại máy",
-            )
+            raw = _sanitize_catalog_path_note(str(message))
             text = _sanitize_ui_status_text(raw)
             if hasattr(self._status_label, "setToolTip"):
                 self._status_label.setToolTip(text)
@@ -1407,6 +1416,14 @@ class ImplantVNShellView:
         if self.chairside is not None and self.session.demo_bundle is bundle:
             self.chairside.prepare_masks()
 
+    def _flush_ui_events(self) -> None:
+        if self._status_label is not None and callable(getattr(self._status_label, "repaint", None)):
+            self._status_label.repaint()
+        app = getattr(qt, "QApplication", None) if qt is not None else None
+        proc = getattr(app, "processEvents", None) if app is not None else None
+        if callable(proc):
+            proc()
+
     def _on_load_demo(self) -> None:
         if self._loading or self._closing or self.session.layers.mode != "clinician":
             return
@@ -1418,6 +1435,9 @@ class ImplantVNShellView:
         self._set_status(f"Đang nạp ca {str(key).upper()} (~10-20 giây)...")
         loaded = False
         try:
+            self._flush_ui_events()
+            if self._closing:
+                return
             self._before_case_change()
             self.demo_loader(key)
             scene = getattr(self.session, "demo_scene", None)
@@ -1576,7 +1596,10 @@ class ImplantVNShellView:
                 self._set_status(ACTOR_REQUIRED_MESSAGE_VI)
             else:
                 note = self.session.missing_note(step_idx) if self.session.demo_mode else None
-                self._set_status(f"Đang mở Bước {step_idx}." + (f" (xem tự do) {note}" if note else ""))
+                self._set_status(
+                    f"Đang mở Bước {step_idx}."
+                    + (" (xem tự do — thiếu dữ liệu; xem chi tiết bên dưới)" if note else "")
+                )
         except Exception as exc:  # noqa: BLE001
             self._set_status(f"BLOCKED: {exc}")
         self.refresh()
