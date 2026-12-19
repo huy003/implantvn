@@ -128,6 +128,7 @@ if defined IMPLANTVN_SLICER_EXE set "IMPLANTVN_SLICER_EXE=%IMPLANTVN_SLICER_EXE:
 if defined SLICER_EXE set "SLICER_EXE=%SLICER_EXE:"=%"
 if defined IMPLANTVN_SLICER_EXE if exist "%IMPLANTVN_SLICER_EXE%" if not exist "%IMPLANTVN_SLICER_EXE%\*" set "EXE=%IMPLANTVN_SLICER_EXE%"
 if not defined EXE if defined SLICER_EXE if exist "%SLICER_EXE%" if not exist "%SLICER_EXE%\*" set "EXE=%SLICER_EXE%"
+if not defined EXE if exist "%IMPLANTVN_ROOT%\slicer-runtime\Slicer.exe" if not exist "%IMPLANTVN_ROOT%\slicer-runtime\Slicer.exe\*" set "EXE=%IMPLANTVN_ROOT%\slicer-runtime\Slicer.exe"
 if defined EXE goto prepare_launch
 set "BEST_MINOR=-1"
 set "BEST_PATCH=-1"
