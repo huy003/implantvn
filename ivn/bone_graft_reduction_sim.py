@@ -15,13 +15,22 @@ Grid & coordinate conventions (aligned with ``ivn.geom.grid``, ``ivn.frames``,
   voxel index ``[i, j, k, 1]`` to ``CBCT_LPS`` (mm).
 - All functions are strictly non-destructive (never mutate caller-owned masks or arrays).
 - All scalar clinical thresholds are exposed as explicit configurable keyword parameters
-  with documented defaults (``preset_source="guideline_default"``). Per
-  ``docs/research/BSR_OSS_EXHAUSTION_TRACKER.json`` (``BSR-SINUS-GRAFT``) and
-  ``config/presets/sinus_bsr_observed.json``, BSR provides no formula or threshold for
-  sinus floor elevation, bone grafting, socket jumping gap, or alveolar bone reduction
-  planes; defaults align with ``config/presets/socket_engagement_qc_ivn.json``
-  (``max_ungrafted_jumping_gap_mm=2.0``) and ``config/presets/lateral_sinus_window_qc_ivn.json``
-  (``2.0 mm`` clearance).
+  with documented defaults (``preset_source="guideline_default"``). Verified against:
+  * **BSR floor (clean-room, zero copied code/pseudocode):**
+    ``K5_sinus_graft_bone_dossier.md`` (S1–S2, P7), ``docs/research/R-08_bsr_exhaustion_part1.md`` §1
+    (``BSR-SINUS-GRAFT``), ``parity_audit/ALGORITHM_TRANSFER_MATRIX.csv`` (``H03``), and
+    ``config/presets/sinus_bsr_observed.json`` confirm BSR has zero sinus-lift, bone-graft,
+    socket jumping-gap, or bone-reduction plane formulas (only soft-tissue gingiva inflation).
+    Observed BSR nerve-clearance default ``2.0 mm`` (``BSP!0x140b2ade0``, ``R-14``/``R-16``,
+    ``BSP!0x1414859d0``) matches ``DEFAULT_MIN_HAZARD_CLEARANCE_MM``.
+  * **OSS references (clean-room algorithmic parity; MIT, zero copied code):**
+    ``dentistry-implant-planner/dentistry/plan_safety.py`` (``SAFETY_MARGIN_MM=2.00``),
+    ``ridge.py`` (``WIDTH_BELOW_CREST_MM=1.0``, FOV-limited sinus label refusal, CBCT gain drift
+    reinforcing F06), ``implants.py`` (``6.0–8.0 mm`` short band); and
+    ``Dental-CBCT-Viewer/src/core/safety.ts`` & ``guideValidate.ts`` (``nerve: 2 mm`` clearance;
+    ``sinus: 1 mm``). Defaults also align with ``config/presets/socket_engagement_qc_ivn.json``
+    (``max_ungrafted_jumping_gap_mm=2.0``) and ``config/presets/lateral_sinus_window_qc_ivn.json``
+    (``2.0 mm`` clearance). Remaining 11 cloned OSS repos contain no matching algorithms.
   Note on thickened Schneiderian mucosa (matching ``ivn.sinus_lift``): callers passing
   ``sinus_mask`` to :func:`estimate_sinus_graft_dome_volume` should supply the full bony
   sinus cavity mask rather than an air-only lumen mask when mucosal thickening is present.
