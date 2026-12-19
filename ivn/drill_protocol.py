@@ -20,6 +20,7 @@ from ivn.catalog import (
     _ALLOWED_DRILL_ROLES,
     _DRILL_ROLE_STAGE,
     _PARTIAL_DEPTH_DRILL_ROLES,
+    _SHA256_LOWER_RE,
 )
 from ivn.decision.model import ImplantPlan
 from ivn.guide import (
@@ -75,6 +76,8 @@ class ProtocolKitSpec(DrillKitSpec):
     drills: Tuple[DrillSpec, ...] = ()
     drill_stop: Optional[DrillStopSpec] = None
     enforce_declared_order: bool = False
+    document_revision: Optional[str] = None
+    document_pdf_sha256: Optional[str] = None
 
     def __post_init__(self) -> None:
         super().__post_init__()
@@ -185,6 +188,13 @@ def build_drilling_sequence(plan: ImplantPlan, sleeve: SleeveSpec, kit: Protocol
         raise GuideError("Độ sâu khoan không hữu hạn")
     if type(kit.enforce_declared_order) is not bool:
         raise GuideError("enforce_declared_order phải là bool")
+    if kit.document_revision is not None or kit.document_pdf_sha256 is not None:
+        if (
+            not _identifier(kit.document_revision)
+            or type(kit.document_pdf_sha256) is not str
+            or _SHA256_LOWER_RE.fullmatch(kit.document_pdf_sha256) is None
+        ):
+            raise GuideError("Thiếu hoặc sai document_revision / document_pdf_sha256 của tài liệu hãng")
     if not isinstance(kit.drills, tuple) or len(kit.drills) < 3:
         raise GuideError("Thiếu trình tự tối thiểu 3 bước (initial/lance/pilot, twist, shaping/tap/final)")
     refs = set()

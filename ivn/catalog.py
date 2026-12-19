@@ -1896,10 +1896,12 @@ def generate_commercial_catalog_template(
             "handpiece": "kit_ref must match kit.kit_ref; 0 < short_mm < long_mm.",
             "drill_stop": "outer_diameter_mm - inner_diameter_mm >= 2 * min_wall_mm; 0 < opening_angle_deg < 360.",
             "drill_protocol": (
-                "Per-(implant_ref, sleeve_ref) ordered sequence (>= 2 steps, recommended pilot -> twist -> "
-                "shaping/final) with strictly increasing diameter_mm <= implant.diameter_mm, "
-                "diameter_mm < sleeve.inner_diameter_mm, working_length_mm in available_drill_lengths_mm "
-                "and >= implant.length_mm + sleeve.offset_mm + sleeve.height_mm + lip_height_mm + drill_tip_length_mm."
+                "Per-(implant_ref, sleeve_ref) ordered sequence (>= 3 steps, initial/lance/pilot -> twist -> "
+                "shaping/tap/final; partial-depth crestal drill roles are disallowed) with strictly increasing "
+                "diameter_mm <= implant.diameter_mm, diameter_mm < sleeve.inner_diameter_mm, "
+                "working_length_mm in available_drill_lengths_mm and strictly > "
+                "implant.length_mm + sleeve.offset_mm + sleeve.height_mm + lip_height_mm + drill_tip_length_mm "
+                "(printed-collar mode; flush shoulder is rejected)."
             ),
         },
         "template_status": COMMERCIAL_TEMPLATE_PLACEHOLDER_LABEL,
@@ -2275,8 +2277,13 @@ def _validate_provenance_block(
     prefix: str,
     strict_provenance: bool,
     errors: list[dict[str, str]],
-) -> None:
-    """Validate structured vendor document provenance block without echoing raw values."""
+) -> dict[str, str] | None:
+    """Validate structured vendor document provenance block without echoing raw values.
+
+    Returns ``{"document_code", "revision", "pdf_sha256"}`` only when those three
+    identifying fields pass validation (callers must still gate exposure on overall
+    ``valid is True`` and zero PHI/placeholder findings).
+    """
     def add_err(code: str, field_path: str, message: str) -> None:
         errors.append({
             "code": code,
@@ -2287,10 +2294,12 @@ def _validate_provenance_block(
 
     if type(prov_raw) is not dict:
         add_err("INVALID_PROVENANCE", prefix, "Provenance block must be a JSON object.")
-        return
+        return None
 
+    ids_ok = True
     for req_key in ("document_code", "revision"):
         if not _identifier(prov_raw.get(req_key)):
+            ids_ok = False
             add_err(
                 "INVALID_PROVENANCE",
                 f"{prefix}.{req_key}",
@@ -2298,7 +2307,8 @@ def _validate_provenance_block(
             )
 
     sha_val = prov_raw.get("pdf_sha256")
-    if type(sha_val) is not str or _SHA256_LOWER_RE.fullmatch(sha_val) is None:
+    sha_ok = type(sha_val) is str and _SHA256_LOWER_RE.fullmatch(sha_val) is not None
+    if not sha_ok:
         add_err(
             "INVALID_PROVENANCE_SHA256",
             f"{prefix}.pdf_sha256",
@@ -2413,6 +2423,14 @@ def _validate_provenance_block(
             f"{prefix}.verified_at",
             "Provenance verified_at is required when human_verified is true or strict_provenance is enabled.",
         )
+
+    if ids_ok and sha_ok:
+        return {
+            "document_code": prov_raw["document_code"],
+            "revision": prov_raw["revision"],
+            "pdf_sha256": sha_val,
+        }
+    return None
 
 
 def _validate_catalog_implant_items(
@@ -2770,6 +2788,7 @@ def validate_commercial_catalog_bundle(
         step_count: int = 0,
         is_placeholder: bool = False,
         phi_detected: bool = False,
+        provenance_summary: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         error_codes = sorted({e["code"] for e in errors})
         missing_only_codes = {
@@ -2795,7 +2814,7 @@ def validate_commercial_catalog_bundle(
             valid = False
             clinic_unlock_allowed = False
 
-        return {
+        report: dict[str, Any] = {
             "schema": COMMERCIAL_VALIDATION_SCHEMA,
             "valid": valid,
             "status": status,
@@ -2817,6 +2836,9 @@ def validate_commercial_catalog_bundle(
             "errors": errors,
             "warnings": warnings,
         }
+        if valid and provenance_summary is not None:
+            report["provenance_summary"] = dict(provenance_summary)
+        return report
 
     if not catalog_provided:
         add_err("CATALOG_MISSING", "catalog", "$", "No commercial catalog file was provided.")
@@ -2889,6 +2911,7 @@ def _validate_commercial_dicts(
         step_count: int = 0,
         is_placeholder: bool = False,
         phi_detected: bool = False,
+        provenance_summary: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         error_codes = sorted({e["code"] for e in errors})
         missing_only_codes = {
@@ -2914,7 +2937,7 @@ def _validate_commercial_dicts(
             valid = False
             clinic_unlock_allowed = False
 
-        return {
+        report: dict[str, Any] = {
             "schema": COMMERCIAL_VALIDATION_SCHEMA,
             "valid": valid,
             "status": status,
@@ -2936,6 +2959,9 @@ def _validate_commercial_dicts(
             "errors": errors,
             "warnings": warnings,
         }
+        if valid and provenance_summary is not None:
+            report["provenance_summary"] = dict(provenance_summary)
+        return report
 
     # 1. PHI & F06 density scan FIRST across full raw payloads (zero echo).
     phi_findings = scan_catalog_phi(catalog_raw, target="catalog")
@@ -2967,9 +2993,10 @@ def _validate_commercial_dicts(
         if isinstance(val, bool) or not _identifier(val):
             add_err("MISSING_PROVENANCE", "catalog", f"$.{key}", f"Required provenance field '{key}' must be a non-empty trimmed string.")
 
-    # 3b. Structured vendor document provenance block (R-CAT1-8..12).
+    # 3b. Structured vendor document provenance block (R-CAT1-8..12, R-CAT1-14).
+    prov_summary: dict[str, str] | None = None
     if "provenance" in catalog_raw:
-        _validate_provenance_block(
+        prov_summary = _validate_provenance_block(
             catalog_raw.get("provenance"),
             target="catalog",
             prefix="$.provenance",
@@ -3267,27 +3294,28 @@ def _validate_commercial_dicts(
 
     avail_lengths_raw = kit_obj.get("available_drill_lengths_mm")
     avail_lengths: set[Fraction] | None = None
-    if avail_lengths_raw is not None:
-        if not isinstance(avail_lengths_raw, list) or not avail_lengths_raw:
-            add_err("INVALID_DRILL_LENGTHS", kit_target, f"{kit_prefix}.available_drill_lengths_mm", "available_drill_lengths_mm must be a non-empty list of finite positive lengths.")
-        else:
-            avail_lengths = set()
-            for idx, lv in enumerate(avail_lengths_raw):
-                f_len = _check_finite_number(
-                    lv,
-                    target=kit_target,
-                    field_path=f"{kit_prefix}.available_drill_lengths_mm[{idx}]",
-                    errors=errors,
-                    min_val=4.0,
-                    max_val=80.0,
-                    range_code="INVALID_DRILL_LENGTHS",
-                )
-                if f_len is not None:
-                    frac_len = _dec(f_len)
-                    if frac_len in avail_lengths:
-                        add_err("DUPLICATE_DRILL_LENGTH", kit_target, f"{kit_prefix}.available_drill_lengths_mm[{idx}]", "Duplicate value in available_drill_lengths_mm.")
-                    else:
-                        avail_lengths.add(frac_len)
+    if avail_lengths_raw is None:
+        add_err("INVALID_DRILL_LENGTHS", kit_target, f"{kit_prefix}.available_drill_lengths_mm", "Drill kit must declare a non-empty available_drill_lengths_mm list.")
+    elif not isinstance(avail_lengths_raw, list) or not avail_lengths_raw:
+        add_err("INVALID_DRILL_LENGTHS", kit_target, f"{kit_prefix}.available_drill_lengths_mm", "available_drill_lengths_mm must be a non-empty list of finite positive lengths.")
+    else:
+        avail_lengths = set()
+        for idx, lv in enumerate(avail_lengths_raw):
+            f_len = _check_finite_number(
+                lv,
+                target=kit_target,
+                field_path=f"{kit_prefix}.available_drill_lengths_mm[{idx}]",
+                errors=errors,
+                min_val=4.0,
+                max_val=80.0,
+                range_code="INVALID_DRILL_LENGTHS",
+            )
+            if f_len is not None:
+                frac_len = _dec(f_len)
+                if frac_len in avail_lengths:
+                    add_err("DUPLICATE_DRILL_LENGTH", kit_target, f"{kit_prefix}.available_drill_lengths_mm[{idx}]", "Duplicate value in available_drill_lengths_mm.")
+                else:
+                    avail_lengths.add(frac_len)
 
     # Handpiece validation
     hp_raw = kit_obj.get("handpiece")
@@ -3305,25 +3333,29 @@ def _validate_commercial_dicts(
         if short_mm is not None and long_mm is not None and _dec(short_mm) >= _dec(long_mm):
             add_err("INVALID_HANDPIECE", kit_target, f"{kit_prefix}.handpiece.short_mm", "Handpiece short_mm must be strictly < long_mm.")
 
-    # Optional drill_stop geometry validation
+    # Required drill_stop geometry validation (matches build_drilling_sequence parity).
     stop_inner_mm: float | None = None
+    stop_outer_mm: float | None = None
     stop_raw = kit_obj.get("drill_stop")
-    if stop_raw is not None:
-        if not isinstance(stop_raw, dict):
-            add_err("INVALID_DRILL_STOP", kit_target, f"{kit_prefix}.drill_stop", "drill_stop must be a JSON object or null.")
-        else:
-            s_in = _check_finite_number(stop_raw.get("inner_diameter_mm"), target=kit_target, field_path=f"{kit_prefix}.drill_stop.inner_diameter_mm", errors=errors, min_val=0.5, max_val=20.0, range_code="INVALID_DRILL_STOP")
-            s_out = _check_finite_number(stop_raw.get("outer_diameter_mm"), target=kit_target, field_path=f"{kit_prefix}.drill_stop.outer_diameter_mm", errors=errors, min_val=0.9, max_val=30.0, range_code="INVALID_DRILL_STOP")
-            s_wall = _check_finite_number(stop_raw.get("min_wall_mm"), target=kit_target, field_path=f"{kit_prefix}.drill_stop.min_wall_mm", errors=errors, min_val=0.1, max_val=10.0, range_code="INVALID_DRILL_STOP")
-            s_ang = _check_finite_number(stop_raw.get("opening_angle_deg"), target=kit_target, field_path=f"{kit_prefix}.drill_stop.opening_angle_deg", errors=errors, min_val=1.0, max_val=359.0, range_code="INVALID_DRILL_STOP")
-            if s_in is not None and s_out is not None:
-                if _dec(s_out) <= _dec(s_in):
-                    add_err("INVALID_DRILL_STOP", kit_target, f"{kit_prefix}.drill_stop.outer_diameter_mm", "drill_stop outer_diameter_mm must be > inner_diameter_mm.")
-                elif s_wall is not None and (_dec(s_out) - _dec(s_in)) < 2 * _dec(s_wall):
-                    add_err("DRILL_STOP_WALL_TOO_THIN", kit_target, f"{kit_prefix}.drill_stop.outer_diameter_mm", "drill_stop wall thickness (outer - inner)/2 is below min_wall_mm.")
-            if s_in is not None:
-                stop_inner_mm = s_in
-            _ = s_ang
+    if stop_raw is None:
+        add_err("INVALID_DRILL_STOP", kit_target, f"{kit_prefix}.drill_stop", "Drill kit must include a valid drill_stop object for READY_FOR_L6.")
+    elif not isinstance(stop_raw, dict):
+        add_err("INVALID_DRILL_STOP", kit_target, f"{kit_prefix}.drill_stop", "drill_stop must be a JSON object.")
+    else:
+        s_in = _check_finite_number(stop_raw.get("inner_diameter_mm"), target=kit_target, field_path=f"{kit_prefix}.drill_stop.inner_diameter_mm", errors=errors, min_val=0.5, max_val=20.0, range_code="INVALID_DRILL_STOP")
+        s_out = _check_finite_number(stop_raw.get("outer_diameter_mm"), target=kit_target, field_path=f"{kit_prefix}.drill_stop.outer_diameter_mm", errors=errors, min_val=0.9, max_val=30.0, range_code="INVALID_DRILL_STOP")
+        s_wall = _check_finite_number(stop_raw.get("min_wall_mm"), target=kit_target, field_path=f"{kit_prefix}.drill_stop.min_wall_mm", errors=errors, min_val=0.1, max_val=10.0, range_code="INVALID_DRILL_STOP")
+        s_ang = _check_finite_number(stop_raw.get("opening_angle_deg"), target=kit_target, field_path=f"{kit_prefix}.drill_stop.opening_angle_deg", errors=errors, min_val=1.0, max_val=359.0, range_code="INVALID_DRILL_STOP")
+        if s_in is not None and s_out is not None:
+            if _dec(s_out) <= _dec(s_in):
+                add_err("INVALID_DRILL_STOP", kit_target, f"{kit_prefix}.drill_stop.outer_diameter_mm", "drill_stop outer_diameter_mm must be > inner_diameter_mm.")
+            elif s_wall is not None and (_dec(s_out) - _dec(s_in)) < 2 * _dec(s_wall):
+                add_err("DRILL_STOP_WALL_TOO_THIN", kit_target, f"{kit_prefix}.drill_stop.outer_diameter_mm", "drill_stop wall thickness (outer - inner)/2 is below min_wall_mm.")
+        if s_in is not None:
+            stop_inner_mm = s_in
+        if s_out is not None:
+            stop_outer_mm = s_out
+        _ = s_ang
 
     # 7. Drill protocol validation (strictly increasing diameters & kit/sleeve/implant consistency).
     proto_raw = kit_obj.get("drill_protocol")
@@ -3405,12 +3437,36 @@ def _validate_commercial_dicts(
                 continue
             if imp_info is not None and slv_info is not None and isinstance(imp_ref, str):
                 covered_implant_refs.add(imp_ref)
+            if slv_info is not None:
+                if (
+                    stop_inner_mm is not None
+                    and slv_info["contact_diameter_mm"] > 0
+                    and _dec(stop_inner_mm) >= _dec(slv_info["contact_diameter_mm"])
+                ):
+                    add_err(
+                        "INVALID_DRILL_STOP",
+                        "bundle",
+                        f"{p_path}.sleeve_ref",
+                        "drill_stop inner_diameter_mm must be strictly less than sleeve contact diameter.",
+                    )
+                if (
+                    stop_outer_mm is not None
+                    and slv_info["inner_diameter_mm"] > 0
+                    and _dec(stop_outer_mm) <= _dec(slv_info["inner_diameter_mm"])
+                ):
+                    add_err(
+                        "INVALID_DRILL_STOP",
+                        "bundle",
+                        f"{p_path}.sleeve_ref",
+                        "drill_stop outer_diameter_mm must be strictly greater than sleeve inner_diameter_mm.",
+                    )
             if len(steps_raw) < 3:
                 add_err("SHORT_DRILL_PROTOCOL", kit_target, steps_path, "Commercial drill_protocol must have >= 3 steps (initial/lance/pilot, twist, shaping/tap/final).")
 
             prev_diam: Fraction | None = None
             prev_stage: int = -1
             step_stages: list[tuple[int, int, str, str]] = []
+            step_index_presence: list[tuple[bool, str]] = []
             seen_step_refs: set[str] = set()
             seen_step_ids: set[str] = set()
             for s_idx, step in enumerate(steps_raw):
@@ -3420,9 +3476,12 @@ def _validate_commercial_dicts(
                     continue
                 step_count += 1
                 if "step_index" in step:
+                    step_index_presence.append((True, f"{sp}.step_index"))
                     s_num = step["step_index"]
                     if type(s_num) is not int or s_num != s_idx + 1:
                         add_err("DRILL_PROTOCOL_BAD_STEP_ORDER", kit_target, f"{sp}.step_index", "step_index must be sequential 1..N integers.")
+                else:
+                    step_index_presence.append((False, f"{sp}.step_index"))
 
                 d_ref = step.get("drill_ref")
                 if isinstance(d_ref, bool) or not _identifier(d_ref):
@@ -3559,14 +3618,32 @@ def _validate_commercial_dicts(
                                 "Drill working_length_mm equals total reach (collar_height_mm == 0); flush shoulder is prohibited in printed-collar mode.",
                             )
                         elif collar_mm is not None:
-                            expected_collar = float(wl_frac - total_reach)
-                            if abs(collar_mm - expected_collar) > 1e-6:
+                            if _dec(collar_mm) <= 0:
                                 add_err(
                                     "DRILL_COLLAR_HEIGHT_MISMATCH",
                                     "bundle",
                                     f"{sp}.collar_height_mm",
-                                    "Drill collar_height_mm does not match working_length_mm minus total drill depth.",
+                                    "Drill collar_height_mm must be > 0 when working_length_mm exceeds total drill depth.",
                                 )
+                            else:
+                                expected_collar = float(wl_frac - total_reach)
+                                if abs(collar_mm - expected_collar) > 1e-6:
+                                    add_err(
+                                        "DRILL_COLLAR_HEIGHT_MISMATCH",
+                                        "bundle",
+                                        f"{sp}.collar_height_mm",
+                                        "Drill collar_height_mm does not match working_length_mm minus total drill depth.",
+                                    )
+
+            if step_index_presence and any(present for present, _ in step_index_presence):
+                for present, idx_path in step_index_presence:
+                    if not present:
+                        add_err(
+                            "DRILL_PROTOCOL_BAD_STEP_ORDER",
+                            kit_target,
+                            idx_path,
+                            "step_index must be declared on all steps when used on any step.",
+                        )
 
             if step_stages:
                 first_idx, first_stage, _first_role, first_path = step_stages[0]
@@ -3610,4 +3687,5 @@ def _validate_commercial_dicts(
         step_count=step_count,
         is_placeholder=is_placeholder,
         phi_detected=phi_detected,
+        provenance_summary=prov_summary,
     )

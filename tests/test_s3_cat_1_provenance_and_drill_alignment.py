@@ -205,12 +205,16 @@ def _build_sequence_from_bundle(bundle: dict, protocol_index: int = 0):
     )
     hp_d = kit_d["handpiece"]
     hp = HandpiecePreset(hp_d["ref"], hp_d["kit_ref"], hp_d["short_mm"], hp_d["long_mm"], hp_d["source"])
-    stop_d = kit_d["drill_stop"]
-    stop = DrillStopSpec(
-        stop_d["inner_diameter_mm"],
-        stop_d["outer_diameter_mm"],
-        stop_d["min_wall_mm"],
-        stop_d["opening_angle_deg"],
+    stop_d = kit_d.get("drill_stop")
+    stop = (
+        DrillStopSpec(
+            stop_d["inner_diameter_mm"],
+            stop_d["outer_diameter_mm"],
+            stop_d["min_wall_mm"],
+            stop_d["opening_angle_deg"],
+        )
+        if stop_d is not None
+        else None
     )
     drills = tuple(
         DrillSpec(
@@ -222,9 +226,10 @@ def _build_sequence_from_bundle(bundle: dict, protocol_index: int = 0):
         )
         for st in proto["steps"]
     )
+    avail_raw = kit_d.get("available_drill_lengths_mm")
     kit = ProtocolKitSpec(
         kit_d["drill_tip_length_mm"],
-        tuple(kit_d["available_drill_lengths_mm"]),
+        tuple(avail_raw) if avail_raw is not None else None,
         kit_d["kit_ref"],
         tuple(kit_d["compatible_implant_refs"]),
         hp,
@@ -438,6 +443,31 @@ def test_partial_depth_roles_blocked_with_exact_message_and_code(
             lambda b: b["drill_kit"]["drill_protocol"][0]["steps"][0].update({"working_length_mm": 24.0}),
             "DRILL_LENGTH_NOT_IN_KIT",
         ),
+        # Partial step_index (R-CAT1-5/6 parity)
+        (
+            lambda b: b["drill_kit"]["drill_protocol"][0]["steps"][1].pop("step_index"),
+            "DRILL_PROTOCOL_BAD_STEP_ORDER",
+        ),
+        # Missing available_drill_lengths_mm (R-CAT1-5 parity)
+        (
+            lambda b: b["drill_kit"].pop("available_drill_lengths_mm"),
+            "INVALID_DRILL_LENGTHS",
+        ),
+        # Missing drill_stop (R-CAT1-5 parity)
+        (
+            lambda b: b["drill_kit"].pop("drill_stop"),
+            "INVALID_DRILL_STOP",
+        ),
+        # drill_stop bore >= sleeve contact diameter (R-CAT1-5 parity)
+        (
+            lambda b: b["drill_kit"]["drill_stop"].update({"inner_diameter_mm": 6.8, "outer_diameter_mm": 8.0}),
+            "INVALID_DRILL_STOP",
+        ),
+        # drill_stop outer <= sleeve inner diameter (R-CAT1-5 parity)
+        (
+            lambda b: b["drill_kit"]["drill_stop"].update({"inner_diameter_mm": 2.0, "outer_diameter_mm": 5.0}),
+            "INVALID_DRILL_STOP",
+        ),
     ],
 )
 def test_contract_parity_rejections_match_guide_error(
@@ -594,6 +624,16 @@ def test_exact_fraction_flush_minus_1ulp_and_plus_01_boundaries(
     seq = _build_sequence_from_bundle(ok_b)
     assert all(s.tip_depth_mm == exact_total for s in seq.steps)
     assert all(s.collar_height_mm == 0.1 for s in seq.steps)
+
+    # 4. Contradictory collar_height_mm == 0.0 on sub-micron non-flush drill -> rejected
+    sub_wl = exact_total + 5e-7
+    zero_collar_b = _make(sub_wl, 0.0)
+    rep_zc = validate_commercial_catalog_bundle(
+        _write_json(tmp_path / "zero_collar.json", zero_collar_b),
+        strict_provenance=True,
+    )
+    assert rep_zc["valid"] is False
+    assert "DRILL_COLLAR_HEIGHT_MISMATCH" in rep_zc["summary"]["error_codes"]
 
 
 # ---------------------------------------------------------------------------
@@ -834,6 +874,85 @@ def test_real_unlock_two_gate_enforcement_and_zero_echo(tmp_path: Path, monkeypa
 
 
 # ---------------------------------------------------------------------------
+# R-CAT1-14: Bind document revision & pdf_sha256 into drill export records
+# ---------------------------------------------------------------------------
+
+def test_provenance_revision_and_pdf_sha256_bound_in_export_records(tmp_path: Path) -> None:
+    from ivn.report_data import build_drill_protocol_section, build_drill_protocol_table
+
+    bundle = _valid_bundle_dict(with_provenance=True)
+    rep = validate_commercial_catalog_bundle(
+        _write_json(tmp_path / "bound.json", bundle),
+        strict_provenance=True,
+    )
+    assert rep["valid"] is True and rep["status"] == "READY_FOR_L6"
+    prov_summary = rep["provenance_summary"]
+    assert prov_summary == {
+        "document_code": "TDC-IFU-2026-01",
+        "revision": "Rev B",
+        "pdf_sha256": _VALID_SHA256,
+    }
+
+    # Failing/PHI/placeholder bundles must NOT leak provenance_summary.
+    bad_b = _valid_bundle_dict(with_provenance=True)
+    bad_b["source_note"] = "secret.patient@clinic.vn"
+    bad_rep = validate_commercial_catalog_bundle(
+        _write_json(tmp_path / "bound_bad.json", bad_b),
+        strict_provenance=True,
+    )
+    assert bad_rep["valid"] is False
+    assert "provenance_summary" not in bad_rep
+
+    # Attach provenance_summary to ProtocolKitSpec -> emitted in table & section.
+    base_seq = _build_sequence_from_bundle(bundle)
+    bound_kit = replace(
+        base_seq.kit,
+        document_revision=prov_summary["revision"],
+        document_pdf_sha256=prov_summary["pdf_sha256"],
+    )
+    bound_seq = build_drilling_sequence(base_seq.plan, base_seq.sleeve, bound_kit, base_seq.catalog_review)
+    table = build_drill_protocol_table(bound_seq)
+    assert table["document_revision"] == "Rev B"
+    assert table["document_pdf_sha256"] == _VALID_SHA256
+    section = build_drill_protocol_section(bound_seq, site_fdi=46)
+    assert any(
+        it["label"] == "Tài liệu hãng (phiên bản / SHA-256 PDF)"
+        and "Rev B" in it["value"]
+        and _VALID_SHA256 in it["value"]
+        for it in section["items"]
+    )
+
+    # Unpaired or malformed revision / pdf_sha256 must fail closed.
+    for bad_kwargs in (
+        {"document_revision": "Rev B", "document_pdf_sha256": None},
+        {"document_revision": None, "document_pdf_sha256": _VALID_SHA256},
+        {"document_revision": " ", "document_pdf_sha256": _VALID_SHA256},
+        {"document_revision": "Rev B", "document_pdf_sha256": _VALID_SHA256.upper()},
+        {"document_revision": "Rev B", "document_pdf_sha256": "deadbeef"},
+    ):
+        with pytest.raises(GuideError):
+            build_drilling_sequence(
+                base_seq.plan,
+                base_seq.sleeve,
+                replace(base_seq.kit, **bad_kwargs),
+                base_seq.catalog_review,
+            )
+
+
+def test_commercial_kit_template_field_guide_matches_s3_cat_1(tmp_path: Path) -> None:
+    created = cat_mod.generate_commercial_catalog_template(tmp_path)
+    kit_tpl = json.loads(created["kit_template"].read_text(encoding="utf-8"))
+    dp_guide = kit_tpl["_FIELD_GUIDE"]["drill_protocol"]
+    assert ">= 3 steps" in dp_guide
+    assert "strictly >" in dp_guide
+    assert "partial-depth crestal drill roles are disallowed" in dp_guide
+    assert ">= 2 steps" not in dp_guide
+    rep = validate_commercial_catalog_bundle(created["catalog_template"], created["kit_template"])
+    assert rep["status"] == "PLACEHOLDER_ONLY"
+    assert "F06_DENSITY_CLAIM_DETECTED" not in rep["summary"]["error_codes"]
+
+
+# ---------------------------------------------------------------------------
 # Static hygiene: Python 3.9 AST & zero bare except / except: pass
 # ---------------------------------------------------------------------------
 
@@ -842,6 +961,7 @@ def test_real_unlock_two_gate_enforcement_and_zero_echo(tmp_path: Path, monkeypa
     [
         "ivn/catalog.py",
         "ivn/drill_protocol.py",
+        "ivn/report_data.py",
         "slicer/ImplantVN/ImplantVNLib/logic/real_unlock.py",
     ],
 )
