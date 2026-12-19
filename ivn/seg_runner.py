@@ -26,6 +26,7 @@ from __future__ import annotations
 from concurrent.futures import CancelledError
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import errno
 import gzip
 import hashlib
 import io
@@ -180,6 +181,15 @@ WEIGHTS_MANIFEST_STATUSES: frozenset[str] = frozenset(
 _SAFE_MANIFEST_ID_RE = re.compile(r"^[A-Za-z0-9._@:+-]{1,128}$")
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _WEIGHTS_HASH_CHUNK_BYTES: int = 1024 * 1024
+_MAX_WEIGHTS_MANIFEST_BYTES: int = 1024 * 1024
+_OFFLINE_ENV_LOCK_KEYS: frozenset[str] = frozenset(
+    {
+        "HF_HUB_OFFLINE",
+        "TRANSFORMERS_OFFLINE",
+        "NO_ALBUMENTATIONS_UPDATE",
+        "PYTORCH_CUDA_ALLOC_CONF",
+    }
+)
 ISLAND_FILTER_EXCLUDED_LABELS: frozenset[int] = frozenset({5})
 HAZARD_LABEL_NAME_PARTS: tuple[str, ...] = ("canal", "nerve", "sinus")
 _ISOLATED_PYTHON_ENV_KEYS: frozenset[str] = frozenset(
@@ -728,15 +738,21 @@ def _is_existing_symlink_or_junction(path: Path) -> bool:
 
 
 def _path_chain_has_symlink(path: Path) -> bool:
-    """Check *path* (even if not yet created) and every existing ancestor for symlinks/junctions."""
-    cur = Path(os.path.abspath(os.fspath(path)))
-    while True:
-        parent = cur.parent
-        if parent == cur:
-            break
-        if _is_existing_symlink_or_junction(cur) and not _is_allowed_os_root_symlink(cur):
-            return True
-        cur = parent
+    """Check *path* (even if not yet created) and every existing ancestor for symlinks/junctions.
+
+    Walks both the raw lexical path (so ``evil_symlink/../real`` cannot be collapsed away)
+    and ``os.path.abspath(path)`` (so relative paths also validate ancestors above CWD).
+    """
+    candidates = (path, Path(os.path.abspath(os.fspath(path))))
+    for start in candidates:
+        cur = start
+        while True:
+            parent = cur.parent
+            if parent == cur:
+                break
+            if _is_existing_symlink_or_junction(cur) and not _is_allowed_os_root_symlink(cur):
+                return True
+            cur = parent
     return False
 
 
@@ -964,6 +980,7 @@ def terminate_process_tree(proc: subprocess.Popen[Any], *, grace_seconds: float 
                     shell=False,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
+                    creationflags=_WIN_CREATE_NO_WINDOW,
                     timeout=10.0,
                     check=False,
                 )
@@ -1477,6 +1494,9 @@ def build_subprocess_env(
         raise SegmentationError(f"Invalid resolved_device: {resolved_device!r}")
 
     env = _strip_isolated_python_env(dict(os.environ if base_env is None else base_env))
+    for key in list(env):
+        if key.upper() in _OFFLINE_ENV_LOCK_KEYS:
+            env.pop(key, None)
     env["PYTHONUTF8"] = "1"
     env["HF_HUB_OFFLINE"] = "1"
     env["TRANSFORMERS_OFFLINE"] = "1"
@@ -1501,10 +1521,16 @@ def build_subprocess_env(
             torch_root = parent_dir
         else:
             torch_root = m_dir
+        for key in list(env):
+            if key.upper() == "TORCH_HOME":
+                env.pop(key, None)
         env["TORCH_HOME"] = str(torch_root / "torch_cache")
     else:
         raw_seg_home = env.get("IVN_SEG_HOME", "")
         if isinstance(raw_seg_home, str) and raw_seg_home.strip() and "\x00" not in raw_seg_home:
+            for key in list(env):
+                if key.upper() == "TORCH_HOME":
+                    env.pop(key, None)
             env["TORCH_HOME"] = str(Path(raw_seg_home.strip()) / "torch_cache")
     if resolved_device == "mps":
         env["PYTORCH_ENABLE_MPS_FALLBACK"] = "1"
@@ -1528,10 +1554,19 @@ def _validate_manifest_relpath(raw: object, field_label: str) -> tuple[str, ...]
     """Validate a manifest relative path and return safe path parts (no '..', drive, or root)."""
     if type(raw) is not str or not raw.strip() or "\x00" in raw or "\\" in raw:
         raise SegmentationError(f"Invalid {field_label} in weights manifest")
-    if raw.startswith("/") or ":" in raw:
-        raise SegmentationError(f"Absolute or drive-qualified {field_label} forbidden in weights manifest")
-    parts = tuple(part for part in raw.split("/") if part)
-    if not parts or any(part in (".", "..") for part in parts) or "//" in raw:
+    if raw.startswith("/") or raw.endswith("/") or ":" in raw or "//" in raw:
+        raise SegmentationError(f"Absolute, trailing-slash, or drive-qualified {field_label} forbidden in weights manifest")
+    parts = tuple(raw.split("/"))
+    if (
+        not parts
+        or any(
+            not part
+            or not part.strip()
+            or part in (".", "..")
+            or part != part.rstrip(" .")
+            for part in parts
+        )
+    ):
         raise SegmentationError(f"Unsafe relative path in weights manifest ({field_label})")
     return parts
 
@@ -1707,12 +1742,50 @@ def verify_weights_manifest(
     man_stream_flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
     try:
         man_fd = os.open(os.fspath(manifest_p), man_stream_flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP or _is_existing_symlink_or_junction(manifest_p):
+            return _weights_manifest_report(
+                status="SYMLINK_REJECTED",
+                require_pinned=require_pinned,
+                pinned=False,
+                errors=["SYMLINK_IN_MANIFEST_PATH"],
+            )
+        if isinstance(exc, FileNotFoundError):
+            return _weights_manifest_report(
+                status="MISSING",
+                require_pinned=require_pinned,
+                pinned=False,
+                errors=["MANIFEST_NOT_FOUND"],
+            )
+        raise SegmentationError("Unable to read weights manifest") from None
+
+    try:
+        man_fd_st = os.fstat(man_fd)
+        if not stat.S_ISREG(man_fd_st.st_mode):
+            return _weights_manifest_report(
+                status="MISSING",
+                require_pinned=require_pinned,
+                pinned=False,
+                errors=["MANIFEST_NOT_REGULAR_FILE"],
+            )
+        if man_fd_st.st_size > _MAX_WEIGHTS_MANIFEST_BYTES:
+            raise SegmentationError("Weights manifest exceeds maximum allowed size")
         with os.fdopen(man_fd, "rb", closefd=True) as mfh:
-            manifest_raw = mfh.read().decode("utf-8")
+            man_fd = -1
+            manifest_bytes = mfh.read(_MAX_WEIGHTS_MANIFEST_BYTES + 1)
+        if len(manifest_bytes) > _MAX_WEIGHTS_MANIFEST_BYTES:
+            raise SegmentationError("Weights manifest exceeds maximum allowed size")
+        manifest_raw = manifest_bytes.decode("utf-8")
     except UnicodeDecodeError:
         raise SegmentationError("Weights manifest is not valid UTF-8") from None
     except OSError:
         raise SegmentationError("Unable to read weights manifest") from None
+    finally:
+        if man_fd >= 0:
+            try:
+                os.close(man_fd)
+            except OSError:
+                pass
 
     manifest = _parse_strict_weights_manifest_json(manifest_raw)
 
@@ -1725,6 +1798,10 @@ def verify_weights_manifest(
         return val
 
     dataset_name = _opt_clean_id("dataset_name")
+    if dataset_name is not None:
+        ds_parts = _validate_manifest_relpath(dataset_name, "dataset_name")
+        if len(ds_parts) != 1:
+            raise SegmentationError("Invalid dataset_name in weights manifest")
     model_version = _opt_clean_id("model_version")
     hash_pin_status = _opt_clean_id("hash_pin_status")
 
@@ -1733,12 +1810,16 @@ def verify_weights_manifest(
         raise SegmentationError("Weights manifest must define a non-empty 'files' object")
 
     parsed_entries: list[tuple[str, tuple[str, ...], str | None, int | None]] = []
+    seen_relpaths: set[tuple[str, ...]] = set()
     for file_key, spec in files_obj.items():
         _validate_manifest_relpath(file_key, "files key")
         if not isinstance(spec, dict):
             raise SegmentationError("Weights manifest file entry must be an object")
         rel_raw = spec.get("relpath", file_key)
         rel_parts = _validate_manifest_relpath(rel_raw, "relpath")
+        if rel_parts in seen_relpaths:
+            raise SegmentationError("Duplicate relpath in weights manifest")
+        seen_relpaths.add(rel_parts)
         exp_sha = spec.get("sha256")
         if exp_sha is not None and (type(exp_sha) is not str or not _SHA256_HEX_RE.fullmatch(exp_sha)):
             raise SegmentationError("Weights manifest sha256 must be 64 lowercase hex chars or null")
@@ -1749,12 +1830,9 @@ def verify_weights_manifest(
             raise SegmentationError("Weights manifest marked PINNED cannot contain null sha256 or bytes")
         parsed_entries.append((file_key, rel_parts, exp_sha, exp_bytes))
 
-    all_sha_pinned = all(entry[2] is not None for entry in parsed_entries)
-    explicitly_unverified = bool(
-        hash_pin_status
-        and any(tok in hash_pin_status.upper() for tok in ("UNPINNED", "UNVERIFIED"))
-    )
-    pinned = bool((all_sha_pinned and not explicitly_unverified) or hash_pin_status == "PINNED")
+    all_pinned_fields = all(entry[2] is not None and entry[3] is not None for entry in parsed_entries)
+    pin_status_allows_pin = hash_pin_status in (None, "PINNED")
+    pinned = bool(all_pinned_fields and pin_status_allows_pin)
 
     model_dir_exists = True
     try:
@@ -1914,7 +1992,7 @@ def verify_weights_manifest(
                 if sha_bad and "SHA256_MISMATCH" not in errors:
                     errors.append("SHA256_MISMATCH")
                 f_status = "MISMATCH"
-            elif exp_sha is not None and not explicitly_unverified:
+            elif exp_sha is not None and exp_bytes is not None and pin_status_allows_pin:
                 f_status = "PASS"
             else:
                 f_status = "UNPINNED"

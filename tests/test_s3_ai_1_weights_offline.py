@@ -828,7 +828,219 @@ def test_setup_windows_nnunet_gpu_ps1_wheeldir_nnunet_pin_fp16_probe_and_ascii_c
 
 
 # ---------------------------------------------------------------------------
-# 7. Python 3.9 AST compatibility & zero bare except / broad except: pass
+# 7. Adversarial pre-audit regressions (hash_pin_status, traversal, dangling
+#    symlinks, Windows Py3.9 reparse attr, taskkill CREATE_NO_WINDOW, env case)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("status_val", ["DRAFT", "NOT_PINNED", "PENDING", "MEASURED_LOCAL_COPY", "pinned"])
+def test_verify_weights_manifest_non_pinned_status_allowlist_never_reports_pass(
+    tmp_path: Path,
+    status_val: str,
+) -> None:
+    results_dir = tmp_path / "nnUNet_results"
+    digests = _populate_dummy_weights(results_dir)
+    man = _write_pinned_manifest(tmp_path / f"status_{status_val}.json", digests, pin_status=status_val)
+    rep = seg_runner.verify_weights_manifest(results_dir, man, require_pinned=True)
+    assert rep["status"] == "UNPINNED"
+    assert rep["pinned"] is False
+    assert rep["ok"] is False
+    assert "UNPINNED_MANIFEST_REJECTED" in rep["errors"]
+    assert all(entry["status"] == "UNPINNED" for entry in rep["files"].values())
+
+
+def test_verify_weights_manifest_missing_bytes_with_sha_cannot_pass(tmp_path: Path) -> None:
+    results_dir = tmp_path / "nnUNet_results"
+    digests = _populate_dummy_weights(results_dir)
+    man = _write_pinned_manifest(tmp_path / "no_bytes.json", digests, pin_status=None)
+    doc = json.loads(man.read_text(encoding="utf-8"))
+    doc["files"]["plans.json"]["bytes"] = None
+    man.write_text(json.dumps(doc), encoding="utf-8")
+
+    rep = seg_runner.verify_weights_manifest(results_dir, man, require_pinned=True)
+    assert rep["status"] == "UNPINNED"
+    assert rep["pinned"] is False
+    assert rep["ok"] is False
+    assert rep["files"]["plans.json"]["status"] == "UNPINNED"
+
+
+@pytest.mark.parametrize(
+    "bad_manifest_text",
+    [
+        '{"dataset_name": "..", "files": {"a.pth": {"sha256": null, "bytes": null}}}',
+        '{"dataset_name": ".", "files": {"a.pth": {"sha256": null, "bytes": null}}}',
+        '{"dataset_name": "C:evil", "files": {"a.pth": {"sha256": null, "bytes": null}}}',
+        '{"files": {"a/b/": {"sha256": null, "bytes": null}}}',
+        '{"files": {"plans.json.": {"sha256": null, "bytes": null}}}',
+        '{"files": {"plans.json ": {"sha256": null, "bytes": null}}}',
+        '{"files": {"a": {"relpath": "same.pth", "sha256": null, "bytes": null}, "b": {"relpath": "same.pth", "sha256": null, "bytes": null}}}',
+    ],
+)
+def test_verify_weights_manifest_rejects_traversal_and_duplicate_relpaths(
+    tmp_path: Path,
+    bad_manifest_text: str,
+) -> None:
+    secret = "SECRET_TRAVERSAL_DIR_88"
+    sub = tmp_path / secret
+    sub.mkdir(parents=True, exist_ok=True)
+    man = sub / "bad.json"
+    man.write_text(bad_manifest_text, encoding="utf-8")
+    with pytest.raises(seg_runner.SegmentationError) as exc_info:
+        seg_runner.verify_weights_manifest(sub, man)
+    assert secret not in str(exc_info.value)
+    assert str(tmp_path) not in str(exc_info.value)
+
+
+def test_verify_weights_manifest_rejects_oversized_manifest(tmp_path: Path) -> None:
+    secret = "SECRET_OVERSIZED_99"
+    sub = tmp_path / secret
+    sub.mkdir(parents=True, exist_ok=True)
+    man = sub / "huge.json"
+    man.write_bytes(b" " * (seg_runner._MAX_WEIGHTS_MANIFEST_BYTES + 1))
+    with pytest.raises(seg_runner.SegmentationError) as exc_info:
+        seg_runner.verify_weights_manifest(sub, man)
+    assert secret not in str(exc_info.value)
+
+
+def test_symlink_before_dotdot_and_dangling_links_rejected(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    secret = "SECRET_DOTDOT_LINK"
+    base = tmp_path / secret
+    real_dir = base / "real"
+    results_dir = real_dir / "nnUNet_results"
+    digests = _populate_dummy_weights(results_dir)
+    pinned = _write_pinned_manifest(base / "pinned.json", digests)
+    evil_link = base / "evil_link"
+    try:
+        evil_link.symlink_to(real_dir, target_is_directory=True)
+    except OSError as exc:
+        if os.name == "nt" and getattr(exc, "winerror", None) == 1314:
+            pytest.skip("Windows symlink privilege unavailable")
+        raise
+
+    via_dotdot = evil_link / ".." / "real" / "nnUNet_results"
+    assert seg_runner._path_chain_has_symlink(via_dotdot) is True
+    rep = seg_runner.verify_weights_manifest(via_dotdot, pinned)
+    assert rep["status"] == "SYMLINK_REJECTED" and rep["ok"] is False
+    _assert_no_secret_leaked(rep, (secret, str(tmp_path)))
+
+    # Dangling symlink at DEFAULT_WEIGHTS_MANIFEST must fail closed, never return None
+    dangling_man = base / "dangling_manifest.json"
+    dangling_man.symlink_to(base / "does_not_exist.json")
+    monkeypatch.setattr(rseg, "DEFAULT_WEIGHTS_MANIFEST", dangling_man)
+    with pytest.raises(rseg.SegmentationUnavailable) as exc_man:
+        rseg.check_weights_integrity(results_dir, manifest_path=None, require_pinned=False)
+    assert "symlink" in str(exc_man.value).lower()
+    assert secret not in str(exc_man.value)
+
+    # Dangling symlink at seg_home / nnUNet_results must hit symlink rejection in _segmentator_paths
+    dangling_seg = base / "dangling_seg_home"
+    (dangling_seg / "venv" / "bin").mkdir(parents=True)
+    fake_exe = dangling_seg / "venv" / "bin" / "nnUNetv2_predict"
+    fake_exe.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_exe.chmod(0o755)
+    (dangling_seg / "nnUNet_results").symlink_to(base / "missing_results_target", target_is_directory=True)
+    with pytest.raises(rseg.SegmentationUnavailable) as exc_seg:
+        rseg._segmentator_paths(dangling_seg, platform="darwin")
+    assert "symlink" in str(exc_seg.value).lower()
+    assert secret not in str(exc_seg.value)
+
+
+def test_real_segmentation_detects_win_py39_reparse_attribute(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target = tmp_path / "junction_target"
+    target.mkdir()
+    orig_lstat = Path.lstat
+
+    def fake_lstat(self: Path):
+        st = orig_lstat(self)
+        if self == target:
+            return SimpleNamespace(
+                st_mode=st.st_mode,
+                st_file_attributes=0x0410,
+                st_reparse_tag=0,
+            )
+        return st
+
+    monkeypatch.setattr(rseg, "_IS_JUNCTION", None)
+    monkeypatch.setattr(Path, "lstat", fake_lstat)
+    assert rseg._is_symlink_or_junction(target) is True
+
+
+def test_build_subprocess_env_strips_lowercase_offline_and_torch_home_keys(tmp_path: Path) -> None:
+    cfg = seg_runner.SegRunnerConfig(
+        device="cuda",
+        backend="nnunet_cli",
+        cache_dir=tmp_path / "cache",
+        model_version=seg_runner.DEFAULT_MODEL_VERSION,
+        model_dir=tmp_path / "ImplantVN_seg" / "nnUNet_results",
+    )
+    dirty = {
+        "PATH": "C:/Windows/System32",
+        "hf_hub_offline": "0",
+        "transformers_offline": "0",
+        "no_albumentations_update": "0",
+        "pytorch_cuda_alloc_conf": "max_split_size_mb:16",
+        "torch_home": "C:/Shared",
+    }
+    env = seg_runner.build_subprocess_env(cfg, "cuda", base_env=dirty)
+    for low_key in ("hf_hub_offline", "transformers_offline", "no_albumentations_update", "pytorch_cuda_alloc_conf", "torch_home"):
+        assert low_key not in env
+    assert env["HF_HUB_OFFLINE"] == "1"
+    assert env["TRANSFORMERS_OFFLINE"] == "1"
+    assert env["NO_ALBUMENTATIONS_UPDATE"] == "1"
+    assert env["PYTORCH_CUDA_ALLOC_CONF"] == "expandable_segments:True"
+    assert env["TORCH_HOME"] == str(tmp_path / "ImplantVN_seg" / "torch_cache")
+
+
+def test_terminate_process_tree_passes_create_no_window_to_taskkill(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: dict[str, Any] = {}
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+        captured["cmd"] = list(cmd)
+        captured["kwargs"] = dict(kwargs)
+        return subprocess.CompletedProcess(cmd, 0)
+
+    class _FakeProc:
+        pid = 12345
+
+        def kill(self) -> None:
+            return None
+
+        def wait(self, timeout: float | None = None) -> int:
+            return 0
+
+    monkeypatch.setattr(seg_runner.sys, "platform", "win32")
+    monkeypatch.setattr(seg_runner.subprocess, "run", fake_run)
+    seg_runner.terminate_process_tree(_FakeProc())  # type: ignore[arg-type]
+    assert captured["kwargs"].get("creationflags", 0) & 0x08000000
+
+
+def test_ps1_sets_torch_home_and_verifies_canonical_r_ai1_1_weights_layout() -> None:
+    ps_text = PS1_PATH.read_bytes().decode("ascii").replace("\r\n", "\n")
+    for required in (
+        '$env:TORCH_HOME = Join-Path $SegHome "torch_cache"',
+        '$TrainerDir = Join-Path $DatasetDir "nnUNetTrainer__nnUNetPlans__3d_fullres"',
+        '$Fold0Dir = Join-Path $TrainerDir "fold_0"',
+        '$PlansFile = Join-Path $TrainerDir "plans.json"',
+        '$DatasetFile = Join-Path $TrainerDir "dataset.json"',
+        '$CheckpointFile = Join-Path $Fold0Dir "checkpoint_final.pth"',
+        "Test-IsReparsePoint $PlansFile",
+        "Test-IsReparsePoint $DatasetFile",
+        "Test-IsReparsePoint $CheckpointFile",
+        "Test-IsReparsePoint $OfflinePipWheel.FullName",
+    ):
+        assert required in ps_text, f"Missing {required!r} in setup_windows_nnunet_gpu.ps1"
+
+
+# ---------------------------------------------------------------------------
+# 8. Python 3.9 AST compatibility & zero bare except / broad except: pass
 # ---------------------------------------------------------------------------
 
 

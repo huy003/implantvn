@@ -36,6 +36,7 @@ $env:PYTHONUTF8 = "1"
 $env:HF_HUB_OFFLINE = "1"
 $env:TRANSFORMERS_OFFLINE = "1"
 $env:NO_ALBUMENTATIONS_UPDATE = "1"
+$env:TORCH_HOME = Join-Path $SegHome "torch_cache"
 $env:PYTORCH_CUDA_ALLOC_CONF = "expandable_segments:True"
 $env:OPENBLAS_NUM_THREADS = "1"
 $env:OMP_NUM_THREADS = "1"
@@ -82,6 +83,32 @@ function Test-IsReparsePoint {
 # leaf OR on ANY existing ancestor (for example %USERPROFILE%\ImplantVN_seg -> D:\) fails closed.
 function Test-ReparseInChain {
     param([string]$TargetPath)
+    if ([string]::IsNullOrWhiteSpace($TargetPath)) {
+        return $true
+    }
+    if (-not $TargetPath.StartsWith("\\") -and -not $TargetPath.StartsWith("/") -and $TargetPath -match '(^|[\\/])\.\.([\\/]|$)') {
+        $rawPrefix = ""
+        foreach ($seg in ($TargetPath -split '[\\/]+')) {
+            if ([string]::IsNullOrEmpty($seg)) {
+                continue
+            }
+            if ($seg -eq "..") {
+                break
+            }
+            if ([string]::IsNullOrEmpty($rawPrefix)) {
+                if ($seg -match '^[A-Za-z]:$') {
+                    $rawPrefix = "$seg\"
+                } else {
+                    $rawPrefix = $seg
+                }
+            } else {
+                $rawPrefix = Join-Path $rawPrefix $seg
+            }
+            if (Test-IsReparsePoint $rawPrefix) {
+                return $true
+            }
+        }
+    }
     try {
         $cur = [System.IO.Path]::GetFullPath($TargetPath)
     } catch {
@@ -192,7 +219,7 @@ if (-not $CheckOnly) {
     if (-not $PrintCommandsOnly) {
         if ($UseOfflineWheels) {
             $OfflinePipWheel = Get-ChildItem -LiteralPath $WheelDir -Filter "pip-*.whl" -File -ErrorAction SilentlyContinue | Select-Object -First 1
-            if ($null -ne $OfflinePipWheel) {
+            if (($null -ne $OfflinePipWheel) -and -not (Test-IsReparsePoint $OfflinePipWheel.FullName)) {
                 Write-Host "[DIBIX Studio GPU] Upgrading pip offline from WheelDir..."
                 & $VenvPython -X utf8 -m pip install -q --no-index --find-links $WheelDir --upgrade pip
                 if ($LASTEXITCODE -ne 0) {
@@ -355,11 +382,27 @@ if ((Test-Path -LiteralPath $NativePredictorExe -PathType Leaf) -and -not (Test-
     $CheckNativeExeOk = $false
 }
 
-if (Test-Path -LiteralPath $DatasetDir -PathType Container) {
-    $Checkpoint = Get-ChildItem -LiteralPath $DatasetDir -Filter "checkpoint_final.pth" -File -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($null -ne $Checkpoint) {
-        $CheckWeightsOk = $true
-    }
+$TrainerDir = Join-Path $DatasetDir "nnUNetTrainer__nnUNetPlans__3d_fullres"
+$Fold0Dir = Join-Path $TrainerDir "fold_0"
+$PlansFile = Join-Path $TrainerDir "plans.json"
+$DatasetFile = Join-Path $TrainerDir "dataset.json"
+$CheckpointFile = Join-Path $Fold0Dir "checkpoint_final.pth"
+if (
+    $CheckSegHomeLinkFree -and
+    (Test-Path -LiteralPath $DatasetDir -PathType Container) -and
+    (Test-Path -LiteralPath $TrainerDir -PathType Container) -and
+    (Test-Path -LiteralPath $Fold0Dir -PathType Container) -and
+    -not (Test-IsReparsePoint $DatasetDir) -and
+    -not (Test-IsReparsePoint $TrainerDir) -and
+    -not (Test-IsReparsePoint $Fold0Dir) -and
+    (Test-Path -LiteralPath $PlansFile -PathType Leaf) -and
+    (Test-Path -LiteralPath $DatasetFile -PathType Leaf) -and
+    (Test-Path -LiteralPath $CheckpointFile -PathType Leaf) -and
+    -not (Test-IsReparsePoint $PlansFile) -and
+    -not (Test-IsReparsePoint $DatasetFile) -and
+    -not (Test-IsReparsePoint $CheckpointFile)
+) {
+    $CheckWeightsOk = $true
 }
 
 Write-Host "------------------------------------------------------------------------"
@@ -373,12 +416,14 @@ Write-Host "  [$(if ($CheckCudaOk) { 'PASS' } else { 'FAIL' })] torch.cuda.is_av
 Write-Host "  [$(if ($CheckGpuArchOk) { 'PASS' } else { 'FAIL' })] GPU compute capability >= 7.5 and compiled into the torch wheel (RTX 3060 sm_86, RTX 4070 sm_89)"
 Write-Host "  [$(if ($CheckFp16Ok) { 'PASS' } else { 'FAIL' })] CUDA fp16 matmul smoke test (PTX/kernel execution)"
 Write-Host "  [$(if ($CheckNativeExeOk) { 'PASS' } else { 'FAIL' })] Native venv\Scripts\nnUNetv2_predict.exe (avoids BatBadBut .cmd/.bat)"
-Write-Host "  [$(if ($CheckWeightsOk) { 'PASS' } else { 'FAIL' })] Offline weights ($DatasetName\...\checkpoint_final.pth)"
+Write-Host "  [$(if ($CheckWeightsOk) { 'PASS' } else { 'FAIL' })] Offline weights ($DatasetName\...\3d_fullres\{plans.json,dataset.json,fold_0\checkpoint_final.pth})"
 Write-Host "------------------------------------------------------------------------"
 
 if (-not $CheckWeightsOk) {
     Write-Host "[DIBIX Studio GPU] Offline weights not found (never auto-downloaded to protect offline clinic policy)."
     Write-Host "[DIBIX Studio GPU] Place DentalSegmentator weights (Zenodo record 10829675, CC BY 4.0) offline under:"
+    Write-Host "  $DatasetDir\nnUNetTrainer__nnUNetPlans__3d_fullres\plans.json"
+    Write-Host "  $DatasetDir\nnUNetTrainer__nnUNetPlans__3d_fullres\dataset.json"
     Write-Host "  $DatasetDir\nnUNetTrainer__nnUNetPlans__3d_fullres\fold_0\checkpoint_final.pth"
 }
 

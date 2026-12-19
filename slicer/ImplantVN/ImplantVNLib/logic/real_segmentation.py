@@ -26,6 +26,7 @@ from ivn.seg_runner import (
     SegRunnerConfig,
     SegmentationError,
     WINDOWS_CMD_METACHARS,
+    _path_chain_has_symlink,
     check_cancelled,
     compute_volume_hash,
     get_configured_device,
@@ -125,14 +126,19 @@ def _is_allowed_os_root_symlink(path: Path) -> bool:
 def _is_symlink_or_junction(path: Path) -> bool:
     """Return True for POSIX/Windows symlinks or Windows NTFS directory junctions."""
     try:
+        st = path.lstat()
+        if stat.S_ISLNK(st.st_mode):
+            return True
         if path.is_symlink():
             return True
         if callable(_IS_JUNCTION) and _IS_JUNCTION(path):
             return True
-        st = path.lstat()
     except (OSError, ValueError):
         return True
-    return getattr(st, "st_reparse_tag", 0) in _LINK_REPARSE_TAGS
+    if getattr(st, "st_reparse_tag", 0) in _LINK_REPARSE_TAGS:
+        return True
+    file_attrs = int(getattr(st, "st_file_attributes", 0) or 0)
+    return bool(file_attrs & 0x0400)
 
 
 def _has_symlink_in_chain(path: Path) -> bool:
@@ -215,12 +221,6 @@ def check_weights_integrity(
       non-breakingly after confirming zero symlinks/mismatches.
     """
     chosen = DEFAULT_WEIGHTS_MANIFEST if manifest_path is None else Path(manifest_path)
-    if manifest_path is None and not chosen.exists():
-        if require_pinned:
-            raise SegmentationUnavailable(
-                "Thiếu tệp manifest kiểm tra mã băm weights DentalSegmentator."
-            )
-        return None
     try:
         report = verify_weights_manifest(
             Path(results_dir),
@@ -232,6 +232,13 @@ def check_weights_integrity(
             "Manifest kiểm tra mã băm weights DentalSegmentator không hợp lệ (fail-closed)."
         ) from None
     status = report.get("status")
+    errors = report.get("errors", ())
+    if status == "MISSING" and "MANIFEST_NOT_FOUND" in errors:
+        if manifest_path is None and not require_pinned:
+            return None
+        raise SegmentationUnavailable(
+            "Thiếu tệp manifest kiểm tra mã băm weights DentalSegmentator."
+        )
     if status == "SYMLINK_REJECTED":
         raise SegmentationUnavailable(
             "Từ chối liên kết tượng trưng (symlink/junction) ở thư mục hoặc tệp weights DentalSegmentator."
@@ -263,7 +270,7 @@ def _segmentator_paths(
     exe = _resolve_nnunet_predict(Path(seg_home) / "venv", platform=platform)
     results = Path(seg_home) / "nnUNet_results"
     ds_dir = results / SEG_DATASET
-    if ds_dir.is_symlink() or (ds_dir.exists() and _has_symlink_in_chain(ds_dir)):
+    if _path_chain_has_symlink(ds_dir):
         raise SegmentationUnavailable(
             "Từ chối liên kết tượng trưng (symlink/junction) ở thư mục hoặc tệp weights DentalSegmentator."
         )
