@@ -29,3 +29,9 @@ config/external_samples.local.json
 config/real_case_unlock.local.json
 config/real_price_list.local.json
 config/catalogs/real_catalog.local.json
+
+# Official vendor PDFs, staging transcriptions, local catalogs & checklists (S3-CAT-4; never commit)
+config/catalogs/pdfs/
+config/catalogs/staging/
+config/catalogs/*.local.json
+outputs/catalog_onboarding/

@@ -30,6 +30,7 @@ Core geometric and clinical-safety invariants:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import heapq
 import math
 from typing import Any
 
@@ -73,6 +74,29 @@ _MIN_NOISE_FILTER_VOXELS = 8
 _MIN_NOISE_FILTER_VOLUME_MM3 = 0.25
 _DEFAULT_CBCT_AIR_UPPER_HU = -400.0
 _MIN_CBCT_BONE_MEDIAN_HU = 50.0
+_FOV_TILE_SIZE = 64
+_FOV_FACE_BITS: tuple[tuple[int, str], ...] = (
+    (1, "k_min"),
+    (2, "k_max"),
+    (4, "j_min"),
+    (8, "j_max"),
+    (16, "i_min"),
+    (32, "i_max"),
+)
+_ALL_FOV_FACES: tuple[str, ...] = tuple(name for _, name in _FOV_FACE_BITS)
+_TILE_FACE_SPECS: tuple[tuple[int, int, int, tuple[int, int, int], tuple[Any, Any, Any]], ...] = (
+    (0, 0, 1, (-1, 0, 0), (0, slice(None), slice(None))),
+    (0, 1, 2, (1, 0, 0), (-1, slice(None), slice(None))),
+    (1, 0, 4, (0, -1, 0), (slice(None), 0, slice(None))),
+    (1, 1, 8, (0, 1, 0), (slice(None), -1, slice(None))),
+    (2, 0, 16, (0, 0, -1), (slice(None), slice(None), 0)),
+    (2, 1, 32, (0, 0, 1), (slice(None), slice(None), -1)),
+)
+_TILE_FACE_SLICES: tuple[tuple[tuple[Any, Any, Any], tuple[Any, Any, Any]], ...] = (
+    ((0, slice(None), slice(None)), (-1, slice(None), slice(None))),
+    ((slice(None), 0, slice(None)), (slice(None), -1, slice(None))),
+    ((slice(None), slice(None), 0), (slice(None), slice(None), -1)),
+)
 
 
 RBH_STATUS_CERTIFIED = "CERTIFIED"
@@ -531,11 +555,21 @@ def _audit_connected_air_fov(
     base_fov = audit_sinus_fov(LabelMap(air_mask, aff))
     if base_fov.truncated:
         return base_fov
-    bounds_init = (
-        initial_bounds_kji if initial_bounds_kji is not None else _tight_mask_bounds_kji(air_mask)
-    )
-    if bounds_init is None:
+    tight_bounds = _tight_mask_bounds_kji(air_mask)
+    if tight_bounds is None:
         return base_fov
+    if initial_bounds_kji is None:
+        bounds_init = tight_bounds
+    else:
+        # Union caller-provided bounds with actual air_mask extent so no air seed is ever skipped.
+        bounds_init = (
+            (min(int(initial_bounds_kji[0][0]), tight_bounds[0][0]),
+             max(int(initial_bounds_kji[0][1]), tight_bounds[0][1])),
+            (min(int(initial_bounds_kji[1][0]), tight_bounds[1][0]),
+             max(int(initial_bounds_kji[1][1]), tight_bounds[1][1])),
+            (min(int(initial_bounds_kji[2][0]), tight_bounds[2][0]),
+             max(int(initial_bounds_kji[2][1]), tight_bounds[2][1])),
+        )
     bounds = np.array(bounds_init, dtype=np.int64)
     crop0 = (
         slice(int(bounds[0, 0]), int(bounds[0, 1])),
@@ -584,55 +618,256 @@ def _audit_connected_air_fov(
         thr = float(air_threshold)
 
     is_float_vol = np.issubdtype(vol_data.dtype, np.floating)
+    shape = (int(vol_data.shape[0]), int(vol_data.shape[1]), int(vol_data.shape[2]))
+    if is_float_vol:
+        j_s0 = slice(int(bounds[1, 0]), int(bounds[1, 1]))
+        i_s0 = slice(int(bounds[2, 0]), int(bounds[2, 1]))
+        for kk in range(int(bounds[0, 0]), int(bounds[0, 1])):
+            if not bool(np.all(np.isfinite(vol_data[kk, j_s0, i_s0]))):
+                raise SinusError(
+                    "vol.data contains non-finite (NaN/Inf) intensities in connected sinus region — fail closed"
+                )
+
+    # Low-memory tile-based 6-connected BFS (single-pass C ndimage.label per visited tile,
+    # greedy best-first priority toward untouched FOV faces, bit-packed visited state).
+    # Produces bit-identical touched_faces vs full-volume binary_propagation without allocating
+    # full-volume masks or re-propagating grown bounding boxes on every iteration.
+    tile = _FOV_TILE_SIZE
+    nk, nj, ni = shape
+    ntk = (nk + tile - 1) // tile
+    ntj = (nj + tile - 1) // tile
+    nti = (ni + tile - 1) // tile
     struct6 = ndimage.generate_binary_structure(3, 1)
-    shape = np.asarray(vol_data.shape, dtype=np.int64)
-    face_names = ("k", "j", "i")
-    step_pads = np.ones((3, 2), dtype=np.int64)
-    while True:
-        k_s, j_s, i_s = (
-            slice(int(bounds[0, 0]), int(bounds[0, 1])),
-            slice(int(bounds[1, 0]), int(bounds[1, 1])),
-            slice(int(bounds[2, 0]), int(bounds[2, 1])),
-        )
-        crop = (k_s, j_s, i_s)
-        if is_float_vol:
-            for kk in range(int(bounds[0, 0]), int(bounds[0, 1])):
-                if not bool(np.all(np.isfinite(vol_data[kk, j_s, i_s]))):
-                    raise SinusError(
-                        "vol.data contains non-finite (NaN/Inf) intensities in connected sinus region — fail closed"
+
+    def _untouched_priority(tk_: int, tj_: int, ti_: int, tmask: int) -> int:
+        best = ntk + ntj + nti
+        if not (tmask & 1) and tk_ < best:
+            best = tk_
+        if not (tmask & 2) and (ntk - 1 - tk_) < best:
+            best = ntk - 1 - tk_
+        if not (tmask & 4) and tj_ < best:
+            best = tj_
+        if not (tmask & 8) and (ntj - 1 - tj_) < best:
+            best = ntj - 1 - tj_
+        if not (tmask & 16) and ti_ < best:
+            best = ti_
+        if not (tmask & 32) and (nti - 1 - ti_) < best:
+            best = nti - 1 - ti_
+        return best
+
+    def _is_boundary_face(tk_: int, tj_: int, ti_: int, axis_: int, side_: int) -> bool:
+        if axis_ == 0:
+            return tk_ == (0 if side_ == 0 else ntk - 1)
+        if axis_ == 1:
+            return tj_ == (0 if side_ == 0 else ntj - 1)
+        return ti_ == (0 if side_ == 0 else nti - 1)
+
+    bk0, bk1 = int(bounds[0, 0]), int(bounds[0, 1])
+    bj0, bj1 = int(bounds[1, 0]), int(bounds[1, 1])
+    bi0, bi1 = int(bounds[2, 0]), int(bounds[2, 1])
+
+    visited_full: set[tuple[int, int, int]] = set()
+    visited_packed: dict[tuple[int, int, int], np.ndarray] = {}
+    init_tiles: dict[tuple[int, int, int], tuple[int, int, int, int, int, int]] = {}
+    pending_faces: dict[tuple[int, int, int], dict[tuple[int, int], np.ndarray | None]] = {}
+    in_queue: set[tuple[int, int, int]] = set()
+    heap: list[tuple[int, tuple[int, int, int]]] = []
+    touched_mask = 0
+
+    for tk in range(bk0 // tile, (bk1 - 1) // tile + 1):
+        tk0 = tk * tile
+        tk1 = min(nk, tk0 + tile)
+        ok0 = max(bk0, tk0)
+        ok1 = min(bk1, tk1)
+        for tj in range(bj0 // tile, (bj1 - 1) // tile + 1):
+            tj0 = tj * tile
+            tj1 = min(nj, tj0 + tile)
+            oj0 = max(bj0, tj0)
+            oj1 = min(bj1, tj1)
+            for ti in range(bi0 // tile, (bi1 - 1) // tile + 1):
+                ti0 = ti * tile
+                ti1 = min(ni, ti0 + tile)
+                oi0 = max(bi0, ti0)
+                oi1 = min(bi1, ti1)
+                if bool(air_mask[ok0:ok1, oj0:oj1, oi0:oi1].any()):
+                    tkey = (tk, tj, ti)
+                    init_tiles[tkey] = (
+                        ok0 - tk0, ok1 - tk0,
+                        oj0 - tj0, oj1 - tj0,
+                        oi0 - ti0, oi1 - ti0,
                     )
-        with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
-            allowed = vol_data[crop] <= thr
-        if bone_mask is not None:
-            allowed &= ~bone_mask[crop]
-        connected = ndimage.binary_propagation(
-            air_mask[crop], structure=struct6, mask=allowed
+                    in_queue.add(tkey)
+                    heapq.heappush(heap, (_untouched_priority(tk, tj, ti, 0), tkey))
+
+    while heap:
+        prio, tkey = heapq.heappop(heap)
+        in_queue.discard(tkey)
+        if tkey in visited_full:
+            init_tiles.pop(tkey, None)
+            pending_faces.pop(tkey, None)
+            continue
+        tk, tj, ti = tkey
+        fresh_prio = _untouched_priority(tk, tj, ti, touched_mask)
+        if prio < fresh_prio:
+            in_queue.add(tkey)
+            heapq.heappush(heap, (fresh_prio, tkey))
+            continue
+        init_box = init_tiles.pop(tkey, None)
+        faces_in = pending_faces.pop(tkey, None)
+        if init_box is None and not faces_in:
+            continue
+
+        tk0 = tk * tile
+        tk1 = min(nk, tk0 + tile)
+        tj0 = tj * tile
+        tj1 = min(nj, tj0 + tile)
+        ti0 = ti * tile
+        ti1 = min(ni, ti0 + tile)
+        tshape = (tk1 - tk0, tj1 - tj0, ti1 - ti0)
+        tcount = tshape[0] * tshape[1] * tshape[2]
+
+        packed_prev = visited_packed.get(tkey)
+        old_vis = (
+            np.unpackbits(packed_prev, count=tcount).view(bool).reshape(tshape)
+            if packed_prev is not None
+            else None
         )
-        del allowed
-        expand = False
-        touched: list[str] = []
-        for axis in range(3):
-            view = np.moveaxis(connected, axis, 0)
-            lo_a, hi_a = int(bounds[axis, 0]), int(bounds[axis, 1])
-            if bool(view[0].any()):
-                if lo_a == 0:
-                    touched.append(f"{face_names[axis]}_min")
+
+        init_seed: np.ndarray | None = None
+        if init_box is not None:
+            lok, hik, loj, hij, loi, hii = init_box
+            init_seed = np.zeros(tshape, dtype=bool)
+            init_seed[lok:hik, loj:hij, loi:hii] = air_mask[
+                tk0 + lok : tk0 + hik,
+                tj0 + loj : tj0 + hij,
+                ti0 + loi : ti0 + hii,
+            ]
+        face_seed: np.ndarray | None = None
+        if faces_in:
+            face_seed = np.zeros(tshape, dtype=bool)
+            for (axis_in, side_in), fmask_in in faces_in.items():
+                fsl_in = _TILE_FACE_SLICES[axis_in][side_in]
+                if fmask_in is None:
+                    face_seed[fsl_in] = True
                 else:
-                    pad_lo = int(step_pads[axis, 0])
-                    bounds[axis, 0] = max(0, lo_a - pad_lo)
-                    step_pads[axis, 0] = min(pad_lo * 2, 32)
-                    expand = True
-            if bool(view[-1].any()):
-                if hi_a == int(shape[axis]):
-                    touched.append(f"{face_names[axis]}_max")
+                    face_seed[fsl_in] |= fmask_in
+
+        if init_seed is None and old_vis is not None:
+            if face_seed is None:
+                continue
+            face_seed &= ~old_vis
+            if not bool(face_seed.any()):
+                continue
+
+        vol_tile = vol_data[tk0:tk1, tj0:tj1, ti0:ti1]
+        if is_float_vol and old_vis is None:
+            if not bool(np.all(np.isfinite(vol_tile))):
+                raise SinusError(
+                    "vol.data contains non-finite (NaN/Inf) intensities in connected sinus region — fail closed"
+                )
+        with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+            allowed = vol_tile <= thr
+        if bone_mask is not None:
+            allowed &= ~bone_mask[tk0:tk1, tj0:tj1, ti0:ti1]
+        # Match SciPy binary_propagation(air_mask, mask=allowed): initial air_mask seeds
+        # stay True and continue 6-connected dilation even where overlapping bone_mask
+        # or exceeding air_threshold; incoming face seeds must still satisfy allowed.
+        if init_seed is not None:
+            allowed |= init_seed
+            seed = init_seed if face_seed is None else (init_seed | (face_seed & allowed))
+        else:
+            if face_seed is None:
+                continue
+            seed = face_seed & allowed
+        if old_vis is not None:
+            seed &= ~old_vis
+        if not bool(seed.any()):
+            continue
+
+        if bool(allowed.all()):
+            visited_full.add(tkey)
+            visited_packed.pop(tkey, None)
+            for axis, side, bit, dt, _fsl in _TILE_FACE_SPECS:
+                if _is_boundary_face(tk, tj, ti, axis, side):
+                    touched_mask |= bit
                 else:
-                    pad_hi = int(step_pads[axis, 1])
-                    bounds[axis, 1] = min(int(shape[axis]), hi_a + pad_hi)
-                    step_pads[axis, 1] = min(pad_hi * 2, 32)
-                    expand = True
-        del connected
-        if not expand:
-            return SinusFovAudit(tuple(touched))
+                    nb = (tk + dt[0], tj + dt[1], ti + dt[2])
+                    if nb not in visited_full:
+                        nb_faces = pending_faces.setdefault(nb, {})
+                        nb_faces[(axis, 1 - side)] = None
+                        if nb not in in_queue:
+                            in_queue.add(nb)
+                            heapq.heappush(
+                                heap,
+                                (_untouched_priority(nb[0], nb[1], nb[2], touched_mask), nb),
+                            )
+            if not is_float_vol and touched_mask == 63:
+                return SinusFovAudit(_ALL_FOV_FACES)
+            continue
+
+        lbl, n_lbl = ndimage.label(allowed, structure=struct6)
+        if n_lbl == 0:
+            continue
+        if n_lbl == 1:
+            reached = allowed
+        else:
+            active = np.unique(lbl[seed])
+            active = active[active != 0]
+            if active.size == 0:
+                continue
+            if active.size == n_lbl:
+                reached = allowed
+            else:
+                lut = np.zeros(n_lbl + 1, dtype=bool)
+                lut[active] = True
+                reached = lut[lbl]
+        del lbl
+
+        if old_vis is None:
+            new_reached = reached
+            if bool(reached.all()):
+                visited_full.add(tkey)
+            else:
+                visited_packed[tkey] = np.packbits(reached.ravel())
+        else:
+            new_reached = reached & ~old_vis
+            if not bool(new_reached.any()):
+                continue
+            old_vis |= reached
+            if bool(old_vis.all()):
+                visited_full.add(tkey)
+                visited_packed.pop(tkey, None)
+            else:
+                visited_packed[tkey] = np.packbits(old_vis.ravel())
+
+        for axis, side, bit, dt, fsl in _TILE_FACE_SPECS:
+            fmask = new_reached[fsl]
+            if not bool(fmask.any()):
+                continue
+            if _is_boundary_face(tk, tj, ti, axis, side):
+                touched_mask |= bit
+            else:
+                nb = (tk + dt[0], tj + dt[1], ti + dt[2])
+                if nb not in visited_full:
+                    nb_faces = pending_faces.setdefault(nb, {})
+                    nb_key = (axis, 1 - side)
+                    if nb_key in nb_faces:
+                        prev_m = nb_faces[nb_key]
+                        if prev_m is not None:
+                            prev_m |= fmask
+                    else:
+                        nb_faces[nb_key] = fmask.copy()
+                    if nb not in in_queue:
+                        in_queue.add(nb)
+                        heapq.heappush(
+                            heap,
+                            (_untouched_priority(nb[0], nb[1], nb[2], touched_mask), nb),
+                        )
+        del new_reached, reached, allowed
+        if not is_float_vol and touched_mask == 63:
+            return SinusFovAudit(_ALL_FOV_FACES)
+
+    return SinusFovAudit(tuple(name for bit, name in _FOV_FACE_BITS if touched_mask & bit))
 
 
 def _validate_volume(vol: object) -> tuple[np.ndarray, np.ndarray, tuple[float, float, float]]:

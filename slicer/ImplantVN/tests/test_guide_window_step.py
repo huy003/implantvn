@@ -140,13 +140,22 @@ def test_longer_arch_keeps_original_support_and_covers_taller_tooth(step, monkey
 
     monkeypatch.setattr(gp, "close_research_scan", closure)
     base = gp.default_arch_site_params()
-    # Shallow ridges use h_occ - shell/2 and a minimum span of 2 * shell.
-    for params, top in ((base, 10.8), (replace(base, arch_margin_mm=16.), 12.3)):
+    # Shallow ridges use h_apical = min(h_occ - shell/2, crop_cap_h + apical_margin_mm)
+    # and h_mouth = max(h_occ + shell + 1.0, h_apical + 2 * shell) (S3-UX-9 crown-wrap fix).
+    # base (h_occ=6.0): h_apical = min(4.4, 5.0) = 4.4, h_mouth = max(10.2, 10.8) = 10.8.
+    # extended (h_occ=7.5): h_apical = min(5.9, 5.0) = 5.0, h_mouth = max(11.7, 11.4) = 11.7.
+    ext_params = replace(base, arch_margin_mm=16.)
+    ext_site = gp.site_from_pose(teeth, ext_params, up, surface)
+    _, _, ext_levels = gp.footprint_with_levels(ext_site, vertices, 3.2, ext_params, crop_cap_h=4.)
+    assert ext_levels["apical_end_h"] == pytest.approx(5.0)
+    assert ext_levels["mouth_end_h"] == pytest.approx(11.7)
+    for params, top in ((base, 10.8), (ext_params, 11.7)):
         support = step.inspection_support(vertices, None, teeth, up, surface, 3.2, params)
         mid = support.site.height_of(support.footprint_points_lps)
         np.testing.assert_allclose(mid - support.extension_mm, 4.4)
         np.testing.assert_allclose(mid + support.extension_mm, top)
         assert support.levels["apical_end_h"] == pytest.approx(4.4)
+        assert support.levels["w_half_height_mm"] == pytest.approx((top - 4.4) / 2)
 
 
 @pytest.mark.parametrize("buffer, expected_crops", [(15., 1), (5., 2)])

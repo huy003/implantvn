@@ -3,9 +3,11 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+import gc
 import os
 from pathlib import Path
 import shutil
+import types
 
 import numpy as np
 import pytest
@@ -285,3 +287,66 @@ def test_invalid_native_result_raises(native, monkeypatch, value, face):
     monkeypatch.setattr(bvh.BVHHandle, "batch_ray_first_hit", bad_result)
     with pytest.raises(ins.InsertionError, match="native_bvh"):
         ins.undercut_scalar_map(_bulb(), DOWN, eps=.01)
+
+
+def test_bvh_handle_falls_back_to_single_batch_abi_without_ray_create(native, monkeypatch):
+    """Older S3-PERF-16 libraries lacking ivn_bvh_ray_create must work identically and tear down cleanly."""
+    real_lib = bvh.load_bvh_library(lib_path=native)
+    legacy = types.SimpleNamespace(
+        ivn_bvh_batch_unsigned_distance=real_lib.ivn_bvh_batch_unsigned_distance,
+        ivn_bvh_winding_numbers=real_lib.ivn_bvh_winding_numbers,
+        ivn_bvh_batch_ray_first_hit=real_lib.ivn_bvh_batch_ray_first_hit,
+    )
+    assert not hasattr(legacy, "ivn_bvh_ray_create")
+    configured = bvh._configure_library(legacy)
+    assert configured is legacy and not hasattr(configured, "ivn_bvh_ray_create")
+
+    incomplete = types.SimpleNamespace(
+        ivn_bvh_batch_unsigned_distance=real_lib.ivn_bvh_batch_unsigned_distance,
+        ivn_bvh_winding_numbers=real_lib.ivn_bvh_winding_numbers,
+        ivn_bvh_batch_ray_first_hit=real_lib.ivn_bvh_batch_ray_first_hit,
+        ivn_bvh_ray_create=real_lib.ivn_bvh_ray_create,
+    )
+    with pytest.raises(bvh.BVHUnavailableError, match="Incomplete reusable ray BVH API"):
+        bvh._configure_library(incomplete)
+
+    v, f = icosphere(2., 2)
+    rng = np.random.default_rng(12032)
+    p = rng.uniform(-3., 3., (257, 3))
+    d = rng.normal(size=p.shape)
+    opts = dict(
+        t_min=.01,
+        reach=10.,
+        own_vertex=np.arange(len(p)) % len(v),
+        own_face=np.arange(len(p)) % len(f),
+    )
+    ref_t, ref_f = bvh.batch_ray_first_hit(v, f, p, d, n_threads=1, lib_path=native, **opts)
+
+    monkeypatch.setattr(bvh, "load_bvh_library", lambda lib_path=None: configured)
+    handle = bvh.BVHHandle(v, f, lib_path=native)
+    assert handle._query is real_lib.ivn_bvh_batch_ray_first_hit
+    # Mutate caller buffers and collect garbage to confirm private snapshot ownership.
+    v[:] = 0.
+    f[:] = 0
+    gc.collect()
+
+    empty_t, empty_f = handle.batch_ray_first_hit(
+        np.empty((0, 3)), np.empty((0, 3)), t_min=.01, reach=10., n_threads=1
+    )
+    assert empty_t.shape == (0,) and empty_f.shape == (0,)
+
+    def run(nt):
+        return handle.batch_ray_first_hit(p, d, n_threads=nt, **opts)
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        for t, face in pool.map(run, [1, 2, 0] * 3):
+            np.testing.assert_array_equal(t, ref_t)
+            np.testing.assert_array_equal(face, ref_f)
+
+    with pytest.raises(ValueError):
+        handle.batch_ray_first_hit(p, d, t_min=.01, reach=.01)
+    with pytest.raises(ValueError):
+        handle.batch_ray_first_hit(p, d, t_min=.01, reach=10., own_face=np.full(len(p), 999999))
+
+    del handle
+    gc.collect()

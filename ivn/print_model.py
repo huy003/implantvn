@@ -213,10 +213,20 @@ def _taubin_smooth_foldover_safe(
     from scipy.sparse import coo_matrix
 
     nv = len(v)
-    edges = np.vstack([f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]]])
-    undir = np.unique(np.sort(edges, axis=1), axis=0)
-    rows = np.concatenate([undir[:, 0], undir[:, 1]])
-    cols = np.concatenate([undir[:, 1], undir[:, 0]])
+    e_u = np.concatenate((f[:, 0], f[:, 1], f[:, 2])).astype(np.int64, copy=False)
+    e_w = np.concatenate((f[:, 1], f[:, 2], f[:, 0])).astype(np.int64, copy=False)
+    e_lo = np.minimum(e_u, e_w)
+    e_hi = np.maximum(e_u, e_w)
+    if nv < 1_000_000_000 and nv * nv < (1 << 62):
+        nv64 = np.int64(nv)
+        ukeys = np.unique(e_lo * nv64 + e_hi)
+        uu = ukeys // nv64
+        uw = ukeys - uu * nv64
+    else:
+        undir = np.unique(np.column_stack((e_lo, e_hi)), axis=0)
+        uu, uw = undir[:, 0], undir[:, 1]
+    rows = np.concatenate((uu, uw))
+    cols = np.concatenate((uw, uu))
     w = coo_matrix((np.ones(len(rows), dtype=float), (rows, cols)), shape=(nv, nv)).tocsr()
     deg = np.asarray(w.sum(axis=1)).ravel()
     has = deg > 0.0
@@ -233,7 +243,30 @@ def _taubin_smooth_foldover_safe(
     for _ in range(int(iterations)):
         nrm_prev, nondeg_prev = _unit_face_normals_local(cur, f)
         accepted = False
+        # Pre-screen foldovers with the reused adjacency matrix before calling taubin_smooth
+        # (avoids rebuilding CSR adjacency and face normals inside taubin_smooth on each retry).
         for _attempt in range(8):
+            free = (~fixed_mask) & has
+            if not np.any(free):
+                break
+            probe = cur.copy()
+            for step in (lam, mu):
+                d = inv[:, None] * (w @ probe) - has[:, None] * probe
+                probe[free] += step * d[free]
+            if not np.all(np.isfinite(probe)):
+                break
+            nrm_p, nondeg_p = _unit_face_normals_local(probe, f)
+            bad_faces = (
+                (nondeg_prev & (~nondeg_p))
+                | (nondeg_prev & (np.einsum("ij,ij->i", nrm_prev, nrm_p) <= 0.0))
+                | (nondeg_init & (np.einsum("ij,ij->i", nrm_init, nrm_p) <= 0.0))
+            )
+            if np.any(bad_faces):
+                bad_verts = np.unique(f[bad_faces])
+                if fixed_mask[bad_verts].all():
+                    break
+                fixed_mask[bad_verts] = True
+                continue
             fixed_idx = np.flatnonzero(fixed_mask)
             try:
                 cur = taubin_smooth(
@@ -243,27 +276,7 @@ def _taubin_smooth_foldover_safe(
                 accepted = True
                 break
             except MeshOpsError:
-                free = (~fixed_mask) & has
-                if not np.any(free):
-                    break
-                probe = cur.copy()
-                for step in (lam, mu):
-                    d = inv[:, None] * (w @ probe) - has[:, None] * probe
-                    probe[free] += step * d[free]
-                if not np.all(np.isfinite(probe)):
-                    break
-                nrm_p, nondeg_p = _unit_face_normals_local(probe, f)
-                bad_faces = (
-                    (nondeg_prev & (~nondeg_p))
-                    | (nondeg_prev & (np.einsum("ij,ij->i", nrm_prev, nrm_p) <= 0.0))
-                    | (nondeg_init & (np.einsum("ij,ij->i", nrm_init, nrm_p) <= 0.0))
-                )
-                if not np.any(bad_faces):
-                    break
-                bad_verts = np.unique(f[bad_faces])
-                if fixed_mask[bad_verts].all():
-                    break
-                fixed_mask[bad_verts] = True
+                break
         if not accepted:
             break
     return cur
@@ -648,8 +661,8 @@ def _self_intersections_fast(
     ``cKDTree`` broadphase (with outlier split) and precomputed-normal Stage-A plane-clearance
     prefilter matching ``_tri_tri`` and ``_near_coplanar_shared`` conservative bounds; every
     surviving, uncertain, degenerate, or near-coplanar pair delegates verbatim to ``ivn.mesh_selfint``.
-    Note: ``n_coplanar_overlaps_candidate`` (the second tuple element) is a lower bound because
-    non-overlapping coplanar neighbors and disjoint-circumsphere coplanar pairs are skipped.
+    Note: ``n_coplanar_overlaps_candidate`` (the second tuple element) is exact under the
+    native C++ backend and a lower bound under the fallback (unused by QC gates).
     """
     if self_intersections is not _DEFAULT_SELF_INTERSECTIONS:
         return self_intersections(v, f, check_patch=check_patch, return_pairs=return_pairs)
@@ -2387,6 +2400,8 @@ def _build_leaf_clusters(
     # then restore the original leaf order for the next BVH level.
     bounds = np.asarray(ranges, dtype=np.int64)
     starts = bounds[::-1, 0]
+    if starts.size > 1 and not bool(np.all(starts[1:] > starts[:-1])):
+        raise PrintModelError("BVH leaf cluster starts must be strictly monotonic before reduceat")
     leaf_min = np.minimum.reduceat(tri_min[order], starts, axis=0)[::-1] - pad
     leaf_max = np.maximum.reduceat(tri_max[order], starts, axis=0)[::-1] + pad
     return order, bounds, leaf_min, leaf_max
@@ -2750,6 +2765,8 @@ def _build_2d_leaf_clusters(
         stack.append((mid, hi))
     leaf_bounds = np.asarray(ranges, dtype=np.int64)
     starts = leaf_bounds[::-1, 0]
+    if starts.size > 1 and not bool(np.all(starts[1:] > starts[:-1])):
+        raise PrintModelError("2D BVH leaf cluster starts must be strictly monotonic before reduceat")
     lxmin = np.minimum.reduceat(xmin[order], starts)[::-1] - pad
     lxmax = np.maximum.reduceat(xmax[order], starts)[::-1] + pad
     lymin = np.minimum.reduceat(ymin[order], starts)[::-1] - pad
@@ -3268,6 +3285,8 @@ def _single_component_min_wall_thickness(
     faces: np.ndarray,
     face_normals: np.ndarray,
     cross_2a: np.ndarray,
+    *,
+    accel: Optional[_RayAndSliceIndex] = None,
 ) -> float:
     """SE(3)-invariant inward ray-cast thickness from both face centroids and vertices (no 120-deg blind spot)."""
     v0 = v_rel[faces[:, 0]]
@@ -3285,7 +3304,7 @@ def _single_component_min_wall_thickness(
         max_span = float(np.max(tri_max - tri_min))
         eff_pad = max(1e-6, 4.0 * _BARY_EPS * max_span) if math.isfinite(max_span) else 1e-6
         order, leaf_bounds, leaf_min, leaf_max = _build_leaf_clusters(
-            tri_min, tri_max, centroids, leaf_size=16, pad=eff_pad
+            tri_min, tri_max, centroids, leaf_size=32, pad=eff_pad
         )
         v0_o = v0[order]
         e1_o = e1[order]
@@ -3362,7 +3381,8 @@ def _single_component_min_wall_thickness(
             has_parallel = parallel.any(axis=0)
 
             def _hit_boxes(bmin, bmax, rays=None, boxes=None):
-                entry, exit_t = -np.inf, np.inf
+                entry = None
+                exit_t = None
                 for axis in range(3):
                     if rays is None:
                         origin = ro[:, axis, None]
@@ -3379,12 +3399,26 @@ def _single_component_min_wall_thickness(
                         inside = (lo <= origin) & (origin <= hi)
                         near = np.where(par, np.where(inside, -np.inf, np.inf), near)
                         far = np.where(par, np.where(inside, np.inf, -np.inf), far)
-                    entry = np.maximum(entry, near)
-                    exit_t = np.minimum(exit_t, far)
-                ok = (exit_t >= np.maximum(entry, _RAY_HIT_EPS_MM)) & (entry < t_cut)
-                if rays is None:
-                    return np.nonzero(ok)
-                return rays[ok], boxes[ok]
+                    if entry is None:
+                        entry, exit_t = near, far
+                    else:
+                        entry = np.maximum(entry, near)
+                        exit_t = np.minimum(exit_t, far)
+                    ok = (exit_t >= np.maximum(entry, _RAY_HIT_EPS_MM)) & (entry < t_cut)
+                    if rays is None:
+                        rays, boxes = np.nonzero(ok)
+                        if not rays.size:
+                            return rays, boxes
+                        entry = entry[rays, boxes]
+                        exit_t = exit_t[rays, boxes]
+                    else:
+                        rays = rays[ok]
+                        if not rays.size:
+                            return rays, rays
+                        boxes = boxes[ok]
+                        entry = entry[ok]
+                        exit_t = exit_t[ok]
+                return rays, boxes
 
             def _children(rays, parents, bounds, sizes, bmin, bmax):
                 counts = sizes[parents]
@@ -3535,7 +3569,7 @@ def _single_component_min_wall_thickness(
             if len(valid_v):
                 v_keep[:: max(1, len(valid_v) // 256)] = False
             v_rem = np.flatnonzero(v_keep)
-            batch_sz = 256
+            batch_sz = 2048
             for rs in range(0, len(f_rem), batch_sz):
                 idx = f_rem[rs : rs + batch_sz]
                 _run_ray_batch(centroids[idx], face_normals[idx], idx, is_face_batch=True)
@@ -3557,7 +3591,7 @@ def _single_component_min_wall_thickness(
 
     # P1-4R2(a): Close the 56.6-deg V-notch blind cone via non-1-ring opposing-sheet surface distance
     # with exact A*-pruned surface-detour filtering (rejecting convex-ridge chords while catching thin V-notches).
-    sheet_min_t = _opposing_sheet_min_distance(v_rel, faces, face_normals, global_min_t)
+    sheet_min_t = _opposing_sheet_min_distance(v_rel, faces, face_normals, global_min_t, accel=accel)
     if math.isfinite(sheet_min_t) and 0.0 < sheet_min_t < global_min_t:
         global_min_t = sheet_min_t
     return global_min_t
@@ -3623,6 +3657,8 @@ def _opposing_sheet_min_distance(
     faces: np.ndarray,
     face_normals: np.ndarray,
     upper_bound_mm: float,
+    *,
+    accel: Optional[_RayAndSliceIndex] = None,
 ) -> float:
     """Exact SE(3)-invariant non-local opposing-sheet solid thickness strictly below upper_bound_mm."""
     m = len(faces)
@@ -3708,7 +3744,7 @@ def _opposing_sheet_min_distance(
     graph_csr: Optional[csr_matrix] = None
     vert_tree: Optional[cKDTree] = None
     adj: Optional[Dict[int, List[Tuple[int, float]]]] = None
-    vert_to_faces: Optional[Dict[int, List[int]]] = None
+    vert_to_faces_cache: Dict[int, np.ndarray] = {}
 
     use_bvh = m > 128
     n_samples = len(sample_pts)
@@ -3738,7 +3774,8 @@ def _opposing_sheet_min_distance(
         coord_scale_os = max(float(np.abs(v_rel).max()), 1.0)
         q_pad_os = max(1e-6, 64.0 * eps64_os * coord_scale_os)
         r_med = float(np.median(tri_rad)) if np.all(np.isfinite(tri_rad)) else math.inf
-        tri_r_cut = max(1.65 * r_med, 1e-6)
+        r_p96 = float(np.percentile(tri_rad, 96.0)) if np.all(np.isfinite(tri_rad)) else math.inf
+        tri_r_cut = max(1.65 * r_med, r_p96, 1e-6)
         small_mask_t = tri_rad <= tri_r_cut
         tri_small_idx = np.flatnonzero(small_mask_t)
         tri_big_idx = np.flatnonzero(~small_mask_t)
@@ -3758,7 +3795,7 @@ def _opposing_sheet_min_distance(
                 if int(blens.sum()) > 0:
                     all_bt = np.repeat(tri_big_idx, blens)
                     all_bs = np.concatenate([np.asarray(x, dtype=np.int64) for x in ball_big])
-                    ord_bs = np.argsort(all_bs, kind="mergesort")
+                    ord_bs = np.argsort(all_bs)
                     all_bs = all_bs[ord_bs]
                     big_s_indices = all_bt[ord_bs]
                     b_counts = np.bincount(all_bs, minlength=n_samples)
@@ -3835,7 +3872,7 @@ def _opposing_sheet_min_distance(
             sl_indices = np.empty(0, dtype=np.int64)
 
     best_d = upper_bound_mm
-    batch_size = 2048 if use_tri_tree else (512 if use_bvh else n_samples)
+    batch_size = 65536 if use_tri_tree else (512 if use_bvh else n_samples)
 
     with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
         for s_start in range(0, n_samples, batch_size):
@@ -3898,15 +3935,25 @@ def _opposing_sheet_min_distance(
                 p_local = np.repeat(np.arange(nb_pts, dtype=np.int64), m)
                 tri_ord = np.tile(np.arange(m, dtype=np.int64), nb_pts)
 
-            # 1. Vectorized opposing-normal prefilter (eliminates 99.9% of same-sheet pairs before triangle distance)
-            nt_pair = n_o[tri_ord]
-            nd_a = np.einsum("ij,ij->i", na_b[p_local], nt_pair)
-            nd_b = np.einsum("ij,ij->i", nb_b[p_local], nt_pair)
-            opp_n = np.where(isv_b[p_local], nd_a < 0.5, np.minimum(nd_a, nd_b) < -1e-3)
-            if not np.any(opp_n):
+            # 1. Axis-by-axis 1D triangle AABB prefilter (exact nearby subtraction, zero 3D temps)
+            px_b = p_b[p_local, 0]
+            keep_x = ((tmin_o[tri_ord, 0] - px_b) <= best_d) & ((px_b - tmax_o[tri_ord, 0]) <= best_d)
+            if not np.any(keep_x):
                 continue
-            p_local = p_local[opp_n]
-            tri_ord = tri_ord[opp_n]
+            p_local = p_local[keep_x]
+            tri_ord = tri_ord[keep_x]
+            py_b = p_b[p_local, 1]
+            keep_y = ((tmin_o[tri_ord, 1] - py_b) <= best_d) & ((py_b - tmax_o[tri_ord, 1]) <= best_d)
+            if not np.any(keep_y):
+                continue
+            p_local = p_local[keep_y]
+            tri_ord = tri_ord[keep_y]
+            pz_b = p_b[p_local, 2]
+            keep_z = ((tmin_o[tri_ord, 2] - pz_b) <= best_d) & ((pz_b - tmax_o[tri_ord, 2]) <= best_d)
+            if not np.any(keep_z):
+                continue
+            p_local = p_local[keep_z]
+            tri_ord = tri_ord[keep_z]
 
             # 2. Exclude 1-ring vertex-adjacent target triangles
             t0 = f_o[tri_ord, 0]
@@ -3925,7 +3972,17 @@ def _opposing_sheet_min_distance(
             p_local = p_local[non_adj]
             tri_ord = tri_ord[non_adj]
 
-            # 3. Exact triangle AABB distance < best_d and inward half-space filter (v0_tgt - P) . n_tgt > 0
+            # 3. Vectorized opposing-normal prefilter (eliminates same-sheet pairs before triangle distance)
+            nt_pair = n_o[tri_ord]
+            nd_a = np.einsum("ij,ij->i", na_b[p_local], nt_pair)
+            nd_b = np.einsum("ij,ij->i", nb_b[p_local], nt_pair)
+            opp_n = np.where(isv_b[p_local], nd_a < 0.5, np.minimum(nd_a, nd_b) < -1e-3)
+            if not np.any(opp_n):
+                continue
+            p_local = p_local[opp_n]
+            tri_ord = tri_ord[opp_n]
+
+            # 4. Exact triangle AABB distance < best_d and inward half-space filter (v0_tgt - P) . n_tgt > 0
             p_pair = p_b[p_local]
             dx_t = np.maximum(np.maximum(tmin_o[tri_ord] - p_pair, 0.0), p_pair - tmax_o[tri_ord])
             d2_t = np.sum(dx_t * dx_t, axis=1)
@@ -3979,12 +4036,6 @@ def _opposing_sheet_min_distance(
                 graph_csr = csr_matrix((g_data, (g_rows, g_cols)), shape=(n_v_total, n_v_total), dtype=np.float64)
                 if n_v_total > 4096:
                     vert_tree = cKDTree(v_rel)
-            if vert_to_faces is None and np.any(isv_b[p_local]):
-                vert_to_faces = {}
-                for fi in range(m):
-                    vert_to_faces.setdefault(int(faces[fi, 0]), []).append(fi)
-                    vert_to_faces.setdefault(int(faces[fi, 1]), []).append(fi)
-                    vert_to_faces.setdefault(int(faces[fi, 2]), []).append(fi)
 
             # In-batch compiled-C csgraph.dijkstra exact detour prefilter (0-ULP equivalent via ±1e-9 tie fallback)
             n_cand = len(p_local)
@@ -4075,10 +4126,14 @@ def _opposing_sheet_min_distance(
                 if bool(isv_b[pl]):
                     vid = int(sv_b[pl, 0])
                     nt_vec = n_o[to]
-                    if not any(
-                        float(nt_vec @ face_normals[fi_inc]) < -1e-3 and float(u_dir @ face_normals[fi_inc]) < -1e-3
-                        for fi_inc in vert_to_faces[vid]
-                    ):
+                    inc_f = vert_to_faces_cache.get(vid)
+                    if inc_f is None:
+                        inc_f = np.flatnonzero(
+                            (faces[:, 0] == vid) | (faces[:, 1] == vid) | (faces[:, 2] == vid)
+                        )
+                        vert_to_faces_cache[vid] = inc_f
+                    inc_n = face_normals[inc_f]
+                    if not bool(np.any((inc_n @ nt_vec < -1e-3) & (inc_n @ u_dir < -1e-3))):
                         continue
                 # Reject local convex ridges / same-sheet creases where shortest surface path <= 3.0 * d
                 if detour_reject[idx_c]:
@@ -4099,11 +4154,12 @@ def _opposing_sheet_min_distance(
                 p_pt = p_pair[idx_c]
                 q_pt = q_pair[idx_c]
                 mid_pt = 0.5 * (p_pt + q_pt)
-                if _winding_number_point(mid_pt, v_rel, faces) <= 0.5:
+                wn = accel.winding_number_point if accel is not None else (lambda pt_: _winding_number_point(pt_, v_rel, faces))
+                if wn(mid_pt) <= 0.5:
                     continue
-                if _winding_number_point(p_pt + 0.25 * (q_pt - p_pt), v_rel, faces) <= 0.5:
+                if wn(p_pt + 0.25 * (q_pt - p_pt)) <= 0.5:
                     continue
-                if _winding_number_point(p_pt + 0.75 * (q_pt - p_pt), v_rel, faces) <= 0.5:
+                if wn(p_pt + 0.75 * (q_pt - p_pt)) <= 0.5:
                     continue
                 seg_hits = _ray_hits_mesh_all(p_pt + 1e-5 * u_dir, u_dir, v_rel, faces, face_normals, t_min=1e-5)
                 if seg_hits and seg_hits[0][0] < d_val - 1e-4:
@@ -5121,7 +5177,9 @@ def evaluate_hollow_print_readiness(
         in_pts = _surface_sample_points(v_rel, f_inner)
         d_out_in = float(_min_unsigned_distance_fast(v_rel, f_inner, out_pts))
         d_in_out = float(_min_unsigned_distance_fast(v_rel, f_outer, in_pts, max_bound_mm=d_out_in))
-        outer_self_wall = _single_component_min_wall_thickness(v_rel, f_outer, n_outer, cross[outer_idx])
+        outer_self_wall = _single_component_min_wall_thickness(
+            v_rel, f_outer, n_outer, cross[outer_idx], accel=outer_accel
+        )
         measured_min_wall_mm = min(d_out_in, d_in_out, outer_self_wall)
         if len(inner_cavities) >= 2:
             cav_pts = [_surface_sample_points(v_rel, fc) for fc, _ in inner_cavities]
@@ -5136,7 +5194,9 @@ def evaluate_hollow_print_readiness(
                     )
                     measured_min_wall_mm = min(measured_min_wall_mm, d_ba)
     else:
-        measured_min_wall_mm = _single_component_min_wall_thickness(v_rel, f, face_normals, cross)
+        measured_min_wall_mm = _single_component_min_wall_thickness(
+            v_rel, f, face_normals, cross, accel=outer_accel
+        )
     if not math.isfinite(measured_min_wall_mm) or measured_min_wall_mm <= 0.0:
         raise PrintModelError("Measured wall thickness is invalid or non-finite")
     wall_thickness_ok = measured_min_wall_mm >= min_wall
