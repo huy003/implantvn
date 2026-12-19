@@ -119,9 +119,11 @@ def main():
         shell.select_demo_case(key)
         t0 = time.perf_counter()
         shell.open_case(key)           # che do demo: bang Buoc 4 tu de xuat mot lan/ca
+        panel = shell.reg_panel
+        if getattr(panel, "auto_busy", False) and hasattr(panel, "wait_auto"):
+            panel.wait_auto()
         t_open = time.perf_counter() - t0
         _process(ms=900)
-        panel = shell.reg_panel
         prop = panel.last_proposal
         entry = {"open_case_total_s": round(t_open, 2)}
         if prop is None:

@@ -36,8 +36,12 @@ def _register(shell, key):
 
     _step(shell, 4)
     reg = shell.reg_panel
+    if getattr(reg, "auto_busy", False) and hasattr(reg, "wait_auto"):
+        reg.wait_auto()
     before = reg.last_proposal  # opening a demo can already have triggered registration
     _click(reg._auto_btn)
+    if getattr(reg, "auto_busy", False) and hasattr(reg, "wait_auto"):
+        reg.wait_auto()
     prop = reg.last_proposal
     assert prop is not None and prop is not before, ascii(str(reg._status.text))
     assert prop.status == "ESTIMATED" and prop.review_status == "draft_ai", ascii(str(reg._status.text))

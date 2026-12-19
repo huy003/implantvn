@@ -1464,8 +1464,13 @@ class _InSlicerDoctorQARunner:
         _pump(self.slicer, cycles=3)
 
         reg = shell.reg_panel
+        if getattr(reg, "auto_busy", False) and hasattr(reg, "wait_auto"):
+            reg.wait_auto()
+            _pump(self.slicer, cycles=2)
         if reg.last_proposal is None and reg._auto_btn.enabled:
             self._run_timed(f"persona_a.{key}.auto_reg", reg._auto_btn.click)
+            if getattr(reg, "auto_busy", False) and hasattr(reg, "wait_auto"):
+                reg.wait_auto()
             _pump(self.slicer, cycles=2)
         checks["loaded_and_registered"] = bool(
             getattr(shell.session.demo_bundle, "case_key", None) == key
@@ -1501,8 +1506,13 @@ class _InSlicerDoctorQARunner:
 
         # Step 4 reg -> Step 7 drag pose -> Step 5 L8 seed confirm (DQA-03: BEFORE real_upper sinus QC!)
         self._click_step(4)
+        if getattr(reg, "auto_busy", False) and hasattr(reg, "wait_auto"):
+            reg.wait_auto()
+            _pump(self.slicer, cycles=2)
         if reg.last_proposal is None and reg._auto_btn.enabled:
             self._run_timed(f"persona_a.{key}.auto_reg_step4", reg._auto_btn.click)
+            if getattr(reg, "auto_busy", False) and hasattr(reg, "wait_auto"):
+                reg.wait_auto()
             _pump(self.slicer, cycles=2)
             checks["loaded_and_registered"] = bool(
                 getattr(shell.session.demo_bundle, "case_key", None) == key

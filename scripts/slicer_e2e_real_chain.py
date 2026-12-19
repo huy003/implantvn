@@ -122,8 +122,12 @@ def _run_case(shell, key, case_dir, layout_manager):
     shell._step_buttons[4].click()
     assert session.current_step == 4
     reg = shell.reg_panel
+    if getattr(reg, "auto_busy", False) and hasattr(reg, "wait_auto"):
+        reg.wait_auto()
     if reg.last_proposal is None:
         reg._auto_btn.click()
+        if getattr(reg, "auto_busy", False) and hasattr(reg, "wait_auto"):
+            reg.wait_auto()
     assert reg.last_proposal is not None and reg.last_proposal.status == "ESTIMATED", str(reg._status.text)
     model = reg._model
     assert model is not None and model.GetParentTransformNode() is not None

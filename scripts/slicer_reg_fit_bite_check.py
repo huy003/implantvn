@@ -215,6 +215,8 @@ def _ui():
         nonlocal previous
         _step(shell, 4)
         panel = shell.reg_panel
+        if getattr(panel, "auto_busy", False) and hasattr(panel, "wait_auto"):
+            panel.wait_auto()
         if previous is not None:
             _replay(panel, previous)
         assert panel.last_proposal.status == "ESTIMATED", panel._status.text

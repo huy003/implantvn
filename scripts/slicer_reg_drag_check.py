@@ -105,6 +105,8 @@ def _run_case(shell, key, previous):
     _check_detached(previous)
     _step(shell, 4)
     panel = shell.reg_panel
+    if getattr(panel, "auto_busy", False) and hasattr(panel, "wait_auto"):
+        panel.wait_auto()
     graph = shell.session.gate.graph
     snapshot = deepcopy(vars(graph))
     assert panel.last_proposal.status == "ESTIMATED", str(panel._status.text)
