@@ -17,11 +17,14 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 from scipy import ndimage as ndi
-from scipy.sparse import csr_matrix
-from scipy.sparse.csgraph import dijkstra as _csgraph_dijkstra
+from scipy.sparse import coo_matrix, csr_matrix
+from scipy.sparse.csgraph import (
+    connected_components as _csgraph_connected_components,
+    dijkstra as _csgraph_dijkstra,
+)
 from scipy.spatial import cKDTree
 
-from . import frames, ios_close, mesh_offset
+from . import _bvh_native, frames, ios_close, mesh_offset, mesh_selfint as _mesh_selfint
 from .mesh_decimate import decimate_quadric
 from .mesh_ops import (
     MeshOpsError, TopologyReport, _check_mesh, fill_small_holes,
@@ -29,6 +32,8 @@ from .mesh_ops import (
 )
 from .mesh_qc import MeshError
 from .mesh_selfint import self_intersections
+
+_DEFAULT_SELF_INTERSECTIONS = self_intersections
 
 
 class PrintModelError(MeshError, ValueError):
@@ -112,7 +117,7 @@ def _finish(v, f, iterations, fraction, error, *, fixed=None, frame=None):
                                        protected_vertices=np.flatnonzero(prot), preserve_stl=True,
                                        pre_boolean_min_cosine=0.2)
             vc = frames.apply(frame, reduced.vertices) if frame is not None else reduced.vertices
-            hits_c, _, pairs_c = self_intersections(vc, reduced.faces, check_patch=True, return_pairs=True)
+            hits_c, _, pairs_c = _self_intersections_fast(vc, reduced.faces, check_patch=True, return_pairs=True)
             if not hits_c:
                 v, f = reduced.vertices, reduced.faces
                 lps_checked = vc
@@ -140,7 +145,7 @@ def _finish(v, f, iterations, fraction, error, *, fixed=None, frame=None):
             mu=schedule.mu, fixed_vertices=fixed,
         )
         for _ in range(4):
-            hits, _, pairs = self_intersections(v, f, check_patch=True, return_pairs=True)
+            hits, _, pairs = _self_intersections_fast(v, f, check_patch=True, return_pairs=True)
             if not hits:
                 break
             ids = np.unique(f[pairs])
@@ -157,7 +162,7 @@ def _finish(v, f, iterations, fraction, error, *, fixed=None, frame=None):
             v = frames.apply(frame, v)
         if iterations:
             for _ in range(4):
-                hits, _, pairs = self_intersections(v, f, check_patch=True, return_pairs=True)
+                hits, _, pairs = _self_intersections_fast(v, f, check_patch=True, return_pairs=True)
                 if not hits:
                     break
                 ids = np.unique(f[pairs])
@@ -165,9 +170,9 @@ def _finish(v, f, iterations, fraction, error, *, fixed=None, frame=None):
                     break
                 v[ids] = source_lps[ids]
             else:
-                hits = self_intersections(v, f, check_patch=True)[0]
+                hits = _self_intersections_fast(v, f, check_patch=True)[0]
         else:
-            hits = self_intersections(v, f, check_patch=True)[0]
+            hits = _self_intersections_fast(v, f, check_patch=True)[0]
     mesh = _audit(v, f, hits)
     after = mesh.topology
     if (before.n_components, before.euler_characteristic) != (after.n_components, after.euler_characteristic):
@@ -263,6 +268,578 @@ def _taubin_smooth_foldover_safe(
     return cur
 
 
+def _min_unsigned_distance_fast(
+    vertices: Any,
+    faces: Any,
+    points: Any,
+    *,
+    knn: int = 8,
+    max_bound_mm: Optional[float] = None,
+) -> float:
+    """Exact Euclidean minimum unsigned point-to-mesh distance (optional C++17 BVH + exact NumPy fallback)."""
+    pts_arr = np.asarray(points)
+    if (
+        pts_arr.ndim == 2
+        and pts_arr.shape[1] == 3
+        and pts_arr.shape[0] == 0
+    ):
+        return float(mesh_offset.min_unsigned_distance_to_mesh(vertices, faces, points, knn=knn))
+    v_raw = np.asarray(vertices)
+    f_raw = np.asarray(faces)
+    if (
+        v_raw.ndim != 2
+        or v_raw.shape[1] != 3
+        or v_raw.shape[0] == 0
+        or v_raw.dtype == object
+        or v_raw.dtype.kind not in "fiu"
+        or f_raw.ndim != 2
+        or f_raw.shape[1] != 3
+        or f_raw.shape[0] == 0
+        or f_raw.dtype == bool
+        or f_raw.dtype.kind not in "iu"
+        or pts_arr.ndim != 2
+        or pts_arr.shape[1] != 3
+        or pts_arr.dtype == object
+        or pts_arr.dtype.kind not in "fiu"
+    ):
+        return float(mesh_offset.min_unsigned_distance_to_mesh(vertices, faces, points, knn=knn))
+
+    v_f = np.asarray(v_raw, dtype=np.float64)
+    f_i = np.asarray(f_raw, dtype=np.int64)
+    pts = np.asarray(pts_arr, dtype=np.float64)
+    if (
+        not np.all(np.isfinite(v_f))
+        or not np.all(np.isfinite(pts))
+        or int(f_i.min()) < 0
+        or int(f_i.max()) >= len(v_f)
+    ):
+        return float(mesh_offset.min_unsigned_distance_to_mesh(vertices, faces, points, knn=knn))
+
+    # Compact to referenced vertices so unused vertices never bloat BVH/cKDTree builds or vertex bounds.
+    used_v, inv_f = np.unique(f_i, return_inverse=True)
+    vc = np.ascontiguousarray(v_f[used_v], dtype=np.float64)
+    fc = np.ascontiguousarray(inv_f.reshape(-1, 3), dtype=np.int64)
+    pts_c = np.ascontiguousarray(pts, dtype=np.float64)
+
+    # Every vertex in vc lies on a triangle of fc, so min vertex distance is a strict exact upper bound.
+    v_tree = cKDTree(vc)
+    d_v, _ = v_tree.query(pts_c, k=1)
+    ub = float(np.min(d_v))
+    if not math.isfinite(ub):
+        return float(mesh_offset.min_unsigned_distance_to_mesh(vertices, faces, points, knn=knn))
+    if max_bound_mm is not None and math.isfinite(max_bound_mm) and max_bound_mm > 0.0:
+        ub = min(ub, float(max_bound_mm))
+    if ub <= 0.0:
+        return 0.0
+
+    md = ub * (1.0 + 1e-12) + 1e-12
+    if math.isfinite(md) and md > 0.0 and _bvh_native.bvh_available():
+        try:
+            dists = _bvh_native.batch_unsigned_distance(vc, fc, pts_c, max_dist=md)
+            d_min = float(dists.min())
+            if math.isfinite(d_min):
+                return min(d_min, ub)
+        except (_bvh_native.BVHUnavailableError, OSError):
+            pass
+
+    # Exact NumPy fallback: single bisect + single cKDTree + global-best_sq progressive pruning.
+    a, b, c = mesh_offset._bisect_big_triangles(vc[fc[:, 0]], vc[fc[:, 1]], vc[fc[:, 2]])
+    cent = (a + b + c) * (1.0 / 3.0)
+    rad = np.sqrt(
+        np.maximum(
+            np.maximum(
+                np.sum((a - cent) ** 2, axis=1),
+                np.sum((b - cent) ** 2, axis=1),
+            ),
+            np.sum((c - cent) ** 2, axis=1),
+        )
+    )
+    rmax = float(rad.max())
+    tree = cKDTree(cent)
+    d1, nn1 = tree.query(pts_c, k=1)
+    d1 = np.asarray(d1, dtype=np.float64).ravel()
+    nn1 = np.asarray(nn1, dtype=np.int64).ravel()
+
+    # Tighten ub from each point's nearest triangle centroid before filtering candidates.
+    near_v_ord = np.argsort(np.asarray(d_v, dtype=np.float64).ravel())
+    seed_pts = pts_c[near_v_ord[: min(len(pts_c), 2048)]]
+    seed_nn = nn1[near_v_ord[: min(len(pts_c), 2048)]]
+    d2_seed = mesh_offset._point_tri_dist2(seed_pts, a[seed_nn], b[seed_nn], c[seed_nn])
+    ub = min(ub, float(math.sqrt(max(float(d2_seed.min()), 0.0))))
+    if ub <= 0.0:
+        return 0.0
+
+    eps = max(1e-12, 1e-12 * ub)
+    cand = np.flatnonzero(d1 - rmax <= ub + eps)
+    if cand.size == 0:
+        return ub
+    cand = cand[np.argsort(d1[cand])]
+    best_sq = ub * ub
+    # Progressive chunks shrink best_sq early without inflating ball-query neighborhoods.
+    pos = 0
+    chunk_sz = 2048
+    n_cand = cand.size
+    while pos < n_cand:
+        p_chunk = pts_c[cand[pos : pos + chunk_sz]]
+        pos += chunk_sz
+        chunk_sz = min(16384, chunk_sz * 2)
+        cur_ub = math.sqrt(best_sq)
+        c_eps = max(1e-12, 1e-12 * cur_ub)
+        ball = tree.query_ball_point(p_chunk, r=cur_ub + rmax + c_eps, return_sorted=False)
+        lens = np.fromiter((len(x) for x in ball), dtype=np.int64, count=len(ball))
+        total = int(lens.sum())
+        if total == 0:
+            continue
+        qi = np.repeat(np.arange(len(p_chunk), dtype=np.int64), lens)
+        ti = np.concatenate([np.asarray(x, dtype=np.int64) for x in ball])
+        diff = p_chunk[qi] - cent[ti]
+        cd = np.sqrt(np.einsum("ij,ij->i", diff, diff))
+        keep = (cd - rad[ti]) <= cur_ub + c_eps
+        if not np.any(keep):
+            continue
+        qi = qi[keep]
+        ti = ti[keep]
+        d2 = mesh_offset._point_tri_dist2(p_chunk[qi], a[ti], b[ti], c[ti])
+        d2_min = float(d2.min())
+        if d2_min < best_sq:
+            best_sq = d2_min
+    return float(math.sqrt(max(best_sq, 0.0)))
+
+
+def _self_intersections_broadphase_ckdtree(
+    tri: np.ndarray,
+    eps: float,
+) -> Optional[np.ndarray]:
+    """Guaranteed-superset (a < b) AABB-overlapping pairs via cKDTree query_pairs + outlier split."""
+    n = len(tri)
+    if n < 512 or not np.all(np.isfinite(tri)):
+        return None
+    cent = (tri[:, 0] + tri[:, 1] + tri[:, 2]) * (1.0 / 3.0)
+    dx0 = tri[:, 0] - cent
+    dx1 = tri[:, 1] - cent
+    dx2 = tri[:, 2] - cent
+    rad = np.sqrt(
+        np.maximum(
+            np.maximum(
+                dx0[:, 0] * dx0[:, 0] + dx0[:, 1] * dx0[:, 1] + dx0[:, 2] * dx0[:, 2],
+                dx1[:, 0] * dx1[:, 0] + dx1[:, 1] * dx1[:, 1] + dx1[:, 2] * dx1[:, 2],
+            ),
+            dx2[:, 0] * dx2[:, 0] + dx2[:, 1] * dx2[:, 1] + dx2[:, 2] * dx2[:, 2],
+        )
+    )
+    if not np.all(np.isfinite(rad)):
+        return None
+    r_med = float(np.median(rad))
+    r_cut = max(1.65 * r_med, 1e-6)
+    small_mask = rad <= r_cut
+    big_idx = np.flatnonzero(~small_mask)
+    if len(big_idx) > max(4096, int(0.03 * n)):
+        return None
+    small_idx = np.flatnonzero(small_mask)
+    coord_scale = float(max(np.abs(tri).max(), 1.0))
+    eps64 = float(np.finfo(np.float64).eps)
+    safe_pad = eps + 64.0 * eps64 * coord_scale
+    tlo = tri.min(axis=1)
+    thi = tri.max(axis=1)
+
+    parts_a: List[np.ndarray] = []
+    parts_b: List[np.ndarray] = []
+    tree: Optional[cKDTree] = None
+    if len(small_idx) > 0:
+        tree = cKDTree(cent[small_idx])
+        if len(small_idx) > 1:
+            r_ss = 2.0 * r_cut * (1.0 + 1e-12) + safe_pad
+            pairs_ss = tree.query_pairs(r=r_ss, output_type="ndarray")
+            if len(pairs_ss) > 0:
+                sa = small_idx[pairs_ss[:, 0]]
+                sb = small_idx[pairs_ss[:, 1]]
+                for st in range(0, len(sa), 2_000_000):
+                    pa = sa[st : st + 2_000_000]
+                    pb = sb[st : st + 2_000_000]
+                    keep = (
+                        (tlo[pa, 0] <= thi[pb, 0] + eps)
+                        & (tlo[pb, 0] <= thi[pa, 0] + eps)
+                        & (tlo[pa, 1] <= thi[pb, 1] + eps)
+                        & (tlo[pb, 1] <= thi[pa, 1] + eps)
+                        & (tlo[pa, 2] <= thi[pb, 2] + eps)
+                        & (tlo[pb, 2] <= thi[pa, 2] + eps)
+                    )
+                    if np.any(keep):
+                        pa_k = pa[keep]
+                        pb_k = pb[keep]
+                        lo_k = np.minimum(pa_k, pb_k)
+                        hi_k = np.maximum(pa_k, pb_k)
+                        parts_a.append(lo_k)
+                        parts_b.append(hi_k)
+
+    if len(big_idx) > 0 and tree is not None:
+        r_bs = (rad[big_idx] + r_cut) * (1.0 + 1e-12) + safe_pad
+        ball_bs = tree.query_ball_point(cent[big_idx], r=r_bs, return_sorted=False)
+        lens = np.fromiter((len(x) for x in ball_bs), dtype=np.int64, count=len(big_idx))
+        total_bs = int(lens.sum())
+        if total_bs > 0:
+            bi_rep = np.repeat(big_idx, lens)
+            si_cat = small_idx[np.concatenate([np.asarray(x, dtype=np.int64) for x in ball_bs])]
+            keep = (
+                (tlo[bi_rep, 0] <= thi[si_cat, 0] + eps)
+                & (tlo[si_cat, 0] <= thi[bi_rep, 0] + eps)
+                & (tlo[bi_rep, 1] <= thi[si_cat, 1] + eps)
+                & (tlo[si_cat, 1] <= thi[bi_rep, 1] + eps)
+                & (tlo[bi_rep, 2] <= thi[si_cat, 2] + eps)
+                & (tlo[si_cat, 2] <= thi[bi_rep, 2] + eps)
+            )
+            if np.any(keep):
+                bk = bi_rep[keep]
+                sk = si_cat[keep]
+                parts_a.append(np.minimum(bk, sk))
+                parts_b.append(np.maximum(bk, sk))
+
+    if len(big_idx) > 1:
+        b_lo = tlo[big_idx]
+        b_hi = thi[big_idx]
+        nb = len(big_idx)
+        for i0 in range(0, nb, 256):
+            i1 = min(i0 + 256, nb)
+            # Test block [i0:i1] against [i0:nb] and keep strictly upper triangle.
+            lo_i = b_lo[i0:i1]
+            hi_i = b_hi[i0:i1]
+            lo_j = b_lo[i0:nb]
+            hi_j = b_hi[i0:nb]
+            ov = (
+                (lo_i[:, None, 0] <= hi_j[None, :, 0] + eps)
+                & (lo_j[None, :, 0] <= hi_i[:, None, 0] + eps)
+                & (lo_i[:, None, 1] <= hi_j[None, :, 1] + eps)
+                & (lo_j[None, :, 1] <= hi_i[:, None, 1] + eps)
+                & (lo_i[:, None, 2] <= hi_j[None, :, 2] + eps)
+                & (lo_j[None, :, 2] <= hi_i[:, None, 2] + eps)
+            )
+            ri, rj = np.nonzero(ov)
+            upper = rj > ri
+            if np.any(upper):
+                pa_b = big_idx[i0 + ri[upper]]
+                pb_b = big_idx[i0 + rj[upper]]
+                parts_a.append(np.minimum(pa_b, pb_b))
+                parts_b.append(np.maximum(pa_b, pb_b))
+
+    if not parts_a:
+        return np.zeros((0, 2), dtype=np.int64)
+    return np.column_stack((np.concatenate(parts_a), np.concatenate(parts_b)))
+
+
+def _tip_plane_clearance_flags(
+    t0: np.ndarray,
+    fn: np.ndarray,
+    fn_l1: np.ndarray,
+    fn_bnd: np.ndarray,
+    e1m: np.ndarray,
+    e2m: np.ndarray,
+    tip: np.ndarray,
+    pair_ulp: np.ndarray,
+    eps64: float,
+    tiny64: float,
+    nc_ulps: float,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Conservative Stage-A float64 plane clearance matching mesh_selfint._tri_tri & _near_coplanar_shared.
+
+    Returns ``(clear_pos, clear_neg, clear_nc)`` where ``clear_nc`` guarantees
+    ``_near_coplanar_shared`` rejects this tip (strictly beyond its Stage-A error bound).
+    """
+    rx = tip[:, 0] - t0[:, 0]
+    ry = tip[:, 1] - t0[:, 1]
+    rz = tip[:, 2] - t0[:, 2]
+    det = fn[:, 0] * rx + fn[:, 1] * ry + fn[:, 2] * rz
+    wm = np.maximum(np.maximum(np.abs(rx), np.abs(ry)), np.abs(rz))
+    e_sum = e1m + e2m
+    ob = 64.0 * eps64 * (e1m * e2m) * wm + 16.0 * tiny64 * np.maximum(wm, 1.0)
+    sens_ub = (fn_l1 + 6.0 * wm * e_sum) * pair_ulp
+    sens_err_ub = (
+        (3.0 * (fn_bnd + 32.0 * eps64 * wm * e_sum + 32.0 * tiny64)) * pair_ulp
+        + 8.0 * eps64 * sens_ub
+        + 16.0 * tiny64
+    )
+    lim_hi_ub = nc_ulps * (sens_ub + sens_err_ub)
+    fin = np.isfinite(det) & np.isfinite(ob) & np.isfinite(lim_hi_ub)
+    clear_pos = fin & (det > ob)
+    clear_neg = fin & (det < -ob)
+    clear_nc = fin & ((np.abs(det) - ob) > lim_hi_ub)
+    return clear_pos, clear_neg, clear_nc
+
+
+def _self_intersections_fast(
+    v: np.ndarray,
+    f: np.ndarray,
+    *,
+    return_pairs: bool = False,
+    check_patch: bool = True,
+):
+    """Exact certified acceleration wrapper around ``ivn.mesh_selfint.self_intersections``.
+
+    Uses a guaranteed-superset ``cKDTree.query_pairs`` broadphase (with outlier split) and
+    precomputed-normal Stage-A plane-clearance prefilter matching ``_tri_tri`` and
+    ``_near_coplanar_shared`` conservative bounds; every surviving, uncertain, degenerate,
+    or near-coplanar pair delegates verbatim to ``ivn.mesh_selfint``.
+    """
+    if self_intersections is not _DEFAULT_SELF_INTERSECTIONS or not check_patch:
+        return self_intersections(v, f, check_patch=check_patch, return_pairs=return_pairs)
+    v_arr, f_arr, tri = _mesh_selfint._triangles(v, f, allow_degenerate=True)
+    n_faces = len(f_arr)
+    if n_faces < 512:
+        return self_intersections(v_arr, f_arr, check_patch=True, return_pairs=return_pairs)
+    if not n_faces:
+        return (0, 0, np.empty((0, 2), dtype=np.int64)) if return_pairs else (0, 0)
+
+    eps = 1e-9 * float(max((v_arr.max(axis=0) - v_arr.min(axis=0)).max(), 1.0))
+    pairs = _self_intersections_broadphase_ckdtree(tri, eps)
+    if pairs is None:
+        return self_intersections(v_arr, f_arr, check_patch=True, return_pairs=return_pairs)
+    if not len(pairs):
+        return (0, 0, np.empty((0, 2), dtype=np.int64)) if return_pairs else (0, 0)
+
+    eps64 = float(np.finfo(np.float64).eps)
+    tiny64 = float(np.finfo(np.float64).tiny)
+    nc_ulps = float(_mesh_selfint._SHARED_COPLANAR_ULPS)
+    with np.errstate(over="ignore", invalid="ignore", under="ignore"):
+        t0_all = tri[:, 0]
+        e1_all = tri[:, 1] - t0_all
+        e2_all = tri[:, 2] - t0_all
+        fn_all = np.cross(e1_all, e2_all)
+        fn_l1_all = np.abs(fn_all).sum(axis=1)
+        fn_max_all = np.abs(fn_all).max(axis=1)
+        e1m_all = np.abs(e1_all).max(axis=1)
+        e2m_all = np.abs(e2_all).max(axis=1)
+        fn_bnd_all = 16.0 * eps64 * e1m_all * e2m_all + 16.0 * tiny64
+        degen = (e1m_all == 0.0) | (e2m_all == 0.0)
+        dup_idx = (f_arr[:, 0] == f_arr[:, 1]) | (f_arr[:, 0] == f_arr[:, 2]) | (f_arr[:, 1] == f_arr[:, 2])
+        n_unc = (~degen) & ((fn_max_all <= fn_bnd_all) | ~np.isfinite(fn_max_all) | ~np.isfinite(fn_bnd_all))
+        n_unc_nc = (~(fn_l1_all > 3.0 * fn_bnd_all)) | ~np.isfinite(fn_l1_all) | ~np.isfinite(fn_bnd_all)
+        n_ok_all = (~degen) & (~dup_idx) & (~n_unc) & (~n_unc_nc) & np.all(np.isfinite(tri), axis=(1, 2))
+        an_all = np.abs(fn_all)
+        drop_all = an_all.argmax(axis=1)
+        u_ax_all = (drop_all + 1) % 3
+        v_ax_all = (drop_all + 2) % 3
+        an_sorted = np.sort(an_all, axis=1)
+        drop_cert_all = (
+            n_ok_all
+            & np.isfinite(an_all).all(axis=1)
+            & ((an_sorted[:, 2] - an_sorted[:, 1]) > 2.0 * fn_bnd_all)
+        )
+        t_scale_all = np.abs(tri).max(axis=(1, 2))
+
+        def _cross2d_signs(ex, ey, fx, fy):
+            c = ex * fy - ey * fx
+            err = 16.0 * eps64 * np.maximum(np.abs(ex), np.abs(ey)) * np.maximum(np.abs(fx), np.abs(fy)) + 16.0 * tiny64
+            fin = np.isfinite(c) & np.isfinite(err)
+            return fin & (c > err), fin & (c < -err)
+
+        def _wedge_sep(dx, dy, ox, oy, p1x, p1y, p2x, p2y):
+            op, on = _cross2d_signs(dx, dy, ox, oy)
+            c1p, c1n = _cross2d_signs(dx, dy, p1x, p1y)
+            c2p, c2n = _cross2d_signs(dx, dy, p2x, p2y)
+            return (op & c1n & c2n) | (on & c1p & c2p)
+
+        hits_parts: List[np.ndarray] = []
+        cops = 0
+        for s in range(0, len(pairs), 500_000):
+            pp = pairs[s : s + 500_000]
+            ia = pp[:, 0]
+            ib = pp[:, 1]
+            fa0, fa1, fa2 = f_arr[ia, 0], f_arr[ia, 1], f_arr[ia, 2]
+            fb0, fb1, fb2 = f_arr[ib, 0], f_arr[ib, 1], f_arr[ib, 2]
+            m00 = fa0 == fb0
+            m01 = fa0 == fb1
+            m02 = fa0 == fb2
+            m10 = fa1 == fb0
+            m11 = fa1 == fb1
+            m12 = fa1 == fb2
+            m20 = fa2 == fb0
+            m21 = fa2 == fb1
+            m22 = fa2 == fb2
+            sh_a0 = m00 | m01 | m02
+            sh_a1 = m10 | m11 | m12
+            sh_a2 = m20 | m21 | m22
+            sh_b0 = m00 | m10 | m20
+            sh_b1 = m01 | m11 | m21
+            sh_b2 = m02 | m12 | m22
+            shared = sh_a0.astype(np.int8) + sh_a1.astype(np.int8) + sh_a2.astype(np.int8)
+
+            need = np.ones(len(pp), dtype=bool)
+            both_ok = n_ok_all[ia] & n_ok_all[ib]
+            pair_ulp = np.spacing(np.maximum(t_scale_all[ia], t_scale_all[ib]))
+
+            # Shared == 2 (edge-sharing): check_patch ignores transverse hits; safe iff either unshared tip clears plane
+            # OR (for flat/near-coplanar neighbors) the two unshared tips lie strictly on opposite sides of the shared edge
+            # in the exact argmax(|n(ia)|) projection plane used by _coplanar_overlap.
+            idx2 = np.flatnonzero(both_ok & (shared == 2))
+            if idx2.size:
+                ia2 = ia[idx2]
+                ib2 = ib[idx2]
+                ulp2 = pair_ulp[idx2]
+                tip_b = np.where(~sh_b0[idx2], fb0[idx2], np.where(~sh_b1[idx2], fb1[idx2], fb2[idx2]))
+                tip_a = np.where(~sh_a0[idx2], fa0[idx2], np.where(~sh_a1[idx2], fa1[idx2], fa2[idx2]))
+                _, _, nc_b = _tip_plane_clearance_flags(
+                    t0_all[ia2], fn_all[ia2], fn_l1_all[ia2], fn_bnd_all[ia2],
+                    e1m_all[ia2], e2m_all[ia2], v_arr[tip_b], ulp2, eps64, tiny64, nc_ulps,
+                )
+                _, _, nc_a = _tip_plane_clearance_flags(
+                    t0_all[ib2], fn_all[ib2], fn_l1_all[ib2], fn_bnd_all[ib2],
+                    e1m_all[ib2], e2m_all[ib2], v_arr[tip_a], ulp2, eps64, tiny64, nc_ulps,
+                )
+                safe2 = nc_b | nc_a
+                rem2 = (~safe2) & drop_cert_all[ia2]
+                if np.any(rem2):
+                    r2_loc = np.flatnonzero(rem2)
+                    idx2r = idx2[r2_loc]
+                    ia2r = ia2[r2_loc]
+                    ux = u_ax_all[ia2r]
+                    vx = v_ax_all[ia2r]
+                    q0 = np.where(sh_b0[idx2r], fb0[idx2r], fb1[idx2r])
+                    q1 = np.where(sh_b2[idx2r], fb2[idx2r], fb1[idx2r])
+                    pq0u, pq0v = v_arr[q0, ux], v_arr[q0, vx]
+                    eu = v_arr[q1, ux] - pq0u
+                    ev = v_arr[q1, vx] - pq0v
+                    dau = v_arr[tip_a[r2_loc], ux] - pq0u
+                    dav = v_arr[tip_a[r2_loc], vx] - pq0v
+                    dbu = v_arr[tip_b[r2_loc], ux] - pq0u
+                    dbv = v_arr[tip_b[r2_loc], vx] - pq0v
+                    ca_p, ca_n = _cross2d_signs(eu, ev, dau, dav)
+                    cb_p, cb_n = _cross2d_signs(eu, ev, dbu, dbv)
+                    safe2[r2_loc[(ca_p & cb_n) | (ca_n & cb_p)]] = True
+                need[idx2[safe2]] = False
+
+            # Shared == 1 (vertex-sharing): safe iff both unshared tips of one tri lie strictly on same side of other plane
+            # (with >=1 clearing _near_coplanar_shared), OR strictly separated angular wedges in exact argmax(|n(ia)|) plane.
+            idx1 = np.flatnonzero(both_ok & (shared == 1))
+            if idx1.size:
+                ia1 = ia[idx1]
+                ib1 = ib[idx1]
+                ulp1 = pair_ulp[idx1]
+                b1 = np.where(sh_b0[idx1], fb1[idx1], fb0[idx1])
+                b2 = np.where(sh_b2[idx1], fb1[idx1], fb2[idx1])
+                pb1, nb1, ncb1 = _tip_plane_clearance_flags(
+                    t0_all[ia1], fn_all[ia1], fn_l1_all[ia1], fn_bnd_all[ia1],
+                    e1m_all[ia1], e2m_all[ia1], v_arr[b1], ulp1, eps64, tiny64, nc_ulps,
+                )
+                pb2, nb2, ncb2 = _tip_plane_clearance_flags(
+                    t0_all[ia1], fn_all[ia1], fn_l1_all[ia1], fn_bnd_all[ia1],
+                    e1m_all[ia1], e2m_all[ia1], v_arr[b2], ulp1, eps64, tiny64, nc_ulps,
+                )
+                safe1 = ((pb1 & pb2) | (nb1 & nb2)) & (ncb1 | ncb2)
+
+                rem1 = ~safe1
+                if np.any(rem1):
+                    r1_loc = np.flatnonzero(rem1)
+                    idx1r = idx1[r1_loc]
+                    ia1r = ia1[r1_loc]
+                    ib1r = ib1[r1_loc]
+                    ulp1r = ulp1[r1_loc]
+                    a1 = np.where(sh_a0[idx1r], fa1[idx1r], fa0[idx1r])
+                    a2 = np.where(sh_a2[idx1r], fa1[idx1r], fa2[idx1r])
+                    pa1, na1, nca1 = _tip_plane_clearance_flags(
+                        t0_all[ib1r], fn_all[ib1r], fn_l1_all[ib1r], fn_bnd_all[ib1r],
+                        e1m_all[ib1r], e2m_all[ib1r], v_arr[a1], ulp1r, eps64, tiny64, nc_ulps,
+                    )
+                    pa2, na2, nca2 = _tip_plane_clearance_flags(
+                        t0_all[ib1r], fn_all[ib1r], fn_l1_all[ib1r], fn_bnd_all[ib1r],
+                        e1m_all[ib1r], e2m_all[ib1r], v_arr[a2], ulp1r, eps64, tiny64, nc_ulps,
+                    )
+                    safe_a = ((pa1 & pa2) | (na1 & na2)) & (nca1 | nca2)
+                    safe1[r1_loc[safe_a]] = True
+
+                    rem1w = (~safe_a) & drop_cert_all[ia1r]
+                    if np.any(rem1w):
+                        rw = np.flatnonzero(rem1w)
+                        idx1w = idx1r[rw]
+                        ia1w = ia1r[rw]
+                        ux = u_ax_all[ia1w]
+                        vx = v_ax_all[ia1w]
+                        sv = np.where(sh_b0[idx1w], fb0[idx1w], np.where(sh_b1[idx1w], fb1[idx1w], fb2[idx1w]))
+                        su, sv_c = v_arr[sv, ux], v_arr[sv, vx]
+                        a1w, a2w = a1[rw], a2[rw]
+                        b1w, b2w = b1[r1_loc[rw]], b2[r1_loc[rw]]
+                        u1x, u1y = v_arr[a1w, ux] - su, v_arr[a1w, vx] - sv_c
+                        u2x, u2y = v_arr[a2w, ux] - su, v_arr[a2w, vx] - sv_c
+                        w1x, w1y = v_arr[b1w, ux] - su, v_arr[b1w, vx] - sv_c
+                        w2x, w2y = v_arr[b2w, ux] - su, v_arr[b2w, vx] - sv_c
+                        sep = (
+                            _wedge_sep(u1x, u1y, u2x, u2y, w1x, w1y, w2x, w2y)
+                            | _wedge_sep(u2x, u2y, u1x, u1y, w1x, w1y, w2x, w2y)
+                            | _wedge_sep(w1x, w1y, w2x, w2y, u1x, u1y, u2x, u2y)
+                            | _wedge_sep(w2x, w2y, w1x, w1y, u1x, u1y, u2x, u2y)
+                        )
+                        safe1[r1_loc[rw[sep]]] = True
+                need[idx1[safe1]] = False
+
+            # Shared == 0 (disjoint): safe iff all 3 vertices of one tri lie strictly on same side of other plane
+            # and at least one clears _near_coplanar_shared's Stage-A bound.
+            idx0 = np.flatnonzero(both_ok & (shared == 0))
+            if idx0.size:
+                ia0 = ia[idx0]
+                ib0 = ib[idx0]
+                ulp0 = pair_ulp[idx0]
+                pb0, nb0, ncb0 = _tip_plane_clearance_flags(
+                    t0_all[ia0], fn_all[ia0], fn_l1_all[ia0], fn_bnd_all[ia0],
+                    e1m_all[ia0], e2m_all[ia0], v_arr[fb0[idx0]], ulp0, eps64, tiny64, nc_ulps,
+                )
+                pb1, nb1, ncb1 = _tip_plane_clearance_flags(
+                    t0_all[ia0], fn_all[ia0], fn_l1_all[ia0], fn_bnd_all[ia0],
+                    e1m_all[ia0], e2m_all[ia0], v_arr[fb1[idx0]], ulp0, eps64, tiny64, nc_ulps,
+                )
+                pb2, nb2, ncb2 = _tip_plane_clearance_flags(
+                    t0_all[ia0], fn_all[ia0], fn_l1_all[ia0], fn_bnd_all[ia0],
+                    e1m_all[ia0], e2m_all[ia0], v_arr[fb2[idx0]], ulp0, eps64, tiny64, nc_ulps,
+                )
+                safe_0b = ((pb0 & pb1 & pb2) | (nb0 & nb1 & nb2)) & (ncb0 | ncb1 | ncb2)
+                rem0 = ~safe_0b
+                if np.any(rem0):
+                    idx0r = idx0[rem0]
+                    ib0r = ib0[rem0]
+                    ulp0r = ulp0[rem0]
+                    pa0, na0, nca0 = _tip_plane_clearance_flags(
+                        t0_all[ib0r], fn_all[ib0r], fn_l1_all[ib0r], fn_bnd_all[ib0r],
+                        e1m_all[ib0r], e2m_all[ib0r], v_arr[fa0[idx0r]], ulp0r, eps64, tiny64, nc_ulps,
+                    )
+                    pa1, na1, nca1 = _tip_plane_clearance_flags(
+                        t0_all[ib0r], fn_all[ib0r], fn_l1_all[ib0r], fn_bnd_all[ib0r],
+                        e1m_all[ib0r], e2m_all[ib0r], v_arr[fa1[idx0r]], ulp0r, eps64, tiny64, nc_ulps,
+                    )
+                    pa2, na2, nca2 = _tip_plane_clearance_flags(
+                        t0_all[ib0r], fn_all[ib0r], fn_l1_all[ib0r], fn_bnd_all[ib0r],
+                        e1m_all[ib0r], e2m_all[ib0r], v_arr[fa2[idx0r]], ulp0r, eps64, tiny64, nc_ulps,
+                    )
+                    safe_0a = ((pa0 & pa1 & pa2) | (na0 & na1 & na2)) & (nca0 | nca1 | nca2)
+                    need[idx0r[safe_0a]] = False
+                need[idx0[safe_0b]] = False
+
+            pp_rem = pp[need]
+            if not len(pp_rem):
+                continue
+            h, c = _mesh_selfint._tri_tri(tri[pp_rem[:, 0]], tri[pp_rem[:, 1]], eps)
+            fa_r = f_arr[pp_rem[:, 0]]
+            fb_r = f_arr[pp_rem[:, 1]]
+            shared_r = (fa_r[:, :, None] == fb_r[:, None, :]).sum(axis=(1, 2))
+            h &= shared_r < 2
+            if c.any():
+                h[c] = _mesh_selfint._coplanar_overlap(
+                    tri[pp_rem[c, 0]], tri[pp_rem[c, 1]], exact_coplanar_rows=True
+                )
+            cand = np.flatnonzero((shared_r < 3) & ~h & ~c)
+            if cand.size:
+                near = _mesh_selfint._near_coplanar_shared(
+                    tri[pp_rem[cand, 0]], tri[pp_rem[cand, 1]], fa_r[cand], fb_r[cand]
+                )
+                sel = cand[near]
+                if sel.size:
+                    h[sel] = _mesh_selfint._coplanar_overlap(tri[pp_rem[sel, 0]], tri[pp_rem[sel, 1]])
+            if h.any():
+                hits_parts.append(pp_rem[h])
+            cops += int(c.sum())
+
+    hp = np.concatenate(hits_parts) if hits_parts else np.zeros((0, 2), dtype=np.int64)
+    if return_pairs:
+        return int(len(hp)), cops, hp
+    return int(len(hp)), cops
+
+
 def clean_print_mesh(vertices_lps, faces, *, min_component_faces=1, max_boundary_edges=8,
                      smooth_iterations=0, decimate_fraction=0., max_error_mm=0.1):
     """Repair small holes and components. Fraction is the requested share of faces removed."""
@@ -270,7 +847,7 @@ def clean_print_mesh(vertices_lps, faces, *, min_component_faces=1, max_boundary
     error = _number(max_error_mm, "max_error_mm")
     parts = remove_small_components(vertices_lps, faces, min_faces=min_component_faces)
     patch = fill_small_holes(parts.vertices, parts.faces, max_boundary_edges=max_boundary_edges)
-    if self_intersections(patch.vertices, patch.faces, check_patch=True)[0]:
+    if _self_intersections_fast(patch.vertices, patch.faces, check_patch=True)[0]:
         raise MeshError("Lưới tự giao trước khi làm mịn")
     return _finish(patch.vertices, patch.faces, smooth_iterations, decimate_fraction, error)
 
@@ -741,7 +1318,7 @@ def _hollow(v, f, wall, base, iterations, fraction, up, removed, *, _bedges=None
     outside = mesh.faces[ext_vert[mesh.faces].all(axis=1)]
     if not inside.any() or not len(outside):
         raise MeshError("Thiếu mẫu đo bề dày")
-    minimum = mesh_offset.min_unsigned_distance_to_mesh(v_metric, outside, v_metric[inside])
+    minimum = _min_unsigned_distance_fast(v_metric, outside, v_metric[inside])
     if not np.isfinite(minimum) or minimum <= 0:
         raise MeshError("Không đo được bề dày")
     return PrintModel(
@@ -784,15 +1361,15 @@ def hollow_print_model(vertices_lps, faces, *, wall_mm=None, base_offset_mm=4., 
             parts = remove_small_components(v, f, min_faces=preset.min_component_faces)
             v, f = parts.vertices, parts.faces
             v_si = v - np.median(v, axis=0)
-            count, _, pairs = self_intersections(v_si, f, check_patch=True, return_pairs=True)
+            count, _, pairs = _self_intersections_fast(v_si, f, check_patch=True, return_pairs=True)
             if count:
                 parts = remove_small_components(v, np.delete(f, np.unique(pairs), axis=0),
                                                 min_faces=preset.min_component_faces)
                 v, f = parts.vertices, parts.faces
         else:
             v_si = v - np.median(v, axis=0)
-            if (self_intersections(v_si, f, check_patch=True)[0]
-                    or self_intersections(v, f, check_patch=True)[0]):
+            if (_self_intersections_fast(v_si, f, check_patch=True)[0]
+                    or _self_intersections_fast(v, f, check_patch=True)[0]):
                 raise MeshError("Đầu vào tự giao")
         report = mesh_topology_report(v, f)
         if (report.n_components != 1 or report.n_nonmanifold_edges or report.n_unreferenced_vertices
@@ -1537,32 +2114,27 @@ def _coerce_articulator_mounts(articulator_mounts: Any) -> Tuple[ArticulatorMoun
 
 
 def _face_components_for_subset(sub_faces: np.ndarray) -> List[np.ndarray]:
-    """Connected components (sharing vertices) of a subset of faces."""
+    """Connected components (sharing vertices) of a subset of faces via CSR connected_components."""
     n_sub = len(sub_faces)
     if n_sub == 0:
         return []
-    vert_to_faces: dict[int, List[int]] = {}
-    for fi in range(n_sub):
-        for vi in (int(sub_faces[fi, 0]), int(sub_faces[fi, 1]), int(sub_faces[fi, 2])):
-            vert_to_faces.setdefault(vi, []).append(fi)
-    visited = np.zeros(n_sub, dtype=bool)
-    comps: List[np.ndarray] = []
-    for start in range(n_sub):
-        if visited[start]:
-            continue
-        stack = [start]
-        visited[start] = True
-        comp: List[int] = []
-        while stack:
-            cur = stack.pop()
-            comp.append(cur)
-            for vi in (int(sub_faces[cur, 0]), int(sub_faces[cur, 1]), int(sub_faces[cur, 2])):
-                for nb in vert_to_faces[vi]:
-                    if not visited[nb]:
-                        visited[nb] = True
-                        stack.append(nb)
-        comps.append(np.asarray(comp, dtype=np.int64))
-    return comps
+    if n_sub == 1:
+        return [np.array([0], dtype=np.int64)]
+    uniq_v, inv = np.unique(sub_faces.ravel(), return_inverse=True)
+    n_v = len(uniq_v)
+    f_ids = np.repeat(np.arange(n_sub, dtype=np.int64), 3)
+    v_ids = inv.astype(np.int64, copy=False) + n_sub
+    rows = np.concatenate((f_ids, v_ids))
+    cols = np.concatenate((v_ids, f_ids))
+    data = np.ones(len(rows), dtype=np.int8)
+    n_nodes = n_sub + n_v
+    graph = csr_matrix((data, (rows, cols)), shape=(n_nodes, n_nodes))
+    _, labels = _csgraph_connected_components(graph, directed=False, return_labels=True)
+    f_labels = labels[:n_sub]
+    order = np.argsort(f_labels, kind="mergesort")
+    sorted_lbl = f_labels[order]
+    breaks = np.flatnonzero(np.r_[True, sorted_lbl[1:] != sorted_lbl[:-1], True])
+    return [order[breaks[i] : breaks[i + 1]] for i in range(len(breaks) - 1)]
 
 
 def _subset_boundary_half_edges(sub_faces: np.ndarray, nv: int) -> np.ndarray:
@@ -2072,6 +2644,551 @@ def _vertex_area_normals(v_rel: np.ndarray, faces: np.ndarray, cross_2a: np.ndar
     return out
 
 
+def _build_2d_leaf_clusters(
+    xmin: np.ndarray,
+    xmax: np.ndarray,
+    ymin: np.ndarray,
+    ymax: np.ndarray,
+    cx: np.ndarray,
+    cy: np.ndarray,
+    leaf_size: int = 32,
+    *,
+    pad: float = 1e-6,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Partition 2D projected triangles into padded XY AABB leaf clusters via median split."""
+    m = len(cx)
+    order = np.arange(m, dtype=np.int64)
+    ranges: List[Tuple[int, int]] = []
+    stack: List[Tuple[int, int]] = [(0, m)]
+    while stack:
+        lo, hi = stack.pop()
+        if hi - lo <= leaf_size:
+            ranges.append((lo, hi))
+            continue
+        sub_idx = order[lo:hi]
+        sx = float(cx[sub_idx].max() - cx[sub_idx].min())
+        sy = float(cy[sub_idx].max() - cy[sub_idx].min())
+        coord = cx[sub_idx] if sx >= sy else cy[sub_idx]
+        mid = (lo + hi) // 2
+        part = np.argpartition(coord, mid - lo)
+        order[lo:hi] = sub_idx[part]
+        stack.append((lo, mid))
+        stack.append((mid, hi))
+    k = len(ranges)
+    leaf_bounds = np.empty((k, 2), dtype=np.int64)
+    lxmin = np.empty(k, dtype=np.float64)
+    lxmax = np.empty(k, dtype=np.float64)
+    lymin = np.empty(k, dtype=np.float64)
+    lymax = np.empty(k, dtype=np.float64)
+    for li, (lo, hi) in enumerate(ranges):
+        leaf_bounds[li, 0] = lo
+        leaf_bounds[li, 1] = hi
+        idx = order[lo:hi]
+        lxmin[li] = float(xmin[idx].min()) - pad
+        lxmax[li] = float(xmax[idx].max()) + pad
+        lymin[li] = float(ymin[idx].min()) - pad
+        lymax[li] = float(ymax[idx].max()) + pad
+    return order, leaf_bounds, lxmin, lxmax, lymin, lymax
+
+
+class _RayAndSliceIndex:
+    """Per-call exact 2D-XY BVH + Z-bucket accelerator for axis ``n_hat`` on a verified closed shell.
+
+    Provides exact parity for ``±n_hat`` ray queries, certified non-grazing ray-parity winding numbers
+    (with automatic fallback to exact van Oosterom-Strackee solid angle), and height-bucketed 2D
+    closed-loop cavity enclosure checks. Built strictly inside one ``evaluate_hollow_print_readiness``
+    invocation (zero cross-call mutable caching).
+    """
+
+    def __init__(
+        self,
+        v_rel: np.ndarray,
+        sub_faces: np.ndarray,
+        sub_normals: np.ndarray,
+        n_hat: np.ndarray,
+        *,
+        is_closed_manifold: bool = False,
+    ) -> None:
+        self.v_rel = v_rel
+        self.sub_faces = sub_faces
+        self.sub_normals = sub_normals
+        self.n_hat = np.asarray(n_hat, dtype=np.float64)
+        self.is_closed_manifold = bool(is_closed_manifold)
+        self.u_hat, self.w_hat = _inplane_basis(self.n_hat)
+        self.px = v_rel @ self.u_hat
+        self.py = v_rel @ self.w_hat
+        self.pz = v_rel @ self.n_hat
+        self.m = len(sub_faces)
+
+        self.use_xy_bvh = False
+        self.use_z_buckets = False
+        self._order = np.empty(0, dtype=np.int64)
+        self._leaf_bounds = np.empty((0, 2), dtype=np.int64)
+        self._lxmin = np.empty(0, dtype=np.float64)
+        self._lxmax = np.empty(0, dtype=np.float64)
+        self._lymin = np.empty(0, dtype=np.float64)
+        self._lymax = np.empty(0, dtype=np.float64)
+        self._s_bounds = np.empty((0, 2), dtype=np.int64)
+        self._sxmin = np.empty(0, dtype=np.float64)
+        self._sxmax = np.empty(0, dtype=np.float64)
+        self._symin = np.empty(0, dtype=np.float64)
+        self._symax = np.empty(0, dtype=np.float64)
+        self._n_super = 0
+        self._z_lo = 0.0
+        self._z_inv_dz = 0.0
+        self._z_nbins = 0
+        self._z_indptr = np.empty(0, dtype=np.int64)
+        self._z_indices = np.empty(0, dtype=np.int64)
+        self._z_overflow = np.empty(0, dtype=np.int64)
+        self._z_pad = 0.0
+
+        if self.m <= 256:
+            return
+        if not (np.all(np.isfinite(self.px)) and np.all(np.isfinite(self.py)) and np.all(np.isfinite(self.pz))):
+            return
+
+        f0 = sub_faces[:, 0]
+        f1 = sub_faces[:, 1]
+        f2 = sub_faces[:, 2]
+        x0, x1, x2 = self.px[f0], self.px[f1], self.px[f2]
+        y0, y1, y2 = self.py[f0], self.py[f1], self.py[f2]
+        z0, z1, z2 = self.pz[f0], self.pz[f1], self.pz[f2]
+
+        xmin = np.minimum(np.minimum(x0, x1), x2)
+        xmax = np.maximum(np.maximum(x0, x1), x2)
+        ymin = np.minimum(np.minimum(y0, y1), y2)
+        ymax = np.maximum(np.maximum(y0, y1), y2)
+        zmin = np.minimum(np.minimum(z0, z1), z2)
+        zmax = np.maximum(np.maximum(z0, z1), z2)
+        cx = (x0 + x1 + x2) * (1.0 / 3.0)
+        cy = (y0 + y1 + y2) * (1.0 / 3.0)
+
+        coord_scale = max(float(np.max(np.abs(v_rel))), 1.0)
+        eps64 = float(np.finfo(np.float64).eps)
+        max_span = float(max(np.max(xmax - xmin), np.max(ymax - ymin), np.max(zmax - zmin)))
+        if not (math.isfinite(coord_scale) and math.isfinite(max_span)):
+            return
+        xy_pad = max(1e-6, 4.0 * _BARY_EPS * max_span) + 64.0 * eps64 * coord_scale
+        self._order, self._leaf_bounds, self._lxmin, self._lxmax, self._lymin, self._lymax = _build_2d_leaf_clusters(
+            xmin, xmax, ymin, ymax, cx, cy, leaf_size=32, pad=xy_pad
+        )
+        k = len(self._leaf_bounds)
+        g = 32
+        n_super = (k + g - 1) // g
+        self._s_bounds = np.empty((n_super, 2), dtype=np.int64)
+        self._sxmin = np.empty(n_super, dtype=np.float64)
+        self._sxmax = np.empty(n_super, dtype=np.float64)
+        self._symin = np.empty(n_super, dtype=np.float64)
+        self._symax = np.empty(n_super, dtype=np.float64)
+        for si in range(n_super):
+            lo = si * g
+            hi = min(lo + g, k)
+            self._s_bounds[si, 0] = lo
+            self._s_bounds[si, 1] = hi
+            self._sxmin[si] = float(self._lxmin[lo:hi].min())
+            self._sxmax[si] = float(self._lxmax[lo:hi].max())
+            self._symin[si] = float(self._lymin[lo:hi].min())
+            self._symax[si] = float(self._lymax[lo:hi].max())
+        self._n_super = n_super
+        self.use_xy_bvh = True
+
+        # Height-interval buckets for exact plane slicing perpendicular to n_hat.
+        z_lo = float(zmin.min())
+        z_hi = float(zmax.max())
+        z_span = z_hi - z_lo
+        if math.isfinite(z_span) and z_span > 1e-9:
+            n_bins = min(512, max(16, self.m // 256))
+            z_pad = 1e-6 + 64.0 * eps64 * coord_scale
+            inv_dz = float(n_bins) / z_span
+            b0 = np.clip(np.floor((zmin - z_pad - z_lo) * inv_dz).astype(np.int64), 0, n_bins - 1)
+            b1 = np.clip(np.floor((zmax + z_pad - z_lo) * inv_dz).astype(np.int64), 0, n_bins - 1)
+            span_bins = b1 - b0 + 1
+            small_t = span_bins <= 32
+            self._z_overflow = np.flatnonzero(~small_t)
+            st_idx = np.flatnonzero(small_t)
+            if st_idx.size:
+                cnt_s = span_bins[st_idx]
+                tot = int(cnt_s.sum())
+                tri_rep = np.repeat(st_idx, cnt_s)
+                b0_rep = np.repeat(b0[st_idx], cnt_s)
+                offs = np.arange(tot, dtype=np.int64) - np.repeat(np.cumsum(cnt_s) - cnt_s, cnt_s)
+                bin_ids = b0_rep + offs
+                ord_b = np.argsort(bin_ids, kind="mergesort")
+                self._z_indices = tri_rep[ord_b]
+                bin_counts = np.bincount(bin_ids[ord_b], minlength=n_bins)
+                indptr = np.empty(n_bins + 1, dtype=np.int64)
+                indptr[0] = 0
+                indptr[1:] = np.cumsum(bin_counts, dtype=np.int64)
+                self._z_indptr = indptr
+            else:
+                self._z_indptr = np.zeros(n_bins + 1, dtype=np.int64)
+                self._z_indices = np.empty(0, dtype=np.int64)
+            self._z_lo = z_lo
+            self._z_inv_dz = inv_dz
+            self._z_nbins = n_bins
+            self._z_pad = z_pad
+            self.use_z_buckets = True
+
+    def _xy_candidates(self, qx: float, qy: float) -> np.ndarray:
+        if not self.use_xy_bvh:
+            return np.arange(self.m, dtype=np.int64)
+        if self._n_super > 1:
+            hs = np.flatnonzero(
+                (qx >= self._sxmin) & (qx <= self._sxmax) & (qy >= self._symin) & (qy <= self._symax)
+            )
+            if not hs.size:
+                return np.empty(0, dtype=np.int64)
+            parts: List[np.ndarray] = []
+            for si in hs:
+                lo_l = int(self._s_bounds[si, 0])
+                hi_l = int(self._s_bounds[si, 1])
+                hl = np.flatnonzero(
+                    (qx >= self._lxmin[lo_l:hi_l])
+                    & (qx <= self._lxmax[lo_l:hi_l])
+                    & (qy >= self._lymin[lo_l:hi_l])
+                    & (qy <= self._lymax[lo_l:hi_l])
+                )
+                for off in hl:
+                    li = lo_l + int(off)
+                    parts.append(self._order[int(self._leaf_bounds[li, 0]) : int(self._leaf_bounds[li, 1])])
+            return np.concatenate(parts) if parts else np.empty(0, dtype=np.int64)
+        hl = np.flatnonzero(
+            (qx >= self._lxmin) & (qx <= self._lxmax) & (qy >= self._lymin) & (qy <= self._lymax)
+        )
+        if not hl.size:
+            return np.empty(0, dtype=np.int64)
+        parts = [self._order[int(self._leaf_bounds[li, 0]) : int(self._leaf_bounds[li, 1])] for li in hl]
+        return np.concatenate(parts)
+
+    def ray_hits_axis(
+        self,
+        origin: np.ndarray,
+        sign: float,
+        *,
+        t_min: float = _RAY_HIT_EPS_MM,
+    ) -> List[Tuple[float, int, float]]:
+        d_vec = self.n_hat if sign >= 0.0 else -self.n_hat
+        if not self.use_xy_bvh:
+            return _ray_hits_mesh_all(origin, d_vec, self.v_rel, self.sub_faces, self.sub_normals, t_min=t_min)
+        qx = float(origin @ self.u_hat)
+        qy = float(origin @ self.w_hat)
+        cand = self._xy_candidates(qx, qy)
+        if not cand.size:
+            return []
+        cand.sort()
+        hits_sub = _ray_hits_mesh_all(
+            origin, d_vec, self.v_rel, self.sub_faces[cand], self.sub_normals[cand], t_min=t_min
+        )
+        return [(t_val, int(cand[fi]), dv) for t_val, fi, dv in hits_sub]
+
+    def rays_hit_any_neg_n(self, origins: np.ndarray, *, t_min: float = _RAY_HIT_EPS_MM) -> np.ndarray:
+        n_rays = len(origins)
+        if not self.use_xy_bvh or n_rays == 0:
+            return _rays_hit_mesh_any_bvh(
+                origins, -self.n_hat, self.v_rel, self.sub_faces, t_min=t_min, leaf_pad=1e-6
+            )
+        hits = np.zeros(n_rays, dtype=bool)
+        d = -self.n_hat
+        dx, dy, dz = float(d[0]), float(d[1]), float(d[2])
+        qxs = origins @ self.u_hat
+        qys = origins @ self.w_hat
+        leaf_sizes = self._leaf_bounds[:, 1] - self._leaf_bounds[:, 0]
+        super_sizes = self._s_bounds[:, 1] - self._s_bounds[:, 0]
+        v0_o = self.v_rel[self.sub_faces[self._order, 0]]
+        v1_o = self.v_rel[self.sub_faces[self._order, 1]]
+        v2_o = self.v_rel[self.sub_faces[self._order, 2]]
+        e1_o = v1_o - v0_o
+        e2_o = v2_o - v0_o
+        with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+            pvec_x = dy * e2_o[:, 2] - dz * e2_o[:, 1]
+            pvec_y = dz * e2_o[:, 0] - dx * e2_o[:, 2]
+            pvec_z = dx * e2_o[:, 1] - dy * e2_o[:, 0]
+            det_o = e1_o[:, 0] * pvec_x + e1_o[:, 1] * pvec_y + e1_o[:, 2] * pvec_z
+            batch_size = 512
+            for r0 in range(0, n_rays, batch_size):
+                r1 = min(r0 + batch_size, n_rays)
+                bx = qxs[r0:r1]
+                by = qys[r0:r1]
+                if self._n_super > 1:
+                    hs_m = (
+                        (bx[:, None] >= self._sxmin[None, :])
+                        & (bx[:, None] <= self._sxmax[None, :])
+                        & (by[:, None] >= self._symin[None, :])
+                        & (by[:, None] <= self._symax[None, :])
+                    )
+                    hs_r, hs_s = np.nonzero(hs_m)
+                    if not hs_r.size:
+                        continue
+                    sc = super_sizes[hs_s]
+                    tot_rl = int(sc.sum())
+                    cand_r = np.repeat(hs_r, sc)
+                    cand_l = np.repeat(self._s_bounds[hs_s, 0], sc) + (
+                        np.arange(tot_rl, dtype=np.int64) - np.repeat(np.cumsum(sc) - sc, sc)
+                    )
+                    cx_r = bx[cand_r]
+                    cy_r = by[cand_r]
+                    ok_l = (
+                        (cx_r >= self._lxmin[cand_l])
+                        & (cx_r <= self._lxmax[cand_l])
+                        & (cy_r >= self._lymin[cand_l])
+                        & (cy_r <= self._lymax[cand_l])
+                    )
+                    if not np.any(ok_l):
+                        continue
+                    hr = cand_r[ok_l]
+                    hl = cand_l[ok_l]
+                else:
+                    hl_m = (
+                        (bx[:, None] >= self._lxmin[None, :])
+                        & (bx[:, None] <= self._lxmax[None, :])
+                        & (by[:, None] >= self._lymin[None, :])
+                        & (by[:, None] <= self._lymax[None, :])
+                    )
+                    hr, hl = np.nonzero(hl_m)
+                    if not hr.size:
+                        continue
+                lc = leaf_sizes[hl]
+                tot_p = int(lc.sum())
+                if tot_p == 0:
+                    continue
+                ray_local = np.repeat(hr, lc)
+                tri_ord = np.repeat(self._leaf_bounds[hl, 0], lc) + (
+                    np.arange(tot_p, dtype=np.int64) - np.repeat(np.cumsum(lc) - lc, lc)
+                )
+                det_p = det_o[tri_ord]
+                ok_d = np.abs(det_p) > 1e-15
+                if not np.any(ok_d):
+                    continue
+                ray_local = ray_local[ok_d]
+                tri_ord = tri_ord[ok_d]
+                inv_det = 1.0 / det_p[ok_d]
+                ro = origins[r0 + ray_local]
+                v0_p = v0_o[tri_ord]
+                tx = ro[:, 0] - v0_p[:, 0]
+                ty = ro[:, 1] - v0_p[:, 1]
+                tz = ro[:, 2] - v0_p[:, 2]
+                u = (tx * pvec_x[tri_ord] + ty * pvec_y[tri_ord] + tz * pvec_z[tri_ord]) * inv_det
+                ok_u = (u >= -_BARY_EPS) & (u <= 1.0 + _BARY_EPS)
+                if not np.any(ok_u):
+                    continue
+                ray_local = ray_local[ok_u]
+                tri_ord = tri_ord[ok_u]
+                tx, ty, tz = tx[ok_u], ty[ok_u], tz[ok_u]
+                inv_det = inv_det[ok_u]
+                u = u[ok_u]
+                e1_p = e1_o[tri_ord]
+                qx_v = ty * e1_p[:, 2] - tz * e1_p[:, 1]
+                qy_v = tz * e1_p[:, 0] - tx * e1_p[:, 2]
+                qz_v = tx * e1_p[:, 1] - ty * e1_p[:, 0]
+                vb = (dx * qx_v + dy * qy_v + dz * qz_v) * inv_det
+                ok_v = (vb >= -_BARY_EPS) & (u + vb <= 1.0 + _BARY_EPS)
+                if not np.any(ok_v):
+                    continue
+                ray_local = ray_local[ok_v]
+                tri_ord = tri_ord[ok_v]
+                qx_v, qy_v, qz_v = qx_v[ok_v], qy_v[ok_v], qz_v[ok_v]
+                inv_det = inv_det[ok_v]
+                e2_p = e2_o[tri_ord]
+                t_hit = (e2_p[:, 0] * qx_v + e2_p[:, 1] * qy_v + e2_p[:, 2] * qz_v) * inv_det
+                valid = np.isfinite(t_hit) & (t_hit > t_min)
+                if np.any(valid):
+                    hits[r0 + ray_local[valid]] = True
+        return hits
+
+    def winding_number_point(self, pt: np.ndarray) -> float:
+        """Exact closed-manifold winding number via certified non-grazing +n_hat ray parity."""
+        if not (self.is_closed_manifold and self.use_xy_bvh):
+            return _winding_number_point(pt, self.v_rel, self.sub_faces)
+        qx = float(pt @ self.u_hat)
+        qy = float(pt @ self.w_hat)
+        if not (math.isfinite(qx) and math.isfinite(qy)):
+            return _winding_number_point(pt, self.v_rel, self.sub_faces)
+        cand = self._xy_candidates(qx, qy)
+        if not cand.size:
+            return 0.0
+        sf = self.sub_faces[cand]
+        v0 = self.v_rel[sf[:, 0]]
+        e1 = self.v_rel[sf[:, 1]] - v0
+        e2 = self.v_rel[sf[:, 2]] - v0
+        d = self.n_hat
+        with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+            pvec = np.cross(d[None, :], e2)
+            det = np.einsum("ij,ij->i", e1, pvec)
+            e1_len = np.linalg.norm(e1, axis=1)
+            e2_len = np.linalg.norm(e2, axis=1)
+            if not (np.all(np.isfinite(det)) and np.all(np.isfinite(e1_len)) and np.all(np.isfinite(e2_len))):
+                return _winding_number_point(pt, self.v_rel, self.sub_faces)
+            if np.any(np.abs(det) <= 1e-10 * e1_len * e2_len + 1e-18):
+                return _winding_number_point(pt, self.v_rel, self.sub_faces)
+            inv_det = 1.0 / det
+            tvec = pt[None, :] - v0
+            u = np.einsum("ij,ij->i", tvec, pvec) * inv_det
+            qvec = np.cross(tvec, e1)
+            vb = np.einsum("ij,ij->i", np.broadcast_to(d[None, :], qvec.shape), qvec) * inv_det
+            near_tri = (u >= -1e-6) & (vb >= -1e-6) & (u + vb <= 1.0 + 1e-6)
+            if not np.any(near_tri):
+                return 0.0
+            nt_idx = np.flatnonzero(near_tri)
+            t_hit = np.einsum("ij,ij->i", e2[nt_idx], qvec[nt_idx]) * inv_det[nt_idx]
+            if not np.all(np.isfinite(t_hit)):
+                return _winding_number_point(pt, self.v_rel, self.sub_faces)
+            # Fall back to exact solid angle if query lies near any triangle plane.
+            if np.any(np.abs(t_hit) <= 1e-5):
+                return _winding_number_point(pt, self.v_rel, self.sub_faces)
+            fwd = t_hit > 1e-5
+            if not np.any(fwd):
+                return 0.0
+            fi = nt_idx[fwd]
+            u_f = u[fi]
+            v_f = vb[fi]
+            if np.any((u_f <= 1e-6) | (v_f <= 1e-6) | (u_f + v_f >= 1.0 - 1e-6)):
+                return _winding_number_point(pt, self.v_rel, self.sub_faces)
+            t_f = t_hit[fwd]
+            dots = self.sub_normals[cand[fi]] @ d
+            if not np.all(np.isfinite(dots)) or np.any(np.abs(dots) <= 1e-9):
+                return _winding_number_point(pt, self.v_rel, self.sub_faces)
+            if len(t_f) > 1:
+                t_sort = np.sort(t_f)
+                if np.any(np.diff(t_sort) <= 1e-6):
+                    return _winding_number_point(pt, self.v_rel, self.sub_faces)
+        return float(np.sum(np.where(dots > 0.0, 1.0, -1.0)))
+
+    def point_in_closed_2d_cavity_loop(self, pt: np.ndarray) -> bool:
+        """Exact height-bucketed 2D closed-loop cavity enclosure check using precomputed (px, py, pz)."""
+        if not self.use_z_buckets:
+            return _point_in_closed_2d_cavity_loop(pt, self.n_hat, self.v_rel, self.sub_faces)
+        hq = float(pt @ self.n_hat)
+        qx = float(pt @ self.u_hat)
+        qy = float(pt @ self.w_hat)
+        if not (math.isfinite(hq) and math.isfinite(qx) and math.isfinite(qy)):
+            return False
+        bi = int(math.floor((hq - self._z_lo) * self._z_inv_dz))
+        if bi < 0:
+            bi = 0
+        elif bi >= self._z_nbins:
+            bi = self._z_nbins - 1
+        s0 = int(self._z_indptr[bi])
+        s1 = int(self._z_indptr[bi + 1])
+        if self._z_overflow.size and s1 > s0:
+            cand = np.concatenate((self._z_indices[s0:s1], self._z_overflow))
+        elif s1 > s0:
+            cand = self._z_indices[s0:s1]
+        elif self._z_overflow.size:
+            cand = self._z_overflow
+        else:
+            return False
+        cf_all = self.sub_faces[cand]
+        pz = self.pz
+        sf = pz[cf_all] >= hq
+        s_sum = sf.sum(axis=1)
+        cross_mask = (s_sum == 1) | (s_sum == 2)
+        if not np.any(cross_mask):
+            return False
+        cf = cf_all[cross_mask]
+        cs = sf[cross_mask]
+        lone_is_true = s_sum[cross_mask] == 1
+        is_lone = cs == lone_is_true[:, None]
+        lone_col = np.argmax(is_lone, axis=1)
+        col_a = (lone_col + 1) % 3
+        col_b = (lone_col + 2) % 3
+        rows = np.arange(len(cf), dtype=np.int64)
+        i_lone = cf[rows, lone_col]
+        i_a = cf[rows, col_a]
+        i_b = cf[rows, col_b]
+        d_lone = pz[i_lone] - hq
+        d_a = pz[i_a] - hq
+        d_b = pz[i_b] - hq
+        with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+            ta = np.clip(d_lone / (d_lone - d_a), 0.0, 1.0)
+            tb = np.clip(d_lone / (d_lone - d_b), 0.0, 1.0)
+            px, py = self.px, self.py
+            xl, yl = px[i_lone] - qx, py[i_lone] - qy
+            pax = xl + ta * (px[i_a] - px[i_lone])
+            pay = yl + ta * (py[i_a] - py[i_lone])
+            pbx = xl + tb * (px[i_b] - px[i_lone])
+            pby = yl + tb * (py[i_b] - py[i_lone])
+        ax_arr = np.where(lone_is_true, pax, pbx)
+        ay_arr = np.where(lone_is_true, pay, pby)
+        bx_arr = np.where(lone_is_true, pbx, pax)
+        by_arr = np.where(lone_is_true, pby, pay)
+        if not (
+            np.all(np.isfinite(ax_arr))
+            and np.all(np.isfinite(ay_arr))
+            and np.all(np.isfinite(bx_arr))
+            and np.all(np.isfinite(by_arr))
+        ):
+            return False
+        abx = bx_arr - ax_arr
+        aby = by_arr - ay_arr
+        ab2 = abx * abx + aby * aby
+        with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+            t_seg = np.where(ab2 > 0.0, -(ax_arr * abx + ay_arr * aby) / np.where(ab2 > 0.0, ab2, 1.0), 0.0)
+        t_seg = np.clip(t_seg, 0.0, 1.0)
+        cx_seg = ax_arr + t_seg * abx
+        cy_seg = ay_arr + t_seg * aby
+        if float(np.min(cx_seg * cx_seg + cy_seg * cy_seg)) <= 1e-18:
+            return False
+
+        nv64 = np.int64(len(self.v_rel))
+        key_a = np.minimum(i_lone, i_a) * nv64 + np.maximum(i_lone, i_a)
+        key_b = np.minimum(i_lone, i_b) * nv64 + np.maximum(i_lone, i_b)
+        k_start = np.where(lone_is_true, key_a, key_b).tolist()
+        k_end = np.where(lone_is_true, key_b, key_a).tolist()
+        cross2 = ax_arr * by_arr - ay_arr * bx_arr
+        dot2 = ax_arr * bx_arr + ay_arr * by_arr
+        nonzero_ang = (cross2 != 0.0) | (dot2 != 0.0)
+        dth_arr = np.where(nonzero_ang, np.arctan2(cross2, dot2), 0.0).tolist()
+        nz_list = nonzero_ang.tolist()
+
+        n_seg = len(k_start)
+        out_map: Dict[int, List[int]] = {}
+        for si in range(n_seg):
+            out_map.setdefault(k_start[si], []).append(si)
+
+        used = [False] * n_seg
+        has_inner_cavity = False
+        has_outer_solid = False
+        total_w = 0.0
+        inv_two_pi = 1.0 / (2.0 * math.pi)
+        for start_si in range(n_seg):
+            if used[start_si]:
+                continue
+            first_key = k_start[start_si]
+            cur_si = start_si
+            dth_list: List[float] = []
+            closed_cycle = False
+            for _ in range(n_seg + 1):
+                if used[cur_si]:
+                    break
+                used[cur_si] = True
+                if nz_list[cur_si]:
+                    dth_list.append(dth_arr[cur_si])
+                nxt_key = k_end[cur_si]
+                if nxt_key == first_key:
+                    closed_cycle = True
+                    break
+                cands = out_map.get(nxt_key)
+                if not cands:
+                    break
+                next_si = -1
+                for cand_i in cands:
+                    if not used[cand_i]:
+                        next_si = cand_i
+                        break
+                if next_si < 0:
+                    break
+                cur_si = next_si
+            if not closed_cycle:
+                continue
+            w_loop = math.fsum(dth_list) * inv_two_pi
+            total_w += w_loop
+            if w_loop <= -0.5:
+                has_inner_cavity = True
+            elif w_loop >= 0.5:
+                has_outer_solid = True
+        return has_inner_cavity and has_outer_solid and abs(total_w) < 0.25
+
+
 def _single_component_min_wall_thickness(
     v_rel: np.ndarray,
     faces: np.ndarray,
@@ -2094,219 +3211,300 @@ def _single_component_min_wall_thickness(
         max_span = float(np.max(tri_max - tri_min))
         eff_pad = max(1e-6, 4.0 * _BARY_EPS * max_span) if math.isfinite(max_span) else 1e-6
         order, leaf_bounds, leaf_min, leaf_max = _build_leaf_clusters(
-            tri_min, tri_max, centroids, leaf_size=64, pad=eff_pad
+            tri_min, tri_max, centroids, leaf_size=16, pad=eff_pad
         )
         v0_o = v0[order]
         e1_o = e1[order]
         e2_o = e2[order]
         n_o = face_normals[order]
         f_o = faces[order]
-        orig_id_o = order
         leaf_sizes = leaf_bounds[:, 1] - leaf_bounds[:, 0]
-        super_bounds, super_sizes, super_min, super_max = _build_super_boxes(leaf_min, leaf_max, group_size=32)
+        super_bounds, super_sizes, super_min, super_max = _build_super_boxes(leaf_min, leaf_max, group_size=16)
         n_super = len(super_sizes)
+        if n_super > 64:
+            super2_bounds, super2_sizes, super2_min, super2_max = _build_super_boxes(
+                super_min, super_max, group_size=16
+            )
+            n_super2 = len(super2_sizes)
+        else:
+            super2_bounds = np.empty((0, 2), dtype=np.int64)
+            super2_sizes = np.empty(0, dtype=np.int64)
+            super2_min = np.empty((0, 3), dtype=np.float64)
+            super2_max = np.empty((0, 3), dtype=np.float64)
+            n_super2 = 0
     else:
-        order = np.arange(m, dtype=np.int64)
-        leaf_bounds = np.empty((0, 2), dtype=np.int64)
-        leaf_min = np.empty((0, 3), dtype=np.float64)
-        leaf_max = np.empty((0, 3), dtype=np.float64)
         v0_o = v0
         e1_o = e1
         e2_o = e2
         n_o = face_normals
         f_o = faces
-        orig_id_o = order
+        leaf_bounds = np.empty((0, 2), dtype=np.int64)
+        leaf_min = np.empty((0, 3), dtype=np.float64)
+        leaf_max = np.empty((0, 3), dtype=np.float64)
         leaf_sizes = np.empty(0, dtype=np.int64)
         super_bounds = np.empty((0, 2), dtype=np.int64)
         super_sizes = np.empty(0, dtype=np.int64)
         super_min = np.empty((0, 3), dtype=np.float64)
         super_max = np.empty((0, 3), dtype=np.float64)
+        super2_bounds = np.empty((0, 2), dtype=np.int64)
+        super2_sizes = np.empty(0, dtype=np.int64)
+        super2_min = np.empty((0, 3), dtype=np.float64)
+        super2_max = np.empty((0, 3), dtype=np.float64)
         n_super = 0
+        n_super2 = 0
+
+    v0x_o, v0y_o, v0z_o = v0_o[:, 0], v0_o[:, 1], v0_o[:, 2]
+    e1x_o, e1y_o, e1z_o = e1_o[:, 0], e1_o[:, 1], e1_o[:, 2]
+    e2x_o, e2y_o, e2z_o = e2_o[:, 0], e2_o[:, 1], e2_o[:, 2]
+    nx_o, ny_o, nz_o = n_o[:, 0], n_o[:, 1], n_o[:, 2]
+    ft0_o, ft1_o, ft2_o = f_o[:, 0], f_o[:, 1], f_o[:, 2]
+    fs0_all, fs1_all, fs2_all = faces[:, 0], faces[:, 1], faces[:, 2]
 
     # Combine face-centroid inward rays + vertex-normal inward rays (eliminating angled-dimple blind spot)
     v_norms = _vertex_area_normals(v_rel, faces, cross_2a)
     valid_v = np.flatnonzero(np.linalg.norm(v_norms, axis=1) > 0.5)
-    ray_origins = np.vstack([centroids, v_rel[valid_v]])
-    ray_normals = np.vstack([face_normals, v_norms[valid_v]])
-    # Face rays skip self face (>= 0); vertex rays skip faces incident to vertex (encoded as -(vid + 1))
-    ray_skip_id = np.concatenate([np.arange(m, dtype=np.int64), -(valid_v + 1)])
-
-    n_total_rays = len(ray_origins)
     global_min_t = math.inf
-    batch_size = 256 if use_bvh else n_total_rays
 
-    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
-        for r_start in range(0, n_total_rays, batch_size):
-            r_end = min(r_start + batch_size, n_total_rays)
-            n_rays = r_end - r_start
-            ro = ray_origins[r_start:r_end]
-            rn = ray_normals[r_start:r_end]
-            rd = -rn
-            rskip = ray_skip_id[r_start:r_end]
+    def _run_ray_batch(
+        ro: np.ndarray,
+        rn: np.ndarray,
+        rskip: np.ndarray,
+        *,
+        is_face_batch: bool,
+    ) -> None:
+        nonlocal global_min_t
+        n_rays = len(ro)
+        if n_rays == 0:
+            return
+        rd = -rn
+        t_cut = global_min_t * (1.0 + 1e-12) + 1e-6 if math.isfinite(global_min_t) else math.inf
 
-            if use_bvh:
-                inv_d = np.where(np.abs(rd) > 1e-15, 1.0 / np.where(np.abs(rd) > 1e-15, rd, 1.0), np.inf)
-                parallel_r = np.abs(rd) <= 1e-15
-                if n_super > 1:
-                    st1 = (super_min[None, :, :] - ro[:, None, :]) * inv_d[:, None, :]
-                    st2 = (super_max[None, :, :] - ro[:, None, :]) * inv_d[:, None, :]
-                    par_s = parallel_r[:, None, :]
-                    inside_par_s = (ro[:, None, :] >= super_min[None, :, :]) & (ro[:, None, :] <= super_max[None, :, :])
-                    stmin = np.where(par_s, np.where(inside_par_s, -np.inf, np.inf), np.minimum(st1, st2))
-                    stmax = np.where(par_s, np.where(inside_par_s, np.inf, -np.inf), np.maximum(st1, st2))
-                    s_enter = np.max(stmin, axis=2)
-                    s_exit = np.min(stmax, axis=2)
-                    hit_super = (s_exit >= np.maximum(s_enter, _RAY_HIT_EPS_MM)) & (s_enter < global_min_t + 1e-6)
-                    hs_r, hs_s = np.nonzero(hit_super)
-                    if len(hs_r) == 0:
-                        continue
-                    s_counts = super_sizes[hs_s]
-                    total_rl = int(s_counts.sum())
-                    if total_rl == 0:
-                        continue
-                    cand_r = np.repeat(hs_r, s_counts)
-                    s_starts_rep = np.repeat(super_bounds[hs_s, 0], s_counts)
-                    s_offsets = np.arange(total_rl, dtype=np.int64) - np.repeat(
-                        np.cumsum(s_counts) - s_counts, s_counts
-                    )
-                    cand_l = s_starts_rep + s_offsets
+        if use_bvh:
+            inv_d = np.where(np.abs(rd) > 1e-15, 1.0 / np.where(np.abs(rd) > 1e-15, rd, 1.0), np.inf)
+            parallel_r = np.abs(rd) <= 1e-15
 
-                    ro_c = ro[cand_r]
-                    inv_c = inv_d[cand_r]
-                    lmin_c = leaf_min[cand_l]
-                    lmax_c = leaf_max[cand_l]
-                    t1 = (lmin_c - ro_c) * inv_c
-                    t2 = (lmax_c - ro_c) * inv_c
-                    parallel = parallel_r[cand_r]
-                    inside_par = (ro_c >= lmin_c) & (ro_c <= lmax_c)
-                    tmin_c = np.where(parallel, np.where(inside_par, -np.inf, np.inf), np.minimum(t1, t2))
-                    tmax_c = np.where(parallel, np.where(inside_par, np.inf, -np.inf), np.maximum(t1, t2))
-                    t_enter = np.max(tmin_c, axis=1)
-                    t_exit = np.min(tmax_c, axis=1)
-                    ok_leaf = (t_exit >= np.maximum(t_enter, _RAY_HIT_EPS_MM)) & (t_enter < global_min_t + 1e-6)
-                    if not np.any(ok_leaf):
-                        continue
-                    hit_r = cand_r[ok_leaf]
-                    hit_l = cand_l[ok_leaf]
-                else:
-                    t1 = (leaf_min[None, :, :] - ro[:, None, :]) * inv_d[:, None, :]
-                    t2 = (leaf_max[None, :, :] - ro[:, None, :]) * inv_d[:, None, :]
-                    parallel = parallel_r[:, None, :]
-                    inside_par = (ro[:, None, :] >= leaf_min[None, :, :]) & (ro[:, None, :] <= leaf_max[None, :, :])
-                    tmin_c = np.where(parallel, np.where(inside_par, -np.inf, np.inf), np.minimum(t1, t2))
-                    tmax_c = np.where(parallel, np.where(inside_par, np.inf, -np.inf), np.maximum(t1, t2))
-                    t_enter = np.max(tmin_c, axis=2)
-                    t_exit = np.min(tmax_c, axis=2)
-                    hit_leaf = (t_exit >= np.maximum(t_enter, _RAY_HIT_EPS_MM)) & (t_enter < global_min_t + 1e-6)
-                    hit_r, hit_l = np.nonzero(hit_leaf)
-                    if len(hit_r) == 0:
-                        continue
-                counts = leaf_sizes[hit_l]
-                total_pairs = int(counts.sum())
-                if total_pairs == 0:
-                    continue
-                ray_local = np.repeat(hit_r, counts)
-                starts_rep = np.repeat(leaf_bounds[hit_l, 0], counts)
-                offsets = np.arange(total_pairs, dtype=np.int64) - np.repeat(np.cumsum(counts) - counts, counts)
-                tri_ord = starts_rep + offsets
+            def _filter_boxes_2d(cand_r: np.ndarray, cand_b: np.ndarray, bmin: np.ndarray, bmax: np.ndarray):
+                ro_c = ro[cand_r]
+                inv_c = inv_d[cand_r]
+                bm0 = bmin[cand_b]
+                bm1 = bmax[cand_b]
+                t1 = (bm0 - ro_c) * inv_c
+                t2 = (bm1 - ro_c) * inv_c
+                par = parallel_r[cand_r]
+                in_p = (ro_c >= bm0) & (ro_c <= bm1)
+                tmin_c = np.where(par, np.where(in_p, -np.inf, np.inf), np.minimum(t1, t2))
+                tmax_c = np.where(par, np.where(in_p, np.inf, -np.inf), np.maximum(t1, t2))
+                t_enter = np.maximum(np.maximum(tmin_c[:, 0], tmin_c[:, 1]), tmin_c[:, 2])
+                t_exit = np.minimum(np.minimum(tmax_c[:, 0], tmax_c[:, 1]), tmax_c[:, 2])
+                ok = (t_exit >= np.maximum(t_enter, _RAY_HIT_EPS_MM)) & (t_enter < t_cut)
+                return cand_r[ok], cand_b[ok]
+
+            if n_super2 > 1:
+                t1_2 = (super2_min[None, :, :] - ro[:, None, :]) * inv_d[:, None, :]
+                t2_2 = (super2_max[None, :, :] - ro[:, None, :]) * inv_d[:, None, :]
+                par_2 = parallel_r[:, None, :]
+                in_2 = (ro[:, None, :] >= super2_min[None, :, :]) & (ro[:, None, :] <= super2_max[None, :, :])
+                s2min = np.where(par_2, np.where(in_2, -np.inf, np.inf), np.minimum(t1_2, t2_2))
+                s2max = np.where(par_2, np.where(in_2, np.inf, -np.inf), np.maximum(t1_2, t2_2))
+                s2_enter = np.max(s2min, axis=2)
+                s2_exit = np.min(s2max, axis=2)
+                hr2, hs2 = np.nonzero((s2_exit >= np.maximum(s2_enter, _RAY_HIT_EPS_MM)) & (s2_enter < t_cut))
+                if not hr2.size:
+                    return
+                c2 = super2_sizes[hs2]
+                tot2 = int(c2.sum())
+                cr1 = np.repeat(hr2, c2)
+                cs1 = np.repeat(super2_bounds[hs2, 0], c2) + (
+                    np.arange(tot2, dtype=np.int64) - np.repeat(np.cumsum(c2) - c2, c2)
+                )
+                hs_r, hs_s = _filter_boxes_2d(cr1, cs1, super_min, super_max)
+                if not hs_r.size:
+                    return
+                s_counts = super_sizes[hs_s]
+                total_rl = int(s_counts.sum())
+                cand_r = np.repeat(hs_r, s_counts)
+                cand_l = np.repeat(super_bounds[hs_s, 0], s_counts) + (
+                    np.arange(total_rl, dtype=np.int64) - np.repeat(np.cumsum(s_counts) - s_counts, s_counts)
+                )
+                hit_r, hit_l = _filter_boxes_2d(cand_r, cand_l, leaf_min, leaf_max)
+                if not hit_r.size:
+                    return
+            elif n_super > 1:
+                st1 = (super_min[None, :, :] - ro[:, None, :]) * inv_d[:, None, :]
+                st2 = (super_max[None, :, :] - ro[:, None, :]) * inv_d[:, None, :]
+                par_s = parallel_r[:, None, :]
+                inside_par_s = (ro[:, None, :] >= super_min[None, :, :]) & (ro[:, None, :] <= super_max[None, :, :])
+                stmin = np.where(par_s, np.where(inside_par_s, -np.inf, np.inf), np.minimum(st1, st2))
+                stmax = np.where(par_s, np.where(inside_par_s, np.inf, -np.inf), np.maximum(st1, st2))
+                s_enter = np.max(stmin, axis=2)
+                s_exit = np.min(stmax, axis=2)
+                hs_r, hs_s = np.nonzero((s_exit >= np.maximum(s_enter, _RAY_HIT_EPS_MM)) & (s_enter < t_cut))
+                if not hs_r.size:
+                    return
+                s_counts = super_sizes[hs_s]
+                total_rl = int(s_counts.sum())
+                cand_r = np.repeat(hs_r, s_counts)
+                cand_l = np.repeat(super_bounds[hs_s, 0], s_counts) + (
+                    np.arange(total_rl, dtype=np.int64) - np.repeat(np.cumsum(s_counts) - s_counts, s_counts)
+                )
+                hit_r, hit_l = _filter_boxes_2d(cand_r, cand_l, leaf_min, leaf_max)
+                if not hit_r.size:
+                    return
             else:
-                ray_local = np.repeat(np.arange(n_rays, dtype=np.int64), m)
-                tri_ord = np.tile(np.arange(m, dtype=np.int64), n_rays)
+                t1 = (leaf_min[None, :, :] - ro[:, None, :]) * inv_d[:, None, :]
+                t2 = (leaf_max[None, :, :] - ro[:, None, :]) * inv_d[:, None, :]
+                parallel = parallel_r[:, None, :]
+                inside_par = (ro[:, None, :] >= leaf_min[None, :, :]) & (ro[:, None, :] <= leaf_max[None, :, :])
+                tmin_c = np.where(parallel, np.where(inside_par, -np.inf, np.inf), np.minimum(t1, t2))
+                tmax_c = np.where(parallel, np.where(inside_par, np.inf, -np.inf), np.maximum(t1, t2))
+                t_enter = np.max(tmin_c, axis=2)
+                t_exit = np.min(tmax_c, axis=2)
+                hit_r, hit_l = np.nonzero((t_exit >= np.maximum(t_enter, _RAY_HIT_EPS_MM)) & (t_enter < t_cut))
+                if not hit_r.size:
+                    return
 
-            skip_r = rskip[ray_local]
-            is_face_ray = skip_r >= 0
-            tri_v = f_o[tri_ord]
-            src_v = faces[np.where(is_face_ray, skip_r, 0)]
-            s0 = src_v[:, 0]
-            s1 = src_v[:, 1]
-            s2 = src_v[:, 2]
-            t0 = tri_v[:, 0]
-            t1 = tri_v[:, 1]
-            t2 = tri_v[:, 2]
-            shares_face_v = (
+            counts = leaf_sizes[hit_l]
+            total_pairs = int(counts.sum())
+            if total_pairs == 0:
+                return
+            ray_local = np.repeat(hit_r, counts)
+            tri_ord = np.repeat(leaf_bounds[hit_l, 0], counts) + (
+                np.arange(total_pairs, dtype=np.int64) - np.repeat(np.cumsum(counts) - counts, counts)
+            )
+        else:
+            ray_local = np.repeat(np.arange(n_rays, dtype=np.int64), m)
+            tri_ord = np.tile(np.arange(m, dtype=np.int64), n_rays)
+
+        t0 = ft0_o[tri_ord]
+        t1 = ft1_o[tri_ord]
+        t2 = ft2_o[tri_ord]
+        skip_r = rskip[ray_local]
+        if is_face_batch:
+            s0 = fs0_all[skip_r]
+            s1 = fs1_all[skip_r]
+            s2 = fs2_all[skip_r]
+            not_self = ~(
                 (t0 == s0) | (t0 == s1) | (t0 == s2)
                 | (t1 == s0) | (t1 == s1) | (t1 == s2)
                 | (t2 == s0) | (t2 == s1) | (t2 == s2)
             )
-            v_id = -skip_r - 1
-            not_self = np.where(
-                is_face_ray,
-                ~shares_face_v,
-                (t0 != v_id) & (t1 != v_id) & (t2 != v_id),
-            )
-            if not np.any(not_self):
-                continue
-            ray_local = ray_local[not_self]
-            tri_ord = tri_ord[not_self]
+        else:
+            not_self = (t0 != skip_r) & (t1 != skip_r) & (t2 != skip_r)
+        if not np.any(not_self):
+            return
+        ray_local = ray_local[not_self]
+        tri_ord = tri_ord[not_self]
 
-            d_p = rd[ray_local]
-            o_p = ro[ray_local]
-            v0_p = v0_o[tri_ord]
-            e1_p = e1_o[tri_ord]
-            e2_p = e2_o[tri_ord]
+        dx = rd[ray_local, 0]
+        dy = rd[ray_local, 1]
+        dz = rd[ray_local, 2]
+        e2x = e2x_o[tri_ord]
+        e2y = e2y_o[tri_ord]
+        e2z = e2z_o[tri_ord]
+        pvx = dy * e2z - dz * e2y
+        pvy = dz * e2x - dx * e2z
+        pvz = dx * e2y - dy * e2x
+        e1x = e1x_o[tri_ord]
+        e1y = e1y_o[tri_ord]
+        e1z = e1z_o[tri_ord]
+        det = e1x * pvx + e1y * pvy + e1z * pvz
+        non_par = np.abs(det) > 1e-15
+        if not np.any(non_par):
+            return
+        ray_local = ray_local[non_par]
+        tri_ord = tri_ord[non_par]
+        inv_det = 1.0 / det[non_par]
+        pvx, pvy, pvz = pvx[non_par], pvy[non_par], pvz[non_par]
+        tx = ro[ray_local, 0] - v0x_o[tri_ord]
+        ty = ro[ray_local, 1] - v0y_o[tri_ord]
+        tz = ro[ray_local, 2] - v0z_o[tri_ord]
+        u = (tx * pvx + ty * pvy + tz * pvz) * inv_det
+        in_u = (u >= -_BARY_EPS) & (u <= 1.0 + _BARY_EPS)
+        if not np.any(in_u):
+            return
+        ray_local = ray_local[in_u]
+        tri_ord = tri_ord[in_u]
+        tx, ty, tz = tx[in_u], ty[in_u], tz[in_u]
+        inv_det = inv_det[in_u]
+        u = u[in_u]
+        e1x = e1x_o[tri_ord]
+        e1y = e1y_o[tri_ord]
+        e1z = e1z_o[tri_ord]
+        qvx = ty * e1z - tz * e1y
+        qvy = tz * e1x - tx * e1z
+        qvz = tx * e1y - ty * e1x
+        vb = (rd[ray_local, 0] * qvx + rd[ray_local, 1] * qvy + rd[ray_local, 2] * qvz) * inv_det
+        in_v = (vb >= -_BARY_EPS) & (u + vb <= 1.0 + _BARY_EPS)
+        if not np.any(in_v):
+            return
+        ray_local = ray_local[in_v]
+        tri_ord = tri_ord[in_v]
+        qvx, qvy, qvz = qvx[in_v], qvy[in_v], qvz[in_v]
+        inv_det = inv_det[in_v]
+        t_hit = (e2x_o[tri_ord] * qvx + e2y_o[tri_ord] * qvy + e2z_o[tri_ord] * qvz) * inv_det
+        valid_t = np.isfinite(t_hit) & (t_hit > _RAY_HIT_EPS_MM)
+        if not np.any(valid_t):
+            return
+        ray_local = ray_local[valid_t]
+        tri_ord = tri_ord[valid_t]
+        t_hit = t_hit[valid_t]
 
-            pvec = np.cross(d_p, e2_p)
-            det = np.einsum("ij,ij->i", e1_p, pvec)
-            non_par = np.abs(det) > 1e-15
-            if not np.any(non_par):
-                continue
-            ray_local = ray_local[non_par]
-            tri_ord = tri_ord[non_par]
-            d_p = d_p[non_par]
-            o_p = o_p[non_par]
-            v0_p = v0_p[non_par]
-            e1_p = e1_p[non_par]
-            e2_p = e2_p[non_par]
-            pvec = pvec[non_par]
-            inv_det = 1.0 / det[non_par]
+        best_t = np.full(n_rays, np.inf, dtype=np.float64)
+        np.minimum.at(best_t, ray_local, t_hit)
+        is_first = t_hit <= best_t[ray_local] * (1.0 + 1e-12) + 1e-12
+        if not np.any(is_first):
+            return
+        first_rl = ray_local[is_first]
+        first_tri = tri_ord[is_first]
+        first_t = t_hit[is_first]
+        ndot = (
+            rn[first_rl, 0] * nx_o[first_tri]
+            + rn[first_rl, 1] * ny_o[first_tri]
+            + rn[first_rl, 2] * nz_o[first_tri]
+        )
+        opp = ndot < _OPPOSING_WALL_DOT_MAX
+        if np.any(opp):
+            cand_min = float(first_t[opp].min())
+            if cand_min < global_min_t:
+                global_min_t = cand_min
 
-            tvec = o_p - v0_p
-            u = np.einsum("ij,ij->i", tvec, pvec) * inv_det
-            in_u = (u >= -_BARY_EPS) & (u <= 1.0 + _BARY_EPS)
-            if not np.any(in_u):
-                continue
-            ray_local = ray_local[in_u]
-            tri_ord = tri_ord[in_u]
-            d_p = d_p[in_u]
-            e1_p = e1_p[in_u]
-            e2_p = e2_p[in_u]
-            tvec = tvec[in_u]
-            inv_det = inv_det[in_u]
-            u = u[in_u]
+    face_ids = np.arange(m, dtype=np.int64)
+    v_origins = v_rel[valid_v]
+    v_normals = v_norms[valid_v]
 
-            qvec = np.cross(tvec, e1_p)
-            v_bary = np.einsum("ij,ij->i", d_p, qvec) * inv_det
-            in_v = (v_bary >= -_BARY_EPS) & (u + v_bary <= 1.0 + _BARY_EPS)
-            if not np.any(in_v):
-                continue
-            ray_local = ray_local[in_v]
-            tri_ord = tri_ord[in_v]
-            e2_p = e2_p[in_v]
-            qvec = qvec[in_v]
-            inv_det = inv_det[in_v]
-
-            t_hit = np.einsum("ij,ij->i", e2_p, qvec) * inv_det
-            valid_t = np.isfinite(t_hit) & (t_hit > _RAY_HIT_EPS_MM)
-            if not np.any(valid_t):
-                continue
-            ray_local = ray_local[valid_t]
-            tri_ord = tri_ord[valid_t]
-            t_hit = t_hit[valid_t]
-
-            best_t = np.full(n_rays, np.inf, dtype=np.float64)
-            np.minimum.at(best_t, ray_local, t_hit)
-            is_first = t_hit <= best_t[ray_local] * (1.0 + 1e-12) + 1e-12
-            if not np.any(is_first):
-                continue
-            first_rl = ray_local[is_first]
-            first_tri = tri_ord[is_first]
-            first_t = t_hit[is_first]
-            ndot = np.einsum("ij,ij->i", rn[first_rl], n_o[first_tri])
-            opp = ndot < _OPPOSING_WALL_DOT_MAX
-            if np.any(opp):
-                cand_min = float(first_t[opp].min())
-                if cand_min < global_min_t:
-                    global_min_t = cand_min
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        if use_bvh and (m + len(valid_v)) > 1024:
+            # Seed global_min_t deterministically on a strided subset so main batches prune immediately.
+            f_step = max(1, m // 256)
+            f_seed = face_ids[::f_step]
+            _run_ray_batch(centroids[f_seed], face_normals[f_seed], f_seed, is_face_batch=True)
+            if len(valid_v):
+                v_step = max(1, len(valid_v) // 256)
+                v_seed = np.arange(0, len(valid_v), v_step, dtype=np.int64)
+                _run_ray_batch(v_origins[v_seed], v_normals[v_seed], valid_v[v_seed], is_face_batch=False)
+            f_keep = np.ones(m, dtype=bool)
+            f_keep[f_seed] = False
+            f_rem = face_ids[f_keep]
+            v_keep = np.ones(len(valid_v), dtype=bool)
+            if len(valid_v):
+                v_keep[:: max(1, len(valid_v) // 256)] = False
+            v_rem = np.flatnonzero(v_keep)
+            batch_sz = 256
+            for rs in range(0, len(f_rem), batch_sz):
+                idx = f_rem[rs : rs + batch_sz]
+                _run_ray_batch(centroids[idx], face_normals[idx], idx, is_face_batch=True)
+            for rs in range(0, len(v_rem), batch_sz):
+                idx = v_rem[rs : rs + batch_sz]
+                _run_ray_batch(v_origins[idx], v_normals[idx], valid_v[idx], is_face_batch=False)
+        else:
+            batch_sz = 256 if use_bvh else max(m, 1)
+            for rs in range(0, m, batch_sz):
+                re_ = min(rs + batch_sz, m)
+                _run_ray_batch(centroids[rs:re_], face_normals[rs:re_], face_ids[rs:re_], is_face_batch=True)
+            batch_v = 256 if use_bvh else max(len(valid_v), 1)
+            for rs in range(0, len(valid_v), batch_v):
+                re_ = min(rs + batch_v, len(valid_v))
+                _run_ray_batch(v_origins[rs:re_], v_normals[rs:re_], valid_v[rs:re_], is_face_batch=False)
 
     if not math.isfinite(global_min_t) or global_min_t <= 0.0:
         raise PrintModelError("Unable to measure valid opposing-wall thickness on mesh")
@@ -2480,10 +3678,74 @@ def _opposing_sheet_min_distance(
 
     use_bvh = m > 128
     n_samples = len(sample_pts)
+    use_tri_tree = False
+    tri_tree: Optional[cKDTree] = None
+    tri_small_idx: Optional[np.ndarray] = None
+    tri_big_idx: Optional[np.ndarray] = None
+    tri_r_cut = 0.0
+    tri_rad: Optional[np.ndarray] = None
+    big_s_indptr: Optional[np.ndarray] = None
+    big_s_indices: Optional[np.ndarray] = None
+    if use_bvh:
+        dx0 = v0 - centroids
+        dx1 = v1 - centroids
+        dx2 = v2 - centroids
+        tri_rad = np.sqrt(
+            np.maximum(
+                np.maximum(
+                    dx0[:, 0] * dx0[:, 0] + dx0[:, 1] * dx0[:, 1] + dx0[:, 2] * dx0[:, 2],
+                    dx1[:, 0] * dx1[:, 0] + dx1[:, 1] * dx1[:, 1] + dx1[:, 2] * dx1[:, 2],
+                ),
+                dx2[:, 0] * dx2[:, 0] + dx2[:, 1] * dx2[:, 1] + dx2[:, 2] * dx2[:, 2],
+            )
+        )
+        r_med = float(np.median(tri_rad))
+        tri_r_cut = max(1.65 * r_med, 1e-6)
+        small_mask_t = tri_rad <= tri_r_cut
+        tri_small_idx = np.flatnonzero(small_mask_t)
+        tri_big_idx = np.flatnonzero(~small_mask_t)
+        if np.all(np.isfinite(tri_rad)) and len(tri_small_idx) > 0 and len(tri_big_idx) <= max(4096, int(0.05 * m)):
+            tri_tree = cKDTree(centroids[tri_small_idx])
+            use_tri_tree = True
+            if len(tri_big_idx) > 0:
+                sample_tree_big = cKDTree(sample_pts)
+                big_r = (upper_bound_mm + tri_rad[tri_big_idx]) * (1.0 + 1e-12) + 1e-6
+                ball_big = sample_tree_big.query_ball_point(centroids[tri_big_idx], r=big_r, return_sorted=False)
+                blens = np.fromiter((len(x) for x in ball_big), dtype=np.int64, count=len(tri_big_idx))
+                if int(blens.sum()) > 0:
+                    all_bt = np.repeat(tri_big_idx, blens)
+                    all_bs = np.concatenate([np.asarray(x, dtype=np.int64) for x in ball_big])
+                    ord_bs = np.argsort(all_bs, kind="mergesort")
+                    all_bs = all_bs[ord_bs]
+                    big_s_indices = all_bt[ord_bs]
+                    b_counts = np.bincount(all_bs, minlength=n_samples)
+                    big_s_indptr = np.empty(n_samples + 1, dtype=np.int64)
+                    big_s_indptr[0] = 0
+                    big_s_indptr[1:] = np.cumsum(b_counts, dtype=np.int64)
+        v0_o = v0
+        v1_o = v1
+        v2_o = v2
+        tmin_o = tri_min
+        tmax_o = tri_max
+        n_o = face_normals
+        f_o = faces
+    else:
+        v0_o = v0
+        v1_o = v1
+        v2_o = v2
+        tmin_o = tri_min
+        tmax_o = tri_max
+        n_o = face_normals
+        f_o = faces
+
     sl_indptr: Optional[np.ndarray] = None
     sl_indices: Optional[np.ndarray] = None
-    if use_bvh:
-        order, leaf_bounds, leaf_min, leaf_max = _build_leaf_clusters(tri_min, tri_max, centroids, leaf_size=64)
+    leaf_bounds = np.empty((0, 2), dtype=np.int64)
+    leaf_min = np.empty((0, 3), dtype=np.float64)
+    leaf_max = np.empty((0, 3), dtype=np.float64)
+    leaf_sizes = np.empty(0, dtype=np.int64)
+    if use_bvh and not use_tri_tree:
+        order, leaf_bounds, leaf_min, leaf_max = _build_leaf_clusters(tri_min, tri_max, centroids, leaf_size=32)
         v0_o = v0[order]
         v1_o = v1[order]
         v2_o = v2[order]
@@ -2528,21 +3790,9 @@ def _opposing_sheet_min_distance(
         else:
             sl_indptr = np.zeros(n_samples + 1, dtype=np.int64)
             sl_indices = np.empty(0, dtype=np.int64)
-    else:
-        v0_o = v0
-        v1_o = v1
-        v2_o = v2
-        tmin_o = tri_min
-        tmax_o = tri_max
-        n_o = face_normals
-        f_o = faces
-        leaf_bounds = np.empty((0, 2), dtype=np.int64)
-        leaf_min = np.empty((0, 3), dtype=np.float64)
-        leaf_max = np.empty((0, 3), dtype=np.float64)
-        leaf_sizes = np.empty(0, dtype=np.int64)
 
     best_d = upper_bound_mm
-    batch_size = 512 if use_bvh else n_samples
+    batch_size = 2048 if use_tri_tree else (512 if use_bvh else n_samples)
 
     with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
         for s_start in range(0, n_samples, batch_size):
@@ -2555,7 +3805,39 @@ def _opposing_sheet_min_distance(
             isv_b = sample_is_vert[s_start:s_end]
             r2 = best_d * best_d
 
-            if use_bvh and sl_indptr is not None and sl_indices is not None:
+            if use_tri_tree and tri_tree is not None and tri_small_idx is not None:
+                p_parts: List[np.ndarray] = []
+                t_parts: List[np.ndarray] = []
+                q_rad = (best_d + tri_r_cut) * (1.0 + 1e-12) + 1e-6
+                ball_s = tri_tree.query_ball_point(p_b, r=q_rad, return_sorted=False)
+                slens = np.fromiter((len(x) for x in ball_s), dtype=np.int64, count=nb_pts)
+                if int(slens.sum()) > 0:
+                    p_parts.append(np.repeat(np.arange(nb_pts, dtype=np.int64), slens))
+                    t_parts.append(tri_small_idx[np.concatenate([np.asarray(x, dtype=np.int64) for x in ball_s])])
+                if big_s_indptr is not None and big_s_indices is not None:
+                    b0_pos = int(big_s_indptr[s_start])
+                    b1_pos = int(big_s_indptr[s_end])
+                    if b1_pos > b0_pos:
+                        blens_b = big_s_indptr[s_start + 1 : s_end + 1] - big_s_indptr[s_start:s_end]
+                        p_parts.append(np.repeat(np.arange(nb_pts, dtype=np.int64), blens_b))
+                        t_parts.append(big_s_indices[b0_pos:b1_pos])
+                if not p_parts:
+                    continue
+                p_local = p_parts[0] if len(p_parts) == 1 else np.concatenate(p_parts)
+                tri_ord = t_parts[0] if len(t_parts) == 1 else np.concatenate(t_parts)
+                # Filter exact triangle AABB distance < best_d before adjacency & normal checks.
+                p_pre = p_b[p_local]
+                dx_pre = np.maximum(np.maximum(tmin_o[tri_ord] - p_pre, 0.0), p_pre - tmax_o[tri_ord])
+                ok_pre = (
+                    dx_pre[:, 0] * dx_pre[:, 0]
+                    + dx_pre[:, 1] * dx_pre[:, 1]
+                    + dx_pre[:, 2] * dx_pre[:, 2]
+                ) < r2
+                if not np.any(ok_pre):
+                    continue
+                p_local = p_local[ok_pre]
+                tri_ord = tri_ord[ok_pre]
+            elif use_bvh and sl_indptr is not None and sl_indices is not None:
                 row_start_pos = int(sl_indptr[s_start])
                 row_end_pos = int(sl_indptr[s_end])
                 total_pl = row_end_pos - row_start_pos
@@ -3164,6 +4446,8 @@ def _single_component_has_hollow_cavity(
     h_min_model: float,
     model_height: float,
     planarity_tol: float,
+    *,
+    accel: Optional[_RayAndSliceIndex] = None,
 ) -> bool:
     """Verify a closed shell actually encloses a topologically closed 2D interior hollow cavity."""
     del h_vert
@@ -3195,9 +4479,11 @@ def _single_component_has_hollow_cavity(
                 # (handles valid side-wall drains intersecting mid-cavity AND rejects genus-0 baffle labyrinths).
                 for frac in slice_fracs:
                     q_cav = c_pt + frac * t_floor * nf
-                    if (
-                        _winding_number_point(q_cav, v_rel, faces) < 0.5
-                        and _point_in_closed_2d_cavity_loop(q_cav, n_hat, v_rel, faces)
+                    w_q = accel.winding_number_point(q_cav) if accel is not None else _winding_number_point(q_cav, v_rel, faces)
+                    if w_q < 0.5 and (
+                        accel.point_in_closed_2d_cavity_loop(q_cav)
+                        if accel is not None
+                        else _point_in_closed_2d_cavity_loop(q_cav, n_hat, v_rel, faces)
                     ):
                         return True
     return False
@@ -3245,6 +4531,7 @@ def _drain_connects_to_cavity(
     measured_min_wall_mm: float,
     *,
     outer_has_self_cavity: bool = False,
+    outer_accel: Optional[_RayAndSliceIndex] = None,
 ) -> Optional[int]:
     """Verify exact 3D geometric drain connectivity bridging exterior <-> hollow cavity; return connected cavity id."""
     anchor_tol = max(planarity_tol, 0.25)
@@ -3608,7 +4895,7 @@ def evaluate_hollow_print_readiness(
         raise PrintModelError("Print readiness QC requires a closed outward-oriented manifold mesh without degenerate faces")
 
     # P1-1(b): Reject self-intersecting / punctured shells fail-closed (SE(3)-invariant in shifted v_rel)
-    si_hits = self_intersections(v_rel, f, check_patch=True)[0]
+    si_hits = _self_intersections_fast(v_rel, f, check_patch=True)[0]
     if si_hits > 0:
         raise PrintModelError("Print mesh contains self-intersecting faces or a punctured hollow shell")
 
@@ -3674,11 +4961,20 @@ def evaluate_hollow_print_readiness(
     if not math.isfinite(model_height) or model_height <= 0.0:
         raise PrintModelError("Degenerate zero-height model along build_plate_normal_lps")
 
+    outer_accel = _RayAndSliceIndex(
+        v_rel,
+        f_outer,
+        n_outer,
+        n_hat,
+        is_closed_manifold=True,
+    )
+
     outer_has_self_cavity = False
     if is_hollow:
         if f_inner is None:
             if not _single_component_has_hollow_cavity(
-                v_rel, f, face_normals, h_vert, n_hat, h_min_model, model_height, planarity_tol
+                v_rel, f, face_normals, h_vert, n_hat, h_min_model, model_height, planarity_tol,
+                accel=outer_accel,
             ):
                 raise PrintModelError(
                     "Single-component solid block cannot satisfy is_hollow=True without an enclosed interior cavity"
@@ -3686,7 +4982,8 @@ def evaluate_hollow_print_readiness(
         else:
             # P1-4R2(b): Audit f_outer itself for physical-drain internal cavities even on mixed multi-component meshes
             outer_has_self_cavity = _single_component_has_hollow_cavity(
-                v_rel, f_outer, n_outer, h_vert, n_hat, h_min_model, model_height, planarity_tol
+                v_rel, f_outer, n_outer, h_vert, n_hat, h_min_model, model_height, planarity_tol,
+                accel=outer_accel,
             )
 
     face_h = h_vert[f]  # (M, 3)
@@ -3706,8 +5003,8 @@ def evaluate_hollow_print_readiness(
     if len(raw_cand) > 0:
         elev_cand_idx = raw_cand[face_cent_h[raw_cand] > h_min_model + 1e-3]
         if len(elev_cand_idx) > 0:
-            down_hit_by_face[elev_cand_idx] = _rays_hit_mesh_any_bvh(
-                centroids[elev_cand_idx], -n_hat, v_rel, f_outer, t_min=_RAY_HIT_EPS_MM, leaf_pad=1e-6
+            down_hit_by_face[elev_cand_idx] = outer_accel.rays_hit_any_neg_n(
+                centroids[elev_cand_idx], t_min=_RAY_HIT_EPS_MM
             )
     check_interior_ceilings = is_hollow and (f_inner is None or outer_has_self_cavity)
     if not check_interior_ceilings:
@@ -3725,28 +5022,10 @@ def evaluate_hollow_print_readiness(
         kept: List[int] = []
         if len(raw_cand) > 0:
             cand_faces = f[raw_cand]
-            v_to_c: Dict[int, List[int]] = {}
-            for li in range(len(cand_faces)):
-                for vi in (int(cand_faces[li, 0]), int(cand_faces[li, 1]), int(cand_faces[li, 2])):
-                    v_to_c.setdefault(vi, []).append(li)
-            visited_c = np.zeros(len(cand_faces), dtype=bool)
             base_elev_guard = max(planarity_tol, 0.25)
             ceil_slice_fracs = (0.50, 0.25, 0.75, 0.12, 0.88)
-            for start_c in range(len(cand_faces)):
-                if visited_c[start_c]:
-                    continue
-                stack_c = [start_c]
-                visited_c[start_c] = True
-                comp_local: List[int] = []
-                while stack_c:
-                    cur_c = stack_c.pop()
-                    comp_local.append(cur_c)
-                    for vi in (int(cand_faces[cur_c, 0]), int(cand_faces[cur_c, 1]), int(cand_faces[cur_c, 2])):
-                        for nb_c in v_to_c[vi]:
-                            if not visited_c[nb_c]:
-                                visited_c[nb_c] = True
-                                stack_c.append(nb_c)
-                comp_global = raw_cand[np.asarray(comp_local, dtype=np.int64)]
+            for comp_local_arr in _face_components_for_subset(cand_faces):
+                comp_global = raw_cand[comp_local_arr]
                 comp_h_min = float(face_h[comp_global].min())
                 is_elevated_comp = comp_h_min > h_min_model + base_elev_guard
                 is_interior_cavity_ceiling = False
@@ -3761,16 +5040,16 @@ def evaluate_hollow_print_readiness(
                         fi = int(fi_raw)
                         fa = float(areas[fi])
                         sampled_area += fa
-                        down_hits = _ray_hits_mesh_all(centroids[fi], -n_hat, v_rel, f_outer, n_outer)
+                        down_hits = outer_accel.ray_hits_axis(centroids[fi], -1.0)
                         if len(down_hits) >= 2 and down_hits[0][2] <= -0.5 and down_hits[1][2] > 0.0:
-                            up_hits = _ray_hits_mesh_all(centroids[fi], n_hat, v_rel, f_outer, n_outer)
+                            up_hits = outer_accel.ray_hits_axis(centroids[fi], 1.0)
                             if len(up_hits) == 1 and up_hits[0][2] > 0.0:
                                 t_fl = down_hits[0][0]
                                 for frac in ceil_slice_fracs:
                                     q_cav = centroids[fi] - frac * t_fl * n_hat
                                     if (
-                                        _winding_number_point(q_cav, v_rel, f_outer) < 0.5
-                                        and _point_in_closed_2d_cavity_loop(q_cav, n_hat, v_rel, f_outer)
+                                        outer_accel.winding_number_point(q_cav) < 0.5
+                                        and outer_accel.point_in_closed_2d_cavity_loop(q_cav)
                                     ):
                                         ceiling_area += fa
                                         break
@@ -3818,17 +5097,22 @@ def evaluate_hollow_print_readiness(
     if f_inner is not None:
         out_pts = _surface_sample_points(v_rel, f_outer)
         in_pts = _surface_sample_points(v_rel, f_inner)
-        d_out_in = float(mesh_offset.min_unsigned_distance_to_mesh(v_rel, f_inner, out_pts))
-        d_in_out = float(mesh_offset.min_unsigned_distance_to_mesh(v_rel, f_outer, in_pts))
+        d_out_in = float(_min_unsigned_distance_fast(v_rel, f_inner, out_pts))
+        d_in_out = float(_min_unsigned_distance_fast(v_rel, f_outer, in_pts, max_bound_mm=d_out_in))
         outer_self_wall = _single_component_min_wall_thickness(v_rel, f_outer, n_outer, cross[outer_idx])
         measured_min_wall_mm = min(d_out_in, d_in_out, outer_self_wall)
         if len(inner_cavities) >= 2:
             cav_pts = [_surface_sample_points(v_rel, fc) for fc, _ in inner_cavities]
             for ca in range(len(inner_cavities)):
                 for cb in range(ca + 1, len(inner_cavities)):
-                    d_ab = float(mesh_offset.min_unsigned_distance_to_mesh(v_rel, inner_cavities[cb][0], cav_pts[ca]))
-                    d_ba = float(mesh_offset.min_unsigned_distance_to_mesh(v_rel, inner_cavities[ca][0], cav_pts[cb]))
-                    measured_min_wall_mm = min(measured_min_wall_mm, d_ab, d_ba)
+                    d_ab = float(
+                        _min_unsigned_distance_fast(v_rel, inner_cavities[cb][0], cav_pts[ca], max_bound_mm=measured_min_wall_mm)
+                    )
+                    measured_min_wall_mm = min(measured_min_wall_mm, d_ab)
+                    d_ba = float(
+                        _min_unsigned_distance_fast(v_rel, inner_cavities[ca][0], cav_pts[cb], max_bound_mm=measured_min_wall_mm)
+                    )
+                    measured_min_wall_mm = min(measured_min_wall_mm, d_ba)
     else:
         measured_min_wall_mm = _single_component_min_wall_thickness(v_rel, f, face_normals, cross)
     if not math.isfinite(measured_min_wall_mm) or measured_min_wall_mm <= 0.0:
@@ -3935,6 +5219,7 @@ def evaluate_hollow_print_readiness(
                 min_wall,
                 measured_min_wall_mm,
                 outer_has_self_cavity=outer_has_self_cavity,
+                outer_accel=outer_accel,
             )
             if is_hollow
             else None
