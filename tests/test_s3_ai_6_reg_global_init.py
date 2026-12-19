@@ -23,10 +23,13 @@ import os
 from pathlib import Path
 from typing import Tuple
 
+import warnings
+
 import numpy as np
 import pytest
 from scipy.spatial.transform import Rotation
 
+from ivn.frames import apply as frame_apply
 from ivn.frames import assert_rigid
 import ivn.reg_global_init as rgi
 
@@ -46,8 +49,14 @@ def _make_rigid(angle_deg: float, axis: Tuple[float, float, float], translation_
     return mat
 
 
-def _make_asymmetric_dental_arch_cloud(seed: int = 42) -> Tuple[np.ndarray, np.ndarray]:
-    """Build an asymmetric 3D dental arch (CBCT teeth target + partial noisy IOS with 15% outliers).
+def _make_asymmetric_dental_arch_cloud(
+    seed: int = 42,
+    *,
+    keep_mask: Tuple[bool, ...] | None = None,
+    outlier_frac: float = 0.15,
+    noise_sd: float = 0.10,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Build an asymmetric 3D dental arch (CBCT teeth target + partial noisy IOS with outliers).
 
     Returns ``(target_cbct_lps, source_ios_aligned_lps)`` before applying a test misalignment.
     """
@@ -79,7 +88,8 @@ def _make_asymmetric_dental_arch_cloud(seed: int = 42) -> Tuple[np.ndarray, np.n
     uu = uu.ravel()
     vv = vv.ravel()
 
-    for idx, (theta, rx, ry, h, z0, b_shift, keep_in_ios) in enumerate(tooth_specs):
+    for idx, (theta, rx, ry, h, z0, b_shift, keep_default) in enumerate(tooth_specs):
+        keep_in_ios = keep_default if keep_mask is None else keep_mask[idx]
         # Parabolic arch center in LPS (mm)
         cx = 26.0 * math.sin(theta) + b_shift
         cy = 24.0 * math.cos(theta) - 8.0 + 1.5 * math.sin(2.0 * theta)
@@ -99,22 +109,24 @@ def _make_asymmetric_dental_arch_cloud(seed: int = 42) -> Tuple[np.ndarray, np.n
         target_chunks.append(tooth_pts)
 
         if keep_in_ios:
-            # Take slightly shifted deterministic subset + 0.1 mm Gaussian noise for IOS crown points
-            noisy_pts = tooth_pts + rng.normal(0.0, 0.10, size=tooth_pts.shape)
+            # Take slightly shifted deterministic subset + Gaussian noise for IOS crown points
+            noisy_pts = tooth_pts + rng.normal(0.0, noise_sd, size=tooth_pts.shape)
             ios_inlier_chunks.append(noisy_pts)
 
     target_pts = np.vstack(target_chunks)
     ios_inliers = np.vstack(ios_inlier_chunks)
 
-    # Add 15% outlier tissue/base vertices (gingival flange & palatal base 9-18 mm away from teeth)
-    n_outliers = int(round(len(ios_inliers) * (0.15 / 0.85)))
-    ot = rng.uniform(-1.1, 1.1, size=n_outliers)
-    out_x = 18.0 * np.sin(ot) + rng.normal(0.0, 2.5, size=n_outliers)
-    out_y = 14.0 * np.cos(ot) - 10.0 + rng.normal(0.0, 2.5, size=n_outliers)
-    out_z = rng.uniform(-16.0, -7.5, size=n_outliers)
-    outliers = np.column_stack((out_x, out_y, out_z))
-
-    source_aligned = np.vstack((ios_inliers, outliers))
+    if outlier_frac > 0.0:
+        # Add outlier tissue/base vertices (gingival flange & palatal base 9-18 mm away from teeth)
+        n_outliers = int(round(len(ios_inliers) * (outlier_frac / (1.0 - outlier_frac))))
+        ot = rng.uniform(-1.1, 1.1, size=n_outliers)
+        out_x = 18.0 * np.sin(ot) + rng.normal(0.0, 2.5, size=n_outliers)
+        out_y = 14.0 * np.cos(ot) - 10.0 + rng.normal(0.0, 2.5, size=n_outliers)
+        out_z = rng.uniform(-16.0, -7.5, size=n_outliers)
+        outliers = np.column_stack((out_x, out_y, out_z))
+        source_aligned = np.vstack((ios_inliers, outliers))
+    else:
+        source_aligned = ios_inliers
     return target_pts, source_aligned
 
 
@@ -456,34 +468,245 @@ def test_bitwise_deterministic_repeatability() -> None:
 
 def test_static_python39_ast_zero_bare_except_and_zero_gui_imports() -> None:
     module_path = Path(rgi.__file__).resolve()
-    source_text = module_path.read_text(encoding="utf-8")
-
-    # Python 3.9 syntax parse check
-    tree = ast.parse(source_text, filename=str(module_path), feature_version=(3, 9))
-
-    # Must include `from __future__ import annotations`
-    has_future_annotations = any(
-        isinstance(node, ast.ImportFrom)
-        and node.module == "__future__"
-        and any(alias.name == "annotations" for alias in node.names)
-        for node in ast.walk(tree)
-    )
-    assert has_future_annotations, "Missing `from __future__ import annotations`"
-
-    # Zero forbidden GUI / Slicer / VTK imports
+    test_path = Path(__file__).resolve()
     forbidden_roots = {"qt", "pyqt5", "pyqt6", "pyside2", "pyside6", "pythonqt", "slicer", "vtk", "ctk"}
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                root = alias.name.split(".")[0].lower()
-                assert root not in forbidden_roots, f"Forbidden import: {alias.name}"
-        elif isinstance(node, ast.ImportFrom) and node.module:
-            root = node.module.split(".")[0].lower()
-            assert root not in forbidden_roots, f"Forbidden from-import: {node.module}"
+    forbidden_rng_roots = {"random", "secrets"}
 
-    # Zero bare `except:` and zero `except ...: pass`
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ExceptHandler):
-            assert node.type is not None, f"Bare except found at line {node.lineno}"
-            is_only_pass = len(node.body) == 1 and isinstance(node.body[0], ast.Pass)
-            assert not is_only_pass, f"Silent `except ...: pass` found at line {node.lineno}"
+    for path_obj, is_impl in ((module_path, True), (test_path, False)):
+        source_text = path_obj.read_text(encoding="utf-8")
+        tree = ast.parse(source_text, filename=str(path_obj), feature_version=(3, 9))
+
+        has_future_annotations = any(
+            isinstance(node, ast.ImportFrom)
+            and node.module == "__future__"
+            and any(alias.name == "annotations" for alias in node.names)
+            for node in ast.walk(tree)
+        )
+        assert has_future_annotations, f"Missing `from __future__ import annotations` in {path_obj.name}"
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    root = alias.name.split(".")[0].lower()
+                    assert root not in forbidden_roots, f"Forbidden import in {path_obj.name}: {alias.name}"
+                    if is_impl:
+                        assert root not in forbidden_rng_roots, f"Forbidden RNG import: {alias.name}"
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                root = node.module.split(".")[0].lower()
+                assert root not in forbidden_roots, f"Forbidden from-import in {path_obj.name}: {node.module}"
+                if is_impl:
+                    assert root not in forbidden_rng_roots, f"Forbidden RNG from-import: {node.module}"
+            elif isinstance(node, ast.ExceptHandler):
+                assert node.type is not None, f"Bare except found in {path_obj.name}:{node.lineno}"
+                is_only_pass = len(node.body) == 1 and isinstance(node.body[0], ast.Pass)
+                assert not is_only_pass, f"Silent `except ...: pass` found in {path_obj.name}:{node.lineno}"
+            elif is_impl and isinstance(node, ast.Attribute) and node.attr in ("random", "default_rng", "RandomState"):
+                raise AssertionError(f"Forbidden RNG attribute `{node.attr}` at line {node.lineno}")
+
+
+# ---------------------------------------------------------------------------
+# 8. Adversarial Audit Hardening Tests (SE(3), Partial Crops, Planar, Mirror, Fuzz)
+# ---------------------------------------------------------------------------
+
+
+def _make_asym_flat_l_cloud(*, z_noise_sd: float = 0.0) -> np.ndarray:
+    pts = [(x, y, 0.0) for x in np.linspace(0.0, 30.0, 30) for y in np.linspace(0.0, 6.0, 6)]
+    pts.extend((x, y, 0.0) for x in np.linspace(0.0, 8.0, 8) for y in np.linspace(6.0, 20.0, 14))
+    arr = np.asarray(pts, dtype=np.float64)
+    if z_noise_sd > 0.0:
+        arr[:, 2] += np.random.default_rng(7).normal(0.0, z_noise_sd, size=len(arr))
+    return arr
+
+
+def _make_ngon_prism(order_k: int, radius_mm: float = 15.0, height_mm: float = 12.0, n_z: int = 8) -> np.ndarray:
+    theta = np.linspace(0.0, 2.0 * math.pi, order_k * 8, endpoint=False)
+    zs = np.linspace(-0.5 * height_mm, 0.5 * height_mm, n_z)
+    tt, zz = np.meshgrid(theta, zs)
+    rr = radius_mm * (1.0 + 0.18 * np.cos(float(order_k) * tt))
+    return np.column_stack((rr.ravel() * np.cos(tt.ravel()), rr.ravel() * np.sin(tt.ravel()), zz.ravel()))
+
+
+def test_se3_covariance_permutation_and_cross_contract_compatibility() -> None:
+    target, source_aligned = _make_asymmetric_dental_arch_cloud(seed=42)
+    truth = _make_rigid(110.0, (0.4, -0.3, 0.8), (35.0, -25.0, 18.0))
+    source = frame_apply(np.linalg.inv(truth), source_aligned)
+
+    g_mat = _make_rigid(73.0, (-0.5, 0.2, 0.84), (150.0, -90.0, 60.0))
+    h_mat = _make_rigid(137.0, (0.6, 0.5, -0.62), (-70.0, 120.0, -40.0))
+
+    p0 = rgi.global_init_rigid_icp(source, target)
+    p_g = rgi.global_init_rigid_icp(frame_apply(g_mat, source), frame_apply(g_mat, target))
+    p_gh = rgi.global_init_rigid_icp(frame_apply(h_mat, source), frame_apply(g_mat, target))
+
+    rng = np.random.default_rng(7)
+    p_perm = rgi.global_init_rigid_icp(source[rng.permutation(len(source))], target[rng.permutation(len(target))])
+
+    for prop in (p0, p_g, p_gh, p_perm):
+        assert prop.consensus_status == rgi.STATUS_ESTIMATED
+        assert prop.transform_ios_to_cbct is not None
+        assert prop.frame == "CBCT_LPS"
+        assert np.array_equal(prop.transform_ios_to_cbct[3], [0.0, 0.0, 0.0, 1.0])
+        assert_rigid(prop.transform_ios_to_cbct, tol=1e-9)
+        rot = prop.transform_ios_to_cbct[:3, :3]
+        assert float(np.linalg.norm(rot.T @ rot - np.eye(3), ord="fro")) <= 1e-9
+        # Verify forward transform convention matches ivn.frames.apply
+        direct = source @ rot.T + prop.transform_ios_to_cbct[:3, 3]
+        if prop is p0:
+            assert np.allclose(frame_apply(prop.transform_ios_to_cbct, source), direct, rtol=0.0, atol=1e-12)
+
+    assert p0.transform_4x4 is not None and p_g.transform_4x4 is not None
+    assert p_gh.transform_4x4 is not None and p_perm.transform_4x4 is not None
+    err_g_rot, err_g_t = _pose_errors(p_g.transform_4x4, g_mat @ p0.transform_4x4 @ np.linalg.inv(g_mat))
+    err_gh_rot, err_gh_t = _pose_errors(p_gh.transform_4x4, g_mat @ p0.transform_4x4 @ np.linalg.inv(h_mat))
+    assert err_g_rot < 1e-6 and err_g_t < 1e-6
+    assert err_gh_rot < 1e-6 and err_gh_t < 1e-6
+    assert np.array_equal(p_perm.transform_4x4, p0.transform_4x4)
+
+
+def test_cross_contract_with_reg_and_reg_auto_when_deps_available() -> None:
+    pytest.importorskip("pydicom")
+    import ivn.reg as reg
+    import ivn.reg_auto as reg_auto
+
+    target, source_aligned = _make_asymmetric_dental_arch_cloud(seed=42)
+    truth = _make_rigid(133.0, (0.2, -0.5, 0.84), (35.0, -28.0, 19.0))
+    source = frame_apply(np.linalg.inv(truth), source_aligned)
+    proposal = rgi.global_init_rigid_icp(source, target)
+    assert proposal.consensus_status == reg_auto.STATUS_ESTIMATED == rgi.STATUS_ESTIMATED
+    assert proposal.transform_ios_to_cbct is not None
+    validated = reg._validate_supplied_pose(proposal.transform_ios_to_cbct, "s3_ai_6_proposal")
+    assert np.array_equal(validated, proposal.transform_ios_to_cbct)
+
+
+@pytest.mark.parametrize(
+    "keep_mask,outlier_frac",
+    [
+        ((False, False, False, False, False, True, True, True, True, True, True), 0.15),  # 6/11 left half
+        ((False, False, False, True, True, True, True, True, False, False, False), 0.15),  # 5/11 anterior
+        ((False, False, False, False, False, False, False, True, True, True, True), 0.10),  # 4/11 quadrant
+    ],
+)
+def test_partial_arch_half_and_quadrant_recovery_large_rotation(
+    keep_mask: Tuple[bool, ...],
+    outlier_frac: float,
+) -> None:
+    target, source_aligned = _make_asymmetric_dental_arch_cloud(
+        seed=55,
+        keep_mask=keep_mask,
+        outlier_frac=outlier_frac,
+        noise_sd=0.10,
+    )
+    truth = _make_rigid(125.0, (0.35, -0.6, 0.72), (30.0, -25.0, 18.0))
+    source = frame_apply(np.linalg.inv(truth), source_aligned)
+    proposal = rgi.global_init_rigid_icp(source, target)
+    assert proposal.consensus_status == rgi.STATUS_ESTIMATED, proposal.reasons
+    assert proposal.transform_4x4 is not None
+    assert_rigid(proposal.transform_4x4, tol=1e-9)
+    rot_err_deg, trans_err_mm = _pose_errors(proposal.transform_4x4, truth)
+    assert rot_err_deg <= 0.5, f"rot_err={rot_err_deg:.4f} deg"
+    assert trans_err_mm <= 0.35, f"trans_err={trans_err_mm:.4f} mm"
+
+
+def test_flat_planar_and_noisy_planar_mirrored_fail_closed() -> None:
+    truth = _make_rigid(125.0, (0.35, -0.6, 0.72), (30.0, -25.0, 18.0))
+
+    # Exact 2D planar asymmetric L-shape (normal & mirrored) -> FAILED degenerate_planar_geometry
+    flat_l = _make_asym_flat_l_cloud(z_noise_sd=0.0)
+    for mirror in (False, True):
+        src_in = flat_l.copy()
+        if mirror:
+            src_in[:, 0] *= -1.0
+        prop = rgi.global_init_rigid_icp(frame_apply(np.linalg.inv(truth), src_in), flat_l)
+        assert prop.consensus_status == rgi.STATUS_FAILED
+        assert prop.transform_4x4 is None
+        assert prop.transform_ios_to_cbct is None
+
+    # Noisy near-flat asymmetric L-shape (normal & mirrored) -> AMBIGUOUS_FAIL_CLOSED via mirror veto
+    noisy_l = _make_asym_flat_l_cloud(z_noise_sd=0.05)
+    for mirror in (False, True):
+        src_in = noisy_l.copy()
+        if mirror:
+            src_in[:, 0] *= -1.0
+        prop = rgi.global_init_rigid_icp(frame_apply(np.linalg.inv(truth), src_in), noisy_l)
+        assert prop.consensus_status == rgi.STATUS_AMBIGUOUS_FAIL_CLOSED, prop.reasons
+        assert prop.transform_4x4 is None
+        assert prop.best_candidate_4x4 is not None
+        assert_rigid(prop.best_candidate_4x4, tol=1e-9)
+
+
+@pytest.mark.parametrize("case_key", ["real_lower", "real_upper"])
+def test_mirrored_real_demo_bundles_fail_closed(case_key: str) -> None:
+    bundle_root_env = os.environ.get("IMPLANTVN_DEMO_BUNDLE_DIR", "").strip()
+    if not bundle_root_env:
+        pytest.skip("IMPLANTVN_DEMO_BUNDLE_DIR not set")
+    arrays_path = Path(bundle_root_env) / case_key / "arrays.npz"
+    if not arrays_path.is_file():
+        pytest.skip(f"Demo bundle not found at {arrays_path}")
+
+    with np.load(arrays_path, allow_pickle=False) as npz:
+        target_pts = np.asarray(npz["mesh0_vertices"], dtype=np.float64)
+
+    mirrored = target_pts.copy()
+    mirrored[:, 0] *= -1.0
+    rot = _make_rigid(95.0, (0.3, -0.7, 0.6), (15.0, -12.0, 8.0))
+    source_mirrored = frame_apply(rot, mirrored)
+
+    proposal = rgi.global_init_rigid_icp(source_mirrored, target_pts)
+    assert proposal.consensus_status == rgi.STATUS_AMBIGUOUS_FAIL_CLOSED, proposal.reasons
+    assert proposal.transform_4x4 is None
+    assert proposal.best_candidate_4x4 is not None
+    assert_rigid(proposal.best_candidate_4x4, tol=1e-9)
+    assert proposal.det_rotation is not None and abs(proposal.det_rotation - 1.0) < 1e-9
+
+
+def test_symmetry_fallback_probe_with_top_k_1_and_18fold_prism() -> None:
+    truth = _make_rigid(125.0, (0.35, -0.6, 0.72), (30.0, -25.0, 18.0))
+    for shape in (_make_symmetric_flat_u_arch_cloud(), _make_ngon_prism(18)):
+        source = frame_apply(np.linalg.inv(truth), shape)
+        prop = rgi.global_init_rigid_icp(source, shape, top_k_basins=1)
+        assert prop.consensus_status == rgi.STATUS_AMBIGUOUS_FAIL_CLOSED, prop.reasons
+        assert prop.transform_4x4 is None
+        assert prop.n_distinct_basins >= 2
+        assert prop.ambiguity_ratio is not None and prop.ambiguity_ratio < 1.15
+
+
+def test_strict_input_validation_nested_bool_masked_yaw_and_overflow() -> None:
+    target, source = _make_asymmetric_dental_arch_cloud(seed=11)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        p_nested_bool_src = rgi.global_init_rigid_icp([[True, 0.0, 0.0]] + target[:40].tolist(), target)
+        p_nested_bool_hint = rgi.global_init_rigid_icp(source, target, occlusal_up_hint_lps=(True, 0.0, 1.0))  # type: ignore[arg-type]
+        p_masked_src = rgi.global_init_rigid_icp(
+            np.ma.masked_array(source, mask=np.zeros_like(source, dtype=bool)),
+            target,
+        )
+        p_masked_hint = rgi.global_init_rigid_icp(
+            source,
+            target,
+            occlusal_up_hint_lps=np.ma.masked_array([0.0, 0.0, 1.0], mask=[False, False, True]),
+        )
+        p_tiny_yaw = rgi.global_init_rigid_icp(source, target, yaw_step_deg=1e-6)
+        p_huge_coords = rgi.global_init_rigid_icp(
+            np.full((50, 3), 1e308, dtype=np.float64) + np.random.default_rng(0).normal(size=(50, 3)) * 1e305,
+            target,
+        )
+        p_hint_3x3 = rgi.global_init_rigid_icp(source, target, occlusal_up_hint_lps=np.eye(3))  # type: ignore[arg-type]
+
+        for prop in (
+            p_nested_bool_src,
+            p_nested_bool_hint,
+            p_masked_src,
+            p_masked_hint,
+            p_tiny_yaw,
+            p_huge_coords,
+            p_hint_3x3,
+        ):
+            assert prop.consensus_status == rgi.STATUS_FAILED
+            assert prop.transform_4x4 is None
+
+        ov_cloud = np.vstack((target, np.array([[1e20, 0.0, 0.0]], dtype=np.float64)))
+        centroids, weights = rgi.voxel_downsample_weighted(ov_cloud, 1.0)
+        assert len(centroids) == len(ov_cloud)
+        assert float(np.sum(weights)) == float(len(ov_cloud))
+        assert np.all(np.isfinite(centroids))

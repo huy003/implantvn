@@ -126,6 +126,23 @@ def _validate_positive_int(value: object, *, minimum: int = 1) -> Optional[int]:
     return val
 
 
+def _contains_bool_or_masked(obj: object, *, _depth: int = 0) -> bool:
+    """Recursively reject bools and MaskedArrays before ``np.asarray`` strips/upcasts them."""
+    if _depth > 16:
+        return True
+    if _is_bool_scalar(obj) or np.ma.isMaskedArray(obj):
+        return True
+    if isinstance(obj, np.ndarray):
+        if obj.dtype == bool or obj.dtype.kind == "b":
+            return True
+        if obj.dtype == object:
+            return any(_contains_bool_or_masked(item, _depth=_depth + 1) for item in obj.flat)
+        return False
+    if isinstance(obj, (list, tuple)):
+        return any(_contains_bool_or_masked(item, _depth=_depth + 1) for item in obj)
+    return False
+
+
 def _validate_point_cloud(
     points: object,
     name: str,
@@ -133,13 +150,15 @@ def _validate_point_cloud(
     min_points: int,
 ) -> Tuple[Optional[np.ndarray], Optional[str]]:
     """Validate an ``(N, 3)`` finite numeric point cloud without raising on bad data."""
-    if points is None or isinstance(points, (str, bytes, bytearray, dict, set)):
+    if points is None or isinstance(points, (str, bytes, bytearray, dict, set, frozenset)):
         return None, f"{name}: invalid_type"
+    if _contains_bool_or_masked(points):
+        return None, f"{name}: non_numeric_or_bool_or_masked"
     try:
         raw = np.asarray(points)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         return None, f"{name}: conversion_failed ({type(exc).__name__})"
-    if np.ma.isMaskedArray(raw) or raw.dtype == bool or raw.dtype.kind not in "iuf":
+    if raw.dtype == bool or raw.dtype.kind not in "iuf":
         return None, f"{name}: non_numeric_or_bool_dtype"
     try:
         pts = np.asarray(raw, dtype=np.float64)
@@ -151,30 +170,46 @@ def _validate_point_cloud(
         return None, f"{name}: insufficient_points ({len(pts)} < {min_points})"
     if not np.all(np.isfinite(pts)):
         return None, f"{name}: contains_nan_or_inf"
-    centered = pts - np.mean(pts, axis=0, keepdims=True)
-    cov = (centered.T @ centered) / float(len(pts))
-    if not np.all(np.isfinite(cov)):
+    with np.errstate(over="ignore", invalid="ignore"):
+        mean = np.mean(pts, axis=0, keepdims=True)
+        centered = pts - mean
+        cov = (centered.T @ centered) / float(len(pts))
+    if not np.all(np.isfinite(mean)) or not np.all(np.isfinite(centered)) or not np.all(np.isfinite(cov)):
         return None, f"{name}: covariance_overflow"
-    eigvals = np.linalg.eigvalsh(0.5 * (cov + cov.T))
-    # Require at least 2 non-degenerate spatial dimensions (reject collapsed point or 1D line)
-    if float(eigvals[2]) <= (_MIN_DEGENERATE_STD_MM ** 2) or float(eigvals[1]) <= (_MIN_DEGENERATE_STD_MM ** 2):
+    try:
+        eigvals = np.linalg.eigvalsh(0.5 * (cov + cov.T))
+    except np.linalg.LinAlgError:
+        return None, f"{name}: covariance_eigen_failed"
+    min_var = _MIN_DEGENERATE_STD_MM ** 2
+    # Require 3 non-degenerate spatial dimensions: a collapsed point, 1D line, or flat 2D plane
+    # cannot distinguish a Left/Right reflection from a proper 180-deg rotation in SO(3).
+    if float(eigvals[2]) <= min_var or float(eigvals[1]) <= min_var:
         return None, f"{name}: degenerate_geometry"
+    if float(eigvals[0]) <= min_var:
+        return None, f"{name}: degenerate_planar_geometry"
     return pts, None
 
 
 def _validate_axis_hint(hint: object) -> Tuple[Optional[np.ndarray], Optional[str]]:
     if hint is None:
         return None, None
-    if isinstance(hint, (str, bytes, bytearray, dict, set)):
+    if isinstance(hint, (str, bytes, bytearray, dict, set, frozenset)):
         return None, "occlusal_up_hint_lps: invalid_type"
+    if _contains_bool_or_masked(hint):
+        return None, "occlusal_up_hint_lps: non_numeric_or_bool_or_masked"
     try:
         raw = np.asarray(hint)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None, "occlusal_up_hint_lps: conversion_failed"
-    if np.ma.isMaskedArray(raw) or raw.dtype == bool or raw.dtype.kind not in "iuf":
+    if raw.dtype == bool or raw.dtype.kind not in "iuf":
         return None, "occlusal_up_hint_lps: non_numeric_or_bool"
-    vec = np.asarray(raw, dtype=np.float64).reshape(-1)
-    if vec.shape != (3,) or not np.all(np.isfinite(vec)):
+    if raw.shape not in ((3,), (1, 3), (3, 1)):
+        return None, "occlusal_up_hint_lps: expected_finite_3_vector"
+    try:
+        vec = np.asarray(raw, dtype=np.float64).reshape(3)
+    except (TypeError, ValueError, OverflowError):
+        return None, "occlusal_up_hint_lps: float64_cast_failed"
+    if not np.all(np.isfinite(vec)):
         return None, "occlusal_up_hint_lps: expected_finite_3_vector"
     norm = float(np.linalg.norm(vec))
     if not math.isfinite(norm) or norm <= 1e-12:
@@ -400,7 +435,12 @@ def voxel_downsample_weighted(
     if len(pts) == 0 or voxel_size_mm <= 0.0:
         return pts.copy(), np.ones(len(pts), dtype=np.float64)
     origin = np.min(pts, axis=0)
-    vox = np.floor((pts - origin) / float(voxel_size_mm)).astype(np.int64)
+    with np.errstate(over="ignore", invalid="ignore"):
+        scaled = np.floor((pts - origin) / float(voxel_size_mm))
+    if not np.all(np.isfinite(scaled)) or float(np.max(scaled)) >= float(1 << 60):
+        # Span exceeds safe int64 voxel indexing range; return uncorrupted original points
+        return pts.copy(), np.ones(len(pts), dtype=np.float64)
+    vox = scaled.astype(np.int64)
     spans = np.max(vox, axis=0) + 1
     max_s0, max_s1, max_s2 = int(spans[0]), int(spans[1]), int(spans[2])
 
@@ -790,7 +830,7 @@ def global_init_rigid_icp(
     assert min_inlier_frac is not None and min_ambig is not None
     assert dist_ang is not None and dist_trans is not None
 
-    if y_step > 90.0 or min_ambig < 1.0:
+    if y_step < _START_DEDUP_ANGLE_DEG or y_step > 90.0 or min_ambig < 1.0:
         return _failed_proposal(["invalid_yaw_step_or_ambiguity_ratio"])
 
     src, src_err = _validate_point_cloud(source_points_lps, "source_points_lps", min_points=min_pts)
@@ -813,115 +853,173 @@ def global_init_rigid_icp(
     tgt_coarse_tree = cKDTree(tgt_coarse)
 
     # 2. Deterministic multi-start SO(3) bank (4 proper PCA + yaw/roll sweeps, ZERO reflections)
-    start_rotations = _build_multistart_rotations(
-        src_coarse,
-        tgt_coarse,
-        src_weights=src_coarse_w,
-        tgt_weights=tgt_coarse_w,
-        occlusal_up_hint_lps=hint_vec,
-        yaw_step_deg=y_step,
-    )
-
-    coarse_results: List[Tuple[float, int, np.ndarray]] = []
-    for idx, rot0 in enumerate(start_rotations):
-        trans0 = c_tgt_mean - rot0 @ c_src_mean
-        init_mat = _compose_se3(rot0, trans0)
-        mat_c, rms_c, _ = trimmed_icp_se3(
+    try:
+        start_rotations = _build_multistart_rotations(
             src_coarse,
-            tgt_coarse_tree,
             tgt_coarse,
-            init_mat,
-            trim_fraction=c_trim,
-            max_iters=c_iters,
-            tol_mm=1e-3,
-            source_weights=src_coarse_w,
-        )
-        coarse_results.append((rms_c, idx, mat_c))
-
-    coarse_results.sort(key=lambda item: (item[0], item[1]))
-
-    # 3. Select Top-K distinct coarse basins (> distinct_angle_deg OR > distinct_translation_mm)
-    coarse_basins: List[Tuple[float, int, np.ndarray]] = []
-    for rms_c, idx, mat_c in coarse_results:
-        is_distinct = True
-        for _, _, kept_mat in coarse_basins:
-            ang_d, shift_d = pose_separation(mat_c, kept_mat, c_src_mean)
-            if ang_d <= dist_ang and shift_d <= dist_trans:
-                is_distinct = False
-                break
-        if is_distinct:
-            coarse_basins.append((rms_c, idx, mat_c))
-            if len(coarse_basins) >= top_k:
-                break
-
-    if not coarse_basins:
-        return _failed_proposal(
-            ["no_coarse_basins_found"],
-            n_starts_evaluated=len(start_rotations),
+            src_weights=src_coarse_w,
+            tgt_weights=tgt_coarse_w,
+            occlusal_up_hint_lps=hint_vec,
+            yaw_step_deg=y_step,
         )
 
-    # 4. Fine Trimmed-ICP on full / fine clouds for Top-K distinct coarse basins
-    src_fine, src_fine_w = _prepare_fine_cloud(src, max_points=max_f_src, initial_voxel_mm=0.40)
-    tgt_fine, _ = _prepare_fine_cloud(tgt, max_points=max_f_tgt, initial_voxel_mm=0.25)
-    fine_w_arg: Optional[np.ndarray] = None if len(src_fine) == len(src) else src_fine_w
-    src_fine_mean = (
-        np.mean(src_fine, axis=0)
-        if fine_w_arg is None
-        else np.sum(src_fine * fine_w_arg[:, None], axis=0) / float(np.sum(fine_w_arg))
-    )
-    tgt_fine_tree = cKDTree(tgt_fine)
+        # Deterministic target anchors: always align source centroid to full target centroid;
+        # when source spans substantially less than target (half-arch / quadrant partial IOS scan),
+        # also evaluate the two symmetric target-half centroids along target's major arch axis
+        # (SE(3)-invariant pair: flipping u_tgt[:, 0] sign merely swaps the two anchors).
+        u_src_c, eig_src_c = _pca_frame_so3(src_coarse, weights=src_coarse_w)
+        u_tgt_c, eig_tgt_c = _pca_frame_so3(tgt_coarse, weights=tgt_coarse_w)
+        src_major_std = math.sqrt(max(float(eig_src_c[0]), 0.0))
+        tgt_major_std = math.sqrt(max(float(eig_tgt_c[0]), 0.0))
+        target_anchors: List[np.ndarray] = [c_tgt_mean]
+        if tgt_major_std > 0.0 and src_major_std < 0.90 * tgt_major_std:
+            proj_t = (tgt_coarse - c_tgt_mean) @ u_tgt_c[:, 0]
+            masks: List[np.ndarray] = [proj_t <= 0.0, proj_t >= 0.0]
+            if src_major_std < 0.70 * tgt_major_std:
+                # Single-quadrant scan: also probe outer-third centroids along the major arch axis
+                masks.extend([proj_t <= -0.5 * tgt_major_std, proj_t >= 0.5 * tgt_major_std])
+            for mask in masks:
+                if int(np.sum(mask)) >= 3:
+                    w_half = tgt_coarse_w[mask]
+                    w_half_sum = float(np.sum(w_half))
+                    if w_half_sum > 1e-30:
+                        cand_anchor = np.sum(tgt_coarse[mask] * w_half[:, None], axis=0) / w_half_sum
+                        if all(float(np.linalg.norm(cand_anchor - prev)) >= 1.0 for prev in target_anchors):
+                            target_anchors.append(cand_anchor)
 
-    # Tuple: (inlier_rms_mm, inlier_p95_mm, inlier_fraction, start_idx, fine_iters, transform_4x4)
-    fine_results: List[Tuple[float, float, float, int, int, np.ndarray]] = []
-    for _, start_idx, mat_c in coarse_basins:
-        mat_f, _, iters_f = trimmed_icp_se3(
-            src_fine,
-            tgt_fine_tree,
-            tgt_fine,
-            mat_c,
-            trim_fraction=f_trim,
-            max_iters=f_iters,
-            tol_mm=f_tol,
-            source_weights=fine_w_arg,
+        coarse_results: List[Tuple[float, int, np.ndarray]] = []
+        n_starts_evaluated = 0
+        for anchor_idx, anchor_pt in enumerate(target_anchors):
+            if anchor_idx == 0:
+                rots_for_anchor = start_rotations
+            else:
+                # Compact rotation subset covering occlusal-up/down yaw sweep + 4 proper PCA starts
+                # for partial half-arch / quadrant scans centered off the full-arch midline.
+                n_yaw_p = max(4, int(round(360.0 / float(y_step))))
+                step_p = 360.0 / float(n_yaw_p)
+                yaw_p = [(-180.0 + step_p * (i + 1)) for i in range(n_yaw_p)]
+                prim_ax = hint_vec if hint_vec is not None else u_tgt_c[:, 2]
+                raw_p: List[np.ndarray] = [
+                    _project_so3((u_tgt_c * signs[None, :]) @ u_src_c.T) for signs in _PROPER_PCA_SIGNS
+                ]
+                for r_base in (
+                    _rotation_align_vectors(u_src_c[:, 2], prim_ax),
+                    _rotation_align_vectors(u_src_c[:, 2], -prim_ax),
+                ):
+                    for deg in yaw_p:
+                        raw_p.append(_project_so3(_rotation_about_axis(prim_ax, math.radians(deg)) @ r_base))
+                rots_for_anchor = []
+                for r_cand in raw_p:
+                    if all(_rotation_angle_deg(r_cand, r_prev) >= _START_DEDUP_ANGLE_DEG for r_prev in rots_for_anchor):
+                        rots_for_anchor.append(r_cand)
+            for rot0 in rots_for_anchor:
+                idx = n_starts_evaluated
+                n_starts_evaluated += 1
+                trans0 = anchor_pt - rot0 @ c_src_mean
+                init_mat = _compose_se3(rot0, trans0)
+                mat_c, rms_c, _ = trimmed_icp_se3(
+                    src_coarse,
+                    tgt_coarse_tree,
+                    tgt_coarse,
+                    init_mat,
+                    trim_fraction=c_trim,
+                    max_iters=c_iters,
+                    tol_mm=1e-3,
+                    source_weights=src_coarse_w,
+                )
+                coarse_results.append((rms_c, idx, mat_c))
+
+        coarse_results.sort(key=lambda item: (item[0], item[1]))
+
+        # 3. Select Top-K distinct coarse basins (> distinct_angle_deg OR > distinct_translation_mm)
+        coarse_basins: List[Tuple[float, int, np.ndarray]] = []
+        for rms_c, idx, mat_c in coarse_results:
+            is_distinct = True
+            for _, _, kept_mat in coarse_basins:
+                ang_d, shift_d = pose_separation(mat_c, kept_mat, c_src_mean)
+                if ang_d <= dist_ang and shift_d <= dist_trans:
+                    is_distinct = False
+                    break
+            if is_distinct:
+                coarse_basins.append((rms_c, idx, mat_c))
+                if len(coarse_basins) >= top_k:
+                    break
+
+        if not coarse_basins:
+            return _failed_proposal(
+                ["no_coarse_basins_found"],
+                n_starts_evaluated=n_starts_evaluated,
+            )
+
+        # 4. Fine Trimmed-ICP on full / fine clouds for Top-K distinct coarse basins
+        src_fine, src_fine_w = _prepare_fine_cloud(src, max_points=max_f_src, initial_voxel_mm=0.40)
+        tgt_fine, _ = _prepare_fine_cloud(tgt, max_points=max_f_tgt, initial_voxel_mm=0.25)
+        fine_w_arg: Optional[np.ndarray] = None if len(src_fine) == len(src) else src_fine_w
+        src_fine_mean = (
+            np.mean(src_fine, axis=0)
+            if fine_w_arg is None
+            else np.sum(src_fine * fine_w_arg[:, None], axis=0) / float(np.sum(fine_w_arg))
         )
-        rms_f, p95_f, frac_f = _evaluate_basin_metrics(
-            src_fine,
-            tgt_fine_tree,
-            mat_f,
-            trim_fraction=f_trim,
-            inlier_distance_threshold_mm=inlier_thresh,
-            source_weights=fine_w_arg,
-        )
-        fine_results.append((rms_f, p95_f, frac_f, start_idx, iters_f, mat_f))
+        tgt_fine_tree = cKDTree(tgt_fine)
 
-    fine_results.sort(key=lambda item: (item[0], -item[2], item[3]))
+        # Tuple: (inlier_rms_mm, inlier_p95_mm, inlier_fraction, start_idx, fine_iters, transform_4x4)
+        fine_results: List[Tuple[float, float, float, int, int, np.ndarray]] = []
+        for _, start_idx, mat_c in coarse_basins:
+            mat_f, _, iters_f = trimmed_icp_se3(
+                src_fine,
+                tgt_fine_tree,
+                tgt_fine,
+                mat_c,
+                trim_fraction=f_trim,
+                max_iters=f_iters,
+                tol_mm=f_tol,
+                source_weights=fine_w_arg,
+            )
+            rms_f, p95_f, frac_f = _evaluate_basin_metrics(
+                src_fine,
+                tgt_fine_tree,
+                mat_f,
+                trim_fraction=f_trim,
+                inlier_distance_threshold_mm=inlier_thresh,
+                source_weights=fine_w_arg,
+            )
+            fine_results.append((rms_f, p95_f, frac_f, start_idx, iters_f, mat_f))
 
-    # Deduplicate fine basins in case multiple coarse starts converged to the same global minimum
-    distinct_fine: List[Tuple[float, float, float, int, int, np.ndarray]] = []
-    for entry in fine_results:
-        mat_f = entry[5]
-        is_distinct = True
-        for kept in distinct_fine:
-            ang_d, shift_d = pose_separation(mat_f, kept[5], src_fine_mean)
-            if ang_d <= dist_ang and shift_d <= dist_trans:
-                is_distinct = False
-                break
-        if is_distinct:
-            distinct_fine.append(entry)
+        fine_results.sort(key=lambda item: (item[0], -item[2], item[3]))
 
-    # If all Top-K coarse starts collapsed into a single fine basin, probe the best remaining
-    # far-away coarse basin so unconverged funnel neighbors can never crowd out a true competing
-    # flipped/shifted symmetry basin.
-    if len(distinct_fine) == 1:
-        best_mat_so_far = distinct_fine[0][5]
-        far_angle = max(dist_ang, 25.0)
-        far_shift = max(dist_trans, 5.0)
-        tried_starts = {entry[3] for entry in fine_results}
-        for _, start_idx, mat_c in coarse_results:
-            if start_idx in tried_starts:
-                continue
-            ang_d, shift_d = pose_separation(mat_c, best_mat_so_far, c_src_mean)
-            if ang_d > far_angle or shift_d > far_shift:
+        # Deduplicate fine basins in case multiple coarse starts converged to the same global minimum
+        distinct_fine: List[Tuple[float, float, float, int, int, np.ndarray]] = []
+        for entry in fine_results:
+            mat_f = entry[5]
+            is_distinct = True
+            for kept in distinct_fine:
+                ang_d, shift_d = pose_separation(mat_f, kept[5], src_fine_mean)
+                if ang_d <= dist_ang and shift_d <= dist_trans:
+                    is_distinct = False
+                    break
+            if is_distinct:
+                distinct_fine.append(entry)
+
+        # If all Top-K coarse starts collapsed into a single fine basin, probe up to 3 distinct
+        # remaining coarse basins (separated by > distinct_angle_deg or > distinct_translation_mm)
+        # so funnel neighbors or one mediocre far candidate cannot hide a true symmetry basin.
+        if len(distinct_fine) == 1:
+            best_mat_so_far = distinct_fine[0][5]
+            tried_starts = {entry[3] for entry in fine_results}
+            probed_far_mats: List[np.ndarray] = []
+            max_fallback_probes = 3
+            for _, start_idx, mat_c in coarse_results:
+                if start_idx in tried_starts:
+                    continue
+                ang_d, shift_d = pose_separation(mat_c, best_mat_so_far, c_src_mean)
+                if ang_d <= dist_ang and shift_d <= dist_trans:
+                    continue
+                if any(
+                    all(v <= th for v, th in zip(pose_separation(mat_c, prev_m, c_src_mean), (dist_ang, dist_trans)))
+                    for prev_m in probed_far_mats
+                ):
+                    continue
+                probed_far_mats.append(mat_c)
                 mat_f, _, iters_f = trimmed_icp_se3(
                     src_fine,
                     tgt_fine_tree,
@@ -944,7 +1042,15 @@ def global_init_rigid_icp(
                 if ang_fin > dist_ang or shift_fin > dist_trans:
                     distinct_fine.append((rms_f, p95_f, frac_f, start_idx, iters_f, mat_f))
                     distinct_fine.sort(key=lambda item: (item[0], -item[2], item[3]))
-                break
+                    best_mat_so_far = distinct_fine[0][5]
+                    eff_b = max(float(distinct_fine[0][0]), _AMBIGUITY_RMS_FLOOR_MM)
+                    eff_s = max(float(distinct_fine[1][0]), _AMBIGUITY_RMS_FLOOR_MM)
+                    if (eff_s / eff_b) < min_ambig:
+                        break
+                if len(probed_far_mats) >= max_fallback_probes:
+                    break
+    except (np.linalg.LinAlgError, FrameError, ValueError, OverflowError) as exc:
+        return _failed_proposal([f"registration_numerical_error ({type(exc).__name__})"])
 
     best_rms, best_p95, best_frac, _, best_iters, best_mat = distinct_fine[0]
 
@@ -953,7 +1059,7 @@ def global_init_rigid_icp(
     if not se3_ok:
         return _failed_proposal(
             [f"se3_guard_violation (det={det_r:.9g}, ortho_err={ortho_err:.3e})"],
-            n_starts_evaluated=len(start_rotations),
+            n_starts_evaluated=n_starts_evaluated,
             n_distinct_basins=len(distinct_fine),
             fine_iterations=best_iters,
             inlier_rms_mm=best_rms,
@@ -985,7 +1091,7 @@ def global_init_rigid_icp(
     if not quality_ok:
         return _failed_proposal(
             reasons,
-            n_starts_evaluated=len(start_rotations),
+            n_starts_evaluated=n_starts_evaluated,
             n_distinct_basins=len(distinct_fine),
             fine_iterations=best_iters,
             best_candidate_4x4=best_mat,
@@ -1012,7 +1118,7 @@ def global_init_rigid_icp(
             ambiguity_ratio=ambiguity_ratio,
             det_rotation=det_r,
             orthogonality_error=ortho_err,
-            n_starts_evaluated=len(start_rotations),
+            n_starts_evaluated=n_starts_evaluated,
             n_distinct_basins=len(distinct_fine),
             fine_iterations=best_iters,
             reasons=(
@@ -1024,6 +1130,83 @@ def global_init_rigid_icp(
             requires_doctor_confirmation=True,
             approval_implied=False,
         )
+
+    # 8. Deterministic mirror/chirality ambiguity veto (internal probe ONLY — output stays SO(3)):
+    #    Catches bilaterally near-symmetric arches where an L/R-mirrored IOS scan achieves a
+    #    competitive (or lower) RMS under reflection than the best proper rotation.
+    try:
+        u_src_f, _ = _pca_frame_so3(src_fine, weights=fine_w_arg)
+        best_mir_rms = float("inf")
+        for axis_idx in range(3):
+            ax = u_src_f[:, axis_idx]
+            refl = np.eye(3, dtype=np.float64) - 2.0 * np.outer(ax, ax)
+            src_mir = (src_fine - src_fine_mean) @ refl.T + src_fine_mean
+            mat_mir, _, _ = trimmed_icp_se3(
+                src_mir,
+                tgt_fine_tree,
+                tgt_fine,
+                best_mat,
+                trim_fraction=f_trim,
+                max_iters=min(f_iters, 25),
+                tol_mm=max(f_tol, 1e-4),
+                source_weights=fine_w_arg,
+            )
+            rms_mir, _, _ = _evaluate_basin_metrics(
+                src_mir,
+                tgt_fine_tree,
+                mat_mir,
+                trim_fraction=f_trim,
+                inlier_distance_threshold_mm=inlier_thresh,
+                source_weights=fine_w_arg,
+            )
+            if math.isfinite(rms_mir) and rms_mir < best_mir_rms:
+                best_mir_rms = rms_mir
+    except (np.linalg.LinAlgError, FrameError, ValueError, OverflowError) as exc:
+        return _failed_proposal(
+            [f"mirror_check_numerical_error ({type(exc).__name__})"],
+            n_starts_evaluated=n_starts_evaluated,
+            n_distinct_basins=len(distinct_fine),
+            fine_iterations=best_iters,
+            best_candidate_4x4=best_mat,
+            inlier_rms_mm=best_rms,
+            inlier_p95_mm=best_p95,
+            inlier_fraction=best_frac,
+            second_best_basin_rms_mm=second_rms,
+            ambiguity_ratio=ambiguity_ratio,
+            det_rotation=det_r,
+            orthogonality_error=ortho_err,
+        )
+
+    if math.isfinite(best_mir_rms):
+        eff_best_m = max(float(best_rms), _AMBIGUITY_RMS_FLOOR_MM)
+        eff_mir = max(float(best_mir_rms), _AMBIGUITY_RMS_FLOOR_MM)
+        mirror_ratio = float(eff_mir / eff_best_m)
+        if mirror_ratio < min_ambig:
+            return GlobalRegProposal(
+                consensus_status=STATUS_AMBIGUOUS_FAIL_CLOSED,
+                transform_4x4=None,
+                rotation_3x3=None,
+                translation_mm=None,
+                best_candidate_4x4=_readonly_copy(best_mat),
+                inlier_rms_mm=best_rms,
+                inlier_p95_mm=best_p95,
+                inlier_fraction=best_frac,
+                second_best_basin_rms_mm=second_rms,
+                ambiguity_ratio=ambiguity_ratio,
+                det_rotation=det_r,
+                orthogonality_error=ortho_err,
+                n_starts_evaluated=n_starts_evaluated,
+                n_distinct_basins=len(distinct_fine),
+                fine_iterations=best_iters,
+                reasons=(
+                    f"ambiguous_mirror_symmetry (mirror_ratio={mirror_ratio:.3f} < {min_ambig:.3f}; "
+                    f"best_rms={best_rms:.4f} mm, mirror_rms={best_mir_rms:.4f} mm)",
+                ),
+                frame="CBCT_LPS",
+                review_status=REVIEW_STATUS_DRAFT_AUTO,
+                requires_doctor_confirmation=True,
+                approval_implied=False,
+            )
 
     # All quality, chirality, and uniqueness gates satisfied -> ESTIMATED (still draft_auto)
     best_mat_ro = _readonly_copy(best_mat)
@@ -1042,7 +1225,7 @@ def global_init_rigid_icp(
         ambiguity_ratio=ambiguity_ratio,
         det_rotation=det_r,
         orthogonality_error=ortho_err,
-        n_starts_evaluated=len(start_rotations),
+        n_starts_evaluated=n_starts_evaluated,
         n_distinct_basins=len(distinct_fine),
         fine_iterations=best_iters,
         reasons=("consensus_estimated_requires_doctor_confirmation",),
