@@ -1,11 +1,17 @@
 """Qt controls for the maxillary sinus ROI preview and RBH check."""
 from __future__ import annotations
 
-from dataclasses import replace
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, replace
+import logging
 import math
+import os
 from pathlib import Path
 from collections.abc import Mapping
+import sys
+import time
 from typing import Any, Callable
+import unicodedata
 
 import numpy as np
 
@@ -38,6 +44,248 @@ from ivn.sinus import SinusError
 from ivn.sinus_lift import SinusLiftPlanSpec
 
 from ..logic import lateral_sinus_window_step, sinus_step
+
+_LOGGER = logging.getLogger(__name__)
+_SINUS_POLL_MS = 80
+_BUSY_SINUS_TEXT = "Đang tính xoang hàm… (đang phân đoạn ROI và đo RBH)"
+_STALE_SINUS_TEXT = "Đầu vào đã thay đổi — vui lòng chạy lại phân đoạn xoang."
+
+SINUS_POINT_LABELS_VI: dict[str, str] = {
+    "seed": unicodedata.normalize("NFC", "ImplantVN • Hạt giống xoang"),
+    "site": unicodedata.normalize("NFC", "ImplantVN • Điểm mào xương"),
+    "direction": unicodedata.normalize("NFC", "ImplantVN • Hướng ghép sống hàm"),
+    "window_center": unicodedata.normalize("NFC", "ImplantVN • Tâm cửa sổ xoang bên"),
+}
+SINUS_POINT_LABELS_ASCII: dict[str, str] = {
+    "seed": "ImplantVN - Hat giong xoang",
+    "site": "ImplantVN - Diem mao xuong",
+    "direction": "ImplantVN - Huong ghep song ham",
+    "window_center": "ImplantVN - Tam cua so xoang ben",
+}
+_VTK_VIET_SENTINELS: tuple[str, ...] = ("\u0110", "\u0111", "\u01a1", "\u01b0", "\u1ec3", "\u1ea1", "\u1ed1")
+_FONT_VERIFY_CACHE: dict[tuple[str, int, int], bool] = {}
+
+
+@dataclass(frozen=True)
+class _ImplantSnapshot:
+    """Immutable snapshot of implant pose passed to background sinus worker thread."""
+
+    platform_lps: Any
+    axis_lps: Any
+    diameter_mm: Any
+    length_mm: Any
+
+
+def _snapshot_vec3(value: Any) -> Any:
+    if value is None or isinstance(value, (bool, np.bool_, str, bytes)):
+        return value
+    if isinstance(value, np.ndarray):
+        return np.array(value, copy=True)
+    if isinstance(value, (tuple, list)):
+        return tuple(value)
+    return value
+
+
+def _snapshot_implant(implant: Any) -> _ImplantSnapshot | None:
+    if implant is None:
+        return None
+    return _ImplantSnapshot(
+        platform_lps=_snapshot_vec3(getattr(implant, "platform_lps", None)),
+        axis_lps=_snapshot_vec3(getattr(implant, "axis_lps", None)),
+        diameter_mm=getattr(implant, "diameter_mm", None),
+        length_mm=getattr(implant, "length_mm", None),
+    )
+
+
+def _compute_sinus_job(job: dict[str, Any]) -> sinus_step.SinusStepResult:
+    """Pure-Python/NumPy worker entry point for sinus segmentation and RBH (zero MRML/Qt)."""
+    return sinus_step.run_sinus_step(
+        job["volume"],
+        seed_lps=job["seed"],
+        preset=job["preset"],
+        site_lps=job["site"],
+        implant=job["implant"],
+        lift_spec=job["lift_spec"],
+    )
+
+
+def _candidate_vietnamese_font_paths() -> list[Path]:
+    """Return portable OS candidate TrueType fonts with Vietnamese glyph coverage."""
+    if sys.platform == "darwin":
+        return [
+            Path("/System/Library/Fonts/Supplemental/Arial.ttf"),
+            Path("/System/Library/Fonts/Supplemental/Arial Unicode.ttf"),
+            Path("/Library/Fonts/Arial Unicode.ttf"),
+            Path("/System/Library/Fonts/Supplemental/Tahoma.ttf"),
+        ]
+    if sys.platform == "win32":
+        windir = os.environ.get("WINDIR") or os.environ.get("SystemRoot")
+        if not windir:
+            return []
+        fonts_dir = Path(windir) / "Fonts"
+        return [
+            fonts_dir / "arial.ttf",
+            fonts_dir / "segoeui.ttf",
+            fonts_dir / "tahoma.ttf",
+        ]
+    return [
+        Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+        Path("/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf"),
+        Path("/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"),
+        Path("/usr/share/fonts/dejavu/DejaVuSans.ttf"),
+    ]
+
+
+def _font_supports_vietnamese(font_path: Path, vtk_mod: Any) -> bool:
+    """Check whether VTK FreeType can rasterize Vietnamese sentinel glyphs from ``font_path``."""
+    try:
+        st = font_path.stat()
+    except OSError:
+        return False
+    if not font_path.is_file():
+        return False
+    cache_key = (str(font_path), int(st.st_size), int(st.st_mtime_ns))
+    cached = _FONT_VERIFY_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    font_file_enum = getattr(vtk_mod, "VTK_FONT_FILE", None)
+    tp_cls = getattr(vtk_mod, "vtkTextProperty", None)
+    ft_cls = getattr(vtk_mod, "vtkFreeTypeTools", None)
+    img_cls = getattr(vtk_mod, "vtkImageData", None)
+    if font_file_enum is None or tp_cls is None or ft_cls is None or img_cls is None:
+        _FONT_VERIFY_CACHE[cache_key] = False
+        return False
+    try:
+        ft = ft_cls.GetInstance()
+        if ft is None:
+            _FONT_VERIFY_CACHE[cache_key] = False
+            return False
+        tp = tp_cls()
+        tp.SetFontFamily(font_file_enum)
+        tp.SetFontFile(str(font_path))
+        tp.SetFontSize(24)
+        tp.SetColor(1.0, 1.0, 1.0)
+        for ch in _VTK_VIET_SENTINELS:
+            img = img_cls()
+            dims = [0, 0]
+            ok = ft.RenderString(tp, ch, 72, img, dims)
+            if not ok or dims[0] <= 0 or dims[1] <= 0:
+                _FONT_VERIFY_CACHE[cache_key] = False
+                return False
+            pt_data = img.GetPointData()
+            scalars = pt_data.GetScalars() if pt_data is not None else None
+            if scalars is None or scalars.GetNumberOfTuples() <= 0:
+                _FONT_VERIFY_CACHE[cache_key] = False
+                return False
+            n_comp = int(scalars.GetNumberOfComponents())
+            if float(scalars.GetRange(max(0, n_comp - 1))[1]) <= 0.0:
+                _FONT_VERIFY_CACHE[cache_key] = False
+                return False
+    except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+        _LOGGER.debug("Font verification failed for %s (%s)", font_path, type(exc).__name__)
+        _FONT_VERIFY_CACHE[cache_key] = False
+        return False
+    _FONT_VERIFY_CACHE[cache_key] = True
+    return True
+
+
+def find_vtk_vietnamese_font(candidates: tuple[Path | str, ...] | None = None) -> str | None:
+    """Locate a verified Unicode TrueType font usable by VTK FreeType for Vietnamese labels."""
+    try:
+        import vtk  # type: ignore
+    except ImportError:
+        return None
+    paths = [Path(p) for p in candidates] if candidates is not None else _candidate_vietnamese_font_paths()
+    for path in paths:
+        if _font_supports_vietnamese(path, vtk):
+            return str(path)
+    return None
+
+
+def apply_vtk_vietnamese_font(display_node: Any, font_path: str | None = None) -> bool:
+    """Configure ``vtkMRMLMarkupsDisplayNode`` text property with a Vietnamese-capable TTF font."""
+    if display_node is None:
+        return False
+    get_tp = getattr(display_node, "GetTextProperty", None)
+    if not callable(get_tp):
+        return False
+    tp = get_tp()
+    if tp is None:
+        return False
+    try:
+        import vtk  # type: ignore
+    except ImportError:
+        return False
+    vtk_font_file = getattr(vtk, "VTK_FONT_FILE", None)
+    set_family = getattr(tp, "SetFontFamily", None)
+    set_file = getattr(tp, "SetFontFile", None)
+    if vtk_font_file is None or not callable(set_family) or not callable(set_file):
+        return False
+    if font_path is not None:
+        target = Path(font_path)
+        if not _font_supports_vietnamese(target, vtk):
+            return False
+        resolved = str(target)
+    else:
+        resolved = find_vtk_vietnamese_font()
+        if not resolved:
+            return False
+    set_family(vtk_font_file)
+    set_file(resolved)
+    modified = getattr(display_node, "Modified", None)
+    if callable(modified):
+        modified()
+    return True
+
+
+def ensure_sinus_point_label_and_font(
+    node: Any,
+    kind: str,
+    *,
+    font_path: str | None = None,
+) -> bool:
+    """Apply Vietnamese TTF font to a markups node; fall back to ASCII Vietnamese if unavailable."""
+    if node is None:
+        return False
+    get_dn = getattr(node, "GetDisplayNode", None)
+    dn = get_dn() if callable(get_dn) else None
+    if dn is None:
+        create_dn = getattr(node, "CreateDefaultDisplayNodes", None)
+        if callable(create_dn):
+            create_dn()
+            dn = get_dn() if callable(get_dn) else None
+    font_ok = apply_vtk_vietnamese_font(dn, font_path=font_path)
+    vi_base = SINUS_POINT_LABELS_VI[kind]
+    ascii_base = SINUS_POINT_LABELS_ASCII[kind]
+    target_base = vi_base if font_ok else ascii_base
+    alt_base = ascii_base if font_ok else vi_base
+    set_name = getattr(node, "SetName", None)
+    get_name = getattr(node, "GetName", None)
+    if callable(set_name):
+        current_name = get_name() if callable(get_name) else None
+        if current_name != target_base:
+            set_name(target_base)
+    get_count = getattr(node, "GetNumberOfControlPoints", None)
+    get_label = getattr(node, "GetNthControlPointLabel", None)
+    set_label = getattr(node, "SetNthControlPointLabel", None)
+    if callable(get_count) and callable(get_label) and callable(set_label):
+        try:
+            count = int(get_count())
+        except (TypeError, ValueError):
+            count = 0
+        for idx in range(max(0, count)):
+            cur = get_label(idx)
+            if isinstance(cur, str) and cur.startswith(alt_base):
+                set_label(idx, target_base + cur[len(alt_base):])
+    return font_ok
+
+
+def create_sinus_point_node(kind: str, *, font_path: str | None = None) -> Any:
+    """Create a sinus markups fiducial node with verified Vietnamese VTK font or ASCII fallback."""
+    node = sinus_step.create_point_node(SINUS_POINT_LABELS_VI[kind])
+    ensure_sinus_point_label_and_font(node, kind, font_path=font_path)
+    return node
+
 
 _AI_SINUS_RBH_BTN_TEXT = "AI đo sàn xoang & chiều cao xương RBH (Nháp)"
 _AI_GRAFT_SIM_BTN_TEXT = "Mô phỏng ghép xương xoang / hạ mào xương"
@@ -160,6 +408,11 @@ def _qt_set_enabled(widget: Any, flag: bool) -> None:
         widget.setEnabled(bool(flag))
 
 
+def _qt_set_visible(widget: Any, flag: bool) -> None:
+    if widget is not None and hasattr(widget, "setVisible"):
+        widget.setVisible(bool(flag))
+
+
 def _real_scalar(value: Any, label: str, *, allow_zero: bool = False) -> float:
     if isinstance(value, (bool, np.bool_)) or not isinstance(
         value, (int, float, np.integer, np.floating)
@@ -242,6 +495,13 @@ def _mask_from_bundle(bundle: Any, keys: tuple[str, ...]) -> LabelMap | None:
 
 
 class SinusPanel:
+    _sinus_executor: Any = None
+    _sinus_future: Any = None
+    _sinus_timer: Any = None
+    _sinus_job: Any = None
+    _sinus_gen: int = 0
+    _sinus_busy: bool = False
+    _sinus_cancel_button: Any = None
     last_lateral_window_qc: Any = None
     last_lateral_window_diagnostics: dict[str, Any] | None = None
     lateral_window_qc_error: str | None = None
@@ -349,6 +609,11 @@ class SinusPanel:
         self._run = qt.QPushButton("Phân đoạn xoang và đo RBH")
         self._run.clicked.connect(lambda _checked=False: self.run())
         form.addRow(self._run)
+        self._sinus_cancel_button = qt.QPushButton("Hủy phân đoạn xoang")
+        _qt_set_visible(self._sinus_cancel_button, False)
+        _qt_set_enabled(self._sinus_cancel_button, False)
+        self._sinus_cancel_button.clicked.connect(lambda _checked=False: self.cancel_sinus())
+        form.addRow(self._sinus_cancel_button)
 
         self._ai_sinus_box = _make_collapsible_section(
             qt,
@@ -603,7 +868,80 @@ class SinusPanel:
         self.bone_graft_sim_error = None
         _qt_set_label_text(getattr(self, "_ai_graft_sim_status", None), _sanitize_status(text) if text else "")
 
+    @property
+    def sinus_busy(self) -> bool:
+        """True while background sinus segmentation and RBH computation is running."""
+        return bool(getattr(self, "_sinus_busy", False)) or getattr(self, "_sinus_future", None) is not None
+
+    def _ensure_sinus_executor(self) -> ThreadPoolExecutor:
+        executor = getattr(self, "_sinus_executor", None)
+        if executor is None:
+            executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ivn-sinus")
+            self._sinus_executor = executor
+        return executor
+
+    def _can_run_sinus_async(self) -> bool:
+        qt_mod = sys.modules.get("qt")
+        return qt_mod is not None and callable(getattr(qt_mod, "QTimer", None))
+
+    def _start_sinus_timer(self) -> None:
+        qt_mod = sys.modules.get("qt")
+        if qt_mod is None or not callable(getattr(qt_mod, "QTimer", None)):
+            return
+        timer = getattr(self, "_sinus_timer", None)
+        if timer is None:
+            parent = getattr(self, "widget", None)
+            timer = qt_mod.QTimer(parent) if parent is not None else qt_mod.QTimer()
+            timer.setInterval(_SINUS_POLL_MS)
+            timer.timeout.connect(self._poll_sinus)
+            self._sinus_timer = timer
+        timer.start()
+
+    def _sync_run_controls(self) -> None:
+        active = getattr(self, "_active", False) is True and not getattr(self, "_disposed", False)
+        busy = bool(getattr(self, "_sinus_busy", False))
+        implant = self._implant() if active and callable(getattr(self, "_get_implant", None)) else None
+        _qt_set_enabled(getattr(self, "_run", None), active and not busy)
+        _qt_set_enabled(getattr(self, "_simulate", None), active and not busy)
+        _qt_set_enabled(getattr(self, "_lift", None), active and implant is not None and not busy)
+        cancel_btn = getattr(self, "_sinus_cancel_button", None)
+        _qt_set_visible(cancel_btn, busy)
+        _qt_set_enabled(cancel_btn, busy)
+
+    def _invalidate_sinus_job(self, *, re_enable: bool = True) -> bool:
+        was_busy = bool(getattr(self, "_sinus_busy", False)) or getattr(self, "_sinus_future", None) is not None
+        self._sinus_gen = int(getattr(self, "_sinus_gen", 0)) + 1
+        fut = getattr(self, "_sinus_future", None)
+        self._sinus_future = None
+        self._sinus_job = None
+        self._sinus_busy = False
+        timer = getattr(self, "_sinus_timer", None)
+        if timer is not None and callable(getattr(timer, "stop", None)):
+            timer.stop()
+        if fut is not None:
+            try:
+                fut.cancel()
+            except Exception as exc:  # noqa: BLE001 - best-effort future cancellation
+                _LOGGER.debug("SinusPanel._invalidate_sinus_job: cancel skipped (%s)", type(exc).__name__)
+        if re_enable:
+            self._sync_run_controls()
+        else:
+            _qt_set_enabled(getattr(self, "_run", None), False)
+            _qt_set_enabled(getattr(self, "_simulate", None), False)
+            cancel_btn = getattr(self, "_sinus_cancel_button", None)
+            _qt_set_visible(cancel_btn, False)
+            _qt_set_enabled(cancel_btn, False)
+        return was_busy
+
+    def cancel_sinus(self, *_args: Any) -> None:
+        """Cancel an in-flight background sinus segmentation job without mutating ReviewGraph."""
+        was_busy = self._invalidate_sinus_job()
+        if was_busy and not getattr(self, "_disposed", False):
+            self._status.setText(f"{sinus_step.UNKNOWN_RBH}\nĐã hủy phân đoạn xoang hàm.")
+            self._notify_sinus_change()
+
     def _invalidate(self, *_args: Any) -> None:
+        self._invalidate_sinus_job()
         nodes = self._preview, self._lift_preview, self._graft_preview
         self._preview = self._lift_preview = self._graft_preview = None
         self.result = self.graft_result = None
@@ -788,10 +1126,9 @@ class SinusPanel:
             self._invalidate()
         self._volume, self._implant_key = volume, implant_key
         self._seed_button.setEnabled(active)
-        self._run.setEnabled(active)
         self._site_button.setEnabled(active)
-        self._lift.setEnabled(active and implant is not None)
         self._graft.setEnabled(active and implant is not None)
+        self._sync_run_controls()
         if self._window_box is not None and hasattr(self._window_box, "setEnabled"):
             self._window_box.setEnabled(active and implant is not None)
         _qt_set_enabled(getattr(self, "_ai_sinus_box", None), active)
@@ -804,6 +1141,14 @@ class SinusPanel:
     def dispose(self) -> None:
         """Detach scene observers and remove the panel’s own MRML nodes."""
         self._disposed = True
+        self._invalidate_sinus_job(re_enable=False)
+        executor = getattr(self, "_sinus_executor", None)
+        if executor is not None:
+            self._sinus_executor = None
+            try:
+                executor.shutdown(wait=False, cancel_futures=True)
+            except Exception as exc:  # noqa: BLE001 - teardown must not raise
+                _LOGGER.debug("SinusPanel.dispose: executor shutdown skipped (%s)", type(exc).__name__)
         self._clear_sinus_cache()
         self._detach()
         self._clear_points()
@@ -823,15 +1168,11 @@ class SinusPanel:
             return
         node = self._points.get(kind)
         if node is None or node.GetScene() is None:
-            names = {
-                "seed": "ImplantVN • Hạt giống xoang",
-                "site": "ImplantVN • Điểm mào xương",
-                "direction": "ImplantVN • Hướng ghép sống hàm",
-                "window_center": "ImplantVN • Tâm cửa sổ xoang bên",
-            }
-            node = sinus_step.create_point_node(names[kind])
+            node = create_sinus_point_node(kind)
             self._watch_point(node, handler=self._point_handler(kind))
             self._points[kind] = node
+        else:
+            ensure_sinus_point_label_and_font(node, kind)
         node.RemoveAllControlPoints()
         if kind == "window_center":
             self._clear_lateral_window_qc()
@@ -872,6 +1213,113 @@ class SinusPanel:
             )
         return sinus_step.LiftDraft(spec, self._number(self._membrane))
 
+    def _apply_sinus_result(
+        self,
+        result: Any,
+        *,
+        seed: tuple[float, float, float],
+        site: tuple[float, float, float] | None,
+        implant_present: bool,
+        simulate: bool,
+        volume_node: Any,
+    ) -> None:
+        self._preview = sinus_step.create_sinus_preview(result)
+        if simulate and result.lift is not None and result.lift_graft is not None:
+            self._lift_preview = sinus_step.create_graft_preview(result.lift.graft_mask, membrane=True)
+            self._graft_preview = sinus_step.create_graft_preview(result.lift_graft.graft_mask)
+        self.result = result
+        self._accepted_sinus = (
+            sinus_step.accepted_sinus_labelmap(result),
+            tuple(float(c) for c in seed),
+            volume_node,
+        )
+        self._sinus_stale = None
+        self._notify_sinus_change()
+        axis = "Đo từ mào xương tới hạt giống" if site is not None else "Đo theo trục implant"
+        self._status.setText("\n".join(([axis] if site is not None or implant_present else []) + result.display_lines()))
+
+    def _handle_sinus_error(self, exc: BaseException) -> None:
+        # Wave20 R2 (P2-1): a failed re-run must not keep serving the previous run's mask.
+        self._mark_sinus_stale("Lần chạy lại phân đoạn xoang gần nhất lỗi: chạy lại thành công ở Bước 3.")
+        self._invalidate()
+        self._status.setText(_sanitize_status(f"{sinus_step.UNKNOWN_RBH}\nBLOCKED • {exc}"))
+
+    def _sinus_job_is_stale(self, job: dict[str, Any]) -> bool:
+        if (
+            job["gen"] != int(getattr(self, "_sinus_gen", 0))
+            or getattr(self, "_disposed", False)
+            or getattr(self, "_active", False) is not True
+            or self._get_volume() is not job["volume_node"]
+            or self._is_active() is not True
+            or self._implant_key != job["implant_key"]
+        ):
+            return True
+        get_scene = getattr(job["volume_node"], "GetScene", None)
+        if callable(get_scene) and get_scene() is not getattr(self, "_scene", None):
+            return True
+        try:
+            cur_seed = sinus_step.point_node_to_lps(self._points.get("seed"))
+            cur_site = None if job["simulate"] else sinus_step.point_node_to_lps(self._points.get("site"))
+        except (SinusError, FrameError, GeometryError, RuntimeError, ValueError):
+            return True
+        if cur_seed is None or tuple(float(c) for c in cur_seed) != job["seed"]:
+            return True
+        if cur_site is None:
+            return job["site"] is not None
+        return job["site"] is None or tuple(float(c) for c in cur_site) != job["site"]
+
+    def _poll_sinus(self) -> None:
+        future = getattr(self, "_sinus_future", None)
+        job = getattr(self, "_sinus_job", None)
+        if future is None or job is None:
+            self._sinus_busy = False
+            timer = getattr(self, "_sinus_timer", None)
+            if timer is not None and callable(getattr(timer, "stop", None)):
+                timer.stop()
+            self._sync_run_controls()
+            return
+        if not future.done():
+            return
+        self._sinus_future = None
+        self._sinus_job = None
+        self._sinus_busy = False
+        timer = getattr(self, "_sinus_timer", None)
+        if timer is not None and callable(getattr(timer, "stop", None)):
+            timer.stop()
+        self._sync_run_controls()
+        if self._sinus_job_is_stale(job):
+            if not getattr(self, "_disposed", False) and getattr(self, "_active", False) is True:
+                self._status.setText(_STALE_SINUS_TEXT)
+            return
+        try:
+            result = future.result()
+            self._apply_sinus_result(
+                result,
+                seed=job["seed"],
+                site=job["site"],
+                implant_present=bool(job["implant_present"]),
+                simulate=bool(job["simulate"]),
+                volume_node=job["volume_node"],
+            )
+        except (SinusError, FrameError, GeometryError, RuntimeError, ValueError, ArithmeticError) as exc:
+            self._handle_sinus_error(exc)
+        except Exception as exc:  # noqa: BLE001 - UI must never hang busy on unexpected worker failure
+            self._handle_sinus_error(RuntimeError(f"{type(exc).__name__}: {exc}"))
+
+    def wait_sinus(self, timeout_s: float = 60.0) -> sinus_step.SinusStepResult | None:
+        """Wait for an in-flight background sinus computation while pumping Qt events."""
+        deadline = time.monotonic() + max(0.0, float(timeout_s))
+        while self.sinus_busy:
+            slicer_mod = sys.modules.get("slicer")
+            app = getattr(slicer_mod, "app", None) if slicer_mod is not None else None
+            if app is not None and callable(getattr(app, "processEvents", None)):
+                app.processEvents()
+            self._poll_sinus()
+            if not self.sinus_busy or time.monotonic() >= deadline:
+                break
+            time.sleep(0.02)
+        return self.result
+
     def run(self, *, simulate: bool = False) -> None:
         self.refresh()
         self._invalidate()
@@ -887,32 +1335,62 @@ class SinusPanel:
             seed = sinus_step.point_node_to_lps(self._points.get("seed"))
             if seed is None:
                 raise SinusError("Đặt một hạt giống trong khoang khí xoang.")
+            seed_tuple = tuple(float(c) for c in seed)
             site = None if simulate else sinus_step.point_node_to_lps(self._points.get("site"))
+            site_tuple = None if site is None else tuple(float(c) for c in site)
             implant = self._implant() if site is None else None
             lift_spec = self._draft_lift(implant) if simulate else None
             volume = sinus_step.volume_from_mrml(self._volume)
-            result = sinus_step.run_sinus_step(
-                volume, seed_lps=seed, preset=preset, site_lps=site, implant=implant, lift_spec=lift_spec,
-            )
-            self._preview = sinus_step.create_sinus_preview(result)
-            if simulate and result.lift is not None and result.lift_graft is not None:
-                self._lift_preview = sinus_step.create_graft_preview(result.lift.graft_mask, membrane=True)
-                self._graft_preview = sinus_step.create_graft_preview(result.lift_graft.graft_mask)
-            self.result = result
-            self._accepted_sinus = (
-                sinus_step.accepted_sinus_labelmap(result),
-                tuple(float(c) for c in seed),
-                self._volume,
-            )
-            self._sinus_stale = None
-            self._notify_sinus_change()
-            axis = "Đo từ mào xương tới hạt giống" if site is not None else "Đo theo trục implant"
-            self._status.setText("\n".join(([axis] if site or implant else []) + result.display_lines()))
         except (SinusError, FrameError, GeometryError, RuntimeError, ValueError, ArithmeticError) as exc:
-            # Wave20 R2 (P2-1): a failed re-run must not keep serving the previous run's mask.
-            self._mark_sinus_stale("Lần chạy lại phân đoạn xoang gần nhất lỗi: chạy lại thành công ở Bước 3.")
-            self._invalidate()
-            self._status.setText(_sanitize_status(f"{sinus_step.UNKNOWN_RBH}\nBLOCKED • {exc}"))
+            self._handle_sinus_error(exc)
+            return
+
+        if not self._can_run_sinus_async():
+            try:
+                result = sinus_step.run_sinus_step(
+                    volume, seed_lps=seed_tuple, preset=preset, site_lps=site_tuple,
+                    implant=implant, lift_spec=lift_spec,
+                )
+                self._apply_sinus_result(
+                    result,
+                    seed=seed_tuple,
+                    site=site_tuple,
+                    implant_present=implant is not None,
+                    simulate=bool(simulate),
+                    volume_node=self._volume,
+                )
+            except (SinusError, FrameError, GeometryError, RuntimeError, ValueError, ArithmeticError) as exc:
+                self._handle_sinus_error(exc)
+            return
+
+        self._sinus_gen = int(getattr(self, "_sinus_gen", 0)) + 1
+        worker_job = {
+            "volume": volume,
+            "seed": seed_tuple,
+            "preset": preset,
+            "site": site_tuple,
+            "implant": _snapshot_implant(implant),
+            "lift_spec": lift_spec,
+        }
+        self._sinus_job = {
+            "gen": self._sinus_gen,
+            "volume_node": self._volume,
+            "seed": seed_tuple,
+            "site": site_tuple,
+            "implant_present": implant is not None,
+            "implant_key": self._implant_key,
+            "simulate": bool(simulate),
+        }
+        self._sinus_busy = True
+        self._sync_run_controls()
+        self._status.setText(_BUSY_SINUS_TEXT)
+        try:
+            self._sinus_future = self._ensure_sinus_executor().submit(_compute_sinus_job, worker_job)
+        except (RuntimeError, OSError) as exc:
+            self._invalidate_sinus_job()
+            self._handle_sinus_error(exc)
+            return
+        self._start_sinus_timer()
 
     def run_graft(self) -> None:
         self.refresh()
