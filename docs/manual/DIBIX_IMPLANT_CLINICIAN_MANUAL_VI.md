@@ -2,15 +2,15 @@
 
 **Sản phẩm hiển thị:** `DIBIX Studio — Implant` (`DIBIX Implant`)  
 **Nhà phát hành:** `DITHABI` · **Hệ sinh thái:** `DIBIX Studio — Digital Dentistry Suite` · **Lõi kỹ thuật:** `ImplantVN`  
-**Phiên bản tài liệu:** Stage 3 (12/2026) · **Hệ tọa độ chuẩn duy nhất:** `CBCT_LPS` (đơn vị `mm`)
+**Phiên bản tài liệu:** Stage 3 (12/2026) · **Hệ tọa độ chuẩn duy nhất:** `CBCT_LPS` (đơn vị `mm`) · **Runtime chuẩn:** **3D Slicer `5.8.1`**
 
 ---
 
 ## 1. Tuyên Bố Pháp Lý, Phạm Vi Nghiên Cứu & Giới Hạn Lâm Sàng (Bắt Buộc Đọc Trước Khi Sử Dụng)
 
 > [!CAUTION]
-> **NGUYÊN MẪU NGHIÊN CỨU NỘI BỘ (`RESEARCH ONLY · ESTIMATED`) — KHÔNG DÙNG CHO PHẪU THUẬT THẬT**
-> - **`DIBIX Studio — Implant`** là **nguyên mẫu nghiên cứu nội bộ**, luôn hiển thị huy hiệu thường trực **`DITHABI · Nguyên mẫu nghiên cứu (ESTIMATED)`** và biểu ngữ **`NGHIÊN CỨU NỘI BỘ — KHÔNG DÙNG ĐIỀU TRỊ THẬT`**.
+> **NGUYÊN MẪU NGHIÊN CỨU & ĐÀO TẠO (`RESEARCH / EDUCATIONAL USE ONLY · ESTIMATED`) — KHÔNG DÙNG CHO PHẪU THUẬT THẬT**
+> - **`DIBIX Studio — Implant`** là **nguyên mẫu nghiên cứu nội bộ**, luôn hiển thị huy hiệu thường trực **`DITHABI · Nguyên mẫu nghiên cứu (ESTIMATED)`** và biểu ngữ **`NGHIÊN CỨU NỘI BỘ — KHÔNG DÙNG ĐIỀU TRỊ THẬT`** *(chỉ phục vụ nghiên cứu / đào tạo, không thay thế điều trị lâm sàng)*.
 > - Phần mềm **chưa đăng ký lưu hành trang thiết bị y tế**, không thay thế chẩn đoán hình ảnh, chỉ định phẫu thuật hay phán quyết chuyên môn của bác sĩ.
 > - Phần mềm **tuyệt đối không tự động phê duyệt kế hoạch điều trị**. Lõi kiểm định `ivn.review` chặn cứng mọi tác nhân tự động (`AI`, `system`, `agent`); chỉ bác sĩ lâm sàng mới có quyền rà soát, ký nhận từng bước và chịu hoàn toàn trách nhiệm chuyên môn.
 
@@ -44,11 +44,10 @@ Từ trái sang phải, thanh công cụ gồm các thành phần:
   - **`3D + MPR ngang`**: Khung 3D lớn phía trên kèm 3 lát cắt MPR xếp ngang phía dưới.
 - **Cụm tác vụ lâm sàng nhanh:**
   - **`Bảng khoan`**: Chuyển nhanh tới bảng trình tự mũi khoan và cữ khoan 3D tại Bước 7.
-  - **`Bảng QC`**: Mở/ẩn **Bảng kiểm tra QC 7 phân hệ** (chỉ đọc, không tự duyệt).
-  - **`Mở phiên`**: Nạp lại tệp phiên làm việc `.ivnsess.json` đã lưu.
   - **`Xuất PDF`** (hoặc **`Xuất PDF nháp`** trong chế độ Trải nghiệm trên ca mẫu): Xuất báo cáo tiếng Việt qua cổng an toàn `CS-2`.
   - **`Chế độ: Cơ bản (4 bước)`** ↔ **`Chế độ: Đầy đủ (9 bước)`**: Chuyển đổi giữa giao diện tinh gọn 4 trang và giao diện đầy đủ 9 bước kỹ thuật.
   - **`Mở ca / Đổi ca`**: Quay về khu vực chọn ca mẫu hoặc nạp thư mục DICOM + IOS mới.
+  *(Ghi chú: nút **`Mở phiên`** `.ivnsess.json` nằm trong ngăn gập **`Phiên ca: Lưu / Mở / Hoàn tác`** của giao diện Đầy đủ 9 bước; mô-đun **Bảng kiểm tra QC 7 phân hệ** `case_qc_dashboard.py` đã có widget độc lập và chưa gắn nút lên thanh công cụ TopBar.)*
 - **Huy hiệu giới hạn pháp lý:** **`DITHABI · Nguyên mẫu nghiên cứu (ESTIMATED)`**.
 
 ### 2.2. Màn hình chào mừng (`StudioWelcomeBanner`) & Thanh HUD chân trang (`StudioFooter`)
@@ -68,9 +67,10 @@ Từ trái sang phải, thanh công cụ gồm các thành phần:
 | `Ctrl+Z` | **Hoàn tác** | Hoàn tác thao tác chỉnh sửa CAD gần nhất (tự động tạo phiên bản mới trên `ReviewGraph` nếu bước đó từng được duyệt). |
 | `Ctrl+Y` | **Làm lại** | Khôi phục thao tác CAD vừa hoàn tác qua ngăn xếp lệnh phiên. |
 | `Ctrl+S` | **Lưu phiên (.ivnsess.json)** | Lưu trạng thái phiên làm việc (`.ivnsess.json`) khi đang ở Chế độ Bác sĩ và hồ sơ không bị khóa QC. |
-| `Ctrl+O` | **Mở phiên (.ivnsess.json)** | Mở hộp thoại nạp tệp phiên `.ivnsess.json` qua bộ kiểm tra chữ ký SHA-256 của bundle. |
 | `Ctrl+D` | **Mở nhanh Bảng khoan** | Nhảy thẳng tới Bước 7 và mở ngăn trình tự mũi khoan & cữ khoan 3D (khóa trong Chế độ Tư vấn). |
 | `Ctrl+P` | **Xuất báo cáo PDF** | Gọi cổng xuất PDF `CS-2` fail-closed (nếu chưa đủ điều kiện duyệt hoặc thiếu kit khoan hãng, hệ thống chặn xuất và không ghi tệp). |
+
+*(Hiện có đúng **8 tổ hợp phím tắt** đăng ký trong `STUDIO_SHORTCUTS`. Để mở lại phiên làm việc `.ivnsess.json`, dùng nút **`Mở phiên`** trong ngăn gập **`Phiên ca: Lưu / Mở / Hoàn tác`** ở giao diện Đầy đủ 9 bước.)*
 
 ---
 
@@ -79,19 +79,21 @@ Từ trái sang phải, thanh công cụ gồm các thành phần:
 ### 3.1. Chế độ giao diện: Cơ bản (4 trang Chairside) vs Đầy đủ (9 bước kỹ thuật)
 
 1. **Giao diện Cơ bản (`Chế độ: Cơ bản (4 bước)`) — Mặc định khi khởi động:**
-   - Thanh tác vụ nhanh trên đỉnh khung trái: **`Lùi`**, **`Hoàn tác`**, **`Làm lại`**, **`Lưu phiên`**, **`Mở phiên`**, **`Đổi ca`**, cùng nút chuyển **`Nâng cao / Kiểm định`**.
+   - Thanh tác vụ nhanh trên đỉnh khung trái: **`Lùi`**, **`Hoàn tác`**, **`Làm lại`**, **`Lưu phiên`**, **`Đổi ca`**, cùng nút chuyển **`Nâng cao / Kiểm định`** *(nút **`Mở phiên`** nằm trong ngăn **`Phiên ca: Lưu / Mở / Hoàn tác`** khi bật Đầy đủ 9 bước)*.
    - Gom 9 bước kỹ thuật thành **4 trang lâm sàng tại ghế nha** (cùng dùng chung một nguồn trạng thái `ShellSession` phía sau):
      - **Trang `1` — `Chuẩn bị ca`** *(Bước 1–4)*: Nạp CBCT + IOS, chạy phân đoạn AI cục bộ, xem thẻ sẵn sàng hồ sơ và khớp tự động IOS–CBCT.
-     - **Trang `2` — `Đặt implant`** *(Bước 5–8)*: Chỉnh cỡ trụ/catalog, kéo trụ trên 3D/MPR, bật **`Bám trục`**, **`Về ban đầu`**, mở **`Đa trụ / All-on-X`**, chốt **`Dùng vị trí này làm mốc L8`**, hoặc bấm dải nút công cụ chuyên sâu (**`Chọn răng`**, **`Giải phẫu`**, **`Kiểm khớp`**, **`Đo / L8`**, **`Mão`**, **`Tọa độ`**, **`So sánh`**).
+     - **Trang `2` — `Đặt implant`** *(Bước 5–8)*: Chỉnh cỡ trụ/catalog, kéo trụ trên 3D/MPR, bật **`Bám trục`**, **`Về ban đầu`**, chốt **`Dùng vị trí này làm mốc L8`**, hoặc bấm dải nút công cụ chuyên sâu (**`Chọn răng`**, **`Giải phẫu`**, **`Kiểm khớp`**, **`Đo / L8`**, **`Mão`**, **`Tọa độ`** — mở mục **`Đa-Implant & All-on-X`** ở cuối Bước 7, **`So sánh`**).
      - **Trang `3` — `Tạo máng`** *(Bước 7 — Máng phẫu thuật)*: Xem trước thân máng, mở **`Công cụ nhanh`** (**`Trình tự mũi khoan`**, **`Cửa sổ kiểm tra`**, **`Mẫu in 3D`**).
      - **Trang `4` — `Xuất STL và phiếu ca`** *(Bước 9)*: Kiểm tra điều kiện cổng duyệt và xuất gói STL nghiên cứu / phiếu PDF tiếng Việt.
 
 2. **Giao diện Đầy đủ (`Chế độ: Đầy đủ (9 bước)` / bật `Nâng cao / Kiểm định`):**
    - Hiển thị 2 thẻ (tab) chính:
-     - **Tab `Quy trình`:** Danh sách 9 bước `1 → 9`, khung điều khiển chi tiết của từng bước, ngăn gập **`Phiên ca: Lưu / Mở / Hoàn tác`** và ngăn gập **`Lớp hiển thị 3D/MPR & Trước/Sau ghép xương`** (quản lý bật/tắt và độ mờ của **10 lớp hiển thị**: *Ảnh CBCT gốc*, *Xương hàm (CurrentBone)*, *Ống thần kinh hàm dưới (IAN)*, *Xoang hàm & Đáy xoang*, *Răng & Chân răng kế cận*, *Scan trong miệng (IOS trên/dưới)*, *Bite scan (Khớp cắn tĩnh)*, *Mão phục hình ảo*, *Hình bao Implant & Vùng an toàn*, *Vùng ghép xương / Nâng xoang dự kiến*).
-     - **Tab `Kiểm định / Audit`:** Ô chọn **`Chế độ xem:`** (`Chế độ Bác sĩ` / `Chế độ Tư vấn Bệnh nhân`), **Bảng kiểm tra QC 7 phân hệ** và ô nhật ký bất biến **`Lịch sử phiên bản & Audit (ivn.review)`**.
+     - **Tab `Quy trình`:** Danh sách 9 bước `1 → 9`, khung điều khiển chi tiết của từng bước, ngăn gập **`Phiên ca: Lưu / Mở / Hoàn tác`** (chứa **`Mở phiên`**, **`Lưu phiên`**, **`Kit và ngưỡng…`**) và ngăn gập **`Lớp hiển thị 3D/MPR & Trước/Sau ghép xương`** (quản lý bật/tắt và độ mờ của **10 lớp hiển thị**: *Ảnh CBCT gốc*, *Xương hàm (CurrentBone)*, *Ống thần kinh hàm dưới (IAN)*, *Xoang hàm & Đáy xoang*, *Răng & Chân răng kế cận*, *Scan trong miệng (IOS trên/dưới)*, *Bite scan (Khớp cắn tĩnh)*, *Mão phục hình ảo*, *Hình bao Implant & Vùng an toàn*, *Vùng ghép xương / Nâng xoang dự kiến*).
+     - **Tab `Kiểm định / Audit`:** Ô chọn **`Chế độ xem:`** (`Chế độ Bác sĩ` / `Chế độ Tư vấn Bệnh nhân`), các biểu ngữ cảnh báo nghiên cứu và ô nhật ký bất biến **`Lịch sử phiên bản & Audit (ivn.review)`** *(mô-đun **`Bảng kiểm tra QC 7 phân hệ`** `case_qc_dashboard.py` hiện là widget độc lập chờ gắn trực tiếp vào giao diện)*.
 
 ### 3.2. Ba chế độ vận hành & kiểm soát phê duyệt
+
+*(Khi mở lối tắt **`DIBIX Studio`** mặc định trên Windows, tham số **`--mode clinic`** tự khởi chạy ở trạng thái trống trong chế độ **`Kiểm định chặt (audit)`** kèm biểu ngữ nghiên cứu; lối tắt **`DIBIX Studio (Demo)`** mới truyền **`--mode demo`** để vào chế độ Trải nghiệm.)*
 
 | Chế độ | Nơi chuyển đổi | Biểu ngữ / Huy hiệu nhận diện | Quy tắc mở bước, chỉnh sửa & xuất hồ sơ |
 | :--- | :--- | :--- | :--- |
@@ -268,7 +270,7 @@ Bước 7 là trung tâm điều phối hình học của toàn bộ ca cấy gh
    - Dùng tay cầm tương tác để kéo dịch chuyển hoặc xoay nghiêng trục trụ, hoặc nhập số chính xác vào các ô **`Nền implant LPS (X / Y / Z)`**, **`Chóp implant LPS (X / Y / Z)`** và **`Góc nghiêng / hướng (so với vị trí ban đầu)`** (`°`).
 2. **Chọn kích thước & mã trụ hãng (`Cỡ trụ`):**
    - Điều chỉnh **`Đường kính / chiều dài`** (`mm`) hoặc chọn mã trụ thực tế tại danh sách **`Chọn hàng catalog`** (được nạp từ tệp catalog hãng tại máy; có thể kiểm tra cấu hình qua nút **`Kit và ngưỡng…`** ở thanh phiên).
-   - Dùng **`Hoàn tác chỉnh sửa`** để lùi từng bước kéo trụ, hoặc bấm **`Khôi phục đề xuất AI`** (tương ứng nút **`Về ban đầu`** ở giao diện Cơ bản) để quay về vị trí xuất phát.
+   - Dùng **`Hoàn tác chỉnh sửa`** để lùi từng bước kéo trụ, hoặc bấm **`Khôi phục đề xuất AI`** *(trên ca phòng khám nhãn nút đổi thành **`Về vị trí ban đầu`**, tương ứng nút **`Về ban đầu`** ở giao diện Cơ bản)* để quay về vị trí xuất phát.
 3. **Đọc phản hồi an toàn giải phẫu thời gian thực:**
    - Ngay sau mỗi thao tác dịch chuyển, nhãn kết luận cập nhật màu sắc và số đo thực:
      - **`PASS` (Xanh lá):** Đạt các ngưỡng khoảng cách an toàn đã cấu hình.
@@ -280,7 +282,7 @@ Bước 7 là trung tâm điều phối hình học của toàn bộ ca cấy gh
    - Chỉ khi đã đo thực tế trong mổ, bác sĩ mới nhập **`Lực siết trong mổ (Ncm)`** và/hoặc **`Chỉ số RFA ISQ (1-100)`** (để trống nếu chưa đo), tích chọn **`Có cận chức năng chưa kiểm soát (nghiến răng)`** hoặc **`Cần ghép xương lớn đồng thời`** nếu có, rồi bấm **`Đánh giá QC ổn định sơ khởi và tải lực`**.
 
 #### 7.2. Đặt Đa trụ & Phục hình Toàn hàm All-on-X Tối đa 8 Trụ (`Đa-Implant & All-on-X`)
-- Mở ngăn gập **`Đa-Implant & All-on-X`** ở cuối hộp `Chỉnh tay implant` (hoặc bấm nút **`Đa trụ / All-on-X`** trên Trang 2 giao diện Cơ bản).
+- Mở ngăn gập **`Đa-Implant & All-on-X`** ở cuối hộp `Chỉnh tay implant` (từ giao diện Cơ bản Trang 2, bấm **`Tọa độ`** để mở Bước 7 rồi cuộn xuống ngăn gập này).
 - Hỗ trợ lập kế hoạch đồng thời **tối đa 8 trụ (`MAX_MULTI_SITES = 8`)** trên cùng cung hàm. Danh sách trụ nháp được bảo toàn nguyên vẹn khi bác sĩ chuyển sang Bước 6/8 rồi quay lại Bước 7 trong cùng ca, cũng như khi lưu/mở tệp phiên `.ivnsess.json` v2.
 1. **Chọn bộ kit & chế độ phục hình đa trụ:**
    - Chọn nguồn kit (**`Catalog tại máy`**; riêng chế độ Demo trên ca mẫu có thêm `sim-kit · MÔ PHỎNG V2-21`), chọn dòng trụ và ống sleeve tương ứng.
@@ -322,7 +324,7 @@ Cửa sổ kiểm tra (*inspection window*) giúp phẫu thuật viên quan sát
 
 ---
 
-### Bước 8: So sánh phương án (I017), Chốt kế hoạch (`F12`, `F13`) & Bảng QC 7 Phân Hệ
+### Bước 8: So sánh phương án (I017), Chốt kế hoạch (`F12`, `F13`) & Đặc Tả QC 7 Phân Hệ (Độc Lập)
 
 #### 8.1. Bảng so sánh phương án Pareto & Kho tri thức chuyên gia (EKB)
 Tại Bước 8, phần mềm nhúng bảng ra quyết định theo đặc tả `I017`:
@@ -335,8 +337,9 @@ Tại Bước 8, phần mềm nhúng bảng ra quyết định theo đặc tả 
   - Bấm **`Duyệt (Approve)`** để chốt kế hoạch chính thức (`approved_plan`), hoặc **`Bác bỏ tất cả (Reject All)`** nếu không có phương án nào đạt yêu cầu lâm sàng.
   - *Lưu ý về Kho tri thức chuyên gia (EKB):* Biên bản ghi nhận độ dời tâm (`mm`), góc xoay trục (`°`) và lý do hiệu chỉnh của bác sĩ được lưu trữ có cấu trúc để phục vụ kiểm toán chuyên môn; **phiên bản V1 chỉ lưu biên bản, chưa tự động huấn luyện lại mô hình AI từ dữ liệu này**.
 
-#### 8.2. Bảng kiểm tra QC 7 Phân Hệ (`Bảng QC`)
-Bất kỳ lúc nào trong quá trình lập kế hoạch, bác sĩ có thể nhấp nút **`Bảng QC`** trên thanh công cụ trên cùng (hoặc mở tab **`Kiểm định / Audit`**) để xem bức tranh tổng thể **7 miền kiểm soát chất lượng lâm sàng** (`DIBIX Studio — Bảng kiểm tra QC 7 phân hệ`):
+#### 8.2. Bảng kiểm tra QC 7 Phân Hệ (`case_qc_dashboard.py` — mô-đun độc lập, chưa gắn lên TopBar)
+> [!NOTE]
+> Mô-đun **`StudioCaseQcDashboard`** (`slicer/ImplantVN/ImplantVNLib/ui/case_qc_dashboard.py`, lược đồ `dibix.case_qc_dashboard.v1`) đã hoàn thiện logic chỉ đọc và kiểm thử tự động cho **7 miền kiểm soát chất lượng lâm sàng** (`DIBIX Studio — Bảng kiểm tra QC 7 phân hệ`), **nhưng hiện chưa được gắn nút mở trực tiếp lên thanh `StudioTopBar` hay tab `Kiểm định / Audit`**. Khi tích hợp hoàn tất, bảng này sẽ tổng hợp 7 phân hệ sau:
 
 | STT | Tên phân hệ trên Bảng QC | Bước điều hướng nhanh | Nội dung kiểm soát chính |
 | :---: | :--- | :---: | :--- |
@@ -360,12 +363,12 @@ Trong ngăn **`Phiên ca: Lưu / Mở / Hoàn tác`** (hoặc thanh công cụ n
 - **Lưu phiên (`Lưu phiên` / `Ctrl+S`):** Lưu toàn bộ trạng thái làm việc ra tệp có đuôi **`.ivnsess.json`** (định dạng schema **v2**, đồng thời trình đọc hỗ trợ mở tương thích ngược 100% các tệp phiên **v1** cũ).
   - Dữ liệu được bảo toàn chính xác tuyệt đối trong hệ `CBCT_LPS (mm)`: vị trí trụ đơn chính thức & trụ xem thử, danh sách đa trụ All-on-X (`multi_implant_drafts`, tối đa 8 trụ), đường ống thần kinh & bán kính ống, mốc xoang hàm, ma trận ghép IOS–CBCT 4×4 cùng 4 nhóm mốc đăng ký, danh sách cửa sổ kiểm tra máng, tùy chọn máng, chế độ quy trình (`demo` / `audit`), mã FDI đã xác nhận và toàn bộ nhật ký `ReviewGraph` kèm chữ ký kiểm toàn vẹn `bundle_manifest_sha256` & `content_sha256`.
   - **Quy tắc bảo mật PHI cho phiên ca:** Tệp `.ivnsess.json` không bao giờ lưu đường dẫn tuyệt đối của ổ đĩa máy trạm hay thông tin bệnh nhân. Với ca mẫu (`real_lower`, `real_upper`), schema v2 hỗ trợ lưu tệp phiên ra thư mục làm việc bên ngoài thông qua khóa tham chiếu an toàn `sample:<mã_ca>` khớp mã băm SHA-256 của bundle. Với ca phòng khám (`LOCAL_CLINIC_CBCT`), phần mềm ẩn nút xuất phiên di động và bắt buộc lưu tệp tham chiếu cục bộ nằm ngoài thư mục chứa DICOM/IOS gốc.
-- **Mở phiên (`Mở phiên` / `Ctrl+O`):** Xác thực chữ ký `content_sha256` và `bundle_manifest_sha256` trước khi dựng lại cảnh 3D/MPR.
+- **Mở phiên (`Mở phiên` trong ngăn `Phiên ca: Lưu / Mở / Hoàn tác`):** Xác thực chữ ký `content_sha256` và `bundle_manifest_sha256` trước khi dựng lại cảnh 3D/MPR.
   - **Chống giả mạo phê duyệt khi mở lại phiên:** Tệp phiên không lưu cứng một trường "tư thế đã duyệt" tách rời; khi mở lại, phần mềm chỉ suy dẫn lại phương án đã duyệt nếu và chỉ nếu cả `implant_candidates` và `approved_plan` đều đã được bác sĩ người thật duyệt trong lịch sử hợp lệ, không có chỉnh sửa nào phát sinh sau thời điểm duyệt, và **luôn buộc chạy lại bộ kiểm tra an toàn hình học trực tiếp** trước khi cho phép xuất hồ sơ.
 
 #### 9.2. Xuất Báo cáo PDF Tiếng Việt & Gói Dữ liệu Nghiên cứu
 Tại Bước 9 (hoặc nút **`Xuất PDF`** / `Ctrl+P` trên thanh công cụ trên cùng):
-1. **Xuất PDF Nháp trong chế độ Trải nghiệm (`Xuất PDF nháp`):**
+1. **Xuất PDF Nháp trong chế độ Trải nghiệm (`Xuất PDF nháp` trên TopBar / `Xuất PDF Nháp (Trải nghiệm)` tại Bước 9):**
    - Chỉ mở trên **ca mẫu ẩn danh** (`real_lower`, `real_upper`) khi đang ở chế độ `Trải nghiệm / Demo nội bộ` và đã đặt vị trí trụ ở Bước 7.
    - Bản PDF xuất ra luôn đóng dấu nổi bật: **`BẢN NHÁP TRẢI NGHIỆM — CHƯA DUYỆT — GIÁ: CHƯA ĐỊNH (UNKNOWN)`** để không thể nhầm lẫn với hồ sơ lâm sàng.
 2. **Xuất Báo cáo PDF Phẫu thuật qua Cổng kiểm định `CS-2` (`Xuất báo cáo PDF (qua cổng duyệt)` / `Xuất PDF`):**
@@ -375,7 +378,7 @@ Tại Bước 9 (hoặc nút **`Xuất PDF`** / `Ctrl+P` trên thanh công cụ 
      2. Hồ sơ không bị khóa QC đầu vào và **đã được bác sĩ duyệt đủ chuỗi Bước 1 → Bước 9** (`Duyệt 9/9`).
      3. Vị trí trụ hiện tại khớp chính xác với phương án đã chốt duyệt ở Bước 8 và không có bất kỳ vi phạm an toàn giải phẫu nào.
      4. Đã gắn **bộ kit khoan hãng thật hợp lệ** khớp mã trụ và catalog tại máy (`READY_FOR_L6`; cấm dùng bộ kit mô phỏng `sim-K`, thiếu kit sẽ chặn với mã `MISSING_KIT`).
-   - Toàn bộ văn bản trong PDF đều đi qua cổng kiểm soát `ivn.report_guard` (mọi con số phải khớp dữ liệu JSON của ca; tuyệt đối không có PHI, đường dẫn máy trạm hay đơn vị `HU`/`D1–D4`). Tệp báo cáo mặc định lưu tại thư mục báo cáo của người dùng (`ImplantVN_demo_reports` hoặc thư mục `reports` trong vùng dữ liệu `DIBIXStudio`).
+   - Toàn bộ văn bản trong PDF đều đi qua cổng kiểm soát `ivn.report_guard` (mọi con số phải khớp dữ liệu JSON của ca; tuyệt đối không có PHI, đường dẫn máy trạm hay đơn vị `HU`/`D1–D4`). Trên bản cài độc lập **Path A** (`DIBIX_DATA_ROOT`), tệp báo cáo mặc định lưu tại `<DIBIX_DATA_ROOT>\reports\` (`DIBIX_REPORTS_DIR`); khi chạy môi trường dev không đặt biến này, thư mục dự phòng là `ImplantVN_demo_reports` trong thư mục người dùng.
 3. **Xuất gói tọa độ nghiên cứu XNav (`Xuất XNav (NGHIÊN CỨU)`):**
    - Đi qua cùng cổng kiểm định nghiêm ngặt như báo cáo PDF ở Bước 9, sinh gói tệp đóng dấu cứng **`RESEARCH ONLY`** chỉ dùng cho mục đích nghiên cứu đối chiếu kỹ thuật nội bộ — **tuyệt đối không dùng để dẫn đường phẫu thuật trên bệnh nhân**.
 

@@ -2,7 +2,7 @@
 ### *(Dành Cho Buổi Giới Thiệu Với Bác Sĩ Cấy Ghép & Nhà Đầu Tư Trước Dịp Giáng Sinh)*
 
 **Người trình bày:** Huy (Product Owner / AI Lead)  
-**Ứng dụng trình diễn:** `DIBIX Studio — Implant` (`DITHABI` · Lõi kỹ thuật: `ImplantVN`)  
+**Ứng dụng trình diễn:** `DIBIX Studio — Implant` (`DITHABI` · Lõi kỹ thuật: `ImplantVN`) · **Runtime chuẩn:** **3D Slicer `5.8.1`**  
 **Thời lượng chuẩn:** Đúng **10 phút 00 giây** (+ phần Hỏi–Đáp chuyên sâu với bác sĩ/nhà đầu tư)  
 **Dữ liệu trình diễn bắt buộc:** Chỉ sử dụng 2 bộ ca mẫu kỹ thuật đã ẩn danh hoàn toàn (**`real_lower`** và **`real_upper`**) — **tuyệt đối không mở dữ liệu bệnh nhân phòng khám thật (PHI)**.
 
@@ -12,12 +12,12 @@
 
 > [!IMPORTANT]
 > **3 NGUYÊN TẮC TRUNG THỰC TẠO UY TÍN VỚI BÁC SĨ CHUYÊN GIA & NHÀ ĐẦU TƯ**
-> 1. **Đúng vị thế pháp lý hiện tại:** Luôn giới thiệu rõ ngay từ phút đầu tiên: `DIBIX Studio — Implant` hiện là **nguyên mẫu nghiên cứu nội bộ (`DITHABI · Nguyên mẫu nghiên cứu (ESTIMATED)` / `RESEARCH ONLY · ESTIMATED`)**, **chưa đăng ký lưu hành trang thiết bị y tế**, không bao giờ tự động duyệt kế hoạch điều trị và bác sĩ lâm sàng luôn là người chịu trách nhiệm xác nhận cuối cùng.
+> 1. **Đúng vị thế pháp lý hiện tại:** Luôn giới thiệu rõ ngay từ phút đầu tiên: `DIBIX Studio — Implant` hiện là **nguyên mẫu nghiên cứu & đào tạo nội bộ (`DITHABI · Nguyên mẫu nghiên cứu (ESTIMATED)` / `RESEARCH / EDUCATIONAL USE ONLY`)**, **chưa đăng ký lưu hành trang thiết bị y tế**, không bao giờ tự động duyệt kế hoạch điều trị và bác sĩ lâm sàng luôn là người chịu trách nhiệm xác nhận cuối cùng.
 > 2. **Đúng chuẩn vật lý hình ảnh F06:** Tuyệt đối **không tuyên bố đo được mật độ xương định lượng (`HU` hay phân loại `Misch D1–D4`)** từ ảnh CBCT. Giải thích rõ CBCT chỉ đo **giá trị xám chưa hiệu chuẩn (`GV`)** và không đo được lực siết (`Ncm`) hay chỉ số `ISQ` — chính sự trung thực khoa học này sẽ chinh phục các bác sĩ phẫu thuật giàu kinh nghiệm.
 > 3. **Không phóng đại so với Blue Sky Plan:** Tuyệt đối **không tuyên bố vượt trội hay tương đương lâm sàng với Blue Sky Plan** khi chưa hoàn tất đo đạc thực địa. Nêu rõ hai hạng mục kiểm chứng độc lập gồm **DoD #11** (benchmark đối đầu trực tiếp trên cùng bộ dữ liệu với Blue Sky Plan) và **DoD #12** (in 3D vật lý kiểm tra độ khít trên mẫu hàm thực kèm đo thước kẹp & quét quang học) đã có bộ công cụ đo đạc tự động và **đang chờ xác nhận thực tế**.
 
 ### Checklist 5 phút trước giờ lên hình ("Zero-Surprise Setup")
-- [ ] Khởi động ứng dụng bằng lối tắt **`DIBIX Studio (Demo)`** (hoặc `scripts\Launch_DIBIX_Studio.bat --mode demo`) để mở sẵn tại màn hình chào mừng **`DIBIX Studio — DIBIX Implant`** (`Chưa mở ca`), giao diện tối **Dark-Slate**, độ phân giải màn hình `1920×1080` (tỷ lệ phóng chữ Windows `100%–125%`).
+- [ ] Khởi động ứng dụng bằng lối tắt **`DIBIX Studio (Demo)`** (`DIBIXStudio.exe --mode demo` trên bản cài Windows Path A — *khác với lối tắt mặc định **`DIBIX Studio`** vốn chạy `--mode clinic` ở trạng thái trống kèm biểu ngữ nghiên cứu*; trong môi trường dev/repo có thể dùng `scripts\Launch_DIBIX_Studio.bat --mode demo`) để mở sẵn tại màn hình chào mừng **`DIBIX Studio — DIBIX Implant`** (`Chưa mở ca`), giao diện tối **Dark-Slate**, runtime **3D Slicer `5.8.1`**, độ phân giải màn hình `1920×1080` (tỷ lệ phóng chữ Windows `100%–125%`).
 - [ ] Kiểm tra 2 nút **`Mở ca mẫu Hàm dưới (real_lower)`** và **`Mở ca mẫu Hàm trên (real_upper)`** đều sáng sẵn sàng.
 - [ ] Tạo sẵn một thư mục trống dành riêng cho buổi demo (ví dụ `DIBIX_Demo_Session`) để lưu tệp `.ivnsess.json` và mở nhanh tệp PDF nháp tiếng Việt vừa xuất.
 - [ ] Tắt mọi thông báo tin nhắn cá nhân và đóng các phần mềm chiếm dụng VRAM nền.
@@ -31,8 +31,8 @@
 | **`00:00 – 01:15`** | `1p 15s` | **Mở màn:** Hệ sinh thái `DIBIX Studio` & Triết lý An toàn | Giao diện Dark-Slate, bộ chuyển `DIBIX Implant` \| `DIBIX Ortho`, huy hiệu `Nguyên mẫu nghiên cứu (ESTIMATED)`. |
 | **`01:15 – 02:30`** | `1p 15s` | **Chặng 1:** Nạp ca thật ẩn danh 1-chạm & Khung nhìn 3D/MPR | Bấm `Mở ca mẫu Hàm dưới (real_lower)`, phím tắt `Ctrl+1/2/3`, thẻ sẵn sàng hồ sơ & giao diện 4 bước tinh gọn. |
 | **`02:30 – 04:00`** | `1p 30s` | **Chặng 2:** Mở 9 bước chuyên sâu — Pano, Ống thần kinh, Khớp IOS & Chuẩn F06 | Chuyển `Chế độ: Đầy đủ (9 bước)`, xem ống thần kinh trong xương bán trong suốt (Bước 3), khớp tự động IOS–CBCT (Bước 4) & bảng 11×3 vòng xám `GV` chuẩn F06 (Bước 5). |
-| **`04:00 – 06:15`** | `2p 15s` | **Chặng 3:** Đặt trụ thời gian thực, Đa trụ All-on-X (8 trụ) & Bảng QC 7 miền | Kéo trụ trực tiếp trên 3D+MPR (Bước 7), mở `Đa-Implant & All-on-X` (`All-on-X Bar + MUA`), bật `Bảng QC` 7 phân hệ. |
-| **`06:15 – 08:00`** | `1p 45s` | **Chặng 4:** Máng phẫu thuật, Vùng lẹm 3D, Bảng khoan `Ctrl+D` & Phiên `.ivnsess.json` | Bản đồ màu góc lẹm 3D, `Cửa sổ kiểm tra máng`, `Bảng khoan` xem cữ 3D, lưu/mở phiên `Ctrl+S` / `Ctrl+O`. |
+| **`04:00 – 06:15`** | `2p 15s` | **Chặng 3:** Đặt trụ thời gian thực, Đa trụ All-on-X (8 trụ) & Nhật ký Kiểm định | Kéo trụ trực tiếp trên 3D+MPR (Bước 7), mở `Đa-Implant & All-on-X` (`All-on-X Bar + MUA`), mở tab `Kiểm định / Audit` (giới thiệu động cơ QC 7 phân hệ). |
+| **`06:15 – 08:00`** | `1p 45s` | **Chặng 4:** Máng phẫu thuật, Vùng lẹm 3D, Bảng khoan `Ctrl+D` & Phiên `.ivnsess.json` | Bản đồ màu góc lẹm 3D, `Cửa sổ kiểm tra máng`, `Bảng khoan` xem cữ 3D, lưu phiên `Ctrl+S` & mở lại bằng nút `Mở phiên`. |
 | **`08:00 – 09:15`** | `1p 15s` | **Chặng 5:** Hai tầng quản trị — PDF Nháp vs Khóa `CS-2` & Tư vấn Bệnh nhân | `Ctrl+P` xuất `Xuất PDF nháp`, đổi sang `Kiểm định chặt (Clinical Audit)` xem khóa `CS-2` & cơ chế `Chế độ Tư vấn Bệnh nhân` chỉ đọc. |
 | **`09:15 – 10:00`** | `0p 45s` | **Kết thúc:** Minh bạch lộ trình kiểm chứng thực địa | Chốt DoD #2 (AI RTX offline), DoD #8 (catalog từ PDF chính hãng) và 2 mốc thực nghiệm đang triển khai DoD #11 & DoD #12. |
 
@@ -53,7 +53,7 @@
 ### Chặng 1 (`01:15 – 02:30`) — Nạp ca thật ẩn danh 1-chạm & Giao diện Cơ bản 4 Bước
 - **Thao tác chuột & bàn phím:**
   1. Tại màn hình chào mừng, nhấp nút **`Mở ca mẫu Hàm dưới (real_lower)`**.
-     - *Thời gian chờ dự kiến:* **`~10 – 15 giây`** (dựng thể tích CBCT thật đã khử định danh, mặt nạ phân đoạn AI cục bộ và lưới quét trong miệng IOS). Trong lúc chờ 10 giây, giới thiệu ngắn gọn cơ chế chạy AI offline trên GPU RTX tại phòng khám.
+     - *Thời gian chờ dự kiến:* **Đo thực tế trên máy demo khi tổng duyệt** (có thể dao động `~10 – 60 giây` ở lần nạp lạnh đầu tiên trên CPU khi dựng thể tích CBCT thật đã khử định danh, mặt nạ phân đoạn AI cục bộ và lưới quét trong miệng IOS). Trong lúc chờ nạp ca, giới thiệu ngắn gọn cơ chế chạy AI offline trên GPU RTX tại phòng khám.
   2. Khi cảnh 3D và 3 lát cắt MPR hiện lên (màn hình chào mừng tự động biến mất, nhường `> 70%` diện tích cho hình ảnh): nhấn lần lượt **`Ctrl+2`** (*`3D lớn` — phản hồi `< 0.1 giây`*), xoay nhẹ khối xương 3D, nhấn **`Ctrl+3`** (*`3D + MPR ngang`*), rồi nhấn **`Ctrl+1`** quay về **`4-ô MPR+3D`**.
   3. Chỉ vào cột bên trái đang ở **`Chế độ: Cơ bản (4 bước)`** gồm 4 nút trang **`1` (`Chuẩn bị ca`)**, **`2` (`Đặt implant`)**, **`3` (`Tạo máng`)**, **`4` (`Xuất STL và phiếu ca`)** và **Thẻ sẵn sàng hồ sơ** (hiển thị kích thước CBCT, số lưới IOS, số lớp phân đoạn nháp AI — hoàn toàn không có tên hay đường dẫn bệnh nhân).
 - **Lời thoại gợi ý:**
@@ -80,7 +80,7 @@
 
 ---
 
-### Chặng 3 (`04:00 – 06:15`) — Trái tim Bước 7: Kéo trụ Thời gian thực, Đa trụ All-on-X (8 Trụ) & Bảng QC 7 Phân Hệ
+### Chặng 3 (`04:00 – 06:15`) — Trái tim Bước 7: Kéo trụ Thời gian thực, Đa trụ All-on-X (8 Trụ) & Nhật Ký Kiểm Định (`ivn.review`)
 - **Thao tác chuột:**
   1. Nhấp **`7. Ứng viên Implant, Thiếu xương & Mô phỏng ghép`**.
   2. Trong hộp **`Chỉnh tay implant`** (đang tích sẵn **`Hiện tay kéo/xoay 3D và MPR`**):
@@ -90,10 +90,10 @@
   3. Cuộn xuống mở ngăn gập **`Đa-Implant & All-on-X`**:
      - Mở danh sách **`Chế độ phục hình đa trụ`**, chọn **`All-on-X Bar + MUA`** *(lập tức hiện hai ô `Cantilever T (mm)` và `Cantilever P (mm)`)*.
      - Chọn một vị trí răng FDI khác trên cung hàm, nhấp **`Thêm từ trụ chính`**, rồi nhấp **`Đánh giá các trụ`** *(chạy nền `< 1 giây` — kiểm tra độ song song, bù góc Multi-Unit Abutment, Passive-Fit & nhú lợi)*.
-  4. Trên thanh công cụ trên cùng, nhấp nút **`Bảng QC`** *(phản hồi tức thì `< 0.1 giây`)*:
-     - Chỉ vào 7 dòng của **`DIBIX Studio — Bảng kiểm tra QC 7 phân hệ`** từ *Hình ảnh DICOM & Chuẩn F06*, *Giải phẫu Ống thần kinh & Xoang hàm*, *Đăng ký CBCT–IOS*, *Đặt Implant & Động học khoan*, *Máng phẫu thuật*, *Phục hình Mão – Cầu – Ti-base* đến *Quản trị Xuất hồ sơ & Khóa duyệt CS-2*, mỗi dòng đều có nút nhảy nhanh **`Bước X`**. Đóng hoặc thu gọn Bảng QC để quay lại Bước 7.
+  4. Chuyển sang tab **`Kiểm định / Audit`** ở đầu cột trái *(phản hồi tức thì `< 0.1 giây`)*:
+     - Chỉ vào biểu ngữ **`NGHIÊN CỨU NỘI BỘ — KHÔNG DÙNG ĐIỀU TRỊ THẬT`** và khung nhật ký bất biến **`Lịch sử phiên bản & Audit (ivn.review)`**; giới thiệu mô-đun **Bảng kiểm tra QC 7 phân hệ** (`case_qc_dashboard.py` — hiện đã kiểm thử độc lập ở lớp logic/widget, chưa gắn nút riêng lên thanh TopBar) bao quát từ *Hình ảnh DICOM & Chuẩn F06*, *Giải phẫu Ống thần kinh & Xoang hàm*, *Đăng ký CBCT–IOS*, *Đặt Implant & Động học khoan*, *Máng phẫu thuật*, *Phục hình Mão – Cầu – Ti-base* đến *Quản trị Xuất hồ sơ & Khóa duyệt CS-2*. Sau đó quay lại tab **`Quy trình`** → Bước 7.
 - **Lời thoại gợi ý:**
-  > *"Tại Bước 7, khi bác sĩ kéo hoặc nghiêng trụ trên bất kỳ lát cắt MPR nào, khoảng cách thực tới ống thần kinh và vách xương được tính lại tức thì. Với các ca mất nhiều răng hoặc toàn hàm, ngăn **Đa-Implant & All-on-X** hỗ trợ tối đa **8 trụ**, đánh giá song song, độ khít thụ động Passive-Fit, hướng lắp Multi-Unit Abutment và nhịp vói thanh Bar ngay ở luồng nền. Và thay vì để bác sĩ phải tự nhớ mình đã kiểm tra sót khâu nào, nút **Bảng QC** trên thanh công cụ tổng hợp toàn bộ **7 miền kiểm soát chất lượng lâm sàng** trên một màn hình chỉ đọc duy nhất."*
+  > *"Tại Bước 7, khi bác sĩ kéo hoặc nghiêng trụ trên bất kỳ lát cắt MPR nào, khoảng cách thực tới ống thần kinh và vách xương được tính lại tức thì. Với các ca mất nhiều răng hoặc toàn hàm, ngăn **Đa-Implant & All-on-X** hỗ trợ tối đa **8 trụ**, đánh giá song song, độ khít thụ động Passive-Fit, hướng lắp Multi-Unit Abutment và nhịp vói thanh Bar ngay ở luồng nền. Bên cạnh đó, tab **Kiểm định / Audit** ghi lại nhật ký phiên bản bất biến (`ivn.review`), và chúng tôi đã xây dựng xong mô-đun **bảng kiểm tra QC 7 phân hệ** chỉ đọc (đang lên lịch gắn thẳng lên thanh công cụ) để kiểm soát không bỏ sót khâu nào."*
 
 ---
 
@@ -106,9 +106,9 @@
   3. Nhấn phím tắt **`Ctrl+D`** (hoặc nhấp nút **`Bảng khoan`** trên thanh công cụ trên cùng):
      - Ngăn **`Trình tự mũi khoan & Cữ 3D · NHÁP`** mở ra với bộ minh họa `Mô phỏng V2-03 (sim-K)` (chỉ có trên ca mẫu ở chế độ Trải nghiệm).
      - **Nhấp chuột vào dòng bước khoan số 1 rồi dòng số 2 trong bảng** *(phản hồi `< 0.2 giây`)*: trên khung 3D xuất hiện ngay khối **cữ chặn mũi khoan (`C-collar`) màu cam** tương ứng với chiều cao bù trừ của từng mũi!
-  4. Nhấn **`Ctrl+S`** để lưu tệp phiên làm việc vào thư mục `DIBIX_Demo_Session\ca_trinh_dien.ivnsess.json` *(phản hồi `< 0.5 giây`)*, và giới thiệu nút **`Mở phiên` (`Ctrl+O`)** bảo toàn trọn vẹn tọa độ trụ đơn, danh sách đa trụ, cửa sổ máng và lịch sử duyệt kèm mã băm SHA-256 chống sai lệch dữ liệu.
+  4. Nhấn **`Ctrl+S`** để lưu tệp phiên làm việc vào thư mục `DIBIX_Demo_Session\ca_trinh_dien.ivnsess.json` *(phản hồi `< 0.5 giây`)*, và giới thiệu nút **`Mở phiên`** (nằm trong ngăn gập **`Phiên ca: Lưu / Mở / Hoàn tác`** ở giao diện Đầy đủ 9 bước — hiện chưa gắn phím tắt `Ctrl+O`) bảo toàn trọn vẹn tọa độ trụ đơn, danh sách đa trụ, cửa sổ máng và lịch sử duyệt kèm mã băm SHA-256 chống sai lệch dữ liệu.
 - **Lời thoại gợi ý:**
-  > *"Từ vị trí trụ vừa đặt, phần mềm đo ngay bản đồ vùng lẹm 3D theo hướng lắp, bố trí cửa sổ kiểm tra độ khít và dựng bản xem trước thân máng phẫu thuật. Khi tôi nhấn `Ctrl+D` mở **Bảng khoan** và chọn từng bước mũi khoan, cữ chặn độ sâu 3D hiện lên trực tiếp trên cảnh. Một điểm rất quan trọng về an toàn: bộ `sim-K` này chỉ được phép chạy minh họa trên ca mẫu; khi mở ca bệnh nhân thật tại phòng khám, hệ thống tự động khóa bộ mô phỏng và bắt buộc đối chiếu catalog hãng thật đã ký duyệt từ tài liệu PDF của nhà sản xuất. Toàn bộ phiên làm việc được lưu gọn bằng `Ctrl+S` ra tệp `.ivnsess.json` không chứa PHI, mở lại bằng `Ctrl+O` là khôi phục chính xác tới từng phân số milimét."*
+  > *"Từ vị trí trụ vừa đặt, phần mềm đo ngay bản đồ vùng lẹm 3D theo hướng lắp, bố trí cửa sổ kiểm tra độ khít và dựng bản xem trước thân máng phẫu thuật. Khi tôi nhấn `Ctrl+D` mở **Bảng khoan** và chọn từng bước mũi khoan, cữ chặn độ sâu 3D hiện lên trực tiếp trên cảnh. Một điểm rất quan trọng về an toàn: bộ `sim-K` này chỉ được phép chạy minh họa trên ca mẫu; khi mở ca bệnh nhân thật tại phòng khám, hệ thống tự động khóa bộ mô phỏng và bắt buộc đối chiếu catalog hãng thật đã ký duyệt từ tài liệu PDF của nhà sản xuất. Toàn bộ phiên làm việc được lưu gọn bằng `Ctrl+S` ra tệp `.ivnsess.json` không chứa PHI, và mở lại qua nút **Mở phiên** sẽ khôi phục chính xác tới từng phân số milimét."*
 
 ---
 
@@ -122,13 +122,13 @@
        2. Các bước `2 → 9` lập tức hiện biểu tượng ổ khóa **`🔒`** và nút **`Xuất PDF`** trên TopBar chuyển sang trạng thái **khóa (`PDF: Khóa (CS-2)`)**!
        3. Ở Bước 1 hiện ra hộp **`Rà soát & duyệt bước (Kiểm định chặt)`**. Nhấp thử **`Duyệt bước này`** tại Bước 1 *(Bước 1 chuyển sang `[Đã duyệt]` và Bước 2 mở khóa `🔓`)*; đồng thời mở nhanh tab **`Kiểm định / Audit`** để cho khán giả thấy dòng nhật ký vừa được ghi vào **`Lịch sử phiên bản & Audit (ivn.review)`** và ô chọn **`Chế độ Tư vấn Bệnh nhân`** (chế độ chỉ đọc dùng khi xoay màn hình giải thích cho bệnh nhân sau khi đã duyệt xong Bước 8).
 - **Lời thoại gợi ý:**
-  > *"Cuối cùng là điểm tạo nên sự khác biệt về quản trị rủi ro y khoa của DIBIX Studio. Ở chế độ Trải nghiệm trên ca mẫu, tôi nhấn `Ctrl+P` để xuất nhanh tờ PDF nháp có đóng dấu rõ 'Chưa duyệt'. Nhưng ngay khoảnh khắc chuyển sang **Kiểm định chặt (Clinical Audit)** — cũng là cơ chế bắt buộc cho mọi ca phòng khám — cổng an toàn **CS-2** lập tức khóa nút xuất PDF và khóa tuần tự từng bước. AI không bao giờ có quyền bấm nút Duyệt; bác sĩ phải tự duyệt từng khâu, và nếu bất kỳ ai quay lại sửa đường ống thần kinh hay dịch khớp IOS ở bước trước, toàn bộ các bước phía sau tự động chuyển sang trạng thái **Lỗi thời (`superseded`)**, buộc phải rà soát lại trước khi xuất máng hay mở **Chế độ Tư vấn Bệnh nhân** chỉ đọc."*
+  > *"Cuối cùng là điểm tạo nên sự khác biệt về quản trị rủi ro y khoa của DIBIX Studio. Ở chế độ Trải nghiệm trên ca mẫu (`DIBIX Studio (Demo)`), tôi nhấn `Ctrl+P` để xuất nhanh tờ PDF nháp có đóng dấu rõ 'Chưa duyệt'. Nhưng ngay khoảnh khắc chuyển sang **Kiểm định chặt (Clinical Audit)** — cũng là chế độ mặc định khi mở lối tắt **`DIBIX Studio`** (`--mode clinic`, trạng thái trống) tại phòng khám — cổng an toàn **CS-2** lập tức khóa nút xuất PDF và khóa tuần tự từng bước. AI không bao giờ có quyền bấm nút Duyệt; bác sĩ phải tự duyệt từng khâu, và nếu bất kỳ ai quay lại sửa đường ống thần kinh hay dịch khớp IOS ở bước trước, toàn bộ các bước phía sau tự động chuyển sang trạng thái **Lỗi thời (`superseded`)**, buộc phải rà soát lại trước khi xuất máng hay mở **Chế độ Tư vấn Bệnh nhân** chỉ đọc."*
 
 ---
 
 ### Kết thúc (`09:15 – 10:00`) — Chốt Thông Điệp & Lộ Trình Kiểm Chứng Thực Địa
 - **Lời thoại kết thúc (45 giây, dứt khoát, rõ ràng):**
-  > *"Tóm lại trong 10 phút, chúng ta vừa đi trọn quy trình từ CBCT + IOS cục bộ, đặt trụ đơn & đa trụ All-on-X 8 trụ, bảng QC 7 phân hệ, thiết kế máng phẫu thuật, cữ khoan 3D đến cổng kiểm định CS-2 và báo cáo tiếng Việt không rò rỉ PHI. Về bước tiếp theo, chúng tôi giữ nguyên kỷ luật kỹ thuật: hoàn tất nghiệm thu gói phân đoạn GPU RTX 3060/4070 đóng gói độc lập trên Windows (**DoD #2 & #10**), nạp catalog hãng từ PDF gốc qua quy trình kiểm chứng kép (**DoD #8**), tiến hành đo benchmark đối đầu trực tiếp trên cùng bộ ca với Blue Sky Plan (**DoD #11**) và in resin 3D kiểm chứng độ khít vật lý trên mẫu hàm thực (**DoD #12**) trước khi bước vào giai đoạn thẩm định lâm sàng tiếp theo. Xin cảm ơn và rất mong nhận được các câu hỏi thẳng thắn nhất từ các bác sĩ và quý vị!"*
+  > *"Tóm lại trong 10 phút, chúng ta vừa đi trọn quy trình từ CBCT + IOS cục bộ, đặt trụ đơn & đa trụ All-on-X 8 trụ, nhật ký kiểm định bất biến `ivn.review`, thiết kế máng phẫu thuật, cữ khoan 3D đến cổng kiểm định CS-2 và báo cáo tiếng Việt không rò rỉ PHI. Về bước tiếp theo, chúng tôi giữ nguyên kỷ luật kỹ thuật: hoàn tất nghiệm thu thực địa trên Windows RTX 3060/4070 cho bộ cài độc lập **Path A** + AI phân đoạn offline (**DoD #2 & #10**), nạp catalog hãng từ PDF gốc qua quy trình kiểm chứng kép (**DoD #8**), tiến hành đo benchmark đối đầu trực tiếp trên cùng bộ ca với Blue Sky Plan (**DoD #11**) và in resin 3D kiểm chứng độ khít vật lý trên mẫu hàm thực (**DoD #12**) trước khi bước vào giai đoạn thẩm định lâm sàng tiếp theo. Xin cảm ơn và rất mong nhận được các câu hỏi thẳng thắn nhất từ các bác sĩ và quý vị!"*
 
 ---
 
@@ -140,7 +140,7 @@
 
 ### Câu hỏi 2 (Bác sĩ đang dùng phần mềm ngoại): *"Phòng khám tôi đang dùng Blue Sky Plan rất quen rồi, DIBIX Implant tốt hơn Blue Sky Plan ở chỗ nào?"*
 - **Câu trả lời chuẩn & trung thực:**
-  > *"Chúng tôi tuyệt đối không tuyên bố vượt trội hay thay thế lâm sàng Blue Sky Plan khi chưa có số liệu đo kiểm thực địa độc lập. Blue Sky Plan là một phần mềm thương mại rất mạnh và lâu đời. Hướng đi riêng của DIBIX Studio tập trung vào 3 bài toán thực tế tại phòng khám Việt Nam: (1) Giao diện tiếng Việt hai tầng (4 bước tinh gọn tại ghế nha và 9 bước kiểm định chặt) tích hợp **Bảng QC 7 phân hệ** và so sánh phương án Pareto không trọng số ẩn; (2) Quản trị rủi ro chặt chẽ — tách bạch `[AI tạo]` với `[Bác sĩ đã sửa]`, tự động đánh dấu lỗi thời khi sửa bước trước và lưu biên bản hiệu chỉnh chuyên gia (EKB); (3) Chạy 100% offline tại máy trạm phòng khám kèm bộ khử PHI tự động. Hiện chúng tôi đã xây dựng xong bộ công cụ đo đối đầu khách quan (**DoD #11**) và quy trình in 3D đo độ khít thực tế trên mẫu hàm (**DoD #12**), và sẽ công bố minh bạch cả những bước nhanh hơn lẫn những bước còn chậm hơn sau đợt kiểm chứng thực tế."*
+  > *"Chúng tôi tuyệt đối không tuyên bố vượt trội hay thay thế lâm sàng Blue Sky Plan khi chưa có số liệu đo kiểm thực địa độc lập. Blue Sky Plan là một phần mềm thương mại rất mạnh và lâu đời. Hướng đi riêng của DIBIX Studio tập trung vào 3 bài toán thực tế tại phòng khám Việt Nam: (1) Giao diện tiếng Việt hai tầng (4 bước tinh gọn tại ghế nha và 9 bước kiểm định chặt) hướng tới mô hình **QC 7 phân hệ** (mô-đun độc lập chờ gắn lên giao diện chính) và so sánh phương án Pareto không trọng số ẩn; (2) Quản trị rủi ro chặt chẽ — tách bạch `[AI tạo]` với `[Bác sĩ đã sửa]`, tự động đánh dấu lỗi thời khi sửa bước trước và lưu biên bản hiệu chỉnh chuyên gia (EKB); (3) Chạy 100% offline tại máy trạm phòng khám kèm bộ khử PHI tự động. Hiện chúng tôi đã xây dựng xong bộ công cụ đo đối đầu khách quan (**DoD #11**) và quy trình in 3D đo độ khít thực tế trên mẫu hàm (**DoD #12**), và sẽ công bố minh bạch cả những bước nhanh hơn lẫn những bước còn chậm hơn sau đợt kiểm chứng thực tế."*
 
 ### Câu hỏi 3 (Bác sĩ lo ngại an toàn giải phẫu): *"AI tự vẽ ống thần kinh hàm dưới có đáng tin không? Nếu AI bắt sót đoạn lỗ cằm làm tê môi bệnh nhân thì ai chịu trách nhiệm?"*
 - **Câu trả lời chuẩn & trung thực:**
@@ -148,11 +148,11 @@
 
 ### Câu hỏi 4 (Chủ phòng khám): *"Phòng khám tôi cấy trụ Osstem, Dentium và Straumann. Phần mềm có sẵn thư viện trụ và bộ kit khoan của các hãng này chưa?"*
 - **Câu trả lời chuẩn & trung thực:**
-  > *"Trong kho mã nguồn mặc định, chúng tôi **không nhúng thông số thương mại chép tay chưa kiểm chứng** để tránh rủi ro sai lệch kích thước ống sleeve hoặc chiều dài mũi khoan giữa các đời bộ kit. Khi triển khai tại phòng khám (**DoD #8**), kỹ thuật viên và bác sĩ dùng công cụ chuẩn `import_vendor_catalog.py` để nạp trực tiếp từ **tài liệu PDF hướng dẫn phẫu thuật chính hãng** mà phòng khám đang sử dụng: công cụ gắn mã băm `SHA-256` của tệp PDF gốc, kiểm tra toán học chính xác độ cao cổ chặn C-collar cho từng mũi khoan, yêu cầu **nhập kép độc lập chiều dài chóp mũi khoan (`T24`)** theo từng bộ kit và chỉ mở khóa xuất máng (`READY_FOR_L6`) sau khi bác sĩ đối chiếu trang-đối-trang và ký xác nhận `human_verified: true`."*
+  > *"Trong kho mã nguồn mặc định, chúng tôi **không nhúng thông số thương mại chép tay chưa kiểm chứng** (mọi tệp trong `config/catalogs/templates/` đều trống thông số hãng thật) để tránh rủi ro sai lệch kích thước ống sleeve hoặc chiều dài mũi khoan giữa các đời bộ kit. Khi triển khai tại phòng khám (**DoD #8**), kỹ thuật viên và bác sĩ dùng công cụ chuẩn `scripts/import_vendor_catalog.py` để nạp trực tiếp từ **tài liệu PDF hướng dẫn phẫu thuật chính hãng** mà phòng khám đang sử dụng: công cụ gắn mã băm `SHA-256` của tệp PDF gốc, kiểm tra toán học chính xác độ cao cổ chặn C-collar cho từng mũi khoan, yêu cầu **nhập kép độc lập chiều dài chóp mũi khoan (`T24` trong `real_case_unlock.local.json`)** theo từng bộ kit và chỉ mở khóa xuất máng (`READY_FOR_L6`) sau khi bác sĩ đối chiếu trang-đối-trang và ký xác nhận `human_verified: true`."*
 
 ### Câu hỏi 5 (Quản trị / Bảo mật): *"Dữ liệu CBCT của bệnh nhân có phải tải lên máy chủ đám mây để chạy AI không? Tên tuổi, số điện thoại bệnh nhân được bảo vệ thế nào?"*
 - **Câu trả lời chuẩn & trung thực:**
-  > *"100% không lên đám mây. Mô hình phân đoạn AI chạy hoàn toàn offline ngay trên card đồ họa NVIDIA RTX 3060/4070 của máy trạm phòng khám với các khóa chặn kết nối mạng (`HF_HUB_OFFLINE=1`). Ngay cả trên máy tính Windows dùng tên tài khoản tiếng Việt có dấu, trình khởi chạy cũng tự tạo vùng dữ liệu riêng được khóa quyền truy cập NTFS ACL theo mã bảo mật SID của từng người dùng. Toàn bộ giao diện, tệp phiên `.ivnsess.json`, báo cáo PDF và cả công cụ thu thập log hỗ trợ kỹ thuật (`collect_logs.py`) đều tự động loại bỏ tệp DICOM/STL, quét chặn byte `DICM` và tẩy sạch các trường định danh bệnh nhân."*
+  > *"100% không lên đám mây. Mô hình phân đoạn AI chạy hoàn toàn offline ngay trên card đồ họa NVIDIA RTX 3060/4070 của máy trạm phòng khám với các khóa chặn kết nối mạng (`HF_HUB_OFFLINE=1`). Ngay cả trên máy tính Windows dùng tên tài khoản tiếng Việt có dấu, trình khởi chạy cũng tự tạo vùng dữ liệu riêng được khóa quyền truy cập NTFS ACL theo mã bảo mật SID của từng người dùng (`C:\DIBIXData\u_<12hex>` — tuyệt đối không dùng chung `C:\DIBIXStudio`). Toàn bộ giao diện, tệp phiên `.ivnsess.json`, báo cáo PDF và cả công cụ thu thập log hỗ trợ kỹ thuật (`collect_logs.py`) đều tự động loại bỏ thư mục `cases/`, `seg_tmp/`, log thô `Slicer_*.log`/`SlicerQT*.log`, tệp DICOM/STL, quét chặn byte `DICM` (offset `128..131`) và tẩy sạch các trường định danh bệnh nhân."*
 
 ### Câu hỏi 6 (Bác sĩ muốn dùng ngay): *"Tuần sau phòng khám tôi có ca cấy răng 46, tôi cài bản này rồi in máng mổ luôn cho bệnh nhân được chưa?"*
 - **Câu trả lời chuẩn & trung thực:**
@@ -164,4 +164,4 @@
 
 ### Câu hỏi 8 (Nhà đầu tư / Giám đốc CNTT): *"Việc cài đặt cho các phòng khám tại Việt Nam có phức tạp không khi máy tính phòng khám thường cài Windows tiếng Việt và không có đội ngũ IT chuyên sâu?"*
 - **Câu trả lời chuẩn & trung thực:**
-  > *"Chúng tôi đã đóng gói theo kiến trúc bộ cài độc lập **Path A (`Inno Setup` + trình khởi chạy Win32 `DIBIXStudio.exe`)** tích hợp sẵn runtime 3D Slicer 5.8.1 portable, không bắt phòng khám tự cài Python hay cấu hình Slicer thủ công. Bộ cài tự nhận diện cả trường hợp tài khoản Windows đặt tên tiếng Việt có dấu để chuyển sang chế độ cài cấp máy kèm thư mục dữ liệu khóa ACL an toàn, đi kèm kịch bản PowerShell cài gói AI CUDA từ thư mục offline (`-WheelDir`) và lệnh kiểm định 1-chạm `verify_win_rtx_ai_seg.py` xuất biên bản nghiệm thu phần cứng rõ ràng."*
+  > *"Chúng tôi đã đóng gói theo kiến trúc bộ cài độc lập **Path A (`Inno Setup` + trình khởi chạy Win32 `DIBIXStudio.exe`)** tích hợp sẵn runtime **3D Slicer `5.8.1`** portable, không bắt phòng khám tự cài Python hay cấu hình Slicer thủ công. Tài khoản ASCII cài vào `%LOCALAPPDATA%\Programs\DIBIXStudio` (dữ liệu tại `%LOCALAPPDATA%\DIBIXStudio`); nếu tài khoản Windows có dấu tiếng Việt, bộ cài tự chuyển sang cài cấp máy tại `%ProgramFiles%\DIBIXStudio` kèm vùng dữ liệu khóa ACL riêng `C:\DIBIXData\u_<12hex>` (không bao giờ dùng thư mục chung `C:\DIBIXStudio`). Đi kèm là kịch bản `scripts/setup_windows_nnunet_gpu.ps1` cài gói AI CUDA offline (`-WheelDir`) và lệnh kiểm định 1-chạm `scripts/verify_win_rtx_ai_seg.py` xuất biên bản nghiệm thu phần cứng rõ ràng."*
