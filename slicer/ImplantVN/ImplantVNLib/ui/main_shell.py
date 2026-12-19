@@ -1961,15 +1961,43 @@ class ImplantVNShellView:
             side = 1.0 if float(plat_ras[0]) >= 0.0 else -1.0
             bundle = getattr(getattr(self, "session", None), "demo_bundle", None)
             pathway = getattr(bundle, "pathway", None)
+
+            # Ghost/hide opposing-arch 3D segmentation so foreground antagonist teeth never
+            # occlude the active jaw implant/collar/guide ROI (2D MPR slices remain untouched).
+            if pathway in ("mandible", "maxilla"):
+                scene = getattr(getattr(self, "session", None), "demo_scene", None)
+                seg_node = getattr(scene, "segmentation_node", None) if scene is not None else None
+                get_disp = getattr(seg_node, "GetDisplayNode", None) if seg_node is not None else None
+                disp = get_disp() if callable(get_disp) else None
+                if disp is not None:
+                    get_seg = getattr(seg_node, "GetSegmentation", None)
+                    seg = get_seg() if callable(get_seg) else None
+                    hide_ids = ("ivn_upper_teeth", "ivn_maxilla") if pathway == "mandible" else ("ivn_lower_teeth", "ivn_mandible")
+                    show_ids = ("ivn_lower_teeth", "ivn_mandible", "ivn_canal") if pathway == "mandible" else ("ivn_upper_teeth", "ivn_maxilla")
+                    set_vis3d = getattr(disp, "SetSegmentVisibility3D", None)
+                    set_op3d = getattr(disp, "SetSegmentOpacity3D", None)
+                    for sid in hide_ids:
+                        if seg is not None and callable(getattr(seg, "GetSegment", None)) and seg.GetSegment(sid) is None:
+                            continue
+                        if callable(set_vis3d):
+                            set_vis3d(sid, False)
+                        elif callable(set_op3d):
+                            set_op3d(sid, 0.0)
+                    for sid in show_ids:
+                        if seg is not None and callable(getattr(seg, "GetSegment", None)) and seg.GetSegment(sid) is None:
+                            continue
+                        if callable(set_vis3d):
+                            set_vis3d(sid, True)
+
             elev_sign = -1.0 if pathway == "maxilla" else 1.0
-            az_rad = math.radians(38.0)
-            el_rad = math.radians(35.0)
+            az_rad = math.radians(65.0)
+            el_rad = math.radians(30.0)
             horiz = math.cos(el_rad)
             offset_dir = np.array(
                 [horiz * side * math.sin(az_rad), horiz * math.cos(az_rad), elev_sign * math.sin(el_rad)],
                 dtype=np.float64,
             )
-            cam_pos = plat_ras + 65.0 * offset_dir
+            cam_pos = plat_ras + 105.0 * offset_dir
             cam.SetFocalPoint(float(plat_ras[0]), float(plat_ras[1]), float(plat_ras[2]))
             cam.SetPosition(float(cam_pos[0]), float(cam_pos[1]), float(cam_pos[2]))
             cam.SetViewUp(0.0, 0.0, 1.0)

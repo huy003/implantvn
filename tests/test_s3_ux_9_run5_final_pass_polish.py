@@ -1462,30 +1462,38 @@ def test_r4_p2_1_camera_focus_and_sinus_high_contrast_labels(monkeypatch: pytest
     monkeypatch.setitem(sys.modules, "slicer", fake_slicer)
 
     shell = object.__new__(ms.ImplantVNShellView)
+    vis3d_calls: List[Tuple[str, bool]] = []
+    seg_disp = NS(SetSegmentVisibility3D=lambda sid, v: vis3d_calls.append((sid, bool(v))))
+    seg_node = NS(GetDisplayNode=lambda: seg_disp, GetSegmentation=lambda: None)
     # Right mandibular pose: LPS (+20, +10, -5) -> RAS (-20, -10, -5)
-    shell.session = NS(demo_bundle=NS(pathway="mandible"))
+    shell.session = NS(demo_bundle=NS(pathway="mandible"), demo_scene=NS(segmentation_node=seg_node))
     ok = shell._focus_3d_camera_on_pose(NS(platform_lps=(20.0, 10.0, -5.0)))
     assert ok is True
     call_map = dict(cam_calls)
     focal = np.asarray(call_map["focal"])
     pos = np.asarray(call_map["pos"])
     np.testing.assert_allclose(focal, lps_to_ras_points([[20.0, 10.0, -5.0]])[0])
-    assert abs(float(np.linalg.norm(pos - focal)) - 65.0) < 1e-6
+    assert abs(float(np.linalg.norm(pos - focal)) - 105.0) < 1e-6
     assert pos[0] < focal[0]  # implant side (negative RAS X)
     assert pos[2] > focal[2]  # mandible viewed from superior-occlusal (+Z)
     assert call_map["up"] == (0.0, 0.0, 1.0)
     assert call_map["clip"] is True and call_map["render"] is True
+    assert ("ivn_upper_teeth", False) in vis3d_calls and ("ivn_maxilla", False) in vis3d_calls
+    assert ("ivn_lower_teeth", True) in vis3d_calls and ("ivn_mandible", True) in vis3d_calls
 
     # Left maxillary pose: LPS (-22, +12, +8) -> RAS (+22, -12, +8)
     cam_calls.clear()
-    shell.session = NS(demo_bundle=NS(pathway="maxilla"))
+    vis3d_calls.clear()
+    shell.session = NS(demo_bundle=NS(pathway="maxilla"), demo_scene=NS(segmentation_node=seg_node))
     assert shell._focus_3d_camera_on_pose(NS(platform_lps=(-22.0, 12.0, 8.0))) is True
     call_map = dict(cam_calls)
     focal_u = np.asarray(call_map["focal"])
     pos_u = np.asarray(call_map["pos"])
-    assert abs(float(np.linalg.norm(pos_u - focal_u)) - 65.0) < 1e-6
+    assert abs(float(np.linalg.norm(pos_u - focal_u)) - 105.0) < 1e-6
     assert pos_u[0] > focal_u[0]  # positive RAS X side
     assert pos_u[2] < focal_u[2]  # maxilla viewed from inferior-occlusal (-Z)
+    assert ("ivn_lower_teeth", False) in vis3d_calls and ("ivn_mandible", False) in vis3d_calls
+    assert ("ivn_upper_teeth", True) in vis3d_calls and ("ivn_maxilla", True) in vis3d_calls
     assert shell._focus_3d_camera_on_pose(None) is False
 
     # High-contrast sinus fiducial text styling
