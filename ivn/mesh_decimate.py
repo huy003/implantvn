@@ -180,8 +180,16 @@ def decimate_quadric(
     # vertex, face and cyclic corner permutations. Remap protected IDs too.
     order = np.lexsort(v.T[::-1])
     v_world = v[order]
-    f = np.argsort(order)[f]
-    f = np.take_along_axis(f, (np.argmin(f, axis=1)[:, None] + np.arange(3)) % 3, axis=1)
+    inv_order = np.empty(len(order), dtype=np.int64)
+    inv_order[order] = np.arange(len(order), dtype=np.int64)
+    f = inv_order[f]
+    a_min = np.argmin(f, axis=1)
+    f0_c, f1_c, f2_c = f[:, 0], f[:, 1], f[:, 2]
+    f = np.column_stack((
+        np.where(a_min == 0, f0_c, np.where(a_min == 1, f1_c, f2_c)),
+        np.where(a_min == 0, f1_c, np.where(a_min == 1, f2_c, f0_c)),
+        np.where(a_min == 0, f2_c, np.where(a_min == 1, f0_c, f1_c)),
+    ))
     f = f[np.lexsort(f.T[::-1])]
     # Recenter vertices before topology volume & plane-quadric construction to eliminate O(T^2)
     # quadric d^2 cancellation drift at large world translations (e.g., T=1e6).
@@ -203,9 +211,12 @@ def decimate_quadric(
     # Exact world coordinates for vertices never moved off an original/endpoint position. The recentered
     # working copy ``v`` rounds ``v_world - c_shift + c_shift`` by up to 1 ULP, which would break the
     # bit-for-bit preservation of protected/unmoved vertices; those keep their original bits instead.
-    v_world_cur = v_world.copy()
-    exact_world = np.ones(nv, dtype=bool)
-    e = np.concatenate([f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]]])
+    exact_world = bytearray([1]) * nv
+    wx = v_world[:, 0].tolist()
+    wy = v_world[:, 1].tolist()
+    wz = v_world[:, 2].tolist()
+    e_u = np.concatenate((f[:, 0], f[:, 1], f[:, 2]))
+    e_w = np.concatenate((f[:, 1], f[:, 2], f[:, 0]))
     prot = np.zeros(nv, dtype=bool)
     if protected_vertices is not None:
         if isinstance(protected_vertices, (bool, np.bool_, str, bytes)):
@@ -236,22 +247,47 @@ def decimate_quadric(
             prot[pv.astype(np.int64)] = True
 
     prot = prot[order]
-    K, _, _ = _plane_quadrics(v, f)
-    Q = np.zeros((nv, 4, 4))
-    for k in range(3):
-        np.add.at(Q, f[:, k], K)
-    del K
+    prot_l = prot.tolist()
+    # Build symmetric 4x4 plane quadrics directly as 10 flat float arrays via C bincount.
+    va_f, vb_f, vc_f = v[f[:, 0]], v[f[:, 1]], v[f[:, 2]]
+    fn_raw = np.cross(vb_f - va_f, vc_f - va_f)
+    fn_ln = np.linalg.norm(fn_raw, axis=1)
+    if np.any(fn_ln <= 0.0):
+        raise MeshDecimateError("mesh có mặt diện tích 0: làm sạch trước")
+    fn_raw /= fn_ln[:, None]
+    nx_f, ny_f, nz_f = fn_raw[:, 0], fn_raw[:, 1], fn_raw[:, 2]
+    d_f = -(nx_f * va_f[:, 0] + ny_f * va_f[:, 1] + nz_f * va_f[:, 2])
+    del va_f, vb_f, vc_f, fn_raw, fn_ln
+    k_entries = (
+        nx_f * nx_f, nx_f * ny_f, nx_f * nz_f, nx_f * d_f,
+        ny_f * ny_f, ny_f * nz_f, ny_f * d_f,
+        nz_f * nz_f, nz_f * d_f, d_f * d_f,
+    )
+    f0_i, f1_i, f2_i = f[:, 0], f[:, 1], f[:, 2]
+    q_arrs = tuple(
+        np.bincount(f0_i, weights=w_k, minlength=nv)
+        + np.bincount(f1_i, weights=w_k, minlength=nv)
+        + np.bincount(f2_i, weights=w_k, minlength=nv)
+        for w_k in k_entries
+    )
+    del nx_f, ny_f, nz_f, d_f, k_entries
+    q00_l, q01_l, q02_l, q03_l, q11_l, q12_l, q13_l, q22_l, q23_l, q33_l = (
+        arr.tolist() for arr in q_arrs
+    )
 
-    tri = [tuple(int(x) for x in row) for row in f]
-    alive = [True] * nf0
-    vf = [set() for _ in range(nv)]
-    for i, t in enumerate(tri):
-        for x in t:
-            vf[x].add(i)
-    valive = np.ones(nv, dtype=bool)
-    ver = np.zeros(nv, dtype=np.int64)
+    tri = list(zip(f0_i.tolist(), f1_i.tolist(), f2_i.tolist()))
+    alive = bytearray([1]) * nf0
+    vf: list[list[int]] = [[] for _ in range(nv)]
+    for i, (t0, t1, t2) in enumerate(tri):
+        vf[t0].append(i)
+        vf[t1].append(i)
+        vf[t2].append(i)
+    valive = bytearray([1]) * nv
+    ver = [0] * nv
 
-    vl = [(float(r[0]), float(r[1]), float(r[2])) for r in v]
+    vx = v[:, 0].tolist()
+    vy = v[:, 1].tolist()
+    vz = v[:, 2].tolist()
     # All candidates stay inside the original bounding box. One float32
     # ulp per coordinate (in world coordinates v_world) bounds the rounding errors of both edge endpoints.
     edge_error = 0.0
@@ -262,108 +298,180 @@ def decimate_quadric(
         if not math.isfinite(edge_error):
             raise MeshDecimateError("Không thể biểu diễn lưới ở độ chính xác STL")
 
-    def nbrs(x):
-        return {y for fi in vf[x] for y in tri[fi] if y != x}
+    # Vectorized unique undirected edges via 1D packed int64 keys when safe against overflow.
+    e_lo = np.minimum(e_u, e_w)
+    e_hi = np.maximum(e_u, e_w)
+    if nv < 1_000_000_000 and nv * nv < (1 << 62):
+        nv64 = np.int64(nv)
+        ukeys = np.unique(e_lo * nv64 + e_hi)
+        ue0 = ukeys // nv64
+        ue1 = ukeys - ue0 * nv64
+        del ukeys
+    else:
+        ue = np.unique(np.column_stack((e_lo, e_hi)), axis=0)
+        ue0, ue1 = ue[:, 0], ue[:, 1]
+    del e_u, e_w, e_lo, e_hi
 
-    def edge_entry(a, b):
-        Qs = Q[a] + Q[b]
-        if prot[a] and prot[b]:
-            return None
-        if prot[a]:
-            cands = (v[a],)
-        elif prot[b]:
-            cands = (v[b],)
-        else:
-            cands = (v[a], v[b], 0.5 * (v[a] + v[b]))
-        best, bp = None, None
-        for p in cands:
-            c = _err(Qs, p)
-            if best is None or c < best:
-                best, bp = c, p
-        return (max(best, 0.0), a, b, int(ver[a]), int(ver[b]), bp.copy())
+    # Initial heap (vectorized symmetric quadratic form, zero (E,3,4) matrix or per-edge ndarray allocs).
+    # Edges already exceeding tol^2 cannot be popped before stopping with "error_bound".
+    tol2 = tol * tol
+    s00, s01, s02, s03, s11, s12, s13, s22, s23, s33 = (
+        arr[ue0] + arr[ue1] for arr in q_arrs
+    )
+    del q_arrs
+    pax, pay, paz = v[ue0, 0], v[ue0, 1], v[ue0, 2]
+    pbx, pby, pbz = v[ue1, 0], v[ue1, 1], v[ue1, 2]
+    pmx, pmy, pmz = 0.5 * (pax + pbx), 0.5 * (pay + pby), 0.5 * (paz + pbz)
 
-    # khởi tạo hàng đợi (vector hóa cho 3 ứng viên)
-    ue = np.unique(np.sort(e, axis=1), axis=0)
-    Qs = Q[ue[:, 0]] + Q[ue[:, 1]]
-    pa, pb = v[ue[:, 0]], v[ue[:, 1]]
-    cand = np.stack([pa, pb, 0.5 * (pa + pb)], axis=1)                       # (E,3,3)
-    h = np.concatenate([cand, np.ones(cand.shape[:2] + (1,))], axis=2)       # (E,3,4)
-    cost = np.einsum("eci,eij,ecj->ec", h, Qs, h)
-    pa_p, pb_p = prot[ue[:, 0]], prot[ue[:, 1]]
-    cost[pa_p & ~pb_p, 1:] = np.inf
-    cost[pb_p & ~pa_p, 0] = np.inf
-    cost[pb_p & ~pa_p, 2] = np.inf
-    cost[pa_p & pb_p, :] = np.inf
-    ci = np.argmin(cost, axis=1)
-    cmin = np.maximum(cost[np.arange(ue.shape[0]), ci], 0.0)
-    heap = []
-    for k in np.flatnonzero(np.isfinite(cmin)):
-        heap.append((float(cmin[k]), int(ue[k, 0]), int(ue[k, 1]), 0, 0, cand[k, ci[k]].copy()))
+    def _qcost_vec(px_, py_, pz_):
+        return (
+            px_ * (s00 * px_ + 2.0 * (s01 * py_ + s02 * pz_ + s03))
+            + py_ * (s11 * py_ + 2.0 * (s12 * pz_ + s13))
+            + pz_ * (s22 * pz_ + 2.0 * s23)
+            + s33
+        )
+
+    c0 = _qcost_vec(pax, pay, paz)
+    c1 = _qcost_vec(pbx, pby, pbz)
+    c2 = _qcost_vec(pmx, pmy, pmz)
+    del s00, s01, s02, s03, s11, s12, s13, s22, s23, s33
+    pa_p, pb_p = prot[ue0], prot[ue1]
+    c0[pb_p] = np.inf
+    c1[pa_p] = np.inf
+    c2[pa_p | pb_p] = np.inf
+    best1 = c1 < c0
+    cmin = np.where(best1, c1, c0)
+    ci = np.where(best1, 1, 0)
+    best2 = c2 < cmin
+    cmin = np.where(best2, c2, cmin)
+    ci = np.where(best2, 2, ci)
+    del c0, c1, c2, best1, best2, pa_p, pb_p
+    is_fin = np.isfinite(cmin)
+    had_over_bound = bool(np.any(is_fin & (cmin > tol2)))
+    fin = np.flatnonzero(is_fin & (cmin <= tol2))
+    cmin_f = np.maximum(cmin[fin], 0.0).tolist()
+    u0_f = ue0[fin].tolist()
+    u1_f = ue1[fin].tolist()
+    px_f = np.where(ci[fin] == 0, pax[fin], np.where(ci[fin] == 1, pbx[fin], pmx[fin])).tolist()
+    py_f = np.where(ci[fin] == 0, pay[fin], np.where(ci[fin] == 1, pby[fin], pmy[fin])).tolist()
+    pz_f = np.where(ci[fin] == 0, paz[fin], np.where(ci[fin] == 1, pbz[fin], pmz[fin])).tolist()
+    del pax, pay, paz, pbx, pby, pbz, pmx, pmy, pmz, cmin, ci, is_fin, fin, ue0, ue1
+    heap = [
+        (cmin_f[k], u0_f[k], u1_f[k], 0, 0, (px_f[k], py_f[k], pz_f[k]))
+        for k in range(len(cmin_f))
+    ]
+    del cmin_f, u0_f, u1_f, px_f, py_f, pz_f
     heapq.heapify(heap)
 
     n_faces = nf0
     target = max(4, int(math.ceil(kf * nf0)))
-    tol2 = tol * tol
     max_cost = 0.0
     n_col = 0
     stopped = "no_valid_collapse"
+    _sqrt = math.sqrt
+    _hypot = math.hypot
+    _heappop = heapq.heappop
+    _heappush = heapq.heappush
     while heap:
         if n_faces <= target:
             stopped = "target"
             break
-        cst, a, b, va, vb, pos = heapq.heappop(heap)
+        cst, a, b, va, vb, pos = _heappop(heap)
         if not (valive[a] and valive[b]) or ver[a] != va or ver[b] != vb:
             continue
         if cst > tol2:
             stopped = "error_bound"
             break
         fa, fb = vf[a], vf[b]
-        both = fa & fb
+        both = [fi for fi in fa if fi in fb]
         if len(both) != 2:
             continue
-        opp = set()
+        b0, b1 = both[0], both[1]
+        opp: set[int] = set()
         for fi in both:
-            opp.update(y for y in tri[fi] if y != a and y != b)
-        na, nb = nbrs(a), nbrs(b)
+            t0, t1, t2 = tri[fi]
+            if t0 != a and t0 != b:
+                opp.add(t0)
+            if t1 != a and t1 != b:
+                opp.add(t1)
+            if t2 != a and t2 != b:
+                opp.add(t2)
+        na = {y for fi in fa for y in tri[fi] if y != a}
+        nb = {y for fi in fb for y in tri[fi] if y != b}
         # In a tetrahedron the opposite edge is also shared by both
         # links. Collapsing would leave two coincident triangles.
         if (na & nb) != opp:
             continue
-        if all(any(opp.issubset(tri[fi]) for fi in fan - both) for fan in (fa, fb)):
-            continue
+        if len(opp) == 2:
+            o0, o1 = opp
+            if (
+                any((o0 in tri[fi] and o1 in tri[fi]) for fi in fa if fi != b0 and fi != b1)
+                and any((o0 in tri[fi] and o1 in tri[fi]) for fi in fb if fi != b0 and fi != b1)
+            ):
+                continue
+        else:
+            if all(any(opp.issubset(tri[fi]) for fi in fan if fi != b0 and fi != b1) for fan in (fa, fb)):
+                continue
         ok = True
-        pa, pb_, pp = vl[a], vl[b], (float(pos[0]), float(pos[1]), float(pos[2]))
+        ppx, ppy, ppz = pos
         for x in (a, b):
+            vxx, vxy, vxz = vx[x], vy[x], vz[x]
+            moved = (ppx != vxx or ppy != vxy or ppz != vxz)
             for fi in vf[x]:
-                if fi in both:
+                if fi == b0 or fi == b1:
                     continue
-                t = tri[fi]
-                p_old = [vl[i] for i in t]
-                p_new = [pp if i == x else vl[i] for i in t]
-                n_old = _cross3(_sub3(p_old[1], p_old[0]), _sub3(p_old[2], p_old[0]))
-                u, w = _sub3(p_new[1], p_new[0]), _sub3(p_new[2], p_new[0])
-                n_new = _cross3(u, w)
-                lo = math.sqrt(n_old[0] * n_old[0] + n_old[1] * n_old[1] + n_old[2] * n_old[2])
-                ln_ = math.sqrt(n_new[0] * n_new[0] + n_new[1] * n_new[1] + n_new[2] * n_new[2])
-                dot = n_old[0] * n_new[0] + n_old[1] * n_new[1] + n_old[2] * n_new[2]
+                t0, t1, t2 = tri[fi]
+                x0, y0, z0 = vx[t0], vy[t0], vz[t0]
+                x1, y1, z1 = vx[t1], vy[t1], vz[t1]
+                x2, y2, z2 = vx[t2], vy[t2], vz[t2]
+                ox1, oy1, oz1 = x1 - x0, y1 - y0, z1 - z0
+                ox2, oy2, oz2 = x2 - x0, y2 - y0, z2 - z0
+                nox = oy1 * oz2 - oz1 * oy2
+                noy = oz1 * ox2 - ox1 * oz2
+                noz = ox1 * oy2 - oy1 * ox2
+                if t0 == x:
+                    nx0, ny0, nz0 = ppx, ppy, ppz
+                    nx1, ny1, nz1 = x1, y1, z1
+                    nx2, ny2, nz2 = x2, y2, z2
+                    rx, ry, rz = x1 - ppx, y1 - ppy, z1 - ppz
+                    sx_, sy_, sz_ = x2 - ppx, y2 - ppy, z2 - ppz
+                elif t1 == x:
+                    nx0, ny0, nz0 = x0, y0, z0
+                    nx1, ny1, nz1 = ppx, ppy, ppz
+                    nx2, ny2, nz2 = x2, y2, z2
+                    rx, ry, rz = x0 - ppx, y0 - ppy, z0 - ppz
+                    sx_, sy_, sz_ = x2 - ppx, y2 - ppy, z2 - ppz
+                else:
+                    nx0, ny0, nz0 = x0, y0, z0
+                    nx1, ny1, nz1 = x1, y1, z1
+                    nx2, ny2, nz2 = ppx, ppy, ppz
+                    rx, ry, rz = x0 - ppx, y0 - ppy, z0 - ppz
+                    sx_, sy_, sz_ = x1 - ppx, y1 - ppy, z1 - ppz
+                ux, uy, uz = nx1 - nx0, ny1 - ny0, nz1 - nz0
+                wx_, wy_, wz_ = nx2 - nx0, ny2 - ny0, nz2 - nz0
+                nnx = uy * wz_ - uz * wy_
+                nny = uz * wx_ - ux * wz_
+                nnz = ux * wy_ - uy * wx_
+                lo = _sqrt(nox * nox + noy * noy + noz * noz)
+                ln_ = _sqrt(nnx * nnx + nny * nny + nnz * nnz)
+                dot = nox * nnx + noy * nny + noz * nnz
                 if ln_ <= _MIN_AREA_FRACTION * lo or dot <= _MIN_NORMAL_COS * lo * ln_:
                     ok = False
                     break
                 if pre_boolean_min_cosine is not None:
                     # Measure the two rays *from the collapse point*, which
                     # need not be corner 0 of this surviving triangle.
-                    r, s = (_sub3(vl[i], pp) for i in t if i != x)
-                    denom = math.hypot(*r) * math.hypot(*s)
+                    denom = _hypot(rx, ry, rz) * _hypot(sx_, sy_, sz_)
                     if not denom or not _pre_boolean_angles(
-                        dot / (lo * ln_), sum(a1 * b1 for a1, b1 in zip(r, s)) / denom,
+                        dot / (lo * ln_), (rx * sx_ + ry * sy_ + rz * sz_) / denom,
                         pre_boolean_min_cosine,
                     ):
                         ok = False
                         break
-                if preserve_stl and pp != vl[x]:
+                if preserve_stl and moved:
                     # Bound |(u+du) x (w+dw) - u x w| on the current
                     # one-ring, including previously collapsed neighbours.
-                    error = edge_error * (math.hypot(*u) + math.hypot(*w) + edge_error)
+                    error = edge_error * (_hypot(ux, uy, uz) + _hypot(wx_, wy_, wz_) + edge_error)
                     if dot <= lo * error:
                         ok = False
                         break
@@ -372,54 +480,114 @@ def decimate_quadric(
         if not ok:
             continue
         # co b -> a
-        if np.array_equal(pos, v[a]) and exact_world[a]:
+        if ppx == vx[a] and ppy == vy[a] and ppz == vz[a] and exact_world[a]:
             pass  # a keeps its exact world bits
-        elif np.array_equal(pos, v[b]) and exact_world[b]:
-            v_world_cur[a] = v_world_cur[b]
-            exact_world[a] = True
+        elif ppx == vx[b] and ppy == vy[b] and ppz == vz[b] and exact_world[b]:
+            wx[a], wy[a], wz[a] = wx[b], wy[b], wz[b]
+            exact_world[a] = 1
         else:
-            exact_world[a] = False
-        v[a] = pos
-        vl[a] = pp
-        Q[a] = Q[a] + Q[b]
-        for fi in list(fb):
-            if fi in both:
+            exact_world[a] = 0
+        vx[a], vy[a], vz[a] = ppx, ppy, ppz
+        q00_l[a] += q00_l[b]
+        q01_l[a] += q01_l[b]
+        q02_l[a] += q02_l[b]
+        q03_l[a] += q03_l[b]
+        q11_l[a] += q11_l[b]
+        q12_l[a] += q12_l[b]
+        q13_l[a] += q13_l[b]
+        q22_l[a] += q22_l[b]
+        q23_l[a] += q23_l[b]
+        q33_l[a] += q33_l[b]
+        for fi in fb:
+            if fi == b0 or fi == b1:
                 for y in tri[fi]:
-                    if y != b:
-                        vf[y].discard(fi)
-                alive[fi] = False
+                    if y != b and y != a:
+                        vf[y].remove(fi)
+                alive[fi] = 0
                 n_faces -= 1
             else:
-                t = tri[fi]
-                tri[fi] = tuple(a if y == b else y for y in t)
-                vf[a].add(fi)
-        for fi in both:
-            vf[a].discard(fi)
+                t0, t1, t2 = tri[fi]
+                tri[fi] = (a if t0 == b else t0, a if t1 == b else t1, a if t2 == b else t2)
+                fa.append(fi)
+        fa.remove(b0)
+        fa.remove(b1)
         fb.clear()
-        valive[b] = False
+        valive[b] = 0
         ver[a] += 1
-        prot[a] = prot[a] or prot[b]
+        prot_l[a] = prot_l[a] or prot_l[b]
         max_cost = max(max_cost, cst)
         n_col += 1
-        for y in nbrs(a):
-            ent = edge_entry(min(a, y), max(a, y))
-            if ent is not None:
-                heapq.heappush(heap, ent)
+        va_new = ver[a]
+        qa00, qa01, qa02, qa03 = q00_l[a], q01_l[a], q02_l[a], q03_l[a]
+        qa11, qa12, qa13 = q11_l[a], q12_l[a], q13_l[a]
+        qa22, qa23, qa33 = q22_l[a], q23_l[a], q33_l[a]
+        pa_prot = prot_l[a]
+        nbrs_a = {y for fi in fa for y in tri[fi] if y != a}
+        for y in nbrs_a:
+            py_prot = prot_l[y]
+            if pa_prot and py_prot:
+                continue
+            s00_ = qa00 + q00_l[y]
+            s01_ = qa01 + q01_l[y]
+            s02_ = qa02 + q02_l[y]
+            s03_ = qa03 + q03_l[y]
+            s11_ = qa11 + q11_l[y]
+            s12_ = qa12 + q12_l[y]
+            s13_ = qa13 + q13_l[y]
+            s22_ = qa22 + q22_l[y]
+            s23_ = qa23 + q23_l[y]
+            s33_ = qa33 + q33_l[y]
+            if pa_prot:
+                cands = ((ppx, ppy, ppz),)
+            elif py_prot:
+                cands = ((vx[y], vy[y], vz[y]),)
+            else:
+                vyx, vyy, vyz = vx[y], vy[y], vz[y]
+                if a < y:
+                    cands = ((ppx, ppy, ppz), (vyx, vyy, vyz), (0.5 * (ppx + vyx), 0.5 * (ppy + vyy), 0.5 * (ppz + vyz)))
+                else:
+                    cands = ((vyx, vyy, vyz), (ppx, ppy, ppz), (0.5 * (vyx + ppx), 0.5 * (vyy + ppy), 0.5 * (vyz + ppz)))
+            best_c = None
+            best_p = None
+            for cpx, cpy, cpz in cands:
+                cv = (
+                    cpx * (s00_ * cpx + 2.0 * (s01_ * cpy + s02_ * cpz + s03_))
+                    + cpy * (s11_ * cpy + 2.0 * (s12_ * cpz + s13_))
+                    + cpz * (s22_ * cpz + 2.0 * s23_)
+                    + s33_
+                )
+                if best_c is None or cv < best_c:
+                    best_c = cv
+                    best_p = (cpx, cpy, cpz)
+            if a < y:
+                _heappush(heap, (max(best_c, 0.0), a, y, va_new, ver[y], best_p))
+            else:
+                _heappush(heap, (max(best_c, 0.0), y, a, ver[y], va_new, best_p))
     else:
-        stopped = "target" if n_faces <= target else "no_valid_collapse"
+        stopped = "target" if n_faces <= target else ("error_bound" if had_over_bound else "no_valid_collapse")
 
-    keep_f = [i for i in range(nf0) if alive[i]]
-    nf = np.asarray([tri[i] for i in keep_f], dtype=np.int64).reshape(-1, 3)
+    nf = np.asarray([tri[i] for i in range(nf0) if alive[i]], dtype=np.int64).reshape(-1, 3)
     used = np.unique(nf)
     remap = np.full(nv, -1, dtype=np.int64)
     remap[used] = np.arange(used.shape[0])
-    after = mesh_topology_report(v[used], remap[nf])
+    v_used_local = np.column_stack((
+        np.asarray(vx, dtype=np.float64)[used],
+        np.asarray(vy, dtype=np.float64)[used],
+        np.asarray(vz, dtype=np.float64)[used],
+    ))
+    after = mesh_topology_report(v_used_local, remap[nf])
     if (not after.is_closed_manifold or after.n_zero_area_faces or after.n_duplicate_vertices
             or after.euler_characteristic != before.euler_characteristic
             or after.n_components != before.n_components or not np.isfinite(after.signed_volume)
             or before.signed_volume * after.signed_volume <= 0):
         raise MeshDecimateError("Decimate output: invalid topology or volume")
-    out_vertices = np.where(exact_world[used, None], v_world_cur[used], v[used] + c_shift)
+    exact_used = np.frombuffer(exact_world, dtype=np.uint8)[used].astype(bool)
+    v_world_used = np.column_stack((
+        np.asarray(wx, dtype=np.float64)[used],
+        np.asarray(wy, dtype=np.float64)[used],
+        np.asarray(wz, dtype=np.float64)[used],
+    ))
+    out_vertices = np.where(exact_used[:, None], v_world_used, v_used_local + c_shift)
     if not bool(np.all(np.isfinite(out_vertices))):
         raise MeshDecimateError("Decimate output: non-finite restored vertices")
     return DecimateResult(
