@@ -84,6 +84,7 @@ _JSON_STR_TRANS: Dict[int, str] = str.maketrans(_JSON_ESCAPE_MAP)
 _math_isfinite = math.isfinite
 _math_hypot = math.hypot
 _math_copysign = math.copysign
+_math_sqrt = math.sqrt
 _DEDUP_DASH_MAP: Dict[int, str] = str.maketrans(
     {cp: "-" for cp in (0x2010, 0x2011, 0x2012, 0x2013, 0x2014, 0x2015, 0x2212, 0xFE58, 0xFE63, 0xFF0D)}
 )
@@ -1612,6 +1613,145 @@ def _resolve_sleeve_catalog_ref(
     return _UNSPECIFIED_SLEEVE_REF, "unspecified_fallback"
 
 
+def _min_dist2_origin_to_segs_2d(
+    ax: _np.ndarray,
+    ay: _np.ndarray,
+    bx: _np.ndarray,
+    by: _np.ndarray,
+) -> _np.ndarray:
+    """Exact vectorized squared Euclidean distance from (0, 0) to 2D segments [a, b]."""
+    ex = bx - ax
+    ey = by - ay
+    e2 = ex * ex + ey * ey
+    s2 = _np.maximum(1.0, _np.maximum(ax * ax + ay * ay, bx * bx + by * by))
+    deg = e2 <= 1e-24 * s2
+    safe_e2 = _np.where(deg, 1.0, e2)
+    with _np.errstate(divide="ignore", invalid="ignore"):
+        t = _np.where(deg, 0.0, _np.clip(-(ax * ex + ay * ey) / safe_e2, 0.0, 1.0))
+    px = ax + t * ex
+    py = ay + t * ey
+    return px * px + py * py
+
+
+def _min_dist_origin_to_clipped_tris_2d(
+    vx: _np.ndarray,
+    vy: _np.ndarray,
+    vz: _np.ndarray,
+    f_sub: _np.ndarray,
+    z_lo: float,
+    z_hi: float,
+) -> float:
+    """Exact lower bound (min Euclidean distance to z-axis) over ``T ∩ {z_lo <= z <= z_hi}``."""
+    if f_sub.shape[0] == 0:
+        return float("inf")
+
+    i0, i1, i2 = f_sub[:, 0], f_sub[:, 1], f_sub[:, 2]
+    x0, x1, x2 = vx[i0], vx[i1], vx[i2]
+    y0, y1, y2 = vy[i0], vy[i1], vy[i2]
+    z0, z1, z2 = vz[i0], vz[i1], vz[i2]
+
+    # 1. Exact vertical-axis piercing test: (0, 0, z*) in T with z* in [z_lo, z_hi].
+    det = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0)
+    scale2 = _np.maximum(
+        1.0,
+        _np.maximum(
+            _np.maximum(x0 * x0 + y0 * y0, x1 * x1 + y1 * y1),
+            x2 * x2 + y2 * y2,
+        ),
+    )
+    nz_det = _np.abs(det) > 1e-18 * scale2
+    safe_det = _np.where(nz_det, det, 1.0)
+    with _np.errstate(divide="ignore", invalid="ignore"):
+        bu = (x1 * y2 - y1 * x2) / safe_det
+        bv = (x2 * y0 - y2 * x0) / safe_det
+        bw = (x0 * y1 - y0 * x1) / safe_det
+    in_tri_xy = nz_det & (bu >= -1e-12) & (bv >= -1e-12) & (bw >= -1e-12)
+    if bool(_np.any(in_tri_xy)):
+        z_star = bu * z0 + bv * z1 + bw * z2
+        z_eps = 1e-12 * max(1.0, abs(z_lo), abs(z_hi))
+        if bool(_np.any(in_tri_xy & (z_star >= z_lo - z_eps) & (z_star <= z_hi + z_eps))):
+            return 0.0
+
+    best_d2 = float("inf")
+
+    # 2. All 3 triangle edges clipped to [z_lo, z_hi].
+    for ea, eb in ((0, 1), (1, 2), (2, 0)):
+        ia, ib = f_sub[:, ea], f_sub[:, eb]
+        xa, ya, za = vx[ia], vy[ia], vz[ia]
+        xb, yb, zb = vx[ib], vy[ib], vz[ib]
+        keep_e = (_np.maximum(za, zb) >= z_lo) & (_np.minimum(za, zb) <= z_hi)
+        if not bool(_np.any(keep_e)):
+            continue
+        xa_k, ya_k, za_k = xa[keep_e], ya[keep_e], za[keep_e]
+        xb_k, yb_k, zb_k = xb[keep_e], yb[keep_e], zb[keep_e]
+        dz_e = zb_k - za_k
+        flat_e = _np.abs(dz_e) <= 1e-18 * _np.maximum(1.0, _np.maximum(_np.abs(za_k), _np.abs(zb_k)))
+        safe_dz = _np.where(flat_e, 1.0, dz_e)
+        with _np.errstate(divide="ignore", invalid="ignore"):
+            t_lo = (z_lo - za_k) / safe_dz
+            t_hi = (z_hi - za_k) / safe_dz
+        ta = _np.where(flat_e, 0.0, _np.maximum(0.0, _np.minimum(t_lo, t_hi)))
+        tb = _np.where(flat_e, 1.0, _np.minimum(1.0, _np.maximum(t_lo, t_hi)))
+        valid_e = ta <= tb
+        if not bool(_np.any(valid_e)):
+            continue
+        xa_v, ya_v = xa_k[valid_e], ya_k[valid_e]
+        dx_v, dy_v = xb_k[valid_e] - xa_v, yb_k[valid_e] - ya_v
+        ta_v, tb_v = ta[valid_e], tb[valid_e]
+        d2_e = float(
+            _np.min(
+                _min_dist2_origin_to_segs_2d(
+                    xa_v + ta_v * dx_v,
+                    ya_v + ta_v * dy_v,
+                    xa_v + tb_v * dx_v,
+                    ya_v + tb_v * dy_v,
+                )
+            )
+        )
+        if d2_e < best_d2:
+            best_d2 = d2_e
+
+    # 3. Horizontal cap segments T ∩ {z = z_lo} and T ∩ {z = z_hi}.
+    for z_c in (z_lo, z_hi):
+        ab0 = z0 > z_c
+        ab1 = z1 > z_c
+        ab2 = z2 > z_c
+        n_ab = ab0.astype(_np.int8) + ab1.astype(_np.int8) + ab2.astype(_np.int8)
+        strad = (n_ab == 1) | (n_ab == 2)
+        if not bool(_np.any(strad)):
+            continue
+        fs = f_sub[strad]
+        s_ab0, s_ab1 = ab0[strad], ab1[strad]
+        s_nab1 = n_ab[strad] == 1
+        m0 = _np.where(s_nab1, s_ab0, ~s_ab0)
+        m1 = _np.where(s_nab1, s_ab1, ~s_ab1)
+        lone_k = _np.where(m0, 0, _np.where(m1, 1, 2))
+        rows = _np.arange(fs.shape[0])
+        il = fs[rows, lone_k]
+        j1 = fs[rows, (lone_k + 1) % 3]
+        j2 = fs[rows, (lone_k + 2) % 3]
+        zl = vz[il]
+        d1 = vz[j1] - zl
+        d2 = vz[j2] - zl
+        with _np.errstate(divide="ignore", invalid="ignore"):
+            t1 = _np.where(_np.abs(d1) > 0.0, _np.clip((z_c - zl) / d1, 0.0, 1.0), 0.0)
+            t2 = _np.where(_np.abs(d2) > 0.0, _np.clip((z_c - zl) / d2, 0.0, 1.0), 0.0)
+        d2_c = float(
+            _np.min(
+                _min_dist2_origin_to_segs_2d(
+                    vx[il] + t1 * (vx[j1] - vx[il]),
+                    vy[il] + t1 * (vy[j1] - vy[il]),
+                    vx[il] + t2 * (vx[j2] - vx[il]),
+                    vy[il] + t2 * (vy[j2] - vy[il]),
+                )
+            )
+        )
+        if d2_c < best_d2:
+            best_d2 = d2_c
+
+    return _math_sqrt(best_d2) if best_d2 != float("inf") else float("inf")
+
+
 def _stepped_channel_confirmed_obstructed(
     vertices: Any,
     faces: Any,
@@ -1621,17 +1761,23 @@ def _stepped_channel_confirmed_obstructed(
     height_mm: float,
     shoulder_mm: float,
     opening_side: str,
+    z0: float,
+    z1: float,
     expected_bore_r: float,
     max_bore_err_thr: float,
 ) -> bool:
-    """Confirm via one exact 2D slice in the stepped drill channel that a closed inward wall
-    genuinely blocks ``expected_bore_r - max_bore_err_thr``.
+    """Confirm via exact 2D channel + seat slices and a conservative seat-slab clearance bound
+    that the full V2-156 evaluator's clearance cylinder ``min(r_min_val, r_env)`` MUST strike
+    the stepped drill channel (and that the seat slice itself is within tolerance).
 
-    Returns ``False`` on any malformed input, open/inverted slice, oversized/un-stepped bore,
-    or ambiguous geometry so the caller falls back to full ``_evaluate_sleeve_bore``.
+    Returns ``False`` on any malformed input, open/inverted slice, missing counterbore,
+    undersized/oversized seat, or ambiguous geometry so the caller falls back to full
+    ``_evaluate_sleeve_bore``.
     """
     r_env = expected_bore_r - max_bore_err_thr
     if (not _math_isfinite(r_env)) or r_env <= 0.0:
+        return False
+    if (not (_math_isfinite(z0) and _math_isfinite(z1))) or (z1 - z0) <= 1e-4:
         return False
     if opening_side == "coronal":
         z_ch_lo, z_ch_hi = 0.0, shoulder_mm
@@ -1671,67 +1817,130 @@ def _stepped_channel_confirmed_obstructed(
     if not bool(_np.all(_np.isfinite(v_arr))) or float(_np.max(_np.abs(v_arr))) > 1e9:
         return False
 
+    # SE(3)-invariant upper bounds on welding drift and full evaluator clearance tolerance.
+    v_span_ub = float(_np.max(_np.abs(v_arr - bottom_arr[None, :])))
+    weld_tol_ub = 1e-9 * max(1.0, 4.0 * v_span_ub)
+    seg_len = z1 - z0
+    ext_margin = max(seg_len, 2.0 * expected_bore_r)
+    z_pad = max(1e-6, 1e-6 * max(1.0, seg_len), 10.0 * weld_tol_ub)
+    clear_tol_ub = 1e-5 * max(1.0, expected_bore_r + max_bore_err_thr)
+    margin = max(1e-4, 1e-4 * max(1.0, r_env), 2.0 * clear_tol_ub + 10.0 * weld_tol_ub)
+
+    # Drill-channel slice must sit strictly inside step-5(b)'s unconditional exterior slab.
     z_ch = 0.5 * (z_ch_lo + z_ch_hi)
-    p_ch = bottom_arr + z_ch * u_cor
-    vz = (v_arr - p_ch[None, :]) @ u_cor
-    fz = vz[f_arr]
-    above = fz > 0.0
-    n_ab = above.sum(axis=1)
-    strad = _np.flatnonzero((n_ab == 1) | (n_ab == 2))
-    if strad.size < 3:
+    if z_ch <= z0 - ext_margin + z_pad or z_ch >= z1 + ext_margin - z_pad:
         return False
 
-    f_strad = f_arr[strad]
-    uniq_v, inv_f = _np.unique(f_strad.ravel(), return_inverse=True)
-    f_local = inv_f.reshape(-1, 3)
-    rel_sub = v_arr[uniq_v] - p_ch[None, :]
+    vz_all = (v_arr - bottom_arr[None, :]) @ u_cor
+    fz_all = vz_all[f_arr]
+    fz_min_all = fz_all.min(axis=1)
+    fz_max_all = fz_all.max(axis=1)
     e1, e2 = _ORTHONORMAL_BASIS(u_cor)
-    vx_sub = _np.ascontiguousarray(rel_sub @ e1, dtype=_np.float64)
-    vy_sub = _np.ascontiguousarray(rel_sub @ e2, dtype=_np.float64)
-    vz_sub = _np.ascontiguousarray(vz[uniq_v], dtype=_np.float64)
+    r_capture = max(4.0 * expected_bore_r, expected_bore_r + max_bore_err_thr + 6.0)
 
-    r_capture = expected_bore_r + max_bore_err_thr + 2.0
-    fx = vx_sub[f_local]
-    fy = vy_sub[f_local]
-    in_xy = (
-        (fx.max(axis=1) >= -r_capture)
-        & (fx.min(axis=1) <= r_capture)
-        & (fy.max(axis=1) >= -r_capture)
-        & (fy.min(axis=1) <= r_capture)
+    def _run_slice(z_s: float, min_fn_len: float) -> Optional[Tuple[set, Optional[int], float, float]]:
+        ab = fz_all > z_s
+        n_ab_s = ab.sum(axis=1)
+        strad = _np.flatnonzero((n_ab_s == 1) | (n_ab_s == 2))
+        if strad.size < 3:
+            return None
+        f_st = f_arr[strad]
+        uniq_v, inv_f = _np.unique(f_st.ravel(), return_inverse=True)
+        f_loc = inv_f.reshape(-1, 3)
+        rel_sub = v_arr[uniq_v] - bottom_arr[None, :]
+        vx_sub = _np.ascontiguousarray(rel_sub @ e1, dtype=_np.float64)
+        vy_sub = _np.ascontiguousarray(rel_sub @ e2, dtype=_np.float64)
+        vz_sub = _np.ascontiguousarray(vz_all[uniq_v] - z_s, dtype=_np.float64)
+
+        fx = vx_sub[f_loc]
+        fy = vy_sub[f_loc]
+        in_xy = (
+            (fx.max(axis=1) >= -r_capture)
+            & (fx.min(axis=1) <= r_capture)
+            & (fy.max(axis=1) >= -r_capture)
+            & (fy.min(axis=1) <= r_capture)
+        )
+        cand_loc = _np.flatnonzero(in_xy)
+        if cand_loc.size < 3:
+            return None
+
+        p0 = rel_sub[f_loc[:, 0]]
+        fn = _np.cross(rel_sub[f_loc[:, 1]] - p0, rel_sub[f_loc[:, 2]] - p0)
+        fn_len = _np.linalg.norm(fn, axis=1)
+        valid_fn = fn_len > min_fn_len
+        cand_loc = cand_loc[valid_fn[cand_loc]]
+        if cand_loc.size < 3:
+            return None
+        safe_len = _np.where(valid_fn, fn_len, 1.0)
+        fn_unit = fn / safe_len[:, None]
+        fn_nx = _np.ascontiguousarray(fn_unit @ e1, dtype=_np.float64)
+        fn_ny = _np.ascontiguousarray(fn_unit @ e2, dtype=_np.float64)
+
+        return _CHECK_BORE_SLICE_2D(
+            0.0,
+            cand_fids=cand_loc,
+            f_weld=f_loc,
+            vx=vx_sub,
+            vy=vy_sub,
+            vz=vz_sub,
+            fn_nx=fn_nx,
+            fn_ny=fn_ny,
+            comp_labels=None,
+            r_capture=r_capture,
+        )
+
+    # 1. Exact drill-channel slice: must be closed, inward, and strictly inside r_env - margin.
+    # Require fn_len > 1e-10 so every channel-wall face remains above V2-156's 1e-12 filter after welding.
+    sl_ch = _run_slice(z_ch, 1e-10)
+    if sl_ch is None:
+        return False
+    r_slice_max = sl_ch[3]
+    if (not _math_isfinite(r_slice_max)) or (r_slice_max >= r_env - margin):
+        return False
+
+    # 2. Exact seat-slab slice: must be closed, inward, and within tolerance of expected_bore_r.
+    z_seat = 0.5 * (z0 + z1)
+    sl_seat = _run_slice(z_seat, 1e-12)
+    if sl_seat is None:
+        return False
+    r_seat_min, r_seat_max = sl_seat[2], sl_seat[3]
+    if (
+        (not _math_isfinite(r_seat_min))
+        or (not _math_isfinite(r_seat_max))
+        or r_seat_min <= 1e-6
+        or max(abs(r_seat_min - expected_bore_r), abs(r_seat_max - expected_bore_r)) > max_bore_err_thr
+    ):
+        return False
+
+    # 3. Exact lower bound on r_min_val across ALL triangles clipped to padded seat slab [z0 - z_pad, z1 + z_pad].
+    # Skip ONLY when this lower bound strictly exceeds r_slice_max + margin so
+    # min(r_min_val, r_env) - clear_tol > r_slice_max + weld_tol_ub is mathematically guaranteed.
+    z_lo_p = z0 - z_pad
+    z_hi_p = z1 + z_pad
+    in_slab = _np.flatnonzero((fz_max_all >= z_lo_p) & (fz_min_all <= z_hi_p))
+    if in_slab.size == 0:
+        return False
+
+    r_ub = r_slice_max + margin
+    r_box = r_ub + 1e-6 * max(1.0, r_ub)
+    f_sl = f_arr[in_slab]
+    uniq_s, inv_s = _np.unique(f_sl.ravel(), return_inverse=True)
+    f_sl_loc = inv_s.reshape(-1, 3)
+    rel_s = v_arr[uniq_s] - bottom_arr[None, :]
+    vx_s = rel_s @ e1
+    vy_s = rel_s @ e2
+    vz_s = vz_all[uniq_s]
+    fx_s = vx_s[f_sl_loc]
+    fy_s = vy_s[f_sl_loc]
+    in_xy_s = (
+        (fx_s.max(axis=1) >= -r_box)
+        & (fx_s.min(axis=1) <= r_box)
+        & (fy_s.max(axis=1) >= -r_box)
+        & (fy_s.min(axis=1) <= r_box)
     )
-    cand_local = _np.flatnonzero(in_xy)
-    if cand_local.size < 3:
-        return False
-
-    p0 = rel_sub[f_local[:, 0]]
-    fn = _np.cross(rel_sub[f_local[:, 1]] - p0, rel_sub[f_local[:, 2]] - p0)
-    fn_len = _np.linalg.norm(fn, axis=1)
-    valid_fn = fn_len > 1e-12
-    cand_local = cand_local[valid_fn[cand_local]]
-    if cand_local.size < 3:
-        return False
-    safe_len = _np.where(valid_fn, fn_len, 1.0)
-    fn_unit = fn / safe_len[:, None]
-    fn_nx = _np.ascontiguousarray(fn_unit @ e1, dtype=_np.float64)
-    fn_ny = _np.ascontiguousarray(fn_unit @ e2, dtype=_np.float64)
-
-    sl = _CHECK_BORE_SLICE_2D(
-        0.0,
-        cand_fids=cand_local,
-        f_weld=f_local,
-        vx=vx_sub,
-        vy=vy_sub,
-        vz=vz_sub,
-        fn_nx=fn_nx,
-        fn_ny=fn_ny,
-        comp_labels=None,
-        r_capture=r_capture,
-    )
-    if sl is None:
-        return False
-    r_slice_max = sl[3]
-    margin = max(1e-4, 1e-4 * r_env)
-    return _math_isfinite(r_slice_max) and (r_slice_max < r_env - margin)
+    f_cand = f_sl_loc[in_xy_s]
+    r_slab_lb = _min_dist_origin_to_clipped_tris_2d(vx_s, vy_s, vz_s, f_cand, z_lo_p, z_hi_p)
+    return r_slab_lb > r_ub
 
 
 def evaluate_guide_result_export_package_qc(
@@ -1878,6 +2087,8 @@ def evaluate_guide_result_export_package_qc(
                     height_mm=height_mm,
                     shoulder_mm=shoulder,
                     opening_side=opening,
+                    z0=z0,
+                    z1=z1,
                     expected_bore_r=expected_bore_r,
                     max_bore_err_thr=thresholds.max_bore_radius_error_mm,
                 ):

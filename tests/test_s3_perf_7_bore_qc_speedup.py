@@ -888,3 +888,323 @@ def test_sleeve_fit_qc_adversarial_fast_split_jordan_subnormal_and_topocache():
     r_ov = slv_qc._wall_pairs_for_inner_vs_outer(u_ov, v_ov, d1_ov, p1_ov, o_ov)
     assert r_ov is not None
     assert 1.5 in r_ov[0].tolist()
+
+
+# ---------------------------------------------------------------------------
+# 6. S3-PERF-7 R2 regressions: Opus P1-1 (missing counterbore / undersized seat),
+#    P3-2 (coronal & apical never-mask coverage), and P3-1 (independent analytic ground truth)
+# ---------------------------------------------------------------------------
+
+
+def _make_necked_stepped_bore_mesh(
+    *,
+    r_ch: float,
+    r_neck: float,
+    r_seat: float,
+    r_out: float,
+    z_levels: Tuple[float, ...],
+    inner_radii: Tuple[float, ...],
+    n_seg: int = 72,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Build a watertight stepped bore mesh with arbitrary inner radius profile across z_levels."""
+    assert len(z_levels) == len(inner_radii) >= 2
+    n_z = len(z_levels)
+    verts: List[List[float]] = []
+    # Inner rings [0 .. n_z - 1], then outer rings [0 .. n_z - 1]
+    for iz, zv in enumerate(z_levels):
+        ri = inner_radii[iz]
+        for k in range(n_seg):
+            th = 2.0 * math.pi * k / n_seg
+            verts.append([ri * math.cos(th), ri * math.sin(th), zv])
+    off_out = n_z * n_seg
+    for zv in z_levels:
+        for k in range(n_seg):
+            th = 2.0 * math.pi * k / n_seg
+            verts.append([r_out * math.cos(th), r_out * math.sin(th), zv])
+
+    faces: List[List[int]] = []
+    for iz in range(n_z - 1):
+        b0 = iz * n_seg
+        b1 = (iz + 1) * n_seg
+        o0 = off_out + b0
+        o1 = off_out + b1
+        for k in range(n_seg):
+            kn = (k + 1) % n_seg
+            # Inner wall (inward-facing toward axis)
+            faces.append([b0 + k, b1 + kn, b0 + kn])
+            faces.append([b0 + k, b1 + k, b1 + kn])
+            # Outer wall (outward-facing away from axis)
+            faces.append([o0 + k, o0 + kn, o1 + kn])
+            faces.append([o0 + k, o1 + kn, o1 + k])
+
+    # Bottom cap (normal -z) and top cap (normal +z)
+    top_i = (n_z - 1) * n_seg
+    top_o = off_out + top_i
+    for k in range(n_seg):
+        kn = (k + 1) % n_seg
+        faces.append([k, kn, off_out + kn])
+        faces.append([k, off_out + kn, off_out + k])
+        faces.append([top_i + k, top_o + kn, top_i + kn])
+        faces.append([top_i + k, top_o + k, top_o + kn])
+    return np.asarray(verts, dtype=np.float64), np.asarray(faces, dtype=np.int64)
+
+
+@pytest.mark.parametrize("opening_side", ["coronal", "apical"])
+@pytest.mark.parametrize(
+    "case_name,mesh_kind",
+    [
+        ("straight_channel_r_2_65_missing_counterbore", "straight_265"),
+        ("straight_narrow_r_2_0", "straight_200"),
+        ("stepped_undersized_seat_2_0_lt_channel_2_65", "stepped_200_265"),
+    ],
+)
+def test_stepped_seat_skip_never_skips_missing_counterbore_or_undersized_seat(
+    opening_side: str, case_name: str, mesh_kind: str, tmp_path: Path
+):
+    """Opus P1-1 / P3-2 regression: missing counterbore and undersized seat (r <= channel r)
+    MUST NOT skip _evaluate_sleeve_bore and MUST keep exact FAIL + SLEEVE_BORE_RADIUS_MISMATCH
+    + identical manifest_sha256 vs the full evaluator."""
+    r_seat_meta = 3.55
+    r_ch_meta = 2.65
+    if mesh_kind == "straight_265":
+        v, f = _make_annular_cylinder_mesh(r_in=2.65, r_out=5.5, height=8.0, n_seg=72)
+    elif mesh_kind == "straight_200":
+        v, f = _make_annular_cylinder_mesh(r_in=2.0, r_out=5.5, height=8.0, n_seg=72)
+    else:
+        r_low, r_hi = (r_ch_meta, 2.0) if opening_side == "coronal" else (2.0, r_ch_meta)
+        v, f = _make_stepped_bore_cylinder_mesh(
+            r_lower=r_low, r_upper=r_hi, r_out=5.5, z_shoulder=3.5, height=8.0, n_seg=72
+        )
+
+    seat = SleeveSeatSpec(
+        seat_diameter_mm=2.0 * r_seat_meta,
+        channel_diameter_mm=2.0 * r_ch_meta,
+        opening_side=opening_side,
+        shoulder_from_bottom_mm=3.5,
+    )
+    slv_cfg = [
+        {
+            "inner_diameter_mm": 3.0,
+            "outer_diameter_mm": 8.0,
+            "height_mm": 8.0,
+            "offset_mm": 4.0,
+            "bottom_center_lps": [0.0, 0.0, 0.0],
+            "platform_lps": [0.0, 0.0, -4.0],
+            "axis_lps": [0.0, 0.0, -1.0],
+            "seat": seat,
+        }
+    ]
+    res = _make_synthetic_guide_result(v, f, sleeves_cfg=slv_cfg, tmp_path=tmp_path)
+
+    with mock.patch.object(pkg_qc, "_evaluate_sleeve_bore", wraps=pkg_qc._evaluate_sleeve_bore) as spy_bore:
+        b_skip = pkg_step.evaluate_guide_result_export_package_qc(res, case_tag="S3P7-R2")
+        assert spy_bore.call_count >= 1, f"{case_name} ({opening_side}) must NOT skip _evaluate_sleeve_bore"
+
+    orig_impl = pkg_step._EVAL_EXPORT_PKG_QC_IMPL
+
+    def _no_skip(*args, **kwargs):
+        kwargs["_skip_bore_indices"] = frozenset()
+        return orig_impl(*args, **kwargs)
+
+    with mock.patch.object(pkg_step, "_EVAL_EXPORT_PKG_QC_IMPL", side_effect=_no_skip):
+        b_full = pkg_step.evaluate_guide_result_export_package_qc(res, case_tag="S3P7-R2")
+
+    assert b_skip["overall_status"] == "FAIL"
+    assert "SLEEVE_BORE_RADIUS_MISMATCH" in b_skip["effective_failure_reasons"]
+    _assert_pkg_bundles_identical(b_skip, b_full)
+
+
+@pytest.mark.parametrize("opening_side", ["coronal", "apical"])
+def test_stepped_seat_skip_catches_off_midplane_neck_and_duplicate_bore_and_se3_valid_skip(
+    opening_side: str, tmp_path: Path
+):
+    """Covers (1) an off-midplane undersized neck inside the seat slab while the seat midplane
+    is nominal (proves slab lower bound blocks skip), (2) duplicate-bore interaction with missing
+    counterbore, and (3) valid stepped bore under SE(3) 1000 mm transform STILL skips cleanly."""
+    r_seat = 3.55
+    r_ch = 2.65
+    seat = SleeveSeatSpec(
+        seat_diameter_mm=2.0 * r_seat,
+        channel_diameter_mm=2.0 * r_ch,
+        opening_side=opening_side,
+        shoulder_from_bottom_mm=3.5,
+    )
+    slv_base = {
+        "inner_diameter_mm": 3.0,
+        "outer_diameter_mm": 8.0,
+        "height_mm": 8.0,
+        "offset_mm": 4.0,
+        "bottom_center_lps": [0.0, 0.0, 0.0],
+        "platform_lps": [0.0, 0.0, -4.0],
+        "axis_lps": [0.0, 0.0, -1.0],
+        "seat": seat,
+    }
+    orig_impl = pkg_step._EVAL_EXPORT_PKG_QC_IMPL
+
+    def _no_skip(*args, **kwargs):
+        kwargs["_skip_bore_indices"] = frozenset()
+        return orig_impl(*args, **kwargs)
+
+    # (1) Nominal seat at midplane, but narrow neck (r=2.40 < r_ch=2.65) inside seat slab away from midplane
+    if opening_side == "coronal":
+        z_lvls = (0.0, 3.5, 4.1, 4.4, 4.7, 8.0)
+        r_prof = (2.65, 2.65, 3.55, 2.40, 3.55, 3.55)
+    else:
+        z_lvls = (0.0, 2.3, 2.6, 2.9, 3.5, 8.0)
+        r_prof = (3.55, 3.55, 2.40, 3.55, 2.65, 2.65)
+    v_nk, f_nk = _make_necked_stepped_bore_mesh(
+        r_ch=r_ch, r_neck=2.40, r_seat=r_seat, r_out=5.5, z_levels=z_lvls, inner_radii=r_prof, n_seg=72
+    )
+    res_nk = _make_synthetic_guide_result(v_nk, f_nk, sleeves_cfg=[slv_base], tmp_path=tmp_path)
+    with mock.patch.object(pkg_qc, "_evaluate_sleeve_bore", wraps=pkg_qc._evaluate_sleeve_bore) as spy_nk:
+        b_nk = pkg_step.evaluate_guide_result_export_package_qc(res_nk, case_tag="S3P7-NECK")
+        assert spy_nk.call_count >= 1
+    with mock.patch.object(pkg_step, "_EVAL_EXPORT_PKG_QC_IMPL", side_effect=_no_skip):
+        b_nk_full = pkg_step.evaluate_guide_result_export_package_qc(res_nk, case_tag="S3P7-NECK")
+    _assert_pkg_bundles_identical(b_nk, b_nk_full)
+
+    # (2) Missing-counterbore straight r=2.65 bore overlapping a plain sleeve -> must NOT alter 1-to-1 assignment
+    v_mc, f_mc = _make_annular_cylinder_mesh(r_in=2.65, r_out=6.5, height=8.0, n_seg=72)
+    slv_dup = [
+        slv_base,
+        {
+            "inner_diameter_mm": 3.0,
+            "outer_diameter_mm": 8.0,
+            "height_mm": 8.0,
+            "offset_mm": 4.0,
+            "bottom_center_lps": [0.2, 0.0, 0.0],
+            "platform_lps": [0.2, 0.0, -4.0],
+            "axis_lps": [0.0, 0.0, -1.0],
+            "seat": None,
+        },
+    ]
+    res_dup = _make_synthetic_guide_result(v_mc, f_mc, sleeves_cfg=slv_dup, tmp_path=tmp_path)
+    with mock.patch.object(pkg_qc, "_evaluate_sleeve_bore", wraps=pkg_qc._evaluate_sleeve_bore) as spy_dup:
+        b_dup = pkg_step.evaluate_guide_result_export_package_qc(res_dup, case_tag="S3P7-DUP2")
+        assert any(c.args[0]["site_id"] == "SLV-1" for c in spy_dup.call_args_list)
+    with mock.patch.object(pkg_step, "_EVAL_EXPORT_PKG_QC_IMPL", side_effect=_no_skip):
+        b_dup_full = pkg_step.evaluate_guide_result_export_package_qc(res_dup, case_tag="S3P7-DUP2")
+    _assert_pkg_bundles_identical(b_dup, b_dup_full)
+
+    # (3) Valid stepped bore under 1000 mm SE(3) rigid transform STILL skips cleanly and matches full path
+    r_low, r_hi = (r_ch, r_seat) if opening_side == "coronal" else (r_seat, r_ch)
+    v_ok, f_ok = _make_stepped_bore_cylinder_mesh(
+        r_lower=r_low, r_upper=r_hi, r_out=5.5, z_shoulder=3.5, height=8.0, n_seg=72
+    )
+    R = Rotation.from_euler("zyx", [29.0, -17.0, 31.0], degrees=True).as_matrix()
+    t = np.array([700.0, -550.0, 480.0], dtype=np.float64)
+    v_ok_t = np.ascontiguousarray(v_ok @ R.T + t[None, :], dtype=np.float64)
+    bot_t = (R @ np.array([0.0, 0.0, 0.0]) + t).tolist()
+    plt_t = (R @ np.array([0.0, 0.0, -4.0]) + t).tolist()
+    ax_t = (R @ np.array([0.0, 0.0, -1.0])).tolist()
+    slv_t = [dict(slv_base, bottom_center_lps=bot_t, platform_lps=plt_t, axis_lps=ax_t)]
+    res_ok_t = _make_synthetic_guide_result(v_ok_t, f_ok, sleeves_cfg=slv_t, tmp_path=tmp_path)
+    with mock.patch.object(pkg_qc, "_evaluate_sleeve_bore", wraps=pkg_qc._evaluate_sleeve_bore) as spy_ok:
+        b_ok = pkg_step.evaluate_guide_result_export_package_qc(res_ok_t, case_tag="S3P7-SE3")
+        assert spy_ok.call_count == 0
+    with mock.patch.object(pkg_step, "_EVAL_EXPORT_PKG_QC_IMPL", side_effect=_no_skip):
+        b_ok_full = pkg_step.evaluate_guide_result_export_package_qc(res_ok_t, case_tag="S3P7-SE3")
+    assert b_ok["overall_status"] == "UNKNOWN"
+    assert b_ok["adapter_reasons"] == ("STEPPED_SEAT_ENGINE_UNSUPPORTED",)
+    _assert_pkg_bundles_identical(b_ok, b_ok_full)
+
+
+def test_min_dist_origin_to_clipped_tris_2d_analytic():
+    # (a) Horizontal triangle piercing z-axis inside [1.0, 3.0] -> exact 0.0
+    v_p = np.array([[-1.0, -1.0, 2.0], [2.0, -1.0, 2.0], [0.0, 2.0, 2.0]], dtype=np.float64)
+    f_p = np.array([[0, 1, 2]], dtype=np.int64)
+    assert pkg_step._min_dist_origin_to_clipped_tris_2d(v_p[:, 0], v_p[:, 1], v_p[:, 2], f_p, 1.0, 3.0) == 0.0
+    # Same triangle strictly outside [1.0, 3.0] -> inf
+    v_out = v_p.copy()
+    v_out[:, 2] = 4.0
+    f_empty = np.zeros((0, 3), dtype=np.int64)
+    assert math.isinf(
+        pkg_step._min_dist_origin_to_clipped_tris_2d(v_out[:, 0], v_out[:, 1], v_out[:, 2], f_empty, 1.0, 3.0)
+    )
+    # (b) Slanted triangle approaching x=0 along z: (2, -1, 0), (2, 1, 0), (5, 0, 6)
+    # At z=2.0 (t=1/3 on edges to apex), x = 2 + (1/3)*(5-2) = 3.0; closest point in [2.0, 4.0] is (3, 0, 2) -> 3.0
+    v_s = np.array([[2.0, -1.0, 0.0], [2.0, 1.0, 0.0], [5.0, 0.0, 6.0]], dtype=np.float64)
+    d_s = pkg_step._min_dist_origin_to_clipped_tris_2d(v_s[:, 0], v_s[:, 1], v_s[:, 2], f_p, 2.0, 4.0)
+    assert abs(d_s - 3.0) <= 1e-12
+    # (c) Vertical triangle at x=2.5 spanning y=[-1, 1], z=[0, 5] -> exact 2.5
+    v_v = np.array([[2.5, -1.0, 0.0], [2.5, 1.0, 0.0], [2.5, 0.0, 5.0]], dtype=np.float64)
+    d_v = pkg_step._min_dist_origin_to_clipped_tris_2d(v_v[:, 0], v_v[:, 1], v_v[:, 2], f_p, 1.0, 3.0)
+    assert abs(d_v - 2.5) <= 1e-12
+
+
+def _independent_exact_tri_axis_min_radius(verts: np.ndarray, faces: np.ndarray, z_lo: float, z_hi: float) -> float:
+    """Pure-Python Sutherland-Hodgman slab clip + origin-to-convex-edge distance (independent of QC modules)."""
+    best = math.inf
+    for tri in faces:
+        poly = [(float(verts[i, 0]), float(verts[i, 1]), float(verts[i, 2])) for i in tri]
+        for bound, keep_ge in ((z_lo, True), (z_hi, False)):
+            nxt: List[Tuple[float, float, float]] = []
+            n_p = len(poly)
+            for k in range(n_p):
+                a, b = poly[k], poly[(k + 1) % n_p]
+                in_a = (a[2] >= bound) if keep_ge else (a[2] <= bound)
+                in_b = (b[2] >= bound) if keep_ge else (b[2] <= bound)
+                if in_a:
+                    nxt.append(a)
+                if in_a != in_b:
+                    t = (bound - a[2]) / (b[2] - a[2])
+                    nxt.append((a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1]), bound))
+            poly = nxt
+            if len(poly) < 3:
+                break
+        if len(poly) < 3:
+            continue
+        for k in range(len(poly)):
+            ax, ay = poly[k][0], poly[k][1]
+            bx, by = poly[(k + 1) % len(poly)][0], poly[(k + 1) % len(poly)][1]
+            ex, ey = bx - ax, by - ay
+            e2 = ex * ex + ey * ey
+            t = 0.0 if e2 == 0.0 else max(0.0, min(1.0, -(ax * ex + ay * ey) / e2))
+            d = math.hypot(ax + t * ex, ay + t * ey)
+            if d < best:
+                best = d
+    return best
+
+
+def test_sleeve_fit_qc_independent_analytic_ground_truth():
+    """Opus P3-1: compare evaluate_guide_sleeve_bore_fit_qc directly against closed-form
+    analytic polygon formulas and an independent Sutherland-Hodgman triangle-to-axis reference,
+    without relying on _z_event_prune=False."""
+    spec = _default_spec()
+    r_sleeve_out = 0.5 * spec.outer_diameter_mm
+    r_in = 2.55
+    r_out = 4.55
+    n_seg = 64
+
+    # 1. Exact closed-form regular n-gon annular ring (identity + 1000 mm SE(3) rigid transform)
+    v_ring, f_ring = _make_annular_ring(r_in, r_out, 4.0, n_seg=n_seg)
+    cos_half = math.cos(math.pi / n_seg)
+    exp_r_min = r_in * cos_half
+    exp_r_max = r_in
+    exp_wall_min = (r_out - r_in) * cos_half
+
+    R = Rotation.from_euler("zyx", [33.0, -21.0, 17.0], degrees=True).as_matrix()
+    t = np.array([720.0, -610.0, 490.0], dtype=np.float64)
+    for vv, ss in ((v_ring, spec), (_apply_se3(v_ring, R, t), _transform_spec(spec, R, t))):
+        q = evaluate_guide_sleeve_bore_fit_qc(vv, f_ring, ss, check_self_intersections=False)
+        assert q.status == "PASS"
+        assert abs(q.measured_min_bore_radius_mm - exp_r_min) <= 1e-12
+        assert abs(q.measured_max_bore_radius_mm - exp_r_max) <= 1e-12
+        assert abs(q.measured_min_radial_clearance_mm - (exp_r_min - r_sleeve_out)) <= 1e-12
+        assert abs(q.measured_max_radial_clearance_mm - (exp_r_max - r_sleeve_out)) <= 1e-12
+        assert abs(q.measured_min_surrounding_wall_mm - exp_wall_min) <= 1e-12
+
+    # 2. Arch-merged collar with deterministic inward vertex bulge + independent triangle-to-axis oracle
+    v_arch, f_arch = _make_arch_merged_collar(
+        r_in, r_out, 4.0, arch_extent_mm=28.0, n_seg=64, n_z_layers=10
+    )
+    v_arch = v_arch.copy()
+    radii = np.hypot(v_arch[:, 0], v_arch[:, 1])
+    inner_mid = np.flatnonzero((np.abs(radii - r_in) < 1e-6) & (v_arch[:, 2] > 1.0) & (v_arch[:, 2] < 3.0))
+    bulge_idx = int(inner_mid[len(inner_mid) // 3])
+    v_arch[bulge_idx, :2] *= 2.515 / float(radii[bulge_idx])
+    q_arch = evaluate_guide_sleeve_bore_fit_qc(v_arch, f_arch, spec, check_self_intersections=False)
+    ind_r_min = _independent_exact_tri_axis_min_radius(v_arch, f_arch, 0.0, 4.0)
+    assert abs(q_arch.measured_min_bore_radius_mm - ind_r_min) <= 1e-12
+    assert abs(q_arch.measured_max_bore_radius_mm - r_in) <= 1e-12
+    assert abs(q_arch.measured_min_radial_clearance_mm - (ind_r_min - r_sleeve_out)) <= 1e-12
