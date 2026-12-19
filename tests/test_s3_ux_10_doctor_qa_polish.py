@@ -524,3 +524,204 @@ def test_run12_p2_4_drill_panel_defer_preview_skips_sync_collar_and_cancels_stal
     panel._clear_all("reset", clear_bundles=False)
     scheduled[0][1]()
     assert preview_calls == []
+
+
+# ---------------------------------------------------------------------------
+# 8. S3-UX-10 R2 — Read-only masks, Step 4 cache warm, and editor.pending busy
+# ---------------------------------------------------------------------------
+def test_r2_attach_segmentation_freezes_masks_and_meta_ro_fast_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time
+    from ImplantVNLib.logic import real_sample as rs
+    from ImplantVNLib.logic import reg_step
+
+    monkeypatch.setattr(
+        "ImplantVNLib.logic.real_fdi.suggest_edentulous_site",
+        lambda *_a, **_kw: {"ok": False, "suggested_fdi": None, "gaps": [], "evidence_vi": "stub"},
+    )
+    owning = np.zeros((4, 4, 4), dtype=bool)
+    owning[1, 1, 1] = True
+    backing = np.zeros((8, 4, 4), dtype=np.uint8)
+    view = backing[:4]
+    view[2, 2, 2] = 1
+    bundle = NS(
+        case_key="real_lower",
+        pathway="mandible",
+        frames={},
+        volume_affine_lps=np.eye(4),
+        masks={},
+        seg_meta={},
+        fdi_suggestion={},
+        locks={},
+    )
+    out = rs.attach_segmentation(
+        bundle,
+        {"masks": {"lower_teeth": owning, "mandible": view}, "meta": {"mask_sha256": "deadbeef"}},
+    )
+    assert out.masks["lower_teeth"] is owning
+    assert out.masks["lower_teeth"].flags.writeable is False
+    # Non-owning view is copied & frozen so mutating the caller's backing buffer cannot taint it
+    assert out.masks["mandible"].flags.writeable is False
+    assert not np.shares_memory(out.masks["mandible"], backing)
+    backing[2, 2, 2] = 0
+    assert int(out.masks["mandible"][2, 2, 2]) == 1
+    with pytest.raises(ValueError):
+        out.masks["lower_teeth"][0, 0, 0] = True
+
+    # Read-only uint8 source whose .astype(bool, copy=False) yields a writable temp array still hits meta_ro
+    temp_bool = out.masks["mandible"].astype(bool, copy=False)
+    assert temp_bool.flags.writeable is True
+    assert reg_step._mask_cache_digest(temp_bool, "deadbeef", source_writeable=False) == ("meta_ro", "deadbeef")
+    assert reg_step._mask_cache_digest(owning, "deadbeef") == ("meta_ro", "deadbeef")
+
+    # propose_auto_registration warms exposed_crowns_only=False cache entry for fast (< 5 ms) main-thread hits
+    reg_step.clear_teeth_target_cache()
+    extract_modes: List[bool] = []
+
+    def fake_extract(arr, _aff, *, bone_mask=None, **_kw):
+        extract_modes.append(bone_mask is not None)
+        pts = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float64)
+        nrm = np.array([[0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+        return pts, nrm, {"count": int(arr.sum())}
+
+    monkeypatch.setattr(reg_step.reg_auto, "teeth_surface_from_mask", fake_extract)
+    monkeypatch.setattr(reg_step.reg_auto, "AutoRegConfig", lambda **_kw: NS())
+    monkeypatch.setattr(
+        reg_step.reg_auto,
+        "propose_ios_to_cbct",
+        lambda *_a, **_kw: NS(seconds={}, metrics={}),
+    )
+    bundle.meshes = [NS(vertices_lps=np.zeros((3, 3)), faces=np.array([[0, 1, 2]]))]
+    preset = NS(
+        auto={"surface": {"step_mm": 1.0}, "config": {}, "triplet_overrides": {}},
+        surface_match_radius_mm=2.0,
+        registration={},
+        stability={},
+        triplet={},
+    )
+    reg_step.propose_auto_registration(bundle, 0, preset)
+    assert extract_modes == [True, False]
+    t0 = time.perf_counter()
+    pts_ro, _, _ = reg_step.teeth_target_from_bundle(bundle, preset, False)
+    dt_ms = (time.perf_counter() - t0) * 1000.0
+    assert pts_ro.flags.writeable is False
+    assert extract_modes == [True, False]  # zero re-extraction on main thread
+    assert dt_ms < 5.0
+    reg_step.clear_teeth_target_cache()
+
+
+def test_r2_editor_pending_keeps_busy_progress_visible_without_cursor_lock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ImplantVNLib.ui import main_shell as ms
+
+    cursor_ops: List[str] = []
+    bar_vis: List[bool] = []
+    repaints: List[int] = []
+
+    class _FakeBar:
+        def __init__(self) -> None:
+            self.visible = False
+
+        def setVisible(self, flag: bool) -> None:  # noqa: N802
+            self.visible = bool(flag)
+            bar_vis.append(self.visible)
+
+        def repaint(self) -> None:
+            repaints.append(1)
+
+    fake_qt = NS(
+        Qt=NS(WaitCursor=3),
+        QCursor=lambda c: c,
+        QApplication=NS(
+            setOverrideCursor=lambda _c: cursor_ops.append("set"),
+            restoreOverrideCursor=lambda: cursor_ops.append("restore"),
+        ),
+    )
+    monkeypatch.setattr(ms, "qt", fake_qt)
+
+    shell = object.__new__(ms.ImplantVNShellView)
+    shell._closing = False
+    shell._busy_depth = 0
+    shell._sync_busy_depth = 0
+    shell._sync_busy_cursor_set = False
+    shell._busy_cursor_active = False
+    shell._editor_pending_busy = False
+    shell._busy_progress = _FakeBar()
+    shell._status_label = _FakeWidget("")
+    shell.session = NS(is_real_case=lambda: True, real_decision_pose=object(), clear_decision=Mock())
+    shell.decision_panel = NS(context=object(), clear=Mock())
+    shell.guide_export_panel = NS(refresh=Mock())
+    shell.request_refresh = Mock()
+    editor = NS(pending=True)
+    shell.implant_edit_panel = NS(editor=editor)
+
+    # Pose drag with editor.pending=True: invalidates immediately, restores cursor, keeps busy bar visible
+    shell._on_pose_change()
+    shell.session.clear_decision.assert_called_once()
+    shell.decision_panel.clear.assert_called_once()
+    shell.guide_export_panel.refresh.assert_called_once()
+    assert cursor_ops == ["set", "restore"]
+    assert shell._editor_pending_busy is True
+    assert shell._busy_progress.visible is True
+    assert repaints
+
+    # Non-force _set_busy_indicator(False) must NOT prematurely hide bar while editor.pending is True
+    shell._set_busy_indicator(False)
+    assert shell._busy_progress.visible is True
+
+    # Debounce settles (editor.pending=False): busy bar hides cleanly
+    editor.pending = False
+    shell._on_pose_change()
+    assert shell._editor_pending_busy is False
+    assert shell._busy_progress.visible is False
+
+    # force_reset always clears _editor_pending_busy & hides bar
+    shell._sync_editor_pending_busy(True)
+    assert shell._busy_progress.visible is True
+    shell._set_busy_indicator(False, force_reset=True)
+    assert shell._editor_pending_busy is False
+    assert shell._busy_progress.visible is False
+    assert cursor_ops.count("set") == cursor_ops.count("restore")
+
+    # _before_case_change and dispose_panels always clear pending busy
+    shell._sync_editor_pending_busy(True)
+    assert shell._busy_progress.visible is True
+    shell._before_case_change = ms.ImplantVNShellView._before_case_change.__get__(shell)
+    shell._cancel_shell_async_jobs = lambda **_kw: None
+    shell._restore_unregistered_ios_from_step3 = lambda: None
+    shell.ai_studio_panel = None
+    shell._drop_pano = lambda: None
+    shell._drop_tooth_seg = lambda: None
+    shell._drop_mesh_io = lambda: None
+    shell.guide_export_panel = None
+    shell.implant_edit_panel = None
+    shell.reg_panel = None
+    shell.reslice_measure_panel = None
+    shell.chairside = None
+    shell.prosthetic_panel = None
+    shell.ios_close_panel = None
+    shell.session = NS(is_real_case=lambda: True, is_clinic_case=lambda: False, real_decision_pose=None, clear_decision=Mock())
+    shell._before_case_change(reset_mpr=False)
+    assert shell._editor_pending_busy is False
+    assert shell._busy_progress.visible is False
+
+    # dispose_panels also clears pending busy cleanly
+    shell._sync_editor_pending_busy(True)
+    assert shell._busy_progress.visible is True
+    shell._refresh_timer = None
+    shell.dispose_panels()
+    assert shell._editor_pending_busy is False
+    assert shell._busy_progress.visible is False
+
+    # ImplantEditPanel._notify_pending delivers editor.pending safely to shell callback
+    from ImplantVNLib.ui import implant_edit as ie
+
+    seen: List[bool] = []
+    iep = object.__new__(ie.ImplantEditPanel)
+    iep.on_pending_changed = lambda flag: seen.append(bool(flag))
+    iep._notify_pending(True)
+    iep._notify_pending(False)
+    assert seen == [True, False]
+

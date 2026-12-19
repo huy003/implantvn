@@ -707,6 +707,7 @@ class ImplantVNShellView:
         self._pdf_timer: Any = None
         self._pdf_busy_held: bool = False
         self._busy_depth: int = 0
+        self._editor_pending_busy: bool = False
         self._last_max_main_thread_tick_ms: float = 0.0
         self._text_cache: Dict[int, str] = {}
         self._demo_texts: Dict[int, Any] = {}
@@ -1094,6 +1095,7 @@ class ImplantVNShellView:
             self.implant_edit_panel = ImplantEditPanel(
                 self.session, self._actor_id, self._on_pose_change, on_commit=self._on_implant_commit
             )
+            self.implant_edit_panel.on_pending_changed = self._sync_editor_pending_busy
             layout.addWidget(self.implant_edit_panel.widget)
             self.guide_window_panel = GuideWindowPanel(on_change=self._on_windows_changed)  # A11-05: cửa sổ máng + hốc bậc thang (nháp)
             layout.addWidget(self.guide_window_panel.widget)
@@ -1873,6 +1875,7 @@ class ImplantVNShellView:
     ) -> None:
         if cancel_async:
             self._cancel_shell_async_jobs(include_open=True)
+        self._sync_editor_pending_busy(False)
         self._bone_opacity_user_adjusted = False
         self._case_picker_expanded = False
         self._restore_unregistered_ios_from_step3()
@@ -2282,13 +2285,49 @@ class ImplantVNShellView:
             except (RuntimeError, TypeError, ValueError, AttributeError) as exc:
                 _LOGGER.debug("ImplantVNShellView._end_sync_busy: restoreOverrideCursor skipped (%s)", type(exc).__name__)
             self._sync_busy_cursor_set = False
-        if int(getattr(self, "_busy_depth", 0) or 0) == 0:
+        if int(getattr(self, "_busy_depth", 0) or 0) == 0 and not getattr(self, "_editor_pending_busy", False):
             bar = getattr(self, "_busy_progress", None)
             if bar is not None and callable(getattr(bar, "setVisible", None)):
                 try:
                     bar.setVisible(False)
                 except (RuntimeError, ValueError) as exc:
                     _LOGGER.debug("ImplantVNShellView._end_sync_busy: setVisible skipped (%s)", type(exc).__name__)
+
+    def _editor_is_pending(self) -> bool:
+        panel = getattr(self, "implant_edit_panel", None)
+        editor = getattr(panel, "editor", None) if panel is not None else None
+        return getattr(editor, "pending", False) is True
+
+    def _sync_editor_pending_busy(self, pending: bool) -> None:
+        """Keep the shell busy progress bar truthfully visible while pose-drag debounce is pending."""
+        active = bool(pending) and not bool(getattr(self, "_closing", False))
+        bar = getattr(self, "_busy_progress", None)
+        if active:
+            self._editor_pending_busy = True
+            if bar is not None and callable(getattr(bar, "setVisible", None)):
+                try:
+                    bar.setVisible(True)
+                    repaint_bar = getattr(bar, "repaint", None)
+                    if callable(repaint_bar):
+                        repaint_bar()
+                except (RuntimeError, ValueError) as exc:
+                    _LOGGER.debug(
+                        "ImplantVNShellView._sync_editor_pending_busy: setVisible(True) skipped (%s)",
+                        type(exc).__name__,
+                    )
+            return
+        if not getattr(self, "_editor_pending_busy", False):
+            return
+        self._editor_pending_busy = False
+        if int(getattr(self, "_busy_depth", 0) or 0) == 0 and int(getattr(self, "_sync_busy_depth", 0) or 0) == 0:
+            if bar is not None and callable(getattr(bar, "setVisible", None)):
+                try:
+                    bar.setVisible(False)
+                except (RuntimeError, ValueError) as exc:
+                    _LOGGER.debug(
+                        "ImplantVNShellView._sync_editor_pending_busy: setVisible(False) skipped (%s)",
+                        type(exc).__name__,
+                    )
 
     def _on_pose_change(self) -> None:
         self._begin_sync_busy("Đang tính lại vùng an toàn sau khi chỉnh vị trí…")
@@ -2302,6 +2341,7 @@ class ImplantVNShellView:
                 self.decision_panel.clear()
             if self.guide_export_panel is not None:
                 self.guide_export_panel.refresh()
+            self._sync_editor_pending_busy(self._editor_is_pending())
             self.request_refresh()
         finally:
             self._end_sync_busy()
@@ -2315,6 +2355,7 @@ class ImplantVNShellView:
             self.guide_window_panel.refresh()
         if self.implant_edit_panel is not None:
             self.implant_edit_panel.refresh()
+            self._sync_editor_pending_busy(self._editor_is_pending())
 
     def _after_session_install(self) -> None:
         self._drop_pano()
@@ -2919,6 +2960,7 @@ class ImplantVNShellView:
         depth = int(getattr(self, "_busy_depth", 0) or 0)
         if force_reset:
             self._busy_depth = 0
+            self._editor_pending_busy = False
             active = False
         elif active:
             if getattr(self, "_closing", False):
@@ -2939,10 +2981,11 @@ class ImplantVNShellView:
                 self._busy_depth = 0
         bar = getattr(self, "_busy_progress", None)
         if bar is not None and callable(getattr(bar, "setVisible", None)):
-            try:
-                bar.setVisible(bool(active))
-            except (RuntimeError, ValueError) as exc:
-                _LOGGER.debug("ImplantVNShellView._set_busy_indicator: setVisible skipped (%s)", type(exc).__name__)
+            if active or not getattr(self, "_editor_pending_busy", False):
+                try:
+                    bar.setVisible(bool(active))
+                except (RuntimeError, ValueError) as exc:
+                    _LOGGER.debug("ImplantVNShellView._set_busy_indicator: setVisible skipped (%s)", type(exc).__name__)
         app = getattr(qt, "QApplication", None) if qt is not None else None
         qt_ns = getattr(qt, "Qt", None) if qt is not None else None
         if active:
@@ -3861,6 +3904,7 @@ class ImplantVNShellView:
     def dispose_panels(self) -> None:
         """Gỡ node MRML/observer của các panel bước (gọi từ cleanup của module)."""
         self._closing = True
+        self._sync_editor_pending_busy(False)
         try:
             from ..logic.reg_step import clear_teeth_target_cache
 
@@ -4038,6 +4082,7 @@ class ImplantVNShellView:
 
         if self.implant_edit_panel is not None:
             self.implant_edit_panel.refresh()
+            self._sync_editor_pending_busy(self._editor_is_pending())
         if self.guide_export_panel is not None:
             self.guide_export_panel.refresh()
         if self.guide_window_panel is not None and hasattr(self.guide_window_panel, "refresh"):

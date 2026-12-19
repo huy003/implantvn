@@ -159,13 +159,27 @@ def _locks_for(key: str, frames: Dict[str, Dict[str, Any]], has_seg: bool = Fals
     return locks
 
 
+def _freeze_mask_array(value: Any) -> Any:
+    """Make plain segmentation mask arrays strictly read-only (zero-copy when owning) for cache safety."""
+    if type(value) is not np.ndarray:
+        return value
+    if not value.flags.writeable:
+        return value
+    if value.base is None:
+        value.setflags(write=False)
+        return value
+    ro = value.copy()
+    ro.setflags(write=False)
+    return ro
+
+
 def attach_segmentation(bundle: "RealSampleBundle", seg: Optional[Dict[str, Any]]) -> "RealSampleBundle":
     """Gắn mask AI (draft_ai) + gợi ý FDI; mở khóa Bước 2/3 nếu có phân đoạn. Các khóa còn lại giữ nguyên."""
     if seg is None:
         return bundle
     from .real_fdi import suggest_edentulous_site
 
-    bundle.masks = dict(seg["masks"])
+    bundle.masks = {k: _freeze_mask_array(v) for k, v in seg["masks"].items()}
     bundle.seg_meta = dict(seg["meta"])
     jaw = "lower" if bundle.pathway == "mandible" else "upper"
     teeth = bundle.masks.get(f"{jaw}_teeth")

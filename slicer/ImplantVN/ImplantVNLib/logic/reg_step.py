@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections import OrderedDict
 import hashlib
 import json
+import logging
 import math
 import threading
 import warnings
@@ -1262,6 +1263,7 @@ def register_reg_step(session: Any) -> None:
 
 # --- A11-16: đề xuất đăng ký IOS -> CBCT tự động (không landmark) -------------------------------------
 
+_LOGGER = logging.getLogger(__name__)
 _TEETH_TARGET_CACHE_MAX = 4
 _TEETH_TARGET_CACHE_LOCK = threading.Lock()
 _TEETH_TARGET_CACHE: "OrderedDict[tuple, tuple[np.ndarray, np.ndarray, dict]]" = OrderedDict()
@@ -1273,9 +1275,15 @@ def clear_teeth_target_cache() -> None:
         _TEETH_TARGET_CACHE.clear()
 
 
-def _mask_cache_digest(arr: np.ndarray, seg_sha: Any) -> tuple[str, Any]:
+def _mask_cache_digest(
+    arr: np.ndarray,
+    seg_sha: Any,
+    *,
+    source_writeable: Optional[bool] = None,
+) -> tuple[str, Any]:
     """Return a cheap mutation-safe fingerprint for a boolean segmentation array."""
-    if isinstance(seg_sha, str) and seg_sha and not arr.flags.writeable:
+    is_immutable = (not arr.flags.writeable) if source_writeable is None else (not source_writeable)
+    if isinstance(seg_sha, str) and seg_sha and is_immutable:
         return ("meta_ro", seg_sha)
     if arr.flags.c_contiguous:
         digest = hashlib.blake2b(memoryview(arr), digest_size=16).digest()
@@ -1322,7 +1330,9 @@ def teeth_target_from_bundle(
     mask = masks.get(f"{jaw}_teeth") if masks else None
     if mask is None:
         raise reg.RegistrationError("Chưa có phân đoạn răng của hàm này (chạy DentalSegmentator ở Bước 3)")
-    arr = np.asarray(getattr(mask, "data", mask)).astype(bool, copy=False)
+    raw_arr = np.asarray(getattr(mask, "data", mask))
+    source_writeable = bool(raw_arr.flags.writeable)
+    arr = raw_arr.astype(bool, copy=False)
     affine = np.asarray(getattr(bundle, "volume_affine_lps", None), dtype=np.float64)
     mask_aff = getattr(mask, "affine", getattr(mask, "affine_ijk_to_lps", None))
     if mask_aff is not None:
@@ -1348,16 +1358,21 @@ def teeth_target_from_bundle(
                 assert_affine_matches(np.asarray(bone_aff, dtype=np.float64), affine, bone_key)
             except GeometryError as exc:
                 raise reg.RegistrationError(str(exc)) from exc
-        cand = np.asarray(getattr(bone_layer, "data", bone_layer))
-        if cand.shape != arr.shape:
+        raw_bone = np.asarray(getattr(bone_layer, "data", bone_layer))
+        if raw_bone.shape != arr.shape:
             raise reg.RegistrationError(
-                f"Mask xương {bone_key!r} có kích thước {cand.shape} không khớp mask răng {arr.shape}"
+                f"Mask xương {bone_key!r} có kích thước {raw_bone.shape} không khớp mask răng {arr.shape}"
             )
         aff_checked = reg_auto._aff(affine)
         max_sp = float(np.linalg.norm(aff_checked[:3, :3], axis=0).max())
-        bone_arr = cand.astype(bool, copy=False)
+        bone_writeable = bool(raw_bone.flags.writeable)
+        bone_arr = raw_bone.astype(bool, copy=False)
         bone_clearance_mm = max(float(preset.surface_match_radius_mm), 2.0 * max_sp)
-        bone_cache_token = (id(bone_layer), bone_arr.shape, _mask_cache_digest(bone_arr, seg_sha))
+        bone_cache_token = (
+            id(bone_layer),
+            bone_arr.shape,
+            _mask_cache_digest(bone_arr, seg_sha, source_writeable=bone_writeable),
+        )
 
     cache_key = (
         id(bundle),
@@ -1367,7 +1382,7 @@ def teeth_target_from_bundle(
         exposed_crowns_only,
         preset_key,
         aff_bytes,
-        _mask_cache_digest(arr, seg_sha),
+        _mask_cache_digest(arr, seg_sha, source_writeable=source_writeable),
         bone_cache_token,
     )
     with _TEETH_TARGET_CACHE_LOCK:
@@ -1407,6 +1422,12 @@ def propose_auto_registration(
     t0 = time.perf_counter()
     pts, nrm, info = teeth_target_from_bundle(bundle, preset, True)
     t_surface = time.perf_counter() - t0
+    # Warm the full-teeth (exposed_crowns_only=False) read-only cache on this background thread
+    # so Step 7 / interactive pose drags never pay a cold extraction on the Qt main thread.
+    try:
+        teeth_target_from_bundle(bundle, preset, False)
+    except Exception as exc:  # noqa: BLE001 - optional cache warm must never break auto-registration
+        _LOGGER.debug("reg_step: full-teeth cache warm skipped (%s)", type(exc).__name__)
     mesh = meshes[idx]
     ios = np.asarray(mesh.vertices_lps, dtype=np.float64), np.asarray(mesh.faces)
     if eval_ios is not None or eval_cbct is not None:
