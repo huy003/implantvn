@@ -10,8 +10,9 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime, timezone
 from fractions import Fraction
+import ipaddress
 import json
 import math
 import numbers
@@ -22,6 +23,7 @@ from sys import float_info
 import tempfile
 from typing import Any
 import unicodedata
+from urllib.parse import urlsplit
 
 from .atomic_io import atomic_replace_with_retry
 from .phi_f06_guard import (
@@ -1135,6 +1137,17 @@ _DRILL_ROLE_STAGE: dict[str, int] = {
     "tap": 4,
     "final": 4,
 }
+_PARTIAL_DEPTH_DRILL_ROLES: frozenset[str] = frozenset({"cortical", "countersink"})
+_SHA256_LOWER_RE = re.compile(r"^[0-9a-f]{64}$")
+_PUB_DATE_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
+_VERIFIED_AT_ISO_RE = re.compile(
+    r"^(?P<head>[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})"
+    r"(?:\.(?P<frac>[0-9]{1,6}))?"
+    r"(?P<tz>[Zz]|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])$"
+)
+_DNS_LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
+_DNS_TLD_RE = re.compile(r"^[A-Za-z]{2,63}$")
+_SYNTHETIC_PREFIX_RE = re.compile(r"^SYNTHETIC", re.IGNORECASE)
 
 
 def _normalize_phi_text(text: str) -> str:
@@ -2185,9 +2198,538 @@ def _check_finite_number(
     return fval
 
 
+def _is_valid_provenance_url(url: Any) -> bool:
+    """Validate an optional vendor provenance HTTPS URL separately from ``scan_catalog_phi``."""
+    if type(url) is not str or not (1 <= len(url) <= 512):
+        return False
+    if not url.isascii() or url != url.strip() or _has_forbidden_unicode(url):
+        return False
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in url):
+        return False
+    if "\\" in url or "?" in url or "#" in url or not url.startswith("https://"):
+        return False
+    parsed = urlsplit(url)
+    if parsed.scheme != "https" or parsed.query or parsed.fragment:
+        return False
+    if (
+        not parsed.netloc
+        or parsed.username is not None
+        or parsed.password is not None
+        or "@" in parsed.netloc
+        or "[" in parsed.netloc
+        or "]" in parsed.netloc
+    ):
+        return False
+    try:
+        port = parsed.port
+    except ValueError:
+        return False
+    if port is not None and port == 0:
+        return False
+    host = parsed.hostname
+    if type(host) is not str or not (1 <= len(host) <= 253):
+        return False
+    expected_netloc = f"{host}:{port}" if port is not None else host
+    if parsed.netloc.lower() != expected_netloc.lower():
+        return False
+    try:
+        ipaddress.ip_address(host)
+        is_ip = True
+    except ValueError:
+        is_ip = False
+    if is_ip:
+        return False
+    labels = host.split(".")
+    if len(labels) < 2:
+        return False
+    if not all(_DNS_LABEL_RE.fullmatch(lbl) for lbl in labels):
+        return False
+    return _DNS_TLD_RE.fullmatch(labels[-1]) is not None
+
+
+def _parse_provenance_verified_at(value: Any) -> datetime | None:
+    """Parse strict timezone-aware ISO-8601 datetime (Python 3.9+ compatible)."""
+    if type(value) is not str:
+        return None
+    m = _VERIFIED_AT_ISO_RE.fullmatch(value)
+    if m is None:
+        return None
+    frac = m.group("frac")
+    tz = m.group("tz")
+    norm_tz = "+00:00" if tz in ("Z", "z") else tz
+    norm_frac = f".{frac.ljust(6, '0')}" if frac is not None else ""
+    try:
+        dt = datetime.fromisoformat(f"{m.group('head')}{norm_frac}{norm_tz}")
+    except ValueError:
+        return None
+    offset = dt.utcoffset()
+    if dt.tzinfo is None or offset is None or abs(offset.total_seconds()) >= 86400:
+        return None
+    return dt
+
+
+def _validate_provenance_block(
+    prov_raw: Any,
+    *,
+    target: str,
+    prefix: str,
+    strict_provenance: bool,
+    errors: list[dict[str, str]],
+) -> None:
+    """Validate structured vendor document provenance block without echoing raw values."""
+    def add_err(code: str, field_path: str, message: str) -> None:
+        errors.append({
+            "code": code,
+            "target": target,
+            "field_path": field_path,
+            "message": message,
+        })
+
+    if type(prov_raw) is not dict:
+        add_err("INVALID_PROVENANCE", prefix, "Provenance block must be a JSON object.")
+        return
+
+    for req_key in ("document_code", "revision"):
+        if not _identifier(prov_raw.get(req_key)):
+            add_err(
+                "INVALID_PROVENANCE",
+                f"{prefix}.{req_key}",
+                f"Provenance field '{req_key}' must be a non-empty trimmed string.",
+            )
+
+    sha_val = prov_raw.get("pdf_sha256")
+    if type(sha_val) is not str or _SHA256_LOWER_RE.fullmatch(sha_val) is None:
+        add_err(
+            "INVALID_PROVENANCE_SHA256",
+            f"{prefix}.pdf_sha256",
+            "Provenance pdf_sha256 must be 64 lowercase hexadecimal characters.",
+        )
+
+    if "source_url" in prov_raw and prov_raw["source_url"] is not None and prov_raw["source_url"] != "":
+        if not _is_valid_provenance_url(prov_raw["source_url"]):
+            add_err(
+                "INVALID_PROVENANCE_URL",
+                f"{prefix}.source_url",
+                "Provenance source_url must be a clean ASCII HTTPS URL without userinfo, query, fragment, or IP host.",
+            )
+
+    pub_date: date | None = None
+    pub_raw = prov_raw.get("publication_date")
+    if type(pub_raw) is str and _PUB_DATE_RE.fullmatch(pub_raw) is not None:
+        try:
+            pub_date = date.fromisoformat(pub_raw)
+        except ValueError:
+            pub_date = None
+    if pub_date is None:
+        add_err(
+            "INVALID_PROVENANCE_DATE",
+            f"{prefix}.publication_date",
+            "Provenance publication_date must be a valid calendar date in YYYY-MM-DD format.",
+        )
+
+    page_refs = prov_raw.get("pdf_page_refs")
+    if (
+        type(page_refs) is not dict
+        or not page_refs
+        or any(not _identifier(k) or type(v) is not int or v < 1 for k, v in page_refs.items())
+    ):
+        add_err(
+            "INVALID_PROVENANCE_PAGE_REFS",
+            f"{prefix}.pdf_page_refs",
+            "Provenance pdf_page_refs must be a non-empty object mapping names to integer page numbers >= 1.",
+        )
+
+    human_verified = prov_raw.get("human_verified")
+    if type(human_verified) is not bool:
+        add_err(
+            "INVALID_PROVENANCE_HUMAN_VERIFIED",
+            f"{prefix}.human_verified",
+            "Provenance human_verified must be exact boolean true or false.",
+        )
+    elif strict_provenance and human_verified is not True:
+        add_err(
+            "PROVENANCE_NOT_HUMAN_VERIFIED",
+            f"{prefix}.human_verified",
+            "Strict provenance requires human_verified to be true.",
+        )
+
+    from .decision.model import _is_ai, _validate_reviewer
+
+    if "transcribed_by" in prov_raw and prov_raw["transcribed_by"] is not None:
+        transcriber = prov_raw["transcribed_by"]
+        if not _identifier(transcriber) or _is_ai(transcriber):
+            add_err(
+                "INVALID_PROVENANCE_TRANSCRIBER",
+                f"{prefix}.transcribed_by",
+                "Provenance transcribed_by must be a clean non-AI identifier.",
+            )
+
+    verified_by = prov_raw.get("verified_by")
+    if verified_by is not None:
+        vb_norm = _normalize_phi_text(verified_by) if type(verified_by) is str else ""
+        vb_ok = (
+            _identifier(verified_by)
+            and _SYNTHETIC_PREFIX_RE.match(vb_norm) is None
+        )
+        if vb_ok:
+            try:
+                _validate_reviewer(
+                    verified_by,
+                    err_cls=ValueError,
+                    context="catalog provenance verified_by",
+                )
+            except ValueError:
+                vb_ok = False
+        if not vb_ok:
+            add_err(
+                "INVALID_PROVENANCE_REVIEWER",
+                f"{prefix}.verified_by",
+                "Provenance verified_by rejected by non-SYNTHETIC, non-AI, or reviewers allowlist policy.",
+            )
+    elif human_verified is True or strict_provenance:
+        add_err(
+            "INVALID_PROVENANCE_REVIEWER",
+            f"{prefix}.verified_by",
+            "Provenance verified_by is required when human_verified is true or strict_provenance is enabled.",
+        )
+
+    verified_at = prov_raw.get("verified_at")
+    if verified_at is not None:
+        dt = _parse_provenance_verified_at(verified_at)
+        now_utc = datetime.now(timezone.utc)
+        if (
+            dt is None
+            or dt.astimezone(timezone.utc) > now_utc
+            or (pub_date is not None and dt.date() < pub_date)
+        ):
+            add_err(
+                "INVALID_PROVENANCE_VERIFIED_AT",
+                f"{prefix}.verified_at",
+                "Provenance verified_at must be a timezone-aware ISO-8601 timestamp not in the future and >= publication_date.",
+            )
+    elif human_verified is True or strict_provenance:
+        add_err(
+            "INVALID_PROVENANCE_VERIFIED_AT",
+            f"{prefix}.verified_at",
+            "Provenance verified_at is required when human_verified is true or strict_provenance is enabled.",
+        )
+
+
+def _validate_catalog_implant_items(
+    catalog_raw: dict[str, Any],
+    *,
+    errors: list[dict[str, str]],
+) -> tuple[dict[str, dict[str, float]], set[str]]:
+    """Validate ``catalog.items`` and return ``(implant_map, seen_item_ids)``."""
+    def add_err(code: str, target: str, field_path: str, message: str) -> None:
+        errors.append({
+            "code": code,
+            "target": target,
+            "field_path": field_path,
+            "message": message,
+        })
+
+    items_raw = catalog_raw.get("items")
+    implant_map: dict[str, dict[str, float]] = {}
+    seen_item_ids: set[str] = set()
+    if not isinstance(items_raw, list) or not items_raw:
+        add_err("MISSING_ITEMS", "catalog", "$.items", "Catalog must contain a non-empty list of implant items.")
+        return implant_map, seen_item_ids
+
+    cat_mfg = catalog_raw.get("manufacturer")
+    cat_sys = catalog_raw.get("system")
+    for idx, entry in enumerate(items_raw):
+        p = f"$.items[{idx}]"
+        if not isinstance(entry, dict):
+            add_err("INVALID_ITEM", "catalog", p, "Each implant item must be a JSON object.")
+            continue
+        if "component" in entry:
+            comp_val = entry["component"]
+            if type(comp_val) is not str or comp_val != "implant":
+                add_err(
+                    "INVALID_ITEM_COMPONENT",
+                    "catalog",
+                    f"{p}.component",
+                    "Catalog items entries must declare component='implant' or omit component.",
+                )
+        if "catalog_ref" in entry and entry["catalog_ref"] is not None:
+            c_ref = entry["catalog_ref"]
+            if not _identifier(c_ref) or (_identifier(entry.get("ref")) and c_ref != entry["ref"]):
+                add_err(
+                    "INVALID_ITEM_FIELD",
+                    "catalog",
+                    f"{p}.catalog_ref",
+                    "Optional item catalog_ref must be a clean trimmed string matching ref.",
+                )
+        for req in ("manufacturer", "model", "ref", "kind", "platform"):
+            v = entry.get(req)
+            if isinstance(v, bool) or not _identifier(v):
+                add_err("INVALID_ITEM_FIELD", "catalog", f"{p}.{req}", f"Implant field '{req}' must be a non-empty trimmed string.")
+        if _identifier(cat_mfg) and _identifier(entry.get("manufacturer")) and entry["manufacturer"] != cat_mfg:
+            add_err("MANUFACTURER_MISMATCH", "catalog", f"{p}.manufacturer", "Implant manufacturer does not match catalog manufacturer.")
+        if "system" in entry and _identifier(cat_sys) and entry.get("system") != cat_sys:
+            add_err("SYSTEM_MISMATCH", "catalog", f"{p}.system", "Implant system does not match catalog system.")
+
+        ref = entry.get("ref")
+        if _identifier(ref):
+            if ref in implant_map:
+                add_err("DUPLICATE_REF", "catalog", f"{p}.ref", "Duplicate implant ref detected.")
+        item_id = entry.get("id")
+        if item_id is not None:
+            if isinstance(item_id, bool) or not _identifier(item_id):
+                add_err("INVALID_ID", "catalog", f"{p}.id", "Optional item id must be a non-empty trimmed string.")
+            elif item_id in seen_item_ids:
+                add_err("DUPLICATE_ID", "catalog", f"{p}.id", "Duplicate implant id detected.")
+            else:
+                seen_item_ids.add(item_id)
+
+        diam = _check_finite_number(
+            entry.get("diameter_mm"),
+            target="catalog",
+            field_path=f"{p}.diameter_mm",
+            errors=errors,
+            min_val=1.0,
+            max_val=15.0,
+            range_code="INVALID_IMPLANT_DIAMETER",
+        )
+        length = _check_finite_number(
+            entry.get("length_mm"),
+            target="catalog",
+            field_path=f"{p}.length_mm",
+            errors=errors,
+            min_val=2.0,
+            max_val=65.0,
+            range_code="INVALID_IMPLANT_LENGTH",
+        )
+        apex = _check_finite_number(
+            entry.get("apex_diameter_mm"),
+            target="catalog",
+            field_path=f"{p}.apex_diameter_mm",
+            errors=errors,
+            min_val=0.5,
+            max_val=15.0,
+            required=False,
+            range_code="INVALID_APEX_DIAMETER",
+        )
+        apical = _check_finite_number(
+            entry.get("apical_diameter_mm"),
+            target="catalog",
+            field_path=f"{p}.apical_diameter_mm",
+            errors=errors,
+            min_val=0.5,
+            max_val=15.0,
+            required=False,
+            range_code="INVALID_APEX_DIAMETER",
+        )
+        if diam is not None and apex is not None and _dec(apex) > _dec(diam):
+            add_err(
+                "IMPLANT_APEX_EXCEEDS_DIAMETER",
+                "catalog",
+                f"{p}.apex_diameter_mm",
+                "Implant apex_diameter_mm must not exceed platform diameter_mm.",
+            )
+        if diam is not None and apical is not None and _dec(apical) > _dec(diam):
+            add_err(
+                "IMPLANT_APEX_EXCEEDS_DIAMETER",
+                "catalog",
+                f"{p}.apical_diameter_mm",
+                "Implant apical_diameter_mm must not exceed platform diameter_mm.",
+            )
+        if apex is not None and apical is not None and _dec(apex) != _dec(apical):
+            add_err(
+                "IMPLANT_APEX_MISMATCH",
+                "catalog",
+                f"{p}.apical_diameter_mm",
+                "Implant apical_diameter_mm must match apex_diameter_mm when both are provided.",
+            )
+        plat_diam = _check_finite_number(
+            entry.get("platform_diameter_mm"),
+            target="catalog",
+            field_path=f"{p}.platform_diameter_mm",
+            errors=errors,
+            min_val=0.5,
+            max_val=25.0,
+            required=False,
+            range_code="INVALID_PLATFORM_DIAMETER",
+        )
+        seat = _check_finite_number(
+            entry.get("seat_diameter_mm"),
+            target="catalog",
+            field_path=f"{p}.seat_diameter_mm",
+            errors=errors,
+            min_val=0.5,
+            max_val=25.0,
+            required=False,
+            range_code="INVALID_SEAT_DIAMETER",
+        )
+        if seat is not None and diam is not None and seat < 0.5 * diam:
+            add_err(
+                "INVALID_SEAT_DIAMETER",
+                "catalog",
+                f"{p}.seat_diameter_mm",
+                "Implant seat_diameter_mm is physically inconsistent with diameter_mm.",
+            )
+        collar_h = _check_finite_number(
+            entry.get("collar_height_mm"),
+            target="catalog",
+            field_path=f"{p}.collar_height_mm",
+            errors=errors,
+            min_val=0.0,
+            max_val=20.0,
+            strictly_positive=False,
+            allow_zero=True,
+            required=False,
+            range_code="INVALID_COLLAR_HEIGHT",
+        )
+        dome_h = _check_finite_number(
+            entry.get("apical_dome_height_mm"),
+            target="catalog",
+            field_path=f"{p}.apical_dome_height_mm",
+            errors=errors,
+            min_val=0.0,
+            max_val=65.0,
+            strictly_positive=False,
+            allow_zero=True,
+            required=False,
+            range_code="INVALID_APICAL_DOME_HEIGHT",
+        )
+        if length is not None:
+            len_frac = _dec(length)
+            eff_collar = _dec(collar_h) if collar_h is not None else Fraction(0)
+            eff_dome = _dec(dome_h) if dome_h is not None else Fraction(0)
+            if collar_h is not None and eff_collar >= len_frac:
+                add_err(
+                    "INVALID_COLLAR_HEIGHT",
+                    "catalog",
+                    f"{p}.collar_height_mm",
+                    "Implant collar_height_mm must be strictly less than length_mm.",
+                )
+            if dome_h is not None and eff_dome >= len_frac:
+                add_err(
+                    "INVALID_APICAL_DOME_HEIGHT",
+                    "catalog",
+                    f"{p}.apical_dome_height_mm",
+                    "Implant apical_dome_height_mm must be strictly less than length_mm.",
+                )
+            elif (collar_h is not None or dome_h is not None) and (eff_collar + eff_dome) >= len_frac:
+                add_err(
+                    "INVALID_IMPLANT_GEOMETRY",
+                    "catalog",
+                    f"{p}.apical_dome_height_mm" if dome_h is not None else f"{p}.collar_height_mm",
+                    "Implant collar_height_mm + apical_dome_height_mm must be strictly less than length_mm.",
+                )
+            else:
+                len_f = float(length)
+                collar_f = float(collar_h) if collar_h is not None else 0.0
+                dome_f = float(dome_h) if dome_h is not None else 0.0
+                z_dome_f = len_f - dome_f
+                body_h_f = z_dome_f - collar_f
+                if (collar_h is not None or dome_h is not None) and (
+                    collar_f + dome_f >= len_f or not (math.isfinite(body_h_f) and body_h_f > 0.0)
+                ):
+                    add_err(
+                        "INVALID_IMPLANT_GEOMETRY",
+                        "catalog",
+                        f"{p}.apical_dome_height_mm" if dome_h is not None else f"{p}.collar_height_mm",
+                        "Implant collar_height_mm + apical_dome_height_mm collapses body height in float64.",
+                    )
+                elif dome_h is not None and dome_f > 0.0 and not (collar_f < z_dome_f < len_f):
+                    add_err(
+                        "INVALID_APICAL_DOME_HEIGHT",
+                        "catalog",
+                        f"{p}.apical_dome_height_mm",
+                        "Implant apical_dome_height_mm degenerates in float64 precision (length_mm - dome not in (collar, length)).",
+                    )
+        if (
+            plat_diam is not None
+            and diam is not None
+            and (collar_h is None or collar_h == 0.0)
+            and _dec(plat_diam) != _dec(diam)
+        ):
+            add_err(
+                "INVALID_PLATFORM_DIAMETER",
+                "catalog",
+                f"{p}.platform_diameter_mm",
+                "Implant collar_height_mm must be > 0 when platform_diameter_mm differs from diameter_mm.",
+            )
+
+        if _identifier(ref) and ref not in implant_map:
+            implant_map[ref] = {
+                "diameter_mm": diam if diam is not None else -1.0,
+                "length_mm": length if length is not None else -1.0,
+            }
+
+    return implant_map, seen_item_ids
+
+
+def validate_catalog_planning_subset(
+    catalog_path: str | os.PathLike[str],
+) -> dict[str, Any]:
+    """Validate the PHI/F06/placeholder/units/implant-geometry subset for real-case planning.
+
+    Does not require ``components``, ``drill_kit``, ``drill_protocol``, or ``READY_FOR_L6``
+    so implant-only real planning continues to work while guide/drill export enforces the
+    full bundle and strict provenance gate.
+    """
+    errors: list[dict[str, str]] = []
+    catalog_raw, cat_load_errors = _strict_load_json_for_report(catalog_path, target="catalog")
+    errors.extend(cat_load_errors)
+    phi_detected = False
+    is_placeholder = False
+    implant_count = 0
+
+    if catalog_raw is not None:
+        phi_findings = scan_catalog_phi(catalog_raw, target="catalog")
+        errors.extend(phi_findings)
+        phi_detected = len(phi_findings) > 0
+
+        errors.extend(scan_catalog_f06(catalog_raw, target="catalog"))
+
+        ph_findings = scan_placeholder_markers(catalog_raw, target="catalog")
+        errors.extend(ph_findings)
+        is_placeholder = len(ph_findings) > 0
+
+        if type(catalog_raw.get("units")) is not str or catalog_raw.get("units") != REQUIRED_UNIT:
+            errors.append({
+                "code": "INVALID_UNITS",
+                "target": "catalog",
+                "field_path": "$.units",
+                "message": "Catalog units must be exact string 'mm'.",
+            })
+        errors.extend(_scan_nested_units(catalog_raw, target="catalog", prefix="$", include_root=False))
+
+        if "provenance" in catalog_raw:
+            _validate_provenance_block(
+                catalog_raw.get("provenance"),
+                target="catalog",
+                prefix="$.provenance",
+                strict_provenance=False,
+                errors=errors,
+            )
+
+        implant_map, _ = _validate_catalog_implant_items(catalog_raw, errors=errors)
+        implant_count = len(implant_map)
+
+    error_codes = sorted({e["code"] for e in errors})
+    return {
+        "schema": COMMERCIAL_VALIDATION_SCHEMA,
+        "valid": not errors and not phi_detected and not is_placeholder,
+        "phi_detected": phi_detected,
+        "is_placeholder": is_placeholder,
+        "summary": {
+            "implant_count": implant_count,
+            "error_count": len(errors),
+            "error_codes": error_codes,
+        },
+        "errors": errors,
+    }
+
+
 def validate_commercial_catalog_bundle(
     catalog_path: str | os.PathLike[str] | None,
     kit_path: str | os.PathLike[str] | None = None,
+    *,
+    strict_provenance: bool = False,
 ) -> dict[str, Any]:
     """Validate a commercial Implant + Sleeve + Drill Kit bundle and return a pure PHI-safe JSON report.
 
@@ -2195,6 +2737,8 @@ def validate_commercial_catalog_bundle(
     and strictly denies ``clinic_unlock_allowed`` if any placeholder, PHI, JSON error,
     or physical invariant violation is detected.
     """
+    if type(strict_provenance) is not bool:
+        raise CatalogError("strict_provenance phải là bool")
     errors: list[dict[str, str]] = []
     warnings: list[dict[str, str]] = []
 
@@ -2300,6 +2844,7 @@ def validate_commercial_catalog_bundle(
         bundle_mode=bundle_mode,
         catalog_provided=catalog_provided,
         kit_provided=kit_provided,
+        strict_provenance=strict_provenance,
     )
 
 
@@ -2312,7 +2857,10 @@ def _validate_commercial_dicts(
     bundle_mode: str = "combined",
     catalog_provided: bool = True,
     kit_provided: bool = False,
+    strict_provenance: bool = False,
 ) -> dict[str, Any]:
+    if type(strict_provenance) is not bool:
+        raise CatalogError("strict_provenance phải là bool")
     errors: list[dict[str, str]] = list(base_errors or ())
     warnings: list[dict[str, str]] = list(base_warnings or ())
     kit_target = "kit" if kit_provided else "catalog"
@@ -2419,237 +2967,40 @@ def _validate_commercial_dicts(
         if isinstance(val, bool) or not _identifier(val):
             add_err("MISSING_PROVENANCE", "catalog", f"$.{key}", f"Required provenance field '{key}' must be a non-empty trimmed string.")
 
-    # 4. Validate implants (items).
-    items_raw = catalog_raw.get("items")
-    implant_map: dict[str, dict[str, float]] = {}
-    seen_item_ids: set[str] = set()
-    if not isinstance(items_raw, list) or not items_raw:
-        add_err("MISSING_ITEMS", "catalog", "$.items", "Catalog must contain a non-empty list of implant items.")
-    else:
-        cat_mfg = catalog_raw.get("manufacturer")
-        cat_sys = catalog_raw.get("system")
-        for idx, entry in enumerate(items_raw):
-            p = f"$.items[{idx}]"
-            if not isinstance(entry, dict):
-                add_err("INVALID_ITEM", "catalog", p, "Each implant item must be a JSON object.")
+    # 3b. Structured vendor document provenance block (R-CAT1-8..12).
+    if "provenance" in catalog_raw:
+        _validate_provenance_block(
+            catalog_raw.get("provenance"),
+            target="catalog",
+            prefix="$.provenance",
+            strict_provenance=strict_provenance,
+            errors=errors,
+        )
+    elif strict_provenance:
+        add_err("MISSING_PROVENANCE", "catalog", "$.provenance", "Strict provenance mode requires a structured 'provenance' block.")
+    if kit_raw is not None and "provenance" in kit_raw:
+        _validate_provenance_block(
+            kit_raw.get("provenance"),
+            target="kit",
+            prefix="$.provenance",
+            strict_provenance=strict_provenance,
+            errors=errors,
+        )
+    if strict_provenance:
+        for obj_target, obj_data in (("catalog", catalog_raw), ("kit", kit_raw)):
+            if obj_data is None:
                 continue
-            if "component" in entry:
-                comp_val = entry["component"]
-                if type(comp_val) is not str or comp_val != "implant":
+            for flag_key in ("not_real_clinical_products", "is_template"):
+                if flag_key in obj_data and obj_data[flag_key] is not False:
                     add_err(
-                        "INVALID_ITEM_COMPONENT",
-                        "catalog",
-                        f"{p}.component",
-                        "Catalog items entries must declare component='implant' or omit component.",
+                        "PLACEHOLDER_NOT_ALLOWED",
+                        obj_target,
+                        f"$.{flag_key}",
+                        f"Strict provenance requires '{flag_key}' to be false or omitted.",
                     )
-            if "catalog_ref" in entry and entry["catalog_ref"] is not None:
-                c_ref = entry["catalog_ref"]
-                if not _identifier(c_ref) or (_identifier(entry.get("ref")) and c_ref != entry["ref"]):
-                    add_err(
-                        "INVALID_ITEM_FIELD",
-                        "catalog",
-                        f"{p}.catalog_ref",
-                        "Optional item catalog_ref must be a clean trimmed string matching ref.",
-                    )
-            for req in ("manufacturer", "model", "ref", "kind", "platform"):
-                v = entry.get(req)
-                if isinstance(v, bool) or not _identifier(v):
-                    add_err("INVALID_ITEM_FIELD", "catalog", f"{p}.{req}", f"Implant field '{req}' must be a non-empty trimmed string.")
-            if _identifier(cat_mfg) and _identifier(entry.get("manufacturer")) and entry["manufacturer"] != cat_mfg:
-                add_err("MANUFACTURER_MISMATCH", "catalog", f"{p}.manufacturer", "Implant manufacturer does not match catalog manufacturer.")
-            if "system" in entry and _identifier(cat_sys) and entry.get("system") != cat_sys:
-                add_err("SYSTEM_MISMATCH", "catalog", f"{p}.system", "Implant system does not match catalog system.")
 
-            ref = entry.get("ref")
-            if _identifier(ref):
-                if ref in implant_map:
-                    add_err("DUPLICATE_REF", "catalog", f"{p}.ref", "Duplicate implant ref detected.")
-            item_id = entry.get("id")
-            if item_id is not None:
-                if isinstance(item_id, bool) or not _identifier(item_id):
-                    add_err("INVALID_ID", "catalog", f"{p}.id", "Optional item id must be a non-empty trimmed string.")
-                elif item_id in seen_item_ids:
-                    add_err("DUPLICATE_ID", "catalog", f"{p}.id", "Duplicate implant id detected.")
-                else:
-                    seen_item_ids.add(item_id)
-
-            diam = _check_finite_number(
-                entry.get("diameter_mm"),
-                target="catalog",
-                field_path=f"{p}.diameter_mm",
-                errors=errors,
-                min_val=1.0,
-                max_val=15.0,
-                range_code="INVALID_IMPLANT_DIAMETER",
-            )
-            length = _check_finite_number(
-                entry.get("length_mm"),
-                target="catalog",
-                field_path=f"{p}.length_mm",
-                errors=errors,
-                min_val=2.0,
-                max_val=65.0,
-                range_code="INVALID_IMPLANT_LENGTH",
-            )
-            apex = _check_finite_number(
-                entry.get("apex_diameter_mm"),
-                target="catalog",
-                field_path=f"{p}.apex_diameter_mm",
-                errors=errors,
-                min_val=0.5,
-                max_val=15.0,
-                required=False,
-                range_code="INVALID_APEX_DIAMETER",
-            )
-            apical = _check_finite_number(
-                entry.get("apical_diameter_mm"),
-                target="catalog",
-                field_path=f"{p}.apical_diameter_mm",
-                errors=errors,
-                min_val=0.5,
-                max_val=15.0,
-                required=False,
-                range_code="INVALID_APEX_DIAMETER",
-            )
-            if diam is not None and apex is not None and _dec(apex) > _dec(diam):
-                add_err(
-                    "IMPLANT_APEX_EXCEEDS_DIAMETER",
-                    "catalog",
-                    f"{p}.apex_diameter_mm",
-                    "Implant apex_diameter_mm must not exceed platform diameter_mm.",
-                )
-            if diam is not None and apical is not None and _dec(apical) > _dec(diam):
-                add_err(
-                    "IMPLANT_APEX_EXCEEDS_DIAMETER",
-                    "catalog",
-                    f"{p}.apical_diameter_mm",
-                    "Implant apical_diameter_mm must not exceed platform diameter_mm.",
-                )
-            if apex is not None and apical is not None and _dec(apex) != _dec(apical):
-                add_err(
-                    "IMPLANT_APEX_MISMATCH",
-                    "catalog",
-                    f"{p}.apical_diameter_mm",
-                    "Implant apical_diameter_mm must match apex_diameter_mm when both are provided.",
-                )
-            plat_diam = _check_finite_number(
-                entry.get("platform_diameter_mm"),
-                target="catalog",
-                field_path=f"{p}.platform_diameter_mm",
-                errors=errors,
-                min_val=0.5,
-                max_val=25.0,
-                required=False,
-                range_code="INVALID_PLATFORM_DIAMETER",
-            )
-            seat = _check_finite_number(
-                entry.get("seat_diameter_mm"),
-                target="catalog",
-                field_path=f"{p}.seat_diameter_mm",
-                errors=errors,
-                min_val=0.5,
-                max_val=25.0,
-                required=False,
-                range_code="INVALID_SEAT_DIAMETER",
-            )
-            if seat is not None and diam is not None and seat < 0.5 * diam:
-                add_err(
-                    "INVALID_SEAT_DIAMETER",
-                    "catalog",
-                    f"{p}.seat_diameter_mm",
-                    "Implant seat_diameter_mm is physically inconsistent with diameter_mm.",
-                )
-            collar_h = _check_finite_number(
-                entry.get("collar_height_mm"),
-                target="catalog",
-                field_path=f"{p}.collar_height_mm",
-                errors=errors,
-                min_val=0.0,
-                max_val=20.0,
-                strictly_positive=False,
-                allow_zero=True,
-                required=False,
-                range_code="INVALID_COLLAR_HEIGHT",
-            )
-            dome_h = _check_finite_number(
-                entry.get("apical_dome_height_mm"),
-                target="catalog",
-                field_path=f"{p}.apical_dome_height_mm",
-                errors=errors,
-                min_val=0.0,
-                max_val=65.0,
-                strictly_positive=False,
-                allow_zero=True,
-                required=False,
-                range_code="INVALID_APICAL_DOME_HEIGHT",
-            )
-            if length is not None:
-                len_frac = _dec(length)
-                eff_collar = _dec(collar_h) if collar_h is not None else Fraction(0)
-                eff_dome = _dec(dome_h) if dome_h is not None else Fraction(0)
-                if collar_h is not None and eff_collar >= len_frac:
-                    add_err(
-                        "INVALID_COLLAR_HEIGHT",
-                        "catalog",
-                        f"{p}.collar_height_mm",
-                        "Implant collar_height_mm must be strictly less than length_mm.",
-                    )
-                if dome_h is not None and eff_dome >= len_frac:
-                    add_err(
-                        "INVALID_APICAL_DOME_HEIGHT",
-                        "catalog",
-                        f"{p}.apical_dome_height_mm",
-                        "Implant apical_dome_height_mm must be strictly less than length_mm.",
-                    )
-                elif (collar_h is not None or dome_h is not None) and (eff_collar + eff_dome) >= len_frac:
-                    add_err(
-                        "INVALID_IMPLANT_GEOMETRY",
-                        "catalog",
-                        f"{p}.apical_dome_height_mm" if dome_h is not None else f"{p}.collar_height_mm",
-                        "Implant collar_height_mm + apical_dome_height_mm must be strictly less than length_mm.",
-                    )
-                else:
-                    # Mirror ParametricImplantSpec float64 strictness so sub-ULP domes/collars never unlock L6
-                    # only to raise CatalogSelectError during parametric mesh construction.
-                    len_f = float(length)
-                    collar_f = float(collar_h) if collar_h is not None else 0.0
-                    dome_f = float(dome_h) if dome_h is not None else 0.0
-                    z_dome_f = len_f - dome_f
-                    body_h_f = z_dome_f - collar_f
-                    if (collar_h is not None or dome_h is not None) and (
-                        collar_f + dome_f >= len_f or not (math.isfinite(body_h_f) and body_h_f > 0.0)
-                    ):
-                        add_err(
-                            "INVALID_IMPLANT_GEOMETRY",
-                            "catalog",
-                            f"{p}.apical_dome_height_mm" if dome_h is not None else f"{p}.collar_height_mm",
-                            "Implant collar_height_mm + apical_dome_height_mm collapses body height in float64.",
-                        )
-                    elif dome_h is not None and dome_f > 0.0 and not (collar_f < z_dome_f < len_f):
-                        add_err(
-                            "INVALID_APICAL_DOME_HEIGHT",
-                            "catalog",
-                            f"{p}.apical_dome_height_mm",
-                            "Implant apical_dome_height_mm degenerates in float64 precision (length_mm - dome not in (collar, length)).",
-                        )
-            if (
-                plat_diam is not None
-                and diam is not None
-                and (collar_h is None or collar_h == 0.0)
-                and _dec(plat_diam) != _dec(diam)
-            ):
-                add_err(
-                    "INVALID_PLATFORM_DIAMETER",
-                    "catalog",
-                    f"{p}.platform_diameter_mm",
-                    "Implant collar_height_mm must be > 0 when platform_diameter_mm differs from diameter_mm.",
-                )
-
-            if _identifier(ref) and ref not in implant_map:
-                implant_map[ref] = {
-                    "diameter_mm": diam if diam is not None else -1.0,
-                    "length_mm": length if length is not None else -1.0,
-                }
+    # 4. Validate implants (items).
+    implant_map, seen_item_ids = _validate_catalog_implant_items(catalog_raw, errors=errors)
 
     # 5. Validate sleeves & accessory components.
     aliases = {"drill_sleeve": "sleeve", "model_pin": "pin"}
@@ -3055,10 +3406,11 @@ def _validate_commercial_dicts(
             if imp_info is not None and slv_info is not None and isinstance(imp_ref, str):
                 covered_implant_refs.add(imp_ref)
             if len(steps_raw) < 3:
-                add_warn("SHORT_DRILL_PROTOCOL", kit_target, steps_path, "Recommended commercial drill_protocol has >= 3 steps (pilot, twist, shaping/final).")
+                add_err("SHORT_DRILL_PROTOCOL", kit_target, steps_path, "Commercial drill_protocol must have >= 3 steps (initial/lance/pilot, twist, shaping/tap/final).")
 
             prev_diam: Fraction | None = None
             prev_stage: int = -1
+            step_stages: list[tuple[int, int, str, str]] = []
             seen_step_refs: set[str] = set()
             seen_step_ids: set[str] = set()
             for s_idx, step in enumerate(steps_raw):
@@ -3093,10 +3445,18 @@ def _validate_commercial_dicts(
                 if isinstance(role, bool) or not _identifier(role) or role not in _ALLOWED_DRILL_ROLES:
                     add_err("INVALID_DRILL_ROLE", kit_target, f"{sp}.role", "Unsupported or missing drill step role.")
                 else:
+                    if role in _PARTIAL_DEPTH_DRILL_ROLES:
+                        add_err(
+                            "DRILL_PARTIAL_DEPTH_ROLE_UNMODELLED",
+                            kit_target,
+                            f"{sp}.role",
+                            "Partial-depth drill role (cortical/countersink) is not modelled and cannot reach READY_FOR_L6.",
+                        )
                     stage = _DRILL_ROLE_STAGE[role]
                     if stage < prev_stage:
-                        add_err("DRILL_PROTOCOL_BAD_ROLE_ORDER", kit_target, f"{sp}.role", "Drill roles must progress monotonically (pilot -> twist -> shaping/final).")
+                        add_err("DRILL_PROTOCOL_BAD_ROLE_ORDER", kit_target, f"{sp}.role", "Drill roles must progress monotonically across stages.")
                     prev_stage = stage
+                    step_stages.append((s_idx, stage, role, f"{sp}.role"))
 
                 d_mm = _check_finite_number(
                     step.get("diameter_mm"),
@@ -3191,6 +3551,13 @@ def _validate_commercial_dicts(
                                 f"{sp}.working_length_mm",
                                 "Drill working_length_mm is shorter than implant + sleeve + lip + drill_tip depth.",
                             )
+                        elif wl_frac == total_reach:
+                            add_err(
+                                "DRILL_FLUSH_SHOULDER_NO_COLLAR",
+                                "bundle",
+                                f"{sp}.working_length_mm",
+                                "Drill working_length_mm equals total reach (collar_height_mm == 0); flush shoulder is prohibited in printed-collar mode.",
+                            )
                         elif collar_mm is not None:
                             expected_collar = float(wl_frac - total_reach)
                             if abs(collar_mm - expected_collar) > 1e-6:
@@ -3200,6 +3567,31 @@ def _validate_commercial_dicts(
                                     f"{sp}.collar_height_mm",
                                     "Drill collar_height_mm does not match working_length_mm minus total drill depth.",
                                 )
+
+            if step_stages:
+                first_idx, first_stage, _first_role, first_path = step_stages[0]
+                last_idx, last_stage, _last_role, last_path = step_stages[-1]
+                if first_idx == 0 and first_stage > 1:
+                    add_err(
+                        "DRILL_PROTOCOL_BAD_ROLE_ORDER",
+                        kit_target,
+                        first_path,
+                        "First drill step must be initial, lance, or pilot (stage <= 1).",
+                    )
+                if last_idx == len(steps_raw) - 1 and last_stage < 3:
+                    add_err(
+                        "DRILL_PROTOCOL_BAD_ROLE_ORDER",
+                        kit_target,
+                        last_path,
+                        "Last drill step must have stage >= 3 (shaping, tap, or final).",
+                    )
+                if sum(1 for _si, _st, r, _fp in step_stages if r == "pilot") > 1:
+                    add_err(
+                        "DRILL_PROTOCOL_BAD_ROLE_ORDER",
+                        kit_target,
+                        steps_path,
+                        "Duplicate 'pilot' role in drill_protocol is prohibited.",
+                    )
 
         if implant_map:
             missing_proto_refs = set(implant_map.keys()) - covered_implant_refs

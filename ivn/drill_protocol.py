@@ -14,7 +14,13 @@ from typing import Any, Optional, Tuple
 import numpy as np
 
 from ivn import frames
-from ivn.catalog import CatalogError, CatalogReview
+from ivn.catalog import (
+    CatalogError,
+    CatalogReview,
+    _ALLOWED_DRILL_ROLES,
+    _DRILL_ROLE_STAGE,
+    _PARTIAL_DEPTH_DRILL_ROLES,
+)
 from ivn.decision.model import ImplantPlan
 from ivn.guide import (
     DrillKitSpec, GuideError, SleeveSpec, _num, check_catalog_drill, drill_depth_mm,
@@ -41,6 +47,7 @@ class DrillSpec:
     role: str
     diameter_mm: float
     working_length_mm: float
+    step_index: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -67,6 +74,7 @@ class ProtocolKitSpec(DrillKitSpec):
     source: Optional[str] = None
     drills: Tuple[DrillSpec, ...] = ()
     drill_stop: Optional[DrillStopSpec] = None
+    enforce_declared_order: bool = False
 
     def __post_init__(self) -> None:
         super().__post_init__()
@@ -175,13 +183,26 @@ def build_drilling_sequence(plan: ImplantPlan, sleeve: SleeveSpec, kit: Protocol
     total = float(exact_total)
     if not (math.isfinite(nominal) and math.isfinite(total)):
         raise GuideError("Độ sâu khoan không hữu hạn")
+    if type(kit.enforce_declared_order) is not bool:
+        raise GuideError("enforce_declared_order phải là bool")
     if not isinstance(kit.drills, tuple) or len(kit.drills) < 3:
-        raise GuideError("Thiếu trình tự pilot, twist và shaping/final")
+        raise GuideError("Thiếu trình tự tối thiểu 3 bước (initial/lance/pilot, twist, shaping/tap/final)")
     refs = set()
+    has_step_indices = []
     for drill in kit.drills:
         if (not isinstance(drill, DrillSpec) or not _identifier(drill.ref)
                 or not _identifier(drill.role) or drill.ref in refs):
             raise GuideError("Thiếu loại hoặc sai mã mũi khoan")
+        if drill.step_index is not None:
+            if type(drill.step_index) is not int or drill.step_index < 1:
+                raise GuideError("step_index phải là số nguyên >= 1")
+            has_step_indices.append(True)
+        else:
+            has_step_indices.append(False)
+        if drill.role not in _ALLOWED_DRILL_ROLES:
+            raise GuideError("Vai trò mũi khoan không thuộc danh mục cho phép")
+        if drill.role in _PARTIAL_DEPTH_DRILL_ROLES:
+            raise GuideError("Bước cortical/countersink chỉ tới mào xương — chưa mô hình hoá độ sâu từng phần")
         refs.add(drill.ref)
         diameter = _num(drill.diameter_mm, "drill.diameter_mm")
         length = _num(drill.working_length_mm, "drill.working_length_mm")
@@ -193,13 +214,27 @@ def build_drilling_sequence(plan: ImplantPlan, sleeve: SleeveSpec, kit: Protocol
         if length not in kit.available_drill_lengths_mm or _dec_frac(length) <= exact_total:
             raise GuideError("Chiều dài mũi ngoài kit hoặc không đủ cho chóp và cữ")
 
-    ordered = sorted(kit.drills, key=lambda d: float(d.diameter_mm))
+    any_step_index = any(has_step_indices)
+    if any_step_index:
+        if not all(has_step_indices):
+            raise GuideError("step_index phải được khai báo đầy đủ cho mọi mũi khoan")
+        if [d.step_index for d in kit.drills] != list(range(1, len(kit.drills) + 1)):
+            raise GuideError("step_index phải là dãy số nguyên liên tiếp 1..N theo đúng thứ tự khai báo")
+    if kit.enforce_declared_order or any_step_index:
+        if any(_dec_frac(a.diameter_mm) >= _dec_frac(b.diameter_mm) for a, b in zip(kit.drills, kit.drills[1:])):
+            raise GuideError("Thứ tự mũi khoan khai báo không trùng thứ tự đường kính tăng nghiêm ngặt")
+        ordered = kit.drills
+    else:
+        ordered = tuple(sorted(kit.drills, key=lambda d: _dec_frac(d.diameter_mm)))
     roles = [d.role for d in ordered]
-    # A catalog can specify shaping, final, or both in that order.
-    end = -2 if roles[-2:] == ["shaping", "final"] else -1
-    if (roles[:2] != ["pilot", "twist"] or roles[-1] not in ("shaping", "final")
-            or any(role != "twist" for role in roles[1:end])
-            or any(float(a.diameter_mm) >= float(b.diameter_mm) for a, b in zip(ordered, ordered[1:]))):
+    stages = [_DRILL_ROLE_STAGE[role] for role in roles]
+    if (
+        stages[0] > 1
+        or stages[-1] < 3
+        or roles.count("pilot") > 1
+        or any(b < a for a, b in zip(stages, stages[1:]))
+        or any(_dec_frac(a.diameter_mm) >= _dec_frac(b.diameter_mm) for a, b in zip(ordered, ordered[1:]))
+    ):
         raise GuideError("Sai thứ tự hoặc đường kính mũi không tăng nghiêm ngặt")
     steps = tuple(
         DrillingStep(
