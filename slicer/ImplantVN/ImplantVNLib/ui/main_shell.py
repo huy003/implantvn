@@ -680,7 +680,13 @@ class ImplantVNShellView:
         self._debug_layout = audit_layout
         audit_layout.addStretch(1)
         self._tabs.addTab(audit_tab, "Kiểm định / Audit")
-        self._tabs.currentChanged.connect(lambda _i: self._refresh_audit_text())
+        def _on_tab_changed(_i: int) -> None:
+            self._refresh_audit_text()
+            cs = getattr(self, "chairside", None)
+            if cs is not None and callable(getattr(cs, "reset_scroll", None)):
+                cs.reset_scroll()
+
+        self._tabs.currentChanged.connect(_on_tab_changed)
         advanced.addWidget(self._tabs)
         from .chairside_panel import ChairsidePanel
 

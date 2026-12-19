@@ -316,6 +316,26 @@ class GuideExportPanel:
         self.implant_axis = picker("Trục implant thủ công (platform đến chóp)", "vtkMRMLMarkupsLineNode")
         self.window = picker("Cửa sổ (đường qua tâm, kích thước preset BSR)", "vtkMRMLMarkupsLineNode")
 
+        site_defaults = default_arch_site_params()
+        preset_defaults = load_guide_preset()
+        outer_default = (
+            site_defaults.sleeve_seat_mm
+            + float(preset_defaults.value("guide.tube_gap_g_mm"))
+            + 2.0 * float(preset_defaults.value("guide.lip_width_mm"))
+            + 2.0 * float(preset_defaults.value("guide.sw_tube_wall_mm"))
+        )
+        field_placeholders = {
+            "implant_diameter": f"Mặc định nháp: {site_defaults.implant_diameter_mm:.1f} mm",
+            "seat": f"Mặc định nháp: {site_defaults.sleeve_seat_mm:.1f} mm",
+            "channel": f"Mặc định nháp: {site_defaults.sleeve_channel_mm:.1f} mm",
+            "outer": f"Mặc định nháp: {outer_default:.1f} mm",
+            "height": f"Mặc định nháp: {site_defaults.sleeve_height_mm:.1f} mm",
+            "offset": f"Tự động (mô mềm + {site_defaults.sleeve_occlusal_gap_mm:.1f} mm)",
+            "shoulder": f"Mặc định nháp: {site_defaults.seat_shoulder_mm:.1f} mm",
+            "undercut": "Mặc định nháp: 0.5",
+            "eps": "Mặc định nháp: 0.001 mm",
+            "spacing": f"Mặc định nháp: 0.23 mm (xem trước {PREVIEW_SPACING_MM:g} mm)",
+        }
         self.fields = {}
         for key, label in (
             ("implant_diameter", "Đường kính implant khi dùng trục thủ công (mm)"),
@@ -330,6 +350,8 @@ class GuideExportPanel:
             ("spacing", "Bước lưới CAD (mm)"),
         ):
             field = qt.QLineEdit()
+            if hasattr(field, "setPlaceholderText") and callable(field.setPlaceholderText):
+                field.setPlaceholderText(field_placeholders[key])
             form.addRow(label, field)
             self.fields[key] = (field, label)
         # Splint CUndercutsRemovedModel, R-H §1.4: avoid ray self-hits.

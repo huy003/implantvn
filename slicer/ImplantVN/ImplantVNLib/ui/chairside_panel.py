@@ -731,11 +731,19 @@ class ChairsidePanel:
         self.message.hide()
         self.repair.hide()
 
+    def reset_scroll(self):
+        scroll = getattr(self, "scroll", None)
+        bar_fn = getattr(scroll, "verticalScrollBar", None) if scroll is not None else None
+        bar = bar_fn() if callable(bar_fn) else None
+        set_val = getattr(bar, "setValue", None) if bar is not None else None
+        if callable(set_val):
+            set_val(0)
+
     def _toggle(self, checked):
         self._close_quick()
         self.tool = None
         self.refresh()
-        self.scroll.verticalScrollBar().setValue(0)
+        self.reset_scroll()
 
     def _select(self, page, checked):
         if self._syncing:
@@ -750,6 +758,7 @@ class ChairsidePanel:
         self.tool = None
         self.page = page_for_step(step)
         self.show_message("")
+        self.reset_scroll()
 
     def show_message(self, text):
         text = str(text or "")
@@ -1091,7 +1100,7 @@ class ChairsidePanel:
             if s.current_step != state.step:
                 return
             self.page, self.tool = page, tool
-            self.scroll.verticalScrollBar().setValue(0)
+            self.reset_scroll()
         except Exception as exc:
             self._block(f"Không mở được trang. {exc}")
         finally:

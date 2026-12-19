@@ -648,7 +648,7 @@ def test_multi_implant_quiets_auxiliary_markups_display_nodes_only() -> None:
         )
         return NS(GetDisplayNode=lambda: disp), disp
 
-    for aux_key in ("axis", "samples"):
+    for aux_key in ("axis", "samples", "centers"):
         node, disp = _make_node()
         multi_ui._quiet_markups_display(node, aux_key)
         disp.SetTextScale.assert_called_once_with(0.0)
@@ -656,11 +656,11 @@ def test_multi_implant_quiets_auxiliary_markups_display_nodes_only() -> None:
         disp.SetPointLabelsVisibility.assert_called_once_with(False)
 
     # Non-auxiliary markups stay untouched.
-    centers_node, centers_disp = _make_node()
-    multi_ui._quiet_markups_display(centers_node, "centers")
-    centers_disp.SetTextScale.assert_not_called()
-    centers_disp.SetPropertiesLabelVisibility.assert_not_called()
-    centers_disp.SetPointLabelsVisibility.assert_not_called()
+    buccal_node, buccal_disp = _make_node()
+    multi_ui._quiet_markups_display(buccal_node, "buccal")
+    buccal_disp.SetTextScale.assert_not_called()
+    buccal_disp.SetPropertiesLabelVisibility.assert_not_called()
+    buccal_disp.SetPointLabelsVisibility.assert_not_called()
 
     # Missing display node / missing methods do not crash.
     multi_ui._quiet_markups_display(NS(GetDisplayNode=lambda: None), "axis")

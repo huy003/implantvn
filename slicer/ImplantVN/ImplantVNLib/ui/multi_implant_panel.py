@@ -43,7 +43,7 @@ ALLONX_QC_KEYS: Tuple[str, ...] = (
 )
 
 _BUSY_TEXT_VI = "Đang tính..."
-_QUIET_MARKUPS_KEYS = frozenset({"axis", "samples"})
+_QUIET_MARKUPS_KEYS = frozenset({"axis", "samples", "centers"})
 
 
 def _widget_text(lbl: Any) -> str:

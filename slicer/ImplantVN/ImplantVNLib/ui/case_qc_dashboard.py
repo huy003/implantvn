@@ -2328,6 +2328,16 @@ def _require_qt(qt_module: Any) -> Any:
     return mod
 
 
+def _format_meta_label_vi(state: CaseQcDashboardState) -> str:
+    case_txt = str(state.case_label)
+    pw_txt = str(state.pathway_label_vi)
+    if pw_txt and (case_txt == pw_txt or case_txt.endswith(f" · {pw_txt}")):
+        prefix = case_txt
+    else:
+        prefix = f"{case_txt} · {pw_txt}" if pw_txt else case_txt
+    return f"{prefix} · {_INTENSITY_SUMMARY_VI[state.intensity_mode]} · Ưu tiên Bước {state.recommended_step_id}"
+
+
 class StudioCaseQcDashboard:
     """BlueSkyPlan-class unified 7-domain QC readiness widget for DIBIX Studio."""
 
@@ -2349,9 +2359,11 @@ class StudioCaseQcDashboard:
 
         self.widget = q.QFrame()
         self.widget.setObjectName("DibixCaseQcDashboard")
+        if hasattr(self.widget, "setMaximumHeight") and callable(self.widget.setMaximumHeight):
+            self.widget.setMaximumHeight(180)
         root_layout = q.QVBoxLayout(self.widget)
-        root_layout.setContentsMargins(12, 10, 12, 10)
-        root_layout.setSpacing(6)
+        root_layout.setContentsMargins(12, 8, 12, 8)
+        root_layout.setSpacing(4)
 
         header_row = q.QHBoxLayout()
         header_row.setSpacing(8)
@@ -2376,6 +2388,31 @@ class StudioCaseQcDashboard:
         self.meta_label.setObjectName("dibixQcMetaLabel")
         self.meta_label.setWordWrap(True)
         root_layout.addWidget(self.meta_label)
+
+        self.cards_scroll: Any = None
+        cards_layout = root_layout
+        if hasattr(q, "QScrollArea") and hasattr(q, "QWidget"):
+            scroll = q.QScrollArea()
+            if hasattr(scroll, "setObjectName") and callable(scroll.setObjectName):
+                scroll.setObjectName("dibixQcCardsScroll")
+            if hasattr(scroll, "setWidgetResizable") and callable(scroll.setWidgetResizable):
+                scroll.setWidgetResizable(True)
+            if (
+                hasattr(scroll, "setFrameShape")
+                and callable(scroll.setFrameShape)
+                and hasattr(q.QFrame, "NoFrame")
+            ):
+                scroll.setFrameShape(q.QFrame.NoFrame)
+            if hasattr(scroll, "setMinimumHeight") and callable(scroll.setMinimumHeight):
+                scroll.setMinimumHeight(0)
+            cards_container = q.QWidget()
+            cards_layout = q.QVBoxLayout(cards_container)
+            cards_layout.setContentsMargins(0, 0, 0, 0)
+            cards_layout.setSpacing(4)
+            if hasattr(scroll, "setWidget") and callable(scroll.setWidget):
+                scroll.setWidget(cards_container)
+            root_layout.addWidget(scroll, 1)
+            self.cards_scroll = scroll
 
         self.card_rows: Dict[str, Dict[str, Any]] = {}
         for domain_key in QC_DOMAIN_KEYS:
@@ -2403,7 +2440,7 @@ class StudioCaseQcDashboard:
             nav_btn.clicked.connect(lambda _checked=False, dk=domain_key: self.navigate_to_domain(dk))
             row_layout.addWidget(nav_btn)
 
-            root_layout.addWidget(row_frame)
+            cards_layout.addWidget(row_frame)
             self.card_rows[domain_key] = {
                 "frame": row_frame,
                 "domain_label": domain_label,
@@ -2448,10 +2485,7 @@ class StudioCaseQcDashboard:
         self.overall_badge.setText(
             f"QC: {_STATUS_BADGE_VI[state.overall_status]} ({passed}/{total}) · {state.evidence_tier}"
         )
-        self.meta_label.setText(
-            f"{state.case_label} · {state.pathway_label_vi} · "
-            f"{_INTENSITY_SUMMARY_VI[state.intensity_mode]} · Ưu tiên Bước {state.recommended_step_id}"
-        )
+        self.meta_label.setText(_format_meta_label_vi(state))
         for card in state.cards:
             widgets = self.card_rows[card.domain_key]
             widgets["domain_label"].setText(card.title_vi)
