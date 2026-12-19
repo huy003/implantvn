@@ -181,6 +181,32 @@ def test_r3a_min_distance_pair_empty_invalid_and_degenerate():
         with pytest.raises(mo.MeshOffsetError):
             mo._min_unsigned_distance_pair(v, f, pts, bad)
 
+    for bad_fac in (0.0, -1.0, float("nan"), float("inf"), True, "2.0", 10**400):
+        with pytest.raises(mo.MeshOffsetError):
+            mo._min_unsigned_distance_pair(v, f, pts, empty, bisect_factor=bad_fac)
+
+    # Giant-triangle knn=8 miss trap: 12 tiny clustered triangles near p plus 1 giant flat triangle whose
+    # centroid is far away yet whose face passes at distance 0.01 mm from p.
+    tv = []
+    tf = []
+    for i in range(12):
+        ox = 45.0 + 0.01 * i
+        idx = len(tv)
+        tv.extend([[ox, 45.0, 2.0], [ox + 0.005, 45.0, 2.0], [ox, 45.005, 2.0]])
+        tf.append([idx, idx + 1, idx + 2])
+    idx = len(tv)
+    tv.extend([[-50.0, -50.0, 1.0], [200.0, -50.0, 1.0], [-50.0, 200.0, 1.0]])
+    tf.append([idx, idx + 1, idx + 2])
+    v_trap, f_trap = np.asarray(tv, dtype=np.float64), np.asarray(tf, dtype=np.int64)
+    pa_trap = np.array([[45.0, 45.0, 1.99], [45.0, 45.0, 2.5]], dtype=np.float64)
+    pb_trap = np.array([[45.0, 45.0, 1.002]], dtype=np.float64)
+    ex_a = float(mo.unsigned_distance_to_mesh(v_trap, f_trap, pa_trap).min())
+    ex_b = float(mo.unsigned_distance_to_mesh(v_trap, f_trap, pb_trap).min())
+    for fac in (2.0, 8.0, 1000.0):
+        ma_t, mall_t = mo._min_unsigned_distance_pair(v_trap, f_trap, pa_trap, pb_trap, bisect_factor=fac)
+        assert abs(ma_t - ex_a) <= 1e-12
+        assert abs(mall_t - min(ex_a, ex_b)) <= 1e-12
+
     # Degenerate/collinear/sliver triangles right at arg-min must match exact NumPy.
     vb, fb = _box((1.0, 1.0, 1.0))
     v_deg = np.vstack([vb, [[3.0, 0.0, 0.0], [5.0, 0.0, 0.0], [7.0, 0.0, 0.0], [5.0, 1e-14, 0.0]]])
@@ -294,6 +320,19 @@ def test_r3b_verified_stl_token_reuse_and_recompute(monkeypatch):
     calls.clear()
     r_prev = insertion.check_prepared_surface((v, f), previous_vertices=v, _verified_stl=tok)
     assert r_prev["stl_self_intersections"] == 0 and len(calls) == 2
+
+    # Tampered token internals (non-ndarray list or non-int64 faces) must fall back to recompute, never crash.
+    tok_list = insertion._VerifiedStlSelfInt(rounded, f, 0)
+    object.__setattr__(tok_list, "rounded_v", rounded.tolist())
+    calls.clear()
+    assert insertion.check_prepared_surface((v, f), _verified_stl=tok_list)["stl_self_intersections"] == 0
+    assert len(calls) == 2
+
+    tok_bool_f = insertion._VerifiedStlSelfInt(rounded, f, 0)
+    object.__setattr__(tok_bool_f, "faces", f.astype(bool))
+    calls.clear()
+    assert insertion.check_prepared_surface((v, f), _verified_stl=tok_bool_f)["stl_self_intersections"] == 0
+    assert len(calls) == 2
 
 
 def test_r3b_build_guide_body_call3_skip_and_stage_isolation(monkeypatch):

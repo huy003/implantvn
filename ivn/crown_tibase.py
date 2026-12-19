@@ -866,6 +866,11 @@ class _LocalPrismSpec:
     sides: int
 
 
+def _prism_is_aligned(R_pl: np.ndarray) -> bool:
+    """Return True iff the prism axis matches local ±Z to <= 1e-9 rad (avoids lossy 1 - cos(theta) check)."""
+    return math.hypot(float(R_pl[2, 0]), float(R_pl[2, 1])) <= 1e-9
+
+
 def _verify_draft_tibase_prism(
     token: Any,
     tv_wld: np.ndarray,
@@ -877,18 +882,19 @@ def _verify_draft_tibase_prism(
     if type(token) is not DraftTiBasePrism:
         return None
     try:
-        regen_v, regen_f = cylinder_mesh(
-            token.radius, token.length, token.center, token.direction, token.sides
-        )
+        r = _strict_real_tb(token.radius, "radius", positive=True, max_abs=1e6)
+        length = _strict_real_tb(token.length, "length", positive=True, max_abs=1e6)
+        sides = _strict_int_tb(token.sides, "sides", min_val=3, max_val=10000)
+        ctr_wld = _strict_vec3_tb(token.center, "center", max_abs=1e100)
+        d_raw = _strict_vec3_tb(token.direction, "direction", max_abs=None)
+        ctr_tuple = (float(ctr_wld[0]), float(ctr_wld[1]), float(ctr_wld[2]))
+        dir_tuple = (float(d_raw[0]), float(d_raw[1]), float(d_raw[2]))
+        d_wld = _unit(dir_tuple, "direction")
+        regen_v, regen_f = cylinder_mesh(r, length, ctr_tuple, dir_tuple, sides)
     except CrownTiBaseError:
         return None
     if not (np.array_equal(tv_wld, regen_v) and np.array_equal(tf, regen_f)):
         return None
-    r = _strict_real_tb(token.radius, "radius", positive=True, max_abs=1e6)
-    length = _strict_real_tb(token.length, "length", positive=True, max_abs=1e6)
-    sides = _strict_int_tb(token.sides, "sides", min_val=3, max_val=10000)
-    ctr_wld = _strict_vec3_tb(token.center, "center", max_abs=1e100)
-    d_wld = _unit(token.direction, "direction")
     R_p = _rotation(d_wld)
     c_l = (ctr_wld - o) @ R
     R_pl = R.T @ R_p
@@ -929,7 +935,7 @@ def _prism_sdf_f64(
     v_xy = dx * R_pl[0, 1] + dy * R_pl[1, 1]
     w_xy = dx * R_pl[0, 2] + dy * R_pl[1, 2]
     out = np.empty(shape, dtype=np.float64)
-    if abs(float(R_pl[2, 2])) >= 1.0 - 1e-12:
+    if _prism_is_aligned(R_pl):
         d2d = _regular_ngon_d2d(u_xy, v_xy, prism.radius, prism.sides)
         pos_2d = np.maximum(d2d, 0.0)
         z_bot = float(c[2]) - half_len
@@ -1105,7 +1111,7 @@ def _chimney_field(tb_v: np.ndarray, tb_f: np.ndarray, z0: float, ztop: float, o
     # S3-PERF-2 (R2-1/R2-2/R2-4): analytic regular N-gon prism fast path ONLY when sdf_backend is None AND
     # verified by bit-identical DraftTiBasePrism token regeneration (never geometric detection on imported STLs).
     if sdf_backend is None and verified_prism is not None:
-        if abs(float(verified_prism.rot_local_to_prism[2, 2])) >= 1.0 - 1e-12:
+        if _prism_is_aligned(verified_prism.rot_local_to_prism):
             z_bot = float(verified_prism.center_local[2]) - 0.5 * verified_prism.length
             z_top = float(verified_prism.center_local[2]) + 0.5 * verified_prism.length
             if z_bot < z0 < z_top and ztop > z0:

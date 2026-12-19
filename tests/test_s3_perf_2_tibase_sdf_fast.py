@@ -416,3 +416,75 @@ def test_r2_5_vtk_band_max_edge_05_parity_on_arbitrary_tibase():
     max_err = float(np.max(np.abs(phi_vtk.astype(np.float64) - phi_np.astype(np.float64))))
     assert max_err <= 2e-5, f"vtk_band(0.5) vs numpy max_err={max_err}"
     assert np.array_equal(phi_vtk < 0.0, phi_np < 0.0)
+
+
+def test_r2_1_tiny_tilt_not_misclassified_as_aligned():
+    """Lossy 1 - |R[2,2]| <= 1e-12 let sin(theta)=1.3e-6 exceed 1e-5 mm on a 20 mm prism."""
+    theta = 1.3e-6
+    tok = DraftTiBasePrism(2.0, 20.0, (0.0, 0.0, 10.0), (math.sin(theta), 0.0, math.cos(theta)), sides=100)
+    tv, tf = cylinder_mesh(tok.radius, tok.length, tok.center, tok.direction, tok.sides)
+    prism = _verify_draft_tibase_prism(tok, tv, tf, np.zeros(3), np.eye(3))
+    assert prism is not None
+
+    origin = np.array([-3.0, -3.0, 18.5], dtype=np.float64)
+    shape = (14, 14, 4)
+    s, w = 0.5, 1.5
+    phi_p = np.clip(_prism_sdf_f64(origin, s, shape, prism), -w, w).astype(np.float64)
+    phi_m = signed_distance_grid(tv, tf, origin=origin, shape=shape, spacing_mm=s, band_mm=w, backend="numpy").phi
+    in_b = np.abs(phi_m) < w - 1e-4
+    assert float(np.max(np.abs(np.abs(phi_p[in_b]) - np.abs(phi_m[in_b].astype(np.float64))))) <= 1e-5
+
+    uf, ur = [], []
+    pf = _chimney_field(tv, tf, 19.5, 22.0, origin, s, shape, w, 600_000_000, None, uf, verified_prism=prism)
+    pr = _chimney_field(tv, tf, 19.5, 22.0, origin, s, shape, w, 600_000_000, "numpy", ur)
+    assert len(uf) == 2 and uf[0] == "analytic_prism"
+    ib = np.abs(pr) < w - 1e-4
+    assert float(np.max(np.abs(np.abs(pf[ib].astype(np.float64)) - np.abs(pr[ib].astype(np.float64))))) <= 1e-5
+    far = ib & (np.abs(pr) >= 0.25 * s)
+    assert far.any()
+    assert np.array_equal(pf[far] < 0.0, pr[far] < 0.0)
+    assert float(np.max(np.abs(pf[far].astype(np.float64) - pr[far].astype(np.float64)))) <= 1e-5
+    # Verify exact analytic sign right near the tilted wall at (-2, 0, 19.5): strictly outside (+1.235e-5 mm)
+    assert pf[2, 6, 2] > 0.0
+
+
+def test_r2_2_mutable_token_snapshot_and_py39_ast():
+    """Token verification snapshots mutable containers before regeneration; files stay Py3.9 clean."""
+    import ast
+    from pathlib import Path
+
+    ctr = [0.0, 0.0, 2.0]
+    dr = [0.0, 0.0, 1.0]
+    tok = DraftTiBasePrism(2.0, 4.0, ctr, dr, sides=100)
+    tv, tf = cylinder_mesh(2.0, 4.0, (0.0, 0.0, 2.0), (0.0, 0.0, 1.0), sides=100)
+    spec = _verify_draft_tibase_prism(tok, tv, tf, np.zeros(3), np.eye(3))
+    assert spec is not None
+    ctr[0] = 999.0
+    assert spec.center_local[0] == 0.0
+    assert _verify_draft_tibase_prism(tok, tv, tf, np.zeros(3), np.eye(3)) is None
+
+    # Also verify odd/even N-gon exact distance with _rotation helper-switch axis (|x| >= 0.9)
+    for sides in (3, 5, 7):
+        ax = np.array([0.95, 0.1, 0.2], dtype=np.float64)
+        ax /= np.linalg.norm(ax)
+        ot = DraftTiBasePrism(1.7, 3.8, (1.0, -2.0, 3.0), tuple((-ax).tolist()), sides=sides)
+        v_o, f_o = cylinder_mesh(ot.radius, ot.length, ot.center, ot.direction, ot.sides)
+        R = _rotation(ax)
+        v_l = v_o @ R
+        sp = _verify_draft_tibase_prism(ot, v_o, f_o, np.zeros(3), R)
+        assert sp is not None
+        org = v_l.min(axis=0) - 0.8
+        pp = _prism_sdf_f64(org, 0.5, (11, 11, 11), sp)
+        pm = signed_distance_grid(v_l, f_o, origin=org, shape=(11, 11, 11), spacing_mm=0.5, band_mm=10.0, backend="numpy").phi
+        assert float(np.max(np.abs(np.abs(pp) - np.abs(pm.astype(np.float64))))) <= 1e-5
+
+    repo_root = Path(__file__).resolve().parents[1]
+    for rel in ("ivn/crown_tibase.py", "tests/test_s3_perf_2_tibase_sdf_fast.py"):
+        src = (repo_root / rel).read_text(encoding="utf-8")
+        tree = ast.parse(src, filename=rel, feature_version=(3, 9))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ExceptHandler):
+                assert node.type is not None, f"bare except in {rel}:{node.lineno}"
+                assert not (len(node.body) == 1 and isinstance(node.body[0], ast.Pass)), (
+                    f"except: pass in {rel}:{node.lineno}"
+                )

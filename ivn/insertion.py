@@ -216,7 +216,10 @@ def check_prepared_surface(
         and type(_verified_stl) is _VerifiedStlSelfInt
         and type(_verified_stl.count) is int
         and _verified_stl.count >= 0
+        and type(_verified_stl.rounded_v) is np.ndarray
+        and type(_verified_stl.faces) is np.ndarray
         and _verified_stl.rounded_v.dtype == np.float64
+        and _verified_stl.faces.dtype == np.int64
         and _verified_stl.rounded_v.shape == rounded.shape
         and _verified_stl.faces.shape == f.shape
         and np.array_equal(_verified_stl.rounded_v, rounded)

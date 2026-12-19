@@ -433,6 +433,16 @@ def _min_unsigned_distance_pair(
     ``mu`` re-centering. Uses a shrinking exact triangle-inequality bound so no triangle closer
     than the running minimum can ever be pruned.
     """
+    if isinstance(bisect_factor, (bool, np.bool_)) or not isinstance(
+        bisect_factor, (int, float, np.integer, np.floating)
+    ):
+        raise MeshOffsetError("bisect_factor: cần số thực hữu hạn > 0")
+    try:
+        bf = float(bisect_factor)
+    except OverflowError as exc:
+        raise MeshOffsetError("bisect_factor: vượt phạm vi float64") from exc
+    if not math.isfinite(bf) or bf <= 0.0:
+        raise MeshOffsetError("bisect_factor: cần số thực hữu hạn > 0")
     v, f, pts_a = _distance_inputs(V, F, points_a, knn)
     if points_b is None:
         pts_b = np.empty((0, 3), dtype=np.float64)
@@ -447,7 +457,7 @@ def _min_unsigned_distance_pair(
         return float("inf"), float("inf")
     pts_all = pts_a if nb == 0 else (pts_b if na == 0 else np.concatenate([pts_a, pts_b], axis=0))
 
-    a, b, c = _bisect_big_triangles(v[f[:, 0]], v[f[:, 1]], v[f[:, 2]], factor=float(bisect_factor))
+    a, b, c = _bisect_big_triangles(v[f[:, 0]], v[f[:, 1]], v[f[:, 2]], factor=bf)
     cent = (a + b + c) / 3.0
     rad = np.max(np.stack([np.linalg.norm(x - cent, axis=1) for x in (a, b, c)]), axis=0)
     tree = cKDTree(cent)
