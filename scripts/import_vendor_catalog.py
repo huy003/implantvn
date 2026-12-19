@@ -1,17 +1,20 @@
-"""Audited vendor implant & drill-kit catalog onboarding CLI (DoD #8 / S3-CAT-2).
+r"""Audited vendor implant & drill-kit catalog onboarding CLI (DoD #8 / S3-CAT-2).
 
 Strict fail-closed rules:
 - Zero fabricated manufacturer specs; templates carry TEMPLATE_PLACEHOLDER_NOT_CLINICAL,
   is_template=true, not_real_clinical_products=true, human_verified=false.
 - Rejects symlinks and Windows NTFS junctions/reparse points on PDF, CSV, JSON, and outputs.
 - Computes PDF SHA-256 and exact byte size directly from disk after verifying %PDF- magic bytes.
-- Strict UTF-8-SIG CSV parser: exact header match, rejects formula injection (=,+,-,@),
+- Strict UTF-8-SIG CSV parser: exact header match, rejects formula injection (=,+,-,@,\t,\r)
+  on text columns, strict unsigned Decimal (^\d+(\.\d+)?$) on numeric columns,
   empty required cells (never fills 0.0), comma decimals (e.g. "4,0"), NaN/Inf, duplicate refs,
   and non-positive/non-integer pdf_page.
-- Runs ivn.catalog.validate_commercial_catalog_bundle (PHI/F06/placeholder/geometry/Fraction)
+- Runs ivn.catalog._validate_commercial_dicts (PHI/F06/placeholder/geometry/Fraction)
   and ivn.real_setup.validate_catalog alongside structured provenance validation.
-- Never auto-sets human_verified=True, verified_by, verified_at, or flips clinical safety flags.
-- Emitted --report JSON never echoes host paths or PHI.
+- Build ALWAYS requires human_verified=false (never accepts or writes pre-approved status),
+  never auto-sets human_verified=True, verified_by, verified_at, or flips clinical safety flags.
+- Emitted --report JSON stores pdf_sha256, document_code, and revision only (zero PDF basename,
+  zero host paths, zero PHI).
 """
 from __future__ import annotations
 
@@ -20,10 +23,12 @@ from contextlib import suppress
 import csv
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
 import errno
 from fractions import Fraction
 import hashlib
 import io
+import ipaddress
 import json
 import math
 import os
@@ -119,8 +124,12 @@ _ALLOWED_OS_ROOT_SYMLINKS: Dict[str, Dict[str, str]] = {
 }
 
 _FORMULA_PREFIXES: Tuple[str, ...] = ("=", "+", "-", "@", "\u2212")
+_TEXT_FORMULA_PREFIXES: Tuple[str, ...] = ("=", "+", "-", "@", "\t", "\r", "\u2212")
 _RESERVED_LOCAL_TLDS: Tuple[str, ...] = (".invalid", ".localhost", ".local")
+_MAX_URL_LENGTH = 512
+_MAX_DECIMAL_TEXT_LEN = 64
 _MAX_INT_DIGITS = 18
+_SYNTHETIC_REVIEWER_RE = re.compile(r"\Asynthetic", re.IGNORECASE)
 _NON_FINITE_TOKENS = frozenset({
     "nan",
     "+nan",
@@ -484,21 +493,39 @@ def _parse_iso_aware_timestamp(value: Any) -> bool:
     return True
 
 
+def _is_synthetic_reviewer(name: Any) -> bool:
+    """Reject reviewer IDs matching (?i)^SYNTHETIC after NFKC normalization and Cf stripping."""
+    if type(name) is not str:
+        return False
+    cleaned = "".join(
+        ch for ch in unicodedata.normalize("NFKC", name) if unicodedata.category(ch) != "Cf"
+    ).strip()
+    return _SYNTHETIC_REVIEWER_RE.match(cleaned) is not None
+
+
 def _validate_https_url(url: Any) -> Optional[Tuple[str, str]]:
-    """Return ``(error_code, message)`` if *url* is not a clean HTTPS URL, else None."""
+    """Return ``(error_code, message)`` if *url* is not a clean HTTPS URL, else None (R-CAT1-9)."""
     if not _is_clean_trimmed_str(url):
         return ("PROVENANCE_INVALID_URL", "provenance.manufacturer_pdf_url must be a non-empty trimmed HTTPS URL.")
+    if not url.isascii():
+        return ("PROVENANCE_INVALID_URL", "provenance.manufacturer_pdf_url must contain ASCII characters only.")
+    if len(url) > _MAX_URL_LENGTH:
+        return ("PROVENANCE_INVALID_URL", "provenance.manufacturer_pdf_url must be at most 512 characters.")
     if any(ch.isspace() for ch in url):
         return ("PROVENANCE_INVALID_URL", "provenance.manufacturer_pdf_url must not contain whitespace.")
     if "\\" in url:
         return ("PROVENANCE_INVALID_URL", "provenance.manufacturer_pdf_url must not contain backslashes.")
     parsed = urlsplit(url)
-    if parsed.scheme.lower() != "https":
+    if parsed.scheme.lower() != "https" or not url.lower().startswith("https://"):
         return ("PROVENANCE_URL_NOT_HTTPS", "provenance.manufacturer_pdf_url must use strict https:// scheme.")
     if _HOST_PATH_RE.search(url):
         return ("PROVENANCE_URL_NOT_HTTPS", "provenance.manufacturer_pdf_url must be a public https:// URL, not a local path.")
     if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
         return ("PROVENANCE_INVALID_URL", "provenance.manufacturer_pdf_url must not include userinfo or email credentials.")
+    if "?" in url or parsed.query:
+        return ("PROVENANCE_INVALID_URL", "provenance.manufacturer_pdf_url must not include query strings.")
+    if "#" in url or parsed.fragment:
+        return ("PROVENANCE_INVALID_URL", "provenance.manufacturer_pdf_url must not include URL fragments.")
     if parsed.netloc.endswith(":"):
         return ("PROVENANCE_INVALID_URL", "provenance.manufacturer_pdf_url must not contain an empty port.")
     try:
@@ -508,6 +535,16 @@ def _validate_https_url(url: Any) -> Optional[Tuple[str, str]]:
     if port is not None and not (1 <= port <= 65535):
         return ("PROVENANCE_INVALID_URL", "provenance.manufacturer_pdf_url contains an out-of-range port.")
     host = parsed.hostname or ""
+    if not host:
+        return ("PROVENANCE_INVALID_URL", "provenance.manufacturer_pdf_url must have a non-empty hostname.")
+    is_ip_literal = False
+    try:
+        ipaddress.ip_address(host)
+        is_ip_literal = True
+    except ValueError:
+        is_ip_literal = False
+    if is_ip_literal:
+        return ("PROVENANCE_INVALID_URL", "provenance.manufacturer_pdf_url must not use an IP-literal host.")
     if not _SAFE_HOSTNAME_RE.fullmatch(host):
         return ("PROVENANCE_INVALID_URL", "provenance.manufacturer_pdf_url must have a valid domain hostname.")
     if host.lower().endswith(_RESERVED_LOCAL_TLDS):
@@ -798,20 +835,20 @@ def _parse_csv_string(
     field_path: str,
     errors: List[Dict[str, str]],
 ) -> Optional[str]:
-    if _has_forbidden_cell_chars(raw_cell):
-        errors.append(
-            _make_finding("CSV_FORBIDDEN_CHARACTER", target, field_path, "Cell contains forbidden control or hidden Unicode characters.")
-        )
-        return None
     stripped = raw_cell.strip()
-    if _starts_with_formula_prefix(raw_cell, stripped):
+    if _starts_with_formula_prefix(raw_cell, stripped, _TEXT_FORMULA_PREFIXES):
         errors.append(
             _make_finding(
                 "CSV_FORMULA_INJECTION",
                 target,
                 field_path,
-                "String cell starts with prohibited spreadsheet formula prefix (=, +, -, or @).",
+                "String cell starts with prohibited spreadsheet formula prefix (=, +, -, @, tab, or CR).",
             )
+        )
+        return None
+    if _has_forbidden_cell_chars(raw_cell):
+        errors.append(
+            _make_finding("CSV_FORBIDDEN_CHARACTER", target, field_path, "Cell contains forbidden control or hidden Unicode characters.")
         )
         return None
     if not stripped:
@@ -905,11 +942,38 @@ def _parse_csv_float(
                 "CSV_INVALID_NUMBER",
                 target,
                 field_path,
-                "Expected a plain decimal number using '.' (mm).",
+                "Expected a plain unsigned decimal matching ^\\d+(\\.\\d+)?$ (mm).",
             )
         )
         return None
-    val = float(stripped)
+    if len(stripped) > _MAX_DECIMAL_TEXT_LEN:
+        errors.append(
+            _make_finding(
+                "CSV_INVALID_NUMBER",
+                target,
+                field_path,
+                "Numeric decimal text exceeds supported precision length.",
+            )
+        )
+        return None
+    try:
+        dec_val = Decimal(stripped)
+    except InvalidOperation:
+        errors.append(
+            _make_finding("CSV_INVALID_NUMBER", target, field_path, "Unable to parse numeric decimal value.")
+        )
+        return None
+    if not dec_val.is_finite():
+        errors.append(
+            _make_finding("CSV_NON_FINITE_NUMBER", target, field_path, "NaN and Infinity are prohibited in numeric CSV cells.")
+        )
+        return None
+    if not allow_zero and dec_val <= Decimal(0):
+        errors.append(
+            _make_finding("CSV_NON_POSITIVE_NUMBER", target, field_path, "Numeric dimension must be strictly > 0 mm.")
+        )
+        return None
+    val = float(dec_val)
     if not math.isfinite(val):
         errors.append(
             _make_finding("CSV_NON_FINITE_NUMBER", target, field_path, "Numeric value overflows finite float range.")
@@ -1468,7 +1532,7 @@ def validate_provenance(
         )
 
     if verified_by is not None:
-        if not _is_clean_trimmed_str(verified_by):
+        if type(verified_by) is not str:
             errors.append(
                 _make_finding(
                     "PROVENANCE_INVALID_REVIEWER",
@@ -1484,6 +1548,24 @@ def validate_provenance(
                     "provenance",
                     "$.provenance.verified_by",
                     "AI/agent identifiers are strictly rejected in provenance.verified_by.",
+                )
+            )
+        elif _is_synthetic_reviewer(verified_by):
+            errors.append(
+                _make_finding(
+                    "PROVENANCE_SYNTHETIC_REVIEWER_REJECTED",
+                    "provenance",
+                    "$.provenance.verified_by",
+                    "SYNTHETIC reviewer identifiers are strictly rejected in provenance.verified_by.",
+                )
+            )
+        elif not _is_clean_trimmed_str(verified_by):
+            errors.append(
+                _make_finding(
+                    "PROVENANCE_INVALID_REVIEWER",
+                    "provenance",
+                    "$.provenance.verified_by",
+                    "provenance.verified_by must be a non-empty trimmed reviewer ID.",
                 )
             )
         else:
@@ -1717,7 +1799,6 @@ def _build_sanitized_report(
         "strict_provenance_passed": strict_passed,
         "real_setup_valid": bool(real_setup_valid),
         "pdf_sha256": pdf_audit.sha256 if pdf_audit is not None else None,
-        "pdf_byte_size": pdf_audit.byte_size if pdf_audit is not None else None,
         "document_code": doc_code,
         "revision": revision,
         "summary": {
@@ -1863,26 +1944,25 @@ def _assemble_catalog_from_inputs(
     if "units" not in catalog:
         catalog["units"] = None
 
-    # Provenance block: bind computed PDF SHA-256 and byte size; fail closed on user mismatch
-    # or pre-verified metadata lacking pre-bound PDF hash/size.
+    # Provenance block: bind computed PDF SHA-256 and byte size; fail closed on user mismatch.
+    # R-CAT1-12: build ALWAYS emits human_verified=false (reject pre-verified metadata instead
+    # of flipping or emitting pre-approved status).
     prov_in = catalog.get("provenance")
     if isinstance(prov_in, dict):
         prov = dict(prov_in)
-        is_pre_verified = prov.get("human_verified") is True
+        if prov.get("human_verified") is True:
+            errors.append(
+                _make_finding(
+                    "PROVENANCE_BUILD_REQUIRES_UNVERIFIED",
+                    "provenance",
+                    "$.provenance.human_verified",
+                    "build requires provenance.human_verified=false; human sign-off must happen manually after build.",
+                )
+            )
         if pdf_audit is not None:
             existing_sha = prov.get("pdf_sha256")
             if existing_sha is None or existing_sha == "" or existing_sha == COMMERCIAL_TEMPLATE_PLACEHOLDER_LABEL:
-                if is_pre_verified:
-                    errors.append(
-                        _make_finding(
-                            "PROVENANCE_PREVERIFIED_HASH_REQUIRED",
-                            "provenance",
-                            "$.provenance.pdf_sha256",
-                            "Pre-verified provenance (human_verified=true) must already specify matching pdf_sha256.",
-                        )
-                    )
-                else:
-                    prov["pdf_sha256"] = pdf_audit.sha256
+                prov["pdf_sha256"] = pdf_audit.sha256
             elif type(existing_sha) is not str or existing_sha != pdf_audit.sha256:
                 errors.append(
                     _make_finding(
@@ -1895,17 +1975,7 @@ def _assemble_catalog_from_inputs(
 
             existing_size = prov.get("pdf_byte_size")
             if existing_size is None or (type(existing_size) is int and existing_size == 0):
-                if is_pre_verified:
-                    errors.append(
-                        _make_finding(
-                            "PROVENANCE_PREVERIFIED_HASH_REQUIRED",
-                            "provenance",
-                            "$.provenance.pdf_byte_size",
-                            "Pre-verified provenance (human_verified=true) must already specify matching pdf_byte_size.",
-                        )
-                    )
-                else:
-                    prov["pdf_byte_size"] = pdf_audit.byte_size
+                prov["pdf_byte_size"] = pdf_audit.byte_size
             elif type(existing_size) is not int or existing_size != pdf_audit.byte_size:
                 errors.append(
                     _make_finding(

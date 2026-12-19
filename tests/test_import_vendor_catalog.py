@@ -320,7 +320,11 @@ def test_e2e_init_build_verify_strict_provenance_and_l6_group_a(tmp_path: Path) 
     assert rep_strict_ok["strict_provenance_passed"] is True
     assert rep_strict_ok["real_setup_valid"] is True
     assert rep_strict_ok["pdf_sha256"] == pdf_sha
-    assert rep_strict_ok["pdf_byte_size"] == pdf_size
+    assert rep_strict_ok["document_code"] == "IFU-ACME-001"
+    assert rep_strict_ok["revision"] == "Rev. 01"
+    assert "pdf_byte_size" not in rep_strict_ok
+    assert "pdf_basename" not in rep_strict_ok
+    assert pdf_path.name not in verify_report_path.read_text(encoding="utf-8")
 
     # Also still passes L6 Group A after human sign-off!
     group_a_signed = l6_harness.evaluate_group_a_catalog(out_catalog)
@@ -1143,17 +1147,21 @@ def test_adversarial_build_hardening_crashes_tip_hash_quotes_and_io_conflicts(tm
     assert "INVALID_DRILL_TIP_LENGTH" in tip_codes
     assert "DRILL_TIP_LENGTH_MISMATCH" in tip_codes
 
-    # 6. Pre-verified meta with blank hash/0 size blocked; human_verified=False with reviewer blocked.
+    # 6. Pre-verified meta (even with matching hash/size/reviewer/timestamp) blocked on build (R-CAT1-12);
+    #    human_verified=False with reviewer blocked.
+    _, pdf_sha_full, pdf_size_full = _write_synthetic_pdf(tmp_path / "ifu_preverified.pdf")
     files_pv = _populate_valid_staging(
-        tmp_path / "st_pv", pdf_path,
-        human_verified=True, verified_by="BAC-SI-TAI-MAY", verified_at="2026-12-19T09:00:00Z",
+        tmp_path / "st_pv", tmp_path / "ifu_preverified.pdf",
+        human_verified=True, verified_by="BAC-SI-TAI-MAY", verified_at="2026-12-19T09:00:00+07:00",
+        prov_overrides={"pdf_sha256": pdf_sha_full, "pdf_byte_size": pdf_size_full},
     )
     assert importer.main([
         "build", "--meta", str(files_pv["meta"]), "--implants", str(files_pv["implants"]),
         "--sleeves", str(files_pv["sleeves"]), "--drills", str(files_pv["drills"]),
-        "--pdf", str(pdf_path), "--out", str(out_cat), "--report", str(rep_path),
+        "--pdf", str(tmp_path / "ifu_preverified.pdf"), "--out", str(out_cat), "--report", str(rep_path),
     ]) == 1
-    assert "PROVENANCE_PREVERIFIED_HASH_REQUIRED" in _read_report(rep_path)["summary"]["error_codes"]
+    assert not out_cat.exists()
+    assert "PROVENANCE_BUILD_REQUIRES_UNVERIFIED" in _read_report(rep_path)["summary"]["error_codes"]
 
     files_inc = _populate_valid_staging(
         tmp_path / "st_inc", pdf_path,
@@ -1239,7 +1247,160 @@ def test_adversarial_build_hardening_crashes_tip_hash_quotes_and_io_conflicts(tm
 
 
 # ---------------------------------------------------------------------------
-# 6. Python 3.9 AST, zero qt/slicer imports, zero bare except: pass
+# 6. Opus Step 2 ruling (§B.5-B.6) & R-CAT1-12 tests
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize(
+    "synth_reviewer",
+    [
+        "SYNTHETIC-REVIEWER-1",
+        "synthetic_tester",
+        "SyntheticDoc",
+        "\u200bSYNTHETIC-REVIEWER-1",
+        "\uff33\uff39\uff2e\uff34\uff28\uff25\uff34\uff29\uff23-1",
+    ],
+)
+def test_opus_b5_synthetic_reviewer_rejected_while_bac_si_allowed(tmp_path: Path, synth_reviewer: str) -> None:
+    pdf_path, _, _ = _write_synthetic_pdf(tmp_path / "ifu.pdf")
+    files = _populate_valid_staging(tmp_path / "staging", pdf_path)
+    out_cat = tmp_path / "out.json"
+    assert importer.main([
+        "build", "--meta", str(files["meta"]), "--implants", str(files["implants"]),
+        "--sleeves", str(files["sleeves"]), "--drills", str(files["drills"]),
+        "--pdf", str(pdf_path), "--out", str(out_cat),
+    ]) == 0
+
+    built = json.loads(out_cat.read_text(encoding="utf-8"))
+    built["provenance"]["human_verified"] = True
+    built["provenance"]["verified_by"] = synth_reviewer
+    built["provenance"]["verified_at"] = "2026-12-19T09:00:00+07:00"
+    out_cat.write_text(json.dumps(built, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    rep_path = tmp_path / "rep_synth.json"
+    rc = importer.main([
+        "verify", "--catalog", str(out_cat), "--pdf", str(pdf_path),
+        "--strict-provenance", "--report", str(rep_path),
+    ])
+    assert rc == 1
+    assert "PROVENANCE_SYNTHETIC_REVIEWER_REJECTED" in _read_report(rep_path)["summary"]["error_codes"]
+
+    built["provenance"]["verified_by"] = "BAC-SI-TAI-MAY"
+    out_cat.write_text(json.dumps(built, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    assert importer.main([
+        "verify", "--catalog", str(out_cat), "--pdf", str(pdf_path), "--strict-provenance",
+    ]) == 0
+
+
+@pytest.mark.parametrize(
+    "bad_url, expected_code",
+    [
+        ("data:application/pdf;base64,JVBERi0=", "PROVENANCE_URL_NOT_HTTPS"),
+        ("javascript:alert(1)", "PROVENANCE_URL_NOT_HTTPS"),
+        ("file:///etc/passwd", "PROVENANCE_URL_NOT_HTTPS"),
+        ("https://user:pass@docs.acmefixture.example/ifu.pdf", "PROVENANCE_INVALID_URL"),
+        ("https://docs.acmefixture.example/ifu.pdf?token=secret", "PROVENANCE_INVALID_URL"),
+        ("https://docs.acmefixture.example/ifu.pdf?", "PROVENANCE_INVALID_URL"),
+        ("https://docs.acmefixture.example/ifu.pdf#page=3", "PROVENANCE_INVALID_URL"),
+        ("https://docs.acmefixture.example/ifu.pdf#", "PROVENANCE_INVALID_URL"),
+        ("https://127.0.0.1/ifu.pdf", "PROVENANCE_INVALID_URL"),
+        ("https://[::1]/ifu.pdf", "PROVENANCE_INVALID_URL"),
+        ("https://docs.acmefixture.example/tai-lieu-\u0111.pdf", "PROVENANCE_INVALID_URL"),
+        ("https://docs.acmefixture.example/" + ("a" * 500) + ".pdf", "PROVENANCE_INVALID_URL"),
+    ],
+)
+def test_opus_b5_strict_url_validator_and_no_phi_carveout(tmp_path: Path, bad_url: str, expected_code: str) -> None:
+    err = importer._validate_https_url(bad_url)
+    assert err is not None
+    assert err[0] == expected_code
+
+    # Confirm NO carve-out in scan_catalog_phi: >=9-digit run in URL path is still blocked.
+    pdf_path, _, _ = _write_synthetic_pdf(tmp_path / "ifu.pdf")
+    digit_url = "https://docs.acmefixture.example/doc/123456789/ifu.pdf"
+    assert importer._validate_https_url(digit_url) is None
+    files = _populate_valid_staging(
+        tmp_path / "staging_phi_url", pdf_path, prov_overrides={"manufacturer_pdf_url": digit_url}
+    )
+    out_cat = tmp_path / "out.json"
+    rep_path = tmp_path / "rep_phi_url.json"
+    rc = importer.main([
+        "build", "--meta", str(files["meta"]), "--implants", str(files["implants"]),
+        "--sleeves", str(files["sleeves"]), "--drills", str(files["drills"]),
+        "--pdf", str(pdf_path), "--out", str(out_cat), "--report", str(rep_path),
+    ])
+    assert rc == 1
+    assert not out_cat.exists()
+    assert "PHI_NATIONAL_ID" in _read_report(rep_path)["summary"]["error_codes"]
+
+
+@pytest.mark.parametrize("bad_text", ["\t=SUM(1)", "\r=SUM(1)", "\tAcme", "\rAcme"])
+def test_opus_b6_csv_tab_cr_formula_and_strict_decimal_numeric(tmp_path: Path, bad_text: str) -> None:
+    pdf_path, _, _ = _write_synthetic_pdf(tmp_path / "ifu.pdf")
+    files = _populate_valid_staging(tmp_path / "staging", pdf_path)
+    _write_csv(
+        files["implants"],
+        importer.IMPLANT_CSV_COLUMNS,
+        [["ACME-IMP-4010", bad_text, "ACME-RP", "standard", "4.0", "3.2", "10.0", "4.0", "0.5", "0.4", "4.2", "5"]],
+    )
+    out_cat = tmp_path / "out.json"
+    rep_path = tmp_path / "rep.json"
+    rc = importer.main([
+        "build", "--meta", str(files["meta"]), "--implants", str(files["implants"]),
+        "--sleeves", str(files["sleeves"]), "--drills", str(files["drills"]),
+        "--pdf", str(pdf_path), "--out", str(out_cat), "--report", str(rep_path),
+    ])
+    assert rc == 1
+    assert "CSV_FORMULA_INJECTION" in _read_report(rep_path)["summary"]["error_codes"]
+
+    for bad_num in ("-0.2", "+4.0", "1e2", "4,0", "4.", ".5", "0." + ("0" * 80) + "1"):
+        errs: list[dict[str, str]] = []
+        assert importer._parse_csv_float(
+            bad_num, required=True, allow_zero=False, target="implants_csv", field_path="row[2].diameter_mm", errors=errs
+        ) is None
+        assert errs, f"Expected rejection for {bad_num!r}"
+
+
+def test_r_cat1_12_build_output_always_human_verified_false_and_report_fields(tmp_path: Path) -> None:
+    pdf_path, pdf_sha, pdf_size = _write_synthetic_pdf(tmp_path / "UniqueSecretVendorFile_777.pdf")
+    files_ok = _populate_valid_staging(tmp_path / "st_ok", pdf_path, human_verified=False)
+    out_cat = tmp_path / "built.json"
+    rep_path = tmp_path / "build_rep.json"
+    assert importer.main([
+        "build", "--meta", str(files_ok["meta"]), "--implants", str(files_ok["implants"]),
+        "--sleeves", str(files_ok["sleeves"]), "--drills", str(files_ok["drills"]),
+        "--pdf", str(pdf_path), "--out", str(out_cat), "--report", str(rep_path),
+    ]) == 0
+    built = json.loads(out_cat.read_text(encoding="utf-8"))
+    assert built["provenance"]["human_verified"] is False
+    assert built["provenance"]["verified_by"] is None
+    assert built["provenance"]["verified_at"] is None
+
+    raw_rep = rep_path.read_text(encoding="utf-8")
+    rep = json.loads(raw_rep)
+    assert rep["pdf_sha256"] == pdf_sha
+    assert rep["document_code"] == "IFU-ACME-001"
+    assert rep["revision"] == "Rev. 01"
+    assert "pdf_byte_size" not in rep
+    assert "UniqueSecretVendorFile_777.pdf" not in raw_rep
+
+    # Even with fully valid pre-bound hash/size/reviewer/timestamp, build refuses human_verified=True.
+    files_pv = _populate_valid_staging(
+        tmp_path / "st_pv_full", pdf_path,
+        human_verified=True, verified_by="BAC-SI-TAI-MAY", verified_at="2026-12-19T09:00:00+07:00",
+        prov_overrides={"pdf_sha256": pdf_sha, "pdf_byte_size": pdf_size},
+    )
+    out_blocked = tmp_path / "must_not_exist.json"
+    rc_pv = importer.main([
+        "build", "--meta", str(files_pv["meta"]), "--implants", str(files_pv["implants"]),
+        "--sleeves", str(files_pv["sleeves"]), "--drills", str(files_pv["drills"]),
+        "--pdf", str(pdf_path), "--out", str(out_blocked), "--report", str(rep_path),
+    ])
+    assert rc_pv == 1
+    assert not out_blocked.exists()
+    assert "PROVENANCE_BUILD_REQUIRES_UNVERIFIED" in _read_report(rep_path)["summary"]["error_codes"]
+
+
+# ---------------------------------------------------------------------------
+# 7. Python 3.9 AST, zero qt/slicer imports, zero bare except: pass
 # ---------------------------------------------------------------------------
 
 def test_python39_ast_zero_gui_imports_and_zero_bare_except_pass() -> None:
