@@ -11,17 +11,33 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+from ..logic.workflow_gate import WorkflowGateError
+from ..logic.real_sample import CLINIC_DATA_KIND
 from ..logic.session_state import (
     CADCommandStack,
     CADState,
     SESSION_SUFFIX,
+    SESSION_WORKFLOW_MODES,
     SessionState,
     SessionStateError,
     bundle_reference,
+    derive_real_decision_pose,
     load_session,
     load_session_bundle,
+    sample_bundle_reference,
     save_session,
 )
+
+
+def _session_workflow_mode(session: Any) -> str:
+    layers = getattr(session, "layers", None)
+    if getattr(layers, "mode", "clinician") == "patient_consultation":
+        return "patient_consultation"
+    is_clinic = getattr(session, "is_clinic_case", None)
+    if callable(is_clinic) and is_clinic():
+        return "audit"
+    mode = getattr(session, "workflow_mode", "audit")
+    return "demo" if mode == "demo" else "audit"
 
 
 def capture_shell_session(session: Any, path: Path, bundle_dir: Path, cad: CADState) -> SessionState:
@@ -29,15 +45,37 @@ def capture_shell_session(session: Any, path: Path, bundle_dir: Path, cad: CADSt
     bundle = session.demo_bundle
     if bundle is None:
         raise SessionStateError("Chưa nạp ca để lưu phiên.")
+    try:
+        ref = bundle_reference(path, bundle_dir)
+    except SessionStateError:
+        sample_ref = None
+        if getattr(bundle, "data_kind", None) != CLINIC_DATA_KIND:
+            sample_ref = sample_bundle_reference(getattr(bundle, "case_key", None), bundle_dir)
+        if sample_ref is None:
+            raise
+        ref = sample_ref
+    wf = _session_workflow_mode(session)
+    if (
+        wf == "demo"
+        and getattr(session, "is_real_case", lambda: False)()
+        and getattr(session, "real_seed", None) is None
+        and getattr(session, "draft_implant_pose", None) is not None
+        and cad.draft_implant_pose is None
+    ):
+        cad = replace(cad, draft_implant_pose=session.draft_implant_pose)
+    live_multi = tuple(getattr(session, "multi_implant_drafts", ()))
+    if live_multi and not cad.multi_implant_drafts:
+        cad = replace(cad, multi_implant_drafts=live_multi)
     return SessionState(
         case_id=session.case_id,
         data_kind=bundle.data_kind,
-        bundle_ref=bundle_reference(path, bundle_dir),
+        bundle_ref=ref,
         gate=session.gate,
         cad=cad,
         current_step=session.current_step,
         site_fdi=session.site_fdi,
         real_fdi_confirmed_by=session.real_fdi_confirmed_by,
+        workflow_mode=wf,
     )
 
 
@@ -47,7 +85,12 @@ def restore_shell_session(session: Any, state: SessionState, bundle: Any, scene:
     The caller stages the new scene and resets panel-local state for the new
     bundle. Registration QC and derived outputs are rebuilt by their editors.
     """
+    wf = state.workflow_mode if state.workflow_mode in SESSION_WORKFLOW_MODES else "audit"
+    want_patient = wf == "patient_consultation"
+    target_wf = "demo" if (wf == "demo" and state.data_kind != CLINIC_DATA_KIND) else "audit"
     session.switch_mode("clinician")
+    if hasattr(session, "set_workflow_mode"):
+        session.set_workflow_mode(target_wf)
     if getattr(bundle, "is_real", False):
         session.load_real_bundle(bundle, scene)
     else:
@@ -55,12 +98,27 @@ def restore_shell_session(session: Any, state: SessionState, bundle: Any, scene:
     session.case_dir = None  # Drop the workstation-local case directory from the previous case.
     session.last_reslice = None
     session.gate = state.gate
+    if hasattr(session, "_sync_gate_preview_mode"):
+        session._sync_gate_preview_mode(bundle)
+    session.gate.set_read_only_mode(False)
     session.site_fdi = state.site_fdi
     if state.real_fdi_confirmed_by is not None:
         session.real_fdi_confirmed = state.site_fdi
         session.real_fdi_confirmed_by = state.real_fdi_confirmed_by
+    # Never restore _decision_inputs; force live safety evaluation before export.
+    session._decision_inputs = None
+    session._demo_panel_actor = None
+    is_clinic = state.data_kind == CLINIC_DATA_KIND
+    if getattr(session, "demo_mode", False) and not is_clinic and state.cad.draft_implant_pose is not None:
+        session.draft_implant_pose = state.cad.draft_implant_pose
+    else:
+        session.draft_implant_pose = None
+    session.multi_implant_drafts = tuple(state.cad.multi_implant_drafts)
+    session.real_decision_pose = derive_real_decision_pose(state, bundle=bundle)
     if session.step_available(state.current_step):
         session.select_step(state.current_step)
+    if want_patient and session.gate.can_enter_patient_mode():
+        session.switch_mode("patient_consultation")
 
 
 class SessionPanel:
@@ -86,6 +144,7 @@ class SessionPanel:
         refresh: Optional[Callable[[], None]] = None,
         can_edit: Optional[Callable[[], bool]] = None,
         live_gate: Optional[Callable[[], Any]] = None,
+        default_dir_provider: Optional[Callable[[], Optional[Path]]] = None,
     ) -> None:
         self._capture = capture
         self._install = install
@@ -98,6 +157,7 @@ class SessionPanel:
         self._can_edit = can_edit
         # Returns the gate of the case currently shown. Commands may only touch the bound case.
         self._live_gate = live_gate
+        self._default_dir_provider = default_dir_provider
         self._stack: Optional[CADCommandStack] = None
         self._bound: Optional[SessionState] = None
         self.widget: Any = None
@@ -229,17 +289,43 @@ class SessionPanel:
     def _run(self, action: Callable[[], Any], message: str) -> None:
         try:
             action()
-        except Exception as exc:
+        except SessionStateError as exc:
             self._status(str(exc))
+        except WorkflowGateError as exc:
+            from .chairside_panel import _sanitize_ui_status_text
+
+            self._status(_sanitize_ui_status_text(str(exc)))
+        except Exception:
+            self._status("Không thể hoàn tất thao tác phiên ca. Kiểm tra quyền ghi và tính hợp lệ của tệp phiên.")
         else:
             self._status(message)
+
+    def _default_dialog_dir(self) -> str:
+        provider = getattr(self, "_default_dir_provider", None)
+        if not callable(provider):
+            return ""
+        try:
+            folder = provider()
+        except Exception:
+            return ""
+        if folder is None:
+            return ""
+        p = Path(folder)
+        return str(p) if p.is_dir() else ""
+
+    def save_file_dialog(self) -> None:
+        self._file_dialog(True)
+
+    def open_file_dialog(self) -> None:
+        self._file_dialog(False)
 
     def _file_dialog(self, saving: bool) -> None:
         import qt
 
         dialog = qt.QFileDialog.getSaveFileName if saving else qt.QFileDialog.getOpenFileName
+        start_dir = self._default_dialog_dir()
         chosen = dialog(
-            self.widget, "Lưu phiên ca" if saving else "Mở phiên ca", "",
+            self.widget, "Lưu phiên ca" if saving else "Mở phiên ca", start_dir,
             f"Phiên DIBIX Studio (*{SESSION_SUFFIX})",
         )
         if not chosen:

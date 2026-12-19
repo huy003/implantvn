@@ -600,8 +600,16 @@ class ChairsidePanel:
         self.undo = _button(bar, "Undo", "Hoàn tác", lambda: self._session_action("undo"))
         self.redo = _button(bar, "Redo", "Làm lại", lambda: self._session_action("redo"))
         self.save = _button(bar, "Save", "Lưu phiên", lambda: self._session_action("save"))
+        self.open_session = _button(bar, "OpenSession", "Mở phiên", lambda: self._session_action("open"))
         self.change = _button(bar, "ChangeCase", "Đổi ca", self._change_case)
-        for button, weight in ((self.back, 3), (self.undo, 6), (self.redo, 5), (self.save, 7), (self.change, 5)):
+        for button, weight in (
+            (self.back, 3),
+            (self.undo, 5),
+            (self.redo, 4),
+            (self.save, 6),
+            (self.open_session, 6),
+            (self.change, 4),
+        ):
             bar.setStretchFactor(button, weight)
             button.setStyleSheet("font-size: 11px; padding: 2px 1px;")
         self.advanced = _button(layout, "Advanced", "Nâng cao / Kiểm định")
@@ -676,6 +684,13 @@ class ChairsidePanel:
         self.follow.toggled.connect(shell.reslice_measure_panel.follow.setChecked)
         shell.reslice_measure_panel.follow.toggled.connect(self.follow.setChecked)
         self.restore = _button(controls, "Restore", "Về ban đầu", shell.implant_edit_panel.restore_btn.click)
+        self.multi_implant_btn = _button(
+            self.implant_layout,
+            "MultiImplant",
+            "Đa trụ / All-on-X",
+            self._open_multi_implant,
+        )
+        self.multi_implant_btn.setToolTip("Mở bảng đa trụ / cầu / All-on-X tại Bước 7 (ESTIMATED).")
         self.use_pose = _button(self.implant_layout, "UsePose", "Dùng vị trí này làm mốc L8", self._use_pose)
         self.tools, tools = _section(body)
         self.tool_buttons = {}
@@ -783,10 +798,14 @@ class ChairsidePanel:
 
     def _session_target(self, action):
         s, shell = self.session, self.shell
-        if (shell._loading or shell._closing or s.demo_bundle is None or s.layers.mode != "clinician"
-                or s.gate.is_intake_blocked is not False):
+        if shell._loading or shell._closing or s.layers.mode != "clinician":
             return None
         panel = shell.session_panel
+        if action == "open":
+            target = panel._buttons.get("open")
+            return target if (target is not None and target.enabled) else None
+        if s.demo_bundle is None or s.gate.is_intake_blocked is not False:
+            return None
         if action == "undo":
             target = self._undo_target()
         elif action == "save" and s.is_clinic_case():
@@ -804,14 +823,46 @@ class ChairsidePanel:
             target.click()
 
     def trigger_session_action(self, action: str) -> bool:
-        """Invoke guarded undo/redo/save action; returns ``True`` only when executed."""
-        if action not in ("undo", "redo", "save"):
+        """Invoke guarded undo/redo/save/open action; returns ``True`` only when executed."""
+        if action not in ("undo", "redo", "save", "open"):
             return False
         target = self._session_target(action)
         if target is None:
             return False
         target.click()
         return True
+
+    def _open_multi_implant(self) -> bool:
+        """Quick button on Chairside Page 2: open Step 7 Multi-Implant / All-on-X drawer (S2-X4)."""
+        s, shell = self.session, self.shell
+        if getattr(shell, "_loading", False) or getattr(shell, "_closing", False):
+            return False
+        if s.demo_bundle is None or s.layers.mode != "clinician" or s.gate.is_intake_blocked is not False:
+            self.show_message("Đa trụ / All-on-X chỉ khả dụng khi đã nạp ca ở chế độ bác sĩ.")
+            return False
+        if not self.advanced.checked:
+            self.open_tool(7)
+            if self.tool != 7 or s.current_step != 7:
+                return False
+        else:
+            shell._on_select_step(7)
+            if s.current_step != 7:
+                return False
+        edit_panel = getattr(shell, "implant_edit_panel", None)
+        if edit_panel is None:
+            return False
+        open_multi_fn = getattr(edit_panel, "open_multi", None)
+        if callable(open_multi_fn):
+            opened = bool(open_multi_fn())
+            if not opened:
+                self.show_message("Đa trụ / All-on-X đang khóa tại bước hiện tại.")
+            return opened
+        box = getattr(edit_panel, "multi_box", None)
+        if box is not None and getattr(box, "enabled", False):
+            box.collapsed = False
+            return True
+        self.show_message("Đa trụ / All-on-X cần đang ở Bước 7 và đủ điều kiện chỉnh trụ.")
+        return False
 
     def case_readiness_summary(self) -> CaseReadinessSummary:
         """Return a strictly PHI-safe readiness summary without mutating ``ReviewGraph``."""
@@ -1325,6 +1376,10 @@ class ChairsidePanel:
         if guide._preview_future is not None:
             guide._clear_preview()
             guide.status.clear()
+        reg_panel = getattr(self.shell, "reg_panel", None)
+        cancel_auto = getattr(reg_panel, "cancel_auto", None)
+        if callable(cancel_auto):
+            cancel_auto()
 
     def _cancel_clicked(self):
         self.cancel()
@@ -1362,7 +1417,18 @@ class ChairsidePanel:
             if not b.masks:
                 return "Chưa có phân đoạn. Kiểm tra DentalSegmentator tại máy."
             if shell.reg_panel._model is not None and shell.reg_panel._model.GetParentTransformNode() is not None:
-                return "CBCT và IOS · Khớp tạm, cần kiểm tra. Chưa xác nhận sai số độc lập."
+                proposal = getattr(shell.reg_panel, "last_proposal", None)
+                metrics = getattr(proposal, "metrics", None)
+                parts = []
+                if isinstance(metrics, dict):
+                    rms = metrics.get("surface_rms_mm")
+                    overlap = metrics.get("overlap_fraction")
+                    if isinstance(rms, (int, float)) and not isinstance(rms, bool) and math.isfinite(float(rms)):
+                        parts.append(f"RMS {float(rms):.2f} mm")
+                    if isinstance(overlap, (int, float)) and not isinstance(overlap, bool) and math.isfinite(float(overlap)):
+                        parts.append(f"phủ {float(overlap) * 100.0:.0f}%")
+                metric_note = f" ({' · '.join(parts)})" if parts else ""
+                return f"CBCT và IOS · Khớp tạm{metric_note}, cần kiểm tra. Chưa xác nhận sai số độc lập."
             return "Chưa ghép IOS. " + _sanitize_ui_status_text(str(shell.reg_panel._status.text).split("\n")[0])
         if self.page == 2:
             hint = getattr(b, "fdi_suggestion", {}).get("suggested_fdi")
@@ -1422,7 +1488,12 @@ class ChairsidePanel:
         shell._advanced.setVisible(expanded)
         self.change.setEnabled(not readonly and not shell._loading)
         self.back.setEnabled(expanded or inline or self.page > 1)
-        for action, button in (("undo", self.undo), ("redo", self.redo), ("save", self.save)):
+        for action, button in (
+            ("undo", self.undo),
+            ("redo", self.redo),
+            ("save", self.save),
+            ("open", self.open_session),
+        ):
             button.setEnabled(self._session_target(action) is not None)
         self.next_action.setVisible(compact and not readonly)
         if readonly:
@@ -1483,7 +1554,14 @@ class ChairsidePanel:
             self.approve.setVisible(step != 8 and status.state != "approved")
             self.approve.setEnabled(s.step_available_strict(step))
         guide = shell.guide_export_panel
-        busy = bool(self._seg_job or getattr(self, "_seg_cancelling", False) or guide._preview_future or guide._package_job)
+        reg_busy = bool(getattr(getattr(shell, "reg_panel", None), "auto_busy", False))
+        busy = bool(
+            self._seg_job
+            or getattr(self, "_seg_cancelling", False)
+            or guide._preview_future
+            or guide._package_job
+            or reg_busy
+        )
         preview_ready = self.page >= 3 and s.demo_mode and self._preview_ready()
         self.next_action.setText(next_action_vi(s, self.page, preview_ready=preview_ready, busy=busy))
         show_quick = loaded and self.page in (3, 4)
