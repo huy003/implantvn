@@ -5,16 +5,105 @@ set(MODULE_NAME ImplantVN)
 set(MODULE_PYTHON_SCRIPTS
   ImplantVN.py
   ImplantVNLib/__init__.py
+  ImplantVNLib/branding.py
   ImplantVNLib/decision_panel.py
   ImplantVNLib/logic/__init__.py
+  ImplantVNLib/logic/ap_spread_step.py
+  ImplantVNLib/logic/app_paths.py
+  ImplantVNLib/logic/asc_emergence_step.py
+  ImplantVNLib/logic/bar_framework_step.py
+  ImplantVNLib/logic/bone_reduction_step.py
+  ImplantVNLib/logic/canal_step.py
+  ImplantVNLib/logic/chairside_export.py
+  ImplantVNLib/logic/chairside_flow.py
+  ImplantVNLib/logic/clinic_case_import.py
+  ImplantVNLib/logic/cpr_distortion_step.py
+  ImplantVNLib/logic/crestal_depth_step.py
+  ImplantVNLib/logic/crown_implant_ratio_step.py
+  ImplantVNLib/logic/custom_abutment_step.py
+  ImplantVNLib/logic/demo_bundle_io.py
+  ImplantVNLib/logic/demo_case.py
+  ImplantVNLib/logic/demo_scene.py
+  ImplantVNLib/logic/demo_steps.py
+  ImplantVNLib/logic/drill_key_step.py
+  ImplantVNLib/logic/drill_sequence_qc_step.py
+  ImplantVNLib/logic/dual_scan_marker_step.py
   ImplantVNLib/logic/env_check.py
+  ImplantVNLib/logic/fixation_pin_step.py
+  ImplantVNLib/logic/frenum_palatal_extension_step.py
+  ImplantVNLib/logic/gbr_tenting_step.py
+  ImplantVNLib/logic/guide_bridge_strength_step.py
+  ImplantVNLib/logic/guide_export_package_step.py
+  ImplantVNLib/logic/guide_export_step.py
+  ImplantVNLib/logic/guide_print_support_step.py
+  ImplantVNLib/logic/guide_shrinkage_step.py
+  ImplantVNLib/logic/guide_sleeve_qc_step.py
+  ImplantVNLib/logic/guide_sterilization_step.py
+  ImplantVNLib/logic/guide_window_step.py
+  ImplantVNLib/logic/implant_edit.py
+  ImplantVNLib/logic/ios_close_step.py
+  ImplantVNLib/logic/irrigation_drill_stackup_step.py
+  ImplantVNLib/logic/lateral_sinus_window_step.py
+  ImplantVNLib/logic/launcher.py
   ImplantVNLib/logic/layers.py
+  ImplantVNLib/logic/mesh_io_step.py
+  ImplantVNLib/logic/metal_artifact_step.py
   ImplantVNLib/logic/mrml_bridge.py
+  ImplantVNLib/logic/mua_drawpath_step.py
+  ImplantVNLib/logic/mucosa_guide_step.py
+  ImplantVNLib/logic/multi_implant_step.py
+  ImplantVNLib/logic/occlusal_clearance_step.py
+  ImplantVNLib/logic/occlusal_plane_symmetry_step.py
+  ImplantVNLib/logic/overdenture_locator_step.py
+  ImplantVNLib/logic/pano_step.py
+  ImplantVNLib/logic/papilla_platform_step.py
+  ImplantVNLib/logic/passive_fit_step.py
+  ImplantVNLib/logic/placement_deviation_step.py
+  ImplantVNLib/logic/primary_stability_loading_step.py
+  ImplantVNLib/logic/prosthetic_step.py
+  ImplantVNLib/logic/provisional_pickup_step.py
+  ImplantVNLib/logic/real_fdi.py
+  ImplantVNLib/logic/real_plan.py
+  ImplantVNLib/logic/real_sample.py
+  ImplantVNLib/logic/real_sample_scene.py
+  ImplantVNLib/logic/real_segmentation.py
+  ImplantVNLib/logic/real_unlock.py
+  ImplantVNLib/logic/real_unlock_editor.py
+  ImplantVNLib/logic/reg_step.py
   ImplantVNLib/logic/reslice.py
+  ImplantVNLib/logic/reslice_measure_step.py
+  ImplantVNLib/logic/session_state.py
   ImplantVNLib/logic/shell_logic.py
+  ImplantVNLib/logic/sinus_step.py
+  ImplantVNLib/logic/socket_engagement_step.py
+  ImplantVNLib/logic/stackable_guide_step.py
+  ImplantVNLib/logic/tooth_seg_step.py
+  ImplantVNLib/logic/view_fit.py
   ImplantVNLib/logic/workflow_gate.py
+  ImplantVNLib/logic/zygomatic_anchorage_step.py
   ImplantVNLib/ui/__init__.py
+  ImplantVNLib/ui/canal_panel.py
+  ImplantVNLib/ui/case_qc_dashboard.py
+  ImplantVNLib/ui/chairside_panel.py
+  ImplantVNLib/ui/drill_protocol_panel.py
+  ImplantVNLib/ui/guide_export_panel.py
+  ImplantVNLib/ui/guide_window_panel.py
+  ImplantVNLib/ui/implant_edit.py
+  ImplantVNLib/ui/ios_close_panel.py
   ImplantVNLib/ui/main_shell.py
+  ImplantVNLib/ui/mesh_io_panel.py
+  ImplantVNLib/ui/multi_implant_panel.py
+  ImplantVNLib/ui/pano_panel.py
+  ImplantVNLib/ui/prosthetic_panel.py
+  ImplantVNLib/ui/real_seed_panel.py
+  ImplantVNLib/ui/real_setup_dialog.py
+  ImplantVNLib/ui/reg_panel.py
+  ImplantVNLib/ui/reslice_measure_panel.py
+  ImplantVNLib/ui/session_adapter.py
+  ImplantVNLib/ui/session_panel.py
+  ImplantVNLib/ui/sinus_panel.py
+  ImplantVNLib/ui/studio_chrome.py
+  ImplantVNLib/ui/tooth_seg_panel.py
   )
 
 set(MODULE_PYTHON_RESOURCES

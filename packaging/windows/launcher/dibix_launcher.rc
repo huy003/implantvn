@@ -1,0 +1,58 @@
+/*
+ * Win32 Resource Script for DIBIX Studio Standalone Launcher (DIBIXStudio.exe)
+ */
+
+#include <winver.h>
+
+#ifdef DIBIX_USE_GEN_VER
+#include "dibix_ver_gen.h"
+#endif
+
+#ifndef DIBIX_VER_MAJOR
+#define DIBIX_VER_MAJOR 0
+#endif
+#ifndef DIBIX_VER_MINOR
+#define DIBIX_VER_MINOR 1
+#endif
+#ifndef DIBIX_VER_PATCH
+#define DIBIX_VER_PATCH 0
+#endif
+#ifndef DIBIX_VER_BUILD
+#define DIBIX_VER_BUILD 0
+#endif
+#ifndef DIBIX_VER_STR
+#define DIBIX_VER_STR "0.1.0-beta"
+#endif
+
+#ifdef HAVE_DIBIX_ICON
+1 ICON "..\\assets\\dibix_studio.ico"
+#endif
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION    DIBIX_VER_MAJOR,DIBIX_VER_MINOR,DIBIX_VER_PATCH,DIBIX_VER_BUILD
+ PRODUCTVERSION DIBIX_VER_MAJOR,DIBIX_VER_MINOR,DIBIX_VER_PATCH,DIBIX_VER_BUILD
+ FILEFLAGSMASK  VS_FFI_FILEFLAGSMASK
+ FILEFLAGS      0x0L
+ FILEOS         VOS_NT_WINDOWS32
+ FILETYPE       VFT_APP
+ FILESUBTYPE    VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName",      "DITHABI\0"
+            VALUE "FileDescription",  "DIBIX Studio - Implant\0"
+            VALUE "FileVersion",      DIBIX_VER_STR "\0"
+            VALUE "InternalName",     "DIBIXStudio\0"
+            VALUE "LegalCopyright",   "Copyright (C) DITHABI. Research prototype - not for clinical treatment.\0"
+            VALUE "OriginalFilename", "DIBIXStudio.exe\0"
+            VALUE "ProductName",      "DIBIX Studio\0"
+            VALUE "ProductVersion",   DIBIX_VER_STR "\0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

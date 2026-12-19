@@ -1,3 +1,7 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "implantvn"
 version = "0.1.0-demo"
@@ -17,6 +21,12 @@ dev = [
     "pytest>=7.4",
     "pytest-xdist>=3.6",  # chạy song song: pytest -n auto --dist loadfile (Lead 11/12)
 ]
+
+[tool.setuptools.packages.find]
+include = ["ivn*"]
+
+[tool.setuptools.package-data]
+ivn = ["schema/*.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
