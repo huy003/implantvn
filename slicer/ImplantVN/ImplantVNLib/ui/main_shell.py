@@ -6,6 +6,7 @@ are delegated to ``logic.shell_logic.ShellSession`` and ``ivn.*``.
 """
 from __future__ import annotations
 
+import hashlib
 import logging
 import math
 import os
@@ -45,10 +46,17 @@ def build_verified_drilling_sequence_for_session(
 ) -> Any:
     """Resolve a verified non-simulated vendor DrillingSequence from the active clinic catalog.
 
+    Enforces the R-CAT1-13 export gate (``READY_FOR_L6`` + ``strict_provenance=True`` via
+    ``real_catalog_guide_export_status``), unified multi-vendor ``CatalogRegistry`` / legacy
+    single-file lookup (R-CAT3-5 / P3-4), declared drill order (``step_index`` +
+    ``enforce_declared_order=True``, R-CAT1-6), and ``document_revision`` /
+    ``document_pdf_sha256`` provenance binding (R-CAT1-14).
+
     Returns ``None`` (fail-closed -> ``MISSING_KIT``) whenever no real case/pose is active,
-    no verified catalog JSON is configured, no unique verified non-simulated kit matches
-    ``pose.catalog_ref``, or cross-verification against ``_verify_real_catalog_match`` fails.
-    Never mutates ``ReviewGraph`` or falls back to simulated V2-03 kits.
+    no READY_FOR_L6 catalog with strict human-verified provenance is configured, no unique
+    verified non-simulated protocol matches ``pose.catalog_ref``, or cross-verification
+    against ``_verify_real_catalog_match`` fails. Never mutates ``ReviewGraph`` or falls
+    back to simulated V2-03 kits.
     """
     if session is None:
         return None
@@ -63,9 +71,20 @@ def build_verified_drilling_sequence_for_session(
     if not isinstance(catalog_ref, str) or not catalog_ref.strip():
         return None
     catalog_ref = catalog_ref.strip()
+    if selected_kit_ref is not None:
+        if type(selected_kit_ref) is not str or not selected_kit_ref.strip() or selected_kit_ref != selected_kit_ref.strip():
+            return None
 
     try:
-        from ivn.catalog import HandpiecePreset, load_catalog_metadata, review_catalog
+        from ivn import real_setup
+        from ivn.catalog import (
+            HandpiecePreset,
+            _SHA256_LOWER_RE,
+            load_catalog,
+            load_catalog_metadata,
+            review_catalog,
+            validate_commercial_catalog_bundle,
+        )
         from ivn.drill_protocol import (
             DrillSpec,
             DrillStopSpec,
@@ -73,19 +92,41 @@ def build_verified_drilling_sequence_for_session(
             build_drilling_sequence,
         )
         from ivn.guide import LipSpec, SleeveSpec
-        from ivn.real_setup import _check_clinic_catalog_guards, read_json
+        from ivn.real_setup import _check_clinic_catalog_guards
         from ivn.report_data import is_simulated_kit, is_untrusted_kit_source
 
-        from ..logic.real_plan import _verify_real_catalog_match
+        from ..logic.real_plan import _strict_identifier, _verify_real_catalog_match
         from ..logic.real_unlock import (
-            DEFAULT_CATALOG_NAME,
-            ENV_CATALOG_FILE,
-            real_catalog_status,
-            resolve_side_file,
+            _resolve_active_catalog_entry,
+            real_catalog_guide_export_status,
         )
 
-        cat_items, cat_err = real_catalog_status()
-        if cat_err or not cat_items:
+        cat_items_gate, cat_err = real_catalog_guide_export_status(kit_ref=selected_kit_ref)
+        if cat_err or not cat_items_gate:
+            return None
+
+        cat_path, _source_kind, expected_sha256, path_err = _resolve_active_catalog_entry(
+            kit_ref=selected_kit_ref
+        )
+        if path_err or cat_path is None or not cat_path.is_file():
+            return None
+        raw_bytes_before = real_setup._read_regular_file_bytes_no_symlink(
+            cat_path, label="tệp catalog cục bộ"
+        )
+        if (
+            expected_sha256 is not None
+            and hashlib.sha256(raw_bytes_before).hexdigest() != expected_sha256
+        ):
+            return None
+        bundle_report = validate_commercial_catalog_bundle(cat_path, strict_provenance=True)
+        meta = load_catalog_metadata(cat_path)
+        cat_items = tuple(load_catalog(cat_path))
+        raw_bytes_after = real_setup._read_regular_file_bytes_no_symlink(
+            cat_path, label="tệp catalog cục bộ"
+        )
+        if raw_bytes_before != raw_bytes_after:
+            return None
+        if not cat_items:
             return None
         matched_items = [
             item
@@ -98,54 +139,99 @@ def build_verified_drilling_sequence_for_session(
             return None
         matched = matched_items[0]
 
-        cat_path = resolve_side_file(ENV_CATALOG_FILE, DEFAULT_CATALOG_NAME, "catalogs")
-        if not cat_path.is_file():
+        if not (
+            bundle_report.get("valid") is True
+            and bundle_report.get("status") == "READY_FOR_L6"
+            and bundle_report.get("clinic_unlock_allowed") is True
+        ):
             return None
-        raw_catalog = read_json(cat_path)
+        prov_summary = bundle_report.get("provenance_summary")
+        if not isinstance(prov_summary, dict):
+            return None
+        doc_rev = _strict_identifier(prov_summary.get("revision"))
+        doc_pdf_sha = prov_summary.get("pdf_sha256")
+        if (
+            doc_rev is None
+            or type(doc_pdf_sha) is not str
+            or _SHA256_LOWER_RE.fullmatch(doc_pdf_sha) is None
+        ):
+            return None
+
+        raw_catalog = real_setup._parse_strict_json_bytes(raw_bytes_before)
         _check_clinic_catalog_guards(raw_catalog)
-        meta = load_catalog_metadata(cat_path)
-        meta_ver = meta.get("catalog_version")
-        if type(meta_ver) is not str or not meta_ver.strip():
+        if "drill_kits" in meta:
             return None
-        meta_ver = meta_ver.strip()
+        meta_ver = _strict_identifier(meta.get("catalog_version"))
+        if meta_ver is None:
+            return None
 
-        meta_kits = meta.get("drill_kits")
-        if not isinstance(meta_kits, list) or not meta_kits:
+        kit_source = _strict_identifier(meta.get("source_note"))
+        if kit_source is None or is_untrusted_kit_source(kit_source):
             return None
-        matching_kits = [
-            k
-            for k in meta_kits
-            if isinstance(k, dict) and str(k.get("implant_ref", "")).strip() == catalog_ref
-        ]
-        if selected_kit_ref is not None:
-            want_ref = str(selected_kit_ref).strip()
-            matching_kits = [k for k in matching_kits if str(k.get("kit_ref", "")).strip() == want_ref]
-        if len(matching_kits) != 1:
-            return None
-        kentry = matching_kits[0]
 
-        kit_ref = str(kentry.get("kit_ref", "")).strip()
-        sleeve_ref = str(kentry.get("sleeve_ref", "")).strip()
-        kit_source = kentry.get("source")
-        if not kit_ref or not sleeve_ref or not isinstance(kit_source, str) or not kit_source.strip():
+        dk = meta.get("drill_kit")
+        if not isinstance(dk, dict):
             return None
-        if is_untrusted_kit_source(kit_source):
+        kit_ref = _strict_identifier(dk.get("kit_ref"))
+        if kit_ref is None:
             return None
-        kit_source = kit_source.strip()
+        if selected_kit_ref is not None and kit_ref != selected_kit_ref:
+            return None
+        compat_refs = dk.get("compatible_implant_refs")
+        if (
+            not isinstance(compat_refs, list)
+            or any(_strict_identifier(r) is None for r in compat_refs)
+            or catalog_ref not in compat_refs
+        ):
+            return None
 
         meta_comps = meta.get("components")
         if not isinstance(meta_comps, list):
             return None
-        sleeves_found = [
-            c
-            for c in meta_comps
-            if isinstance(c, dict)
-            and str(c.get("component", "")).strip() == "sleeve"
-            and str(c.get("ref", "")).strip() == sleeve_ref
-        ]
-        if len(sleeves_found) != 1:
+        comp_aliases = {"drill_sleeve": "sleeve", "model_pin": "pin"}
+        sleeves_by_ref: Dict[str, Dict[str, Any]] = {}
+        for comp in meta_comps:
+            if not isinstance(comp, dict):
+                return None
+            raw_kind = _strict_identifier(comp.get("component"))
+            if raw_kind is None:
+                return None
+            norm_kind = comp_aliases.get(raw_kind, raw_kind)
+            if norm_kind != "sleeve":
+                continue
+            s_ref = _strict_identifier(comp.get("ref"))
+            if s_ref is None or s_ref in sleeves_by_ref:
+                return None
+            sleeves_by_ref[s_ref] = comp
+
+        proto_raw = dk.get("drill_protocol")
+        if not isinstance(proto_raw, list) or not proto_raw:
             return None
-        ms = sleeves_found[0]
+        is_flat = all(
+            isinstance(x, dict) and "steps" not in x and ("drill_ref" in x or "diameter_mm" in x)
+            for x in proto_raw
+        )
+        if is_flat:
+            if len(cat_items) != 1 or len(sleeves_by_ref) != 1:
+                return None
+            sleeve_ref = next(iter(sleeves_by_ref.keys()))
+            cat_drills = proto_raw
+        else:
+            matching_protos = [
+                p
+                for p in proto_raw
+                if isinstance(p, dict)
+                and _strict_identifier(p.get("implant_ref")) == catalog_ref
+            ]
+            if len(matching_protos) != 1:
+                return None
+            proto_entry = matching_protos[0]
+            sleeve_ref = _strict_identifier(proto_entry.get("sleeve_ref"))
+            cat_drills = proto_entry.get("steps")
+
+        if sleeve_ref is None or sleeve_ref not in sleeves_by_ref:
+            return None
+        ms = sleeves_by_ref[sleeve_ref]
         cat_lip = ms.get("lip")
         lip = (
             LipSpec(float(cat_lip["diameter_mm"]), float(cat_lip["height_mm"]))
@@ -160,27 +246,29 @@ def build_verified_drilling_sequence_for_session(
             lip=lip,
         )
 
-        cat_hp = kentry.get("handpiece")
-        cat_stop = kentry.get("drill_stop")
-        cat_drills = kentry.get("drills")
-        cat_lengths = kentry.get("available_drill_lengths_mm")
+        cat_hp = dk.get("handpiece")
+        cat_stop = dk.get("drill_stop")
+        cat_lengths = dk.get("available_drill_lengths_mm")
         if (
             not isinstance(cat_hp, dict)
             or not isinstance(cat_stop, dict)
             or not isinstance(cat_drills, list)
-            or not cat_drills
+            or len(cat_drills) < 3
             or not isinstance(cat_lengths, list)
             or not cat_lengths
         ):
             return None
-        if is_untrusted_kit_source(cat_hp.get("source")):
+        hp_ref = _strict_identifier(cat_hp.get("ref"))
+        hp_kit_ref = _strict_identifier(cat_hp.get("kit_ref"))
+        hp_source = _strict_identifier(cat_hp.get("source"))
+        if hp_ref is None or hp_kit_ref is None or hp_source is None or is_untrusted_kit_source(hp_source):
             return None
         hp = HandpiecePreset(
-            str(cat_hp["ref"]).strip(),
-            str(cat_hp["kit_ref"]).strip(),
+            hp_ref,
+            hp_kit_ref,
             float(cat_hp["short_mm"]),
             float(cat_hp["long_mm"]),
-            str(cat_hp["source"]).strip(),
+            hp_source,
         )
         drill_stop = DrillStopSpec(
             float(cat_stop["inner_diameter_mm"]),
@@ -188,20 +276,32 @@ def build_verified_drilling_sequence_for_session(
             float(cat_stop["min_wall_mm"]),
             float(cat_stop["opening_angle_deg"]),
         )
-        drills = tuple(
-            DrillSpec(
-                str(d["ref"]).strip(),
-                str(d["role"]).strip(),
-                float(d["diameter_mm"]),
-                float(d["working_length_mm"]),
+        drill_specs: List[DrillSpec] = []
+        for st in cat_drills:
+            if not isinstance(st, dict):
+                return None
+            raw_step_idx = st.get("step_index")
+            if "step_index" in st and (type(raw_step_idx) is not int or raw_step_idx < 1):
+                return None
+            d_ref = _strict_identifier(st.get("drill_ref"))
+            d_role = _strict_identifier(st.get("role"))
+            if d_ref is None or d_role is None:
+                return None
+            drill_specs.append(
+                DrillSpec(
+                    d_ref,
+                    d_role,
+                    float(st["diameter_mm"]),
+                    float(st["working_length_mm"]),
+                    step_index=raw_step_idx if "step_index" in st else None,
+                )
             )
-            for d in cat_drills
-        )
+        drills = tuple(drill_specs)
         kit = ProtocolKitSpec(
-            float(kentry["drill_tip_length_mm"]),
+            float(dk["drill_tip_length_mm"]),
             tuple(float(x) for x in cat_lengths),
             kit_ref,
-            (catalog_ref,),
+            tuple(compat_refs),
             hp,
             implant_ref=catalog_ref,
             sleeve_ref=sleeve_ref,
@@ -209,6 +309,9 @@ def build_verified_drilling_sequence_for_session(
             catalog_version=meta_ver,
             drills=drills,
             drill_stop=drill_stop,
+            enforce_declared_order=True,
+            document_revision=doc_rev,
+            document_pdf_sha256=doc_pdf_sha,
         )
         if is_simulated_kit(kit):
             return None

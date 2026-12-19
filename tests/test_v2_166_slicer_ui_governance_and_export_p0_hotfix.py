@@ -389,14 +389,32 @@ def _write_verified_vendor_catalog(
     cat: dict[str, Any] = {
         "catalog_kind": "COMMERCIAL_CLINICAL_CATALOG",
         "catalog_version": "vendor-v2166-2026",
+        "manufacturer": "VendorCo",
+        "system": "VEND-SYS",
+        "source_note": kit_source,
         "units": "mm",
+        "not_real_clinical_products": False,
+        "is_template": False,
         "note": "Verified commercial vendor catalog fixture for automated testing (no PHI)",
+        "provenance": {
+            "document_code": "VEND-IFU-2026-01",
+            "revision": "Rev A",
+            "pdf_sha256": "0123456789abcdef" * 4,
+            "publication_date": "2026-01-15",
+            "pdf_page_refs": {"implants": 2, "sleeves": 5, "drill_protocol": 9},
+            "human_verified": True,
+            "verified_by": "BAC-SI-TAI-MAY",
+            "verified_at": "2026-06-01T08:00:00Z",
+            "transcribed_by": "Nguyen Van Minh",
+        },
         "items": [
             {
                 "manufacturer": "VendorCo",
+                "system": "VEND-SYS",
                 "model": "VEND-LINE",
                 "ref": "VEND-4010",
                 "diameter_mm": 4.0,
+                "apex_diameter_mm": 3.4,
                 "length_mm": 10.0,
                 "kind": "standard",
                 "platform": "internal_hex",
@@ -415,20 +433,35 @@ def _write_verified_vendor_catalog(
         ],
     }
     if include_kits:
-        cat["drill_kits"] = [
-            {
-                "kit_ref": kit.kit_ref,
-                "implant_ref": kit.implant_ref,
-                "sleeve_ref": kit.sleeve_ref,
-                "source": kit.source,
-                "catalog_version": kit.catalog_version,
-                "drill_tip_length_mm": kit.drill_tip_length_mm,
-                "available_drill_lengths_mm": list(kit.available_drill_lengths_mm),
-                "handpiece": asdict(hp),
-                "drills": [asdict(d) for d in kit.drills],
-                "drill_stop": asdict(kit.drill_stop),
-            }
-        ]
+        # Total nominal + tip = 10.0 + 3.0 + 4.0 + 0.0 + 0.5 = 17.5 mm.
+        cat["drill_kit"] = {
+            "units": "mm",
+            "catalog_version": kit.catalog_version,
+            "kit_ref": kit.kit_ref,
+            "compatible_implant_refs": list(kit.compatible_implant_refs),
+            "drill_tip_length_mm": kit.drill_tip_length_mm,
+            "available_drill_lengths_mm": list(kit.available_drill_lengths_mm),
+            "handpiece": asdict(hp),
+            "drill_stop": asdict(kit.drill_stop),
+            "drill_protocol": [
+                {
+                    "protocol_id": "PROTO-VEND-4010",
+                    "implant_ref": kit.implant_ref,
+                    "sleeve_ref": kit.sleeve_ref,
+                    "steps": [
+                        {
+                            "step_index": idx,
+                            "drill_ref": d.ref,
+                            "role": d.role,
+                            "diameter_mm": d.diameter_mm,
+                            "working_length_mm": d.working_length_mm,
+                            "collar_height_mm": round(d.working_length_mm - 17.5, 6),
+                        }
+                        for idx, d in enumerate(kit.drills, start=1)
+                    ],
+                }
+            ],
+        }
     cat_path = tmp_path / "vendor_catalog_v2166.json"
     cat_path.write_text(json.dumps(cat, ensure_ascii=False, allow_nan=False), encoding="utf-8")
     monkeypatch.setenv(real_unlock.ENV_CATALOG_FILE, str(cat_path))
