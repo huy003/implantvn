@@ -277,6 +277,12 @@ def _min_unsigned_distance_fast(
     max_bound_mm: Optional[float] = None,
 ) -> float:
     """Exact Euclidean minimum unsigned point-to-mesh distance (optional C++17 BVH + exact NumPy fallback)."""
+    if (
+        isinstance(knn, (bool, np.bool_))
+        or not isinstance(knn, (int, np.integer))
+        or int(knn) <= 0
+    ):
+        return float(mesh_offset.min_unsigned_distance_to_mesh(vertices, faces, points, knn=knn))
     pts_arr = np.asarray(points)
     if (
         pts_arr.ndim == 2
@@ -343,18 +349,28 @@ def _min_unsigned_distance_fast(
             pass
 
     # Exact NumPy fallback: single bisect + single cKDTree + global-best_sq progressive pruning.
-    a, b, c = mesh_offset._bisect_big_triangles(vc[fc[:, 0]], vc[fc[:, 1]], vc[fc[:, 2]])
-    cent = (a + b + c) * (1.0 / 3.0)
-    rad = np.sqrt(
-        np.maximum(
+    with np.errstate(over="ignore", invalid="ignore", under="ignore"):
+        a, b, c = mesh_offset._bisect_big_triangles(vc[fc[:, 0]], vc[fc[:, 1]], vc[fc[:, 2]])
+        cent = (a + b + c) * (1.0 / 3.0)
+        rad = np.sqrt(
             np.maximum(
-                np.sum((a - cent) ** 2, axis=1),
-                np.sum((b - cent) ** 2, axis=1),
-            ),
-            np.sum((c - cent) ** 2, axis=1),
+                np.maximum(
+                    np.sum((a - cent) ** 2, axis=1),
+                    np.sum((b - cent) ** 2, axis=1),
+                ),
+                np.sum((c - cent) ** 2, axis=1),
+            )
         )
-    )
+    if not (np.all(np.isfinite(cent)) and np.all(np.isfinite(rad))):
+        return float(mesh_offset.min_unsigned_distance_to_mesh(vertices, faces, points, knn=knn))
     rmax = float(rad.max())
+    if not math.isfinite(rmax):
+        return float(mesh_offset.min_unsigned_distance_to_mesh(vertices, faces, points, knn=knn))
+    eps64 = float(np.finfo(np.float64).eps)
+    coord_scale = max(float(np.abs(vc).max()), float(np.abs(pts_c).max()), 1.0)
+    coord_pad = 64.0 * eps64 * coord_scale
+    if not (math.isfinite(coord_scale) and math.isfinite(coord_pad)):
+        return float(mesh_offset.min_unsigned_distance_to_mesh(vertices, faces, points, knn=knn))
     tree = cKDTree(cent)
     d1, nn1 = tree.query(pts_c, k=1)
     d1 = np.asarray(d1, dtype=np.float64).ravel()
@@ -368,8 +384,10 @@ def _min_unsigned_distance_fast(
     ub = min(ub, float(math.sqrt(max(float(d2_seed.min()), 0.0))))
     if ub <= 0.0:
         return 0.0
+    if ub < 1e-150 or ub > 1e150:
+        return float(mesh_offset.min_unsigned_distance_to_mesh(vertices, faces, points, knn=knn))
 
-    eps = max(1e-12, 1e-12 * ub)
+    eps = max(1e-12, 1e-12 * ub) + coord_pad
     cand = np.flatnonzero(d1 - rmax <= ub + eps)
     if cand.size == 0:
         return ub
@@ -384,7 +402,7 @@ def _min_unsigned_distance_fast(
         pos += chunk_sz
         chunk_sz = min(16384, chunk_sz * 2)
         cur_ub = math.sqrt(best_sq)
-        c_eps = max(1e-12, 1e-12 * cur_ub)
+        c_eps = max(1e-12, 1e-12 * cur_ub) + coord_pad
         ball = tree.query_ball_point(p_chunk, r=cur_ub + rmax + c_eps, return_sorted=False)
         lens = np.fromiter((len(x) for x in ball), dtype=np.int64, count=len(ball))
         total = int(lens.sum())
@@ -410,24 +428,30 @@ def _self_intersections_broadphase_ckdtree(
     tri: np.ndarray,
     eps: float,
 ) -> Optional[np.ndarray]:
-    """Guaranteed-superset (a < b) AABB-overlapping pairs via cKDTree query_pairs + outlier split."""
+    """Guaranteed-superset (a < b) circumsphere-overlapping pairs via cKDTree + outlier split.
+
+    Retains every pair with intersecting or (u,v)-overlapping AABB-padded triangles (padding
+    2*eps covers sqrt(3)*eps diagonal AABB separation). Non-overlapping coplanar triangles with
+    disjoint circumspheres may be skipped, so ``n_coplanar_overlaps_candidate`` is a lower bound.
+    """
     n = len(tri)
     if n < 512 or not np.all(np.isfinite(tri)):
         return None
-    cent = (tri[:, 0] + tri[:, 1] + tri[:, 2]) * (1.0 / 3.0)
-    dx0 = tri[:, 0] - cent
-    dx1 = tri[:, 1] - cent
-    dx2 = tri[:, 2] - cent
-    rad = np.sqrt(
-        np.maximum(
+    with np.errstate(over="ignore", invalid="ignore", under="ignore"):
+        cent = (tri[:, 0] + tri[:, 1] + tri[:, 2]) * (1.0 / 3.0)
+        dx0 = tri[:, 0] - cent
+        dx1 = tri[:, 1] - cent
+        dx2 = tri[:, 2] - cent
+        rad = np.sqrt(
             np.maximum(
-                dx0[:, 0] * dx0[:, 0] + dx0[:, 1] * dx0[:, 1] + dx0[:, 2] * dx0[:, 2],
-                dx1[:, 0] * dx1[:, 0] + dx1[:, 1] * dx1[:, 1] + dx1[:, 2] * dx1[:, 2],
-            ),
-            dx2[:, 0] * dx2[:, 0] + dx2[:, 1] * dx2[:, 1] + dx2[:, 2] * dx2[:, 2],
+                np.maximum(
+                    dx0[:, 0] * dx0[:, 0] + dx0[:, 1] * dx0[:, 1] + dx0[:, 2] * dx0[:, 2],
+                    dx1[:, 0] * dx1[:, 0] + dx1[:, 1] * dx1[:, 1] + dx1[:, 2] * dx1[:, 2],
+                ),
+                dx2[:, 0] * dx2[:, 0] + dx2[:, 1] * dx2[:, 1] + dx2[:, 2] * dx2[:, 2],
+            )
         )
-    )
-    if not np.all(np.isfinite(rad)):
+    if not (np.all(np.isfinite(cent)) and np.all(np.isfinite(rad))):
         return None
     r_med = float(np.median(rad))
     r_cut = max(1.65 * r_med, 1e-6)
@@ -438,7 +462,9 @@ def _self_intersections_broadphase_ckdtree(
     small_idx = np.flatnonzero(small_mask)
     coord_scale = float(max(np.abs(tri).max(), 1.0))
     eps64 = float(np.finfo(np.float64).eps)
-    safe_pad = eps + 64.0 * eps64 * coord_scale
+    safe_pad = 2.0 * eps + 64.0 * eps64 * coord_scale
+    if not math.isfinite(safe_pad):
+        return None
     tlo = tri.min(axis=1)
     thi = tri.max(axis=1)
 
@@ -448,7 +474,10 @@ def _self_intersections_broadphase_ckdtree(
     if len(small_idx) > 0:
         tree = cKDTree(cent[small_idx])
         if len(small_idx) > 1:
-            r_ss = 2.0 * r_cut * (1.0 + 1e-12) + safe_pad
+            with np.errstate(over="ignore", invalid="ignore"):
+                r_ss = 2.0 * r_cut * (1.0 + 1e-12) + safe_pad
+            if not math.isfinite(r_ss):
+                return None
             pairs_ss = tree.query_pairs(r=r_ss, output_type="ndarray")
             if len(pairs_ss) > 0:
                 sa = small_idx[pairs_ss[:, 0]]
@@ -473,7 +502,10 @@ def _self_intersections_broadphase_ckdtree(
                         parts_b.append(hi_k)
 
     if len(big_idx) > 0 and tree is not None:
-        r_bs = (rad[big_idx] + r_cut) * (1.0 + 1e-12) + safe_pad
+        with np.errstate(over="ignore", invalid="ignore"):
+            r_bs = (rad[big_idx] + r_cut) * (1.0 + 1e-12) + safe_pad
+        if not np.all(np.isfinite(r_bs)):
+            return None
         ball_bs = tree.query_ball_point(cent[big_idx], r=r_bs, return_sorted=False)
         lens = np.fromiter((len(x) for x in ball_bs), dtype=np.int64, count=len(big_idx))
         total_bs = int(lens.sum())
@@ -572,12 +604,15 @@ def _self_intersections_fast(
     return_pairs: bool = False,
     check_patch: bool = True,
 ):
-    """Exact certified acceleration wrapper around ``ivn.mesh_selfint.self_intersections``.
+    """Exact-hit certified acceleration wrapper around ``ivn.mesh_selfint.self_intersections``.
 
-    Uses a guaranteed-superset ``cKDTree.query_pairs`` broadphase (with outlier split) and
-    precomputed-normal Stage-A plane-clearance prefilter matching ``_tri_tri`` and
-    ``_near_coplanar_shared`` conservative bounds; every surviving, uncertain, degenerate,
-    or near-coplanar pair delegates verbatim to ``ivn.mesh_selfint``.
+    Guarantees exact ``n_hits`` and canonical intersecting ``pairs`` parity with
+    ``ivn.mesh_selfint.self_intersections(..., check_patch=True)`` via a circumsphere-superset
+    ``cKDTree`` broadphase (with outlier split) and precomputed-normal Stage-A plane-clearance
+    prefilter matching ``_tri_tri`` and ``_near_coplanar_shared`` conservative bounds; every
+    surviving, uncertain, degenerate, or near-coplanar pair delegates verbatim to ``ivn.mesh_selfint``.
+    Note: ``n_coplanar_overlaps_candidate`` (the second tuple element) is a lower bound because
+    non-overlapping coplanar neighbors and disjoint-circumsphere coplanar pairs are skipped.
     """
     if self_intersections is not _DEFAULT_SELF_INTERSECTIONS or not check_patch:
         return self_intersections(v, f, check_patch=check_patch, return_pairs=return_pairs)
@@ -2741,6 +2776,7 @@ class _RayAndSliceIndex:
         self._z_indices = np.empty(0, dtype=np.int64)
         self._z_overflow = np.empty(0, dtype=np.int64)
         self._z_pad = 0.0
+        self._near_plane_tol = 0.0
 
         if self.m <= 256:
             return
@@ -2768,7 +2804,9 @@ class _RayAndSliceIndex:
         max_span = float(max(np.max(xmax - xmin), np.max(ymax - ymin), np.max(zmax - zmin)))
         if not (math.isfinite(coord_scale) and math.isfinite(max_span)):
             return
-        xy_pad = max(1e-6, 4.0 * _BARY_EPS * max_span) + 64.0 * eps64 * coord_scale
+        # Pad by 4*1e-6*max_span so winding_number_point's 1e-6 near-edge guard never drops a large triangle.
+        xy_pad = max(1e-6, 4.0 * 1e-6 * max_span) + 64.0 * eps64 * coord_scale
+        self._near_plane_tol = 64.0 * eps64 * coord_scale
         self._order, self._leaf_bounds, self._lxmin, self._lxmax, self._lymin, self._lymax = _build_2d_leaf_clusters(
             xmin, xmax, ymin, ymax, cx, cy, leaf_size=32, pad=xy_pad
         )
@@ -3079,7 +3117,12 @@ class _RayAndSliceIndex:
             return False
         cf_all = self.sub_faces[cand]
         pz = self.pz
-        sf = pz[cf_all] >= hq
+        pz_cf = pz[cf_all]
+        # Fall back to exact (v_rel - pt) @ n_hat sign when any candidate vertex lies within float64
+        # dot-product roundoff of the slice plane (exact vertex/ceiling/floor parity at 1500 mm SE(3)).
+        if float(np.min(np.abs(pz_cf - hq))) <= self._near_plane_tol:
+            return _point_in_closed_2d_cavity_loop(pt, self.n_hat, self.v_rel, self.sub_faces)
+        sf = pz_cf >= hq
         s_sum = sf.sum(axis=1)
         cross_mask = (s_sum == 1) | (s_sum == 2)
         if not np.any(cross_mask):
@@ -3687,29 +3730,38 @@ def _opposing_sheet_min_distance(
     big_s_indptr: Optional[np.ndarray] = None
     big_s_indices: Optional[np.ndarray] = None
     if use_bvh:
-        dx0 = v0 - centroids
-        dx1 = v1 - centroids
-        dx2 = v2 - centroids
-        tri_rad = np.sqrt(
-            np.maximum(
+        with np.errstate(over="ignore", invalid="ignore", under="ignore"):
+            dx0 = v0 - centroids
+            dx1 = v1 - centroids
+            dx2 = v2 - centroids
+            tri_rad = np.sqrt(
                 np.maximum(
-                    dx0[:, 0] * dx0[:, 0] + dx0[:, 1] * dx0[:, 1] + dx0[:, 2] * dx0[:, 2],
-                    dx1[:, 0] * dx1[:, 0] + dx1[:, 1] * dx1[:, 1] + dx1[:, 2] * dx1[:, 2],
-                ),
-                dx2[:, 0] * dx2[:, 0] + dx2[:, 1] * dx2[:, 1] + dx2[:, 2] * dx2[:, 2],
+                    np.maximum(
+                        dx0[:, 0] * dx0[:, 0] + dx0[:, 1] * dx0[:, 1] + dx0[:, 2] * dx0[:, 2],
+                        dx1[:, 0] * dx1[:, 0] + dx1[:, 1] * dx1[:, 1] + dx1[:, 2] * dx1[:, 2],
+                    ),
+                    dx2[:, 0] * dx2[:, 0] + dx2[:, 1] * dx2[:, 1] + dx2[:, 2] * dx2[:, 2],
+                )
             )
-        )
-        r_med = float(np.median(tri_rad))
+        eps64_os = float(np.finfo(np.float64).eps)
+        coord_scale_os = max(float(np.abs(v_rel).max()), 1.0)
+        q_pad_os = max(1e-6, 64.0 * eps64_os * coord_scale_os)
+        r_med = float(np.median(tri_rad)) if np.all(np.isfinite(tri_rad)) else math.inf
         tri_r_cut = max(1.65 * r_med, 1e-6)
         small_mask_t = tri_rad <= tri_r_cut
         tri_small_idx = np.flatnonzero(small_mask_t)
         tri_big_idx = np.flatnonzero(~small_mask_t)
-        if np.all(np.isfinite(tri_rad)) and len(tri_small_idx) > 0 and len(tri_big_idx) <= max(4096, int(0.05 * m)):
+        if (
+            np.all(np.isfinite(tri_rad))
+            and math.isfinite(q_pad_os)
+            and len(tri_small_idx) > 0
+            and len(tri_big_idx) <= max(4096, int(0.05 * m))
+        ):
             tri_tree = cKDTree(centroids[tri_small_idx])
             use_tri_tree = True
             if len(tri_big_idx) > 0:
                 sample_tree_big = cKDTree(sample_pts)
-                big_r = (upper_bound_mm + tri_rad[tri_big_idx]) * (1.0 + 1e-12) + 1e-6
+                big_r = (upper_bound_mm + tri_rad[tri_big_idx]) * (1.0 + 1e-12) + q_pad_os
                 ball_big = sample_tree_big.query_ball_point(centroids[tri_big_idx], r=big_r, return_sorted=False)
                 blens = np.fromiter((len(x) for x in ball_big), dtype=np.int64, count=len(tri_big_idx))
                 if int(blens.sum()) > 0:
@@ -3808,7 +3860,7 @@ def _opposing_sheet_min_distance(
             if use_tri_tree and tri_tree is not None and tri_small_idx is not None:
                 p_parts: List[np.ndarray] = []
                 t_parts: List[np.ndarray] = []
-                q_rad = (best_d + tri_r_cut) * (1.0 + 1e-12) + 1e-6
+                q_rad = (best_d + tri_r_cut) * (1.0 + 1e-12) + q_pad_os
                 ball_s = tri_tree.query_ball_point(p_b, r=q_rad, return_sorted=False)
                 slens = np.fromiter((len(x) for x in ball_s), dtype=np.int64, count=nb_pts)
                 if int(slens.sum()) > 0:

@@ -529,3 +529,80 @@ def test_wall_clock_speedup_vs_reference() -> None:
     assert all(abs(a - b) <= 1e-6 for a, b in zip(got_w, ref_w))
     assert got_c == ref_c
     assert dt_idx_ref >= 2.0 * dt_idx_fast
+
+
+def test_adversarial_pre_audit_regressions(monkeypatch: pytest.MonkeyPatch) -> None:
+    rng = np.random.default_rng(20261219)
+
+    # 1. _self_intersections_fast: 1500 mm SE(3) slivers, 45-deg near-tie drop axis, 1e155 no warning.
+    vf, ff = _make_flat_grid(nx=20, ny=20, size=10.0)
+    rot45 = Rotation.from_euler("xyz", [45.0, 0.0, 0.0], degrees=True).as_matrix()
+    vf45 = vf @ rot45.T + np.array([1500.0, -1500.0, 1500.0], dtype=np.float64)
+    vf45_ulp = vf45 + rng.integers(-2, 3, size=vf45.shape) * np.spacing(1500.0)
+    vf45_fold = vf45_ulp.copy()
+    vf45_fold[10 * 21 + 11] = vf45_fold[10 * 21 + 10] + (rot45 @ np.array([0.2, 0.2, 0.0]))
+    for arr_v in (vf45_ulp, vf45_fold):
+        cr, _, pr = mesh_selfint.self_intersections(arr_v, ff, check_patch=True, return_pairs=True)
+        cf, _, pf = pm._self_intersections_fast(arr_v, ff, check_patch=True, return_pairs=True)
+        assert cf == cr and _canonical_pair_set(pf) == _canonical_pair_set(pr)
+
+    vb, fb = _make_subdivided_box(12.0, 10.0, 6.0, nx=10, ny=10, nz=6)
+    import warnings
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", RuntimeWarning)
+        cr_hi, _, pr_hi = mesh_selfint.self_intersections(vb * 1e155, fb, check_patch=True, return_pairs=True)
+        cf_hi, _, pf_hi = pm._self_intersections_fast(vb * 1e155, fb, check_patch=True, return_pairs=True)
+    assert cf_hi == cr_hi and _canonical_pair_set(pf_hi) == _canonical_pair_set(pr_hi)
+    assert not [w for w in caught if "print_model.py" in str(w.filename)]
+
+    # 2. _min_unsigned_distance_fast: knn validation, BVH error/NaN/clamp fallbacks, 1e6 shift NumPy fallback.
+    v_tri = np.array([[0.0, 0.0, 0.0], [20.0, 0.0, 0.0], [0.0, 20.0, 0.0]], dtype=np.float64)
+    f_tri = np.array([[0, 1, 2]], dtype=np.int64)
+    q_tri = np.array([[6.0, 6.0, 1e-4]], dtype=np.float64)
+    for bad_knn in (0, -1, True):
+        with pytest.raises(mesh_offset.MeshOffsetError):
+            pm._min_unsigned_distance_fast(v_tri, f_tri, q_tri, knn=bad_knn)
+
+    monkeypatch.setattr(_bvh_native, "bvh_available", lambda *a, **kw: True)
+    for exc_cls in (_bvh_native.BVHUnavailableError, OSError):
+        def _fail(*_a, _exc=exc_cls, **_kw):
+            raise _exc("unavailable")
+
+        monkeypatch.setattr(_bvh_native, "batch_unsigned_distance", _fail)
+        assert abs(pm._min_unsigned_distance_fast(v_tri, f_tri, q_tri) - 1e-4) <= 1e-12
+
+    monkeypatch.setattr(_bvh_native, "batch_unsigned_distance", lambda *_a, **_kw: np.array([999.0]))
+    assert abs(pm._min_unsigned_distance_fast(v_tri, f_tri, q_tri, max_bound_mm=0.25) - 0.25) <= 1e-12
+    monkeypatch.setattr(_bvh_native, "batch_unsigned_distance", lambda *_a, **_kw: np.array([float("nan")]))
+    assert abs(pm._min_unsigned_distance_fast(v_tri, f_tri, q_tri) - 1e-4) <= 1e-12
+
+    monkeypatch.setattr(_bvh_native, "bvh_available", lambda *a, **kw: False)
+    v_sh = v_tri + 1e6
+    q_sh = q_tri + 1e6
+    d_ref_sh = float(mesh_offset.min_unsigned_distance_to_mesh(v_sh, f_tri, q_sh))
+    d_fast_sh = pm._min_unsigned_distance_fast(v_sh, f_tri, q_sh)
+    assert d_fast_sh <= d_ref_sh + 1e-12 and abs(d_fast_sh - d_ref_sh) <= 1e-10
+
+    # 3. _RayAndSliceIndex: exact tilted cavity ceiling/floor plane parity at 1500 mm SE(3).
+    vo, fo = _make_subdivided_box(16.0, 14.0, 10.0, nx=8, ny=8, nz=6)
+    vi, fi = _make_subdivided_box(10.0, 8.0, 5.0, nx=6, ny=6, nz=4, origin=(3.0, 3.0, 2.5), invert=True)
+    vh = np.vstack([vo, vi])
+    fh = np.vstack([fo, fi + len(vo)])
+    nh = _face_normals(vh, fh)
+    n_base = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    local_planes = np.array(
+        [[8.0, 7.0, 2.5], [8.0, 7.0, 7.5], [8.0, 7.0, 5.0], [8.0, 7.0, 0.0], [8.0, 7.0, 10.0]],
+        dtype=np.float64,
+    )
+    for _ in range(10):
+        rot = Rotation.random(random_state=rng).as_matrix()
+        shift = rng.uniform(-1500.0, 1500.0, size=3)
+        vc = vh @ rot.T + shift[None, :]
+        nc = nh @ rot.T
+        n_hat = rot @ n_base
+        accel = pm._RayAndSliceIndex(vc, fh, nc, n_hat, is_closed_manifold=True)
+        assert accel.use_xy_bvh and accel.use_z_buckets
+        for q in local_planes @ rot.T + shift[None, :]:
+            assert accel.point_in_closed_2d_cavity_loop(q) is pm._point_in_closed_2d_cavity_loop(q, n_hat, vc, fh)
+            assert abs(accel.winding_number_point(q) - pm._winding_number_point(q, vc, fh)) <= 1e-6
