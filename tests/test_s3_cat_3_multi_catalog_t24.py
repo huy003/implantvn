@@ -243,8 +243,10 @@ def test_single_file_backward_compatibility(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     single = tmp_path / "real_catalog.local.json"
+    unl_file = tmp_path / "real_case_unlock.local.json"
     monkeypatch.delenv("IVN_REAL_CATALOG_DIR", raising=False)
     monkeypatch.setenv("IVN_REAL_CATALOG_FILE", str(single))
+    monkeypatch.setenv("IVN_REAL_UNLOCK_FILE", str(unl_file))
 
     cat_a = _make_vendor_catalog(
         manufacturer="AlphaMed", system="SystemA", kit_ref="KIT-SINGLE", tip_mm=0.5
