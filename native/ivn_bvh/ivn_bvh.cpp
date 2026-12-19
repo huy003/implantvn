@@ -38,6 +38,13 @@ namespace {
 constexpr uint32_t kLeafSize = 4;
 constexpr double kEps = std::numeric_limits<double>::epsilon();
 constexpr double kCrossRoundoff = 64.0 * kEps;
+constexpr double kNormalErrFactor = 4.0 * kEps;
+constexpr double kMaxNormalCond2 = 1024.0;
+constexpr double kFastHRelTol = 1e-13;
+constexpr double kFastHRelTol2 = kFastHRelTol * kFastHRelTol;
+constexpr double kExactSignMargin = 64.0 * kEps;
+constexpr double kTwoProdMinNormal = 1e-290;
+constexpr double kEdgeExactRelSq = 1e-20;
 constexpr double kBoundPadFactor = 64.0 * kEps;
 constexpr double kMinSqSafeMaxDist = 1e-150;
 constexpr double kMaxSqSafeMaxDist = 1e150;
@@ -189,202 +196,426 @@ inline double clamped_edge_residual_sq(
     return dot3(dx, dy, dz, dx, dy, dz);
 }
 
-inline double clamped_edge_residual_dist(
-    double apx, double apy, double apz,
-    double abx, double aby, double abz,
-    double num, double denom
-) noexcept {
-    if (!(denom > 0.0) || !std::isfinite(denom)) {
-        return safe_vec_norm(apx, apy, apz);
+struct Two {
+    double hi;
+    double lo;
+};
+
+struct Vec2 {
+    Two x;
+    Two y;
+    Two z;
+};
+
+inline Two two_sum(double a, double b) noexcept {
+    const double s = a + b;
+    const double bb = s - a;
+    const double e = (a - (s - bb)) + (b - bb);
+    return Two{s, e};
+}
+
+inline Two two_diff(double a, double b) noexcept {
+    const double s = a - b;
+    const double bb = s - a;
+    const double e = (a - (s - bb)) - (b + bb);
+    return Two{s, e};
+}
+
+inline Two two_prod(double a, double b, bool& underflow, bool& overflow) noexcept {
+    const double p = a * b;
+    const double e = std::fma(a, b, -p);
+    if (!std::isfinite(p) || !std::isfinite(e)) {
+        overflow = true;
+    } else if (std::abs(a) > 0.0 && std::abs(b) > 0.0 && std::abs(p) < kTwoProdMinNormal) {
+        if (std::abs(p) < std::numeric_limits<double>::min()) {
+            underflow = true;
+        } else {
+            const int ea = std::ilogb(a);
+            const int eb = std::ilogb(b);
+            const double ma = std::scalbn(a, -ea);
+            const double mb = std::scalbn(b, -eb);
+            const double pm = ma * mb;
+            const double em = std::fma(ma, mb, -pm);
+            if (std::abs(em) > 0.0 &&
+                std::abs(std::scalbn(em, ea + eb)) < std::numeric_limits<double>::min()) {
+                underflow = true;
+            }
+        }
     }
-    double t = num / denom;
+    return Two{p, e};
+}
+
+inline Vec2 two_diff_vec(
+    double ax, double ay, double az,
+    double bx, double by, double bz
+) noexcept {
+    return Vec2{two_diff(ax, bx), two_diff(ay, by), two_diff(az, bz)};
+}
+
+inline void scale_vec2(Vec2& v, int e) noexcept {
+    v.x.hi = std::scalbn(v.x.hi, e);
+    v.x.lo = std::scalbn(v.x.lo, e);
+    v.y.hi = std::scalbn(v.y.hi, e);
+    v.y.lo = std::scalbn(v.y.lo, e);
+    v.z.hi = std::scalbn(v.z.hi, e);
+    v.z.lo = std::scalbn(v.z.lo, e);
+}
+
+inline double vec2_max_abs_hi(const Vec2& v) noexcept {
+    return std::max(std::abs(v.x.hi), std::max(std::abs(v.y.hi), std::abs(v.z.hi)));
+}
+
+inline double vec2_norm(const Vec2& v) noexcept {
+    return safe_vec_norm(v.x.hi, v.y.hi, v.z.hi);
+}
+
+template <size_t Cap>
+struct Exp {
+    double e[Cap];
+    size_t len = 0;
+
+    void grow_add(double b, bool& overflow) noexcept {
+        if (!(std::abs(b) > 0.0)) {
+            return;
+        }
+        if (!std::isfinite(b)) {
+            overflow = true;
+            return;
+        }
+        double q = b;
+        size_t out = 0;
+        for (size_t i = 0; i < len; ++i) {
+            const Two s = two_sum(q, e[i]);
+            if (!std::isfinite(s.hi) || !std::isfinite(s.lo)) {
+                overflow = true;
+                return;
+            }
+            q = s.hi;
+            if (std::abs(s.lo) > 0.0) {
+                if (out < Cap) {
+                    e[out++] = s.lo;
+                } else {
+                    overflow = true;
+                    return;
+                }
+            }
+        }
+        if (std::abs(q) > 0.0) {
+            if (out < Cap) {
+                e[out++] = q;
+            } else {
+                overflow = true;
+                return;
+            }
+        }
+        len = out;
+    }
+
+    // Exact value-preserving Shewchuk-style compression using unconditional two_sum.
+    void compress(bool& overflow) noexcept {
+        if (len <= 1) {
+            if (len == 1 && !(std::abs(e[0]) > 0.0)) {
+                len = 0;
+            }
+            return;
+        }
+        double q = e[len - 1];
+        size_t bot = len;
+        for (size_t i = len - 1; i > 0; --i) {
+            const Two s = two_sum(q, e[i - 1]);
+            if (!std::isfinite(s.hi) || !std::isfinite(s.lo)) {
+                overflow = true;
+                return;
+            }
+            if (std::abs(s.lo) > 0.0) {
+                e[--bot] = s.hi;
+                q = s.lo;
+            } else {
+                q = s.hi;
+            }
+        }
+        e[--bot] = q;
+
+        size_t top = 0;
+        q = e[bot];
+        for (size_t i = bot + 1; i < len; ++i) {
+            const Two s = two_sum(e[i], q);
+            if (!std::isfinite(s.hi) || !std::isfinite(s.lo)) {
+                overflow = true;
+                return;
+            }
+            if (std::abs(s.lo) > 0.0) {
+                e[top++] = s.lo;
+            }
+            q = s.hi;
+        }
+        if (std::abs(q) > 0.0) {
+            e[top++] = q;
+        }
+        len = top;
+    }
+
+    double approx() const noexcept {
+        double sum = 0.0;
+        for (size_t i = 0; i < len; ++i) {
+            sum += e[i];
+        }
+        return sum;
+    }
+
+    int sign() const noexcept {
+        if (len == 0) {
+            return 0;
+        }
+        const double ms = e[len - 1];
+        if (ms > 0.0) return 1;
+        if (ms < 0.0) return -1;
+        return 0;
+    }
+
+    double max_abs() const noexcept {
+        double m = 0.0;
+        for (size_t i = 0; i < len; ++i) {
+            m = std::max(m, std::abs(e[i]));
+        }
+        return m;
+    }
+
+    void scale_pow2(int k) noexcept {
+        for (size_t i = 0; i < len; ++i) {
+            e[i] = std::scalbn(e[i], k);
+        }
+    }
+};
+
+template <size_t Cap>
+inline void add_prod_two(
+    Exp<Cap>& acc,
+    Two a, Two b,
+    bool neg,
+    bool& underflow,
+    bool& overflow
+) noexcept {
+    const double sgn = neg ? -1.0 : 1.0;
+    const double ahi = sgn * a.hi;
+    const double alo = sgn * a.lo;
+    const bool has_alo = std::abs(alo) > 0.0;
+    const bool has_blo = std::abs(b.lo) > 0.0;
+
+    const Two p0 = two_prod(ahi, b.hi, underflow, overflow);
+    acc.grow_add(p0.lo, overflow);
+    acc.grow_add(p0.hi, overflow);
+    if (has_blo) {
+        const Two p1 = two_prod(ahi, b.lo, underflow, overflow);
+        acc.grow_add(p1.lo, overflow);
+        acc.grow_add(p1.hi, overflow);
+    }
+    if (has_alo) {
+        const Two p2 = two_prod(alo, b.hi, underflow, overflow);
+        acc.grow_add(p2.lo, overflow);
+        acc.grow_add(p2.hi, overflow);
+        if (has_blo) {
+            const Two p3 = two_prod(alo, b.lo, underflow, overflow);
+            acc.grow_add(p3.lo, overflow);
+            acc.grow_add(p3.hi, overflow);
+        }
+    }
+}
+
+inline Exp<16> exact_cross_comp(
+    Two a1, Two b1, Two a2, Two b2,
+    bool& underflow,
+    bool& overflow
+) noexcept {
+    Exp<16> r;
+    add_prod_two(r, a1, b1, false, underflow, overflow);
+    add_prod_two(r, a2, b2, true, underflow, overflow);
+    r.compress(overflow);
+    return r;
+}
+
+inline void exact_cross_two(
+    const Vec2& u, const Vec2& v,
+    Exp<16>& nx, Exp<16>& ny, Exp<16>& nz,
+    bool& underflow,
+    bool& overflow
+) noexcept {
+    nx = exact_cross_comp(u.y, v.z, u.z, v.y, underflow, overflow);
+    ny = exact_cross_comp(u.z, v.x, u.x, v.z, underflow, overflow);
+    nz = exact_cross_comp(u.x, v.y, u.y, v.x, underflow, overflow);
+}
+
+inline Exp<32> exact_dot_two(
+    const Vec2& u, const Vec2& v,
+    bool& underflow,
+    bool& overflow
+) noexcept {
+    Exp<32> acc;
+    add_prod_two(acc, u.x, v.x, false, underflow, overflow);
+    add_prod_two(acc, u.y, v.y, false, underflow, overflow);
+    add_prod_two(acc, u.z, v.z, false, underflow, overflow);
+    acc.compress(overflow);
+    return acc;
+}
+
+inline void add_two_mul_exp16(
+    Exp<192>& acc,
+    Two a, const Exp<16>& b,
+    bool& underflow,
+    bool& overflow
+) noexcept {
+    const bool has_alo = std::abs(a.lo) > 0.0;
+    for (size_t i = 0; i < b.len; ++i) {
+        const Two p0 = two_prod(a.hi, b.e[i], underflow, overflow);
+        acc.grow_add(p0.lo, overflow);
+        acc.grow_add(p0.hi, overflow);
+        if (has_alo) {
+            const Two p1 = two_prod(a.lo, b.e[i], underflow, overflow);
+            acc.grow_add(p1.lo, overflow);
+            acc.grow_add(p1.hi, overflow);
+        }
+    }
+}
+
+inline Exp<192> exact_dot_two_exp16(
+    const Vec2& u,
+    const Exp<16>& nx, const Exp<16>& ny, const Exp<16>& nz,
+    bool& underflow,
+    bool& overflow
+) noexcept {
+    Exp<192> acc;
+    add_two_mul_exp16(acc, u.x, nx, underflow, overflow);
+    add_two_mul_exp16(acc, u.y, ny, underflow, overflow);
+    add_two_mul_exp16(acc, u.z, nz, underflow, overflow);
+    acc.compress(overflow);
+    return acc;
+}
+
+inline bool exact_rescale_vec_exp16(
+    Exp<16>& vx, Exp<16>& vy, Exp<16>& vz,
+    double& fx, double& fy, double& fz,
+    int& shift_exp,
+    bool& overflow
+) noexcept {
+    vx.compress(overflow);
+    vy.compress(overflow);
+    vz.compress(overflow);
+    if (overflow) {
+        return false;
+    }
+    fx = vx.approx();
+    fy = vy.approx();
+    fz = vz.approx();
+    const double v_scale = std::max(std::abs(fx), std::max(std::abs(fy), std::abs(fz)));
+    if (!(v_scale > 0.0) || !std::isfinite(v_scale)) {
+        return false;
+    }
+    const int e_v = -std::ilogb(v_scale);
+    const double max_term = std::max(vx.max_abs(), std::max(vy.max_abs(), vz.max_abs()));
+    const double scaled_max = std::scalbn(max_term, e_v);
+    if (!std::isfinite(scaled_max) || scaled_max > 1e150) {
+        return false;
+    }
+    vx.scale_pow2(e_v);
+    vy.scale_pow2(e_v);
+    vz.scale_pow2(e_v);
+    fx = vx.approx();
+    fy = vy.approx();
+    fz = vz.approx();
+    shift_exp = e_v;
+    return true;
+}
+
+inline double exact_segment_dist_two(
+    const Vec2& sp,
+    const Vec2& ep,
+    const Vec2& se
+) noexcept {
+    bool underflow = false;
+    bool overflow = false;
+    const Exp<32> d_start = exact_dot_two(sp, se, underflow, overflow);
+    if (!overflow && d_start.sign() <= 0) {
+        return vec2_norm(sp);
+    }
+    const Exp<32> d_end = exact_dot_two(ep, se, underflow, overflow);
+    if (!overflow && d_end.sign() >= 0) {
+        return vec2_norm(ep);
+    }
+    const double se_norm = vec2_norm(se);
+    if (!(se_norm > 0.0) || !std::isfinite(se_norm)) {
+        return vec2_norm(sp);
+    }
+    Exp<16> cx, cy, cz;
+    exact_cross_two(sp, se, cx, cy, cz, underflow, overflow);
+    double cfx = 0.0, cfy = 0.0, cfz = 0.0;
+    int e_c = 0;
+    if (!overflow && exact_rescale_vec_exp16(cx, cy, cz, cfx, cfy, cfz, e_c, overflow)) {
+        if (!(underflow && e_c >= 930)) {
+            const double d_line = std::scalbn(safe_vec_norm(cfx, cfy, cfz) / se_norm, -e_c);
+            if (std::isfinite(d_line)) {
+                return d_line;
+            }
+        }
+    } else if (!overflow) {
+        // Exact collinear point strictly inside segment [start, end].
+        return underflow ? std::min(vec2_norm(sp), vec2_norm(ep)) : 0.0;
+    }
+    const double d_ab2 = dot3(se.x.hi, se.y.hi, se.z.hi, se.x.hi, se.y.hi, se.z.hi);
+    const double num = dot3(sp.x.hi, sp.y.hi, sp.z.hi, se.x.hi, se.y.hi, se.z.hi);
+    if (!(d_ab2 > 0.0) || !std::isfinite(d_ab2)) {
+        return vec2_norm(sp);
+    }
+    double t = num / d_ab2;
     if (!(t > 0.0)) {
         t = 0.0;
     } else if (t > 1.0) {
         t = 1.0;
     }
-    return safe_vec_norm(apx - abx * t, apy - aby * t, apz - abz * t);
+    return safe_vec_norm(sp.x.hi - se.x.hi * t, sp.y.hi - se.y.hi * t, sp.z.hi - se.z.hi * t);
 }
 
-inline double point_segment_dist_unit(
-    double apx, double apy, double apz,
-    double abx, double aby, double abz
+inline double exact_min_edge_dist_two(
+    const Vec2& ap, const Vec2& bp, const Vec2& cp,
+    const Vec2& ab, const Vec2& bc, const Vec2& ac
 ) noexcept {
-    const double len2 = dot3(abx, aby, abz, abx, aby, abz);
-    return clamped_edge_residual_dist(
-        apx, apy, apz, abx, aby, abz,
-        dot3(apx, apy, apz, abx, aby, abz), len2
-    );
-}
-
-inline double min_edge_dist_unit(
-    double apx, double apy, double apz,
-    double bpx, double bpy, double bpz,
-    double cpx, double cpy, double cpz,
-    double abx, double aby, double abz,
-    double acx, double acy, double acz,
-    double bcx, double bcy, double bcz
-) noexcept {
-    const double d_ab = point_segment_dist_unit(apx, apy, apz, abx, aby, abz);
-    const double d_bc = point_segment_dist_unit(bpx, bpy, bpz, bcx, bcy, bcz);
-    const double d_ca = point_segment_dist_unit(cpx, cpy, cpz, -acx, -acy, -acz);
+    const Vec2 ca{Two{-ac.x.hi, -ac.x.lo}, Two{-ac.y.hi, -ac.y.lo}, Two{-ac.z.hi, -ac.z.lo}};
+    const double d_ab = exact_segment_dist_two(ap, bp, ab);
+    const double d_bc = exact_segment_dist_two(bp, cp, bc);
+    const double d_ca = exact_segment_dist_two(cp, ap, ca);
     return std::min(d_ab, std::min(d_bc, d_ca));
 }
 
-inline double signed_bary_vc(
-    double d1, double d2, double d3, double d4,
-    double abx, double aby, double abz,
-    double apx, double apy, double apz,
-    double nx, double ny, double nz
+inline bool exact_edge_halfspace_positive(
+    const Vec2& edge,
+    const Vec2& delta,
+    double nfx, double nfy, double nfz
 ) noexcept {
-    const double p14 = d1 * d4;
-    const double p32 = d3 * d2;
-    const double vc = p14 - p32;
-    const double err = kCrossRoundoff * (std::abs(p14) + std::abs(p32));
-    if (err > 0.0 && std::abs(vc) <= err) {
-        return dot3(
-            aby * apz - abz * apy,
-            abz * apx - abx * apz,
-            abx * apy - aby * apx,
-            nx, ny, nz
-        );
+    bool underflow = false;
+    bool overflow = false;
+    Exp<16> cx, cy, cz;
+    exact_cross_two(edge, delta, cx, cy, cz, underflow, overflow);
+    double cfx = 0.0, cfy = 0.0, cfz = 0.0;
+    int e_c = 0;
+    if (overflow || !exact_rescale_vec_exp16(cx, cy, cz, cfx, cfy, cfz, e_c, overflow)) {
+        return false;
     }
-    return vc;
+    double uf_err = 0.0;
+    if (underflow) {
+        if (e_c >= 1020) {
+            return false;
+        }
+        uf_err = 6.0 * std::scalbn(1.0, e_c - 1070);
+    }
+    const double d = dot3(cfx, cfy, cfz, nfx, nfy, nfz);
+    const double abs_sum = std::abs(cfx * nfx) + std::abs(cfy * nfy) + std::abs(cfz * nfz);
+    return std::isfinite(d) && std::isfinite(abs_sum) && (d > kExactSignMargin * abs_sum + uf_err);
 }
 
-inline double signed_bary_vb(
-    double d1, double d2, double d5, double d6,
-    double acx, double acy, double acz,
-    double apx, double apy, double apz,
-    double nx, double ny, double nz
-) noexcept {
-    const double p52 = d5 * d2;
-    const double p16 = d1 * d6;
-    const double vb = p52 - p16;
-    const double err = kCrossRoundoff * (std::abs(p52) + std::abs(p16));
-    if (err > 0.0 && std::abs(vb) <= err) {
-        return dot3(
-            apy * acz - apz * acy,
-            apz * acx - apx * acz,
-            apx * acy - apy * acx,
-            nx, ny, nz
-        );
-    }
-    return vb;
-}
-
-inline double signed_bary_va(
-    double d3, double d4, double d5, double d6,
-    double bcx, double bcy, double bcz,
-    double bpx, double bpy, double bpz,
-    double nx, double ny, double nz
-) noexcept {
-    const double p36 = d3 * d6;
-    const double p54 = d5 * d4;
-    const double va = p36 - p54;
-    const double err = kCrossRoundoff * (std::abs(p36) + std::abs(p54));
-    if (err > 0.0 && std::abs(va) <= err) {
-        return dot3(
-            bcy * bpz - bcz * bpy,
-            bcz * bpx - bcx * bpz,
-            bcx * bpy - bcy * bpx,
-            nx, ny, nz
-        );
-    }
-    return va;
-}
-
-// Overflow/underflow-free exact Euclidean distance in normalized local vectors
-// (max component in [1, 2) so quartic determinants never overflow or underflow).
-inline double point_triangle_dist_unit(
-    double apx, double apy, double apz,
-    double bpx, double bpy, double bpz,
-    double cpx, double cpy, double cpz,
-    double abx, double aby, double abz,
-    double acx, double acy, double acz,
-    double bcx, double bcy, double bcz
-) noexcept {
-    const double ab2 = dot3(abx, aby, abz, abx, aby, abz);
-    const double ac2 = dot3(acx, acy, acz, acx, acy, acz);
-    const double bc2 = dot3(bcx, bcy, bcz, bcx, bcy, bcz);
-    const double max_edge2 = std::max(ab2, std::max(ac2, bc2));
-
-    const double nx = aby * acz - abz * acy;
-    const double ny = abz * acx - abx * acz;
-    const double nz = abx * acy - aby * acx;
-    const double n2 = dot3(nx, ny, nz, nx, ny, nz);
-
-    const double thresh = kCrossRoundoff * max_edge2;
-    const double thresh2 = thresh * thresh;
-    if (!(n2 > thresh2) || !std::isfinite(n2) || !std::isfinite(max_edge2)) {
-        return min_edge_dist_unit(
-            apx, apy, apz, bpx, bpy, bpz, cpx, cpy, cpz,
-            abx, aby, abz, acx, acy, acz, bcx, bcy, bcz
-        );
-    }
-
-    const double d1 = dot3(abx, aby, abz, apx, apy, apz);
-    const double d2 = dot3(acx, acy, acz, apx, apy, apz);
-    if (d1 <= 0.0 && d2 <= 0.0) {
-        return safe_vec_norm(apx, apy, apz);
-    }
-
-    const double d3 = dot3(abx, aby, abz, bpx, bpy, bpz);
-    const double d4 = dot3(acx, acy, acz, bpx, bpy, bpz);
-    if (d3 >= 0.0 && d4 <= d3) {
-        return safe_vec_norm(bpx, bpy, bpz);
-    }
-
-    const double vc = signed_bary_vc(
-        d1, d2, d3, d4, abx, aby, abz, apx, apy, apz, nx, ny, nz
-    );
-    if (vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0) {
-        return clamped_edge_residual_dist(apx, apy, apz, abx, aby, abz, d1, d1 - d3);
-    }
-
-    const double d5 = dot3(abx, aby, abz, cpx, cpy, cpz);
-    const double d6 = dot3(acx, acy, acz, cpx, cpy, cpz);
-    if (d6 >= 0.0 && d5 <= d6) {
-        return safe_vec_norm(cpx, cpy, cpz);
-    }
-
-    const double vb = signed_bary_vb(
-        d1, d2, d5, d6, acx, acy, acz, apx, apy, apz, nx, ny, nz
-    );
-    if (vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0) {
-        return clamped_edge_residual_dist(apx, apy, apz, acx, acy, acz, d2, d2 - d6);
-    }
-
-    const double va = signed_bary_va(
-        d3, d4, d5, d6, bcx, bcy, bcz, bpx, bpy, bpz, nx, ny, nz
-    );
-    const double d43 = d4 - d3;
-    const double d56 = d5 - d6;
-    if (va <= 0.0 && d43 >= 0.0 && d56 >= 0.0) {
-        return clamped_edge_residual_dist(bpx, bpy, bpz, bcx, bcy, bcz, d43, d43 + d56);
-    }
-
-    const double bary_sum = va + vb + vc;
-    if (va <= 0.0 || vb <= 0.0 || vc <= 0.0 || !(bary_sum > 0.0) || !std::isfinite(bary_sum)) {
-        return min_edge_dist_unit(
-            apx, apy, apz, bpx, bpy, bpz, cpx, cpy, cpz,
-            abx, aby, abz, acx, acy, acz, bcx, bcy, bcz
-        );
-    }
-
-    const double h = std::abs(dot3(apx, apy, apz, nx, ny, nz) / std::sqrt(n2));
-    if (!std::isfinite(h)) {
-        return min_edge_dist_unit(
-            apx, apy, apz, bpx, bpy, bpz, cpx, cpy, cpz,
-            abx, aby, abz, acx, acy, acz, bcx, bcy, bcz
-        );
-    }
-    return h;
-}
-
-// Exact Euclidean distance safe across the entire finite IEEE-754 float64 range
-// (subnormals, DBL_TRUE_MIN, opposite-sign 1e307 vertices, huge/tiny max_dist).
-inline double point_triangle_dist_safe(
+// Exact Euclidean distance safe across all finite IEEE-754 float64 coordinates,
+// extreme sliver aspect ratios, and extreme scales (subnormals to DBL_MAX).
+// Uses power-of-2 rescaling + exact error-free TwoDiff/TwoProd Shewchuk expansions
+// and always upper-bounds interior normal projection by exact closed-edge distance.
+inline double point_triangle_dist_exact(
     double px, double py, double pz,
     const Tri& tri
 ) noexcept {
@@ -400,54 +631,79 @@ inline double point_triangle_dist_safe(
         return 0.0;
     }
 
-    int e1 = 0;
-    if (raw_scale > kSafeMaxCoord || raw_scale < kSafeMinCoord) {
-        e1 = -std::ilogb(raw_scale);
-        ax = std::scalbn(ax, e1); ay = std::scalbn(ay, e1); az = std::scalbn(az, e1);
-        bx = std::scalbn(bx, e1); by = std::scalbn(by, e1); bz = std::scalbn(bz, e1);
-        cx = std::scalbn(cx, e1); cy = std::scalbn(cy, e1); cz = std::scalbn(cz, e1);
-        px = std::scalbn(px, e1); py = std::scalbn(py, e1); pz = std::scalbn(pz, e1);
-    }
+    const int e1 = -std::ilogb(raw_scale);
+    ax = std::scalbn(ax, e1); ay = std::scalbn(ay, e1); az = std::scalbn(az, e1);
+    bx = std::scalbn(bx, e1); by = std::scalbn(by, e1); bz = std::scalbn(bz, e1);
+    cx = std::scalbn(cx, e1); cy = std::scalbn(cy, e1); cz = std::scalbn(cz, e1);
+    px = std::scalbn(px, e1); py = std::scalbn(py, e1); pz = std::scalbn(pz, e1);
 
-    double abx = bx - ax, aby = by - ay, abz = bz - az;
-    double acx = cx - ax, acy = cy - ay, acz = cz - az;
-    double bcx = cx - bx, bcy = cy - by, bcz = cz - bz;
-    double apx = px - ax, apy = py - ay, apz = pz - az;
-    double bpx = px - bx, bpy = py - by, bpz = pz - bz;
-    double cpx = px - cx, cpy = py - cy, cpz = pz - cz;
+    Vec2 ab = two_diff_vec(bx, by, bz, ax, ay, az);
+    Vec2 ac = two_diff_vec(cx, cy, cz, ax, ay, az);
+    Vec2 bc = two_diff_vec(cx, cy, cz, bx, by, bz);
+    Vec2 ap = two_diff_vec(px, py, pz, ax, ay, az);
+    Vec2 bp = two_diff_vec(px, py, pz, bx, by, bz);
+    Vec2 cp = two_diff_vec(px, py, pz, cx, cy, cz);
 
-    double d_scale = std::max(std::abs(abx), std::max(std::abs(aby), std::abs(abz)));
-    d_scale = std::max(d_scale, std::max(std::abs(acx), std::max(std::abs(acy), std::abs(acz))));
-    d_scale = std::max(d_scale, std::max(std::abs(bcx), std::max(std::abs(bcy), std::abs(bcz))));
-    d_scale = std::max(d_scale, std::max(std::abs(apx), std::max(std::abs(apy), std::abs(apz))));
-    d_scale = std::max(d_scale, std::max(std::abs(bpx), std::max(std::abs(bpy), std::abs(bpz))));
-    d_scale = std::max(d_scale, std::max(std::abs(cpx), std::max(std::abs(cpy), std::abs(cpz))));
+    double d_scale = std::max(vec2_max_abs_hi(ab), std::max(vec2_max_abs_hi(ac), vec2_max_abs_hi(bc)));
+    d_scale = std::max(d_scale, std::max(vec2_max_abs_hi(ap), std::max(vec2_max_abs_hi(bp), vec2_max_abs_hi(cp))));
     if (!(d_scale > 0.0)) {
         return 0.0;
     }
 
     int e2 = 0;
-    if (d_scale > kSafeMaxCoord || d_scale < kSafeMinCoord) {
+    if (d_scale < 0.5 || d_scale > 2.0) {
         e2 = -std::ilogb(d_scale);
-        abx = std::scalbn(abx, e2); aby = std::scalbn(aby, e2); abz = std::scalbn(abz, e2);
-        acx = std::scalbn(acx, e2); acy = std::scalbn(acy, e2); acz = std::scalbn(acz, e2);
-        bcx = std::scalbn(bcx, e2); bcy = std::scalbn(bcy, e2); bcz = std::scalbn(bcz, e2);
-        apx = std::scalbn(apx, e2); apy = std::scalbn(apy, e2); apz = std::scalbn(apz, e2);
-        bpx = std::scalbn(bpx, e2); bpy = std::scalbn(bpy, e2); bpz = std::scalbn(bpz, e2);
-        cpx = std::scalbn(cpx, e2); cpy = std::scalbn(cpy, e2); cpz = std::scalbn(cpz, e2);
+        scale_vec2(ab, e2);
+        scale_vec2(ac, e2);
+        scale_vec2(bc, e2);
+        scale_vec2(ap, e2);
+        scale_vec2(bp, e2);
+        scale_vec2(cp, e2);
     }
 
-    const double d_unit = point_triangle_dist_unit(
-        apx, apy, apz, bpx, bpy, bpz, cpx, cpy, cpz,
-        abx, aby, abz, acx, acy, acz, bcx, bcy, bcz
-    );
-    return std::scalbn(d_unit, -(e1 + e2));
+    const double d_edges = exact_min_edge_dist_two(ap, bp, cp, ab, bc, ac);
+    double d_best = d_edges;
+
+    bool underflow = false;
+    bool overflow = false;
+    Exp<16> nx, ny, nz;
+    exact_cross_two(ab, ac, nx, ny, nz, underflow, overflow);
+    double nfx = 0.0, nfy = 0.0, nfz = 0.0;
+    int e_n = 0;
+    if (!overflow && exact_rescale_vec_exp16(nx, ny, nz, nfx, nfy, nfz, e_n, overflow) &&
+        !(underflow && e_n >= 930)) {
+        const bool vc_pos = exact_edge_halfspace_positive(ab, ap, nfx, nfy, nfz);
+        const bool vb_pos = exact_edge_halfspace_positive(ap, ac, nfx, nfy, nfz);
+        const bool va_pos = exact_edge_halfspace_positive(bc, bp, nfx, nfy, nfz);
+        if (va_pos && vb_pos && vc_pos) {
+            bool dot_uf = false;
+            bool dot_of = false;
+            const Exp<192> ap_dot_n = exact_dot_two_exp16(ap, nx, ny, nz, dot_uf, dot_of);
+            if (!dot_of && !(dot_uf && e_n >= 930)) {
+                const double n_norm = safe_vec_norm(nfx, nfy, nfz);
+                const double h = std::abs(ap_dot_n.approx()) / n_norm;
+                if (std::isfinite(h) && h < d_best) {
+                    d_best = h;
+                }
+            }
+        }
+    }
+
+    return std::scalbn(d_best, -(e1 + e2));
+}
+
+inline double point_triangle_dist_safe(
+    double px, double py, double pz,
+    const Tri& tri
+) noexcept {
+    return point_triangle_dist_exact(px, py, pz, tri);
 }
 
 // Fast exact squared Euclidean distance from point (px, py, pz) to closed triangle tri.
-// Uses Ericson (RTCD 5.1.5) Voronoi regions in local vertex coordinates with a
-// scale-independent cross-product roundoff guard, exact cross-product fallback on
-// determinant cancellation, and exact power-of-2 rescaling fallback at extreme scales.
+// Uses Ericson (RTCD 5.1.5) Voronoi regions in local vertex coordinates with rigorous
+// error bounds on the normal, barycentric determinants, and height projection. Any
+// potential cancellation, near-plane query, or extreme scale falls back to exact
+// Shewchuk-style expansion arithmetic (point_triangle_dist_exact).
 inline double point_triangle_dist_sq(
     double px, double py, double pz,
     const Tri& tri
@@ -460,31 +716,6 @@ inline double point_triangle_dist_sq(
     const double acy = tri.cy - tri.ay;
     const double acz = tri.cz - tri.az;
 
-    const double bcx = tri.cx - tri.bx;
-    const double bcy = tri.cy - tri.by;
-    const double bcz = tri.cz - tri.bz;
-
-    const double ab2 = dot3(abx, aby, abz, abx, aby, abz);
-    const double ac2 = dot3(acx, acy, acz, acx, acy, acz);
-    const double bc2 = dot3(bcx, bcy, bcz, bcx, bcy, bcz);
-    const double max_edge2 = std::max(ab2, std::max(ac2, bc2));
-
-    const double nx = aby * acz - abz * acy;
-    const double ny = abz * acx - abx * acz;
-    const double nz = abx * acy - aby * acx;
-    const double n2 = dot3(nx, ny, nz, nx, ny, nz);
-
-    const double thresh = kCrossRoundoff * max_edge2;
-    const double thresh2 = thresh * thresh;
-    if (!std::isfinite(max_edge2) || !std::isfinite(n2) || !std::isfinite(thresh2) ||
-        (max_edge2 > 0.0 && max_edge2 < kMinSqSafeEdge2)) {
-        const double d = point_triangle_dist_safe(px, py, pz, tri);
-        return d * d;
-    }
-    if (!(n2 > thresh2)) {
-        return min_edge_dist_sq(px, py, pz, tri);
-    }
-
     const double apx = px - tri.ax;
     const double apy = py - tri.ay;
     const double apz = pz - tri.az;
@@ -494,59 +725,128 @@ inline double point_triangle_dist_sq(
         return dot3(apx, apy, apz, apx, apy, apz);
     }
 
+    const double bcx = tri.cx - tri.bx;
+    const double bcy = tri.cy - tri.by;
+    const double bcz = tri.cz - tri.bz;
     const double bpx = px - tri.bx;
     const double bpy = py - tri.by;
     const double bpz = pz - tri.bz;
     const double d3 = dot3(abx, aby, abz, bpx, bpy, bpz);
-    const double d4 = dot3(acx, acy, acz, bpx, bpy, bpz);
-    if (d3 >= 0.0 && d4 <= d3) {
+    const double db = dot3(bcx, bcy, bcz, bpx, bpy, bpz);
+    if (d3 >= 0.0 && db <= 0.0) {
         return dot3(bpx, bpy, bpz, bpx, bpy, bpz);
-    }
-
-    const double vc = signed_bary_vc(
-        d1, d2, d3, d4, abx, aby, abz, apx, apy, apz, nx, ny, nz
-    );
-    if (vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0) {
-        return clamped_edge_residual_sq(apx, apy, apz, abx, aby, abz, d1, d1 - d3);
     }
 
     const double cpx = px - tri.cx;
     const double cpy = py - tri.cy;
     const double cpz = pz - tri.cz;
-    const double d5 = dot3(abx, aby, abz, cpx, cpy, cpz);
     const double d6 = dot3(acx, acy, acz, cpx, cpy, cpz);
-    if (d6 >= 0.0 && d5 <= d6) {
+    const double dc = dot3(bcx, bcy, bcz, cpx, cpy, cpz);
+    if (d6 >= 0.0 && dc >= 0.0) {
         return dot3(cpx, cpy, cpz, cpx, cpy, cpz);
     }
 
-    const double vb = signed_bary_vb(
-        d1, d2, d5, d6, acx, acy, acz, apx, apy, apz, nx, ny, nz
-    );
-    if (vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0) {
-        return clamped_edge_residual_sq(apx, apy, apz, acx, acy, acz, d2, d2 - d6);
+    const double ab2 = dot3(abx, aby, abz, abx, aby, abz);
+    const double ac2 = dot3(acx, acy, acz, acx, acy, acz);
+    const double bc2 = dot3(bcx, bcy, bcz, bcx, bcy, bcz);
+    const double max_edge2 = std::max(ab2, std::max(ac2, bc2));
+
+    const double p1x = aby * acz;
+    const double p2x = abz * acy;
+    const double p1y = abz * acx;
+    const double p2y = abx * acz;
+    const double p1z = abx * acy;
+    const double p2z = aby * acx;
+    const double nx = p1x - p2x;
+    const double ny = p1y - p2y;
+    const double nz = p1z - p2z;
+    const double n2 = dot3(nx, ny, nz, nx, ny, nz);
+
+    const double sx = std::abs(p1x) + std::abs(p2x);
+    const double sy = std::abs(p1y) + std::abs(p2y);
+    const double sz = std::abs(p1z) + std::abs(p2z);
+    const double s2 = sx * sx + sy * sy + sz * sz;
+
+    if (!std::isfinite(max_edge2) || !std::isfinite(n2) || !std::isfinite(s2) ||
+        (max_edge2 > 0.0 && max_edge2 < kMinSqSafeEdge2) ||
+        !(n2 > 0.0) || s2 > kMaxNormalCond2 * n2) {
+        const double d = point_triangle_dist_exact(px, py, pz, tri);
+        return d * d;
     }
 
-    const double va = signed_bary_va(
-        d3, d4, d5, d6, bcx, bcy, bcz, bpx, bpy, bpz, nx, ny, nz
-    );
-    const double d43 = d4 - d3;
-    const double d56 = d5 - d6;
-    if (va <= 0.0 && d43 >= 0.0 && d56 >= 0.0) {
-        return clamped_edge_residual_sq(bpx, bpy, bpz, bcx, bcy, bcz, d43, d43 + d56);
+    const double ap2 = dot3(apx, apy, apz, apx, apy, apz);
+    const double bp2 = dot3(bpx, bpy, bpz, bpx, bpy, bpz);
+    const double cp2 = dot3(cpx, cpy, cpz, cpx, cpy, cpz);
+
+    const double d4 = dot3(acx, acy, acz, bpx, bpy, bpz);
+    const double vc = d1 * d4 - d3 * d2;
+    const double err_vc = kCrossRoundoff * max_edge2 * std::max(ap2, bp2);
+    if (!std::isfinite(vc) || !std::isfinite(err_vc) || std::abs(vc) <= err_vc) {
+        const double d = point_triangle_dist_exact(px, py, pz, tri);
+        return d * d;
+    }
+    if (vc < 0.0 && d1 >= 0.0 && d3 <= 0.0) {
+        const double d2_ab = clamped_edge_residual_sq(apx, apy, apz, abx, aby, abz, d1, ab2);
+        if (d2_ab <= kEdgeExactRelSq * ab2) {
+            const double d = point_triangle_dist_exact(px, py, pz, tri);
+            return d * d;
+        }
+        return d2_ab;
     }
 
-    const double bary_sum = va + vb + vc;
-    if (va <= 0.0 || vb <= 0.0 || vc <= 0.0 || !(bary_sum > 0.0) || !std::isfinite(bary_sum)) {
-        return min_edge_dist_sq(px, py, pz, tri);
+    const double d5 = dot3(abx, aby, abz, cpx, cpy, cpz);
+    const double vb = d5 * d2 - d1 * d6;
+    const double err_vb = kCrossRoundoff * max_edge2 * std::max(ap2, cp2);
+    if (!std::isfinite(vb) || !std::isfinite(err_vb) || std::abs(vb) <= err_vb) {
+        const double d = point_triangle_dist_exact(px, py, pz, tri);
+        return d * d;
+    }
+    if (vb < 0.0 && d2 >= 0.0 && d6 <= 0.0) {
+        const double d2_ac = clamped_edge_residual_sq(apx, apy, apz, acx, acy, acz, d2, ac2);
+        if (d2_ac <= kEdgeExactRelSq * ac2) {
+            const double d = point_triangle_dist_exact(px, py, pz, tri);
+            return d * d;
+        }
+        return d2_ac;
     }
 
-    // Interior projection: compute exact signed normal distance directly to avoid
-    // barycentric reconstruction cancellation on skinny triangles.
-    const double n_len = std::sqrt(n2);
-    const double h = dot3(apx, apy, apz, nx, ny, nz) / n_len;
-    const double dist_sq = h * h;
+    const double va = d3 * d6 - d5 * d4;
+    const double err_va = kCrossRoundoff * max_edge2 * std::max(bp2, cp2);
+    if (!std::isfinite(va) || !std::isfinite(err_va) || std::abs(va) <= err_va) {
+        const double d = point_triangle_dist_exact(px, py, pz, tri);
+        return d * d;
+    }
+    if (va < 0.0 && db >= 0.0 && dc <= 0.0) {
+        const double d2_bc = clamped_edge_residual_sq(bpx, bpy, bpz, bcx, bcy, bcz, db, bc2);
+        if (d2_bc <= kEdgeExactRelSq * bc2) {
+            const double d = point_triangle_dist_exact(px, py, pz, tri);
+            return d * d;
+        }
+        return d2_bc;
+    }
+
+    if (va < 0.0 || vb < 0.0 || vc < 0.0) {
+        const double d2_e = min_edge_dist_sq(px, py, pz, tri);
+        if (d2_e <= kEdgeExactRelSq * max_edge2) {
+            const double d = point_triangle_dist_exact(px, py, pz, tri);
+            return d * d;
+        }
+        return d2_e;
+    }
+
+    // Interior projection: fast direct normal distance only when error bound guarantees
+    // relative accuracy <= kFastHRelTol; otherwise use exact expansion arithmetic.
+    const double n_dot_ap = dot3(apx, apy, apz, nx, ny, nz);
+    const double n_dot_ap2 = n_dot_ap * n_dot_ap;
+    const double h_err2 = (kNormalErrFactor * kNormalErrFactor) * s2 * ap2;
+    if (!std::isfinite(n_dot_ap2) || !std::isfinite(h_err2) ||
+        h_err2 > kFastHRelTol2 * n_dot_ap2) {
+        const double d = point_triangle_dist_exact(px, py, pz, tri);
+        return d * d;
+    }
+    const double dist_sq = n_dot_ap2 / n2;
     if (!std::isfinite(dist_sq)) {
-        const double d = point_triangle_dist_safe(px, py, pz, tri);
+        const double d = point_triangle_dist_exact(px, py, pz, tri);
         return d * d;
     }
     return dist_sq;
