@@ -424,17 +424,61 @@ int main() {
     float bnd[8] = {-1, 1, 1, 1, 1, 1, 1, 1};
     assert(ivn_vox_marching_tets(bnd, 0, 2, 2, 2, origin, spacing, 0.0, 0, nullptr, 0, &nv2, nullptr, 0, &nf2) == 8);
 
-    // Extreme scale safe norm fallback (no overflow/UB)
-    std::vector<double> big(8, 1e200);
-    double big_origin[3] = {1e100, -1e100, 0.0};
-    double big_spacing[3] = {1e99, 1e99, 1e99};
-    IvnSleeveSpec sbig = sleeves[0];
-    sbig.bottom_center[0] = 1e100; sbig.bottom_center[1] = -1e100; sbig.bottom_center[2] = 0.0;
-    sbig.outer_radius = 1e99; sbig.height = 1e99; sbig.lip_radius = 0.0; sbig.lip_height = 0.0;
-    sbig.bore_radius = 5e98; sbig.seat_radius = 0.0;
-    assert(ivn_vox_eval_sleeve_csg(big.data(), 1, 2, 2, 2, big_origin, big_spacing, &sbig, 1, nullptr, 0, 2) == 0);
-    for (double val : big) {
-        assert(std::isfinite(val));
+    // Extreme scale safe norm fallback (no overflow/UB) + exact projection accuracy
+    {
+        std::vector<double> big(8, 1e200);
+        double big_origin[3] = {1e100, -1e100, 0.0};
+        double big_spacing[3] = {1e99, 1e99, 1e99};
+        IvnSleeveSpec sbig = sleeves[0];
+        sbig.bottom_center[0] = 1e100; sbig.bottom_center[1] = -1e100; sbig.bottom_center[2] = 0.0;
+        sbig.outer_radius = 1e99; sbig.height = 1e99; sbig.lip_radius = 0.0; sbig.lip_height = 0.0;
+        sbig.bore_radius = 5e98; sbig.seat_radius = 0.0;
+        assert(ivn_vox_eval_sleeve_csg(big.data(), 1, 2, 2, 2, big_origin, big_spacing, &sbig, 1, nullptr, 0, 2) == 0);
+        for (double val : big) {
+            assert(std::isfinite(val));
+        }
+    }
+    for (double sc : {1e200, 1e-200}) {
+        const double o_sc[3] = {0.0, 0.0, 0.0};
+        const double s_sc[3] = {sc, sc, sc};
+        std::vector<double> g_sc(27, sc * 1e10);
+        IvnSleeveSpec sp_sc = {};
+        sp_sc.coronal_axis[2] = 1.0;
+        sp_sc.outer_radius = sc;
+        sp_sc.height = 2.0 * sc;
+        assert(ivn_vox_eval_sleeve_csg(g_sc.data(), 1, 3, 3, 3, o_sc, s_sc, &sp_sc, 1, nullptr, 0, 2) == 0);
+        assert(std::abs(g_sc[2 * 9 + 0 * 3 + 1] - sc) / sc < 1e-12);
+        assert(std::abs(g_sc[0 * 9 + 0 * 3 + 1] + sc) / sc < 1e-12);
+    }
+    // Grid endpoint overflow rejected fail-closed (code 3)
+    {
+        std::vector<double> g_ov(8, 1.0);
+        const double o_ov[3] = {1e308, 0.0, 0.0};
+        const double s_ov[3] = {1e308, 1.0, 1.0};
+        assert(ivn_vox_eval_sleeve_csg(g_ov.data(), 1, 2, 2, 2, o_ov, s_ov, sleeves, 1, nullptr, 0, 1) == 3);
+    }
+    // ABI error-code contract: null origin/spacing -> 1, grid overflow -> 5, shoulder > total_h -> 4
+    {
+        const int64_t huge = (1LL << 20);
+        assert(ivn_vox_marching_tets(f32.data(), 0, nx, ny, nz, nullptr, spacing, 0.0, 0, nullptr, 0, &nv2, nullptr, 0, &nf2) == 1);
+        assert(ivn_vox_eval_sleeve_csg(f32.data(), 0, nx, ny, nz, origin, nullptr, nullptr, 0, nullptr, 0, 1) == 1);
+        assert(ivn_vox_marching_tets(f32.data(), 0, huge, huge, huge, origin, spacing, 0.0, 0, nullptr, 0, &nv2, nullptr, 0, &nf2) == 5);
+        assert(ivn_vox_eval_sleeve_csg(f32.data(), 0, huge, huge, huge, origin, spacing, nullptr, 0, nullptr, 0, 1) == 5);
+        IvnSleeveSpec bad_sh = sleeves[0];
+        bad_sh.seat_shoulder = bad_sh.height + bad_sh.lip_height + 0.1;
+        assert(ivn_vox_eval_sleeve_csg(f32.data(), 0, nx, ny, nz, origin, spacing, &bad_sh, 1, nullptr, 0, 1) == 4);
+    }
+    // Aliasing origin_mm/spacing_mm inside sdf under multithreading (no TSan race, bitwise match)
+    {
+        std::vector<double> alias_buf(static_cast<size_t>(16 * 16 * 16), 5.0);
+        alias_buf[0] = -2.0; alias_buf[1] = -2.0; alias_buf[2] = -2.0;
+        alias_buf[3] = 0.5;  alias_buf[4] = 0.5;  alias_buf[5] = 0.5;
+        std::vector<double> alias_ref(alias_buf);
+        const double ao[3] = {-2.0, -2.0, -2.0};
+        const double as[3] = {0.5, 0.5, 0.5};
+        assert(ivn_vox_eval_sleeve_csg(alias_ref.data(), 1, 16, 16, 16, ao, as, sleeves, 1, nullptr, 0, 1) == 0);
+        assert(ivn_vox_eval_sleeve_csg(alias_buf.data(), 1, 16, 16, 16, &alias_buf[0], &alias_buf[3], sleeves, 1, nullptr, 0, 8) == 0);
+        assert(std::memcmp(alias_buf.data(), alias_ref.data(), alias_buf.size() * sizeof(double)) == 0);
     }
 
     // NaN fail-closed without mutating sdf
@@ -466,6 +510,7 @@ int main() {
         "-O1",
         "-g",
         "-fsanitize=address,undefined",
+        "-fno-sanitize-recover=all",
         "-fno-omit-frame-pointer",
         "-pthread",
         "-Wall",
@@ -512,6 +557,9 @@ def test_loader_symlink_and_abi_checks(vox_lib_path: Path, tmp_path: Path):
         with mock.patch.dict(os.environ, {"IVN_GUIDE_VOX_LIB": str(sym)}):
             with pytest.raises(gv.GuideVoxUnavailableError, match="symlink"):
                 gv.load_guide_vox_library()
+        with mock.patch.dict(os.environ, {"IVN_GUIDE_VOX_LIB": str(tmp_path / "no_such.dylib")}):
+            with pytest.raises(gv.GuideVoxUnavailableError, match="not found"):
+                gv.load_guide_vox_library()
 
     # Wrong library (e.g. missing symbols) fails closed
     bad_cpp = tmp_path / "bad.cpp"
@@ -529,6 +577,9 @@ def test_loader_symlink_and_abi_checks(vox_lib_path: Path, tmp_path: Path):
         )
         with pytest.raises(gv.GuideVoxUnavailableError, match="does not export"):
             gv.load_guide_vox_library(lib_path=bad_lib)
+        with mock.patch.dict(os.environ, {"IVN_GUIDE_VOX_LIB": str(bad_lib)}):
+            with pytest.raises(gv.GuideVoxUnavailableError, match="does not export"):
+                gv.load_guide_vox_library()
 
 
 def test_fail_closed_validation(vox_lib_path: Path):
@@ -583,12 +634,22 @@ def test_fail_closed_validation(vox_lib_path: Path):
         gv.SleeveCSGSpec((0, 0, 0), (0, 0, 1), 3.0, 4.0, bore_radius=3.0)  # bore >= outer
     with pytest.raises(ValueError):
         gv.SleeveCSGSpec((0, 0, 0), (0, 0, 1), 3.0, 4.0, bore_radius=1.5, seat_radius=1.2)  # seat <= bore
+    with pytest.raises(ValueError, match="seat_shoulder"):
+        gv.SleeveCSGSpec((0, 0, 0), (0, 0, 1), 3.0, 4.0, bore_radius=1.0, seat_radius=2.0, seat_shoulder=4.1)  # shoulder > total_h
     with pytest.raises(ValueError):
         gv.WindowCSGSpec((0, 0, 0), (0, 0, 1), (1, 1, 1), axis_x=(1, 0, 0), axis_y=(0.5, 0.5, 0))  # non-ortho
     with pytest.raises(ValueError):
         gv.WindowCSGSpec((0, 0, 0), (0, 0, 1), (1, 1, 1), axis_x=(1, 0, 0), axis_y=(0, -1, 0))  # left-handed
     with pytest.raises(ValueError):
         gv.WindowCSGSpec((0, 0, 0), (0, 0, 1), (1.0, 2.0, 0.5), kind="cylinder")  # non-zero hz
+
+    # Swapped-endian float32 fails closed on inplace=True, converts cleanly on inplace=False
+    swapped_dtype = ">f4" if sys.byteorder == "little" else "<f4"
+    sw_arr = arr.astype(swapped_dtype)
+    with pytest.raises(ValueError, match="native-endian"):
+        gv.eval_sleeve_csg(sw_arr, (0, 0, 0), (1, 1, 1), inplace=True, lib_path=vox_lib_path)
+    sw_out = gv.eval_sleeve_csg(sw_arr, (0, 0, 0), (1, 1, 1), inplace=False, lib_path=vox_lib_path)
+    assert np.array_equal(sw_out, arr)
 
 
 # ---------------------------------------------------------------------------- Topology & analytical geometry
@@ -668,7 +729,7 @@ def test_analytic_box_anisotropic_and_boundary_padding(vox_lib_path: Path):
     vc, fc = gv.marching_tets(phi_c, origin_c, spacing_c, pad_boundary=True, lib_path=vox_lib_path)
     rep_c = _topology_report(vc, fc, min(spacing_c))
     _assert_watertight(rep_c, expected_euler=2)
-    # Constant exterior pad_val == -min_neg_bnd == 0.25 places face interiors exactly at ±half_c;
+    # Constant exterior pad_val == max_neg_bnd == 0.25 places face interiors exactly at ±half_c;
     # the 8 padded outer corner cubes chamfer slightly (1.46875 mm^3 = 0.306% < 0.5%).
     v_c_true = 8.0 * float(np.prod(half_c))
     assert abs(float(rep_c["signed_volume"]) - v_c_true) / v_c_true < 0.005
@@ -789,6 +850,28 @@ def test_disjoint_components_and_all_kuhn_masks(vox_lib_path: Path):
                     break
             assert matched, f"mask={mask}: interior centroid {pt} did not match any Kuhn tet"
     assert seen_genus1
+
+    # 4x4x4 worst-case 3D checkerboard (face + edge + corner saddles) and hollow sphere cavity
+    cb = np.ones((4, 4, 4), dtype=np.float64)
+    for ci in range(4):
+        for cj in range(4):
+            for ck in range(4):
+                cb[ci, cj, ck] = -1.0 if ((ci + cj + ck) % 2 == 0) else 1.0
+    v_cb, f_cb = gv.marching_tets(cb, (0.0, 0.0, 0.0), (1.0, 1.0, 1.0), pad_boundary=True, lib_path=vox_lib_path)
+    _assert_watertight(_topology_report(v_cb, f_cb, 1.0), expected_euler=-44, expected_components=1)
+    assert self_intersections(v_cb, f_cb, backend="numpy", check_patch=True)[0] == 0
+
+    xs_h = np.linspace(-6.0, 6.0, 25)
+    Xh, Yh, Zh = np.meshgrid(xs_h, xs_h, xs_h, indexing="ij")
+    rh = np.sqrt(Xh * Xh + Yh * Yh + Zh * Zh)
+    hollow = np.maximum(rh - 4.5, 2.2 - rh).astype(np.float32)
+    vh, fh = gv.marching_tets(hollow, (-6.0, -6.0, -6.0), (0.5, 0.5, 0.5), lib_path=vox_lib_path)
+    rep_h = _topology_report(vh, fh, 0.5)
+    _assert_watertight(rep_h, expected_euler=4, expected_components=2)
+    assert rep_h["component_eulers"] == [2, 2]
+    assert self_intersections(vh, fh, backend="numpy", check_patch=True)[0] == 0
+    v_hollow_true = (4.0 / 3.0) * math.pi * (4.5 ** 3 - 2.2 ** 3)
+    assert abs(float(rep_h["signed_volume"]) - v_hollow_true) / v_hollow_true < 0.01
 
 
 def test_direct_two_pass_abi_and_edge_cases(vox_lib_path: Path):
@@ -1026,13 +1109,23 @@ def test_benchmark_800k_csg_and_marching_tets(vox_lib_path: Path):
     _ = _python_reference_csg(base_shell, origin, spacing, sleeves, windows)
     py_csg_ms = (time.perf_counter() - t0) * 1000.0
 
-    # Python Marching Tetrahedra (exact same isotropic spacing!)
+    # Python raw _extract_isosurface (apples-to-apples, without _weld / topology checks)
+    from ivn.mesh_offset import _TIE_EPS, _extract_isosurface
+
+    py_raw_in = fused.copy()
+    py_raw_in[py_raw_in == 0] = np.float32(_TIE_EPS * spacing[0])
+    t0 = time.perf_counter()
+    v_raw, f_raw = _extract_isosurface(py_raw_in, spacing[0], np.asarray(origin, dtype=np.float64))
+    py_raw_mt_ms = (time.perf_counter() - t0) * 1000.0
+
+    # Python Marching Tetrahedra (full iso_surface with weld + manifold/Euler checks)
     py_input = fused.copy()
     t0 = time.perf_counter()
     py_iso = iso_surface(py_input, spacing[0], origin, method="marching_tets")
     py_mt_ms = (time.perf_counter() - t0) * 1000.0
 
     speedup_csg = py_csg_ms / max(cpp_csg_ms, 1e-6)
+    speedup_mt_raw = py_raw_mt_ms / max(cpp_mt_ms, 1e-6)
     speedup_mt = py_mt_ms / max(cpp_mt_ms, 1e-6)
     speedup_total = (py_csg_ms + py_mt_ms) / max(cpp_csg_ms + cpp_mt_ms, 1e-6)
     rep = _topology_report(verts, faces, min(spacing))
@@ -1041,9 +1134,11 @@ def test_benchmark_800k_csg_and_marching_tets(vox_lib_path: Path):
     print(
         f"\n[S3-PERF-6 BENCH 100x100x80=800,000 vox] "
         f"cpp_csg={cpp_csg_ms:.2f} ms (py={py_csg_ms:.2f} ms, {speedup_csg:.1f}x), "
-        f"cpp_mt={cpp_mt_ms:.2f} ms (py={py_mt_ms:.2f} ms, {speedup_mt:.1f}x), "
+        f"cpp_mt={cpp_mt_ms:.2f} ms (py_raw={py_raw_mt_ms:.2f} ms, {speedup_mt_raw:.1f}x; "
+        f"py_full={py_mt_ms:.2f} ms, {speedup_mt:.1f}x), "
         f"cpp_total={cpp_csg_ms + cpp_mt_ms:.2f} ms (py_total={py_csg_ms + py_mt_ms:.2f} ms, {speedup_total:.1f}x), "
-        f"V={verts.shape[0]} (py={py_iso.vertices.shape[0]}), F={faces.shape[0]} (py={py_iso.faces.shape[0]}), "
+        f"V={verts.shape[0]} (py_raw={v_raw.shape[0]}, py_full={py_iso.vertices.shape[0]}), "
+        f"F={faces.shape[0]} (py_raw={f_raw.shape[0]}, py_full={py_iso.faces.shape[0]}), "
         f"vol_diff={vol_rel_diff:.2e}"
     )
 

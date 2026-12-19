@@ -274,6 +274,7 @@ struct PreparedSleeve {
     int32_t seat_opening_side;
     // Precomputed profile segment descriptors (max 5 segments with lip, 3 without).
     double p_r0[5], p_t0[5], p_dr[5], p_dt[5], p_inv_len2[5];
+    double p_len[5], p_ur[5], p_ut[5];
     int32_t n_segs;
 };
 
@@ -307,6 +308,24 @@ inline void write_scalar(void* sdf, int32_t dtype, size_t idx, double value) noe
 
 inline double dot3(double ax, double ay, double az, double bx, double by, double bz) noexcept {
     return ax * bx + ay * by + az * bz;
+}
+
+inline double dot3_safe(
+    double ax, double ay, double az,
+    double ux, double uy, double uz,
+    bool sq_safe
+) noexcept {
+    if (sq_safe) {
+        return dot3(ax, ay, az, ux, uy, uz);
+    }
+    const double m = std::max(std::abs(ax), std::max(std::abs(ay), std::abs(az)));
+    if (!(m > 0.0)) {
+        return 0.0;
+    }
+    if (!std::isfinite(m)) {
+        return std::numeric_limits<double>::quiet_NaN();
+    }
+    return m * dot3(ax / m, ay / m, az / m, ux, uy, uz);
 }
 
 inline bool normalize_checked(
@@ -354,7 +373,7 @@ inline double safe_norm3(double a, double b, double c, bool sq_safe) noexcept {
     return m * std::sqrt(sa * sa + sb * sb + sc * sc);
 }
 
-inline bool validate_grid_params(
+inline int32_t validate_grid_params(
     int32_t dtype,
     int64_t nx, int64_t ny, int64_t nz,
     const double* origin_mm,
@@ -362,26 +381,41 @@ inline bool validate_grid_params(
     int32_t min_dim,
     uint64_t& out_n_nodes
 ) noexcept {
+    if (origin_mm == nullptr || spacing_mm == nullptr) {
+        return 1;
+    }
     if (!is_valid_dtype(dtype)) {
-        return false;
+        return 2;
     }
     if (nx < min_dim || ny < min_dim || nz < min_dim) {
-        return false;
-    }
-    if (origin_mm == nullptr || spacing_mm == nullptr) {
-        return false;
+        return 2;
     }
     const uint64_t unx = static_cast<uint64_t>(nx);
     const uint64_t uny = static_cast<uint64_t>(ny);
     const uint64_t unz = static_cast<uint64_t>(nz);
     if (unx > kMaxGridNodes / uny) {
-        return false;
+        return 5;
     }
     const uint64_t uxy = unx * uny;
     if (uxy > kMaxGridNodes / unz) {
-        return false;
+        return 5;
     }
     out_n_nodes = uxy * unz;
+    return 0;
+}
+
+inline bool grid_endpoints_finite(
+    int64_t nx, int64_t ny, int64_t nz,
+    const double* origin_mm,
+    const double* spacing_mm
+) noexcept {
+    const int64_t dims[3] = {nx, ny, nz};
+    for (int i = 0; i < 3; ++i) {
+        const double max_pt = origin_mm[i] + static_cast<double>(dims[i] - 1) * spacing_mm[i];
+        if (!std::isfinite(max_pt)) {
+            return false;
+        }
+    }
     return true;
 }
 
@@ -503,15 +537,30 @@ int32_t extract_marching_tets_impl(
     }
     const int32_t min_dim = pad_boundary ? 1 : 2;
     uint64_t n_nodes = 0;
-    if (!validate_grid_params(dtype, nx, ny, nz, origin_mm, spacing_mm, min_dim, n_nodes)) {
-        return 2;
+    const int32_t rc_grid = validate_grid_params(dtype, nx, ny, nz, origin_mm, spacing_mm, min_dim, n_nodes);
+    if (rc_grid != 0) {
+        return rc_grid;
     }
-    const int32_t rc_os = check_origin_spacing(origin_mm, spacing_mm);
+    const double origin[3] = {origin_mm[0], origin_mm[1], origin_mm[2]};
+    const double spacing[3] = {spacing_mm[0], spacing_mm[1], spacing_mm[2]};
+    const int32_t rc_os = check_origin_spacing(origin, spacing);
     if (rc_os != 0) {
         return rc_os;
     }
+    if (!grid_endpoints_finite(nx, ny, nz, origin, spacing)) {
+        return 3;
+    }
     if (!std::isfinite(iso_level)) {
         return 3;
+    }
+    if (pad_boundary != 0) {
+        const int64_t dims[3] = {nx, ny, nz};
+        for (int ax = 0; ax < 3; ++ax) {
+            if (!std::isfinite(origin[ax] - spacing[ax]) ||
+                !std::isfinite(origin[ax] + static_cast<double>(dims[ax]) * spacing[ax])) {
+                return 3;
+            }
+        }
     }
 
     const int64_t pnx = nx + (pad_boundary ? 2 : 0);
@@ -526,9 +575,9 @@ int32_t extract_marching_tets_impl(
 
     // Validate all scalars are finite, verify boundary condition when pad_boundary == 0,
     // and compute scale-matched pad_val when pad_boundary == 1.
-    const double sx = spacing_mm[0];
-    const double sy = spacing_mm[1];
-    const double sz = spacing_mm[2];
+    const double sx = spacing[0];
+    const double sy = spacing[1];
+    const double sz = spacing[2];
     const double s_min = std::min(sx, std::min(sy, sz));
     double tie_eps = kTieEpsFactor * s_min;
     if (!(tie_eps > 0.0) || !std::isfinite(tie_eps)) {
@@ -591,9 +640,9 @@ int32_t extract_marching_tets_impl(
         pad_val = std::max(tie_eps * 2.0, 1.0);
     }
 
-    const double ox = origin_mm[0];
-    const double oy = origin_mm[1];
-    const double oz = origin_mm[2];
+    const double ox = origin[0];
+    const double oy = origin[1];
+    const double oz = origin[2];
     const double base_off = pad_boundary ? -1.0 : 0.0;
 
     try {
@@ -770,23 +819,20 @@ int32_t prepare_sleeves(
             return 4;
         }
         const bool has_seat = (s.seat_radius > 0.0);
+        if (s.seat_opening_side != kSeatCoronal && s.seat_opening_side != kSeatApical) {
+            return 2;
+        }
+        const double total_h = s.height + (has_lip ? s.lip_height : 0.0);
+        if (!std::isfinite(total_h)) {
+            return 3;
+        }
         if (has_seat) {
             if (!(s.seat_radius > s.bore_radius) || !(s.seat_radius < s.outer_radius)) {
                 return 4;
             }
-            if (s.seat_shoulder < 0.0 || !std::isfinite(s.seat_shoulder)) {
+            if (s.seat_shoulder < 0.0 || s.seat_shoulder > total_h) {
                 return 4;
             }
-            if (s.seat_opening_side != kSeatCoronal && s.seat_opening_side != kSeatApical) {
-                return 2;
-            }
-        } else if (s.seat_opening_side != kSeatCoronal && s.seat_opening_side != kSeatApical) {
-            return 2;
-        }
-
-        const double total_h = s.height + (has_lip ? s.lip_height : 0.0);
-        if (!std::isfinite(total_h)) {
-            return 3;
         }
 
         PreparedSleeve ps{};
@@ -825,14 +871,20 @@ int32_t prepare_sleeves(
         for (int32_t k = 0; k < ps.n_segs; ++k) {
             const double dr = pr[k + 1] - pr[k];
             const double dt = pt[k + 1] - pt[k];
+            const double seg_len = safe_norm2(dr, dt, false);
             const double len2 = dr * dr + dt * dt;
-            if (!(len2 > 0.0) || !std::isfinite(len2) || len2 < kSafeSqMin || len2 > kSafeSqMax) {
+            if (!(seg_len > 0.0) || !std::isfinite(seg_len) ||
+                !(len2 > 0.0) || !std::isfinite(len2) ||
+                len2 < kSafeSqMin || len2 > kSafeSqMax) {
                 sq_safe = false;
             }
             ps.p_r0[k] = pr[k];
             ps.p_t0[k] = pt[k];
             ps.p_dr[k] = dr;
             ps.p_dt[k] = dt;
+            ps.p_len[k] = seg_len;
+            ps.p_ur[k] = (seg_len > 0.0 && std::isfinite(seg_len)) ? (dr / seg_len) : 0.0;
+            ps.p_ut[k] = (seg_len > 0.0 && std::isfinite(seg_len)) ? (dt / seg_len) : 0.0;
             ps.p_inv_len2[k] = (len2 > 0.0 && std::isfinite(len2)) ? (1.0 / len2) : 0.0;
         }
 
@@ -947,9 +999,18 @@ inline double eval_sleeve_housing_sdf(
         double u = 0.0;
         if (sq_safe && s.p_inv_len2[k] > 0.0) {
             u = (rr * dr + tt * dt) * s.p_inv_len2[k];
-        } else {
-            const double len2 = dr * dr + dt * dt;
-            u = (len2 > 0.0 && std::isfinite(len2)) ? ((rr * dr + tt * dt) / len2) : 0.0;
+        } else if (s.p_len[k] > 0.0 && std::isfinite(s.p_len[k])) {
+            const double pm = std::max(std::abs(rr), std::abs(tt));
+            if (pm > 0.0 && std::isfinite(pm)) {
+                const double proj_norm = (rr / pm) * s.p_ur[k] + (tt / pm) * s.p_ut[k];
+                if (proj_norm <= 0.0) {
+                    u = 0.0;
+                } else if (proj_norm >= s.p_len[k] / pm) {
+                    u = 1.0;
+                } else {
+                    u = proj_norm * (pm / s.p_len[k]);
+                }
+            }
         }
         if (u < 0.0) {
             u = 0.0;
@@ -992,9 +1053,9 @@ inline double eval_window_sdf(
     const double ry = py - w.cy;
     const double rz = pz - w.cz;
     if (w.kind == kWindowCuboid) {
-        const double qx = dot3(rx, ry, rz, w.exx, w.exy, w.exz);
-        const double qy = dot3(rx, ry, rz, w.eyx, w.eyy, w.eyz);
-        const double qz = dot3(rx, ry, rz, w.ezx, w.ezy, w.ezz);
+        const double qx = dot3_safe(rx, ry, rz, w.exx, w.exy, w.exz, sq_safe);
+        const double qy = dot3_safe(rx, ry, rz, w.eyx, w.eyy, w.eyz, sq_safe);
+        const double qz = dot3_safe(rx, ry, rz, w.ezx, w.ezy, w.ezz, sq_safe);
         const double dx = std::abs(qx) - w.hx;
         const double dy = std::abs(qy) - w.hy;
         const double dz = std::abs(qz) - w.hz;
@@ -1004,7 +1065,7 @@ inline double eval_window_sdf(
         const double inside = std::min(std::max(dx, std::max(dy, dz)), 0.0);
         return safe_norm3(ox, oy, oz, sq_safe) + inside;
     }
-    const double t = dot3(rx, ry, rz, w.ezx, w.ezy, w.ezz);
+    const double t = dot3_safe(rx, ry, rz, w.ezx, w.ezy, w.ezz, sq_safe);
     const double wx = rx - t * w.ezx;
     const double wy = ry - t * w.ezy;
     const double wz = rz - t * w.ezz;
@@ -1064,7 +1125,7 @@ void eval_csg_range(
             const double rx = px - s.bcx;
             const double ry = py - s.bcy;
             const double rz = pz - s.bcz;
-            const double t = dot3(rx, ry, rz, s.ax, s.ay, s.az);
+            const double t = dot3_safe(rx, ry, rz, s.ax, s.ay, s.az, sq_safe);
             const double wx = rx - t * s.ax;
             const double wy = ry - t * s.ay;
             const double wz = rz - t * s.az;
@@ -1314,19 +1375,26 @@ IVN_VOX_API int32_t ivn_vox_eval_sleeve_csg(
         return 2;
     }
     uint64_t n_nodes_u = 0;
-    if (!validate_grid_params(dtype, nx, ny, nz, origin_mm, spacing_mm, 1, n_nodes_u)) {
-        return 2;
+    const int32_t rc_grid = validate_grid_params(dtype, nx, ny, nz, origin_mm, spacing_mm, 1, n_nodes_u);
+    if (rc_grid != 0) {
+        return rc_grid;
     }
-    const int32_t rc_os = check_origin_spacing(origin_mm, spacing_mm);
+    // Copy origin/spacing onto stack so aliasing inside sdf cannot race with workers.
+    const double origin[3] = {origin_mm[0], origin_mm[1], origin_mm[2]};
+    const double spacing[3] = {spacing_mm[0], spacing_mm[1], spacing_mm[2]};
+    const int32_t rc_os = check_origin_spacing(origin, spacing);
     if (rc_os != 0) {
         return rc_os;
     }
+    if (!grid_endpoints_finite(nx, ny, nz, origin, spacing)) {
+        return 3;
+    }
 
-    const double max_grid_span_x = std::abs(origin_mm[0]) + static_cast<double>(nx) * spacing_mm[0];
-    const double max_grid_span_y = std::abs(origin_mm[1]) + static_cast<double>(ny) * spacing_mm[1];
-    const double max_grid_span_z = std::abs(origin_mm[2]) + static_cast<double>(nz) * spacing_mm[2];
+    const double max_grid_span_x = std::abs(origin[0]) + static_cast<double>(nx) * spacing[0];
+    const double max_grid_span_y = std::abs(origin[1]) + static_cast<double>(ny) * spacing[1];
+    const double max_grid_span_z = std::abs(origin[2]) + static_cast<double>(nz) * spacing[2];
     const double max_coord = std::max(max_grid_span_x, std::max(max_grid_span_y, max_grid_span_z));
-    const double min_spacing = std::min(spacing_mm[0], std::min(spacing_mm[1], spacing_mm[2]));
+    const double min_spacing = std::min(spacing[0], std::min(spacing[1], spacing[2]));
     bool sq_safe = (max_coord <= kSafeSqMax) && (min_spacing >= kSafeSqMin);
 
     try {
@@ -1340,13 +1408,28 @@ IVN_VOX_API int32_t ivn_vox_eval_sleeve_csg(
         if (rc_w != 0) {
             return rc_w;
         }
+        const int64_t dims[3] = {nx, ny, nz};
+        double grid_hi[3] = {0.0, 0.0, 0.0};
+        for (int ax = 0; ax < 3; ++ax) {
+            grid_hi[ax] = origin[ax] + static_cast<double>(dims[ax] - 1) * spacing[ax];
+        }
         for (const PreparedSleeve& s : prep_sleeves) {
+            if (!std::isfinite(origin[0] - s.bcx) || !std::isfinite(grid_hi[0] - s.bcx) ||
+                !std::isfinite(origin[1] - s.bcy) || !std::isfinite(grid_hi[1] - s.bcy) ||
+                !std::isfinite(origin[2] - s.bcz) || !std::isfinite(grid_hi[2] - s.bcz)) {
+                return 3;
+            }
             const double span = std::max(std::abs(s.bcx), std::max(std::abs(s.bcy), std::abs(s.bcz)));
             if (span > kSafeSqMax) {
                 sq_safe = false;
             }
         }
         for (const PreparedWindow& w : prep_windows) {
+            if (!std::isfinite(origin[0] - w.cx) || !std::isfinite(grid_hi[0] - w.cx) ||
+                !std::isfinite(origin[1] - w.cy) || !std::isfinite(grid_hi[1] - w.cy) ||
+                !std::isfinite(origin[2] - w.cz) || !std::isfinite(grid_hi[2] - w.cz)) {
+                return 3;
+            }
             const double span = std::max(std::abs(w.cx), std::max(std::abs(w.cy), std::abs(w.cz)));
             if (span > kSafeSqMax) {
                 sq_safe = false;
@@ -1356,6 +1439,7 @@ IVN_VOX_API int32_t ivn_vox_eval_sleeve_csg(
         const int64_t n_nodes = static_cast<int64_t>(n_nodes_u);
         const unsigned hw = std::thread::hardware_concurrency();
         const int64_t hw_threads = (hw > 0) ? static_cast<int64_t>(hw) : 1;
+        // Hard upper cap on caller-specified n_threads (matches ivn_bvh.cpp).
         const int64_t max_threads = std::max<int64_t>(hw_threads, 256);
 
         int64_t eff_threads = n_threads;
@@ -1399,7 +1483,7 @@ IVN_VOX_API int32_t ivn_vox_eval_sleeve_csg(
 
         if (eff_threads <= 1) {
             eval_csg_range(
-                sdf, dtype, ny, nz, origin_mm, spacing_mm,
+                sdf, dtype, ny, nz, origin, spacing,
                 prep_sleeves.data(), prep_sleeves.size(),
                 prep_windows.data(), prep_windows.size(),
                 sq_safe, 0, n_nodes
@@ -1417,7 +1501,7 @@ IVN_VOX_API int32_t ivn_vox_eval_sleeve_csg(
             const int64_t end = begin + chunk + (t < rem ? 1 : 0);
             workers.emplace_back(
                 eval_csg_range,
-                sdf, dtype, ny, nz, origin_mm, spacing_mm,
+                sdf, dtype, ny, nz, origin, spacing,
                 prep_sleeves.data(), prep_sleeves.size(),
                 prep_windows.data(), prep_windows.size(),
                 sq_safe, begin, end

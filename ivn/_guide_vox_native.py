@@ -130,6 +130,10 @@ class SleeveCSGSpec:
                 f"seat_radius ({rs}) must satisfy bore_radius ({rb}) < seat_radius < outer_radius ({ro})"
             )
         sh = _validate_float(self.seat_shoulder, "seat_shoulder", non_negative=True)
+        if rs > 0.0 and sh > h + hl:
+            raise ValueError(
+                f"seat_shoulder ({sh}) must be <= height + lip_height ({h + hl})"
+            )
         if self.seat_opening_side not in _SEAT_SIDE_MAP:
             raise ValueError(
                 f"seat_opening_side must be one of {tuple(_SEAT_SIDE_MAP.keys())}, got {self.seat_opening_side!r}"
@@ -377,7 +381,7 @@ def load_guide_vox_library(lib_path: Optional[_PathLike] = None) -> ctypes.CDLL:
     for idx, candidate in enumerate(candidates):
         is_env = bool(env_path) and idx == 0
         try:
-            target = _validate_library_path(candidate, require_file=False)
+            target = _validate_library_path(candidate, require_file=is_env)
         except GuideVoxUnavailableError as exc:
             if is_env:
                 raise
@@ -392,6 +396,10 @@ def load_guide_vox_library(lib_path: Optional[_PathLike] = None) -> ctypes.CDLL:
         try:
             lib = _configure_library(ctypes.CDLL(key))
         except (OSError, GuideVoxUnavailableError) as exc:
+            if is_env:
+                raise GuideVoxUnavailableError(
+                    f"Failed to load IVN_GUIDE_VOX_LIB {target}: {exc}"
+                ) from exc
             errors.append(f"{target}: {exc}")
             continue
         _LIB_CACHE[key] = lib
@@ -511,12 +519,12 @@ def _prepare_sdf_array(
         arr = np.asarray(sdf)
     else:
         arr = sdf
-    if arr.dtype not in (np.dtype(np.float32), np.dtype(np.float64)):
+    if arr.dtype.kind != "f" or arr.dtype.itemsize not in (4, 8):
         raise ValueError(f"sdf must have dtype float32 or float64, got {arr.dtype}")
     if arr.ndim != 3 or any(int(d) < min_dim for d in arr.shape):
         raise ValueError(f"sdf must be a 3D array with all dims >= {min_dim}, got shape={arr.shape}")
 
-    dtype_code = _DTYPE_F32 if arr.dtype == np.float32 else _DTYPE_F64
+    dtype_code = _DTYPE_F32 if arr.dtype.itemsize == 4 else _DTYPE_F64
     if inplace:
         if not arr.flags.writeable:
             raise ValueError("sdf must be writeable when inplace=True")
