@@ -469,6 +469,8 @@ def build_drill_protocol_table(sequence: DrillingSequence) -> Dict[str, Any]:
         "requires_doctor_confirmation": sequence.requires_doctor_confirmation,
         "source": kit.source,
         "catalog_version": kit.catalog_version,
+        "document_revision": kit.document_revision,
+        "document_pdf_sha256": kit.document_pdf_sha256,
         "drilling_sequence": [asdict(step) for step in sequence.steps],
         "headers": ["Bước", "Mã mũi", "Loại", "Ø (mm)", "Dài làm việc (mm)",
                     "Sâu danh định (mm)", "Sâu tới chóp mũi (mm)", "Cao cữ (mm)"],
@@ -620,6 +622,11 @@ def build_drill_protocol_section(
             {"label": "Chiều dài mũi dài nhất trong bộ kit", "value": _plain(max(kit.available_drill_lengths_mm), "mm")},
             {"label": "Số bước mũi khoan", "value": f"{len(sequence.steps)} bước"},
         ]
+        if kit.document_revision is not None and kit.document_pdf_sha256 is not None:
+            items.append({
+                "label": "Tài liệu hãng (phiên bản / SHA-256 PDF)",
+                "value": f"{kit.document_revision} · {kit.document_pdf_sha256}",
+            })
         return {
             "id": section_id,
             "title": sec_title,
