@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 from contextlib import ExitStack
 import json
+import os
 from pathlib import Path
 import stat
 import sys
@@ -29,6 +30,35 @@ KERNELS = {
 }
 
 
+_DARWIN_SYSTEM_SYMLINKS = {
+    Path("/tmp"): Path("/private/tmp"),
+    Path("/var"): Path("/private/var"),
+    Path("/etc"): Path("/private/etc"),
+}
+
+
+def _is_canonical_darwin_root_symlink(path: Path) -> bool:
+    if sys.platform != "darwin":
+        return False
+    expected = _DARWIN_SYSTEM_SYMLINKS.get(path)
+    if expected is None:
+        return False
+    try:
+        link_target = os.readlink(path)
+        resolved_link = Path(os.path.normpath(os.path.join(str(path.parent), link_target)))
+        parent_info = expected.parent.lstat()
+        real_info = expected.lstat()
+    except OSError:
+        return False
+    return (
+        resolved_link == expected
+        and stat.S_ISDIR(parent_info.st_mode)
+        and not stat.S_ISLNK(parent_info.st_mode)
+        and stat.S_ISDIR(real_info.st_mode)
+        and not stat.S_ISLNK(real_info.st_mode)
+    )
+
+
 def _validate_target(target: Path) -> None:
     # Inspect the original path component by component, before resolving it.
     for path in (*reversed(target.parents), target):
@@ -36,8 +66,13 @@ def _validate_target(target: Path) -> None:
             info = path.lstat()
         except FileNotFoundError:
             continue
-        if (stat.S_ISLNK(info.st_mode)
-                or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+        is_link = bool(
+            stat.S_ISLNK(info.st_mode)
+            or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        )
+        if is_link:
+            if path != target and _is_canonical_darwin_root_symlink(path):
+                continue
             raise ValueError("Refusing symlink or reparse point in output path")
         expected = stat.S_ISREG if path == target else stat.S_ISDIR
         if not expected(info.st_mode):
