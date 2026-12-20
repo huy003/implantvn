@@ -1,0 +1,32 @@
+{
+  "version": "v1",
+  "exe_allowlist": {
+    "dibix": ["SlicerApp-real.exe"],
+    "bsr": ["BlueSkyPlan.exe", "BlueSkyPlan4.exe"]
+  },
+  "forbidden_approval": ["duyet", "phe duyet", "approve", "approved", "sign", "sign off", "ky", "ky duyet", "xac nhan"],
+  "instructions_vi": [
+    "Chỉ dùng phantom được phép. So sánh cùng dữ liệu, cùng mục tiêu và cùng điểm bắt đầu, kết thúc trên DIBIX và BSR.",
+    "Gọi start và stop theo từng ứng dụng và bước. Ghi friction cho mỗi trở ngại và inventory cho từng chức năng đối chiếu.",
+    "Nhường người vận hành khi cần chọn tệp, đăng nhập, đo chính xác hoặc duyệt. Agent không ký hay duyệt bất kỳ bước nào.",
+    "Tọa độ som tính từ góc trên trái ảnh. Tọa độ phys và bbox tính theo pixel vật lý của toàn desktop. Lưới A–H từ trái qua phải, 1–8 từ trên xuống."
+  ],
+  "steps": [
+    {"step":"01","title_vi":"Nhập hồ sơ ca & QC đầu vào","f_codes":["F01"],"compare_vi":"Mở cùng bộ mẫu và kiểm tra hướng, đơn vị và chất lượng đầu vào."},
+    {"step":"02","title_vi":"Pano & Vị trí mất răng FDI","f_codes":["F02","F03"],"compare_vi":"So thao tác chỉnh đường cung và chọn cùng vị trí FDI."},
+    {"step":"03","title_vi":"Phân đoạn giải phẫu 3D","f_codes":["F04"],"compare_vi":"So cách kiểm tra xương, răng kề, ống thần kinh hoặc xoang. Nhường người rà soát."},
+    {"step":"04","title_vi":"Ghép IOS – CBCT – Bite","f_codes":["F07"],"compare_vi":"So chọn mốc và kiểm tra ghép tại ba vùng. Nhường người rà soát."},
+    {"step":"05","title_vi":"Đo xương & Chất lượng xương định tính","f_codes":["F05","F06"],"compare_vi":"So cách đo trên cùng lát cắt và ghi nhận định tính."},
+    {"step":"06","title_vi":"Thiết kế mão ảo & Khớp cắn tĩnh","f_codes":["F08"],"compare_vi":"So chỉnh mão và xem tiếp xúc tĩnh."},
+    {"step":"07","title_vi":"Ứng viên Implant, Thiếu xương & Mô phỏng ghép","f_codes":["F09","F10","F11"],"compare_vi":"So chọn trụ, xem khoảng cách và mô phỏng ghép. Nhường người rà soát."},
+    {"step":"08","title_vi":"So sánh phương án & Chốt kế hoạch","f_codes":["F12","F13"],"compare_vi":"So cách xem các phương án rồi nhường người quyết định."},
+    {"step":"09","title_vi":"Tư vấn & Xuất báo cáo tiếng Việt","f_codes":["F14"],"compare_vi":"So xem trước và xuất khi đủ điều kiện. Người vận hành xử lý hộp thoại tệp."}
+  ],
+  "friction": {
+    "P0":"Lộ dữ liệu, vượt khóa hoặc sập ứng dụng. Dừng ngay.",
+    "P1":"Không thể tiếp tục quy trình.",
+    "P2":"Khó đọc hoặc khó thao tác."
+  },
+  "inventory": ["present", "missing", "uncertain"],
+  "assistance": ["agent_driven", "human_assisted"]
+}
