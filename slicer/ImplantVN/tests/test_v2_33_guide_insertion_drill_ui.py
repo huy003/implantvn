@@ -112,6 +112,8 @@ def test_vector_edit_cancels_worker_preview_and_package_even_if_undone():
                        current_step=7)
     panel.step = step.GuideExportStep()
     panel.ios_provider = None
+    panel.ios = NS(currentNode=lambda: None)
+    panel.implant_axis = NS(currentNode=lambda: None)
     panel._implant_plan = _plan
     panel.direction = panel.insertion_box = panel.drill_box = Mock()
     panel.insertion_mode = NS(currentIndex=2)

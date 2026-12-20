@@ -96,10 +96,14 @@ def test_explain_title_is_dibix_and_without_implantvn():
     assert not OLD_BANNER_RE.search(text)
 
 
-def test_session_dialog_filter_branded_but_suffix_preserved(monkeypatch):
+def test_session_dialog_filter_branded_but_suffix_preserved(monkeypatch, tmp_path):
     captured: dict[str, str] = {}
+    panel = object.__new__(SessionPanel)
+    panel.widget = None
+    panel._default_dir_provider = lambda: tmp_path
 
     def _fake_dialog(_parent, _title, _dir, flt):
+        assert _dir == str(tmp_path)
         captured["filter"] = flt
         return ""
 
@@ -107,7 +111,7 @@ def test_session_dialog_filter_branded_but_suffix_preserved(monkeypatch):
         captured.clear()
         fake_qt = NS(QFileDialog=NS(getSaveFileName=_fake_dialog, getOpenFileName=_fake_dialog))
         monkeypatch.setitem(sys.modules, "qt", fake_qt)
-        SessionPanel._file_dialog(NS(widget=None), saving=(name == "getSaveFileName"))
+        panel._file_dialog(saving=(name == "getSaveFileName"))
         assert captured["filter"] == f"Phiên DIBIX Studio (*{SESSION_SUFFIX})"
     assert SESSION_SUFFIX == ".ivnsess.json"
     assert not OLD_BANNER_RE.search(captured["filter"].replace(SESSION_SUFFIX, ""))
