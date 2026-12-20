@@ -6,7 +6,7 @@ Giới hạn cứng (không được vượt):
 - Không giải mã, không vượt DRM/giấy phép/kích hoạt, không đăng nhập hay tải từ máy chủ.
 - Chỉ đọc bản sao trong RAM của tệp ``catalog_*.bsc`` có chữ ký bản ghi ZIP bị đổi
   (4 byte đầu mỗi local-file-header = 4 byte đầu của tệp). Dữ liệu vẫn là deflate thô.
-- Xử lý dump theo luồng, loại cột ``password`` khỏi từng CREATE/INSERT trước khi thực thi.
+- Che trường password trong INSERT trước khi giải mã SQL, bỏ cột trước khi thực thi.
   Không ghi log, lưu bản sao .bsc hoặc ghi dump ra đĩa.
 - Không đụng vào tệp thực thi.
 
@@ -180,16 +180,52 @@ def _inflate(data: memoryview) -> Iterator[Tuple[int, bytes]]:
     raise BscError("Luồng deflate không kết thúc.")
 
 
+def _dump_statements(data: memoryview) -> Iterator[bytearray]:
+    """Split the dump at unquoted semicolons, including across deflate blocks."""
+    pending = bytearray()
+    quoted = False
+    for _, chunk in _inflate(data):
+        start = 0
+        for token in re.finditer(rb"[';]", chunk):
+            if token[0] == b"'":
+                quoted = not quoted  # Escaped '' toggles twice.
+            elif not quoted:
+                pending.extend(chunk[start:token.end()])
+                yield pending
+                pending = bytearray()
+                start = token.end()
+        pending.extend(chunk[start:])
+    if pending.strip():
+        raise BscError("Dump kết thúc giữa một câu lệnh.")
+
+
 def _dump_lines(data: memoryview) -> Iterator[str]:
-    pending = b""
+    """Mask a password by byte offsets before producing any SQL text."""
+    layouts: Dict[str, Tuple[int, Optional[int]]] = {"sqlite_sequence": (2, None)}
     try:
-        for _, chunk in _inflate(data):
-            lines = (pending + chunk).split(b"\n")
-            pending = lines.pop()
-            for line in lines:
-                yield line.decode("utf-8") + "\n"
-        if pending:
-            yield pending.decode("utf-8")
+        for raw in _dump_statements(data):
+            if raw.startswith(b"\xef\xbb\xbf"):
+                del raw[:3]
+            if raw.lstrip()[:6].upper() == b"INSERT":
+                insert = _INSERT_BYTES_RE.fullmatch(raw)
+                if not insert:
+                    raise BscError("Không phân tích được INSERT.")
+                table = insert[1].decode("ascii").lower()
+                if table not in layouts:
+                    raise BscError("INSERT thiếu khai báo bảng.")
+                count, password = layouts[table]
+                if password is not None:
+                    start, end = insert.span(2)
+                    spans = list(_field_spans(memoryview(raw)[start:end]))
+                    if len(spans) != count:
+                        raise BscError("Số trường INSERT không khớp CREATE.")
+                    left, right = spans[password]
+                    raw[start + left:start + right] = b"NULL"
+            stmt = raw.decode("utf-8").strip()
+            if stmt.upper().startswith("CREATE TABLE"):
+                table, count, password, _ = _table_layout(stmt)
+                layouts[table] = count, password
+            yield stmt + "\n"
     except UnicodeDecodeError:
         raise BscError("Dump không phải UTF-8.") from None
 
@@ -263,39 +299,29 @@ def read_bsc(data: bytes, *, hashes: Optional[Dict[str, str]] = None) -> Dict[st
 # Dump SQL -> SQLite (không password)
 # --------------------------------------------------------------------------------------
 
-def _split_top_level(text: str) -> List[str]:
-    """Tách theo dấu phẩy ở mức ngoài cùng (tôn trọng '...' với '' và ngoặc)."""
-    parts: List[str] = []
+def _field_spans(text: Union[str, memoryview]) -> Iterator[Tuple[int, int]]:
+    """Locate top-level fields without copying or decoding their contents."""
     depth = 0
     in_q = False
     start = 0
-    i = 0
-    n = len(text)
-    while i < n:
-        c = text[i]
-        if in_q:
-            if c == "'":
-                if i + 1 < n and text[i + 1] == "'":
-                    i += 1
-                else:
-                    in_q = False
-        else:
-            if c == "'":
-                in_q = True
-            elif c == "(":
-                depth += 1
-            elif c == ")":
-                depth -= 1
-                if depth < 0:
-                    raise BscError("Dư dấu đóng ngoặc trong câu lệnh SQL.")
-            elif c == "," and depth == 0:
-                parts.append(text[start:i])
-                start = i + 1
-        i += 1
+    quote, opening, closing, comma = "'()," if isinstance(text, str) else b"'(),"
+    for i, c in enumerate(text):
+        if c == quote:
+            in_q = not in_q
+        elif in_q:
+            continue
+        elif c == opening:
+            depth += 1
+        elif c == closing:
+            depth -= 1
+            if depth < 0:
+                raise BscError("Dư dấu đóng ngoặc trong câu lệnh SQL.")
+        elif c == comma and depth == 0:
+            yield start, i
+            start = i + 1
     if in_q or depth != 0:
         raise BscError("Câu lệnh SQL không cân (ngoặc/nháy).")
-    parts.append(text[start:])
-    return parts
+    yield start, len(text)
 
 
 SqlInput = Union[str, Iterable[str]]
@@ -319,6 +345,7 @@ def iter_sql_statements(text: SqlInput) -> Iterator[str]:
 
 _CREATE_RE = re.compile(r'^CREATE TABLE\s+(?:IF NOT EXISTS\s+)?["`\[]?(\w+)["`\]]?\s*\((.*)\)\s*;?\s*$', re.DOTALL | re.IGNORECASE)
 _INSERT_RE = re.compile(r'^INSERT INTO\s+["`\[]?(\w+)["`\]]?\s+VALUES\s*\((.*)\)\s*;\s*$', re.DOTALL | re.IGNORECASE)
+_INSERT_BYTES_RE = re.compile(rb"^\s*" + _INSERT_RE.pattern[1:].encode("ascii"), re.DOTALL | re.IGNORECASE)
 _CONSTRAINT_WORDS = ("PRIMARY", "UNIQUE", "FOREIGN", "CHECK", "CONSTRAINT")
 
 
@@ -336,6 +363,28 @@ def _column_name(item: str) -> Optional[str]:
 
 def _has_table(db: sqlite3.Connection, name: str) -> bool:
     return db.execute("SELECT 1 FROM sqlite_master WHERE name=?", (name,)).fetchone() is not None
+
+
+def _table_layout(stmt: str) -> Tuple[str, int, Optional[int], List[str]]:
+    match = _CREATE_RE.fullmatch(stmt)
+    if not match:
+        raise BscError("Không phân tích được CREATE TABLE.")
+    body = match[2]
+    keep = []
+    count = 0
+    password = None
+    for start, end in _field_spans(body):
+        item = body[start:end]
+        name = _column_name(item)
+        if name is not None and name.lower() == PASSWORD_COLUMN:
+            if password is not None:
+                raise BscError("Cột password trùng lặp.")
+            password = count
+        else:
+            keep.append(item)
+        if name is not None:
+            count += 1
+    return match[1].lower(), count, password, keep
 
 
 def load_dump_without_password(sql_text: SqlInput, db: sqlite3.Connection) -> Dict[str, Any]:
@@ -356,29 +405,10 @@ def load_dump_without_password(sql_text: SqlInput, db: sqlite3.Connection) -> Di
         if up.startswith(("BEGIN", "COMMIT")):
             continue
         if up.startswith("CREATE TABLE"):
-            m = _CREATE_RE.match(stmt)
-            if not m:
-                raise BscError("Không phân tích được CREATE TABLE.")
-            tname, body = m.group(1).lower(), m.group(2)
-            items = _split_top_level(body)
-            cols: List[Optional[str]] = []
-            keep: List[str] = []
-            col_pos = -1
-            for it in items:
-                cname = _column_name(it)
-                if cname is None:
-                    keep.append(it)
-                    continue
-                col_pos += 1
-                cols.append(cname)
-                if cname.lower() == PASSWORD_COLUMN:
-                    if tname in password_idx:
-                        raise BscError("Cột password trùng lặp.")
-                    password_idx[tname] = col_pos
-                    continue
-                keep.append(it)
-            ncols[tname] = len(cols)
-            if tname in password_idx:
+            tname, count, password, keep = _table_layout(stmt)
+            ncols[tname] = count
+            if password is not None:
+                password_idx[tname] = password
                 stmt = 'CREATE TABLE "%s" (%s);' % (tname, ",".join(keep))
         elif up.startswith("INSERT INTO"):
             m = _INSERT_RE.match(stmt)
@@ -389,10 +419,12 @@ def load_dump_without_password(sql_text: SqlInput, db: sqlite3.Connection) -> Di
             if tname in password_idx:
                 # Only single-row INSERTs are supported. Reject extra tuples
                 # before removing the field to avoid passing any unfiltered row.
-                vals = _split_top_level(m.group(2))
-                if len(vals) != ncols.get(tname, -1):
+                body = m[2]
+                spans = list(_field_spans(body))
+                if len(spans) != ncols.get(tname, -1):
                     raise BscError("Số trường INSERT không khớp CREATE (bảng %s)." % tname)
-                del vals[password_idx[tname]]
+                del spans[password_idx[tname]]
+                vals = [body[start:end] for start, end in spans]
                 stmt = 'INSERT INTO "%s" VALUES(%s);' % (tname, ",".join(vals))
         try:
             db.execute(stmt)
@@ -417,7 +449,27 @@ def assert_no_password_column(db: sqlite3.Connection) -> None:
         _check_table_columns(db, tname)
 
 
-def build_sqlite(sql_text: SqlInput, db_path: Path) -> Dict[str, Any]:
+def _check_catalog_schema(db: sqlite3.Connection, vendors_spec: str) -> None:
+    """Require columns used by staging and crosswalk before replacing any file."""
+    required = {
+        "implants": "implantID vendor_name length occlusal_diameter appical_diameter",
+        "implant_platforms": "implantID platformID",
+        "platforms": "platformID platform_name",
+        "kits": "kit_name vendor_name is_old_kit is_default_old_kit is_custom",
+        "implant_kits": "implantID kit_name metal_cylinderID offset",
+        "metal_cylinders": "metal_cylinderID bsb_part_id height outer_diameter inner_diameter lip_height",
+        "drills": "drillID length",
+        "drill_sequences": "implantID kit_name sequence_no ord drillID",
+    }
+    for table, columns in required.items():
+        actual = {r[1].lower() for r in db.execute(f'PRAGMA table_info("{table}")')}
+        if not set(columns.lower().split()) <= actual:
+            raise BscError(f"Catalog thiếu bảng hoặc cột bắt buộc trong {table}.")
+    if not select_vendors(db, vendors_spec):
+        raise BscError("Catalog không có hãng implant để trích.")
+
+
+def build_sqlite(sql_text: SqlInput, db_path: Path, *, vendors_spec: str = "all") -> Dict[str, Any]:
     """Dựng ``bsp_catalog.sqlite`` (ghi tệp tạm rồi đổi tên, chmod chỉ-đọc)."""
     db_path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=db_path.parent) as work:
@@ -426,6 +478,7 @@ def build_sqlite(sql_text: SqlInput, db_path: Path) -> Dict[str, Any]:
         try:
             stats = load_dump_without_password(sql_text, conn)
             assert_no_password_column(conn)
+            _check_catalog_schema(conn, vendors_spec)
         finally:
             conn.close()
         tmp.chmod(0o444)
@@ -617,7 +670,7 @@ def run_extraction(archive: Path, out: Path, vendors_spec: str = ",".join(DEFAUL
 
     t3 = time.time()
     db_path = output_path(out, "bsp_catalog.sqlite")
-    stats = build_sqlite(dump, db_path)
+    stats = build_sqlite(dump, db_path, vendors_spec=vendors_spec)
     manifest["timings_s"]["build_sqlite"] = round(time.time() - t3, 2)
     manifest["sqlite"] = {"sha256": sha256_file(db_path), "rows_per_table": stats["rows_per_table"],
                           "password_columns_dropped": stats["password_columns_dropped"]}

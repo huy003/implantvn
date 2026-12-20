@@ -53,17 +53,35 @@ def test_atomic_database_replacement_keeps_old_on_both_failures(tmp_path, monkey
     with pytest.raises(ex.BscError):
         ex.build_sqlite("CREATE TABLE other (id INTEGER);\nINSERT INTO other", db)
     assert db.read_bytes() == original
+    changed = DUMP.replace("AB-100", "AB-200")
     with monkeypatch.context() as m:
         def refuse_replace(src, dst):
             assert Path(dst).read_bytes() == original and Path(src).is_file()
             raise PermissionError("busy")
         m.setattr(ex.os, "replace", refuse_replace)
         with pytest.raises(PermissionError):
-            ex.build_sqlite("CREATE TABLE other (id INTEGER);", db)
+            ex.build_sqlite(changed, db)
     assert db.read_bytes() == original and not db.stat().st_mode & 0o222
     assert list(tmp_path.iterdir()) == [db]
-    ex.build_sqlite("CREATE TABLE other (id INTEGER);", db)
+    ex.build_sqlite(changed, db)
     assert db.read_bytes() != original and not db.stat().st_mode & 0o222
+
+
+@pytest.mark.parametrize("bad_dump", [
+    "", "BEGIN;\nCOMMIT;", "CREATE TABLE other (id INT);", DUMP.replace("implants", "old_implants"),
+    DUMP.replace("appical_diameter", "wrong_column"), DUMP.replace("kit_name", "wrong_kit"),
+    DUMP.replace("Acme", "NoRequestedVendor"),
+])
+def test_crc_valid_unusable_dump_never_replaces_catalog(tmp_path, bad_dump, monkeypatch):
+    db = tmp_path / "bsp_catalog.sqlite"
+    ex.build_sqlite(DUMP, db)
+    original = db.read_bytes()
+    archive = tmp_path / "input.bsc"
+    archive.write_bytes(make_bsc({ex.DUMP_MEMBER: bad_dump.encode("utf-8")}))
+    monkeypatch.setattr(ex.os, "replace", lambda *_: pytest.fail("replaced the previous SQLite"))
+    with pytest.raises(ex.BscError):
+        ex.run_extraction(archive, tmp_path, "Acme", bsc_override=archive)
+    assert db.read_bytes() == original and not db.stat().st_mode & 0o222
 
 
 def test_streaming_dump_filters_each_insert_and_keeps_crc(tmp_path, capsys):
@@ -76,6 +94,8 @@ def test_streaming_dump_filters_each_insert_and_keeps_crc(tmp_path, capsys):
     lines = ex.read_bsc(make_bsc({ex.DUMP_MEMBER: raw}), hashes=hashes)[ex.DUMP_MEMBER]
     assert iter(lines) is lines
     assert hashes[ex.DUMP_MEMBER] == hashlib.sha256(raw).hexdigest()
+    lines = list(lines)
+    assert all(FAKE_PW not in line for line in lines)
     db = sqlite3.connect(":memory:")
     traced = []
     db.set_trace_callback(traced.append)
@@ -90,6 +110,19 @@ def test_streaming_dump_filters_each_insert_and_keeps_crc(tmp_path, capsys):
         ex.build_sqlite(bad, tmp_path / "bad.db")
     captured = capsys.readouterr()
     assert FAKE_PW not in str(err.value) + captured.out + captured.err
+
+
+def test_password_bytes_discarded_before_utf8_decoding():
+    raw = (b'CREATE TABLE T ([password] TEXT, id INT);\n'
+           b"INSERT INTO T VALUES('invalid utf8 \xff;\n''x,y',42);")
+    lines = list(ex.read_bsc(make_bsc({ex.DUMP_MEMBER: raw}))[ex.DUMP_MEMBER])
+    assert not any("invalid utf8" in line for line in lines)
+    db = sqlite3.connect(":memory:")
+    try:
+        assert ex.load_dump_without_password(lines, db)["password_columns_dropped"] == ["t"]
+        assert db.execute("SELECT * FROM t").fetchall() == [(42,)]
+    finally:
+        db.close()
 
 
 def test_archive_never_persists_bsc_and_uris_are_literal(tmp_path, monkeypatch, capsys):
@@ -150,6 +183,8 @@ def test_distinct_apices_are_never_certain(bsp, new_apex, ambiguous):
 
 def test_protocol_uses_one_kit_and_counts_all_unpaired_steps(bsp):
     source, ws = bsp
+    for row in ws["3.5"]:
+        row["sleeve"] = "SLV35"
     source.db.executescript("""
         INSERT INTO kits VALUES('Other','Acme',0,0,0);
         INSERT INTO metal_cylinders VALUES(2,'Acme','SLV350',4,6,5,0.5,0.5,NULL);
@@ -176,6 +211,45 @@ def test_protocol_uses_one_kit_and_counts_all_unpaired_steps(bsp):
     for r in ws["3.5"]:
         r.update(kit="Absent", sleeve="SLV350")
     assert all("kit PDF" in r["differences"] for r in match()[:2])
+
+
+@pytest.mark.parametrize("want,have", [("Q7", "Q7S"), ("Q7S", "Q7")])
+def test_different_sleeves_never_match_or_supply_lengths(bsp, want, have):
+    source, ws = bsp
+    source.db.execute("UPDATE metal_cylinders SET bsb_part_id=?", (have,))
+    ws["3.4"][0]["ref"] = want
+    ws["3.5"][0]["sleeve"] = want
+    sleeve = cw.match_sleeves(ws["3.4"], "Acme", "Vendor", "3.4", source)[0]
+    step = cw.match_steps(ws["3.5"], "Acme", "Vendor", "3.5", source, {})[0]
+    for row in (sleeve, step):
+        assert row["state"] == cw.ST_DIFF and not row["bsp_fill_values"]
+        assert f"sleeve PDF={want} | BlueSky={have}" in row["differences"]
+
+
+def test_normalized_implant_collision_preserves_raw_size_matches(bsp):
+    source, ws = bsp
+    source.db.executescript("""
+        INSERT INTO implants VALUES('BT1','Acme',9,4,3,'m3',NULL);
+        INSERT INTO implants VALUES('BT2','Acme',8,3,2,'m4',NULL);
+        INSERT INTO drills VALUES('X1 (RED)','Acme',18);
+        INSERT INTO drills VALUES('X1 (BLUE)','Acme',24);
+        INSERT INTO implant_kits VALUES('BT1','Acme Kit',1,9);
+        INSERT INTO implant_kits VALUES('BT2','Acme Kit',1,9);
+        INSERT INTO drill_sequences VALUES('BT1','Acme Kit',0,0,'X1 (RED)');
+        INSERT INTO drill_sequences VALUES('BT2','Acme Kit',0,0,'X1 (BLUE)');
+    """)
+    implants = [dict(ref="A-1", diameter=4, length=9), dict(ref="A1", diameter=3, length=8)]
+    for order in (implants, implants[::-1]):
+        _, mapping, _ = cw.match_implants(order, "Acme", "Vendor", "3.3", source)
+        for ref, label, length in (("A-1", "1", 18), ("A1", "2", 24), ("A 1", "1", None)):
+            step = dict(ws["3.5"][0], implant=ref, drill="X1", sleeve="SLV35")
+            row = cw.match_steps([step], "Acme", "Vendor", "3.5", source, mapping)[0]
+            if length is None:
+                assert row["state"] == cw.ST_PDF and "mơ hồ" in row["note"]
+                assert not row["bsp_fill_values"]
+            else:
+                assert row["state"] == cw.ST_MATCH and row["bsp_ref"].startswith("BT" + label)
+                assert f"working_length_mm={length} " in row["bsp_fill_values"]
 
 
 def test_tied_kits_and_missing_steps_cannot_supply_fills(bsp):

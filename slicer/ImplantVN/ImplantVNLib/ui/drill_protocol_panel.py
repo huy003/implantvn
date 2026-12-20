@@ -569,6 +569,8 @@ def _fmt_short_rationale(combo: CompatibilityCombo, *, demo_only: bool = False) 
 def format_compatibility_combo_rationale(combo: CompatibilityCombo, *, demo_only: bool = False) -> str:
     """Return a wrap-friendly Vietnamese rationale string for one compatibility combo."""
     status = classify_compatibility_combo(combo, demo_only=demo_only)
+    collar = combo.stop_collar_height_mm
+    collar_text = "—" if collar is None else str(collar).removesuffix(".0")
     lines: List[str] = [
         f"Trạng thái: {status} ({'Tương thích' if combo.compatible else 'BỊ CHẶN'})",
         f"Tổ hợp: {combo.implant_ref} | {combo.sleeve_ref} | {combo.kit_ref}",
@@ -590,16 +592,16 @@ def format_compatibility_combo_rationale(combo: CompatibilityCombo, *, demo_only
     lines.extend([
         (
             f"Stack-up dọc: offset {combo.sleeve_offset_mm:g} + H {combo.sleeve_height_mm:g} "
-            f"+ lip {combo.sleeve_lip_height_mm:g} + L {combo.implant_length_mm:g} "
+            f"+ lip {combo.sleeve_lip_height_mm:g} + L {combo.implant_length_mm:g} + key (nếu có) "
             f"= {combo.required_drill_length_exact} mm"
         ),
         (
-            f"Độ sâu gồm đầu mũi (+{combo.drill_tip_length_mm:g}): "
+            f"Độ sâu gồm đầu mũi ở bước cuối: "
             f"{combo.required_reach_with_tip_exact} mm"
         ),
         (
-            f"Mũi khớp: {combo.matched_drill_length_exact or '—'} mm · "
-            f"Cao cữ dừng: {combo.stop_collar_height_exact or '—'} mm"
+            f"Mũi khớp bước cuối: {combo.matched_drill_length_exact or '—'} mm · "
+            f"Cao cữ dừng: {collar_text} mm"
         ),
         (
             f"Tổng dọc trục (há miệng): {combo.total_vertical_clearance_exact or '—'} mm "
@@ -607,7 +609,7 @@ def format_compatibility_combo_rationale(combo: CompatibilityCombo, *, demo_only
         ),
     ])
     if combo.actual_vertical_clearance_exact is not None:
-        lines.append(f"Thực tế với mũi đã chọn: {combo.actual_vertical_clearance_exact} mm")
+        lines.append(f"Thực tế với mũi dài nhất đã chọn: {combo.actual_vertical_clearance_exact} mm")
     if combo.max_apical_lateral_deviation_mm is not None:
         lines.append(f"Sai lệch ngang chóp ước tính tối đa: {combo.max_apical_lateral_deviation_mm:.4f} mm")
     if combo.reason_codes:

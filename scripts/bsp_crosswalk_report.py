@@ -281,7 +281,7 @@ def match_implants(rows: List[Dict[str, Any]], vendor: str, ws_vendor: str, sect
             continue
         ids = [g["implantID"] for g in group]
         used.update(ids)
-        mapping[r["ref"]] = ids
+        mapping[r["ref"]] = sorted(set(mapping.get(r["ref"], ())).union(ids))
         o["bsp_ref"] = ";".join(ids)
         o["basis"] = basis if len(ids) == 1 or basis == BASIS_CODE else "%s (%d ứng viên)" % (basis, len(ids))
         o["bsp_values"] = "; ".join("%s: Ø=%s, L=%s" % (g["implantID"], fnum(g["occ"]), fnum(g["length"])) for g in group[:6])
@@ -323,7 +323,7 @@ def match_sleeves(rows: List[Dict[str, Any]], vendor: str, ws_vendor: str, secti
         nr = norm_code(r["ref"])
         pick, basis = None, ""
         for c in cyl:
-            if norm_code(c["code"]) == nr:
+            if _same_sleeve(r["ref"], c["code"]):
                 pick, basis = c, BASIS_CODE
                 break
         if pick is None:
@@ -345,12 +345,18 @@ def match_sleeves(rows: List[Dict[str, Any]], vendor: str, ws_vendor: str, secti
         o["bsp_values"] = _kv([("H", pick["height"]), ("ID", pick["inner"]), ("OD", pick["outer"]),
                                ("lip_h", pick["lip"])]) + " | bộ kit: " + "; ".join(pick["kits"])
         diffs = []
+        if basis != BASIS_CODE:
+            diffs.append("sleeve PDF=%s | BlueSky=%s" % (r["ref"], pick["code"]))
         for lab, k, w in (("H", "height", "height"), ("ID", "inner", "inner"), ("OD", "outer", "outer")):
             wv = r.get(w)
             if wv is not None and not close(wv, pick[k]):
                 diffs.append("%s PDF=%s | BlueSky=%s" % (lab, fnum(wv), fnum(pick[k])))
         o["differences"] = "; ".join(diffs)
         o["state"] = ST_DIFF if diffs else ST_MATCH
+        if basis != BASIS_CODE:
+            o["note"] = "Mã ống khác nhau, chỉ đối chiếu kích thước. Không dùng để điền ô thiếu."
+            out.append(o)
+            continue
         fills, amb = [], 0
         for key in ("inner", "outer", "height", "lip"):
             if r.get(key + "_missing") and pick[key] is not None:
@@ -361,8 +367,6 @@ def match_sleeves(rows: List[Dict[str, Any]], vendor: str, ws_vendor: str, secti
         if fills:
             o.update(bsp_fill_values="; ".join(fills), bsp_fill_source=SOURCE, bsp_fill_count=len(fills) - amb,
                      bsp_fill_ambiguous_count=amb)
-        if basis != BASIS_CODE:
-            o["note"] = "Đối chiếu offset không thực hiện (BlueSky: offset theo cặp implant-kit)"
         out.append(o)
     for c in cyl:
         if c["id"] not in used:
@@ -372,14 +376,9 @@ def match_sleeves(rows: List[Dict[str, Any]], vendor: str, ws_vendor: str, secti
     return out
 
 
-def _sleeve_rank(requested: str, actual: str) -> int:
-    """Prefer exact codes. The worksheet also uses the single 'S' suffix."""
-    want, have = norm_code(requested), norm_code(actual)
-    if not want or not have:
-        return 0
-    if want == have:
-        return 2
-    return int(want == have + "S" or have == want + "S")
+def _same_sleeve(requested: Optional[str], actual: str) -> bool:
+    """No manufacturer equivalence table is available for sleeve codes."""
+    return bool(requested) and requested == actual
 
 
 def _step_at(steps: List[Dict[str, Any]], row: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -389,16 +388,16 @@ def _step_at(steps: List[Dict[str, Any]], row: Dict[str, Any]) -> Optional[Dict[
 
 def _protocol_score(rows: List[Dict[str, Any]], kit: str, steps: List[Dict[str, Any]]) -> Tuple[int, ...]:
     # Drill codes shared by different kits must not override the kit or sleeve.
-    kit_hits = sleeve_rank = drill_hits = present = 0
+    kit_hits = sleeve_hits = drill_hits = present = 0
     for row in rows:
         kit_hits += int(norm_code(row.get("kit")) == norm_code(kit))
-        sleeve_rank += _sleeve_rank(row.get("sleeve"), steps[0]["sleeve"])
         step = _step_at(steps, row)
         if step is not None:
             present += 1
+            sleeve_hits += int(_same_sleeve(row.get("sleeve"), step["sleeve"]))
             want = norm_drill(row.get("drill"))
             drill_hits += int(bool(want) and want == norm_drill(step["drill"]))
-    return kit_hits, sleeve_rank, drill_hits, present
+    return kit_hits, sleeve_hits, drill_hits, present
 
 
 def _step_values(step: Dict[str, Any]) -> str:
@@ -411,7 +410,10 @@ def match_steps(rows: List[Dict[str, Any]], vendor: str, ws_vendor: str, section
     by_code: Dict[str, List[str]] = {}
     for c in bsp.implants(vendor):
         by_code.setdefault(norm_code(c["implantID"]), []).append(c["implantID"])
-    mapped = {norm_code(ref): ids for ref, ids in impl_map.items()}
+    # Keep the original worksheet keys. A-1 and A1 can have different sizes.
+    aliases: Dict[str, List[str]] = {}
+    for ref in impl_map:
+        aliases.setdefault(norm_code(ref), []).append(ref)
     protocols: Dict[str, List[Dict[str, Any]]] = {}
     for row in rows:
         protocols.setdefault(row["protocol_id"], []).append(row)
@@ -419,10 +421,14 @@ def match_steps(rows: List[Dict[str, Any]], vendor: str, ws_vendor: str, section
     out: List[Dict[str, Any]] = []
     covered = set()
     for protocol, group in protocols.items():
-        refs = {norm_code(r.get("implant")) for r in group}
-        ref = next(iter(refs)) if len(refs) == 1 else ""
-        ids = by_code.get(ref) or mapped.get(ref, [])
-        basis = BASIS_CODE if ref in by_code else BASIS_SIZE
+        refs = {r.get("implant") or "" for r in group}
+        raw = next(iter(refs)) if len(refs) == 1 else ""
+        ref = norm_code(raw)
+        keys = [raw] if raw in impl_map else aliases.get(ref, [])
+        ids = by_code.get(ref, [])
+        basis = BASIS_CODE if ids else BASIS_SIZE
+        if not ids and len(keys) == 1:
+            ids = impl_map[keys[0]]
         scores = {(impl, kit): _protocol_score(group, kit, steps)
                   for impl in ids for kit, steps in by_implant.get(impl, {}).items()}
         best_score = max(scores.values(), default=None)
@@ -437,6 +443,9 @@ def match_steps(rows: List[Dict[str, Any]], vendor: str, ws_vendor: str, section
             out.append(o)
             if len(refs) != 1:
                 o["note"] = "Protocol có nhiều mã implant khác nhau"
+                continue
+            if len(keys) > 1:
+                o["note"] = "Mã implant mơ hồ sau chuẩn hóa: " + ", ".join(sorted(keys))
                 continue
             if not ids:
                 o["note"] = "Implant không có trong BlueSky (mã và kích thước)"
@@ -460,11 +469,8 @@ def match_steps(rows: List[Dict[str, Any]], vendor: str, ws_vendor: str, section
             diffs = []
             if r.get("kit") and norm_code(r["kit"]) != norm_code(kit):
                 diffs.append("kit PDF=%s | BlueSky=%s" % (r["kit"], kit))
-            rank = _sleeve_rank(r.get("sleeve"), at["sleeve"])
-            if not rank:
+            if not _same_sleeve(r.get("sleeve"), at["sleeve"]):
                 diffs.append("sleeve PDF=%s | BlueSky=%s" % (r.get("sleeve"), at["sleeve"]))
-            elif rank == 1:
-                o["note"] = "Mã sleeve khác hậu tố S"
             want = norm_drill(r.get("drill"))
             if not want or norm_drill(at["drill"]) != want:
                 diffs.append("mũi khoan PDF=%s | BlueSky=%s" % (r.get("drill"), at["drill"]))
@@ -575,8 +581,10 @@ def render_md(rows: List[Dict[str, Any]], summary: Dict[str, Any], notes: List[s
         L.append("| %s | %d | %d | %d | %d |" % (k, d[ST_MATCH], d[ST_DIFF], d[ST_PDF], d[ST_BSP]))
     t = summary["states_worksheet_total"]
     L += ["", "Dòng phiếu: KHỚP %d, LỆCH %d, CHỈ PDF %d; dòng CHỈ BSP: %d." % (t[ST_MATCH], t[ST_DIFF], t[ST_PDF], summary["only_bsp_total"]),
-          "Có %d bước BlueSky chưa ghép với phiếu. Mỗi protocol chỉ ghép với một kit. "
-          "Bước có mã mũi, sleeve hoặc kit khác được tính là LỆCH." % summary["unmatched_bsp_steps"],
+          "Có %d bước BlueSky chưa ghép với phiếu. Mỗi protocol ghép với tối đa một kit. "
+          "Bước đã ghép được tính là LỆCH nếu mã ống không trùng nguyên văn (kể cả hậu tố S), "
+          "mã mũi khác sau chuẩn hóa hoặc mã kit ghi trên phiếu khác sau chuẩn hóa. "
+          "Không điền ô thiếu từ ống khác mã hay từ bước LỆCH." % summary["unmatched_bsp_steps"],
           "Ghép theo kích thước %d dòng. Có %d ô MISSING_IN_PDF trên %d dòng. "
           "BlueSky cung cấp %d ô chắc chắn và %d ô mơ hồ." % (
               summary["size_fallback_rows"], summary["missing_cells_total"], summary["rows_with_missing_cells"],

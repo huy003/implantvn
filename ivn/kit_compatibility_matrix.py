@@ -1533,8 +1533,11 @@ def _evaluate_combo(
     required_drill_len = (
         implant.length_mm + sleeve.offset_mm + sleeve.height_mm + sleeve.lip_height_mm + key_height
     )
-    longest_tip = max(s.tip_length_mm for s in matched_proto.steps) if matched_proto else kit.drill_tip_length_mm
-    required_reach_with_tip = required_drill_len + longest_tip
+    # The displayed reach, working length and collar must describe the same
+    # drill. Mouth opening below still accounts for the entire sequence.
+    steps = matched_proto.steps if matched_proto else ()
+    final_tip = steps[-1].tip_length_mm if steps else kit.drill_tip_length_mm
+    required_reach_with_tip = required_drill_len + final_tip
     free_drilling_dist = sleeve.offset_mm + implant.length_mm
 
     max_apical_dev: Optional[float] = None
@@ -1558,52 +1561,50 @@ def _evaluate_combo(
 
     matched_drill_len: Optional[Fraction] = None
     stop_collar_h: Optional[Fraction] = None
-    vendor_stop = kit.guidance_type in VENDOR_STOP_TYPES
-    if not kit.available_drill_lengths_mm:
-        add_reason("MISSING_DRILL_LENGTHS")
-    else:
-        # Legacy geometry summaries have no mode or step working length.
-        nominal_only = kit.nominal_only and (
-            matched_proto is None or all(s.working_length_mm is None for s in matched_proto.steps))
-        long_enough = [dl for dl in kit.available_drill_lengths_mm if dl > required_reach_with_tip
-                       or ((vendor_stop or nominal_only) and dl == required_reach_with_tip)]
-        if not long_enough:
-            add_reason("DRILL_LENGTH_INSUFFICIENT")
-        else:
-            upper_bound = required_reach_with_tip + stop_tolerance
-            within_tol = [dl for dl in long_enough if dl <= upper_bound]
-            if not within_tol:
-                add_reason("DRILL_LENGTH_OUT_OF_STOP_TOLERANCE")
-            else:
-                matched_drill_len = within_tol[0]
-                stop_collar_h = matched_drill_len - required_reach_with_tip
-
     max_step_working_len: Optional[Fraction] = None
-    if matched_proto is not None:
-        avail_set = set(kit.available_drill_lengths_mm)
-        for step in matched_proto.steps:
-            step_reach = required_drill_len + step.tip_length_mm
-            upper_bound = step_reach + stop_tolerance
-            if step.working_length_mm is not None:
-                if max_step_working_len is None or step.working_length_mm > max_step_working_len:
-                    max_step_working_len = step.working_length_mm
-                if avail_set and step.working_length_mm not in avail_set:
-                    add_reason("DRILL_LENGTH_OUT_OF_STOP_TOLERANCE")
-                if step.working_length_mm < step_reach or (step.working_length_mm == step_reach and not vendor_stop):
-                    add_reason("DRILL_LENGTH_INSUFFICIENT")
-                elif step.working_length_mm > upper_bound:
-                    add_reason("DRILL_LENGTH_OUT_OF_STOP_TOLERANCE")
-                if (
-                    step.working_length_mm >= step_reach
-                    and step.collar_height_mm is not None
-                    and step.collar_height_mm != (step.working_length_mm - step_reach)
-                ):
-                    add_reason("DRILL_PROTOCOL_INVALID")
-            elif step.collar_height_mm is not None:
-                if matched_drill_len is not None and step.collar_height_mm != matched_drill_len - step_reach:
-                    add_reason("DRILL_PROTOCOL_INVALID")
-                elif step.collar_height_mm > stop_tolerance:
-                    add_reason("DRILL_LENGTH_OUT_OF_STOP_TOLERANCE")
+    vendor_stop = kit.guidance_type in VENDOR_STOP_TYPES
+    avail_set = set(kit.available_drill_lengths_mm)
+    if not avail_set:
+        add_reason("MISSING_DRILL_LENGTHS")
+
+    geometry_only = kit.nominal_only and kit.drill_tip_length_mm == 0 and all(
+        s.working_length_mm is None and s.collar_height_mm is None for s in steps
+    )
+    if geometry_only or (kit.nominal_only and not steps):
+        # Legacy dimension-only summaries can check the available envelope.
+        # A nominal fit without a working length proves no zero-height stop.
+        candidate = next((w for w in kit.available_drill_lengths_mm
+                          if w > required_reach_with_tip or (geometry_only and w == required_reach_with_tip)), None)
+        if candidate is None:
+            if avail_set:
+                add_reason("DRILL_LENGTH_INSUFFICIENT")
+        elif candidate > required_reach_with_tip + stop_tolerance:
+            add_reason("DRILL_LENGTH_OUT_OF_STOP_TOLERANCE")
+        elif candidate > required_reach_with_tip:
+            matched_drill_len = candidate
+            stop_collar_h = candidate - required_reach_with_tip
+    elif not steps:
+        add_reason("DRILL_PROTOCOL_INVALID")
+    else:
+        for step in steps:
+            working = step.working_length_mm
+            if working is None:
+                add_reason("DRILL_PROTOCOL_INVALID")
+                continue
+            if max_step_working_len is None or working > max_step_working_len:
+                max_step_working_len = working
+            gap = working - (required_drill_len + step.tip_length_mm)
+            if avail_set and working not in avail_set:
+                add_reason("DRILL_LENGTH_OUT_OF_STOP_TOLERANCE")
+            if gap < 0 or (gap == 0 and not vendor_stop):
+                add_reason("DRILL_LENGTH_INSUFFICIENT")
+            elif gap > stop_tolerance:
+                add_reason("DRILL_LENGTH_OUT_OF_STOP_TOLERANCE")
+            elif step is steps[-1] and working in avail_set:
+                matched_drill_len = working
+                stop_collar_h = gap
+            if step.collar_height_mm is not None and step.collar_height_mm != gap:
+                add_reason("DRILL_PROTOCOL_INVALID")
 
     # 5. Posterior Mouth-Opening Feasibility (exact Fraction, including drill tip length)
     hp_head_h = kit.handpiece_head_height_mm
@@ -1616,7 +1617,8 @@ def _evaluate_combo(
     if hp_head_h is None:
         add_reason("HANDPIECE_HEAD_HEIGHT_MISSING")
     else:
-        total_vertical_clearance = required_reach_with_tip + hp_head_h
+        longest_tip = max((s.tip_length_mm for s in steps), default=kit.drill_tip_length_mm)
+        total_vertical_clearance = required_drill_len + longest_tip + hp_head_h
         effective_selected_len: Optional[Fraction] = matched_drill_len
         if max_step_working_len is not None:
             if effective_selected_len is None or max_step_working_len > effective_selected_len:
