@@ -451,6 +451,16 @@ def test_plan_cli_json_is_deterministic_and_host_path_free(capsys: pytest.Captur
     assert plan["pe_machine"] == "0x8664"
     assert plan["supported_toolchains"] == ["msvc", "clang-cl", "mingw"]
     assert len(plan["kernels"]) == 3
+    expected_bvh_6 = [
+        "ivn_bvh_batch_unsigned_distance",
+        "ivn_bvh_winding_numbers",
+        "ivn_bvh_batch_ray_first_hit",
+        "ivn_bvh_ray_create",
+        "ivn_bvh_ray_destroy",
+        "ivn_bvh_ray_query",
+    ]
+    bvh_plan = next(k for k in plan["kernels"] if k["name"] == "ivn_bvh")
+    assert bvh_plan["exported_symbols"] == expected_bvh_6
     assert str(ROOT) not in out1
     home_str = str(Path.home())
     if len(home_str) >= 4:
@@ -485,7 +495,7 @@ def test_verify_windows_native_dir_accepts_valid_pe64_and_rejects_tampering(
     with pytest.raises(builder.NativeDllBuildError, match="Unexpected PE machine"):
         builder.verify_windows_native_dir(bad_arch, require_manifest=False)
 
-    # Missing exported ABI symbol fails closed.
+    # Missing exported ABI symbol fails closed (including old 3-symbol ivn_bvh DLL).
     missing_sym = tmp_path / "missing_sym"
     _write_valid_prebuilt_dir(missing_sym)
     (missing_sym / "native" / "ivn_selfint" / "ivn_selfint.dll").write_bytes(
@@ -494,6 +504,21 @@ def test_verify_windows_native_dir_accepts_valid_pe64_and_rejects_tampering(
     (missing_sym / builder.MANIFEST_RELPATH).unlink()
     with pytest.raises(builder.NativeDllBuildError, match="missing required C ABI symbols"):
         builder.verify_windows_native_dir(missing_sym, require_manifest=False)
+
+    stale_bvh3 = tmp_path / "stale_bvh3"
+    _write_valid_prebuilt_dir(stale_bvh3)
+    (stale_bvh3 / "native" / "ivn_bvh" / "ivn_bvh.dll").write_bytes(
+        _make_synthetic_pe_dll(
+            (
+                "ivn_bvh_batch_unsigned_distance",
+                "ivn_bvh_winding_numbers",
+                "ivn_bvh_batch_ray_first_hit",
+            )
+        )
+    )
+    (stale_bvh3 / builder.MANIFEST_RELPATH).unlink()
+    with pytest.raises(builder.NativeDllBuildError, match="ivn_bvh_ray_create"):
+        builder.verify_windows_native_dir(stale_bvh3, require_manifest=False)
 
     # Corrupted PE header fails closed.
     corrupt = tmp_path / "corrupt"
@@ -794,6 +819,16 @@ def test_host_compile_all_three_cpp17_sources_zero_warnings_and_ctypes_load(tmp_
     assert bvh_lib.is_file() and selfint_lib.is_file() and vox_lib.is_file()
 
     assert _bvh_native.bvh_available(lib_path=bvh_lib) is True
+    loaded_bvh = ctypes.CDLL(str(bvh_lib))
+    for sym in (
+        "ivn_bvh_batch_unsigned_distance",
+        "ivn_bvh_winding_numbers",
+        "ivn_bvh_batch_ray_first_hit",
+        "ivn_bvh_ray_create",
+        "ivn_bvh_ray_destroy",
+        "ivn_bvh_ray_query",
+    ):
+        assert getattr(loaded_bvh, sym, None) is not None, f"Missing host symbol {sym!r}"
     assert _selfint_native.selfint_available(lib_path=selfint_lib) is True
     assert _selfint_native.selfint_subset_available(lib_path=selfint_lib) is True
     assert _guide_vox_native.guide_vox_available(lib_path=vox_lib) is True
