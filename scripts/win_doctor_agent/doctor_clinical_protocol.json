@@ -4,11 +4,17 @@
     "dibix": ["SlicerApp-real.exe"],
     "bsr": ["BlueSkyPlan.exe", "BlueSkyPlan4.exe"]
   },
-  "forbidden_approval": ["duyet", "phe duyet", "approve", "approved", "sign", "sign off", "ky", "ky duyet", "xac nhan"],
+  "forbidden_approval": [
+    "duyet", "phe duyet", "approve", "approved", "approval", "approves", "approving",
+    "sign", "signed", "signature", "sign off", "signoff", "ky", "ky duyet", "chu ky", "da ky",
+    "ki", "ki duyet", "chu ki", "da ki", "xac nhan", "chot ke hoach", "confirm", "finalize", "finalise",
+    "purchase", "buy credit", "buy credits", "export credit", "export credits", "charge", "billing", "checkout"
+  ],
   "instructions_vi": [
     "Chỉ dùng phantom được phép. So sánh cùng dữ liệu, cùng mục tiêu và cùng điểm bắt đầu, kết thúc trên DIBIX và BSR.",
     "Gọi start và stop theo từng ứng dụng và bước. Ghi friction cho mỗi trở ngại và inventory cho từng chức năng đối chiếu.",
     "Nhường người vận hành khi cần chọn tệp, đăng nhập, đo chính xác hoặc duyệt. Agent không ký hay duyệt bất kỳ bước nào.",
+    "Không xác nhận, mua hay trừ tín dụng. Trên Mac RDP chỉ nhập số, dùng Tab để rời ô, cấm Enter và Space.",
     "Tọa độ som tính từ góc trên trái ảnh. Tọa độ phys và bbox tính theo pixel vật lý của toàn desktop. Lưới A–H từ trái qua phải, 1–8 từ trên xuống."
   ],
   "steps": [
