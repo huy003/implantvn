@@ -83,6 +83,8 @@ _RAY_REACH = (1.25, 4.0)           # (theo cap) tầm tia lượt 1, 2; lượt 
 _OPPOSING_COS = 0.96               # mặt thoát song song ngược (<= ~16°) với một mặt tại gốc = thành đối diện: số đo CHẮC, không đo lại
 _SHEET_COS = 0.866                  # mặt cùng "tấm" với mặt thoát (vành 1, lệch <= 30°) khi tìm điểm thật gần nhất
 _RETRY_MIN_COS = 0.1               # tia đo lại phải đi VÀO vật rắn so với MỌI mặt kề gốc (-d.n >= mức này): tia tiếp tuyến mặt kề không phải bề dày
+_RIM_PATCH_FACES = 48              # giới hạn chi phí tìm hướng, không giới hạn các mặt kiểm khoảng cách
+_RIM_DIRECTIONS = 32
 
 
 class GuideBodyError(GuideError):
@@ -940,8 +942,9 @@ def min_wall_thickness(
     - W-3/W-4: xét CẢ HAI chiều mặt. Mặt đầu tiên là mặt VÀO hoặc không gặp mặt nào (đến tận đường chéo lưới) => tia không
       đi trong vật rắn => phép đo KHÔNG hợp lệ (không bao giờ trả ``cap_mm``). ``cap_mm`` chỉ khi đã xác nhận mặt đầu tiên là
       mặt thoát và ``t_perp >= cap_mm``.
-    - Đo lại (đỉnh/mẫu không hợp lệ, hoặc < ``fail_below_mm`` mà KHÔNG chắc) theo pháp tuyến mặt kề / đỉnh mặt chủ + nón; lấy
-      GIÁ TRỊ LỚN NHẤT (mép nêm không báo giả). Tia cứu phép đo không hợp lệ phải đi thật sự vào vật rắn.
+    - Đo lại (đỉnh/mẫu không hợp lệ, hoặc < ``fail_below_mm`` mà KHÔNG chắc) theo pháp tuyến mặt kề / đỉnh mặt chủ + nón.
+      Giữ số đo CHẮC nhỏ nhất nếu có, nếu không lấy dây cung lớn nhất. Ở mép gần vuông còn nghi ngờ, chỉ thử phân
+      giác hướng vào có bóng nội tiếp kiểm trên lưới thật. Không bao giờ thay số đo CHẮC bằng đường chéo.
     - Vẫn không hợp lệ sau đo lại: giá trị = cận bảo thủ (khoảng cách tới mặt quay ngược gần nhất, ngoài vành-2; không có
       thì 0) và đếm ``n_invalid`` -> người gọi phải fail closed.
     ``stats`` (tùy chọn, ghi vào): ``n_invalid``, ``n_sub_eps`` (hit < 0.05*spacing, vẫn lấy giá trị thật), ``n_unbounded``
@@ -1145,6 +1148,100 @@ def min_wall_thickness(
         ok[qi[bad]] = False
         return ok
 
+    def combine(best: np.ndarray, certain: np.ndarray, ids: np.ndarray, r: np.ndarray, opp: np.ndarray) -> None:
+        # W-1 applies to retries too. A longer chord (or a second, more distant
+        # opposing sheet) must never overwrite the nearest confirmed sheet.
+        np.fmax.at(best, ids, r)
+        fixed = ids[opp]
+        best[fixed] = np.inf
+        np.minimum.at(best, fixed, r[opp])
+        certain[fixed] = True
+
+    def rim_retry(best: np.ndarray, ids: np.ndarray, points: np.ndarray, owners: Optional[np.ndarray] = None) -> None:
+        """Only unresolved, non-firm origins. No material certificate -> leave the original result untouched."""
+        if not ids.size or not 0.0 < limit <= cap_mm:
+            return
+        from scipy.spatial import cKDTree
+
+        # One-ring faces can all be on the same side of a one-voxel bevel.
+        # Use nearby faces only to propose directions, never as a distance
+        # bound. Limit the search to two grid steps and at most one radius.
+        radius = limit / 2.0
+        patch = cKDTree((a + b + c) / 3.0)
+        near = min(2.0 * spacing_mm, radius)
+        side_cos = math.sqrt(1.0 - _OPPOSING_COS ** 2)  # same angular band about 90° as W-1 about 180°
+        # In a right wedge the centre of a ball tangent to both planes is
+        # sqrt(2)*R from the edge. Probe at 3R/2, strictly inside the wedge
+        # (3/(2*sqrt(2)) > 1), still local even for a long thin protrusion.
+        reach = 1.5 * radius
+        rows, directions = [], []
+        for i in ids:
+            p = points[i]
+            local = np.asarray(patch.query_ball_point(p, near), dtype=np.int64)
+            local = local[area2[local] > 0.0]
+            if local.size < 2:
+                continue
+            # Bound work on highly subdivided meshes. Larger faces are less
+            # sensitive to interpolation slivers. Pruning can only deny a retry.
+            local = local[np.argsort(-area2[local], kind="stable")[:_RIM_PATCH_FACES]]
+            normals = fn_u[local]
+            alignment = np.abs(normals @ normals.T)
+            j, k = np.nonzero(np.triu(alignment <= side_cos, k=1))
+            if not j.size:
+                continue
+            # d = -(n_j+n_k)/|n_j+n_k| has d.n_j = d.n_k =
+            # -sqrt((1+n_j.n_k)/2). Verify inwardness at the actual origin
+            # as well, including BOTH incident faces of an edge sample.
+            d = -(normals[j] + normals[k])
+            d /= np.linalg.norm(d, axis=1)[:, None]
+            if owners is None:
+                incident = vf_face[vf_start[i]:vf_start[i + 1]]
+            else:
+                face = owners[i]
+                incident = np.array([face])
+                tri = v[f[face]] - p
+                cross = np.cross(tri, np.roll(tri, -1, axis=0))
+                edge = np.flatnonzero(np.linalg.norm(cross, axis=1) <= _RAY_T_MIN * area2[face])
+                if edge.size:
+                    u, w = f[face, edge[0]], f[face, (edge[0] + 1) % 3]
+                    fan = vf_face[vf_start[u]:vf_start[u + 1]]
+                    incident = fan[np.any(f[fan] == w, axis=1)]
+            incident = incident[area2[incident] > 0.0]
+            ok = np.flatnonzero(np.all(d @ fn_u[incident].T <= -_RETRY_MIN_COS, axis=1))
+            if ok.size:
+                # Prefer large faces close to perpendicular over the bevel itself.
+                weight = area2[local[j[ok]]] * area2[local[k[ok]]]
+                weight *= side_cos - alignment[j[ok], k[ok]]
+                sel = ok[np.argsort(-weight, kind="stable")[:_RIM_DIRECTIONS]]
+                directions.append(d[sel])
+                rows.extend([i] * len(sel))
+        if not rows:
+            return
+        q = np.asarray(rows, dtype=np.int64)
+        d = np.concatenate(directions)
+        # The first exit must be beyond the centre: the open segment is in
+        # solid material by inwardness and W-3/W-4. A ball there of radius
+        # dist(centre, ALL triangles) cannot cross any boundary, including
+        # cavities. Also require a half-size ball halfway in, so a thin neck
+        # cannot be rescued just by reaching a thick block. A parallel slab
+        # of width w has clearance <= w/2 everywhere, regardless of ray angle.
+        step = reach * d
+        centres = np.concatenate((points[q] + step, points[q] + 0.5 * step))
+        full, half = np.split(unsigned_distance_to_mesh(v, f, centres), 2)
+        diameter = np.minimum(2.0 * full, 4.0 * half)
+        eligible = np.flatnonzero(diameter >= limit)
+        if not eligible.size:
+            return
+        # Cast only the best supported bisector per origin. A failed ray
+        # cannot establish that the candidate balls are inside the solid.
+        order = eligible[np.lexsort((-diameter[eligible], q[eligible]))]
+        chosen = order[np.r_[True, np.diff(q[order]) != 0]]
+        ii = q[chosen]
+        r, opp = rays(points[ii], d[chosen], own_v=ii if owners is None else None,
+                      own_f=None if owners is None else owners[ii])
+        valid = (r >= limit) | opp
+        best[ii[valid]] = np.minimum(r[valid], diameter[chosen[valid]])
+
     def bound(points: np.ndarray, normals: np.ndarray, ring_seed: np.ndarray) -> np.ndarray:
         """Cận bảo thủ cho phép đo không hợp lệ: khoảng cách tới mặt quay ngược gần nhất ngoài vành-2; không có -> 0."""
         out = np.zeros(points.shape[0])
@@ -1195,8 +1292,9 @@ def min_wall_thickness(
             v_parts.append(v_ok)
         if v_parts:
             v_cat = np.concatenate(v_parts)
-            r, _ = rays(np.concatenate(p_parts), np.concatenate(d_parts), own_v=v_cat)
-            np.fmax.at(best, v_cat, r)          # fmax bỏ NaN
+            r, opp = rays(np.concatenate(p_parts), np.concatenate(d_parts), own_v=v_cat)
+            combine(best, firm, v_cat, r, opp)
+        rim_retry(best, sus[(best[sus] < limit) & ~firm[sus]], v)
         bad = np.flatnonzero(best == -np.inf)
         if bad.size:
             cnt["n_invalid"] += int(bad.size)
@@ -1241,10 +1339,12 @@ def min_wall_thickness(
                     d_parts_s.append(d[oi])
                     f_parts_s.append(sf_sus[oi])
                     i_parts_s.append(oi)
+                certain = np.zeros(sus_s.size, dtype=bool)
                 if i_parts_s:
                     i_cat = np.concatenate(i_parts_s)
-                    r, _ = rays(np.concatenate(p_parts_s), np.concatenate(d_parts_s), own_f=np.concatenate(f_parts_s))
-                    np.fmax.at(best, i_cat, r)
+                    r, opp = rays(np.concatenate(p_parts_s), np.concatenate(d_parts_s), own_f=np.concatenate(f_parts_s))
+                    combine(best, certain, i_cat, r, opp)
+                rim_retry(best, np.flatnonzero((best < limit) & ~certain), sp_sus, sf_sus)
                 bad = np.flatnonzero(best == -np.inf)
                 if bad.size:
                     cnt["n_invalid"] += int(bad.size)
