@@ -1,4 +1,4 @@
-"""S3-AI-7: AI Edentulous Site Detector, Virtual Tooth Extraction & Misch D1-D4 Bone Profiler.
+"""S3-AI-7: AI Edentulous Site Detector, Virtual Tooth Extraction & Crestal Morphology Profiler.
 
 Pure Python / NumPy / SciPy geometric analysis module in ``CBCT_LPS`` millimeters
 (Python 3.9 compatible). All outputs are immutable frozen dataclasses stamped
@@ -10,9 +10,9 @@ Clinical safety invariants:
 - Fails closed (``ValueError``) on invalid ISO 3950 FDI numbers, upper/lower arch
   mismatches, non-finite coordinates, degenerate/collinear frames, invalid affines,
   missing labels, or sites without alveolar bone.
-- When ``hu_calibrated=False``, NEVER assigns a Misch D1-D4 class from raw CBCT
-  grayscale values; sets ``misch_class="UNVERIFIED_NON_CALIBRATED_CBCT"`` with an
-  explicit Vietnamese clinical warning.
+- F06: Never assign a density class, even if a caller asserts calibration.
+  CBCT morphology requires a bone mask. See Nackaerts et al. (2011),
+  DOI 10.1111/j.1600-0501.2010.02076.x (LIT_THRESHOLDS #11).
 - Volume indexing follows ImplantVN convention ``volume[k, j, i]`` with 4x4
   ``affine_lps`` mapping voxel index ``[i, j, k, 1]`` -> ``CBCT_LPS`` mm.
 """
@@ -31,6 +31,7 @@ from scipy.interpolate import CubicSpline
 from scipy.optimize import minimize_scalar
 from scipy.spatial import cKDTree
 
+from ivn.clinical_measurements import DEFAULT_MIN_BONE_PLATE_MM, DEFAULT_SAFETY_MARGIN_MM
 from ivn.fdi_assign import _OBSERVED_WIDTHS as _BSR_OBSERVED_SLOT_WIDTHS
 from ivn.frames import FrameError, assert_rigid
 
@@ -75,17 +76,10 @@ SUBCRESTAL_DEPTHS_MM: Tuple[float, ...] = (1.0, 3.0, 5.0, 8.0)
 NON_CALIBRATED_MISCH_CLASS = "UNVERIFIED_NON_CALIBRATED_CBCT"
 INSUFFICIENT_SAMPLES_MISCH_CLASS = "UNVERIFIED_INSUFFICIENT_SAMPLES"
 
-# Clinical & geometric defaults (explicitly surfaced in returned records).
-# Note: _DEFAULT_HAZARD_SAFETY_MARGIN_MM = 2.0 aligns with BSR CImplantValidator nerve clearance (R-14 §3.4).
-# BSR raw-grey heuristics (500/1200 in R-15 §5.1, 600/1000 in R-32, COIDensity -1000 OOB in R-08 §2)
-# are strictly EXCLUDED under F06; _DEFAULT_BONE/CORTICAL_THRESHOLD_HU apply to calibrated CT unless
-# overridden, and sinus_bsr_observed.json is honestly labeled preset_source="ivn_synthetic_check"
-# because R-08 §1 proved BSR has zero sinus/bone-graft algorithms.
-_DEFAULT_HAZARD_SAFETY_MARGIN_MM = 2.0
+# Literature preset shared with the caliper. Neither margin controls intensity sampling.
+_DEFAULT_HAZARD_SAFETY_MARGIN_MM = DEFAULT_SAFETY_MARGIN_MM
+_DEFAULT_MIN_BUCCAL_PLATE_MM = DEFAULT_MIN_BONE_PLATE_MM
 _DEFAULT_MIN_APICAL_ENGAGEMENT_MM = 3.0
-_DEFAULT_MIN_BUCCAL_PLATE_MM = 1.5
-_DEFAULT_BONE_THRESHOLD_HU = 150.0
-_DEFAULT_CORTICAL_THRESHOLD_HU = 800.0
 _MAX_PROBE_STEPS = 4000
 _FOV_EPS = 1e-9
 _DEGENERATE_TOL = 1e-6
@@ -649,7 +643,7 @@ class ImmediateSocketEngagement:
 
 @dataclass(frozen=True)
 class BoneSiteProfile:
-    """Crestal morphology, cortical thickness, trabecular HU stats & Misch class."""
+    """Crestal morphology, cortical thickness, optional calibrated CT statistics and F06 status."""
 
     site_center_lps_mm: Tuple[float, float, float]
     crest_lps_mm: Tuple[float, float, float]
@@ -671,7 +665,7 @@ class BoneSiteProfile:
     trabecular_hu_p10: Optional[float]
     trabecular_hu_p90: Optional[float]
     trabecular_sample_count: int
-    cortical_threshold_hu: float
+    cortical_threshold_hu: Optional[float]
     hu_calibrated: bool
     misch_class: str
     fov_truncated: bool
@@ -715,7 +709,7 @@ class BoneSiteProfile:
                 None if self.trabecular_hu_p90 is None else float(self.trabecular_hu_p90)
             ),
             "trabecular_sample_count": int(self.trabecular_sample_count),
-            "cortical_threshold_hu": float(self.cortical_threshold_hu),
+            "cortical_threshold_hu": self.cortical_threshold_hu,
             "hu_calibrated": bool(self.hu_calibrated),
             "misch_class": self.misch_class,
             "fov_truncated": bool(self.fov_truncated),
@@ -1804,22 +1798,8 @@ def estimate_immediate_socket_engagement(
 
 
 # =============================================================================
-# Capability 3: Misch D1-D4 HU Bone Quality & Crestal Morphology Profiler
+# Capability 3: Crestal Morphology Profiler
 # =============================================================================
-
-
-def _classify_misch(mean_hu: Optional[float], hu_calibrated: bool) -> str:
-    if not hu_calibrated:
-        return NON_CALIBRATED_MISCH_CLASS
-    if mean_hu is None or not math.isfinite(mean_hu):
-        return INSUFFICIENT_SAMPLES_MISCH_CLASS
-    if mean_hu > 1250.0:
-        return "D1"
-    if mean_hu >= 850.0:
-        return "D2"
-    if mean_hu >= 350.0:
-        return "D3"
-    return "D4"
 
 
 def _measure_cortical_from_boundary(
@@ -1910,18 +1890,18 @@ def analyze_site_bone_profile(
     hazard_points_lps: Optional[np.ndarray] = None,
     hu_calibrated: bool = False,
     *,
-    bone_threshold_hu: float = _DEFAULT_BONE_THRESHOLD_HU,
-    cortical_threshold_hu: float = _DEFAULT_CORTICAL_THRESHOLD_HU,
+    bone_threshold_hu: Optional[float] = None,
+    cortical_threshold_hu: Optional[float] = None,
     hazard_safety_margin_mm: float = _DEFAULT_HAZARD_SAFETY_MARGIN_MM,
     sample_step_mm: float = 0.25,
     half_width_probe_mm: float = 15.0,
     max_depth_probe_mm: float = 30.0,
     coronal_search_mm: float = 10.0,
 ) -> BoneSiteProfile:
-    """Profile alveolar ridge morphology, cortical plate thickness, and Misch D1-D4 bone density.
+    """Measure morphology without deriving any density class from intensity.
 
-    If ``hu_calibrated=False``, sets ``misch_class="UNVERIFIED_NON_CALIBRATED_CBCT"`` and emits
-    an explicit Vietnamese clinical warning instead of assigning a calibrated Misch class.
+    CBCT requires a mask. Only calibrated CT callers may explicitly supply
+    segmentation and cortex thresholds for descriptive measurements.
     """
     vol = _validate_volume_3d(hu_volume, "hu_volume")
     aff, spacing = _validate_voxel_affine(affine_lps, "affine_lps")
@@ -1942,8 +1922,12 @@ def analyze_site_bone_profile(
         if haz_pts.shape[0] > 0:
             haz_tree = cKDTree(haz_pts)
 
-    bone_thr = _strict_float(bone_threshold_hu, "bone_threshold_hu")
-    cort_thr = _strict_float(cortical_threshold_hu, "cortical_threshold_hu")
+    if mask is None and (not calibrated or bone_threshold_hu is None):
+        raise ValueError("Provide bone_mask for CBCT or an explicit threshold for calibrated CT")
+    bone_thr = None if bone_threshold_hu is None else _strict_float(bone_threshold_hu, "bone_threshold_hu")
+    cort_thr = None
+    if calibrated and cortical_threshold_hu is not None:
+        cort_thr = _strict_float(cortical_threshold_hu, "cortical_threshold_hu")
     haz_margin = _strict_float(hazard_safety_margin_mm, "hazard_safety_margin_mm", allow_negative=False, allow_zero=False)
     step_req = _strict_float(sample_step_mm, "sample_step_mm", allow_negative=False, allow_zero=False)
     half_w = _strict_float(half_width_probe_mm, "half_width_probe_mm", allow_negative=False, allow_zero=False)
@@ -1964,11 +1948,8 @@ def analyze_site_bone_profile(
             "định lượng từ giá trị xám thô và đã ẩn các chỉ số HU/bề dày vỏ theo ngưỡng HU; "
             "cần bác sĩ đánh giá trực tiếp trên phim."
         )
-        if mask is None:
-            warnings_vi.append(
-                "Không có mặt nạ xương (bone_mask) khi CBCT chưa hiệu chuẩn: chiều cao và bề rộng "
-                "sống hàm chỉ ước lượng theo ngưỡng xám thô; cần bác sĩ xác nhận trực tiếp."
-            )
+    else:
+        warnings_vi.append("Không suy ra loại mật độ xương từ cường độ ảnh. Cần bác sĩ đánh giá.")
 
     # 1. Vertical ridge axis: locate crest and available bone height.
     v_span = cor_search + max_depth
@@ -2117,7 +2098,7 @@ def analyze_site_bone_profile(
         u_mid = 0.5 * (u_lin + u_buc)
         valid_lo = max(0, l_idx - 1)
         valid_hi = min(len(u_vals), r_idx + 2)
-        if calibrated:
+        if cort_thr is not None:
             b_cort: Optional[float] = float(
                 _measure_cortical_from_boundary(
                     u_vals, hu_bl, valid_lo, valid_hi, u_buc, u_mid, cort_thr, from_buccal=True
@@ -2201,7 +2182,7 @@ def analyze_site_bone_profile(
                 sample_lo = inner_lo + pad
                 sample_hi = inner_hi - pad
             else:
-                # Uniform dense cortical bone (D1/D2) or sub-threshold outer shell (D4):
+                # No separable cortical shell.
                 # sample strictly central 35% core to avoid peripheral cortical bleed.
                 sample_lo = u_lin + 0.325 * width
                 sample_hi = u_buc - 0.325 * width
@@ -2231,12 +2212,13 @@ def analyze_site_bone_profile(
             hu_p10 = float(np.percentile(all_hu, 10.0))
             hu_p90 = float(np.percentile(all_hu, 90.0))
             n_samples = int(all_hu.size)
-            if (hu_p90 - hu_p10) > 400.0:
-                warnings_vi.append("Vùng xương xốp không đồng nhất (P90 - P10 > 400 HU); cần bác sĩ đánh giá thêm.")
         else:
             warnings_vi.append("Không lấy đủ mẫu vùng xương xốp bên trong sống hàm.")
 
-    misch_class = _classify_misch(hu_mean, calibrated)
+    # Legacy serialization field. No calibration flag authorizes a density class.
+    misch_class = NON_CALIBRATED_MISCH_CLASS
+    if calibrated:
+        misch_class = "UNVERIFIED" if n_samples else INSUFFICIENT_SAMPLES_MISCH_CLASS
 
     if hazard_limited:
         warnings_vi.append(
@@ -2266,7 +2248,7 @@ def analyze_site_bone_profile(
         trabecular_hu_p10=hu_p10,
         trabecular_hu_p90=hu_p90,
         trabecular_sample_count=n_samples,
-        cortical_threshold_hu=float(cort_thr),
+        cortical_threshold_hu=cort_thr,
         hu_calibrated=calibrated,
         misch_class=misch_class,
         fov_truncated=bool(fov_truncated),

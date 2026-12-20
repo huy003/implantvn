@@ -455,7 +455,7 @@ def test_single_site_full_7_stage_immediate_extraction_calibrated_ct() -> None:
     assert res.immediate_engagements[0].immediate_implant_risk is False
     assert res.selected_site is not None and res.selected_site.missing_fdi == (46,)
     assert res.bone_profile is not None
-    assert res.bone_profile.misch_class == "D3"
+    assert res.bone_profile.misch_class == "UNVERIFIED"
     assert res.bone_profile.trabecular_hu_mean is not None
     assert 500.0 <= res.bone_profile.trabecular_hu_mean <= 750.0
     assert res.waxup is not None and res.waxup.signed_volume_mm3 > 0.0
@@ -798,7 +798,7 @@ def test_end_to_end_se3_invariance_single_site_pipeline() -> None:
     # Scalar invariants (MUST be identical across arbitrary 3D rotation + ~1m translation!)
     assert xform.status == base.status == "ESTIMATED"
     assert abs(xform.selected_site.mesial_distal_span_mm - base.selected_site.mesial_distal_span_mm) < 1e-6
-    assert xform.bone_profile.misch_class == base.bone_profile.misch_class == "D2"
+    assert xform.bone_profile.misch_class == base.bone_profile.misch_class == "UNVERIFIED"
     assert abs(xform.bone_profile.trabecular_hu_mean - base.bone_profile.trabecular_hu_mean) < 1e-6
     assert abs(xform.bone_profile.available_bone_height_mm - base.bone_profile.available_bone_height_mm) < 1e-4
     assert xform.bone_profile.ridge_widths_mm.keys() == base.bone_profile.ridge_widths_mm.keys()

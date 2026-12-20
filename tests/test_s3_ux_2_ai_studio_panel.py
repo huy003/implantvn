@@ -723,7 +723,7 @@ def test_bone_site_detection_virtual_extraction_and_strict_f06_guard() -> None:
     assert "UNCALIBRATED_CBCT" in summary_json
     assert "Misch" not in summary_json
 
-    # Bone profile with hu_calibrated=True -> displays Misch class as ESTIMATED
+    # A calibration claim must never enable a density class.
     prof_cal = panel.run_bone_profile(
         vol,
         affine,
@@ -735,9 +735,9 @@ def test_bone_site_detection_virtual_extraction_and_strict_f06_guard() -> None:
         hazard_points_lps=hazards,
         hu_calibrated=True,
     )
-    assert prof_cal is not None and prof_cal.misch_class in ("D1", "D2", "D3", "D4")
-    assert f"Misch {prof_cal.misch_class}" in panel.misch_label.text
-    assert "ESTIMATED" in panel.misch_label.text
+    assert prof_cal is not None and prof_cal.misch_class == "UNVERIFIED"
+    assert "Misch" not in panel.misch_label.text
+    assert re.search(r"\bD[1-4]\b", panel.misch_label.text) is None
 
 
 # ---------------------------------------------------------------------------
@@ -1102,7 +1102,7 @@ def test_adversarial_f06_uncal_bypasses_and_stale_display_clearing() -> None:
     assert "Misch" not in _collect_all_label_texts(panel)
 
     vol, mask, affine = _make_bone_volume(hu_value=950.0, cortical_hu=1300.0)
-    # First run calibrated CT -> displays Misch D2/D3
+    # First run calibrated CT with a morphology result.
     prof_cal = panel.run_bone_profile(
         vol,
         affine,
@@ -1113,7 +1113,8 @@ def test_adversarial_f06_uncal_bypasses_and_stale_display_clearing() -> None:
         bone_mask=mask,
         hu_calibrated=True,
     )
-    assert prof_cal is not None and "Misch " in panel.misch_label.text
+    assert prof_cal is not None and panel.last_bone_profile is prof_cal
+    assert "Misch " not in panel.misch_label.text
 
     # Next run fails with invalid center -> stale Misch label & measurements MUST clear!
     assert (
