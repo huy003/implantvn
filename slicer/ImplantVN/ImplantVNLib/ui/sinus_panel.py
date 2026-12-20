@@ -1146,7 +1146,7 @@ class SinusPanel:
         window_form = qt.QFormLayout(self._window_box)
         _qt_wrap_form_rows(qt, window_form)
         window_note = qt.QLabel(
-            "Chỉ ước lượng hình học (ESTIMATED · draft_ai). Bề dày thành xương ngoài do bác sĩ đo trực tiếp. "
+            "Chỉ ước lượng hình học (ESTIMATED · bản nháp chưa duyệt). Bề dày thành xương ngoài do bác sĩ đo trực tiếp. "
             "Chưa đánh giá mạch máu PSAA và vách ngăn hoặc chân răng. "
             "Hướng trên lấy theo trục implant nên implant đặt nghiêng sẽ làm nghiêng khung tham chiếu cửa sổ."
         )
@@ -1254,6 +1254,8 @@ class SinusPanel:
         self.lateral_window_qc_error = None
         status_label = getattr(self, "_window_status", None)
         _qt_set_wrapped_status_text(status_label, text)
+        if status_label is not None and callable(getattr(status_label, "setToolTip", None)):
+            status_label.setToolTip("")
         if status_label is not None and callable(getattr(status_label, "setStyleSheet", None)):
             status_label.setStyleSheet(_sinus_qc_pill_style(text) if text.strip() else "")
 
@@ -1909,7 +1911,10 @@ class SinusPanel:
         self.lateral_window_qc_error = error_code
         text = lateral_sinus_window_step.format_lateral_sinus_window_qc_status(None, error_code=error_code)
         status_label = getattr(self, "_window_status", None)
-        _qt_set_wrapped_status_text(status_label, text)
+        display_text = str(text or "").replace("draft_ai", "bản nháp chưa duyệt")
+        _qt_set_wrapped_status_text(status_label, display_text)
+        if status_label is not None and callable(getattr(status_label, "setToolTip", None)):
+            status_label.setToolTip(text)
         if status_label is not None and callable(getattr(status_label, "setStyleSheet", None)):
             status_label.setStyleSheet(_sinus_qc_pill_style(text))
         self._reveal_window_status()
@@ -2019,7 +2024,10 @@ class SinusPanel:
         self.last_lateral_window_diagnostics = bundle["diagnostics"]
         self.lateral_window_qc_error = None
         status_label = getattr(self, "_window_status", None)
-        _qt_set_wrapped_status_text(status_label, status_text)
+        display_text = str(status_text or "").replace("draft_ai", "bản nháp chưa duyệt")
+        _qt_set_wrapped_status_text(status_label, display_text)
+        if status_label is not None and callable(getattr(status_label, "setToolTip", None)):
+            status_label.setToolTip(status_text)
         if status_label is not None and callable(getattr(status_label, "setStyleSheet", None)):
             st_code = str(bundle["diagnostics"].get("status", "UNKNOWN"))
             status_label.setStyleSheet(_sinus_qc_pill_style(st_code))

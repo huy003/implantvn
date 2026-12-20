@@ -405,6 +405,7 @@ class GuideExportPanel:
         self.on_change = None
         self.on_busy_changed: Optional[Callable[[bool, Optional[str]], None]] = None
         self._preview_stage_lock = Lock()
+        self._preview_stage_gen: int = 0
         self._preview_stage_text: str = ""
         self._preview_stage_shown: str = ""
         self._revision = 0
@@ -995,12 +996,26 @@ class GuideExportPanel:
         text = fields["offset"][0].text.strip()
         return None if not text else self._value("offset")
 
-    def _set_preview_stage(self, stage_text: str) -> None:
+    def _bump_preview_stage_gen(self) -> int:
         lock = getattr(self, "_preview_stage_lock", None)
         if lock is None:
             lock = Lock()
             self._preview_stage_lock = lock
         with lock:
+            new_gen = int(getattr(self, "_preview_stage_gen", 0)) + 1
+            self._preview_stage_gen = new_gen
+            self._preview_stage_text = ""
+            return new_gen
+
+    def _set_preview_stage(self, stage_text: str, *, gen: Optional[int] = None) -> None:
+        lock = getattr(self, "_preview_stage_lock", None)
+        if lock is None:
+            lock = Lock()
+            self._preview_stage_lock = lock
+        with lock:
+            cur_gen = int(getattr(self, "_preview_stage_gen", 0))
+            if gen is not None and int(gen) != cur_gen:
+                return
             self._preview_stage_text = str(stage_text or "")
 
     def _get_preview_stage(self) -> str:
@@ -1242,7 +1257,7 @@ class GuideExportPanel:
             message = (f"ESTIMATED · Vùng lẹm cần block-out {check.fraction:.3%} "
                        f"({check.undercut_area_mm2:.2f}/{check.region_area_mm2:.2f} mm²), "
                        f"giới hạn {check.max_fraction:.3%}.{extra}\n"
-                       "Hướng lắp trục máng: đã chọn (di chuột xem vector LPS) · Cần bác sĩ xác nhận.")
+                       "Hướng lắp trục máng: đã chọn (di chuột xem tọa độ trục hướng lắp) · Cần bác sĩ xác nhận.")
             if hasattr(self.insertion_status, "setToolTip") and callable(self.insertion_status.setToolTip):
                 self.insertion_status.setToolTip(f"Vector hướng lắp LPS (đơn vị): ({vector})")
             if hasattr(self, "sleeve_check_status") and self.last_sleeve_check is not None:
@@ -2197,20 +2212,21 @@ class GuideExportPanel:
         irrigation_preset_path: Any = None,
         sterilization_preset_path: Any = None,
         shrinkage_preset_path: Any = None,
+        preview_stage_gen: Optional[int] = None,
     ) -> _GuideWorkerPayload:
         selected: list = []
-        self._set_preview_stage("Đang dựng máng xem trước — chuẩn bị lưới IOS…")
+        self._set_preview_stage("Đang dựng máng xem trước — chuẩn bị lưới IOS…", gen=preview_stage_gen)
         result = self._run_preview(
             bundle, plan, mesh, output_dir, undercut, eps,
             selected_site_params_out=selected,
         )
-        self._set_preview_stage("Đang dựng máng xem trước — kiểm tra khít ống dẫn (sleeve QC)…")
+        self._set_preview_stage("Đang dựng máng xem trước — kiểm tra khít ống dẫn (sleeve QC)…", gen=preview_stage_gen)
         qc_outcome = self._compute_sleeve_qc_worker(
             result,
             preset_path=qc_preset_path,
             case_tag="guide_step7_preview",
         )
-        self._set_preview_stage("Đang dựng máng xem trước — kiểm tra gói xuất & dung sai khoan…")
+        self._set_preview_stage("Đang dựng máng xem trước — kiểm tra gói xuất & dung sai khoan…", gen=preview_stage_gen)
         all_plans = (plan, *tuple(getattr(bundle, "extra_plans", ()) or ()))
         extra_qc = self._compute_extended_guide_qc_worker(
             result,
@@ -2222,7 +2238,7 @@ class GuideExportPanel:
             sterilization_preset_path=sterilization_preset_path,
             shrinkage_preset_path=shrinkage_preset_path,
         )
-        self._set_preview_stage("Đang dựng máng xem trước — xuất mô hình 3D…")
+        self._set_preview_stage("Đang dựng máng xem trước — xuất mô hình 3D…", gen=preview_stage_gen)
         chosen_sp = selected[-1] if selected else _site_params_from_metadata(getattr(result, "metadata", None))
         return _GuideWorkerPayload(
             result=result,
@@ -3068,7 +3084,7 @@ class GuideExportPanel:
         self._preview_inputs = None
         self._preview_plan = None
         self._preview_site_params = None
-        self._set_preview_stage("")
+        self._bump_preview_stage_gen()
         self._preview_stage_shown = ""
         future, self._preview_future = self._preview_future, None
         folder, self._preview_dir = getattr(self, "_preview_dir", None), None
@@ -3118,6 +3134,7 @@ class GuideExportPanel:
             self._preview_plan = plan
             qc_preset_path = getattr(self, "_sleeve_fit_qc_preset_path", None)
             vendor_seq = self._verified_vendor_drill_sequence()
+            stage_gen = int(getattr(self, "_preview_stage_gen", 0))
             self._preview_future = self._executor.submit(
                 self._run_preview_with_extended_qc,
                 *args,
@@ -3127,9 +3144,10 @@ class GuideExportPanel:
                 irrigation_preset_path=getattr(self, "_irrigation_stackup_qc_preset_path", None),
                 sterilization_preset_path=getattr(self, "_sterilization_qc_preset_path", None),
                 shrinkage_preset_path=getattr(self, "_shrinkage_qc_preset_path", None),
+                preview_stage_gen=stage_gen,
             )
             initial_stage = "Đang dựng máng xem trước — chuẩn bị lưới IOS…"
-            self._set_preview_stage(initial_stage)
+            self._set_preview_stage(initial_stage, gen=stage_gen)
             self._preview_stage_shown = initial_stage
             self.status.setText(f"{PREVIEW_LABEL}\n{initial_stage}")
             self._preview_timer.start()
@@ -3161,7 +3179,7 @@ class GuideExportPanel:
 
         future, self._preview_future = self._preview_future, None
         self._preview_timer.stop()
-        self._set_preview_stage("")
+        self._bump_preview_stage_gen()
         self._preview_stage_shown = ""
         try:
             if self._preview_inputs != self._preview_key() or self.session.layers.mode != "clinician":

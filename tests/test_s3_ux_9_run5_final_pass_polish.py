@@ -1319,7 +1319,8 @@ def test_r3_p2_3_papilla_bullets_dedup_and_guide_insertion_tooltip() -> None:
     fut.set_result(NS(check=check, sleeve_diagnostic=None, undercut_scalars=None))
     panel._insertion_job = (fut, 1, ("k", 1))
     panel._finish_insertion()
-    assert "Hướng lắp trục máng: đã chọn (di chuột xem vector LPS)" in panel.insertion_status.text
+    assert "Hướng lắp trục máng: đã chọn (di chuột xem tọa độ trục hướng lắp)" in panel.insertion_status.text
+    assert "vector LPS" not in panel.insertion_status.text
     assert "-0.02436" not in panel.insertion_status.text
     assert "LPS (đơn vị): (-0.02436, 0.37393, -0.92714)" in panel.insertion_status.toolTip
 

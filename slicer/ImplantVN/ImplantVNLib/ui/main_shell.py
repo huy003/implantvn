@@ -594,11 +594,23 @@ def _format_clinician_missing_note(step_idx: int, note: str) -> str:
     return "Thiếu để dùng đầy đủ: " + text
 
 
+_AUDIT_STEP_SHORT_TITLES_VI: Dict[str, str] = {
+    "Đo xương & Chất lượng xương định tính": "Đo & Chất lượng xương",
+    "Thiết kế mão ảo & Khớp cắn tĩnh": "Mão ảo & Khớp cắn tĩnh",
+    "Ứng viên Implant, Thiếu xương & Mô phỏng ghép": "Đặt trụ & Máng phẫu thuật",
+    "So sánh phương án & Chốt kế hoạch": "So sánh & Chốt kế hoạch",
+    "Tư vấn & Xuất báo cáo tiếng Việt": "Tư vấn & Xuất báo cáo",
+}
+
+
 def _format_audit_step_button_text(status: Any, available: bool) -> Tuple[str, str]:
     """Return compact button text + full tooltip for Audit-mode step buttons."""
     lock_prefix = "🔓" if available else "🔒"
     raw_title = str(getattr(status, "title_vi", "") or "").strip()
-    if len(raw_title) <= 29:
+    mapped_title = _AUDIT_STEP_SHORT_TITLES_VI.get(raw_title)
+    if mapped_title is not None:
+        short_title = mapped_title
+    elif len(raw_title) <= 29:
         short_title = raw_title
     else:
         head = raw_title[:28]

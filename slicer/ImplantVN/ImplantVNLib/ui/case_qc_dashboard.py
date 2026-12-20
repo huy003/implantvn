@@ -2341,6 +2341,10 @@ def _require_qt(qt_module: Any) -> Any:
 
 _CLINICIAN_F06_REPLACEMENTS: Tuple[Tuple[str, str], ...] = (
     (
+        "Ảnh CBCT gắn nhãn giá trị xám chưa hiệu chuẩn đúng chuẩn F06",
+        "Ảnh CBCT đã gắn nhãn giá trị xám chưa hiệu chuẩn",
+    ),
+    (
         "Hình ảnh DICOM – CBCT & Chuẩn F06",
         "Hình ảnh DICOM – CBCT & Kiểm soát giá trị xám chưa hiệu chuẩn",
     ),
@@ -2374,7 +2378,7 @@ _CLINICIAN_F06_REPLACEMENTS: Tuple[Tuple[str, str], ...] = (
     ),
 )
 
-_CLINICIAN_F06_TOKEN_RE = re.compile(r"\(\s*F06\s*\)|\bF06\b")
+_CLINICIAN_F06_TOKEN_RE = re.compile(r"\(\s*F06\s*\)|(?<![A-Za-z0-9_-])F06(?![A-Za-z0-9_-])")
 
 
 def format_clinician_qc_text(text: str) -> str:
@@ -2676,6 +2680,8 @@ class StudioCaseQcDashboard:
         return step_id
 
     def _compute_card_label_min_height(self, label: Any, text: str, *, avail_w: int) -> int:
+        # Card labels carry setContentsMargins(2, 4, 2, 4) + stylesheet padding: 4px 2px (16 px vertical).
+        vertical_headroom = 4 + 4 + 4 + 4 + 8
         clean = str(text or "")
         if not clean.strip():
             return 0
@@ -2694,14 +2700,27 @@ class StudioCaseQcDashboard:
             try:
                 font_obj = raw_font() if callable(raw_font) else raw_font
                 if font_obj is not None:
-                    rect = fm_cls(font_obj).boundingRect(
-                        0, 0, int(eff_w), 100000, int(wrap_flag), clean
-                    )
+                    fm = fm_cls(font_obj)
+                    rect = None
+                    qrect_cls = getattr(self._qt, "QRect", None)
+                    if callable(qrect_cls):
+                        try:
+                            rect = fm.boundingRect(
+                                qrect_cls(0, 0, int(eff_w), 10000),
+                                int(wrap_flag),
+                                clean,
+                            )
+                        except (AttributeError, RuntimeError, TypeError, ValueError):
+                            rect = None
+                    if rect is None:
+                        rect = fm.boundingRect(
+                            0, 0, int(eff_w), 10000, int(wrap_flag), clean
+                        )
                     raw_h = getattr(rect, "height", 0)
                     h_val = raw_h() if callable(raw_h) else raw_h
                     h_int = int(h_val) if h_val is not None and not isinstance(h_val, bool) else 0
                     if h_int > 0:
-                        return max(28, h_int + 14)
+                        return max(28, h_int + vertical_headroom)
             except (AttributeError, RuntimeError, TypeError, ValueError):
                 pass
         est_lines = 0

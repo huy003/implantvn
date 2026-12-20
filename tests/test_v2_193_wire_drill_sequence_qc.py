@@ -113,6 +113,7 @@ def _make_fake_qt() -> ModuleType:
     class _QLabel:
         def __init__(self) -> None:
             self.text = ""
+            self.toolTip = ""
             self.text_format = None
             self.word_wrap = False
 
@@ -121,6 +122,9 @@ def _make_fake_qt() -> ModuleType:
 
         def setWordWrap(self, flag: bool) -> None:
             self.word_wrap = flag
+
+        def setToolTip(self, text: str) -> None:
+            self.toolTip = text
 
         def setText(self, text: str) -> None:
             self.text = text
@@ -656,7 +660,10 @@ def test_drill_protocol_panel_lifecycle_pass_fail_and_malformed_preset(
     assert panel.sequence_qc_diagnostics["overall_status"] == "PASS"
     assert panel.sequence_qc_error is None
     assert "QC trình tự khoan: PASS" in panel.status.text
-    assert _EXPECTED_DISCLOSURE_800 in panel.status.text
+    assert "Giả định RPM 800 & tưới nguội (chưa đo)" in panel.status.text
+    assert "CHƯA kiểm dẫn hướng" in panel.status.text
+    assert _EXPECTED_DISCLOSURE_800 in panel.status.toolTip
+    assert len(panel.status.text.splitlines()) <= 4
     assert panel.preview_node is not None and panel.preview_node.GetScene() is fake_scene
     assert panel.preview_node.save_with_scene is False
     assert preview_events[-1] == ("PASS", None)
@@ -678,7 +685,10 @@ def test_drill_protocol_panel_lifecycle_pass_fail_and_malformed_preset(
     assert panel.sequence_qc is not None and panel.sequence_qc.status == "FAIL"
     assert panel.sequence_qc_error is None
     assert "QC trình tự khoan: FAIL (TARGET_DEPTH_EXCEEDS_IMPLANT_BUDGET)" in panel.status.text
-    assert _EXPECTED_DISCLOSURE_800 in panel.status.text
+    assert "Giả định RPM 800 & tưới nguội (chưa đo)" in panel.status.text
+    assert "CHƯA kiểm dẫn hướng" in panel.status.text
+    assert _EXPECTED_DISCLOSURE_800 in panel.status.toolTip
+    assert len(panel.status.text.splitlines()) <= 4
     assert panel.preview_node is not None and panel.preview_node.GetScene() is fake_scene
     assert preview_events[-1] == ("FAIL", None)
 

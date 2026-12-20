@@ -257,6 +257,7 @@ def _humanize_primary_stability_text(text: str) -> str:
         .replace("single_unsplinted", "một trụ đơn lẻ không nẹp")
         .replace("ivn_estimated_no_bsr_formula", "ngưỡng ước tính nội bộ")
         .replace("bsr_observed", "ngưỡng tham khảo kỹ thuật")
+        .replace("draft_ai", "bản nháp chưa duyệt")
     )
 
 
@@ -1136,7 +1137,7 @@ class ImplantEditPanel:
             self._clear_primary_stability_qc()
             self.primary_stability_qc_error = "QC_UNAVAILABLE"
             self._set_primary_stability_label(
-                format_primary_stability_qc_status(None, error_code="QC_UNAVAILABLE"),
+                _humanize_primary_stability_text(format_primary_stability_qc_status(None, error_code="QC_UNAVAILABLE")),
                 status="UNKNOWN",
             )
             return None
@@ -1154,7 +1155,7 @@ class ImplantEditPanel:
             self._clear_primary_stability_qc()
             self.primary_stability_qc_error = "INPUT_INVALID"
             self._set_primary_stability_label(
-                format_primary_stability_qc_status(None, error_code="INPUT_INVALID"),
+                _humanize_primary_stability_text(format_primary_stability_qc_status(None, error_code="INPUT_INVALID")),
                 status="UNKNOWN",
             )
             return None
@@ -1183,7 +1184,7 @@ class ImplantEditPanel:
             self._clear_primary_stability_qc()
             self.primary_stability_qc_error = "QC_UNAVAILABLE"
             self._set_primary_stability_label(
-                format_primary_stability_qc_status(None, error_code="QC_UNAVAILABLE"),
+                _humanize_primary_stability_text(format_primary_stability_qc_status(None, error_code="QC_UNAVAILABLE")),
                 status="UNKNOWN",
             )
             return None
