@@ -5,7 +5,7 @@ import numpy as np
 
 from ivn.geom.dicom_io import Volume
 from ..logic.mrml_bridge import _parent_world_matrix_ras
-from ..logic.pano_step import PanoStepPresenter, PanoStepWidget, cpr_section
+from ..logic.pano_step import PanoStepPresenter, PanoStepWidget, cpr_section, load_pano_bsr_preset
 from ..logic.reslice_measure_step import volume_affine_lps
 
 
@@ -79,10 +79,16 @@ class PanoPanel:
         layout.addLayout(row)
         self.slab = qt.QDoubleSpinBox()
         self.slab.setRange(1, 40)
-        self.slab.setValue(16)  # display-only slab, scripts/slicer_smoke.py
+        self.slab.setValue(float(load_pano_bsr_preset()["slab_thickness_mm"]))
+        self.slab.setToolTip("Preset BSR quan sát · ESTIMATED · cần bác sĩ xác nhận")
         self.slab.setPrefix("Bề dày MIP ")
         self.slab.setSuffix(" mm")
         layout.addWidget(self.slab)
+        self.reset_slab_button = qt.QPushButton("Đặt lại preset BSR 15 mm")
+        self.reset_slab_button.clicked.connect(
+            lambda: self.slab.setValue(float(load_pano_bsr_preset()["slab_thickness_mm"]))
+        )
+        layout.addWidget(self.reset_slab_button)
         self.build_button = qt.QPushButton("Dựng Pano && CPR (nháp)")
         layout.addWidget(self.build_button)
         self.status = note("")

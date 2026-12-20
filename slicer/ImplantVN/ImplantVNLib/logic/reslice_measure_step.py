@@ -42,6 +42,18 @@ class ResliceMeasureError(ValueError):
     """Missing or invalid geometry for a measurement or reslice."""
 
 
+def wrap_signed_angle_deg(angle_deg: float) -> float:
+    """BlueSky BP!140cba350 signed wrap; both -180° and +180° remain valid endpoints."""
+    if not math.isfinite(angle_deg):
+        raise ResliceMeasureError("Góc xoay MPR phải hữu hạn")
+    wrapped = math.fmod(angle_deg, 360.0)
+    if wrapped > 180.0:
+        wrapped -= 360.0
+    if wrapped < -180.0:
+        wrapped += 360.0
+    return wrapped
+
+
 def implant_mpr(
     platform_lps: Sequence[float],
     axis_lps: Sequence[float],
@@ -50,11 +62,17 @@ def implant_mpr(
     angle_deg: float = 0.0,
     depth_mm: float = 0.0,
 ) -> ReslicePlanes:
-    """Positive angles turn BL toward MD about platform→apex (right-hand rule)."""
+    """Positive angles turn BL toward MD (right-hand rule).
+
+    Unlike BP!140ed3f00/140ed45e0 this numeric-angle API has no line-handle state,
+    so it applies the supplied angle directly and does not calculate handle delta Δ.
+    The signed normalization itself follows BP!140cba350 exactly.
+    """
     if not math.isfinite(angle_deg):
         raise ResliceMeasureError("Góc xoay MPR phải hữu hạn")
     base = build_implant_frame(platform_lps, axis_lps, bl_dir_lps)
-    theta = math.radians(angle_deg % 360.0)
+    # BSR uses signed fmod normalization (BP!140cba350), not Python's positive modulo.
+    theta = math.radians(wrap_signed_angle_deg(angle_deg))
     rotated_bl = (
         math.cos(theta) * np.asarray(base.u_bl_lps)
         + math.sin(theta) * np.asarray(base.v_md_lps)

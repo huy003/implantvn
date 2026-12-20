@@ -1,0 +1,13 @@
+# XF-01 DONE
+- Đã thêm preset `pano_bsr_observed.json` 15.0 mm, nhãn `bsr_observed`/`ESTIMATED`, cần bác sĩ xác nhận; loader kiểm nguồn và miền UI.
+- Đã tái hiện chuẩn hóa góc bằng `fmod(angle,360)` và hiệu chỉnh ±360 theo BP!140cba350; endpoints ±180 giữ nguyên.
+- Đã thêm slider góc MPR đồng bộ với spinbox; nạp slab mặc định + nút reset preset ở PanoPanel.
+- BSR_READ: `.team/inputs/plan_inputs/DEEP-B11A_xv_codex.md` A10 BP!140de23a0; `.team/inputs/plan_inputs/DEEP-B6A_dossier.md` §11b BP!140cba350/140ed3f00/140ed45e0/140e16cd0; kiểm chứng 15.0 mm tại `x/tech/functions.sqlite`, `x/tools/output/BlueSkyPlan_Anatomy/`, archive `/Users/dinhphuhuy/Desktop/blue/01_Original_Archive-004.7z`.
+- OSS_READ: đọc `/Users/dinhphuhuy/Desktop/implant/opensource/Dental-CBCT-Viewer/src/core/archDetect.ts` slab sampling; `/Users/dinhphuhuy/Desktop/implant/opensource/dentistry-implant-planner/dentistry/arch.py` frame/cross-section.
+- BSR_VS_OSS: OSS không có cùng signed MPR drag-angle rule hoặc 15 mm default; giữ công thức BSR và preset. Giữ trilinear CBCT_LPS hiện tại; không port heuristic arch detector.
+- GENERALIZATION: test giải tích góc -540,-180.1,-180,0,180,180.1,360,540, nonfinite; periodic MPR -180.1≈179.9; gate preset nguồn/miền.
+- REAL_CASES: chưa chạy được PythonSlicer trên real_lower/real_upper; `/Applications/Slicer.app/Contents/MacOS/Slicer` và `IMPLANTVN_DEMO_BUNDLE_DIR` không khả dụng trong môi trường hiện tại. Không ghi đường dẫn ca vào repo.
+- Ngoài danh sách XF-01: sửa `ui/pano_panel.py` tối thiểu vì đây là nơi đang sở hữu spinbox slab; `reslice_measure_panel.py` là panel được nêu trong kế hoạch.
+- Khác BlueSky: chưa triển khai line-handle delta Δ (BP!140ed3f00/140ed45e0); API/panel hiện không có state tay nắm, nên UI slider/spinbox đặt góc trực tiếp. Có ghi rõ lý do trong docstring; phép wrap vẫn bám BP!140cba350.
+- Kiểm chứng: synthetic/unit tests; chưa chạy 2 ca mẫu trong Slicer; chưa nghiệm thu lâm sàng.
+- Kết quả kiểm tra cuối: `pytest` liên quan 116 passed; `check_wp_gate.py --wp XF-01` OK; `git diff --check` sạch.

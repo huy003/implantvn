@@ -782,6 +782,13 @@ class ResliceMeasurePanel:
         self.angle.setSuffix(" °")
         self.angle.valueChanged.connect(self._sync_mpr)
         layout.addRow("Góc xoay quanh trục", self.angle)
+        slider_cls = getattr(qt, "QSlider", None)
+        self.angle_slider = slider_cls(qt.Qt.Horizontal) if slider_cls is not None else None
+        if self.angle_slider is not None:
+            self.angle_slider.setRange(-1800, 1800)
+            self.angle_slider.setTracking(False)
+            self.angle_slider.valueChanged.connect(self._angle_slider_changed)
+            layout.addRow("Điều chỉnh góc lát", self.angle_slider)
         self.depth = qt.QDoubleSpinBox()
         self.depth.setSuffix(" mm")
         self.depth.setKeyboardTracking(False)
@@ -1256,6 +1263,16 @@ class ResliceMeasurePanel:
             self._profile_key = key
         self._sync_mpr()
 
+    def _angle_slider_changed(self, value: int) -> None:
+        if self.angle_slider is None:
+            return
+        self.angle.blockSignals(True)
+        try:
+            self.angle.setValue(float(value) / 10.0)
+        finally:
+            self.angle.blockSignals(False)
+        self._sync_mpr()
+
     def _follow_toggled(self, checked: bool) -> None:
         reason = self._edit_block_reason()
         if reason is not None:
@@ -1285,6 +1302,12 @@ class ResliceMeasurePanel:
         return widgets
 
     def _sync_mpr(self, *_args: Any) -> None:
+        if self.angle_slider is not None:
+            self.angle_slider.blockSignals(True)
+            try:
+                self.angle_slider.setValue(round(_qt_read_value(self.angle, 0.0) * 10.0))
+            finally:
+                self.angle_slider.blockSignals(False)
         if not _qt_read_checked(self.follow) or self._edit_block_reason() is not None:
             return
         try:
@@ -1486,7 +1509,7 @@ class ResliceMeasurePanel:
                 if bc > 0 and clean:
                     doc_lines = max(doc_lines, int(bc))
             except (AttributeError, RuntimeError, TypeError, ValueError):
-                pass
+                _LOGGER.debug("ResliceMeasurePanel: profile document sizing skipped")
         target_h = min(420, max(96, doc_lines * 18 + 20))
         if hasattr(profile, "setMinimumHeight") and callable(profile.setMinimumHeight):
             profile.setMinimumHeight(target_h)

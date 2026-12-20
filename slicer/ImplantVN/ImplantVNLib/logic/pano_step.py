@@ -20,6 +20,7 @@ Invariants enforced:
 """
 from __future__ import annotations
 
+import json
 import math
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -386,6 +387,23 @@ def _preview_config(volume: Volume, points: np.ndarray, slab_mm: float) -> PanoC
         projection_mode="mip", min_tooth_voxels=25, min_confidence_threshold=0.60,
         missing_gap_ratio_threshold=1.55, midline_tolerance_mm=2.0, max_arch_offset_mm=8.0,
     )
+
+
+def load_pano_bsr_preset() -> dict[str, Any]:
+    """Load the observed CCurvedSlice slab default (BP!140de23a0)."""
+    path = Path(__file__).resolve().parents[4] / "config" / "presets" / "pano_bsr_observed.json"
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    if payload.get("preset_source") != "bsr_observed" or payload.get("bsr_va") != "BP!140de23a0":
+        raise PanoStepError("Preset Pano thiếu nguồn BSR đã xác minh")
+    slab = payload.get("slab_thickness_mm")
+    if (
+        isinstance(slab, bool)
+        or not isinstance(slab, (int, float))
+        or not np.isfinite(slab)
+        or not 1.0 <= slab <= 40.0
+    ):
+        raise PanoStepError("Bề dày slab trong preset Pano không hợp lệ")
+    return payload
 
 
 def cpr_section(volume: Volume, pano: PanoramicResult, index: int) -> np.ndarray:

@@ -1,0 +1,7 @@
+{
+  "preset_source": "bsr_observed",
+  "bsr_va": "BP!140de23a0",
+  "slab_thickness_mm": 15.0,
+  "requires_doctor_confirmation": true,
+  "status_label": "ESTIMATED"
+}
