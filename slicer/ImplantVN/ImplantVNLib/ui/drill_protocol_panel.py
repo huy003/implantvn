@@ -85,6 +85,35 @@ DRILL_PROTOCOL_COMPACT_HEADERS: Dict[str, Tuple[str, str]] = {
     "RPM": ("RPM", "Tốc độ vòng quay khuyến nghị (vòng/phút)"),
 }
 
+DRILL_ROLE_LABELS_VI: Dict[str, str] = {
+    "initial": "Mồi",
+    "lance": "Mũi giáo",
+    "pilot": "Dẫn",
+    "twist": "Xoắn",
+    "cortical": "Vỏ xương",
+    "countersink": "Loe cổ",
+    "shaping": "Tạo hình",
+    "tap": "Taro",
+    "final": "Cuối",
+}
+
+
+def format_drill_role_vi(role: Any) -> Tuple[str, Optional[str]]:
+    """Map a catalog drill role code to a Vietnamese label and raw tooltip."""
+    raw = str(role if role is not None else "")
+    mapped = DRILL_ROLE_LABELS_VI.get(raw.strip().lower())
+    if mapped is None:
+        return raw, None
+    return mapped, raw
+
+
+def _find_drill_role_column(headers: Sequence[Any]) -> Optional[int]:
+    """Locate the 'Loại' role column index strictly by header text."""
+    for idx, header in enumerate(headers):
+        if str(header if header is not None else "").strip() == "Loại":
+            return idx
+    return None
+
 _DRILL_TABLE_MIN_HEIGHT_PX = 175
 _COMPAT_TABLE_MIN_HEIGHT_PX = 150
 _DRILL_TABLE_ROW_HEIGHT_PX = 26
@@ -1009,10 +1038,18 @@ class DrillProtocolPanel:
             self._clear_all(str(exc), clear_bundles=False)
             return
         _apply_compact_drill_headers(self.table, qt, data["headers"])
+        role_col = _find_drill_role_column(data["headers"])
         self.table.setRowCount(len(data["rows"]))
         for row, values in enumerate(data["rows"]):
             for col, value in enumerate(values):
-                self.table.setItem(row, col, qt.QTableWidgetItem(value))
+                cell_text = str(value)
+                tip_text: Optional[str] = None
+                if role_col is not None and col == role_col:
+                    cell_text, tip_text = format_drill_role_vi(value)
+                item = qt.QTableWidgetItem(cell_text)
+                if tip_text is not None and hasattr(item, "setToolTip") and callable(item.setToolTip):
+                    item.setToolTip(tip_text)
+                self.table.setItem(row, col, item)
         _configure_table_for_sidebar(self.table, qt, min_height=_DRILL_TABLE_MIN_HEIGHT_PX)
         if hasattr(self.table, "resizeColumnsToContents") and callable(self.table.resizeColumnsToContents):
             self.table.resizeColumnsToContents()

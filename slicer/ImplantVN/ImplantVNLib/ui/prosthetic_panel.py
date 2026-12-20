@@ -50,6 +50,7 @@ from ..logic.prosthetic_step import (
     publish_closed_curve,
     publish_mesh,
 )
+from .scroll_reveal import reveal_widget_in_scroll
 
 _LOGGER = logging.getLogger(__name__)
 _FAST_POLL_MS = 80
@@ -1151,6 +1152,11 @@ class ProstheticPanel:
                 f"Mão minh họa · QC C-I {ci_status} · ESTIMATED · không đánh giá khớp cắn thật, cần bác sĩ xác nhận.",
                 _ERR_STYLE,
             )
+        if is_async:
+            reveal_widget_in_scroll(
+                getattr(self, "ci_ratio_label", None) or getattr(self, "collision_label", None),
+                guard=lambda: getattr(self.session, "current_step", None) == 6,
+            )
 
     def _on_collision(self):
         self._drop_crown()
@@ -1301,6 +1307,10 @@ class ProstheticPanel:
                 warning + f"Mẫu in · QC {qc_status} · nguồn {preset_src_vi} · ESTIMATED · cần bác sĩ xác nhận.",
                 _WARN_STYLE,
             )
+        reveal_widget_in_scroll(
+            getattr(self, "print_label", None),
+            guard=lambda: getattr(self.session, "current_step", None) == 6,
+        )
 
     def _remove_draft(self, key):
         node = self._draft_nodes.pop(key, None)
@@ -1944,6 +1954,10 @@ class ProstheticPanel:
         shell_refresh = getattr(self, "_shell_refresh", None)
         if callable(shell_refresh):
             shell_refresh()
+        reveal_widget_in_scroll(
+            getattr(self, "custom_abutment_qc_label", None),
+            guard=lambda: getattr(self.session, "current_step", None) == 6,
+        )
 
     def _show(self, text: str, style: str) -> None:
         if self.status_label is not None:

@@ -2563,7 +2563,7 @@ class StudioCaseQcDashboard:
                 cards_container.setAutoFillBackground(False)
             _set_policy(cards_container, pref_pol, min_exp_pol)
             cards_layout = q.QVBoxLayout(cards_container)
-            cards_layout.setContentsMargins(0, 0, 0, 0)
+            cards_layout.setContentsMargins(0, 4, 0, 10)
             cards_layout.setSpacing(4 if not self._compact else 6)
             if hasattr(scroll, "setWidget") and callable(scroll.setWidget):
                 scroll.setWidget(cards_container)

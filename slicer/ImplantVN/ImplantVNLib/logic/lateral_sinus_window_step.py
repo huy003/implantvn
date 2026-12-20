@@ -911,7 +911,7 @@ _UNKNOWN_LATERAL_WINDOW_QC_STATUS: str = (
 _STATIC_ERROR_STATUS_MAP: Dict[str, str] = {
     "MISSING_CERTIFIED_FLOOR": (
         "QC cửa sổ mở xoang bên: UNKNOWN · "
-        "chưa có sàn xoang đã chứng nhận (chạy mô phỏng Cửa sổ bên) · "
+        "chưa có sàn xoang đã chứng nhận (chọn đường tiếp cận 'Cửa sổ bên' rồi bấm 'Đo lại RBH và xem vòm nâng' ở mục Mô phỏng nâng màng xoang) · "
         "ESTIMATED · draft_ai · cần bác sĩ xác nhận"
     ),
     "MISSING_INPUT": (

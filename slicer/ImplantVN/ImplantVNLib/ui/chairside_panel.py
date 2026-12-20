@@ -638,7 +638,7 @@ class ChairsidePanel:
         content = qt.QWidget()
         self.scroll.setWidget(content)
         inner = qt.QVBoxLayout(content)
-        inner.setContentsMargins(0, 0, 0, 0)
+        inner.setContentsMargins(0, 8, 0, 18)
         inner.setSpacing(5)
         self.body, body = _section(inner)
         self.summary = _label(body, "ChairsideSummary")

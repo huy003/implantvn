@@ -111,11 +111,15 @@ class _FakeLineEdit:
 class _FakeLabel:
     def __init__(self, initial: str = "") -> None:
         self.text = str(initial)
+        self.toolTip = ""
         self.word_wrap = False
         self.text_format = None
 
     def setText(self, value: str) -> None:  # noqa: N802
         self.text = str(value)
+
+    def setToolTip(self, value: str) -> None:  # noqa: N802
+        self.toolTip = str(value)
 
     def setWordWrap(self, flag: bool) -> None:  # noqa: N802
         self.word_wrap = bool(flag)
@@ -894,7 +898,12 @@ def test_200_2_certified_lateral_floor_gate_fails_closed(
     assert panel.last_lateral_window_diagnostics is None, case_name
     assert panel.lateral_window_qc_error == "MISSING_CERTIFIED_FLOOR", case_name
     assert "UNKNOWN" in panel._window_status.text
-    assert "chưa có sàn xoang đã chứng nhận (chạy mô phỏng Cửa sổ bên)" in panel._window_status.text
+    assert "chưa có sàn xoang đã chứng nhận" in panel._window_status.text
+    assert (
+        "(chọn đường tiếp cận 'Cửa sổ bên' rồi bấm 'Đo lại RBH và xem vòm nâng' ở mục Mô phỏng nâng màng xoang)"
+        in panel._window_status.text
+    )
+    assert "draft_ai" in panel._window_status.toolTip
     _assert_clean_vi(panel._window_status.text, f"floor_{case_name}")
 
 
