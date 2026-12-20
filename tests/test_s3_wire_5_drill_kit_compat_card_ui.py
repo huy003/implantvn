@@ -491,6 +491,7 @@ def _make_verified_bundle(
         ],
         "drill_kit": {
             "kit_ref": kit_ref,
+            "guidance_type": "c_stop",
             "compatible_implant_refs": [implant_ref],
             "compatible_sleeve_refs": [sleeve_ref],
             "available_drill_lengths_mm": available_drill_lengths_mm or [20.0, 20.5],

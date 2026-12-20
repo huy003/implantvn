@@ -33,6 +33,48 @@ MODULE_PATH = REPO_ROOT / "ivn" / "kit_compatibility_matrix.py"
 VENDOR_TEMPLATE_PATH = REPO_ROOT / "config" / "catalogs" / "templates" / "vendor_bundle_TEMPLATE.json"
 
 
+_C_STOP = {"inner_diameter_mm": 4.2, "outer_diameter_mm": 7.2, "min_wall_mm": 1.5, "opening_angle_deg": 120.0}
+
+
+def _kit_steps(kit: Dict[str, Any]) -> List[Dict[str, Any]]:
+    protocol = kit.get("drill_protocol") or []
+    if protocol and "steps" in protocol[0]:
+        return [step for entry in protocol for step in entry["steps"]]
+    return protocol
+
+
+def _declared(kit: Dict[str, Any], *, working: float, stop: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Complete a kit so its depth can be cleared (S3-CAT-8).
+
+    Explicit c_stop, a drill_stop, a real tip and W on every step. A kit that
+    only names its final drill diameter gets a three-step flat protocol.
+    """
+    kit["guidance_type"] = "c_stop"
+    kit.setdefault("drill_stop", dict(stop or _C_STOP))
+    if not kit.get("drill_tip_length_mm"):
+        kit["drill_tip_length_mm"] = 0.5
+    if "drill_protocol" not in kit:
+        kit["drill_protocol"] = [
+            {"drill_ref": "F-DRL-1", "role": "pilot", "diameter_mm": 2.0},
+            {"drill_ref": "F-DRL-2", "role": "twist", "diameter_mm": 3.0},
+            {"drill_ref": "F-DRL-3", "role": "final", "diameter_mm": kit["final_drill_diameter_mm"]},
+        ]
+    for step in _kit_steps(kit):
+        step.setdefault("working_length_mm", working)
+    return kit
+
+
+def _set_final_drill(bundle: Dict[str, Any], diameter: float) -> None:
+    bundle["drill_kit"]["final_drill_diameter_mm"] = diameter
+    _kit_steps(bundle["drill_kit"])[-1]["diameter_mm"] = diameter
+
+
+def _set_lengths(bundle: Dict[str, Any], working: float) -> None:
+    bundle["drill_kit"]["available_drill_lengths_mm"] = [working]
+    for step in _kit_steps(bundle["drill_kit"]):
+        step["working_length_mm"] = working
+
+
 def _make_verified_bundle(
     *,
     manufacturer: str = "TestVendorAlpha",
@@ -71,7 +113,6 @@ def _make_verified_bundle(
             "compatible_implant_refs": ["ALPHA-IMP-4010"],
             "compatible_sleeve_refs": ["ALPHA-SLV-50"],
             "available_drill_lengths_mm": [19.0, 19.5, 20.0],
-            "drill_tip_length_mm": 0.0,
             "handpiece_head_height_mm": 15.0,
             "key_od_mm": 4.8,
             "key_id_mm": 4.2,
@@ -87,6 +128,8 @@ def _make_verified_bundle(
                 }
             ],
         }
+        # R = 10 + 5 + 4 + tip 0.5 = 19.5; W = 20.0; collar = 0.5.
+        _declared(drill_kit, working=20.0)
     if provenance is None:
         provenance = {
             "human_verified": True,
@@ -135,12 +178,11 @@ def _make_beta_bundle() -> Dict[str, Any]:
                 "offset_mm": 4.0,
             }
         ],
-        drill_kit={
+        drill_kit=_declared({
             "kit_ref": "BETA-KIT-1",
             "compatible_implant_refs": ["BETA-IMP-3812"],
             "compatible_sleeve_refs": ["BETA-SLV-48"],
-            "available_drill_lengths_mm": [20.0],
-            "drill_tip_length_mm": 0.0,
+            "available_drill_lengths_mm": [21.0],
             "handpiece_head_height_mm": 14.0,
             "key_od_mm": 4.6,
             "key_id_mm": 4.0,
@@ -155,7 +197,7 @@ def _make_beta_bundle() -> Dict[str, Any]:
                     ],
                 }
             ],
-        },
+        }, working=21.0),
     )
 
 
@@ -275,9 +317,9 @@ def test_demo_only_mode_allows_synthetic_with_explicit_stamp_and_keeps_safety_ch
             "implant_ref": "SYN-IMP-2",
             "sleeve_ref": "ALPHA-SLV-50",
             "steps": [
-                {"drill_ref": "S-DRL-1", "role": "pilot", "diameter_mm": 2.0},
-                {"drill_ref": "S-DRL-2", "role": "cortical", "diameter_mm": 3.5},
-                {"drill_ref": "S-DRL-3", "role": "final", "diameter_mm": 4.0},
+                {"drill_ref": "S-DRL-1", "role": "pilot", "diameter_mm": 2.0, "working_length_mm": 20.0},
+                {"drill_ref": "S-DRL-2", "role": "cortical", "diameter_mm": 3.5, "working_length_mm": 20.0},
+                {"drill_ref": "S-DRL-3", "role": "final", "diameter_mm": 4.0, "working_length_mm": 20.0},
             ],
         }
     )
@@ -351,12 +393,11 @@ def test_explicit_universal_kit_allows_declared_cross_vendor_with_warning() -> N
         catalog_version="2026.1",
         implants=[],
         sleeves=[],
-        drill_kit={
+        drill_kit=_declared({
             "kit_ref": "UNI-KIT-1",
             "compatible_implant_refs": ["ALPHA-IMP-4010"],
             "compatible_sleeve_refs": ["BETA-SLV-48"],
-            "available_drill_lengths_mm": [18.0],
-            "drill_tip_length_mm": 0.0,
+            "available_drill_lengths_mm": [19.0],
             "handpiece_head_height_mm": 13.0,
             "key_od_mm": 4.6,
             "key_id_mm": 4.0,
@@ -366,11 +407,12 @@ def test_explicit_universal_kit_allows_declared_cross_vendor_with_warning() -> N
                     "sleeve_ref": "BETA-SLV-48",
                     "steps": [
                         {"drill_ref": "U-DRL-1", "role": "pilot", "diameter_mm": 2.0},
-                        {"drill_ref": "U-DRL-2", "role": "final", "diameter_mm": 3.8},
+                        {"drill_ref": "U-DRL-2", "role": "twist", "diameter_mm": 3.0},
+                        {"drill_ref": "U-DRL-3", "role": "final", "diameter_mm": 3.8},
                     ],
                 }
             ],
-        },
+        }, working=19.0),
     )
     matrix = build_kit_compatibility_matrix([alpha, beta, universal])
     combo = _find_combo(matrix, "ALPHA-IMP-4010", "BETA-SLV-48", "UNI-KIT-1")
@@ -406,10 +448,10 @@ def test_unlisted_same_vendor_and_version_mismatch_and_implicit_cross_vendor_blo
         system="ImpGuide",
         implants=[],
         sleeves=[],
-        drill_kit={
+        drill_kit=_declared({
             "kit_ref": "IMP-KIT-1",
             "compatible_implant_refs": ["BETA-IMP-3812"],
-            "available_drill_lengths_mm": [20.0],
+            "available_drill_lengths_mm": [21.0],
             "handpiece_head_height_mm": 12.0,
             "key_od_mm": 4.6,
             "drill_protocol": [
@@ -418,11 +460,12 @@ def test_unlisted_same_vendor_and_version_mismatch_and_implicit_cross_vendor_blo
                     "sleeve_ref": "BETA-SLV-48",
                     "steps": [
                         {"drill_ref": "I-DRL-1", "role": "pilot", "diameter_mm": 2.0},
-                        {"drill_ref": "I-DRL-2", "role": "final", "diameter_mm": 3.8},
+                        {"drill_ref": "I-DRL-2", "role": "twist", "diameter_mm": 3.0},
+                        {"drill_ref": "I-DRL-3", "role": "final", "diameter_mm": 3.8},
                     ],
                 }
             ],
-        },
+        }, working=21.0),
     )
     m2 = build_kit_compatibility_matrix([beta, imp_kit])
     assert "CROSS_KIT_MISMATCH" in _find_combo(m2, "BETA-IMP-3812", "BETA-SLV-48", "IMP-KIT-1").reason_codes
@@ -450,14 +493,15 @@ def test_exact_rational_radial_clearance_beats_float_rounding_traps() -> None:
     # Trap 1: in float, (5.0 - 4.9) / 2 == 0.04999999999999982 < 0.05! Exact Fraction == 1/20 == 0.05 -> PASS.
     b_lo = _make_verified_bundle(
         implants=[{"component": "implant", "ref": "IMP-LO", "diameter_mm": 5.0, "length_mm": 10.0}],
-        drill_kit={
+        drill_kit=_declared({
             "kit_ref": "KIT-LO",
             "compatible_implant_refs": ["IMP-LO"],
             "compatible_sleeve_refs": ["ALPHA-SLV-50"],
-            "available_drill_lengths_mm": [19.0],
+            "available_drill_lengths_mm": [20.0],
             "handpiece_head_height_mm": 12.0,
             "final_drill_diameter_mm": 4.9,
-        },
+        }, working=20.0, stop={"inner_diameter_mm": 5.2, "outer_diameter_mm": 8.2,
+                               "min_wall_mm": 1.5, "opening_angle_deg": 120.0}),
     )
     m_lo = build_kit_compatibility_matrix([b_lo])
     c_lo = _find_combo(m_lo, "IMP-LO", "ALPHA-SLV-50", "KIT-LO")
@@ -471,21 +515,21 @@ def test_exact_rational_radial_clearance_beats_float_rounding_traps() -> None:
 
     # Just below 0.05 mm radial clearance -> RADIAL_CLEARANCE_TOO_TIGHT.
     b_tight = copy.deepcopy(b_lo)
-    b_tight["drill_kit"]["final_drill_diameter_mm"] = 4.9002
+    _set_final_drill(b_tight, 4.9002)
     c_tight = _find_combo(build_kit_compatibility_matrix([b_tight]), "IMP-LO", "ALPHA-SLV-50", "KIT-LO")
     assert c_tight.compatible is False
     assert "RADIAL_CLEARANCE_TOO_TIGHT" in c_tight.reason_codes
 
     # Trap 2: exact upper bound (5.0 - 4.4) / 2 == 3/10 == 0.30 mm -> PASS.
     b_hi = copy.deepcopy(b_lo)
-    b_hi["drill_kit"]["final_drill_diameter_mm"] = 4.4
+    _set_final_drill(b_hi, 4.4)
     c_hi = _find_combo(build_kit_compatibility_matrix([b_hi]), "IMP-LO", "ALPHA-SLV-50", "KIT-LO")
     assert c_hi.compatible is True
     assert c_hi.radial_clearance_exact == "3/10"
 
     # Just above 0.30 mm radial clearance -> RADIAL_CLEARANCE_TOO_LOOSE.
     b_loose = copy.deepcopy(b_lo)
-    b_loose["drill_kit"]["final_drill_diameter_mm"] = 4.3998
+    _set_final_drill(b_loose, 4.3998)
     c_loose = _find_combo(build_kit_compatibility_matrix([b_loose]), "IMP-LO", "ALPHA-SLV-50", "KIT-LO")
     assert c_loose.compatible is False
     assert "RADIAL_CLEARANCE_TOO_LOOSE" in c_loose.reason_codes
@@ -607,7 +651,7 @@ def test_vertical_stackup_exact_fraction_tip_lip_and_stop_tolerance() -> None:
                 "lip": {"diameter_mm": 6.6, "height_mm": 0.2},
             }
         ],
-        drill_kit={
+        drill_kit=_declared({
             "kit_ref": "KIT-DEC",
             "compatible_implant_refs": ["IMP-DEC"],
             "compatible_sleeve_refs": ["SLV-DEC"],
@@ -617,7 +661,7 @@ def test_vertical_stackup_exact_fraction_tip_lip_and_stop_tolerance() -> None:
             "key_od_mm": 4.8,
             "key_id_mm": 4.2,
             "final_drill_diameter_mm": 4.0,
-        },
+        }, working=20.0),
     )
     m = build_kit_compatibility_matrix([bundle], stop_tolerance_mm=0.2)
     c = _find_combo(m, "IMP-DEC", "SLV-DEC", "KIT-DEC")
@@ -632,13 +676,13 @@ def test_vertical_stackup_exact_fraction_tip_lip_and_stop_tolerance() -> None:
 
     # Zero under-drilling: 19.79 < 19.8 -> DRILL_LENGTH_INSUFFICIENT even with positive stop tolerance.
     b_short = copy.deepcopy(bundle)
-    b_short["drill_kit"]["available_drill_lengths_mm"] = [19.79]
+    _set_lengths(b_short, 19.79)
     c_short = _find_combo(build_kit_compatibility_matrix([b_short], stop_tolerance_mm=0.5), "IMP-DEC", "SLV-DEC", "KIT-DEC")
     assert "DRILL_LENGTH_INSUFFICIENT" in c_short.reason_codes
 
     # Over stop tolerance: 20.0001 > 19.8 + 0.2 -> DRILL_LENGTH_OUT_OF_STOP_TOLERANCE.
     b_long = copy.deepcopy(bundle)
-    b_long["drill_kit"]["available_drill_lengths_mm"] = [20.0001]
+    _set_lengths(b_long, 20.0001)
     c_long = _find_combo(build_kit_compatibility_matrix([b_long], stop_tolerance_mm=0.2), "IMP-DEC", "SLV-DEC", "KIT-DEC")
     assert "DRILL_LENGTH_OUT_OF_STOP_TOLERANCE" in c_long.reason_codes
 
@@ -653,24 +697,25 @@ def test_vertical_stackup_exact_fraction_tip_lip_and_stop_tolerance() -> None:
 
 
 def test_mouth_opening_classification_and_lookup_filtering() -> None:
-    # required_drill_length = 10 + 5 + 4 = 19.0 mm across all 4 kits; vary handpiece_head_height_mm.
+    # Reach = 10 + 5 + 4 + tip 0.5 = 19.5 mm and the declared drill is W = 20.0 mm across all
+    # 4 kits; vary handpiece_head_height_mm. The selected drill (W + head) sets the boundary.
     def _kit(ref: str, hp_h: float) -> Dict[str, Any]:
-        return {
+        return _declared({
             "kit_ref": ref,
             "compatible_implant_refs": ["ALPHA-IMP-4010"],
             "compatible_sleeve_refs": ["ALPHA-SLV-50"],
-            "available_drill_lengths_mm": [19.0],
+            "available_drill_lengths_mm": [20.0],
             "handpiece_head_height_mm": hp_h,
             "key_od_mm": 4.8,
             "final_drill_diameter_mm": 4.0,
-        }
+        }, working=20.0)
 
     bundle = _make_verified_bundle(
         drill_kits=[
-            _kit("KIT-CLEAR", 16.0),     # total = 35.0 == 40.0 - 5.0 -> CLEAR
-            _kit("KIT-WARN-LO", 16.1),   # total = 35.1 > 35.0 -> POSTERIOR_MOLAR_ACCESS_WARNING
-            _kit("KIT-WARN-HI", 21.0),   # total = 40.0 == 40.0 -> POSTERIOR_MOLAR_ACCESS_WARNING
-            _kit("KIT-BLOCK", 21.1),     # total = 40.1 > 40.0 -> INSUFFICIENT_OPENING (blocked)
+            _kit("KIT-CLEAR", 15.0),     # actual = 35.0 == 40.0 - 5.0 -> CLEAR
+            _kit("KIT-WARN-LO", 15.1),   # actual = 35.1 > 35.0 -> POSTERIOR_MOLAR_ACCESS_WARNING
+            _kit("KIT-WARN-HI", 20.0),   # actual = 40.0 == 40.0 -> POSTERIOR_MOLAR_ACCESS_WARNING
+            _kit("KIT-BLOCK", 20.1),     # actual = 40.1 > 40.0 -> INSUFFICIENT_OPENING (blocked)
         ]
     )
     matrix = build_kit_compatibility_matrix([bundle])
@@ -713,7 +758,7 @@ def test_step_working_length_and_collar_validation() -> None:
     assert "DRILL_LENGTH_OUT_OF_STOP_TOLERANCE" in c1.reason_codes
 
     b2 = _make_verified_bundle()
-    b2["drill_kit"]["drill_protocol"][0]["steps"][-1]["working_length_mm"] = 19.5
+    b2["drill_kit"]["drill_protocol"][0]["steps"][-1]["working_length_mm"] = 20.0
     b2["drill_kit"]["drill_protocol"][0]["steps"][-1]["collar_height_mm"] = 0.2  # expected 0.5
     c2 = _find_combo(build_kit_compatibility_matrix([b2]), "ALPHA-IMP-4010", "ALPHA-SLV-50", "ALPHA-KIT-1")
     assert "DRILL_PROTOCOL_INVALID" in c2.reason_codes
@@ -860,11 +905,11 @@ def test_frozen_matrix_and_strict_json_serialization() -> None:
 def test_dental_diameter_symbol_and_step_code_refs_and_lookup_validation() -> None:
     bundle = _make_verified_bundle(
         implants=[{"component": "implant", "ref": "\u00d83.8-10", "diameter_mm": 3.8, "length_mm": 10.0}],
-        drill_kit={
+        drill_kit=_declared({
             "kit_ref": "ALPHA-KIT-DIA",
             "compatible_implant_refs": ["\u00d83.8-10"],
             "compatible_sleeve_refs": ["ALPHA-SLV-50"],
-            "available_drill_lengths_mm": [19.0],
+            "available_drill_lengths_mm": [20.0],
             "handpiece_head_height_mm": 15.0,
             "key_od_mm": 4.8,
             "key_id_mm": 4.0,
@@ -874,11 +919,12 @@ def test_dental_diameter_symbol_and_step_code_refs_and_lookup_validation() -> No
                     "sleeve_ref": "ALPHA-SLV-50",
                     "steps": [
                         {"drill_ref": "A-DRL-1", "role": "pilot", "diameter_mm": 2.0},
-                        {"drill_ref": "A-DRL-2", "role": "final", "diameter_mm": 3.8},
+                        {"drill_ref": "A-DRL-2", "role": "twist", "diameter_mm": 3.0},
+                        {"drill_ref": "A-DRL-3", "role": "final", "diameter_mm": 3.8},
                     ],
                 }
             ],
-        },
+        }, working=20.0),
     )
     matrix = build_kit_compatibility_matrix([bundle])
     hits = matrix.lookup_compatible_kits("\u00d83.8-10")
@@ -1006,16 +1052,16 @@ def test_tip_length_and_actual_drill_length_enforce_mouth_opening() -> None:
                 "lip": {"diameter_mm": 6.6, "height_mm": 0.5},
             }
         ],
-        drill_kit={
+        drill_kit=_declared({
             "kit_ref": "ALPHA-KIT-1",
             "compatible_implant_refs": ["ALPHA-IMP-4010"],
             "compatible_sleeve_refs": ["ALPHA-SLV-50"],
-            "available_drill_lengths_mm": [20.5],
+            "available_drill_lengths_mm": [21.0],
             "drill_tip_length_mm": 1.0,
             "handpiece_head_height_mm": 20.0,
             "key_od_mm": 4.8,
             "final_drill_diameter_mm": 4.0,
-        },
+        }, working=21.0),
     )
     c_tip = _find_combo(build_kit_compatibility_matrix([b_tip]), "ALPHA-IMP-4010", "ALPHA-SLV-50", "ALPHA-KIT-1")
     assert c_tip.compatible is False
@@ -1025,7 +1071,7 @@ def test_tip_length_and_actual_drill_length_enforce_mouth_opening() -> None:
 
     # Nominal fits (19.5 + 20.0 = 39.5 <= 40.0), but shortest available drill 20.2 -> 40.2 > 40.0 blocks!
     b_act = _make_verified_bundle(
-        drill_kit={
+        drill_kit=_declared({
             "kit_ref": "ALPHA-KIT-1",
             "compatible_implant_refs": ["ALPHA-IMP-4010"],
             "compatible_sleeve_refs": ["ALPHA-SLV-50"],
@@ -1034,7 +1080,7 @@ def test_tip_length_and_actual_drill_length_enforce_mouth_opening() -> None:
             "handpiece_head_height_mm": 20.0,
             "key_od_mm": 4.8,
             "final_drill_diameter_mm": 4.0,
-        }
+        }, working=20.2)
     )
     c_act = _find_combo(
         build_kit_compatibility_matrix([b_act], stop_tolerance_mm=1.0),

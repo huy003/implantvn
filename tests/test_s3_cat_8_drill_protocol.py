@@ -16,7 +16,9 @@ from ImplantVNLib.logic.drill_sequence_qc_step import (
 from ivn import catalog, report_data
 from ivn.drill_protocol import build_drilling_sequence
 from ivn.guide import GuideError
-from ivn.kit_compatibility_matrix import KitCompatibilityError, build_kit_compatibility_matrix
+from ivn.kit_compatibility_matrix import (
+    ALLOWED_GUIDANCE_TYPES, KitCompatibilityError, _stop_decision, build_kit_compatibility_matrix,
+)
 
 
 def _three_steps(mode, flat, tips=("0.3", "0.5", "0.7")):
@@ -86,16 +88,18 @@ def test_missing_final_length_cannot_use_flush_spare(mode, flat, collar):
 
 
 @pytest.mark.parametrize("flat", [True, False])
-def test_implicit_c_stop_cannot_infer_flush_collar(flat):
+@pytest.mark.parametrize("declared", [True, False])
+def test_implicit_c_stop_cannot_infer_flush_collar(flat, declared):
     data, kit, steps, reaches = _three_steps("c_stop", flat)
-    del kit["guidance_type"]
+    if not declared:
+        del kit["guidance_type"]
     kit["available_drill_lengths_mm"] = [float(reaches[-1])]
     for step in steps:
         del step["tip_length_mm"], step["working_length_mm"]
         step["collar_height_mm"] = 0
     combo = build_kit_compatibility_matrix([data]).blocked_combos[0]
-    assert "DRILL_PROTOCOL_INVALID" in combo.reason_codes
-    assert combo.stop_collar_height_mm is None
+    assert ("DRILL_PROTOCOL_INVALID" if declared else "MISSING_GUIDANCE_TYPE") in combo.reason_codes
+    assert combo.stop_collar_height_mm is combo.matched_drill_length_mm is None
 
 
 @pytest.fixture(scope="module")
@@ -243,3 +247,240 @@ def test_drill_template_describes_step_reach(tmp_path):
     for term in ("key_height_mm", "step.tip_length_mm", "drill_tip_length_mm", "allow_two_step_protocol",
                  "two_step_rationale", "c_stop", "sleeve_in_sleeve", "integrated_collar"):
         assert term in guide
+
+
+# ---------------------------------------------------------------------------
+# S3-CAT-8-FIX3: one depth rule for every data source
+# ---------------------------------------------------------------------------
+
+MODES = ("c_stop", "integrated_collar", "sleeve_in_sleeve")
+VENDOR = ("integrated_collar", "sleeve_in_sleeve")
+TOL = Fraction(1, 2)
+
+
+def _only_combo(data, **kwargs):
+    matrix = build_kit_compatibility_matrix([data], **kwargs)
+    combos = matrix.compatible_combos + matrix.blocked_combos
+    assert len(combos) == 1
+    _assert_combo_invariants(combos[0])
+    return combos[0]
+
+
+def _assert_combo_invariants(combo, mode=None):
+    """compatible <=> no reason; a collar is always W - R of the matched drill."""
+    assert combo.compatible is (not combo.reason_codes)
+    if combo.stop_collar_height_exact is None:
+        assert not combo.compatible
+        assert combo.matched_drill_length_exact is None and combo.stop_collar_height_mm is None
+    else:
+        collar = Fraction(combo.stop_collar_height_exact)
+        assert collar == (Fraction(combo.matched_drill_length_exact)
+                          - Fraction(combo.required_reach_with_tip_exact))
+        assert collar >= 0 and (collar > 0 or mode is None or mode in VENDOR)
+    text = format_compatibility_combo_rationale(combo)
+    assert ("PASS" in text) is combo.compatible and ("FAIL" in text) is (not combo.compatible)
+    if not combo.compatible and combo.stop_collar_height_exact is None:
+        assert "Cao cữ dừng: — mm" in text
+
+
+def _boundary(reach, direction):
+    w = float(reach) if not direction else math.nextafter(float(reach), direction * math.inf)
+    return w, Fraction(str(w)) - reach
+
+
+@pytest.mark.parametrize("mode", [*MODES, None, "unknown", "", True, 1])
+@pytest.mark.parametrize("gap", [Fraction(-1), -Fraction(1, 10**30), Fraction(0), Fraction(1, 10**30),
+                                 Fraction(1, 10), TOL, TOL + Fraction(1, 10**30)])
+def test_stop_decision_table(mode, gap):
+    reach = Fraction(41, 2)
+    known = type(mode) is str and mode in ALLOWED_GUIDANCE_TYPES
+    # Rule 3 and rule 4 hold whatever the lengths are.
+    assert _stop_decision(mode, None, reach, TOL) == (
+        ("DRILL_PROTOCOL_INVALID",) if known else ("MISSING_GUIDANCE_TYPE",), None)
+    reasons, collar = _stop_decision(mode, reach + gap, reach, TOL)
+    if not known:
+        assert (reasons, collar) == (("MISSING_GUIDANCE_TYPE",), None)
+    elif gap < 0 or (gap == 0 and mode == "c_stop"):
+        assert (reasons, collar) == (("DRILL_LENGTH_INSUFFICIENT",), None)
+    elif gap > TOL:
+        assert (reasons, collar) == (("DRILL_LENGTH_OUT_OF_STOP_TOLERANCE",), None)
+    else:
+        assert (reasons, collar) == ((), gap)
+        assert _stop_decision(mode, reach + gap, reach, TOL, gap) == ((), gap)
+        # Rule 5: a declared collar is W - R, so 0 is valid only when W == R.
+        for wrong in {Fraction(0), gap + Fraction(1, 10**30), Fraction(1, 5)} - {gap}:
+            assert _stop_decision(mode, reach + gap, reach, TOL, wrong) == (("DRILL_PROTOCOL_INVALID",), None)
+
+
+def _strip(data, kit, steps, source, w):
+    """Reduce a complete bundle to one of the weaker data sources."""
+    if source == "no_final_w":
+        del steps[-1]["working_length_mm"]
+        steps[-1].pop("collar_height_mm", None)
+    elif source == "geometry_only":
+        for step in steps:
+            for field in ("working_length_mm", "tip_length_mm", "collar_height_mm"):
+                step.pop(field, None)
+    elif source == "nominal_only":
+        kit["final_drill_diameter_mm"] = max(step["diameter_mm"] for step in steps)
+        del kit["drill_protocol"]
+    if source != "steps":
+        kit["available_drill_lengths_mm"] = [w]
+
+
+@pytest.mark.parametrize("flat", [True, False])
+@pytest.mark.parametrize("mode", [*MODES, None])
+@pytest.mark.parametrize("direction", [-1, 0, 1])
+@pytest.mark.parametrize("source", ["steps", "no_final_w", "geometry_only", "nominal_only"])
+def test_mode_boundary_source_table(three_step_sequences, mode, direction, source, flat):
+    data, kit, steps, reaches = _three_steps(mode or "c_stop", flat)
+    w, gap = _boundary(reaches[-1], direction)
+    steps[-1].update(working_length_mm=w, collar_height_mm=float(max(0, gap)))
+    kit["available_drill_lengths_mm"] = sorted({step["working_length_mm"] for step in steps})
+    if mode is None:
+        del kit["guidance_type"]
+    _strip(data, kit, steps, source, w)
+    for legacy_tip in ([False, True] if mode is None and source != "steps" else [False]):
+        if legacy_tip:  # the round-3 probe: no mode, no tip at all
+            del kit["drill_tip_length_mm"]
+            for step in steps:
+                step.pop("tip_length_mm", None)
+        combo = _only_combo(data)
+        _assert_combo_invariants(combo, mode)
+        valid = mode is not None and source == "steps" and (gap > 0 or (gap == 0 and mode in VENDOR))
+        assert combo.compatible is valid
+        if valid:
+            break
+        expected = ("MISSING_GUIDANCE_TYPE" if mode is None else
+                    "DRILL_PROTOCOL_INVALID" if source != "steps" else "DRILL_LENGTH_INSUFFICIENT")
+        assert expected in combo.reason_codes
+        assert combo.stop_collar_height_exact is combo.matched_drill_length_exact is None
+        if mode is not None:
+            assert _codes(data)  # the catalog gate blocks the same declared bundle
+    if not valid:
+        return
+
+    # Same collar in the matrix, the panel, the builder, validate, QC and the report.
+    assert not _codes(data)
+    original = three_step_sequences[mode, flat]
+    drills = list(original.kit.drills)
+    drills[-1] = replace(drills[-1], working_length_mm=w)
+    runtime = replace(original.kit, drills=tuple(drills),
+                      available_drill_lengths_mm=tuple(kit["available_drill_lengths_mm"]))
+    seq = build_drilling_sequence(original.plan, original.sleeve, runtime, original.catalog_review)
+    seq.validate()
+    evaluate_drilling_sequence_with_preset(seq)
+    report = report_data.build_drill_protocol_table(seq)["drilling_sequence"][-1]["collar_height_mm"]
+    assert Fraction(combo.stop_collar_height_exact) == gap
+    assert Fraction(combo.matched_drill_length_exact) == Fraction(str(w))
+    assert combo.stop_collar_height_mm == seq.steps[-1].collar_height_mm == report == float(gap)
+    collar_text = str(seq.steps[-1].collar_height_mm).removesuffix(".0")
+    assert f"Cao cữ dừng: {collar_text} mm" in format_compatibility_combo_rationale(combo)
+    if gap > 0:  # rule 5: collar 0 with W > R is invalid in every layer
+        steps[-1]["collar_height_mm"] = 0
+        assert "DRILL_COLLAR_HEIGHT_MISMATCH" in _codes(data)
+        blocked = _only_combo(data)
+        assert "DRILL_PROTOCOL_INVALID" in blocked.reason_codes and blocked.stop_collar_height_exact is None
+        forged = replace(seq.steps[-1], collar_height_mm=0.0)
+        _assert_detached_rejected(replace(seq, steps=seq.steps[:-1] + (forged,)))
+
+
+@pytest.mark.parametrize("flat", [True, False])
+@pytest.mark.parametrize("mode", ["unknown", "", None, True, 1, "C_STOP"])
+@pytest.mark.parametrize("source", ["steps", "no_final_w", "geometry_only", "nominal_only"])
+def test_unknown_mode_blocks_every_source(mode, source, flat):
+    data, kit, steps, reaches = _three_steps("integrated_collar", flat)
+    kit["guidance_type"] = mode
+    _strip(data, kit, steps, source, float(reaches[-1] + Fraction("0.1")))
+    with pytest.raises(KitCompatibilityError, match="INVALID_GUIDANCE_TYPE"):
+        build_kit_compatibility_matrix([data])
+
+
+# Round-3 audit probes (AUDIT-CAT8-R3), each against verified and demo matrices.
+
+def _r3_bundle(**kit_fields):
+    data, kit, steps, reaches = _three_steps("c_stop", True)
+    for field in ("guidance_type", "drill_stop", "drill_tip_length_mm", "drill_protocol"):
+        del kit[field]
+    for step in steps:
+        for field in ("working_length_mm", "tip_length_mm", "collar_height_mm"):
+            del step[field]
+    kit.update(kit_fields)
+    return data, steps
+
+
+@pytest.mark.parametrize("verified", [True, False])
+@pytest.mark.parametrize("lengths", [[19.8], [19.8, 20.0], [20.0], [math.nextafter(19.8, 0)]])
+@pytest.mark.parametrize("tip", [None, 0])
+@pytest.mark.parametrize("stop", [True, False])
+def test_r3_geometry_only_rows_are_never_compatible(verified, lengths, tip, stop):
+    reference = _three_steps("c_stop", True)[1]
+    data, steps = _r3_bundle(available_drill_lengths_mm=lengths)
+    kit = data["drill_kit"]
+    kit["drill_protocol"] = steps
+    if tip is not None:
+        kit["drill_tip_length_mm"] = tip
+    if stop:
+        kit["drill_stop"] = reference["drill_stop"]
+    combo = _only_combo(data, require_verified_vendor=verified)
+    assert Fraction(combo.required_reach_with_tip_exact) == Fraction("19.8")
+    assert not combo.compatible and combo.reason_codes == ("MISSING_GUIDANCE_TYPE",)
+    assert combo.matched_drill_length_exact is combo.stop_collar_height_exact is None
+    # Declaring the mode cannot rescue it either: W of the final step is still unknown.
+    kit.update(guidance_type="c_stop", drill_tip_length_mm=0.7, drill_stop=reference["drill_stop"])
+    declared = _only_combo(data, require_verified_vendor=verified)
+    assert "DRILL_PROTOCOL_INVALID" in declared.reason_codes
+    assert declared.matched_drill_length_exact is declared.stop_collar_height_exact is None
+
+
+@pytest.mark.parametrize("verified", [True, False])
+@pytest.mark.parametrize("length", [20.5, 20.6])
+@pytest.mark.parametrize("mode", [None, *MODES])
+def test_r3_kit_without_protocol_never_infers_working_length(verified, length, mode):
+    data, steps = _r3_bundle(final_drill_diameter_mm=3.8, drill_tip_length_mm=0.7,
+                             available_drill_lengths_mm=[length])
+    kit = data["drill_kit"]
+    if mode is not None:
+        kit["guidance_type"] = mode
+        kit.update({"sleeve_in_sleeve": dict(key_id_mm=4.1, key_od_mm=4.8, key_height_mm=1),
+                    "integrated_collar": dict(stopper_diameter_mm=5.1)}.get(mode, {}))
+    combo = _only_combo(data, require_verified_vendor=verified)
+    assert ("MISSING_GUIDANCE_TYPE" if mode is None else "DRILL_PROTOCOL_INVALID") in combo.reason_codes
+    assert combo.matched_drill_length_exact is combo.stop_collar_height_exact is None
+
+
+@pytest.mark.parametrize("flat", [True, False])
+@pytest.mark.parametrize("declared", [True, False])
+@pytest.mark.parametrize("direction", [0, 1])
+def test_r3_c_stop_needs_drill_stop_and_declared_mode(flat, declared, direction):
+    data, kit, steps, reaches = _three_steps("c_stop", flat)
+    w, gap = _boundary(reaches[-1], direction)
+    steps[-1].update(working_length_mm=w, collar_height_mm=float(gap))
+    kit["available_drill_lengths_mm"] = sorted({step["working_length_mm"] for step in steps})
+    if direction:
+        assert _only_combo(data).compatible
+    del kit["drill_stop"]
+    assert "INVALID_DRILL_STOP" in _codes(data)
+    if not declared:
+        del kit["guidance_type"]
+    combo = _only_combo(data)
+    assert ("MISSING_DRILL_STOP" if declared else "MISSING_GUIDANCE_TYPE") in combo.reason_codes
+    if not direction and declared:
+        assert "DRILL_LENGTH_INSUFFICIENT" in combo.reason_codes
+
+
+@pytest.mark.parametrize("declared", [True, False])
+@pytest.mark.parametrize("complete", [True, False])
+def test_r3_two_step_protocol_needs_authorization(declared, complete):
+    data, kit, steps, reaches = _three_steps("c_stop", True)
+    del steps[1]
+    if not declared:
+        del kit["guidance_type"]
+    if not complete:  # the legacy geometry-only shape that used to skip this check
+        if not declared:
+            del kit["drill_tip_length_mm"]
+        for step in steps:
+            for field in ("working_length_mm", "tip_length_mm", "collar_height_mm"):
+                del step[field]
+    with pytest.raises(KitCompatibilityError, match="SHORT_DRILL_PROTOCOL"):
+        build_kit_compatibility_matrix([data])
