@@ -806,7 +806,7 @@ def test_vision_qa_p0_phi_gate_notes_and_p1_missing_note_and_fit_meshes() -> Non
 def test_chairside_s2_x3_cancel_and_metrics_and_s2_x4_multi_button() -> None:
     from ImplantVNLib.ui.chairside_panel import ChairsidePanel
 
-    # S2-X3: ChairsidePanel.cancel calls reg_panel.cancel_auto() and _summary surfaces RMS/overlap
+    # S2-X3: ChairsidePanel.cancel calls reg_panel.cancel_auto(user_initiated=False) and _summary surfaces RMS/overlap
     cancel_auto = Mock()
     reg_panel = NS(
         cancel_auto=cancel_auto,
@@ -831,7 +831,7 @@ def test_chairside_s2_x3_cancel_and_metrics_and_s2_x4_multi_button() -> None:
     cp.shell = NS(guide_export_panel=guide_panel, reg_panel=reg_panel, _loading=False, _closing=False)
 
     cp.cancel()
-    cancel_auto.assert_called_once_with()
+    cancel_auto.assert_called_once_with(user_initiated=False)
 
     summary_text = cp._summary()
     assert "RMS 0.37 mm" in summary_text
