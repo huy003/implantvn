@@ -1908,7 +1908,8 @@ def generate_commercial_catalog_template(
                 "diameter_mm <= implant.diameter_mm, diameter_mm < sleeve.inner_diameter_mm, "
                 "working_length_mm in available_drill_lengths_mm and strictly > "
                 "implant.length_mm + sleeve.offset_mm + sleeve.height_mm + lip_height_mm + drill_tip_length_mm "
-                "(printed-collar mode; flush shoulder is rejected)."
+                "(printed-collar mode c_stop: flush shoulder is rejected; integrated_collar / sleeve_in_sleeve "
+                "vendor mechanical stops: working_length_mm == reach is valid and collar_height_mm must be absent or 0)."
             ),
         },
         "template_status": COMMERCIAL_TEMPLATE_PLACEHOLDER_LABEL,
@@ -3732,12 +3733,22 @@ def _validate_commercial_dicts(
                                 "Drill working_length_mm is shorter than implant + sleeve + lip + drill_tip depth.",
                             )
                         elif wl_frac == total_reach:
-                            add_err(
-                                "DRILL_FLUSH_SHOULDER_NO_COLLAR",
-                                "bundle",
-                                f"{sp}.working_length_mm",
-                                "Drill working_length_mm equals total reach (collar_height_mm == 0); flush shoulder is prohibited in printed-collar mode.",
-                            )
+                            if mode == "c_stop":
+                                add_err(
+                                    "DRILL_FLUSH_SHOULDER_NO_COLLAR",
+                                    "bundle",
+                                    f"{sp}.working_length_mm",
+                                    "Drill working_length_mm equals total reach (collar_height_mm == 0); flush shoulder is prohibited in printed-collar mode.",
+                                )
+                            elif collar_mm is not None and _dec(collar_mm) > 0:
+                                # Vendor mechanical stop (integrated_collar / sleeve_in_sleeve):
+                                # flush shoulder is valid, but then there is no printed collar.
+                                add_err(
+                                    "DRILL_COLLAR_HEIGHT_MISMATCH",
+                                    "bundle",
+                                    f"{sp}.collar_height_mm",
+                                    "Drill collar_height_mm must be absent or 0 when working_length_mm equals total drill depth (flush vendor mechanical stop).",
+                                )
                         elif collar_mm is not None:
                             if _dec(collar_mm) <= 0:
                                 add_err(
