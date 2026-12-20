@@ -515,7 +515,10 @@ def _validate_https_url(url: Any) -> Optional[Tuple[str, str]]:
         return ("PROVENANCE_INVALID_URL", "provenance.manufacturer_pdf_url must not contain whitespace.")
     if "\\" in url:
         return ("PROVENANCE_INVALID_URL", "provenance.manufacturer_pdf_url must not contain backslashes.")
-    parsed = urlsplit(url)
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return ("PROVENANCE_INVALID_URL", "Invalid manufacturer document URL.")
     if parsed.scheme.lower() != "https" or not url.lower().startswith("https://"):
         return ("PROVENANCE_URL_NOT_HTTPS", "provenance.manufacturer_pdf_url must use strict https:// scheme.")
     if _HOST_PATH_RE.search(url):
@@ -1671,8 +1674,12 @@ def validate_provenance(
             and not (type(kit_tip) is int and abs(kit_tip) > sys.float_info.max)
         ):
             kit_tip_f = float(kit_tip)
-            if math.isfinite(kit_tip_f) and 0.05 <= kit_tip_f <= 10.0:
+            if math.isfinite(kit_tip_f) and Fraction("0.05") <= Fraction(str(kit_tip_f)) <= 10:
                 kit_tip_frac = Fraction(str(kit_tip_f))
+        if kit_tip_frac is None:
+            errors.append(_make_finding("INVALID_DRILL_TIP_LENGTH", "provenance",
+                                        "$.drill_kit.drill_tip_length_mm",
+                                        "Kit tip must be a finite number in [0.05, 10] mm."))
 
         protocols = kit.get("drill_protocol")
         if isinstance(protocols, list):
@@ -1711,7 +1718,8 @@ def validate_provenance(
                         and not (type(st_tip) is int and abs(st_tip) > sys.float_info.max)
                     )
                     st_tip_f = float(st_tip) if valid_num else math.nan
-                    if not (valid_num and math.isfinite(st_tip_f) and 0.05 <= st_tip_f <= 10.0):
+                    if not (valid_num and math.isfinite(st_tip_f)
+                            and Fraction("0.05") <= Fraction(str(st_tip_f)) <= 10):
                         errors.append(
                             _make_finding(
                                 "INVALID_DRILL_TIP_LENGTH",
@@ -1720,13 +1728,13 @@ def validate_provenance(
                                 "Drill step tip_length_mm must be a finite number in [0.05, 10.0] mm.",
                             )
                         )
-                    elif kit_tip_frac is not None and Fraction(str(st_tip_f)) != kit_tip_frac:
+                    elif kit_tip_frac is not None and Fraction(str(st_tip_f)) > kit_tip_frac:
                         errors.append(
                             _make_finding(
                                 "DRILL_TIP_LENGTH_MISMATCH",
                                 "provenance",
                                 f"{step_path}.tip_length_mm",
-                                "Drill step tip_length_mm must match drill_kit.drill_tip_length_mm used in stack-up math.",
+                                "Drill step tip_length_mm exceeds the kit tip envelope.",
                             )
                         )
 
@@ -2087,6 +2095,12 @@ def _assemble_catalog_from_inputs(
                         "meta.drill_kit.compatible_implant_refs does not match parsed --implants CSV refs.",
                     )
                 )
+        # CSV rows are grouped into structured protocols. Scope the audit
+        # supplied in the kit metadata to the generated protocol records.
+        audit = {k: kit.pop(k) for k in ("allow_two_step_protocol", "two_step_rationale") if k in kit}
+        if audit:
+            for protocol in protocols:
+                protocol.update(audit)
         kit["drill_protocol"] = protocols
         catalog["drill_kit"] = kit
     else:

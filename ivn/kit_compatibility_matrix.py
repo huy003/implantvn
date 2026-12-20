@@ -55,8 +55,10 @@ from typing import Any, Dict, FrozenSet, List, Optional, Tuple
 import unicodedata
 
 from .catalog import (
+    ALLOWED_GUIDANCE_TYPES,
     REQUIRED_UNIT,
     _PLACEHOLDER_TOKENS,
+    _protocol_audit_error,
     scan_catalog_f06,
     scan_catalog_phi,
     scan_placeholder_markers,
@@ -174,6 +176,10 @@ COMPATIBILITY_REASON_CODES: Tuple[str, ...] = (
     "UNMODELLED_PARTIAL_DEPTH_ROLE",
     "DRILL_PROTOCOL_INVALID",
     "DRILL_EXCEEDS_SLEEVE_ID",
+    "DRILL_EXCEEDS_SLEEVE_BORE",
+    "STOPPER_CANNOT_SEAT_ON_SLEEVE",
+    "INVALID_KEY_GEOMETRY",
+    "INVALID_KEY_HEIGHT",
     "KEY_EXCEEDS_SLEEVE_ID",
     "DRILL_EXCEEDS_KEY_ID",
     "DRILL_EXCEEDS_STOP_BORE",
@@ -188,6 +194,10 @@ COMPATIBILITY_REASON_CODES: Tuple[str, ...] = (
 )
 
 COMPATIBILITY_REASON_VI: Dict[str, str] = {
+    "DRILL_EXCEEDS_SLEEVE_BORE": "Mũi khoan chạm hoặc vượt lỗ trong ống dẫn.",
+    "STOPPER_CANNOT_SEAT_ON_SLEEVE": "Cữ tích hợp không tựa được trên ống dẫn.",
+    "INVALID_KEY_GEOMETRY": "Thiếu hoặc sai đường kính trong và ngoài của thìa dẫn hướng.",
+    "INVALID_KEY_HEIGHT": "Thiếu chiều cao thìa dẫn hướng trên ống.",
     "CROSS_KIT_MISMATCH": (
         "Tổ hợp implant / ống dẫn (sleeve) / bộ mũi khoan (kit) không cùng hãng hoặc không "
         "được khai báo đồng thời trong danh sách tương thích của kit."
@@ -314,6 +324,8 @@ class _ParsedSleeve:
     lip_diameter_mm: Optional[Fraction]
     key_od_mm: Optional[Fraction]
     key_id_mm: Optional[Fraction]
+    key_height_mm: Optional[Fraction]
+    stopper_diameter_mm: Optional[Fraction]
 
 
 @dataclass(frozen=True)
@@ -324,6 +336,7 @@ class _ParsedStep:
     working_length_mm: Optional[Fraction]
     collar_height_mm: Optional[Fraction]
     is_countersink: bool
+    tip_length_mm: Fraction
 
 
 @dataclass(frozen=True)
@@ -334,6 +347,8 @@ class _ParsedProtocol:
     key_od_mm: Optional[Fraction]
     key_id_mm: Optional[Fraction]
     flat_mode: bool
+    key_height_mm: Optional[Fraction] = None
+    stopper_diameter_mm: Optional[Fraction] = None
 
 
 @dataclass(frozen=True)
@@ -357,6 +372,9 @@ class _ParsedKit:
     has_structured_protocols: bool
     final_drill_diameter_mm: Optional[Fraction]
     extra_roles: Tuple[str, ...]
+    guidance_type: str
+    key_height_mm: Optional[Fraction]
+    stopper_diameter_mm: Optional[Fraction]
 
 
 @dataclass(frozen=True)
@@ -993,14 +1011,57 @@ def _parse_ref_list(raw: Any, *, field_name: str) -> FrozenSet[str]:
     return frozenset(refs)
 
 
-def _parse_steps(raw_steps: Any, *, field_prefix: str) -> Tuple[_ParsedStep, ...]:
-    if type(raw_steps) is not list or not raw_steps:
-        raise KitCompatibilityError("INVALID_DRILL_PROTOCOL", f"{field_prefix} must be a non-empty list of drill steps.")
+def _optional_dimension(record: dict, field: str) -> Optional[Fraction]:
+    if field not in record:
+        return None
+    return _to_exact_fraction(record[field], field_name=field)
+
+
+def _declares_step_tip(protocols: Any) -> bool:
+    """Check the whole kit, including protocols other than the current pairing."""
+    if type(protocols) is list:
+        for entry in protocols:
+            if type(entry) is dict:
+                steps = entry.get("steps", [entry])
+                if type(steps) is list and any(type(s) is dict and "tip_length_mm" in s for s in steps):
+                    return True
+    return False
+
+
+def _parse_tip(raw: Any, *, nominal_only: bool = False) -> Fraction:
+    try:
+        tip = _to_exact_fraction(raw, field_name="tip_length_mm", allow_zero=nominal_only)
+    except KitCompatibilityError:
+        raise KitCompatibilityError("INVALID_DRILL_TIP_LENGTH", "A finite drill tip is required.") from None
+    if not (nominal_only and tip == 0) and not Fraction("0.05") <= tip <= 10:
+        raise KitCompatibilityError("INVALID_DRILL_TIP_LENGTH", "Tip must be in [0.05, 10] mm.")
+    return tip
+
+
+def _parse_steps(raw_steps: Any, *, field_prefix: str, audit: dict, kit_tip: Fraction) -> Tuple[_ParsedStep, ...]:
+    if type(raw_steps) is not list or len(raw_steps) < 2:
+        raise KitCompatibilityError("INVALID_DRILL_PROTOCOL", f"{field_prefix} needs at least two drill steps.")
+    allow = audit.get("allow_two_step_protocol", False)
+    error = _protocol_audit_error(allow, audit.get("two_step_rationale"))
+    if error:
+        raise KitCompatibilityError(error, "Invalid two-step protocol audit.")
+    # Legacy radial-only rows describe geometry without an executable sequence.
+    geometry_only = kit_tip == 0 and all(
+        type(s) is dict and "working_length_mm" not in s and "tip_length_mm" not in s for s in raw_steps)
+    if len(raw_steps) == 2 and not allow and not geometry_only:
+        raise KitCompatibilityError("SHORT_DRILL_PROTOCOL", "Two-step protocol needs explicit authorization.")
     parsed: List[_ParsedStep] = []
     for idx, entry in enumerate(raw_steps):
         sp = f"{field_prefix}[{idx}]"
         if type(entry) is not dict:
             raise KitCompatibilityError("INVALID_DRILL_STEP", f"{sp} must be a dict object.")
+        if "guidance_type" in entry:
+            raise KitCompatibilityError("INVALID_GUIDANCE_TYPE", "Only drill_kit can set guidance_type.")
+        if "allow_two_step_protocol" in entry or "two_step_rationale" in entry:
+            raise KitCompatibilityError("INVALID_DRILL_PROTOCOL", "Two-step audit belongs on the protocol.")
+        tip = kit_tip if "tip_length_mm" not in entry else _parse_tip(entry["tip_length_mm"])
+        if tip > kit_tip:
+            raise KitCompatibilityError("DRILL_STEP_TIP_EXCEEDS_KIT_ENVELOPE", "Step tip exceeds kit envelope.")
         drill_ref = _require_clean_str(entry.get("drill_ref"), field_name=f"{sp}.drill_ref")
         role = _normalize_drill_role(entry.get("role"))
         diam = _to_exact_fraction(entry.get("diameter_mm"), field_name=f"{sp}.diameter_mm")
@@ -1025,8 +1086,11 @@ def _parse_steps(raw_steps: Any, *, field_prefix: str) -> Tuple[_ParsedStep, ...
                 working_length_mm=wl,
                 collar_height_mm=collar,
                 is_countersink=is_csk_raw,
+                tip_length_mm=tip,
             )
         )
+    if len(parsed) == 2 and (parsed[0].role not in ("initial", "pilot") or parsed[1].role != "final"):
+        raise KitCompatibilityError("DRILL_PROTOCOL_BAD_ROLE_ORDER", "Expected initial/pilot followed by final.")
     return tuple(parsed)
 
 
@@ -1086,13 +1150,17 @@ def _parse_kit(
                 avail_lengths.append(lf)
         avail_lengths.sort()
 
-    drill_tip_mm = Fraction(0)
-    if "drill_tip_length_mm" in kit_obj and kit_obj["drill_tip_length_mm"] is not None:
-        drill_tip_mm = _to_exact_fraction(
-            kit_obj["drill_tip_length_mm"],
-            field_name=f"{field_prefix}.drill_tip_length_mm",
-            allow_zero=True,
-        )
+    mode = kit_obj.get("guidance_type", "c_stop")
+    if type(mode) is not str or mode not in ALLOWED_GUIDANCE_TYPES:
+        raise KitCompatibilityError("INVALID_GUIDANCE_TYPE", "Unknown drill kit guidance type.")
+    if mode != "c_stop" and kit_obj.get("drill_stop") is not None:
+        raise KitCompatibilityError("CONFLICTING_GUIDANCE_FIELDS", "Only c_stop permits a separate drill_stop.")
+    # A zero nominal extension exists only in legacy matrix summaries. Never
+    # infer an envelope for a protocol with a declared step tip, even in demo mode.
+    proto_raw = kit_obj.get("drill_protocol")
+    nominal_only = "guidance_type" not in kit_obj and not _declares_step_tip(proto_raw)
+    raw_tip = kit_obj.get("drill_tip_length_mm", 0 if nominal_only else None)
+    drill_tip_mm = _parse_tip(raw_tip, nominal_only=nominal_only)
 
     hp_head_mm: Optional[Fraction] = None
     hp_head_candidates: List[Fraction] = []
@@ -1161,7 +1229,6 @@ def _parse_kit(
 
     protocols: List[_ParsedProtocol] = []
     has_structured_protocols = False
-    proto_raw = kit_obj.get("drill_protocol")
     if proto_raw is not None:
         if type(proto_raw) is not list:
             raise KitCompatibilityError("INVALID_DRILL_PROTOCOL", f"{field_prefix}.drill_protocol must be a list.")
@@ -1171,7 +1238,8 @@ def _parse_kit(
                 for x in proto_raw
             )
             if is_flat:
-                steps = _parse_steps(proto_raw, field_prefix=f"{field_prefix}.drill_protocol")
+                steps = _parse_steps(proto_raw, field_prefix=f"{field_prefix}.drill_protocol",
+                                     audit=kit_obj, kit_tip=drill_tip_mm)
                 protocols.append(
                     _ParsedProtocol(
                         implant_ref=None,
@@ -1184,6 +1252,8 @@ def _parse_kit(
                 )
             else:
                 has_structured_protocols = True
+                if "allow_two_step_protocol" in kit_obj or "two_step_rationale" in kit_obj:
+                    raise KitCompatibilityError("INVALID_DRILL_PROTOCOL", "Structured audit belongs on each protocol.")
                 seen_pairs: set[Tuple[str, str]] = set()
                 for p_idx, p_entry in enumerate(proto_raw):
                     pp = f"{field_prefix}.drill_protocol[{p_idx}]"
@@ -1198,7 +1268,10 @@ def _parse_kit(
                             f"{pp} duplicates an existing (implant_ref, sleeve_ref) protocol entry.",
                         )
                     seen_pairs.add(pair)
-                    p_steps = _parse_steps(p_entry.get("steps"), field_prefix=f"{pp}.steps")
+                    if "guidance_type" in p_entry:
+                        raise KitCompatibilityError("INVALID_GUIDANCE_TYPE", "Only drill_kit can set guidance_type.")
+                    p_steps = _parse_steps(p_entry.get("steps"), field_prefix=f"{pp}.steps",
+                                           audit=p_entry, kit_tip=drill_tip_mm)
                     p_kod, p_kid = _parse_key_dims(p_entry, field_prefix=pp)
                     protocols.append(
                         _ParsedProtocol(
@@ -1208,6 +1281,8 @@ def _parse_kit(
                             key_od_mm=p_kod,
                             key_id_mm=p_kid,
                             flat_mode=False,
+                            key_height_mm=_optional_dimension(p_entry, "key_height_mm"),
+                            stopper_diameter_mm=_optional_dimension(p_entry, "stopper_diameter_mm"),
                         )
                     )
 
@@ -1243,6 +1318,9 @@ def _parse_kit(
         has_structured_protocols=has_structured_protocols,
         final_drill_diameter_mm=final_drill_diam,
         extra_roles=tuple(extra_roles),
+        guidance_type=mode,
+        key_height_mm=_optional_dimension(kit_obj, "key_height_mm"),
+        stopper_diameter_mm=_optional_dimension(kit_obj, "stopper_diameter_mm"),
     )
 
 
@@ -1381,6 +1459,21 @@ def _evaluate_combo(
         add_reason("DRILL_PROTOCOL_INVALID")
 
     sleeve_id = sleeve.inner_diameter_mm
+    key_height = Fraction(0)
+    sources = (matched_proto, sleeve, kit)
+    if kit.guidance_type == "sleeve_in_sleeve":
+        if eff_key_od is None or eff_key_id is None:
+            add_reason("INVALID_KEY_GEOMETRY")
+        height = next((s.key_height_mm for s in sources if s and s.key_height_mm is not None), None)
+        if height is None:
+            add_reason("INVALID_KEY_HEIGHT")
+        else:
+            key_height = height
+    elif kit.guidance_type == "integrated_collar":
+        eff_key_od = eff_key_id = None
+        stopper = next((s.stopper_diameter_mm for s in sources if s and s.stopper_diameter_mm is not None), None)
+        if stopper is None or stopper <= sleeve_id:
+            add_reason("STOPPER_CANNOT_SEAT_ON_SLEEVE")
     radial_clearance: Optional[Fraction] = None
     drill_to_key_radial: Optional[Fraction] = None
     clearance_mode = "missing"
@@ -1394,6 +1487,8 @@ def _evaluate_combo(
         # Never permit a drill wider than or equal to the sleeve inner diameter.
         if final_drill_diam >= sleeve_id:
             add_reason("DRILL_EXCEEDS_SLEEVE_ID")
+            if kit.guidance_type == "integrated_collar":
+                add_reason("DRILL_EXCEEDS_SLEEVE_BORE")
         if kit.drill_stop_inner_mm is not None and final_drill_diam >= kit.drill_stop_inner_mm:
             add_reason("DRILL_EXCEEDS_STOP_BORE")
 
@@ -1433,9 +1528,10 @@ def _evaluate_combo(
 
     # 4. Vertical Stack-Up & Total Drilling Depth Budget (exact Fraction)
     required_drill_len = (
-        implant.length_mm + sleeve.offset_mm + sleeve.height_mm + sleeve.lip_height_mm
+        implant.length_mm + sleeve.offset_mm + sleeve.height_mm + sleeve.lip_height_mm + key_height
     )
-    required_reach_with_tip = required_drill_len + kit.drill_tip_length_mm
+    longest_tip = max(s.tip_length_mm for s in matched_proto.steps) if matched_proto else kit.drill_tip_length_mm
+    required_reach_with_tip = required_drill_len + longest_tip
     free_drilling_dist = sleeve.offset_mm + implant.length_mm
 
     max_apical_dev: Optional[float] = None
@@ -1462,7 +1558,12 @@ def _evaluate_combo(
     if not kit.available_drill_lengths_mm:
         add_reason("MISSING_DRILL_LENGTHS")
     else:
-        long_enough = [dl for dl in kit.available_drill_lengths_mm if dl >= required_reach_with_tip]
+        # Preserve nominal-only matrix matching. A fully specified protocol
+        # cannot use a flush collar even if another listed length is adequate.
+        nominal_only = kit.guidance_type == "c_stop" and (
+            matched_proto is None or all(s.working_length_mm is None for s in matched_proto.steps))
+        long_enough = [dl for dl in kit.available_drill_lengths_mm if dl > required_reach_with_tip
+                       or (nominal_only and dl == required_reach_with_tip)]
         if not long_enough:
             add_reason("DRILL_LENGTH_INSUFFICIENT")
         else:
@@ -1477,25 +1578,26 @@ def _evaluate_combo(
     max_step_working_len: Optional[Fraction] = None
     if matched_proto is not None:
         avail_set = set(kit.available_drill_lengths_mm)
-        upper_bound = required_reach_with_tip + stop_tolerance
         for step in matched_proto.steps:
+            step_reach = required_drill_len + step.tip_length_mm
+            upper_bound = step_reach + stop_tolerance
             if step.working_length_mm is not None:
                 if max_step_working_len is None or step.working_length_mm > max_step_working_len:
                     max_step_working_len = step.working_length_mm
                 if avail_set and step.working_length_mm not in avail_set:
                     add_reason("DRILL_LENGTH_OUT_OF_STOP_TOLERANCE")
-                if step.working_length_mm < required_reach_with_tip:
+                if step.working_length_mm <= step_reach:
                     add_reason("DRILL_LENGTH_INSUFFICIENT")
                 elif step.working_length_mm > upper_bound:
                     add_reason("DRILL_LENGTH_OUT_OF_STOP_TOLERANCE")
                 if (
-                    step.working_length_mm >= required_reach_with_tip
+                    step.working_length_mm >= step_reach
                     and step.collar_height_mm is not None
-                    and step.collar_height_mm != (step.working_length_mm - required_reach_with_tip)
+                    and step.collar_height_mm != (step.working_length_mm - step_reach)
                 ):
                     add_reason("DRILL_PROTOCOL_INVALID")
             elif step.collar_height_mm is not None:
-                if stop_collar_h is not None and step.collar_height_mm != stop_collar_h:
+                if matched_drill_len is not None and step.collar_height_mm != matched_drill_len - step_reach:
                     add_reason("DRILL_PROTOCOL_INVALID")
                 elif step.collar_height_mm > stop_tolerance:
                     add_reason("DRILL_LENGTH_OUT_OF_STOP_TOLERANCE")
@@ -1685,6 +1787,8 @@ def build_kit_compatibility_matrix(
         bp = f"bundle[{b_idx}]"
         if type(bundle) is not dict:
             raise KitCompatibilityError("INVALID_BUNDLE", f"{bp} must be an exact dict object.")
+        if "guidance_type" in bundle:
+            raise KitCompatibilityError("INVALID_GUIDANCE_TYPE", "Only drill_kit can set guidance_type.")
         _assert_exact_json_container_types(bundle, field_name=bp)
 
         # Zero-echo PHI & F06 scans ALWAYS run (even in demo_only mode).
@@ -1799,6 +1903,8 @@ def build_kit_compatibility_matrix(
                     raise KitCompatibilityError("INVALID_SLEEVE_LIP", f"{cp}.lip.diameter_mm must be > outer_diameter_mm.")
                 lip_d = l_diam
             s_kod, s_kid = _parse_key_dims(row, field_prefix=cp)
+            if "guidance_type" in row:
+                raise KitCompatibilityError("INVALID_GUIDANCE_TYPE", "Only drill_kit can set guidance_type.")
             sleeves.append(
                 _ParsedSleeve(
                     bundle_index=b_idx,
@@ -1814,6 +1920,8 @@ def build_kit_compatibility_matrix(
                     lip_diameter_mm=lip_d,
                     key_od_mm=s_kod,
                     key_id_mm=s_kid,
+                    key_height_mm=_optional_dimension(row, "key_height_mm"),
+                    stopper_diameter_mm=_optional_dimension(row, "stopper_diameter_mm"),
                 )
             )
 

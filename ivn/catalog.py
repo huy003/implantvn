@@ -23,7 +23,6 @@ from sys import float_info
 import tempfile
 from typing import Any
 import unicodedata
-from urllib.parse import urlsplit
 
 from .atomic_io import atomic_replace_with_retry
 from .phi_f06_guard import (
@@ -46,6 +45,7 @@ from .phi_f06_guard import (
 )
 
 REQUIRED_UNIT = "mm"
+ALLOWED_GUIDANCE_TYPES = ("c_stop", "sleeve_in_sleeve", "integrated_collar")
 REQUIRED_ITEM_FIELDS: tuple[str, ...] = (
     "manufacturer",
     "model",
@@ -311,6 +311,8 @@ def _read_and_validate_raw_catalog(path: str | os.PathLike[str]) -> tuple[dict[s
         raise CatalogError(f"Catalog chỉ hỗ trợ đơn vị '{REQUIRED_UNIT}', nhận {units!r}")
     nested_unit_errors = _scan_nested_units(raw, target="catalog", prefix="$", include_root=False)
     if nested_unit_errors:
+        if nested_unit_errors[0]["code"] == "INVALID_GUIDANCE_TYPE":
+            raise CatalogError("INVALID_GUIDANCE_TYPE: chỉ khai báo guidance_type trong drill_kit")
         raise CatalogError(
             f"Catalog có trường đơn vị (units) lồng nhau không khớp '{REQUIRED_UNIT}': "
             f"{nested_unit_errors[0]['field_path']}"
@@ -1741,7 +1743,7 @@ def _scan_nested_units(
     prefix: str = "$",
     include_root: bool = True,
 ) -> list[dict[str, str]]:
-    """Recursively reject any nested ``units`` key whose value is not exact ``'mm'`` (AUDIT-P1-03)."""
+    """Check nested units and reject guidance declarations outside drill_kit."""
     findings: list[dict[str, str]] = []
 
     def walk(node: Any, path: str, depth: int) -> None:
@@ -1752,6 +1754,11 @@ def _scan_nested_units(
                 if depth == 0 and isinstance(key, str) and key in ("_FIELD_GUIDE", "_README"):
                     continue
                 child_path = f"{path}.{_safe_field_key(key)}"
+                if key == "guidance_type" and path != ("$" if target == "kit" else "$.drill_kit"):
+                    findings.append({
+                        "code": "INVALID_GUIDANCE_TYPE", "target": target, "field_path": child_path,
+                        "message": "guidance_type belongs only on drill_kit.",
+                    })
                 if key == "units" and (depth > 0 or include_root):
                     if type(val) is not str or val != REQUIRED_UNIT:
                         findings.append({
@@ -2083,6 +2090,69 @@ def _dec(value: float) -> Fraction:
     return Fraction(str(float(value)))
 
 
+def _positive_dimension(value: Any) -> bool:
+    return type(value) in (int, float) and 0 < value <= float_info.max
+
+
+def _tip_error(value: Any, envelope: Any = None) -> str | None:
+    if not _positive_dimension(value) or not Fraction("0.05") <= _dec(value) <= 10:
+        return "INVALID_DRILL_TIP_LENGTH"
+    if envelope is not None and _dec(value) > _dec(envelope):
+        return "DRILL_STEP_TIP_EXCEEDS_KIT_ENVELOPE"
+    return None
+
+
+def _protocol_audit_error(allow: Any, rationale: Any) -> str | None:
+    if type(allow) is not bool:
+        return "INVALID_ALLOW_TWO_STEP_PROTOCOL"
+    if allow or rationale is not None:
+        if (type(rationale) is not str or not 10 <= len(rationale.strip()) <= 500
+                or _has_forbidden_unicode(rationale)
+                or scan_catalog_phi(rationale) or scan_catalog_f06(rationale)
+                or scan_placeholder_markers(rationale)):
+            return "MISSING_TWO_STEP_RATIONALE"
+    return None
+
+
+def _protocol_fields(kit: dict, sleeve: dict, protocol: dict | None) -> dict:
+    """Bind a single protocol. A key's two diameters must come from the same record."""
+    audit = kit if protocol is None else protocol
+    sources = (protocol or {}, sleeve, kit)
+    mode = kit.get("guidance_type", "c_stop")
+    result = dict(guidance_type=mode,
+                  allow_two_step_protocol=audit.get("allow_two_step_protocol", False),
+                  two_step_rationale=audit.get("two_step_rationale"))
+    if mode == "sleeve_in_sleeve":
+        key = next((src for src in sources if "key_od_mm" in src or "key_id_mm" in src), {})
+        result.update(key_od_mm=key.get("key_od_mm"), key_id_mm=key.get("key_id_mm"),
+                      key_height_mm=next((src["key_height_mm"] for src in sources if "key_height_mm" in src), None))
+    elif mode == "integrated_collar":
+        result["stopper_diameter_mm"] = next(
+            (src["stopper_diameter_mm"] for src in sources if "stopper_diameter_mm" in src), None)
+    return result
+
+
+def _guidance_error(mode: Any, stop: Any, bore: float, *, key_od_mm: Any = None,
+                    key_id_mm: Any = None, key_height_mm: Any = None,
+                    stopper_diameter_mm: Any = None) -> str | None:
+    if type(mode) is not str or mode not in ALLOWED_GUIDANCE_TYPES:
+        return "INVALID_GUIDANCE_TYPE"
+    if mode != "c_stop" and stop is not None:
+        return "CONFLICTING_GUIDANCE_FIELDS"
+    if mode == "sleeve_in_sleeve":
+        if (not all(_positive_dimension(v) for v in (key_id_mm, key_od_mm))
+                or _dec(key_id_mm) >= _dec(key_od_mm)):
+            return "INVALID_KEY_GEOMETRY"
+        if _dec(key_od_mm) >= _dec(bore):
+            return "KEY_EXCEEDS_SLEEVE_ID"
+        if not _positive_dimension(key_height_mm):
+            return "INVALID_KEY_HEIGHT"
+    if mode == "integrated_collar":
+        if not _positive_dimension(stopper_diameter_mm) or _dec(stopper_diameter_mm) <= _dec(bore):
+            return "STOPPER_CANNOT_SEAT_ON_SLEEVE"
+    return None
+
+
 def _json_strict_equal(a: Any, b: Any, *, _depth: int = 0) -> bool:
     """Exact JSON equality distinguishing bool from int/float."""
     if _depth > _MAX_SCAN_DEPTH:
@@ -2202,6 +2272,8 @@ def _check_finite_number(
 
 def _is_valid_provenance_url(url: Any) -> bool:
     """Validate an optional vendor provenance HTTPS URL separately from ``scan_catalog_phi``."""
+    from urllib.parse import urlsplit
+
     if type(url) is not str or not (1 <= len(url) <= 512):
         return False
     if not url.isascii() or url != url.strip() or _has_forbidden_unicode(url):
@@ -2210,7 +2282,10 @@ def _is_valid_provenance_url(url: Any) -> bool:
         return False
     if "\\" in url or "?" in url or "#" in url or not url.startswith("https://"):
         return False
-    parsed = urlsplit(url)
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return False
     if parsed.scheme != "https" or parsed.query or parsed.fragment:
         return False
     if (
@@ -3032,7 +3107,7 @@ def _validate_commercial_dicts(
     # 5. Validate sleeves & accessory components.
     aliases = {"drill_sleeve": "sleeve", "model_pin": "pin"}
     comps_raw = catalog_raw.get("components")
-    sleeve_map: dict[str, dict[str, float]] = {}
+    sleeve_map: dict[str, dict[str, Any]] = {}
     seen_comp_refs: set[tuple[str, str]] = set()
     seen_comp_ids: set[str] = set()
     if not isinstance(comps_raw, list) or not comps_raw:
@@ -3210,6 +3285,7 @@ def _validate_commercial_dicts(
 
                 if _identifier(ref) and ref not in sleeve_map:
                     sleeve_map[ref] = {
+                        **row,
                         "inner_diameter_mm": inner if inner is not None else -1.0,
                         "outer_diameter_mm": outer if outer is not None else -1.0,
                         "height_mm": height if height is not None else -1.0,
@@ -3291,6 +3367,10 @@ def _validate_commercial_dicts(
         max_val=10.0,
         range_code="INVALID_DRILL_TIP_LENGTH",
     )
+    if (drill_tip_mm is None and kit_obj.get("drill_tip_length_mm") is not None
+            and errors[-1]["code"] != "INVALID_DRILL_TIP_LENGTH"):
+        add_err("INVALID_DRILL_TIP_LENGTH", kit_target, f"{kit_prefix}.drill_tip_length_mm",
+                "Kit tip must be a finite number in [0.05, 10] mm.")
 
     avail_lengths_raw = kit_obj.get("available_drill_lengths_mm")
     avail_lengths: set[Fraction] | None = None
@@ -3337,7 +3417,14 @@ def _validate_commercial_dicts(
     stop_inner_mm: float | None = None
     stop_outer_mm: float | None = None
     stop_raw = kit_obj.get("drill_stop")
-    if stop_raw is None:
+    mode = kit_obj.get("guidance_type", "c_stop")
+    if type(mode) is not str or mode not in ALLOWED_GUIDANCE_TYPES:
+        add_err("INVALID_GUIDANCE_TYPE", kit_target, f"{kit_prefix}.guidance_type", "Unknown drill kit guidance type.")
+    elif mode != "c_stop":
+        if stop_raw is not None:
+            add_err("CONFLICTING_GUIDANCE_FIELDS", kit_target, f"{kit_prefix}.drill_stop",
+                    "Only c_stop guidance permits a separate drill_stop.")
+    elif stop_raw is None:
         add_err("INVALID_DRILL_STOP", kit_target, f"{kit_prefix}.drill_stop", "Drill kit must include a valid drill_stop object for READY_FOR_L6.")
     elif not isinstance(stop_raw, dict):
         add_err("INVALID_DRILL_STOP", kit_target, f"{kit_prefix}.drill_stop", "drill_stop must be a JSON object.")
@@ -3382,6 +3469,9 @@ def _validate_commercial_dicts(
                 True,
             )]
         else:
+            if "allow_two_step_protocol" in kit_obj or "two_step_rationale" in kit_obj:
+                add_err("INVALID_DRILL_PROTOCOL", kit_target, kit_prefix,
+                        "Structured protocols require an individual two-step audit per protocol.")
             protocols_to_check = [
                 (f"{kit_prefix}.drill_protocol[{i}]", entry, False)
                 for i, entry in enumerate(proto_raw)
@@ -3408,7 +3498,7 @@ def _validate_commercial_dicts(
             imp_ref = p_entry.get("implant_ref")
             slv_ref = p_entry.get("sleeve_ref")
             imp_info: dict[str, float] | None = None
-            slv_info: dict[str, float] | None = None
+            slv_info: dict[str, Any] | None = None
             if not flat_mode:
                 if isinstance(imp_ref, bool) or not _identifier(imp_ref) or imp_ref not in implant_map:
                     add_err("PROTOCOL_REF_NOT_FOUND", "bundle", f"{p_path}.implant_ref", "drill_protocol implant_ref not found in catalog.items.")
@@ -3460,8 +3550,25 @@ def _validate_commercial_dicts(
                         f"{p_path}.sleeve_ref",
                         "drill_stop outer_diameter_mm must be strictly greater than sleeve inner_diameter_mm.",
                     )
-            if len(steps_raw) < 3:
+            fields = _protocol_fields(kit_obj, slv_info or {}, None if flat_mode else p_entry)
+            allow_two = fields["allow_two_step_protocol"]
+            audit_error = _protocol_audit_error(allow_two, fields["two_step_rationale"])
+            if audit_error:
+                add_err(audit_error, kit_target, p_path, "Two-step permission requires a bool and a documented rationale.")
+            if len(steps_raw) < 3 and allow_two is not True:
                 add_err("SHORT_DRILL_PROTOCOL", kit_target, steps_path, "Commercial drill_protocol must have >= 3 steps (initial/lance/pilot, twist, shaping/tap/final).")
+            key_height = Fraction(0)
+            key_id = None
+            if slv_info is not None and mode in ALLOWED_GUIDANCE_TYPES and stop_raw is None:
+                guidance_error = _guidance_error(
+                    mode, stop_raw, slv_info["inner_diameter_mm"], key_od_mm=fields.get("key_od_mm"),
+                    key_id_mm=fields.get("key_id_mm"), key_height_mm=fields.get("key_height_mm"),
+                    stopper_diameter_mm=fields.get("stopper_diameter_mm"))
+                if guidance_error:
+                    add_err(guidance_error, kit_target, p_path, "Invalid key geometry or stopper seating for this sleeve.")
+                elif mode == "sleeve_in_sleeve":
+                    key_height = _dec(fields["key_height_mm"])
+                    key_id = _dec(fields["key_id_mm"])
 
             prev_diam: Fraction | None = None
             prev_stage: int = -1
@@ -3475,6 +3582,17 @@ def _validate_commercial_dicts(
                     add_err("INVALID_DRILL_STEP", kit_target, sp, "Each drill step must be a JSON object.")
                     continue
                 step_count += 1
+                if "allow_two_step_protocol" in step or "two_step_rationale" in step:
+                    add_err("INVALID_DRILL_PROTOCOL", kit_target, sp, "Two-step audit belongs on the protocol.")
+                eff_tip = step.get("tip_length_mm")
+                if eff_tip is None:
+                    eff_tip = drill_tip_mm
+                else:
+                    tip_error = _tip_error(eff_tip, drill_tip_mm)
+                    if tip_error:
+                        add_err(tip_error, kit_target, f"{sp}.tip_length_mm",
+                                "Step tip must be in [0.05, 10] mm and within the kit envelope.")
+                        eff_tip = None
                 if "step_index" in step:
                     step_index_presence.append((True, f"{sp}.step_index"))
                     s_num = step["step_index"]
@@ -3536,6 +3654,9 @@ def _validate_commercial_dicts(
                             "drill_protocol step diameters must strictly increase.",
                         )
                     prev_diam = d_frac
+                    if key_id is not None and d_frac >= key_id:
+                        add_err("DRILL_EXCEEDS_KEY_ID", kit_target, f"{sp}.diameter_mm",
+                                "Drill diameter must be strictly smaller than key_id_mm.")
                     if imp_info is not None and imp_info["diameter_mm"] > 0 and d_frac > _dec(imp_info["diameter_mm"]):
                         add_err(
                             "DRILL_EXCEEDS_IMPLANT_DIAMETER",
@@ -3591,7 +3712,7 @@ def _validate_commercial_dicts(
                     if (
                         imp_info is not None
                         and slv_info is not None
-                        and drill_tip_mm is not None
+                        and eff_tip is not None
                         and imp_info["length_mm"] > 0
                         and slv_info["height_mm"] > 0
                         and slv_info["offset_mm"] >= 0
@@ -3601,7 +3722,7 @@ def _validate_commercial_dicts(
                             + _dec(slv_info["offset_mm"])
                             + _dec(slv_info["height_mm"])
                             + _dec(slv_info["lip_height_mm"])
-                            + _dec(drill_tip_mm)
+                            + key_height + _dec(eff_tip)
                         )
                         if wl_frac < total_reach:
                             add_err(
@@ -3648,6 +3769,9 @@ def _validate_commercial_dicts(
             if step_stages:
                 first_idx, first_stage, _first_role, first_path = step_stages[0]
                 last_idx, last_stage, _last_role, last_path = step_stages[-1]
+                if len(steps_raw) == 2 and (_first_role not in ("initial", "pilot") or _last_role != "final"):
+                    add_err("DRILL_PROTOCOL_BAD_ROLE_ORDER", kit_target, steps_path,
+                            "Two-step protocols require initial or pilot followed by final.")
                 if first_idx == 0 and first_stage > 1:
                     add_err(
                         "DRILL_PROTOCOL_BAD_ROLE_ORDER",

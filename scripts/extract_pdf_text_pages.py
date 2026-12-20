@@ -13,6 +13,9 @@ Backend chain (``--backend auto``):
 3. ``pdftotext`` CLI if available on ``PATH``.
 4. Pure-Python ``zlib`` PDF content-stream parser (FlateDecode/uncompressed streams,
    page-tree ordering, literal/hex/UTF-16BE strings, basic ToUnicode CMaps).
+
+Explicit ``--ocr`` or ``--backend vision-ocr`` runs local macOS Vision on up to
+50 pages. Selected results keep the document's original 1-based page numbers.
 """
 from __future__ import annotations
 
@@ -470,6 +473,127 @@ def _extract_with_pdfkit_swift(pdf_bytes: bytes) -> Tuple[str, List[str]]:
             raise RuntimeError("swift-pdfkit invalid page entry")
         texts.append(str(entry.get("text", "")))
     return "pdfkit-swift", texts
+
+
+_VISION_OCR_SWIFT_SCRIPT = r"""
+import Foundation
+import CoreGraphics
+import Vision
+
+let args = CommandLine.arguments
+guard args.count == 4, let doc = CGPDFDocument(URL(fileURLWithPath: args[1]) as CFURL),
+      !doc.isEncrypted || doc.isUnlocked, doc.numberOfPages > 0,
+      let dpi = Int(args[2]), (72...400).contains(dpi) else { exit(1) }
+let numbers: [Int]
+if args[3] == "all" {
+    guard doc.numberOfPages <= 50 else { exit(51) }
+    numbers = Array(1...doc.numberOfPages)
+} else {
+    numbers = args[3].split(separator: ",").map { Int($0) ?? 0 }
+}
+guard !numbers.isEmpty, numbers.allSatisfy({ (1...doc.numberOfPages).contains($0) }) else { exit(52) }
+guard numbers.count <= 50 else { exit(51) }
+let scale = CGFloat(dpi) / 72
+var pages = [[String: Any]]()
+for number in numbers {
+    autoreleasepool {
+        guard let page = doc.page(at: number) else { exit(52) }
+        let rect = page.getBoxRect(.cropBox)
+        let rotated = page.rotationAngle % 180 != 0
+        let w = ceil((rotated ? rect.height : rect.width) * scale)
+        let h = ceil((rotated ? rect.width : rect.height) * scale)
+        guard w.isFinite, h.isFinite, w > 0, h > 0, w <= 6000, h <= 6000,
+              w * h <= 36_000_000 else { exit(53) }
+        guard let ctx = CGContext(data: nil, width: Int(w), height: Int(h), bitsPerComponent: 8,
+                                  bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                                  bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { exit(1) }
+        let bounds = CGRect(x: 0, y: 0, width: w, height: h)
+        ctx.setFillColor(gray: 1, alpha: 1)
+        ctx.fill(bounds)
+        ctx.concatenate(page.getDrawingTransform(.cropBox, rect: bounds, rotate: 0, preserveAspectRatio: true))
+        ctx.drawPDFPage(page)
+        guard let image = ctx.makeImage() else { exit(1) }
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = .accurate
+        request.usesLanguageCorrection = false
+        do {
+            try VNImageRequestHandler(cgImage: image, options: [:]).perform([request])
+        } catch { exit(1) }
+        guard let results = request.results else { exit(1) }
+        let lines = results.compactMap { $0.topCandidates(1).first?.string }
+        pages.append(["page": number, "text": lines.joined(separator: "\n")])
+    }
+}
+let output = try JSONSerialization.data(withJSONObject: ["pages": pages])
+FileHandle.standardOutput.write(output)
+"""
+
+
+def _parse_ocr_pages(value: Optional[str]) -> Optional[List[int]]:
+    if value is None:
+        return None
+    error = PdfExtractError("INVALID_OCR_PAGES", "Use unique 1-based page numbers or ascending ranges.")
+    if type(value) is not str or not value.strip():
+        raise error
+    selected: Set[int] = set()
+    for part in value.split(","):
+        match = re.fullmatch(r"([1-9][0-9]{0,8})(?:-([1-9][0-9]{0,8}))?", part.strip())
+        if not match:
+            raise error
+        first, last = int(match[1]), int(match[2] or match[1])
+        if last < first:
+            raise error
+        if last - first + 1 + len(selected) > 50:
+            raise PdfExtractError("OCR_PAGE_LIMIT", "Select at most 50 pages for OCR.")
+        for number in range(first, last + 1):
+            if number in selected:
+                raise error
+            selected.add(number)
+    return sorted(selected)
+
+
+def _extract_with_vision_ocr_swift(
+    pdf_bytes: bytes, *, ocr_pages: Optional[List[int]], ocr_dpi: int
+) -> Tuple[List[int], List[str]]:
+    unavailable = PdfExtractError("VISION_OCR_UNAVAILABLE", "Local macOS Vision text recognition failed or is unavailable.")
+    swift_bin = shutil.which("swift") if sys.platform == "darwin" else None
+    if not swift_bin:
+        raise unavailable
+    selection = "all" if ocr_pages is None else ",".join(map(str, ocr_pages))
+    try:
+        with _write_verified_temp_pdf(pdf_bytes) as tmp_pdf:
+            proc = subprocess.run(
+                [swift_bin, "-e", _VISION_OCR_SWIFT_SCRIPT, os.fspath(tmp_pdf), str(ocr_dpi), selection],
+                shell=False, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                timeout=300, env={**os.environ, "PYTHONUTF8": "1"}, check=False,
+            )
+    except subprocess.TimeoutExpired:
+        raise PdfExtractError("OCR_TIMEOUT", "Vision OCR timed out.") from None
+    except (OSError, subprocess.SubprocessError):
+        raise unavailable from None
+    if proc.returncode == 51:
+        raise PdfExtractError("OCR_PAGE_LIMIT", "Select at most 50 pages for OCR.")
+    if proc.returncode == 52:
+        raise PdfExtractError("INVALID_OCR_PAGES", "OCR page selection is outside the document.")
+    if proc.returncode == 53:
+        raise PdfExtractError("OCR_PAGE_TOO_LARGE", "OCR raster exceeds 6000 pixels per side or 36 megapixels.")
+    if proc.returncode:
+        raise unavailable
+    try:
+        pages = json.loads(proc.stdout)["pages"]
+    except (TypeError, ValueError, KeyError, RecursionError):
+        raise unavailable from None
+    if not isinstance(pages, list) or not pages:
+        raise unavailable
+    if len(pages) > 50:
+        raise PdfExtractError("OCR_PAGE_LIMIT", "Select at most 50 pages for OCR.")
+    expected = ocr_pages if ocr_pages is not None else list(range(1, len(pages) + 1))
+    if len(pages) != len(expected) or any(
+        not isinstance(p, dict) or type(p.get("page")) is not int or p["page"] != n
+        or type(p.get("text")) is not str for n, p in zip(expected, pages)
+    ):
+        raise unavailable
+    return expected, [p["text"] for p in pages]
 
 
 def _extract_with_pdftotext(pdf_bytes: bytes) -> Tuple[str, List[str]]:
@@ -979,11 +1103,19 @@ def extract_pdf_pages(
     pdf_path: Path,
     *,
     backend: str = "auto",
+    ocr: bool = False,
+    ocr_pages: Optional[str] = None,
+    ocr_dpi: int = 200,
 ) -> Dict[str, Any]:
     """Audit *pdf_path*, extract page-indexed text, and return a zero-host-path payload."""
     audit, pdf_bytes = audit_and_read_pdf(pdf_path)
 
-    if backend == "auto":
+    selected_pages = _parse_ocr_pages(ocr_pages)
+    if type(ocr_dpi) is not int or not 72 <= ocr_dpi <= 400:
+        raise PdfExtractError("INVALID_OCR_DPI", "OCR resolution must be an integer from 72 to 400 dpi.")
+    if ocr is True or backend == "vision-ocr":
+        order = ("vision-ocr",)
+    elif backend == "auto":
         order = ("pypdf", "pdfkit", "pdftotext", "pure")
     elif backend in ("pypdf", "pdfkit", "pdftotext", "pure"):
         order = (backend,)
@@ -996,7 +1128,11 @@ def extract_pdf_pages(
 
     for candidate in order:
         try:
-            if candidate == "pypdf":
+            if candidate == "vision-ocr":
+                selected_pages, page_texts = _extract_with_vision_ocr_swift(
+                    pdf_bytes, ocr_pages=selected_pages, ocr_dpi=ocr_dpi)
+                used_backend = "macos-vision-ocr"
+            elif candidate == "pypdf":
                 used_backend, page_texts = _extract_with_pypdf(pdf_bytes)
             elif candidate == "pdfkit":
                 used_backend, page_texts = _extract_with_pdfkit_swift(pdf_bytes)
@@ -1028,8 +1164,13 @@ def extract_pdf_pages(
 
     pages_payload: List[Dict[str, Any]] = []
     non_empty = 0
+    is_ocr = used_backend == "macos-vision-ocr"
     for idx, text in enumerate(page_texts, start=1):
         clean_text = text.replace("\r\n", "\n").replace("\r", "\n")
+        if is_ocr and selected_pages is not None:
+            idx = selected_pages[idx - 1]
+            if _HOST_PATH_RE.search(clean_text):
+                raise PdfExtractError("OUTPUT_PATH_LEAK_BLOCKED", "Blocked OCR text containing a host path.")
         if clean_text.strip():
             non_empty += 1
         pages_payload.append({"page": idx, "text": clean_text})
@@ -1043,6 +1184,8 @@ def extract_pdf_pages(
         "non_empty_pages": non_empty,
         "pages": pages_payload,
     }
+    if is_ocr:
+        result["ocr_pages"] = selected_pages
     meta_probe = {k: v for k, v in result.items() if k != "pages"}
     if _HOST_PATH_RE.search(json.dumps(meta_probe, ensure_ascii=False, allow_nan=False)):
         raise PdfExtractError(
@@ -1066,10 +1209,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--backend",
-        choices=("auto", "pypdf", "pdfkit", "pdftotext", "pure"),
+        choices=("auto", "pypdf", "pdfkit", "pdftotext", "pure", "vision-ocr"),
         default="auto",
         help="PDF extraction backend selection (default: auto).",
     )
+    parser.add_argument("--ocr", action="store_true", help="Explicitly run local macOS Vision OCR.")
+    parser.add_argument("--ocr-pages", help="1-based pages and ranges, e.g. 1,3-5 (default all, up to 50).")
+    parser.add_argument("--ocr-dpi", default=200,
+                        type=lambda raw: int(raw) if re.fullmatch(r"[0-9]{2,3}", raw) else None,
+                        help="Raster resolution in dpi (72 to 400, default 200).")
     return parser
 
 
@@ -1085,7 +1233,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     "OUTPUT_CONFLICTS_WITH_INPUT",
                     "Target --out path must not match --pdf input path.",
                 )
-        payload = extract_pdf_pages(args.pdf, backend=args.backend)
+        payload = extract_pdf_pages(args.pdf, backend=args.backend, ocr=args.ocr,
+                                    ocr_pages=args.ocr_pages, ocr_dpi=args.ocr_dpi)
         if args.out is not None:
             _atomic_write_json(args.out, payload)
             print(
