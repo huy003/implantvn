@@ -260,10 +260,15 @@ def build_drilling_sequence(plan: ImplantPlan, sleeve: SleeveSpec, kit: Protocol
         if tip_error:
             raise GuideError(tip_error)
         exact_total = exact_nominal + _dec_frac(eff_tip)
-        # No tolerance on reach. A flush shoulder leaves no space for a collar.
+        # No tolerance on reach. In printed-collar mode (c_stop) a flush shoulder
+        # leaves no space for a collar. Vendor mechanical stops (integrated_collar,
+        # sleeve_in_sleeve) seat flush, so W == R is valid there (collar 0).
         # Compare in exact decimal rationals to eliminate spurious ~1e-15 mm collars
         # from IEEE 754 round-down on exact flush shoulders.
-        if length not in kit.available_drill_lengths_mm or _dec_frac(length) <= exact_total:
+        length_frac = _dec_frac(length)
+        too_short = (length_frac < exact_total if kit.guidance_type in ("integrated_collar", "sleeve_in_sleeve")
+                     else length_frac <= exact_total)
+        if length not in kit.available_drill_lengths_mm or too_short:
             raise GuideError("Chiều dài mũi ngoài kit hoặc không đủ cho chóp và cữ")
         tip_lengths[drill.ref] = float(eff_tip)
         tip_depths[drill.ref] = exact_total

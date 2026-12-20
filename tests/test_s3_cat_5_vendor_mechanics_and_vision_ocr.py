@@ -128,7 +128,8 @@ def test_guidance_type_only_on_kit(where):
     ("key_id_mm", 3.8, "DRILL_EXCEEDS_KEY_ID"),
     ("key_height_mm", None, "INVALID_KEY_HEIGHT"),
     ("key_height_mm", 0, "INVALID_KEY_HEIGHT"),
-    ("key_height_mm", 1.5, "DRILL_FLUSH_SHOULDER_NO_COLLAR"),
+    # Flush with a positive declared collar in a vendor mechanical-stop mode.
+    ("key_height_mm", 1.5, "DRILL_COLLAR_HEIGHT_MISMATCH"),
     ("key_height_mm", math.nextafter(1.5, 2), "DRILL_WORKING_LENGTH_INSUFFICIENT"),
 ])
 def test_exact_key_boundaries(field, value, code):
@@ -253,11 +254,12 @@ def test_exact_runtime_flush_and_nonzero_collar(tmp_path, monkeypatch):
     seq = real_plan.build_verified_drilling_sequence_for_session_impl(_fake_session())
     assert seq is not None
     first, last = seq.kit.drills
-    for length in (math.nextafter(21.5, 0), 21.5):
-        kit = replace(seq.kit, available_drill_lengths_mm=(length, 22),
-                      drills=(first, replace(last, working_length_mm=length)))
-        with pytest.raises(GuideError):
-            build_drilling_sequence(seq.plan, seq.sleeve, kit, seq.catalog_review)
+    # W < R is rejected (exact -1 ULP); here the key height counts in R (21.5).
+    short = math.nextafter(21.5, 0)
+    kit = replace(seq.kit, available_drill_lengths_mm=(short, 22),
+                  drills=(first, replace(last, working_length_mm=short)))
+    with pytest.raises(GuideError):
+        build_drilling_sequence(seq.plan, seq.sleeve, kit, seq.catalog_review)
     kit = replace(seq.kit, available_drill_lengths_mm=(21.6, 22),
                   drills=(first, replace(last, working_length_mm=21.6)))
     checked = build_drilling_sequence(seq.plan, seq.sleeve, kit, seq.catalog_review)
@@ -265,6 +267,75 @@ def test_exact_runtime_flush_and_nonzero_collar(tmp_path, monkeypatch):
     # A larger kit envelope must not replace either actual tip in the depth stack.
     shorter = replace(kit, drill_tip_length_mm=3.0, drills=(first, replace(last, tip_length_mm=0.7)))
     assert build_drilling_sequence(seq.plan, seq.sleeve, shorter, seq.catalog_review).steps == seq.steps
+
+
+def test_runtime_flush_shoulder_allowed_for_vendor_mechanical_stops(tmp_path, monkeypatch):
+    _install(tmp_path, monkeypatch, _bundle())
+    seq = real_plan.build_verified_drilling_sequence_for_session_impl(_fake_session())
+    assert seq is not None
+    first, last = seq.kit.drills
+    # sleeve_in_sleeve: reach of the last drill counts key_height (21.5 exact).
+    kit = replace(seq.kit, available_drill_lengths_mm=(21.5, 22),
+                  drills=(first, replace(last, working_length_mm=21.5)))
+    checked = build_drilling_sequence(seq.plan, seq.sleeve, kit, seq.catalog_review)
+    assert checked.steps[-1].collar_height_mm == 0.0
+    assert checked.steps[-1].tip_depth_mm == 21.5
+
+
+@pytest.mark.parametrize("mode", ["integrated_collar", "c_stop"])
+def test_runtime_flush_shoulder_integrated_collar_ok_and_c_stop_rejected(tmp_path, monkeypatch, mode):
+    _install(tmp_path, monkeypatch, _bundle(mode))
+    seq = real_plan.build_verified_drilling_sequence_for_session_impl(_fake_session())
+    assert seq is not None and seq.kit.guidance_type == mode
+    first, last = seq.kit.drills
+
+    def with_length(length):
+        return replace(seq.kit, available_drill_lengths_mm=(length, 22),
+                       drills=(first, replace(last, working_length_mm=length)))
+
+    # W < R (exact -1 ULP) is rejected in both modes.
+    with pytest.raises(GuideError):
+        build_drilling_sequence(seq.plan, seq.sleeve, with_length(math.nextafter(20.5, 0)), seq.catalog_review)
+    if mode == "integrated_collar":
+        checked = build_drilling_sequence(seq.plan, seq.sleeve, with_length(20.5), seq.catalog_review)
+        assert checked.steps[-1].collar_height_mm == 0.0
+    else:
+        with pytest.raises(GuideError):
+            build_drilling_sequence(seq.plan, seq.sleeve, with_length(20.5), seq.catalog_review)
+
+
+@pytest.mark.parametrize("mode", ["integrated_collar", "sleeve_in_sleeve"])
+def test_catalog_flush_shoulder_valid_for_vendor_stops(mode):
+    data = _bundle(mode)
+    steps = data["drill_kit"]["drill_protocol"][0]["steps"]
+    # Make the last step flush: reach is 20.5 (+1.0 key for sleeve_in_sleeve), W == R exactly.
+    reach = 21.5 if mode == "sleeve_in_sleeve" else 20.5
+    steps[-1].update(working_length_mm=reach, collar_height_mm=0.0)
+    data["drill_kit"]["available_drill_lengths_mm"] = sorted(
+        set(data["drill_kit"]["available_drill_lengths_mm"]) | {reach})
+    codes = _codes(data)
+    assert "DRILL_FLUSH_SHOULDER_NO_COLLAR" not in codes
+    assert "DRILL_COLLAR_HEIGHT_MISMATCH" not in codes
+    assert "DRILL_WORKING_LENGTH_INSUFFICIENT" not in codes
+    del steps[-1]["collar_height_mm"]  # absent is equally valid
+    assert not set(_codes(data)) & {"DRILL_FLUSH_SHOULDER_NO_COLLAR", "DRILL_COLLAR_HEIGHT_MISMATCH"}
+    # A positive collar on a flush step is inconsistent.
+    steps[-1]["collar_height_mm"] = 0.1
+    assert "DRILL_COLLAR_HEIGHT_MISMATCH" in _codes(data)
+    # W < R (exact -1 ULP) is insufficient.
+    steps[-1].update(working_length_mm=math.nextafter(reach, 0), collar_height_mm=0.0)
+    assert "DRILL_WORKING_LENGTH_INSUFFICIENT" in _codes(data)
+
+
+def test_catalog_flush_shoulder_still_rejected_for_c_stop():
+    data = _bundle("c_stop")
+    steps = data["drill_kit"]["drill_protocol"][0]["steps"]
+    steps[-1].update(working_length_mm=20.5, collar_height_mm=0.0)
+    data["drill_kit"]["available_drill_lengths_mm"] = sorted(
+        set(data["drill_kit"]["available_drill_lengths_mm"]) | {20.5})
+    assert "DRILL_FLUSH_SHOULDER_NO_COLLAR" in _codes(data)
+    steps[-1]["working_length_mm"] = math.nextafter(20.5, 0)
+    assert "DRILL_WORKING_LENGTH_INSUFFICIENT" in _codes(data)
 
 
 def test_metadata_swap_during_builder(tmp_path, monkeypatch):
