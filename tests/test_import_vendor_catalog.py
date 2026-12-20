@@ -208,6 +208,70 @@ def test_committed_templates_are_non_clinical_and_blocked_from_unlock() -> None:
     assert val_report["phi_detected"] is False
 
 
+@pytest.mark.parametrize("mode", ["c_stop", "sleeve_in_sleeve", "integrated_collar"])
+@pytest.mark.parametrize("two_steps", [False, True], ids=["standard", "audited-two-step"])
+def test_vendor_template_guidance_modes(tmp_path: Path, mode: str, two_steps: bool) -> None:
+    pdf, _, _ = _write_synthetic_pdf(tmp_path / "ifu.pdf")
+    files = _populate_valid_staging(tmp_path / "fixture", pdf)
+    fixture = json.loads(files["meta"].read_text(encoding="utf-8"))
+    values = fixture.pop("drill_kit")
+    stop = values.pop("drill_stop")
+
+    # Fill a fresh copy of the shipped template, retaining its kit fields and audit defaults.
+    staging = tmp_path / "staging"
+    assert importer.main(["init-templates", "--out", str(staging)]) == 0
+    files["meta"] = staging / "vendor_bundle.json"
+    meta = json.loads(files["meta"].read_text(encoding="utf-8"))
+    del meta["template_status"], meta["verification_status"]
+    meta.update(fixture)
+    kit = meta["drill_kit"]
+    assert kit["guidance_type"] is None
+    assert kit["allow_two_step_protocol"] is False and kit["two_step_rationale"] is None
+    kit.update(values)
+    kit["guidance_type"] = mode
+    example = meta["_guidance_examples"][mode]
+    with files["drills"].open(encoding="utf-8", newline="") as stream:
+        header, *rows = csv.reader(stream)
+    if mode == "c_stop":
+        assert example.keys() == {"drill_stop"}
+        assert example["drill_stop"].keys() == stop.keys()
+        example["drill_stop"].update(stop)
+    elif mode == "sleeve_in_sleeve":
+        assert example.keys() == {"key_id_mm", "key_od_mm", "key_height_mm"}
+        example.update(key_id_mm=4.0, key_od_mm=4.6, key_height_mm=1.0)
+        # The extra 1 mm of key height reduces the fixture's 1.5 mm collar to 0.5 mm.
+        for row in rows:
+            row[header.index("collar_height_mm")] = "0.5"
+    else:
+        assert example.keys() == {"stopper_diameter_mm"}
+        example["stopper_diameter_mm"] = 6.0
+    kit.update(example)
+    if two_steps:
+        rows.pop(1)  # pilot -> final, with contiguous indices
+        rows[1][header.index("step_index")] = "2"
+        kit.update(allow_two_step_protocol=True, two_step_rationale="Fixture IFU p. 9 specifies pilot and final.")
+    _write_csv(files["drills"], importer.DRILL_STEP_CSV_COLUMNS, rows)
+    files["meta"].write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+
+    out = tmp_path / "catalog.local.json"
+    args = [arg for name, path in files.items() for arg in ("--" + name, str(path))]
+    assert importer.main(["build", *args, "--out", str(out)]) == 0
+    report = cat_mod.validate_commercial_catalog_bundle(out)
+    assert report["valid"] is True, report["errors"]
+    built = json.loads(out.read_text(encoding="utf-8"))
+    assert "_guidance_examples" not in built
+    assert built["provenance"]["human_verified"] is False
+    result = built["drill_kit"]
+    assert result["guidance_type"] == mode
+    assert ("drill_stop" in result) == (mode == "c_stop")
+    assert all(result[key] == value for key, value in example.items())
+    assert "allow_two_step_protocol" not in result and "two_step_rationale" not in result
+    protocol = result["drill_protocol"][0]
+    assert len(protocol["steps"]) == (2 if two_steps else 3)
+    assert protocol["allow_two_step_protocol"] is two_steps
+    assert protocol["two_step_rationale"] == kit["two_step_rationale"]
+
+
 # ---------------------------------------------------------------------------
 # 2. End-to-end init-templates -> build -> verify --strict-provenance & L6 Group A
 # ---------------------------------------------------------------------------

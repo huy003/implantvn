@@ -65,7 +65,7 @@ def _canal_harness(monkeypatch, actor):
     bundle = SimpleNamespace(pathway="mandible")
     editor = SimpleNamespace(preview_only=False, current_pose=None, set_clinician_canal=Mock(return_value=True))
     session = SimpleNamespace(
-        gate=WorkflowGate(), demo_bundle=bundle, plan_edit=editor, layers=SimpleNamespace(mode="clinician"),
+        gate=WorkflowGate(), demo_bundle=bundle, demo_mode=False, plan_edit=editor, layers=SimpleNamespace(mode="clinician"),
         demo_scene=SimpleNamespace(volume_node=scene.volume_node), is_real_case=lambda: False, real_inputs={},
     )
 
@@ -394,6 +394,7 @@ def test_p1_3_swapped_live_gate_blocks_every_command_before_flush():
 class _FakeShellSession:
     def __init__(self):
         self.gate = WorkflowGate()
+        self.demo_mode = False
         self.demo_bundle = SimpleNamespace(data_kind="SYNTHETIC_PHANTOM", case_key="a", pathway="mandible")
         self.layers = SimpleNamespace(mode="clinician")
         self.plan_edit = None

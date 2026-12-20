@@ -2582,6 +2582,9 @@ class ImplantVNShellView:
                 self.decision_panel.clear()
             if self.guide_export_panel is not None:
                 self.guide_export_panel.refresh()
+            # Re-lock window build/export before the deferred shell refresh.
+            if getattr(self, "guide_window_panel", None) is not None:
+                self.guide_window_panel.refresh()
             self._sync_editor_pending_busy(self._editor_is_pending())
             self.request_refresh()
         finally:
