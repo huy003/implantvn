@@ -1280,10 +1280,17 @@ def _mask_cache_digest(
     seg_sha: Any,
     *,
     source_writeable: Optional[bool] = None,
+    source_is_view: Optional[bool] = None,
 ) -> tuple[str, Any]:
-    """Return a cheap mutation-safe fingerprint for a boolean segmentation array."""
+    """Return a cheap mutation-safe fingerprint for a boolean segmentation array.
+
+    The ``("meta_ro", seg_sha)`` fast-path is permitted ONLY for an owning
+    (non-view) read-only buffer; a read-only view over a potentially writable
+    base array must still be content-hashed so base mutations invalidate the cache.
+    """
     is_immutable = (not arr.flags.writeable) if source_writeable is None else (not source_writeable)
-    if isinstance(seg_sha, str) and seg_sha and is_immutable:
+    is_owning = (arr.base is None) if source_is_view is None else (not source_is_view)
+    if isinstance(seg_sha, str) and seg_sha and is_immutable and is_owning:
         return ("meta_ro", seg_sha)
     if arr.flags.c_contiguous:
         digest = hashlib.blake2b(memoryview(arr), digest_size=16).digest()
@@ -1332,6 +1339,7 @@ def teeth_target_from_bundle(
         raise reg.RegistrationError("Chưa có phân đoạn răng của hàm này (chạy DentalSegmentator ở Bước 3)")
     raw_arr = np.asarray(getattr(mask, "data", mask))
     source_writeable = bool(raw_arr.flags.writeable)
+    source_is_view = raw_arr.base is not None
     arr = raw_arr.astype(bool, copy=False)
     affine = np.asarray(getattr(bundle, "volume_affine_lps", None), dtype=np.float64)
     mask_aff = getattr(mask, "affine", getattr(mask, "affine_ijk_to_lps", None))
@@ -1366,12 +1374,18 @@ def teeth_target_from_bundle(
         aff_checked = reg_auto._aff(affine)
         max_sp = float(np.linalg.norm(aff_checked[:3, :3], axis=0).max())
         bone_writeable = bool(raw_bone.flags.writeable)
+        bone_is_view = raw_bone.base is not None
         bone_arr = raw_bone.astype(bool, copy=False)
         bone_clearance_mm = max(float(preset.surface_match_radius_mm), 2.0 * max_sp)
         bone_cache_token = (
             id(bone_layer),
             bone_arr.shape,
-            _mask_cache_digest(bone_arr, seg_sha, source_writeable=bone_writeable),
+            _mask_cache_digest(
+                bone_arr,
+                seg_sha,
+                source_writeable=bone_writeable,
+                source_is_view=bone_is_view,
+            ),
         )
 
     cache_key = (
@@ -1382,7 +1396,12 @@ def teeth_target_from_bundle(
         exposed_crowns_only,
         preset_key,
         aff_bytes,
-        _mask_cache_digest(arr, seg_sha, source_writeable=source_writeable),
+        _mask_cache_digest(
+            arr,
+            seg_sha,
+            source_writeable=source_writeable,
+            source_is_view=source_is_view,
+        ),
         bone_cache_token,
     )
     with _TEETH_TARGET_CACHE_LOCK:

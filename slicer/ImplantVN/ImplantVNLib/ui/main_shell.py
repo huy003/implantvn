@@ -402,6 +402,31 @@ def _format_clinician_gate_note(note_vi: str) -> str:
     return text
 
 
+def _chairside_step_subtitle(
+    step: Any,
+    bundle: Any = None,
+    *,
+    fdi: Any = None,
+) -> str:
+    """Clean clinician-facing subtitle for Step headers (no internal gate IDs, English 'canal', or phantom FDI)."""
+    idx = getattr(step, "index", None)
+    pathway = getattr(bundle, "pathway", None) if bundle is not None else None
+    fdi_suffix = ""
+    if isinstance(fdi, int) and not isinstance(fdi, bool) and fdi > 0:
+        fdi_suffix = f" (vị trí răng R{fdi})"
+    if idx == 3:
+        if pathway == "mandible":
+            return f"Rà soát xương hàm dưới, răng kế cận và ống thần kinh hàm dưới{fdi_suffix}."
+        if pathway == "maxilla":
+            return f"Rà soát xương hàm trên, răng kế cận và xoang hàm{fdi_suffix}."
+        return f"Rà soát xương, răng kế cận và ống thần kinh hàm dưới hoặc xoang hàm{fdi_suffix}."
+    if idx == 4:
+        return "Kiểm tra độ khớp cứng giữa lưới IOS và CBCT trên ít nhất 3 vùng răng."
+    if idx == 7:
+        return f"Xác nhận phương án đặt trụ implant và kế hoạch ghép xương (nếu cần){fdi_suffix}."
+    return _format_clinician_gate_note(getattr(step, "gate_note_vi", ""))
+
+
 _CATALOG_PATH_WITH_FILE_RE = re.compile(
     r"\bfile\s+config/catalogs/real_catalog\.local\.json",
     re.IGNORECASE,
@@ -730,6 +755,8 @@ class ImplantVNShellView:
                 panel._status_label = None
                 self.decision_panel = panel
         self._step_buttons: Dict[int, Any] = {}
+        self._step_gate_notes: Dict[int, Any] = {}
+        self._last_stage_timings_ms: Dict[str, float] = {}
         self._step_stack: Any = None
         self._mode_combo: Any = None
         self._clinician_input: Any = None
@@ -1055,8 +1082,12 @@ class ImplantVNShellView:
             title.setToolTip(f"Mã kiểm định: {', '.join(step.f_codes)}")
         title.setWordWrap(True)
         title.setObjectName("ivnStepTitle")
-        note = qt.QLabel(_format_clinician_gate_note(step.gate_note_vi))
+        note = qt.QLabel(_chairside_step_subtitle(step))
         note.setWordWrap(True)
+        if hasattr(note, "setToolTip") and callable(note.setToolTip):
+            note.setToolTip(_format_clinician_gate_note(step.gate_note_vi))
+        if hasattr(self, "_step_gate_notes") and isinstance(self._step_gate_notes, dict):
+            self._step_gate_notes[step.index] = note
         layout.addWidget(title)
         layout.addWidget(note)
         missing = qt.QLabel("")
@@ -1110,6 +1141,7 @@ class ImplantVNShellView:
                 drilling_sequence_provider=self._provide_drilling_sequence,
             )
             self.guide_export_panel.on_preview_published = self._focus_3d_camera_on_pose
+            self.guide_export_panel.on_busy_changed = self._on_child_panel_busy
         if step.index == 3:  # A10-03: sửa ống thần kinh hàm dưới (panel riêng ở ui/canal_panel.py)
             from .canal_panel import attach_canal_panel
 
@@ -2062,17 +2094,134 @@ class ImplantVNShellView:
                 else ("ivn_sinus", "ivn_upper_teeth")
             )
             fallback_ids = ("ivn_mandible",) if pathway == "mandible" else ("ivn_maxilla",)
+            target_mask_keys = (
+                ("mandibular_canal", "lower_teeth")
+                if pathway == "mandible"
+                else ("maxillary_sinus", "upper_teeth")
+            )
+            fallback_mask_keys = ("mandible",) if pathway == "mandible" else ("maxilla_skull",)
+
+            def _valid_bbox(box: Any) -> bool:
+                return (
+                    box is not None
+                    and len(box) == 6
+                    and all(math.isfinite(float(x)) for x in box)
+                    and float(box[1]) > float(box[0])
+                    and float(box[3]) > float(box[2])
+                    and float(box[5]) > float(box[4])
+                )
+
+            def _transform_bbox_ras(box: List[float], mat_4x4: Any) -> Optional[List[float]]:
+                try:
+                    corners = np.array(
+                        [
+                            [box[ix], box[iy], box[iz], 1.0]
+                            for ix in (0, 1)
+                            for iy in (2, 3)
+                            for iz in (4, 5)
+                        ],
+                        dtype=np.float64,
+                    )
+                    pts = (np.asarray(mat_4x4, dtype=np.float64) @ corners.T).T[:, :3]
+                    out_b = [
+                        float(pts[:, 0].min()), float(pts[:, 0].max()),
+                        float(pts[:, 1].min()), float(pts[:, 1].max()),
+                        float(pts[:, 2].min()), float(pts[:, 2].max()),
+                    ]
+                    return out_b if _valid_bbox(out_b) else None
+                except Exception as exc:  # noqa: BLE001
+                    _LOGGER.debug("ImplantVNShellView: bbox transform skipped (%s)", type(exc).__name__)
+                    return None
+
+            def _segment_bounds_ras(node: Any, sid: str) -> Optional[List[float]]:
+                if node is None:
+                    return None
+                seg_obj = node.GetSegmentation() if callable(getattr(node, "GetSegmentation", None)) else None
+                if seg_obj is not None and callable(getattr(seg_obj, "GetSegment", None)) and seg_obj.GetSegment(sid) is None:
+                    return None
+                parent_mat = None
+                try:
+                    from ..logic.mrml_bridge import _parent_world_matrix_ras
+
+                    parent_mat = _parent_world_matrix_ras(node)
+                except Exception as exc:  # noqa: BLE001
+                    _LOGGER.debug("ImplantVNShellView: parent matrix check skipped (%s)", type(exc).__name__)
+                    parent_mat = None
+                if callable(getattr(node, "GetSegmentBounds", None)):
+                    b = [0.0] * 6
+                    node.GetSegmentBounds(sid, b)
+                    if _valid_bbox(b):
+                        return _transform_bbox_ras(b, parent_mat) if parent_mat is not None else b
+                get_cs = getattr(node, "GetClosedSurfaceInternalRepresentation", None)
+                if callable(get_cs):
+                    try:
+                        poly = get_cs(sid)
+                        if poly is not None and callable(getattr(poly, "GetBounds", None)):
+                            b = [0.0] * 6
+                            poly.GetBounds(b)
+                            if _valid_bbox(b):
+                                return _transform_bbox_ras(b, parent_mat) if parent_mat is not None else b
+                    except Exception as exc:  # noqa: BLE001
+                        _LOGGER.debug("ImplantVNShellView: closed surface bounds(%s) skipped (%s)", sid, type(exc).__name__)
+                return None
+
+            def _mask_bounds_ras(bnd: Any, mkey: str) -> Optional[List[float]]:
+                masks = getattr(bnd, "masks", None)
+                aff_raw = getattr(bnd, "volume_affine_lps", None)
+                if not isinstance(masks, dict) or mkey not in masks or aff_raw is None:
+                    return None
+                try:
+                    from ivn.frames import lps_to_ras_points
+
+                    entry = masks[mkey]
+                    arr = np.asarray(getattr(entry, "data", entry))
+                    if arr.ndim != 3 or arr.size == 0:
+                        return None
+                    # Axis order is [k, j, i] matching volume_affine_lps.
+                    ks = np.flatnonzero(arr.any(axis=(1, 2)))
+                    if ks.size == 0:
+                        return None
+                    js = np.flatnonzero(arr.any(axis=(0, 2)))
+                    is_ = np.flatnonzero(arr.any(axis=(0, 1)))
+                    if js.size == 0 or is_.size == 0:
+                        return None
+                    aff = np.asarray(aff_raw, dtype=np.float64)
+                    corners_ijk = np.array(
+                        [
+                            [float(ii), float(jj), float(kk), 1.0]
+                            for ii in (is_[0], is_[-1])
+                            for jj in (js[0], js[-1])
+                            for kk in (ks[0], ks[-1])
+                        ],
+                        dtype=np.float64,
+                    )
+                    corners_lps = (aff @ corners_ijk.T).T[:, :3]
+                    corners_ras = np.asarray(lps_to_ras_points(corners_lps), dtype=np.float64)
+                    out_b = [
+                        float(corners_ras[:, 0].min()), float(corners_ras[:, 0].max()),
+                        float(corners_ras[:, 1].min()), float(corners_ras[:, 1].max()),
+                        float(corners_ras[:, 2].min()), float(corners_ras[:, 2].max()),
+                    ]
+                    return out_b if _valid_bbox(out_b) else None
+                except Exception as exc:  # noqa: BLE001
+                    _LOGGER.debug("ImplantVNShellView: mask bounds(%s) skipped (%s)", mkey, type(exc).__name__)
+                    return None
+
             bounds_list: List[List[float]] = list(sinus_bounds)
-            if not bounds_list and seg_node is not None and callable(getattr(seg_node, "GetSegmentBounds", None)):
-                seg = seg_node.GetSegmentation() if callable(getattr(seg_node, "GetSegmentation", None)) else None
+            if not bounds_list and seg_node is not None:
                 for id_group in (target_ids, fallback_ids):
                     for sid in id_group:
-                        if seg is not None and callable(getattr(seg, "GetSegment", None)) and seg.GetSegment(sid) is None:
-                            continue
-                        b = [0.0] * 6
-                        seg_node.GetSegmentBounds(sid, b)
-                        if all(math.isfinite(x) for x in b) and b[1] > b[0] and b[3] > b[2] and b[5] > b[4]:
-                            bounds_list.append(b)
+                        sb = _segment_bounds_ras(seg_node, sid)
+                        if sb is not None:
+                            bounds_list.append(sb)
+                    if bounds_list:
+                        break
+            if not bounds_list and bundle is not None:
+                for key_group in (target_mask_keys, fallback_mask_keys):
+                    for mkey in key_group:
+                        mb = _mask_bounds_ras(bundle, mkey)
+                        if mb is not None:
+                            bounds_list.append(mb)
                     if bounds_list:
                         break
             if bounds_list:
@@ -2084,10 +2233,74 @@ class ImplantVNShellView:
                 zmax = max(b[5] for b in bounds_list)
                 center = np.array([(xmin + xmax) * 0.5, (ymin + ymax) * 0.5, (zmin + zmax) * 0.5], dtype=np.float64)
                 span = max(xmax - xmin, ymax - ymin, zmax - zmin, 32.0 if sinus_bounds else 36.0)
-                az = math.radians(32.0)
-                el = math.radians(20.0 if pathway == "mandible" else -14.0)
-                dist = (0.85 if sinus_bounds else 0.78) * span
-                cam_dir = np.array([math.cos(el) * math.sin(az), -math.cos(el) * math.cos(az), math.sin(el)], dtype=np.float64)
+                if sinus_bounds:
+                    az = math.radians(32.0)
+                    el = math.radians(-14.0)
+                    dist = 0.85 * span
+                    cam_dir = np.array(
+                        [math.cos(el) * math.sin(az), -math.cos(el) * math.cos(az), math.sin(el)],
+                        dtype=np.float64,
+                    )
+                else:
+                    # Oblique 3/4 anterior-lateral-occlusal framing targeting ~65% viewport occupancy
+                    # on the active arch + canal/sinus ROI without cropping or distant ResetCamera fallback.
+                    az = math.radians(38.0)
+                    el = math.radians(22.0 if pathway == "mandible" else -14.0)
+                    cam_dir = np.array(
+                        [math.cos(el) * math.sin(az), -math.cos(el) * math.cos(az), math.sin(el)],
+                        dtype=np.float64,
+                    )
+                    world_up = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+                    cam_right = np.cross(-cam_dir, world_up)
+                    r_norm = float(np.linalg.norm(cam_right))
+                    cam_right = (cam_right / r_norm) if r_norm > 1e-6 else np.array([1.0, 0.0, 0.0], dtype=np.float64)
+                    cam_up = np.cross(cam_right, -cam_dir)
+                    u_norm = float(np.linalg.norm(cam_up))
+                    cam_up = (cam_up / u_norm) if u_norm > 1e-6 else world_up
+                    corners = np.array(
+                        [
+                            [cx - center[0], cy - center[1], cz - center[2]]
+                            for cx in (xmin, xmax)
+                            for cy in (ymin, ymax)
+                            for cz in (zmin, zmax)
+                        ],
+                        dtype=np.float64,
+                    )
+                    half_w = max(12.0, float(np.max(np.abs(corners @ cam_right))))
+                    half_h = max(12.0, float(np.max(np.abs(corners @ cam_up))))
+                    half_d = max(10.0, float(np.max(np.abs(corners @ cam_dir))))
+                    view_angle_deg = 30.0
+                    get_va = getattr(cam, "GetViewAngle", None)
+                    if callable(get_va):
+                        try:
+                            raw_va = float(get_va())
+                            if math.isfinite(raw_va) and 5.0 <= raw_va <= 120.0:
+                                view_angle_deg = raw_va
+                        except (TypeError, ValueError):
+                            view_angle_deg = 30.0
+                    aspect = 1.65
+                    get_sz = getattr(ren, "GetSize", None)
+                    if callable(get_sz):
+                        try:
+                            sz = get_sz()
+                            if sz is not None and len(sz) == 2 and float(sz[0]) > 1.0 and float(sz[1]) > 1.0:
+                                aspect = max(0.5, min(3.5, float(sz[0]) / float(sz[1])))
+                        except (TypeError, ValueError):
+                            aspect = 1.65
+                    occ = 0.65
+                    tan_half = math.tan(0.5 * math.radians(view_angle_deg))
+                    dist = max(
+                        half_h / (occ * tan_half) + half_d,
+                        half_w / (occ * tan_half * aspect) + half_d,
+                    )
+                    get_pp = getattr(cam, "GetParallelProjection", None)
+                    set_ps = getattr(cam, "SetParallelScale", None)
+                    if callable(get_pp) and callable(set_ps):
+                        try:
+                            if bool(get_pp()):
+                                set_ps(max(half_h, half_w / aspect) / occ)
+                        except (TypeError, ValueError) as exc:
+                            _LOGGER.debug("ImplantVNShellView: SetParallelScale skipped (%s)", type(exc).__name__)
                 pos = center + dist * cam_dir
                 cam.SetFocalPoint(float(center[0]), float(center[1]), float(center[2]))
                 cam.SetPosition(float(pos[0]), float(pos[1]), float(pos[2]))
@@ -2204,6 +2417,12 @@ class ImplantVNShellView:
         except Exception as exc:  # noqa: BLE001 - camera focus is pure UX and must never fail workflow/headless mocks
             _LOGGER.debug("ImplantVNShellView._focus_3d_camera_on_pose skipped (%s)", type(exc).__name__)
             return False
+
+    def _on_child_panel_busy(self, active: bool, message: Optional[str] = None) -> None:
+        if active:
+            self._begin_sync_busy(message)
+        else:
+            self._end_sync_busy()
 
     def _begin_sync_busy(self, message: Optional[str] = None) -> None:
         """Refcounted WaitCursor + painted busy bar for short synchronous UI operations (no processEvents)."""
@@ -3177,10 +3396,88 @@ class ImplantVNShellView:
 
                     steps.append(_step_add_segment)
 
+                for seg_key, _seg_mask in valid_items:
+                    def _step_segment_closed_surface(k: str = seg_key) -> None:
+                        refs = scene_box["scene"]
+                        seg_node = refs.segmentation_node
+                        if seg_node is None:
+                            return
+                        spec = REAL_SEGMENT_SPECS[k]
+                        segmentation = seg_node.GetSegmentation() if callable(getattr(seg_node, "GetSegmentation", None)) else None
+                        if segmentation is None or not callable(getattr(segmentation, "GetSegment", None)):
+                            return
+                        segment = segmentation.GetSegment(spec.segment_id)
+                        if segment is None:
+                            return
+                        try:
+                            get_param = getattr(segmentation, "GetConversionParameter", None)
+                            joint_val = str(get_param("Joint smoothing")) if callable(get_param) else ""
+                            if joint_val in ("1", "true", "True"):
+                                return
+                            import vtkSegmentationCore  # type: ignore
+
+                            closed_name = vtkSegmentationCore.vtkSegmentationConverter.GetSegmentationClosedSurfaceRepresentationName()
+                            if callable(getattr(segment, "GetRepresentation", None)) and segment.GetRepresentation(closed_name) is not None:
+                                return
+                            rule = vtkSegmentationCore.vtkBinaryLabelmapToClosedSurfaceConversionRule()
+                            set_param = getattr(rule, "SetConversionParameter", None)
+                            if callable(get_param) and callable(set_param):
+                                set_param("Joint smoothing", "0")
+                                for pname in (
+                                    "Decimation factor",
+                                    "Smoothing factor",
+                                    "Compute surface normals",
+                                    "Oversampling factor",
+                                    "Crop to reference image geometry",
+                                    "Reference image geometry",
+                                ):
+                                    val = get_param(pname)
+                                    if val:
+                                        set_param(pname, val)
+                            if callable(getattr(rule, "Convert", None)):
+                                rule.Convert(segment)
+                        except Exception as exc:  # noqa: BLE001 - fall back to CreateClosedSurfaceRepresentation in finalize step
+                            _LOGGER.debug(
+                                "ImplantVNShellView: per-segment closed surface(%s) skipped (%s)",
+                                spec.segment_id,
+                                type(exc).__name__,
+                            )
+
+                    steps.append(_step_segment_closed_surface)
+
                 def _step_closed_surface() -> None:
                     refs = scene_box["scene"]
-                    if refs.segmentation_node is not None:
-                        refs.segmentation_node.CreateClosedSurfaceRepresentation()
+                    seg_node = refs.segmentation_node
+                    if seg_node is None:
+                        return
+                    seg_obj = seg_node.GetSegmentation() if callable(getattr(seg_node, "GetSegmentation", None)) else None
+                    all_ready = False
+                    if (
+                        seg_obj is not None
+                        and callable(getattr(seg_obj, "GetSegment", None))
+                    ):
+                        try:
+                            import vtkSegmentationCore  # type: ignore
+
+                            closed_name = vtkSegmentationCore.vtkSegmentationConverter.GetSegmentationClosedSurfaceRepresentationName()
+                            expected_ids = [REAL_SEGMENT_SPECS[k].segment_id for k, _ in valid_items]
+                            all_ready = bool(expected_ids) and all(
+                                (seg_obj.GetSegment(sid) is not None)
+                                and callable(getattr(seg_obj.GetSegment(sid), "GetRepresentation", None))
+                                and (seg_obj.GetSegment(sid).GetRepresentation(closed_name) is not None)
+                                for sid in expected_ids
+                            )
+                        except Exception as exc:  # noqa: BLE001
+                            _LOGGER.debug("ImplantVNShellView: closed-surface readiness check skipped (%s)", type(exc).__name__)
+                    if not all_ready:
+                        seg_node.CreateClosedSurfaceRepresentation()
+                    else:
+                        if callable(getattr(seg_node, "Modified", None)):
+                            seg_node.Modified()
+                        get_disp = getattr(seg_node, "GetDisplayNode", None)
+                        disp = get_disp() if callable(get_disp) else None
+                        if disp is not None and callable(getattr(disp, "Modified", None)):
+                            disp.Modified()
 
                 steps.append(_step_closed_surface)
 
@@ -3240,6 +3537,10 @@ class ImplantVNShellView:
                     _LOGGER.debug("ImplantVNShellView._run_staged_real_load: fit_views skipped (%s)", type(exc).__name__)
             else:
                 self._reset_slice_orientations_safe()
+
+        steps.append(_step_finalize_views)
+
+        def _step_prepare_chairside() -> None:
             if self._closing or gen != int(getattr(self, "_load_gen", 0)):
                 return
             if self.chairside is not None:
@@ -3247,7 +3548,11 @@ class ImplantVNShellView:
                     self.chairside.reset_scroll()
                 self.chairside.prepare_masks()
 
-        steps.append(_step_finalize_views)
+        steps.append(_step_prepare_chairside)
+
+        stage_timings: Dict[str, float] = {}
+        self._last_stage_timings_ms = stage_timings
+        step_counter = [0]
 
         def _pump_next() -> None:
             t0 = time.perf_counter()
@@ -3269,6 +3574,9 @@ class ImplantVNShellView:
                 self._record_main_thread_tick((time.perf_counter() - t0) * 1000.0)
                 return
             step = steps.pop(0)
+            step_idx = step_counter[0]
+            step_counter[0] += 1
+            step_label = f"{step_idx}_{getattr(step, '__name__', 'stage')}"
             try:
                 step()
             except Exception as exc:  # noqa: BLE001
@@ -3283,8 +3591,12 @@ class ImplantVNShellView:
                 self._set_load_busy(False)
                 self._set_status(f"BLOCKED: không nạp được ca demo: {exc}")
                 self.refresh()
-                self._record_main_thread_tick((time.perf_counter() - t0) * 1000.0)
+                dt_ms = (time.perf_counter() - t0) * 1000.0
+                stage_timings[step_label] = dt_ms
+                self._record_main_thread_tick(dt_ms)
                 return
+            dt_ms = (time.perf_counter() - t0) * 1000.0
+            stage_timings[step_label] = dt_ms
             if (
                 gen != int(getattr(self, "_load_gen", 0))
                 or self._closing
@@ -3293,7 +3605,7 @@ class ImplantVNShellView:
                 steps.clear()
                 self._loading = False
                 self._set_load_busy(False)
-                self._record_main_thread_tick((time.perf_counter() - t0) * 1000.0)
+                self._record_main_thread_tick(dt_ms)
                 return
             if steps:
                 self._schedule_stage_callback(_pump_next)
@@ -3301,7 +3613,7 @@ class ImplantVNShellView:
                 self._loading = False
                 self._set_load_busy(False)
                 self.refresh()
-            self._record_main_thread_tick((time.perf_counter() - t0) * 1000.0)
+            self._record_main_thread_tick(dt_ms)
 
         self._schedule_stage_callback(_pump_next)
 
@@ -3931,6 +4243,8 @@ class ImplantVNShellView:
                 self.chairside.dispose()
             else:
                 self.chairside.cancel()
+        if getattr(self, "guide_export_panel", None) is not None:
+            self.guide_export_panel.on_busy_changed = None
         for name in ("case_qc_dashboard", "ai_studio_panel", "guide_window_panel", "guide_export_panel", "prosthetic_panel", "sinus_panel",
                      "reslice_measure_panel", "canal_panel", "implant_edit_panel"):
             panel = getattr(self, name, None)
@@ -4036,6 +4350,19 @@ class ImplantVNShellView:
                 btn.setToolTip(btn_tip)
             btn.setEnabled(not is_patient)  # bước khóa vẫn bấm được để hiện lý do; select_step vẫn từ chối
             self._set_step_button_checked(status.index, status.index == self.session.current_step)
+            gate_note_lbl = getattr(self, "_step_gate_notes", {}).get(status.index)
+            if gate_note_lbl is not None and callable(getattr(gate_note_lbl, "setText", None)):
+                step_spec = STEPS[status.index - 1]
+                sub_txt = _chairside_step_subtitle(
+                    step_spec,
+                    bundle=getattr(self.session, "demo_bundle", None),
+                    fdi=getattr(self.session, "real_fdi_confirmed", None),
+                )
+                cur_sub = getattr(gate_note_lbl, "text", "")
+                if callable(cur_sub):
+                    cur_sub = cur_sub()
+                if cur_sub != sub_txt:
+                    gate_note_lbl.setText(sub_txt)
             lab = self._missing_labels.get(status.index)
             if lab is not None:
                 note = self.session.missing_note(status.index) if demo else None

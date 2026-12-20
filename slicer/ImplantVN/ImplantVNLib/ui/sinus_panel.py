@@ -292,6 +292,15 @@ def _apply_high_contrast_fiducial_text(display_node: Any, *, modify: bool = True
     set_glyph_scale = getattr(display_node, "SetGlyphScale", None)
     if callable(set_glyph_scale):
         set_glyph_scale(1.5)
+    set_opacity = getattr(display_node, "SetOpacity", None)
+    if callable(set_opacity):
+        set_opacity(1.0)
+    set_occ_vis = getattr(display_node, "SetOccludedVisibility", None)
+    if callable(set_occ_vis):
+        set_occ_vis(True)
+    set_occ_op = getattr(display_node, "SetOccludedOpacity", None)
+    if callable(set_occ_op):
+        set_occ_op(0.90)
     set_sel_col = getattr(display_node, "SetSelectedColor", None)
     if callable(set_sel_col):
         set_sel_col(0.95, 0.98, 1.0)
@@ -313,13 +322,22 @@ def _apply_high_contrast_fiducial_text(display_node: Any, *, modify: bool = True
             tp.ShadowOn()
         set_shadow_off = getattr(tp, "SetShadowOffset", None)
         if callable(set_shadow_off):
-            set_shadow_off(1, -1)
+            set_shadow_off(2, -2)
         set_bg = getattr(tp, "SetBackgroundColor", None)
         if callable(set_bg):
             set_bg(0.05, 0.09, 0.16)
         set_bg_op = getattr(tp, "SetBackgroundOpacity", None)
         if callable(set_bg_op):
             set_bg_op(0.45)
+        set_frame = getattr(tp, "SetFrame", None)
+        if callable(set_frame):
+            set_frame(1)
+        set_frame_col = getattr(tp, "SetFrameColor", None)
+        if callable(set_frame_col):
+            set_frame_col(0.38, 0.82, 0.98)
+        set_frame_w = getattr(tp, "SetFrameWidth", None)
+        if callable(set_frame_w):
+            set_frame_w(2)
     if modify:
         modified = getattr(display_node, "Modified", None)
         if callable(modified):

@@ -10,9 +10,10 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 import shutil
 from tempfile import TemporaryDirectory
+from threading import Lock
 from time import perf_counter
 from types import SimpleNamespace
-from typing import Any, Dict, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Optional, Sequence, Tuple
 from uuid import uuid4
 
 import numpy as np
@@ -402,6 +403,10 @@ class GuideExportPanel:
         self._observers = []
         self._watched = ()
         self.on_change = None
+        self.on_busy_changed: Optional[Callable[[bool, Optional[str]], None]] = None
+        self._preview_stage_lock = Lock()
+        self._preview_stage_text: str = ""
+        self._preview_stage_shown: str = ""
         self._revision = 0
         self._suggested_rim = None
         self._suggestion = None
@@ -990,6 +995,21 @@ class GuideExportPanel:
         text = fields["offset"][0].text.strip()
         return None if not text else self._value("offset")
 
+    def _set_preview_stage(self, stage_text: str) -> None:
+        lock = getattr(self, "_preview_stage_lock", None)
+        if lock is None:
+            lock = Lock()
+            self._preview_stage_lock = lock
+        with lock:
+            self._preview_stage_text = str(stage_text or "")
+
+    def _get_preview_stage(self) -> str:
+        lock = getattr(self, "_preview_stage_lock", None)
+        if lock is None:
+            return str(getattr(self, "_preview_stage_text", "") or "")
+        with lock:
+            return str(getattr(self, "_preview_stage_text", "") or "")
+
     def _on_check_sleeve_offset(self) -> Any:
         """Diagnostic-only Step 7 sleeve offset_mm & sleeve_clearance_mm check (zero CS-2 / ReviewGraph effect)."""
         if (
@@ -1004,6 +1024,45 @@ class GuideExportPanel:
         if hasattr(self, "_place"):
             self._place.setPlaceModeEnabled(False)
         self.refresh()
+        busy_msg = "Đang kiểm tra sleeve offset & khe hở ống dẫn…"
+        busy_cb = getattr(self, "on_busy_changed", None)
+        busy_started = False
+        if hasattr(self, "sleeve_check_status"):
+            _set_guide_qc_label(self.sleeve_check_status, busy_msg, explicit_status="UNKNOWN")
+            repaint_lbl = getattr(self.sleeve_check_status, "repaint", None)
+            if callable(repaint_lbl):
+                try:
+                    repaint_lbl()
+                except (RuntimeError, TypeError, ValueError) as exc:
+                    logging.getLogger(__name__).debug(
+                        "GuideExportPanel._on_check_sleeve_offset: repaint skipped (%s)", type(exc).__name__
+                    )
+        if callable(busy_cb):
+            try:
+                busy_cb(True, busy_msg)
+                busy_started = True
+            except Exception as exc:  # noqa: BLE001 - UI busy indicator must never break diagnostics
+                logging.getLogger(__name__).debug(
+                    "GuideExportPanel._on_check_sleeve_offset: busy_cb(True) skipped (%s)", type(exc).__name__
+                )
+        else:
+            import sys
+
+            qt_mod = sys.modules.get("qt")
+            app = getattr(qt_mod, "QApplication", None) if qt_mod is not None else None
+            proc = getattr(app, "processEvents", None) if app is not None else None
+            if callable(proc):
+                ev_loop = getattr(qt_mod, "QEventLoop", None)
+                flags = getattr(ev_loop, "ExcludeUserInputEvents", None) if ev_loop is not None else None
+                try:
+                    if flags is not None:
+                        proc(flags)
+                    else:
+                        proc()
+                except (RuntimeError, TypeError, ValueError) as exc:
+                    logging.getLogger(__name__).debug(
+                        "GuideExportPanel._on_check_sleeve_offset: processEvents skipped (%s)", type(exc).__name__
+                    )
         try:
             mesh = self._registered_mesh()
             plan = self._implant_plan()
@@ -1035,6 +1094,14 @@ class GuideExportPanel:
             if hasattr(self, "sleeve_check_status"):
                 _set_guide_qc_label(self.sleeve_check_status, _format_step7_blocked_status(exc), explicit_status="BLOCKED")
             return None
+        finally:
+            if busy_started and callable(busy_cb):
+                try:
+                    busy_cb(False, None)
+                except Exception as exc:  # noqa: BLE001 - never mask original outcome or leave bar stuck
+                    logging.getLogger(__name__).debug(
+                        "GuideExportPanel._on_check_sleeve_offset: busy_cb(False) skipped (%s)", type(exc).__name__
+                    )
 
     def _clear_insertion_busy_status(self) -> None:
         status_lbl = getattr(self, "status", None)
@@ -2132,11 +2199,18 @@ class GuideExportPanel:
         shrinkage_preset_path: Any = None,
     ) -> _GuideWorkerPayload:
         selected: list = []
-        result, sleeve_qc_outcome = self._run_preview_with_qc(
+        self._set_preview_stage("Đang dựng máng xem trước — chuẩn bị lưới IOS…")
+        result = self._run_preview(
             bundle, plan, mesh, output_dir, undercut, eps,
-            qc_preset_path=qc_preset_path,
             selected_site_params_out=selected,
         )
+        self._set_preview_stage("Đang dựng máng xem trước — kiểm tra khít ống dẫn (sleeve QC)…")
+        qc_outcome = self._compute_sleeve_qc_worker(
+            result,
+            preset_path=qc_preset_path,
+            case_tag="guide_step7_preview",
+        )
+        self._set_preview_stage("Đang dựng máng xem trước — kiểm tra gói xuất & dung sai khoan…")
         all_plans = (plan, *tuple(getattr(bundle, "extra_plans", ()) or ()))
         extra_qc = self._compute_extended_guide_qc_worker(
             result,
@@ -2148,10 +2222,11 @@ class GuideExportPanel:
             sterilization_preset_path=sterilization_preset_path,
             shrinkage_preset_path=shrinkage_preset_path,
         )
+        self._set_preview_stage("Đang dựng máng xem trước — xuất mô hình 3D…")
         chosen_sp = selected[-1] if selected else _site_params_from_metadata(getattr(result, "metadata", None))
         return _GuideWorkerPayload(
             result=result,
-            sleeve_qc=sleeve_qc_outcome,
+            sleeve_qc=qc_outcome,
             print_qc=None,
             extra_qc=extra_qc,
             selected_site_params=chosen_sp,
@@ -2993,6 +3068,8 @@ class GuideExportPanel:
         self._preview_inputs = None
         self._preview_plan = None
         self._preview_site_params = None
+        self._set_preview_stage("")
+        self._preview_stage_shown = ""
         future, self._preview_future = self._preview_future, None
         folder, self._preview_dir = getattr(self, "_preview_dir", None), None
         if future is not None:
@@ -3051,7 +3128,10 @@ class GuideExportPanel:
                 sterilization_preset_path=getattr(self, "_sterilization_qc_preset_path", None),
                 shrinkage_preset_path=getattr(self, "_shrinkage_qc_preset_path", None),
             )
-            self.status.setText(f"{PREVIEW_LABEL}\nĐang dựng máng…")
+            initial_stage = "Đang dựng máng xem trước — chuẩn bị lưới IOS…"
+            self._set_preview_stage(initial_stage)
+            self._preview_stage_shown = initial_stage
+            self.status.setText(f"{PREVIEW_LABEL}\n{initial_stage}")
             self._preview_timer.start()
             self.refresh()
         except WorkflowGateError as exc:
@@ -3068,12 +3148,21 @@ class GuideExportPanel:
             self.status.setText(f"{PREVIEW_LABEL}\n{msg}")
 
     def _finish_preview(self) -> None:
-        if self._preview_future is None or not self._preview_future.done():
+        if self._preview_future is None:
+            return
+        if not self._preview_future.done():
+            stage = self._get_preview_stage()
+            if stage and stage != getattr(self, "_preview_stage_shown", ""):
+                self._preview_stage_shown = stage
+                if hasattr(self, "status") and hasattr(self.status, "setText"):
+                    self.status.setText(f"{PREVIEW_LABEL}\n{stage}")
             return
         from ..logic.prosthetic_step import publish_mesh
 
         future, self._preview_future = self._preview_future, None
         self._preview_timer.stop()
+        self._set_preview_stage("")
+        self._preview_stage_shown = ""
         try:
             if self._preview_inputs != self._preview_key() or self.session.layers.mode != "clinician":
                 self._clear_preview()
