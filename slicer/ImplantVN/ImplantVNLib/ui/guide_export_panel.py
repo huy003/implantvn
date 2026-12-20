@@ -32,6 +32,7 @@ from ivn.review import ReviewGraph as _REVIEW_GRAPH_CLS
 from ..logic.guide_export_step import (
     STATUS_TEXT,
     GuideOptions,
+    bind_curve_surface_constraint,
     build_irrigation_site_stackups,
     checked_direction,
     extract_active_implant_plans,
@@ -412,6 +413,8 @@ class GuideExportPanel:
         self._suggested_rim = None
         self._suggestion = None
         self._suggestion_job = None
+        self._owned_rim_nodes: list = []
+        self._insertion_key: Any = None
         self.last_insertion = None
         self.undercut_heatmap_node = None
         self.last_sleeve_check = None
@@ -477,9 +480,15 @@ class GuideExportPanel:
         place.hide()
         self._place = place
         self.rim.connect("currentNodeChanged(vtkMRMLNode*)", place.setCurrentNode)
+        rim_row = qt.QHBoxLayout()
         draw = qt.QPushButton("Chấm đường viền trên IOS")
         draw.clicked.connect(self._draw_rim)
-        form.addRow(draw)
+        self.draw_rim_button = draw
+        self.clear_rim_button = qt.QPushButton("Xóa đường viền")
+        self.clear_rim_button.clicked.connect(self._clear_rim)
+        rim_row.addWidget(draw)
+        rim_row.addWidget(self.clear_rim_button)
+        form.addRow(rim_row)
         self.implant_axis = picker("Trục implant thủ công (platform đến chóp)", "vtkMRMLMarkupsLineNode")
         self.window = picker("Cửa sổ (đường qua tâm, kích thước tham khảo)", "vtkMRMLMarkupsLineNode")
 
@@ -1193,12 +1202,19 @@ class GuideExportPanel:
         try:
             if self._insertion_error:
                 raise GuidePipelineError(self._insertion_error)
-            if not self._auto_mode() or self.session.current_real_pose() is None:
+            if not self._insertion_mode_allowed() or self.session.current_real_pose() is None:
                 raise GuidePipelineError("Cần pose Bước 7 và IOS ghép tự động, bỏ chọn dữ liệu thủ công.")
             mesh = tuple(a.copy() for a in self._registered_mesh())
             offset_override = self._manual_offset_override()
-            future = self._executor.submit(self._measure_insertion, self._snapshot(), self._implant_plan(), mesh,
-                                           self._opt("undercut", .5), self._opt("eps", .05), offset_override)
+            future = self._executor.submit(
+                self._measure_insertion,
+                self._snapshot(for_insertion=True),
+                self._implant_plan(),
+                mesh,
+                self._opt("undercut", .5),
+                self._opt("eps", .05),
+                offset_override,
+            )
             self._insertion_job = future, self._revision, self._export_key()
             self.insertion_status.setText("Đang đo vùng lẹm trên vùng phủ máng nháp…")
             if hasattr(self, "status") and hasattr(self.status, "setText"):
@@ -1338,16 +1354,132 @@ class GuideExportPanel:
     def last_result(self, result: Any) -> None:
         self.step.last_result = result
 
+    @staticmethod
+    def _has_valid_polydata(model: Any) -> bool:
+        if model is None:
+            return False
+        get_pd = getattr(model, "GetPolyData", None)
+        pd = get_pd() if callable(get_pd) else None
+        if pd is None:
+            return False
+        get_npts = getattr(pd, "GetNumberOfPoints", None)
+        if not callable(get_npts):
+            return False
+        try:
+            return int(get_npts()) >= 3
+        except (TypeError, ValueError):
+            return False
+
+    def _resolve_curve_surface_node(self) -> Any:
+        manual = self.ios.currentNode() if hasattr(self, "ios") else None
+        if manual is not None:
+            return manual if self._has_valid_polydata(manual) else None
+        model = self.ios_provider() if self.ios_provider is not None else None
+        if model is None or not self._has_valid_polydata(model):
+            return None
+        get_pt = getattr(model, "GetParentTransformNode", None)
+        parent_tx = get_pt() if callable(get_pt) else None
+        if parent_tx is None:
+            return None
+        reg = getattr(self.session, "registration_panel", None)
+        if reg is not None:
+            from ..logic.reg_step import auto_mesh_index
+
+            bundle = self.session.demo_bundle
+            expected = auto_mesh_index(bundle)
+            get_scene = getattr(model, "GetScene", None)
+            if (
+                reg._bundle is not bundle
+                or reg._model is not model
+                or (callable(get_scene) and get_scene() is None)
+                or parent_tx is not reg._transform_node
+                or reg._preview_pose is None
+                or (expected >= 0 and expected != reg._mesh_index - 1)
+            ):
+                return None
+        return model
+
+    def _is_owned_rim_node(self, node: Any) -> bool:
+        if node is None:
+            return False
+        if node is getattr(self, "_suggested_rim", None):
+            return True
+        if node is getattr(self, "_suggestion_node", None):
+            return True
+        return any(owned is node for owned in getattr(self, "_owned_rim_nodes", ()))
+
+    def _custom_rim_ready(self) -> bool:
+        rim_picker = getattr(self, "rim", None)
+        node = rim_picker.currentNode() if rim_picker is not None else None
+        if node is None or self._using_suggestion():
+            return False
+        get_n = getattr(node, "GetNumberOfControlPoints", None)
+        if not callable(get_n):
+            return False
+        try:
+            n_pts = int(get_n())
+        except (TypeError, ValueError):
+            return False
+        if n_pts < 3:
+            return False
+        get_def = getattr(node, "GetNumberOfDefinedControlPoints", None)
+        if callable(get_def):
+            try:
+                if int(get_def()) != n_pts:
+                    return False
+            except (TypeError, ValueError):
+                return False
+        return True
+
+    def _insertion_mode_allowed(self) -> bool:
+        if self._auto_mode():
+            return True
+        if not self._custom_rim_ready():
+            return False
+        for picker in (self.ios, self.implant_axis, getattr(self, "window", None)):
+            if picker is not None and picker.currentNode() is not None:
+                return False
+        if not self.session.is_real_case():
+            return False
+        if self.session.plan_edit is not None or getattr(self.session, "real_seed", None) is not None:
+            return True
+        return self.pose_provider is not None and self.pose_provider() is not None
+
     def _draw_rim(self) -> None:
         import slicer
 
+        if not self._clinician_allowed():
+            return
         node = self.rim.currentNode()
         if node is None:
             node = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLMarkupsClosedCurveNode", "IVN_GuideFootprint")
+            if callable(getattr(node, "SetSaveWithScene", None)):
+                node.SetSaveWithScene(False)
+            if not hasattr(self, "_owned_rim_nodes"):
+                self._owned_rim_nodes = []
+            if not any(owned is node for owned in self._owned_rim_nodes):
+                self._owned_rim_nodes.append(node)
             self.rim.setCurrentNode(node)
+        surface_node = self._resolve_curve_surface_node()
+        constrained = bind_curve_surface_constraint(node, surface_node)
         self._place.setCurrentNode(node)
         self._place.setPlaceModePersistency(True)
         self._place.setPlaceModeEnabled(True)
+        if not constrained and hasattr(self, "status") and hasattr(self.status, "setText"):
+            self.status.setText("Chưa có IOS đã ghép — đang chấm đường viền tuyến tính tự do.")
+
+    def _clear_rim(self) -> None:
+        if hasattr(self, "_place"):
+            self._place.setPlaceModeEnabled(False)
+        node = self.rim.currentNode() if hasattr(self, "rim") else None
+        if node is not None and self._is_owned_rim_node(node):
+            remove_pts = getattr(node, "RemoveAllControlPoints", None)
+            if callable(remove_pts):
+                remove_pts()
+        if hasattr(self, "rim"):
+            self.rim.setCurrentNode(None)
+        self._insertion_key = None
+        self._input_changed()
 
     def _draw_marks(self) -> None:
         import slicer
@@ -1470,7 +1602,7 @@ class GuideExportPanel:
     def _rim_edited(self):
         return self._node_key(self._suggested_rim) != self._suggestion[2]
 
-    def _options(self) -> GuideOptions:
+    def _options(self, *, include_custom_rim: bool = False) -> GuideOptions:
         curve = edited = None
         if self._using_suggestion():
             (source, landmarks), curve, _ = self._suggestion
@@ -1483,6 +1615,15 @@ class GuideExportPanel:
                 if len(edited) != self._suggested_rim.GetNumberOfControlPoints():
                     raise GuidePipelineError("Đường viền đang sửa có điểm chưa đặt.")
                 edited.setflags(write=False)
+        elif include_custom_rim and self._custom_rim_ready():
+            rim_node = self.rim.currentNode()
+            pts = points_from_markups_node(rim_node, minimum=3)
+            if not np.all(np.isfinite(pts)):
+                raise GuidePipelineError("Đường viền tự vẽ có tọa độ không hữu hạn.")
+            if len(pts) != rim_node.GetNumberOfControlPoints():
+                raise GuidePipelineError("Đường viền tự vẽ có điểm chưa đặt.")
+            pts.setflags(write=False)
+            edited = pts
         return GuideOptions(*self._processing_flags(), curve, edited, self._direction_override())
 
     def _value(self, key: str) -> float:
@@ -1638,7 +1779,13 @@ class GuideExportPanel:
             for w in wins
         )
 
-    def _snapshot(self, *, for_suggestion=False, primary_plan: Optional[ImplantPlan] = None) -> Any:
+    def _snapshot(
+        self,
+        *,
+        for_suggestion: bool = False,
+        for_insertion: bool = False,
+        primary_plan: Optional[ImplantPlan] = None,
+    ) -> Any:
         bundle = self.session.demo_bundle
         jaw = {"mandible": "lower", "maxilla": "upper"}.get(bundle.pathway)
         mask = f"{jaw}_teeth"
@@ -1659,7 +1806,7 @@ class GuideExportPanel:
         return SimpleNamespace(
             pathway=bundle.pathway,
             masks=masks,
-            guide_options=None if for_suggestion else self._options(),
+            guide_options=None if for_suggestion else self._options(include_custom_rim=for_insertion),
             volume_affine_lps=bundle.volume_affine_lps.copy(),
             extra_plans=extra_plans,
             window_drafts=window_drafts,
@@ -2917,9 +3064,25 @@ class GuideExportPanel:
             vec_row = getattr(self, "direction_vector_row", None)
             if vec_row is not None and callable(getattr(vec_row, "setVisible", None)):
                 vec_row.setVisible(is_custom_vec)
-            # Only the automatic pose path with a registered IOS can measure undercuts.
-            # A manual direction is compatible; manual mesh/rim/axis/window inputs aren't.
-            can_measure = ready and context[2] is not None and context[3] is not None and not context[5]
+            # Only the automatic pose path (optionally with a >=3-point custom drawn rim)
+            # and a registered IOS can measure undercuts. Manual IOS/axis/window remain excluded.
+            has_other_manual = any(
+                picker is not None and picker.currentNode() is not None
+                for picker in (self.ios, self.implant_axis, getattr(self, "window", None))
+            )
+            custom_rim_selected = (
+                hasattr(self, "rim")
+                and self.rim.currentNode() is not None
+                and not self._using_suggestion()
+            )
+            custom_rim_ok = self._custom_rim_ready()
+            can_measure = (
+                ready
+                and context[2] is not None
+                and context[3] is not None
+                and not has_other_manual
+                and (not context[5] or custom_rim_ok)
+            )
             self.insertion_button.setEnabled(can_measure)
             if hasattr(self.insertion_button, "setToolTip"):
                 if self._insertion_error:
@@ -2930,8 +3093,12 @@ class GuideExportPanel:
                     tip = "Cần vị trí implant ở Bước 7 để đo vùng lẹm."
                 elif context[3] is None:
                     tip = "Cần ghép IOS–CBCT ở Bước 4 trước khi đo vùng lẹm."
-                elif context[5]:
-                    tip = "Đo vùng lẹm chỉ áp dụng khi bỏ chọn dữ liệu thủ công (IOS, viền, trục, cửa sổ)."
+                elif has_other_manual:
+                    tip = "Đo vùng lẹm chỉ áp dụng khi bỏ chọn dữ liệu thủ công (IOS, trục, cửa sổ)."
+                elif custom_rim_selected and not custom_rim_ok:
+                    tip = "Đường viền tự vẽ cần tối thiểu 3 điểm đã xác định trên IOS để đo vùng lẹm."
+                elif context[5] and not custom_rim_ok:
+                    tip = "Đo vùng lẹm chỉ áp dụng khi bỏ chọn dữ liệu thủ công (IOS, trục, cửa sổ)."
                 else:
                     tip = "Đo tỷ lệ vùng lẹm trên bề mặt IOS đã ghép theo hướng lắp đang chọn."
                 self.insertion_button.setToolTip(tip)
@@ -2977,6 +3144,9 @@ class GuideExportPanel:
             if not can_simulate or self.session.current_step != 7:
                 self.drill_box.collapsed = True
                 self._dispose_drill()
+        if hasattr(self, "clear_rim_button"):
+            has_rim = self.rim.currentNode() is not None if hasattr(self, "rim") else False
+            self.clear_rim_button.setEnabled(bool(allowed and has_rim))
         if hasattr(self, "advanced"):
             self.gingival_button.setEnabled(idle)
             self.advanced.setEnabled(allowed)
@@ -3004,6 +3174,9 @@ class GuideExportPanel:
         self._watch(())
         self._cancel_suggestion()
         self._suggested_rim = self._suggestion = None
+        if hasattr(self, "_owned_rim_nodes"):
+            self._owned_rim_nodes.clear()
+        self._insertion_key = None
         self.cancel_package()
         self._reset()
 

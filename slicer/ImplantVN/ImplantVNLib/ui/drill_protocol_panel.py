@@ -47,10 +47,13 @@ from ivn.surgical_card_export import (
 )
 from ..logic.drill_sequence_qc_step import (
     DrillSequenceQCStepError,
+    _UNKNOWN_QC_STATUS,
     evaluate_drilling_sequence_with_preset,
     format_drill_sequence_qc_status,
 )
 from ..logic.mrml_bridge import model_node_from_mesh_lps
+
+_UNKNOWN_QC_PREFIX = _UNKNOWN_QC_STATUS.split(" (", 1)[0]
 
 COMPAT_SECTION_TITLE = "Tương thích Implant – Ống dẫn – Bộ khoan"
 COMPAT_SECTION_TOOLTIP = "Kiểm tra tương thích Implant – Ống dẫn – Bộ khoan"
@@ -141,7 +144,20 @@ def _format_compact_drill_status(
     kit_summary = "Bộ khoan mô phỏng" if "mô phỏng" in source_vi.lower() else source_vi
     header_line = f"ESTIMATED · {kit_summary} · cần BS xác nhận"
     overall = diag.get("overall_status") if isinstance(diag, dict) else None
-    if overall in ("PASS", "FAIL") and qc is not None and preset is not None:
+    qc_text = str(qc_line_vi or "")
+    if qc_text.startswith("QC trình tự khoan: PASS"):
+        canonical_status = "PASS"
+    elif qc_text.startswith("QC trình tự khoan: FAIL"):
+        canonical_status = "FAIL"
+    else:
+        canonical_status = "UNKNOWN"
+    if (
+        not qc_text.startswith(_UNKNOWN_QC_PREFIX)
+        and canonical_status in ("PASS", "FAIL")
+        and canonical_status == overall
+        and qc is not None
+        and preset is not None
+    ):
         raw_rpm = getattr(preset, "nominal_rpm", None)
         if type(raw_rpm) is float and math.isfinite(raw_rpm):
             rpm_line = f"Giả định RPM {raw_rpm:.0f} & tưới nguội (chưa đo)"
@@ -1056,6 +1072,14 @@ class DrillProtocolPanel:
             return
         self._remove_preview()
         if row < 0:
+            return
+        if getattr(getattr(self.sequence, "kit", None), "drill_stop", None) is None:
+            msg = "Kit không dùng cữ C-stop rời"
+            if hasattr(self, "status") and hasattr(self.status, "setText"):
+                cur = getattr(self.status, "text", "")
+                cur_text = cur if isinstance(cur, str) else ""
+                if msg not in cur_text:
+                    self.status.setText(f"{cur_text}\n{msg}" if cur_text else msg)
             return
         try:
             mesh = build_drill_stop_mesh(self.sequence, step_index=row + 1, opening_direction_lps=self._opening)
