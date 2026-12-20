@@ -31,6 +31,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+import logging
 import math
 import os
 import threading
@@ -1515,6 +1516,7 @@ def _extract_cbct_surface_from_volume(
 # ---------------------------------------------------------------------------
 # ICP Point-to-Plane hai chiều pháp tuyến kháng ngoại lai (thuần numpy + scipy)
 # ---------------------------------------------------------------------------
+_LOGGER = logging.getLogger(__name__)
 _worker_state = threading.local()
 
 
@@ -1523,10 +1525,14 @@ def _reg_workers() -> int:
     if getattr(_worker_state, "in_pool", False):
         return 1
     cap = min(os.cpu_count() or 1, 8)
-    try:
-        return max(1, min(int(os.environ.get("IVN_REG_WORKERS", cap)), cap))
-    except ValueError:
+    raw = os.environ.get("IVN_REG_WORKERS")
+    if raw is None or not raw.strip():
         return cap
+    try:
+        return max(1, min(int(raw), cap))
+    except ValueError:
+        _LOGGER.warning("IVN_REG_WORKERS=%r is not an integer; falling back to serial (1).", raw)
+        return 1
 
 
 def _ordered_map(func, items):
@@ -1559,7 +1565,12 @@ def _nearest_within(tree, pts, radius, *, workers=1):
     Leave slack for squaring/rounding at the boundary. Misses retain d=inf
     and get a safe gather index, always discarded by the original strict test.
     """
-    bound = max(radius * (1.0 + 1e-9), 1e-150)
+    if _is_bool(radius) or not isinstance(radius, (int, float, np.integer, np.floating)):
+        raise ValueError("radius phải là số hữu hạn không âm")
+    r = float(radius)
+    if math.isnan(r) or r < 0.0:
+        raise ValueError("radius phải là số hữu hạn không âm")
+    bound = math.inf if math.isinf(r) else max(r * (1.0 + 1e-9), 1e-150)
     distances, indices = _kd_query(tree, pts, k=2, workers=workers, distance_upper_bound=bound)
     d, idx = distances[..., 0].copy(), indices[..., 0].copy()
     # A bound changes the traversal order for some equidistant neighbors.
