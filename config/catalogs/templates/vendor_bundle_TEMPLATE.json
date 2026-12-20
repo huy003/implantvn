@@ -1,5 +1,5 @@
 {
-  "_README": "NON-CLINICAL TEMPLATE ONLY. Zero real manufacturer dimensions are included. Transcribe exact dimensions strictly in millimetres (mm) from an official manufacturer IFU/PDF, remove all TEMPLATE_PLACEHOLDER_NOT_CLINICAL and UNVERIFIED_EXAMPLE markers, set is_template=false and not_real_clinical_products=false on your local working copy, and never store personal identifiers, contact details, non-Latin script text, or local filesystem paths. Human verification (human_verified=true, verified_by, verified_at) must be completed manually by a human clinician.",
+  "_README": "NON-CLINICAL TEMPLATE ONLY. Set drill_kit.guidance_type to one key in _guidance_examples. Copy only that entry's fields into drill_kit. Fill dimensions in mm from the official IFU. Remove template_status and verification_status, replace placeholders and set both template flags to false on the local copy. Keep human_verified false until a clinician verifies the built catalog. See README_VENDOR_ONBOARDING.md.",
   "template_status": "TEMPLATE_PLACEHOLDER_NOT_CLINICAL",
   "verification_status": "UNVERIFIED_EXAMPLE",
   "is_template": true,
@@ -21,8 +21,29 @@
     "verified_by": null,
     "verified_at": null
   },
+  "_guidance_examples": {
+    "c_stop": {
+      "drill_stop": {
+        "inner_diameter_mm": null,
+        "outer_diameter_mm": null,
+        "min_wall_mm": null,
+        "opening_angle_deg": null
+      }
+    },
+    "sleeve_in_sleeve": {
+      "key_od_mm": null,
+      "key_id_mm": null,
+      "key_height_mm": null
+    },
+    "integrated_collar": {
+      "stopper_diameter_mm": null
+    }
+  },
   "drill_kit": {
     "kit_ref": "TEMPLATE_PLACEHOLDER_NOT_CLINICAL_KIT_1",
+    "guidance_type": null,
+    "allow_two_step_protocol": false,
+    "two_step_rationale": null,
     "drill_tip_length_mm": null,
     "available_drill_lengths_mm": [],
     "handpiece": {
@@ -31,12 +52,6 @@
       "short_mm": null,
       "long_mm": null,
       "source": "TEMPLATE_PLACEHOLDER_NOT_CLINICAL"
-    },
-    "drill_stop": {
-      "inner_diameter_mm": null,
-      "outer_diameter_mm": null,
-      "min_wall_mm": null,
-      "opening_angle_deg": null
     }
   }
 }
