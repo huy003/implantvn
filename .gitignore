@@ -35,3 +35,9 @@ config/catalogs/pdfs/
 config/catalogs/staging/
 config/catalogs/*.local.json
 outputs/catalog_onboarding/
+
+# Compiled local C++17 native speed kernels (built on host via scripts/build_native_kernels.py; never commit)
+native/ivn_*/libivn_*.dylib
+native/ivn_*/libivn_*.so
+native/ivn_*/ivn_*.dll
+native/ivn_*/build/

@@ -284,6 +284,55 @@ _CROWN_PCA_EXTENT_MIN_RET = 0.90
 _CROWN_PCA_MAX_CENTROID_SHIFT = 0.18
 
 
+def _sample_dilated_mask(bone: np.ndarray, structure: np.ndarray, kji: np.ndarray) -> np.ndarray:
+    """Evaluate dilation only at the eight clamped corners read by linear interpolation."""
+    limit = np.asarray(bone.shape) - 1
+    base = np.floor(kji).astype(np.intp)
+    # At integer coordinates the upper corner has exactly zero weight.
+    low, high = np.clip(base, 0, limit), np.clip(np.ceil(kji).astype(np.intp), 0, limit)
+    needed = np.zeros(bone.shape, dtype=bool)
+    for k in (low[:, 0], high[:, 0]):
+        for j in (low[:, 1], high[:, 1]):
+            for i in (low[:, 2], high[:, 2]):
+                needed[k, j, i] = True
+
+    # One iteration: only the OUTPUT is masked. Each slab still reads every
+    # source voxel in the original (possibly sheared) footprint, including
+    # the halo across slab boundaries. The global border stays zero.
+    # Drop empty outer planes in symmetric pairs before SciPy constructs
+    # its border offsets. The center (origin) and all active offsets remain.
+    center = np.asarray(structure.shape) // 2
+    radius = np.abs(np.argwhere(structure) - center).max(axis=0)
+    structure = structure[tuple(slice(c - r, c + r + 1) for c, r in zip(center, radius))]
+    halo = int(radius[0])
+    depth = len(bone)
+    slabs = min(reg._reg_workers(), 4, max(1, depth // max(2 * halo, 1)))
+    dilated = np.empty_like(needed)
+
+    def dilate(s):
+        start, stop = s * depth // slabs, (s + 1) * depth // slabs
+        lo, hi = max(0, start - halo), min(depth, stop + halo)
+        mask = np.zeros_like(needed[lo:hi])
+        mask[start - lo:stop - lo] = needed[start:stop]
+        block = ndimage.binary_dilation(bone[lo:hi], structure=structure, mask=mask)
+        dilated[start:stop] = block[start - lo:stop - lo]
+
+    reg._ordered_map(dilate, range(slabs))
+    return ndimage.map_coordinates(dilated, kji.T, order=1, mode="nearest", output=np.float32)
+
+
+def _unique_cells(key: np.ndarray, **kwargs):
+    """Lexicographic integer rows as scalar keys, preserving first indices and tie order."""
+    # ravel_multi_index rejects extents whose product exceeds np.intp.
+    # Fall back to the row comparison for very sparse or extreme grids.
+    try:
+        sizes = tuple(int(v) + 1 for v in key.max(axis=0))
+        flat = np.ravel_multi_index(key.T, sizes)
+    except (ValueError, OverflowError):
+        return np.unique(key, axis=0, **kwargs)
+    return np.unique(flat, **kwargs)
+
+
 def _filter_exposed_crown_mask(
     kji_sel: np.ndarray,
     pts_int_sel: np.ndarray,
@@ -327,9 +376,8 @@ def _filter_exposed_crown_mask(
         + 2.0 * gram[1, 2] * (dj * dk)
     )
     struct_kji = d_mm2 <= (r_eff * r_eff)
-    b_dil = ndimage.binary_dilation(b_sub, structure=struct_kji)
     kji_local = kji_sel - lo_b.astype(np.float64)
-    occ = ndimage.map_coordinates(b_dil.astype(np.float32), kji_local.T, order=1, mode="nearest")
+    occ = _sample_dilated_mask(b_sub, struct_kji, kji_local)
     keep = occ <= 0.1
     n_keep = int(keep.sum())
     min_pts = max(100, int(0.10 * n_full))
@@ -374,12 +422,12 @@ def _filter_exposed_crown_mask(
         basis_2d = vt_int[:2]
     uv = (pts_int_sel - c_int) @ basis_2d.T
     uv_bins = np.floor((uv - uv.min(axis=0)) / 6.0 + 0.137921).astype(np.int64)
-    footprint_ret = float(len(np.unique(uv_bins[keep], axis=0))) / float(max(len(np.unique(uv_bins, axis=0)), 1))
+    footprint_ret = float(len(_unique_cells(uv_bins[keep]))) / float(max(len(_unique_cells(uv_bins)), 1))
 
     uv_pca = (pts_int_sel - c_int) @ vt_int[:2].T
     pca_bins = np.floor((uv_pca - uv_pca.min(axis=0)) / 6.0 + 0.137921).astype(np.int64)
-    pca_footprint_ret = float(len(np.unique(pca_bins[keep], axis=0))) / float(max(len(np.unique(pca_bins, axis=0)), 1))
-    d_pca_2d = cKDTree(uv_pca[keep]).query(uv_pca, k=1)[0]
+    pca_footprint_ret = float(len(_unique_cells(pca_bins[keep]))) / float(max(len(_unique_cells(pca_bins)), 1))
+    d_pca_2d = reg._kd_query(cKDTree(uv_pca[keep]), uv_pca, workers=reg._reg_workers())[0]
     pca_proximity_ret = float((d_pca_2d <= _CROWN_PCA_PROX_RADIUS_MM).mean())
     uv_mean_all = uv_pca.mean(axis=0)
     uv_mean_keep = uv_pca[keep].mean(axis=0)
@@ -485,9 +533,10 @@ def teeth_surface_from_mask(
     sigma_kji = (sigma_mm / float(vox_ijk[2]), sigma_mm / float(vox_ijk[1]), sigma_mm / float(vox_ijk[0]))
     pad_kji = np.maximum(np.ceil(3.0 * np.asarray(sigma_kji)).astype(int), 2)
 
-    idx = np.argwhere(m)
-    lo = np.maximum(idx.min(axis=0) - pad_kji, 0)
-    hi = np.minimum(idx.max(axis=0) + pad_kji + 1, np.array(m.shape))
+    # Only the bounding box is needed. Avoid materializing all voxel triples.
+    occupied = [np.flatnonzero(m.any(axis=axes)) for axes in ((1, 2), (0, 2), (0, 1))]
+    lo = np.maximum([v[0] for v in occupied] - pad_kji, 0)
+    hi = np.minimum([v[-1] for v in occupied] + pad_kji + 1, np.array(m.shape))
     sl = tuple(slice(int(a), int(b)) for a, b in zip(lo, hi))
     sub = m[sl]
     lab, n = ndimage.label(sub, structure=np.ones((3, 3, 3), dtype=bool))
@@ -530,8 +579,8 @@ def teeth_surface_from_mask(
     gn_int = np.linalg.norm(g_int, axis=1)
     n_int = -g_int / np.where(gn_int > 0.0, gn_int, 1.0)[:, None]
     n_bucket = np.where(n_int > 0.35, 1, np.where(n_int < -0.35, -1, 0)).astype(np.int64)
-    cell_key = np.hstack((cell, n_bucket))
-    _, first = np.unique(cell_key, axis=0, return_index=True)
+    cell_key = np.hstack((cell, n_bucket + 1))
+    _, first = _unique_cells(cell_key, return_index=True)
     first.sort()
     pts_sel = pts[first]
     nrm_sel = n_out[first]
@@ -920,12 +969,20 @@ def _grid_sample(pts: np.ndarray, n_target: int, rng: np.random.Generator) -> np
     rep = np.arange(len(pts))
     for _ in range(12):
         key = np.floor((q_local - lo) / cell + 0.137921).astype(np.int64)
-        uniq_keys, inv = np.unique(key, axis=0, return_inverse=True)
+        uniq_keys, inv = _unique_cells(key, return_inverse=True)
         if len(uniq_keys) >= n_target or cell <= 1e-9:
             cell_center = lo + (key.astype(np.float64) + 0.5 - 0.137921) * cell
             d2 = np.sum((q_local - cell_center) ** 2, axis=1)
             # Chọn đại diện hình học gần tâm ô nhất (hòa phá bằng tọa độ nội tại), KHÔNG phụ thuộc thứ tự mảng.
-            order = np.lexsort((q_local[:, 2], q_local[:, 1], q_local[:, 0], d2, inv))
+            # Only exact minima can win. Preserve every tied index for the
+            # same lexicographic tie-break (including coincident vertices).
+            minima = np.full(len(uniq_keys), np.inf)
+            np.minimum.at(minima, inv, d2)
+            ties = np.flatnonzero(d2 == minima[inv])
+            if not np.isfinite(minima).all():
+                ties = np.arange(len(d2))
+            x, y, z = q_local[ties].T
+            order = ties[np.lexsort((z, y, x, d2[ties], inv[ties]))]
             inv_s = inv[order]
             first_mask = np.empty(len(inv_s), dtype=bool)
             first_mask[0] = True
@@ -936,7 +993,7 @@ def _grid_sample(pts: np.ndarray, n_target: int, rng: np.random.Generator) -> np
         cell *= 0.7
     else:
         key = np.floor((q_local - lo) / cell + 0.137921).astype(np.int64)
-        _, inv = np.unique(key, axis=0, return_inverse=True)
+        _, inv = _unique_cells(key, return_inverse=True)
         cell_center = lo + (key.astype(np.float64) + 0.5 - 0.137921) * cell
         d2 = np.sum((q_local - cell_center) ** 2, axis=1)
         order = np.lexsort((q_local[:, 2], q_local[:, 1], q_local[:, 0], d2, inv))
@@ -962,10 +1019,17 @@ def _compose_delta(delta: np.ndarray, t: np.ndarray) -> np.ndarray:
     return reg._orthonormalize_se3(delta @ t, name="auto_pose")
 
 
-def _pose_separation(t1: np.ndarray, t2: np.ndarray, pts: np.ndarray) -> Tuple[float, float]:
-    ang = float(np.degrees(Rotation.from_matrix(t1[:3, :3] @ t2[:3, :3].T).magnitude()))
+def _pose_angle(t1, t2):
+    return float(np.degrees(Rotation.from_matrix(t1[:3, :3] @ t2[:3, :3].T).magnitude()))
+
+
+def _pose_shift(t1, t2, pts):
     d = _apply(t1, pts) - _apply(t2, pts)
-    return ang, float(np.sqrt(np.mean(np.sum(d * d, axis=1))))
+    return float(np.sqrt(np.mean(np.sum(d * d, axis=1))))
+
+
+def _pose_separation(t1: np.ndarray, t2: np.ndarray, pts: np.ndarray) -> Tuple[float, float]:
+    return _pose_angle(t1, t2), _pose_shift(t1, t2, pts)
 
 
 def _pca_frame(p: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
@@ -996,8 +1060,12 @@ def _rot_z(theta_deg: float) -> np.ndarray:
 
 def _trimmed_score(p: np.ndarray, n: np.ndarray, tree: cKDTree, dst_n: np.ndarray, trim: float,
                    sign: float = 1.0) -> float:
-    d, idx = tree.query(p, k=1)
-    cos = np.einsum("ij,ij->i", n, sign * dst_n[idx])
+    d, idx = reg._kd_query(tree, p, workers=reg._reg_workers() if len(p) >= 2048 else 1)
+    return _trimmed_mean(d, n, dst_n[idx], trim, sign)
+
+
+def _trimmed_mean(d, n, matched_normals, trim, sign):
+    cos = np.einsum("ij,ij->i", n, sign * matched_normals)
     d = np.where(cos >= reg._MIN_NORMAL_AGREEMENT, d, 25.0)
     k = max(int(trim * len(d)), 1)
     return float(np.partition(d, k - 1)[:k].mean())
@@ -1009,11 +1077,12 @@ def _short_icp(p0: np.ndarray, n0: np.ndarray, t0: np.ndarray, tree: cKDTree, ds
     """ICP ngắn nhiều mức bán kính (point-to-plane IRLS) bắt đầu từ ``t0``; trả tư thế tích lũy."""
     assert_rigid(t0, name="short_icp_seed")
     t = t0.copy()
+    workers = reg._reg_workers() if len(p0) >= 2048 else 1
     for si, (rad, iters) in enumerate(stages):
         for _ in range(iters):
             p = _apply(t, p0)
             n = n0 @ t[:3, :3].T
-            d, idx = tree.query(p, k=1)
+            d, idx = reg._nearest_within(tree, p, rad, workers=workers)
             nm = sign * dst_n[idx]
             cos = np.einsum("ij,ij->i", n, nm)
             valid = (d < rad) & (cos >= reg._MIN_NORMAL_AGREEMENT)
@@ -1042,45 +1111,60 @@ def _short_icp(p0: np.ndarray, n0: np.ndarray, t0: np.ndarray, tree: cKDTree, ds
 # Khởi tạo thô
 # ---------------------------------------------------------------------------
 
-def _pca_yaw_candidates(
-    ios_p: np.ndarray, ios_n: np.ndarray, dst_p: np.ndarray, dst_n: np.ndarray, tree: cKDTree,
-    cfg: AutoRegConfig, sign: float,
-) -> List[Tuple[float, np.ndarray]]:
-    """Quét xoay: trả [(điểm thô (nhỏ = tốt), T)] sắp tăng dần; đã gồm ICP ngắn cho nhóm đầu."""
+def _yaw_scores(ios_p, ios_n, dst_p, dst_n, tree, cfg, signs):
+    """One exact NN lookup per pose for all normal signs, in the original grid order."""
     c_s, e_s = _pca_frame(ios_p)
     c_t, e_t = _pca_frame(dst_p)
     src_frames = _frames_for_normal_axis(e_s)
     dst_frames = _frames_for_normal_axis(e_t)[::2]       # đích: chỉ cần mỗi trục một chiều (chiều đảo nằm ở nguồn)
-    yaws = np.arange(0.0, 360.0, cfg.yaw_step_deg)
-    cand: List[Tuple[float, np.ndarray]] = []
+    yaws = [_rot_z(float(th)) for th in np.arange(0.0, 360.0, cfg.yaw_step_deg)]
+    poses = []
     for fs in src_frames:
         for ft in dst_frames:
-            base = ft.T @ fs                              # nguồn (trục u,v,n) -> đích
-            for th in yaws:
-                r = ft.T @ _rot_z(float(th)) @ fs
+            for yaw in yaws:
+                r = ft.T @ yaw @ fs
                 t = np.eye(4)
                 t[:3, :3] = r
                 t[:3, 3] = c_t - r @ c_s
-                sc = _trimmed_score(_apply(t, ios_p), ios_n @ r.T, tree, dst_n, cfg.coarse_trim_fraction, sign)
-                cand.append((sc, t))
+                poses.append(t)
+
+    def score(t):
+        d, idx = tree.query(_apply(t, ios_p), k=1)
+        n = ios_n @ t[:3, :3].T
+        matched = dst_n[idx]
+        return [_trimmed_mean(d, n, matched, cfg.coarse_trim_fraction, sign) for sign in signs]
+
+    scores = reg._ordered_map(score, poses)
+    return {sign: [(row[i], t) for row, t in zip(scores, poses)] for i, sign in enumerate(signs)}
+
+
+def _pca_yaw_candidates(
+    ios_p: np.ndarray, ios_n: np.ndarray, dst_p: np.ndarray, dst_n: np.ndarray, tree: cKDTree,
+    cfg: AutoRegConfig, sign: float, *, coarse=None,
+) -> List[Tuple[float, np.ndarray]]:
+    """Quét xoay: trả [(điểm thô (nhỏ = tốt), T)] sắp tăng dần; đã gồm ICP ngắn cho nhóm đầu."""
+    cand = coarse if coarse is not None else _yaw_scores(ios_p, ios_n, dst_p, dst_n, tree, cfg, (sign,))[sign]
     cand.sort(key=lambda x: x[0])
     # loại ứng viên gần trùng, giữ n_stage_b đầu
     chosen: List[Tuple[float, np.ndarray]] = []
     probe = ios_p[:: max(len(ios_p) // 300, 1)]
     for sc, t in cand:
-        if all(_pose_separation(t, c[1], probe)[0] >= cfg.yaw_step_deg * 0.9 or
-               _pose_separation(t, c[1], probe)[1] >= 4.0 for c in chosen):
+        if all(_pose_angle(t, c[1]) >= cfg.yaw_step_deg * 0.9 or
+               _pose_shift(t, c[1], probe) >= 4.0 for c in chosen):
             chosen.append((sc, t))
         if len(chosen) >= cfg.n_stage_b:
             break
     stages = ((12.0, 8), (6.0, 8), (3.0, 8))
-    out = []
-    for sc, t in chosen:
+
+    def refine(item):
+        _, t = item
         t2 = _short_icp(ios_p, ios_n, t, tree, dst_p, dst_n, sign, stages, trim_cap=cfg.coarse_trim_fraction)
         if t2 is None:
-            continue
+            return None
         s2 = _trimmed_score(_apply(t2, ios_p), ios_n @ t2[:3, :3].T, tree, dst_n, cfg.coarse_trim_fraction, sign)
-        out.append((s2, t2))
+        return s2, t2
+
+    out = [result for result in reg._ordered_map(refine, chosen) if result is not None]
     out.sort(key=lambda x: x[0])
     return out
 
@@ -1773,7 +1857,7 @@ def _target_coverage_geometry(
     for mult in (2.0, 4.0, 6.0):
         cell_mm = mult * reg._ICP_FINAL_MAX_DIST_MM
         key = np.floor((q_d - q_min) / cell_mm + 0.137921).astype(np.int64)
-        _, inv_c, counts_c = np.unique(key, axis=0, return_inverse=True, return_counts=True)
+        _, inv_c, counts_c = _unique_cells(key, return_inverse=True, return_counts=True)
         cell_tables.append((inv_c, counts_c.astype(np.float64)))
 
     # Trọng số diện tích bề mặt cục bộ d_6^2 (k=6 láng giềng trên bề mặt 2D -> w ~ 1/rho, bất biến SE(3)).
@@ -1781,7 +1865,7 @@ def _target_coverage_geometry(
     n_pts = len(cov_p)
     if n_pts >= 2:
         k_nn = min(6, n_pts - 1)
-        dists, _ = cKDTree(cov_p).query(cov_p, k=k_nn + 1)
+        dists, _ = reg._kd_query(cKDTree(cov_p), cov_p, k=k_nn + 1, workers=reg._reg_workers())
         dk = np.asarray(dists[:, -1], dtype=np.float64)
         d_cap = 8.0 * reg._ICP_FINAL_MAX_DIST_MM
         area_w = np.minimum(dk, d_cap) ** 2
@@ -1876,6 +1960,7 @@ def _stability(
     cen = _apply(t_star, ios_p).mean(axis=0)
     max_tr = max_rot = 0.0
     n_conv = 0
+    starts = []
     for _ in range(cfg.n_starts):
         ax = rng.normal(size=3)
         ax /= np.linalg.norm(ax)
@@ -1886,12 +1971,16 @@ def _stability(
         d0 = np.eye(4)
         d0[:3, :3] = r
         d0[:3, 3] = cen - r @ cen + v
-        t0 = _compose_delta(d0, t_star)
-        t1, conv, _f, _r, n_in = reg._icp_single_sign(_apply(t0, ios_p), ios_n @ t0[:3, :3].T, dst_p, dst_n, tree, sign)
-        t_end = _compose_delta(t1, t0)
+        starts.append(_compose_delta(d0, t_star))
+
+    def restart(t0):
+        t1, conv, *_ = reg._icp_single_sign(_apply(t0, ios_p), ios_n @ t0[:3, :3].T, dst_p, dst_n, tree, sign)
+        return _compose_delta(t1, t0), conv
+
+    for t_end, conv in reg._ordered_map(restart, starts):
         n_conv += int(conv)
         ang_dev = float(np.degrees(Rotation.from_matrix(t_end[:3, :3] @ t_star[:3, :3].T).magnitude()))
-        tr_dev = float(np.linalg.norm(_apply(t_end, ios_p).mean(axis=0) - _apply(t_star, ios_p).mean(axis=0)))
+        tr_dev = float(np.linalg.norm(_apply(t_end, ios_p).mean(axis=0) - cen))
         max_tr, max_rot = max(max_tr, tr_dev), max(max_rot, ang_dev)
     return {"n_starts": int(cfg.n_starts), "n_converged": int(n_conv), "max_translation_dev_mm": max_tr,
             "max_rotation_dev_deg": max_rot}
@@ -2455,8 +2544,9 @@ def propose_ios_to_cbct(
     elif config.use_pca_yaw:
         t1 = time.perf_counter()
         best_signs = []
+        scores = _yaw_scores(ios_c, ios_cn, dst_c, dst_cn, tree_c, config, (1.0, -1.0))
         for sign in (1.0, -1.0):
-            cands = _pca_yaw_candidates(ios_c, ios_cn, dst_c, dst_cn, tree_c, config, sign)
+            cands = _pca_yaw_candidates(ios_c, ios_cn, dst_c, dst_cn, tree_c, config, sign, coarse=scores[sign])
             best_signs.append((cands[0][0] if cands else float("inf"), sign, cands))
         best_signs.sort(key=lambda x: x[0])
         for _, sign, cands in best_signs[:1]:
@@ -2471,7 +2561,8 @@ def propose_ios_to_cbct(
         try:
             cands, info = _triplet_candidates(v, f, dst_p, dst_n, triplet_params, ios_c, ios_cn)
             stages = ((12.0, 8), (6.0, 8), (3.0, 8))
-            for c in cands:
+
+            def refine_triplet(c):
                 best_c = None
                 for sg in (1.0, -1.0):
                     t2 = _short_icp(ios_c, ios_cn, c, tree_c, dst_c, dst_cn, sg, stages, trim_cap=config.coarse_trim_fraction)
@@ -2481,6 +2572,9 @@ def propose_ios_to_cbct(
                                         config.coarse_trim_fraction, sg)
                     if best_c is None or s2 < best_c[0]:
                         best_c = (s2, t2, sg)
+                return best_c
+
+            for best_c in reg._ordered_map(refine_triplet, cands):
                 if best_c is not None:
                     pool.append(("bsr_triplet", best_c[1], best_c[2], best_c[0]))
             branch_info["bsr_triplet"] = info
@@ -2494,17 +2588,22 @@ def propose_ios_to_cbct(
     chosen_pool: List[Tuple[str, np.ndarray, float, float]] = []
     probe0 = ios_c[:: max(len(ios_c) // 300, 1)]
     for item in pool:
-        if all(_pose_separation(item[1], c[1], probe0)[0] >= 2.0 or _pose_separation(item[1], c[1], probe0)[1] >= 1.0
+        if all(_pose_angle(item[1], c[1]) >= 2.0 or _pose_shift(item[1], c[1], probe0) >= 1.0
                for c in chosen_pool):
             chosen_pool.append(item)
         if len(chosen_pool) >= config.n_stage_c:
             break
-    measure_cache: Dict[str, Any] = {}
-    for src, t_init, sign, _sc in chosen_pool:
+
+    def refine_pose(item):
+        src, t_init, sign, _sc = item
         p0 = _apply(t_init, ios_f_p)
         n0 = ios_f_n @ t_init[:3, :3].T
-        t_icp, conv, fit, rms, n_in = reg._icp_single_sign(p0, n0, dst_p, dst_n, tree, sign)
-        t_end = _compose_delta(t_icp, t_init)
+        t_icp, conv, *_ = reg._icp_single_sign(p0, n0, dst_p, dst_n, tree, sign)
+        return src, t_init, sign, _compose_delta(t_icp, t_init), conv
+
+    # Keep the shared coverage cache and ranking serial.
+    measure_cache: Dict[str, Any] = {}
+    for src, t_init, sign, t_end, conv in reg._ordered_map(refine_pose, chosen_pool):
         m = _measure(
             t_end, ios_f_p, ios_f_n, tree, dst_p, dst_n, sign, config, measure_cache,
             full_dst_p=dst_p_all, full_dst_n=dst_n_all,
@@ -2664,12 +2763,13 @@ def propose_ios_to_cbct(
             t_loc[:3, :3] = r_prop
             t_loc[:3, 3] = c_ios - r_prop @ c_mir
             mir_seeds.append(_compose_delta(t_best, t_loc))
-        best_m = 0
-        for tm in mir_seeds:
+
+        def mirror_inliers(tm):
             p0 = _apply(tm, mf)
             n0 = mfn @ tm[:3, :3].T
-            t_icp, _cv, _fit, _rms, n_in = reg._icp_single_sign(p0, n0, dst_p, dst_n, tree, sign_best)
-            best_m = max(best_m, int(n_in))
+            return int(reg._icp_single_sign(p0, n0, dst_p, dst_n, tree, sign_best)[-1])
+
+        best_m = max(reg._ordered_map(mirror_inliers, mir_seeds), default=0)
         mirror_ratio = best_m / max(int(m_best["n_inliers"]), 1)
         if mirror_ratio >= config.mirror_score_ratio:
             reasons.append("nghi_guong: IOS phan chieu khop %.2f x hang 1" % mirror_ratio)
