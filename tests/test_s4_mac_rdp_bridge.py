@@ -319,6 +319,40 @@ def test_double_and_scroll(agent):
     assert agent.desktop.native.events[-1][0::4] == (22, -2)
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="requires CoreGraphics")
+@pytest.mark.parametrize("ticks", [3, -5, 7])
+def test_scroll_fixed_wheel1_abi_create_only(ticks):
+    cg = ctypes.CDLL(ctypes.util.find_library("CoreGraphics"))
+    cf = ctypes.CDLL(ctypes.util.find_library("CoreFoundation"))
+    mac.Native._bind_functions(Mock(), cg, cf, Mock())
+    read_field = shared._prototype(cg.CGEventGetIntegerValueField, ctypes.c_int64, ctypes.c_void_p, ctypes.c_uint32)
+    event = cg.CGEventCreateScrollWheelEvent(None, 1, 1, ticks)
+    assert event
+    try:
+        assert read_field(event, 11) == ticks  # kCGScrollWheelEventDeltaAxis1
+    finally:
+        cf.CFRelease(event)
+
+
+@pytest.mark.parametrize("combo,modifier,mask", [("Ctrl+Z", 59, 0x40000), ("Shift+Tab", 56, 0x20000)])
+@pytest.mark.parametrize("failure", ["KILLED", "MODAL_OR_OCCLUDED_WINDOW", "UIA_TIMEOUT"])
+def test_abort_after_modifier_down_always_releases(monkeypatch, combo, modifier, mask, failure):
+    native = mac.Native.__new__(mac.Native)
+    native.cg, native.cf, native.source = Mock(), Mock(), 12
+    native.cg.CGEventCreateKeyboardEvent.side_effect = lambda source, code, down: (code, down)
+    desktop = mac.MacRdpDesktop(Helper(), native)
+    desktop.pid = 42
+    desktop._ready = Mock(side_effect=[None, BridgeError(failure)])
+    deadline = Mock(side_effect=[None, BridgeError("UIA_TIMEOUT")])
+    monkeypatch.setattr(shared, "_check_deadline", deadline)
+    with pytest.raises(BridgeError, match=failure):
+        desktop.key(combo=combo)
+    assert desktop._ready.call_count == 2 and deadline.call_count == 1
+    assert [c.args for c in native.cg.CGEventPostToPid.call_args_list] == [
+        (42, (modifier, True)), (42, (modifier, False))]
+    assert [c.args[1] for c in native.cg.CGEventSetFlags.call_args_list] == [mask, 0]
+
+
 def test_private_keyboard_pid_flags_and_mouse_tap():
     native = mac.Native.__new__(mac.Native)
     native.cg = Mock()

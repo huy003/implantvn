@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+from contextlib import ExitStack
 import ctypes as ct
 from ctypes.util import find_library
 from dataclasses import dataclass
@@ -281,6 +282,20 @@ class Native:
             raise BridgeError("POLICY_DENIED")
         ax, cg, cf, objc, self.appkit = (ct.CDLL(find_library(lib)) for lib in
             ("ApplicationServices", "CoreGraphics", "CoreFoundation", "objc", "AppKit"))
+        self._bind_functions(ax, cg, cf, objc)
+        if not ax.AXIsProcessTrusted() or not cg.CGPreflightScreenCaptureAccess():
+            raise BridgeError("POLICY_DENIED")
+        self.ax, self.cg, self.cf, self.objc = ax, cg, cf, objc
+        self.system = ax.AXUIElementCreateSystemWide()
+        self.source = cg.CGEventSourceCreate(-1)
+        if not self.system or not self.source:
+            raise BridgeError("INPUT_FAILED")
+        self.keys = {key: cf.CFStringCreateWithCString(None, key.encode("ascii"), 0x08000100) for key in (
+            "AXFocusedApplication", "AXFocusedWindow", "AXPosition", "AXSize", "AXFullScreen",
+            "CGSSessionScreenIsLocked", "kCGSSessionOnConsoleKey")}
+
+    @staticmethod
+    def _bind_functions(ax, cg, cf, objc):
         p, i, u, b = ct.c_void_p, ct.c_int32, ct.c_uint32, ct.c_bool
         for lib, declarations in (
             (cf, [
@@ -298,7 +313,8 @@ class Native:
                 ("CGEventSourceCreate", p, i), ("CGEventSourceFlagsState", ct.c_uint64, i),
                 ("CGEventCreate", p, p), ("CGEventGetLocation", _XY, p),
                 ("CGEventCreateMouseEvent", p, p, u, _XY, u),
-                ("CGEventCreateScrollWheelEvent", p, p, u, u), ("CGEventSetLocation", None, p, _XY),
+                # wheel1 is fixed. Only subsequent axes use the variadic ABI on arm64.
+                ("CGEventCreateScrollWheelEvent", p, p, u, u, ct.c_int32), ("CGEventSetLocation", None, p, _XY),
                 ("CGEventSetIntegerValueField", None, p, u, ct.c_int64),
                 ("CGEventCreateKeyboardEvent", p, p, ct.c_uint16, b),
                 ("CGEventSetFlags", None, p, ct.c_uint64), ("CGEventPostToPid", None, i, p),
@@ -309,16 +325,6 @@ class Native:
         ):
             for name, result, *params in declarations:
                 shared._prototype(getattr(lib, name), result, *params)
-        if not ax.AXIsProcessTrusted() or not cg.CGPreflightScreenCaptureAccess():
-            raise BridgeError("POLICY_DENIED")
-        self.ax, self.cg, self.cf, self.objc = ax, cg, cf, objc
-        self.system = ax.AXUIElementCreateSystemWide()
-        self.source = cg.CGEventSourceCreate(-1)
-        if not self.system or not self.source:
-            raise BridgeError("INPUT_FAILED")
-        self.keys = {key: cf.CFStringCreateWithCString(None, key.encode("ascii"), 0x08000100) for key in (
-            "AXFocusedApplication", "AXFocusedWindow", "AXPosition", "AXSize", "AXFullScreen",
-            "CGSSessionScreenIsLocked", "kCGSSessionOnConsoleKey")}
 
     def front(self):
         objc = self.objc
@@ -437,7 +443,8 @@ class Native:
             raise BridgeError("INPUT_FAILED")
         try:
             self.cg.CGEventSetFlags(ev, flags)
-            shared._check_deadline()
+            if down:
+                shared._check_deadline()
             self.cg.CGEventPostToPid(pid, ev)
         finally:
             self.cf.CFRelease(ev)
@@ -445,7 +452,7 @@ class Native:
     def mouse(self, point, kind, button=0, clicks=1, ticks=0):
         pos = _XY(*point)
         if kind == 22:
-            ev = self.cg.CGEventCreateScrollWheelEvent(self.source, 1, 1, ct.c_int32(ticks))
+            ev = self.cg.CGEventCreateScrollWheelEvent(self.source, 1, 1, ticks)
         else:
             ev = self.cg.CGEventCreateMouseEvent(self.source, kind, pos, button)
         if not ev:
@@ -652,18 +659,22 @@ class MacRdpDesktop:
         if char is not None:
             if char not in _ANSI:
                 raise BridgeError("INVALID_ARGUMENTS")
-            events = [(_ANSI[char], True, 0), (_ANSI[char], False, 0)]
+            keys = [(_ANSI[char], 0, 0)]
         else:
             parts = combo.split("+")
             flags = {"Ctrl": 0x00040000, "Shift": 0x00020000}.get(parts[0], 0)
-            key = _KEYS[parts[-1]]
-            events = [(key, True, flags), (key, False, flags)]
+            keys = [(_KEYS[parts[-1]], flags, flags)]
             if flags:
-                modifier = _KEYS[parts[0]]
-                events = [(modifier, True, flags), *events, (modifier, False, 0)]
-        for code, down, flags in events:
-            self._ready()
-            self.native.key(self.pid, code, down, flags)
+                keys.insert(0, (_KEYS[parts[0]], flags, 0))
+        releases = ExitStack()
+        try:
+            for code, down_flags, up_flags in keys:
+                self._ready()
+                self.native.key(self.pid, code, True, down_flags)
+                releases.callback(self.native.key, self.pid, code, False, up_flags)
+        finally:
+            # Release every posted key in reverse order, even if another release fails.
+            releases.close()
 
 
 class Bridge(shared.Bridge):
