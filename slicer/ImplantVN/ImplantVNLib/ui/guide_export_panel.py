@@ -1526,16 +1526,48 @@ class GuideExportPanel:
         if not constrained and hasattr(self, "status") and hasattr(self.status, "setText"):
             self.status.setText("Chưa có IOS đã ghép — đang chấm đường viền tuyến tính tự do.")
 
+    def _remove_owned_rim_node(self, node: Any) -> None:
+        """Teardown one owned rim node strictly in steps 3..5 after placement is disabled/detached."""
+        bind_curve_surface_constraint(node, None)
+        remove_pts = getattr(node, "RemoveAllControlPoints", None)
+        if callable(remove_pts):
+            remove_pts()
+        if hasattr(self, "_owned_rim_nodes"):
+            self._owned_rim_nodes = [owned for owned in self._owned_rim_nodes if owned is not node]
+        if node is getattr(self, "_suggested_rim", None):
+            self._suggested_rim = None
+            self._suggestion = None
+        if node is getattr(self, "_suggestion_node", None):
+            self._suggestion_node = None
+        scene = None
+        get_scene = getattr(node, "GetScene", None)
+        if callable(get_scene):
+            cand = get_scene()
+            if cand is not None and callable(getattr(cand, "RemoveNode", None)):
+                scene = cand
+        if scene is None:
+            try:
+                import slicer as _slicer
+
+                cand = getattr(_slicer, "mrmlScene", None)
+                if cand is not None and callable(getattr(cand, "RemoveNode", None)):
+                    scene = cand
+            except Exception:  # noqa: BLE001 - pure-Python tests may lack Slicer module
+                scene = None
+        if scene is not None:
+            scene.RemoveNode(node)
+
     def _clear_rim(self) -> None:
         if hasattr(self, "_place"):
             self._place.setPlaceModeEnabled(False)
         node = self.rim.currentNode() if hasattr(self, "rim") else None
-        if node is not None and self._is_owned_rim_node(node):
-            remove_pts = getattr(node, "RemoveAllControlPoints", None)
-            if callable(remove_pts):
-                remove_pts()
+        is_owned = node is not None and self._is_owned_rim_node(node)
+        if hasattr(self, "_place") and callable(getattr(self._place, "setCurrentNode", None)):
+            self._place.setCurrentNode(None)
         if hasattr(self, "rim"):
             self.rim.setCurrentNode(None)
+        if is_owned:
+            self._remove_owned_rim_node(node)
         self._insertion_key = None
         self._input_changed()
 
@@ -3231,7 +3263,26 @@ class GuideExportPanel:
         self._place.setPlaceModeEnabled(False)
         self._watch(())
         self._cancel_suggestion()
+        owned_to_remove: list = []
+        seen_owned: set = set()
+        for cand in (
+            *tuple(getattr(self, "_owned_rim_nodes", ())),
+            getattr(self, "_suggested_rim", None),
+            getattr(self, "_suggestion_node", None),
+        ):
+            if cand is not None and id(cand) not in seen_owned:
+                seen_owned.add(id(cand))
+                owned_to_remove.append(cand)
+        if hasattr(self, "_place") and callable(getattr(self._place, "setCurrentNode", None)):
+            self._place.setCurrentNode(None)
+        if hasattr(self, "rim") and callable(getattr(self.rim, "currentNode", None)):
+            cur_rim = self.rim.currentNode()
+            if cur_rim is not None and id(cur_rim) in seen_owned and callable(getattr(self.rim, "setCurrentNode", None)):
+                self.rim.setCurrentNode(None)
+        for owned_node in owned_to_remove:
+            self._remove_owned_rim_node(owned_node)
         self._suggested_rim = self._suggestion = None
+        self._suggestion_node = None
         if hasattr(self, "_owned_rim_nodes"):
             self._owned_rim_nodes.clear()
         self._insertion_key = None

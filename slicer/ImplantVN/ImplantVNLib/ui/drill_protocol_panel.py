@@ -1112,11 +1112,24 @@ class DrillProtocolPanel:
             return
         if getattr(getattr(self.sequence, "kit", None), "drill_stop", None) is None:
             msg = "Kit không dùng cữ C-stop rời"
-            if hasattr(self, "status") and hasattr(self.status, "setText"):
-                cur = getattr(self.status, "text", "")
-                cur_text = cur if isinstance(cur, str) else ""
-                if msg not in cur_text:
-                    self.status.setText(f"{cur_text}\n{msg}" if cur_text else msg)
+            if hasattr(self, "status"):
+                if hasattr(self.status, "setText"):
+                    raw_cur = getattr(self.status, "text", "")
+                    cur_val = raw_cur() if callable(raw_cur) else raw_cur
+                    cur_text = cur_val if isinstance(cur_val, str) else ""
+                    if msg not in cur_text:
+                        lines = cur_text.splitlines() if cur_text else []
+                        if len(lines) < 4:
+                            lines.append(msg)
+                        else:
+                            lines[-1] = f"{lines[-1]} · {msg}"
+                        self.status.setText("\n".join(lines))
+                if hasattr(self.status, "setToolTip") and callable(self.status.setToolTip):
+                    raw_tip = getattr(self.status, "toolTip", "")
+                    tip_val = raw_tip() if callable(raw_tip) else raw_tip
+                    cur_tip = tip_val if isinstance(tip_val, str) else ""
+                    if msg not in cur_tip:
+                        self.status.setToolTip(f"{cur_tip}\n{msg}" if cur_tip else msg)
             return
         try:
             mesh = build_drill_stop_mesh(self.sequence, step_index=row + 1, opening_direction_lps=self._opening)
