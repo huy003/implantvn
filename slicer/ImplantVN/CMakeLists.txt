@@ -101,6 +101,7 @@ set(MODULE_PYTHON_SCRIPTS
   ImplantVNLib/ui/real_setup_dialog.py
   ImplantVNLib/ui/reg_panel.py
   ImplantVNLib/ui/reslice_measure_panel.py
+  ImplantVNLib/ui/scroll_reveal.py
   ImplantVNLib/ui/session_adapter.py
   ImplantVNLib/ui/session_panel.py
   ImplantVNLib/ui/sinus_panel.py
