@@ -50,7 +50,7 @@ class Client:
 
     def call(self, name, args):
         body = _json({"name": name, "arguments": args}).encode("utf-8")
-        conn = http.client.HTTPConnection(LOOPBACK, self.port, timeout=12)
+        conn = http.client.HTTPConnection(LOOPBACK, self.port, timeout=25)
         try:
             conn.request("POST", "/v1/call", body=body, headers={
                 "Authorization": "Bearer " + self.token, "X-IVN-Bridge": VERSION,
@@ -81,6 +81,8 @@ def _call(client, params):
         name = params.get("name")
         args = arguments(name, params.get("arguments", {}))
         result = PROTOCOL if name == "get_protocol" else client.call(name, args)
+        if type(result) is not (list if name == "list_windows" else dict):
+            raise BridgeError("BRIDGE_ERROR")
         image = result.pop("png_base64", None) if name == "screenshot_som" else None
         content = [{"type": "text", "text": _json(result)}]
         if image:
@@ -128,12 +130,29 @@ def serve(client, source, sink):
         sink.flush()
 
 
+def check_isolation():
+    """The agent host must have neither of the operator console's TCC grants."""
+    if sys.platform == "darwin":
+        import ctypes
+        from ctypes.util import find_library
+
+        try:
+            trusted = ctypes.CDLL(find_library("ApplicationServices")).AXIsProcessTrusted
+            capture = ctypes.CDLL(find_library("CoreGraphics")).CGPreflightScreenCaptureAccess
+            trusted.restype = capture.restype = ctypes.c_bool
+            if any((trusted(), capture())):
+                raise BridgeError("POLICY_DENIED")
+        except (OSError, AttributeError, TypeError):
+            raise BridgeError("POLICY_DENIED") from None
+
+
 def main(argv=None):
     parser = Parser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--port", type=int, default=28765)
     parser.add_argument("--token-file", type=Path)
     args = parser.parse_args(argv)
     try:
+        check_isolation()
         client = Client(args.port, read_token(args.token_file))
     except BridgeError as exc:
         print(exc.code, file=sys.stderr)

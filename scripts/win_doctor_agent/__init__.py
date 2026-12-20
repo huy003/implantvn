@@ -45,15 +45,30 @@ def check_token(token):
 
 
 def folded(text):
-    text = unicodedata.normalize("NFC", text).casefold().replace("đ", "d")
-    return "".join(c for c in unicodedata.normalize("NFD", text) if not unicodedata.combining(c))
+    text = "".join(c for c in text if unicodedata.category(c) != "Cf")
+    text = "".join(c for c in unicodedata.normalize("NFD", text) if not unicodedata.combining(c))
+    text = text.translate(str.maketrans("đĐðÐ_", "dDdD "))
+    text = re.sub(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])", " ", text)
+    return " ".join(text.casefold().split())
 
 
 _APPROVAL = re.compile(r"\b(?:" + "|".join(re.escape(w) for w in PROTOCOL["forbidden_approval"]) + r")\b")
+BENIGN_EXACT = re.compile(
+    r"xuat bao cao pdf \(qua cong duyet\)|"
+    r"(?:(?:buoc\s*)?0?8[.: -]+\s*)?so sanh(?: phuong an)?\s*&\s*chot ke hoach"
+)
+_BENIGN_KY = re.compile(r"\b(?:(?:dang|nhat|dinh|bat) k[yi]|k[yi] (?:han|thuat|hieu))\b")
+_STEMS = re.compile(
+    r"duyet|pheduyet|approv|signat|signoff|xacnhan|chotkehoach|confir|finali|"
+    r"purchas|buycredit|exportcredit|checkout|billing"
+)
 
 
 def approval(text):
-    return bool(_APPROVAL.search(" ".join(folded(text).split())))
+    label = folded(text)
+    if BENIGN_EXACT.fullmatch(re.sub(r"^[✓•]\s*", "", label)):
+        return False
+    return bool(_STEMS.search(label.replace(" ", "")) or _APPROVAL.search(_BENIGN_KY.sub(" ", label)))
 
 
 HOTKEYS = ("Ctrl+Z", "Ctrl+Y", "Enter", "Escape", "Tab", "Shift+Tab", "Space", "Delete",

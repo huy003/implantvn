@@ -29,6 +29,7 @@ from scripts import win_doctor_agent as protocol
 from scripts.win_doctor_agent import BridgeError
 from scripts.win_doctor_agent import doctor_agent_mcp as mcp
 from scripts.win_doctor_agent import som_annotator as som
+from scripts.win_doctor_agent import supervisor_report as supervisor
 from scripts.win_doctor_agent import win_desktop_bridge as bridge
 from tests.test_s3_pkg_4_windows_handoff_packager import _pair
 
@@ -40,7 +41,7 @@ ROLE = {"app_role": "dibix"}
 def test_scope_python39_and_protocol():
     forbidden = ("anthropic", "google", "openai", "requests", "urllib.request", "pywinauto", "PIL")
     sources = list(Path(protocol.__file__).parent.glob("*.py"))
-    assert len(sources) == 4
+    assert len(sources) == 6
     for path in sources + [Path(__file__)]:
         tree = ast.parse(path.read_text(encoding="utf-8"), feature_version=(3, 9))
         if path == Path(__file__):
@@ -110,11 +111,15 @@ def test_dpi_first_and_fallback(fallback):
 
 
 def _node(name, parent=None):
-    return SimpleNamespace(CurrentName=name, CurrentProcessId=12, CurrentIsPassword=False, parent=parent,
+    return SimpleNamespace(CurrentName=name, CurrentControlType=50004, CurrentProcessId=12,
+                           CurrentIsPassword=False, parent=parent,
                            CurrentBoundingRectangle=SimpleNamespace(left=20, top=20, right=80, bottom=40))
 
 
 class Desktop:
+    allow_window = staticmethod(bridge.WinDesktop.allow_window)
+    in_kill_corner = staticmethod(bridge._corner)
+
     def __init__(self):
         self.window = dict(hwnd=9, app_role="dibix", exe_name="SlicerApp-real.exe", is_dialog_32770=False,
                            is_foreground=True, rect_px=(0, 0, 160, 100), is_elevated=False, title="private caption")
@@ -164,7 +169,7 @@ class Desktop:
         self.position = pt
         self.events.append(("move", pt))
 
-    def mouse(self, *flags, ticks=0):
+    def mouse(self, *flags, ticks=0, click_count=1):
         self.events.append(("mouse", flags, ticks))
 
     def key(self, **kw):
@@ -255,7 +260,7 @@ def test_uia_cache_limit_and_timeout(agent, monkeypatch):
     assert len(bridge.Automation.elements(uia, 9, 100)) == 80
     assert result.GetElement.call_count == 80
     find.assert_called_once_with(4, True, uia.cache)
-    clock = iter((1, 2.5))
+    clock = iter((1, 3.0))
     monkeypatch.setattr(bridge, "time", SimpleNamespace(monotonic=lambda: next(clock)))
     with pytest.raises(BridgeError, match="UIA_TIMEOUT"):
         bridge.Automation.elements(uia, 9, 1)
@@ -502,6 +507,7 @@ def test_client_rejects_redirect_and_limits_read(monkeypatch):
         client.call("list_windows", {})
     assert connection.call_count == 1
     assert connection.call_args.args[:2] == ("127.0.0.1", 28765)
+    assert connection.call_args.kwargs["timeout"] == 25
     response.status = 200
     response.read.return_value = b"x" * (mcp.MAX_RESPONSE + 1)
     with pytest.raises(BridgeError, match="RESPONSE_TOO_LARGE"):
@@ -600,7 +606,7 @@ def test_notes_on_both_apps_even_for_friction(agent, bad):
             args = dict(app=app, step="01", event=event, notes_token=bad, detail=detail)
             with pytest.raises(BridgeError, match="INVALID_ARGUMENTS"):
                 agent.call("record_benchmark_step", args)
-    assert not list(agent.bench.out.iterdir())
+    assert [p.name for p in agent.bench.out.iterdir()] == ["session_trace.jsonl"]
 
 
 def test_both_clocks_round_long_fractions_and_keep_initial_note(agent, monkeypatch):
@@ -704,11 +710,24 @@ def test_stdio_to_real_loopback_nine_steps_and_finalize(agent):
     with _server(agent) as port:
         result = subprocess.run(
             [sys.executable, "-m", "scripts.win_doctor_agent.doctor_agent_mcp", "--port", str(port)],
-            cwd=ROOT, input=wire, capture_output=True, check=True, timeout=45,
+            cwd=ROOT, input=wire, capture_output=True, check=False, timeout=45,
             env={**os.environ, "PYTHONUTF8": "1", protocol.TOKEN_ENV: TOKEN, "HTTP_PROXY": "http://invalid.invalid"},
         )
-    assert not result.stderr and TOKEN.encode() not in result.stdout
-    replies = [json.loads(row) for row in result.stdout.splitlines()]
+        try:
+            mcp.check_isolation()
+        except BridgeError as exc:
+            # A TCC-granted test host must refuse the executable. Exercise the
+            # wire codec against this test's in-memory Desktop fixture only.
+            assert exc.code == "POLICY_DENIED" and result.returncode == 2
+            assert not result.stdout and result.stderr == b"POLICY_DENIED\n"
+            sink = io.BytesIO()
+            mcp.serve(mcp.Client(port, TOKEN), io.BytesIO(wire), sink)
+            output = sink.getvalue()
+        else:
+            assert result.returncode == 0 and not result.stderr
+            output = result.stdout
+    assert TOKEN.encode() not in output
+    replies = [json.loads(row) for row in output.splitlines()]
     assert [r["id"] for r in replies] == list(range(1, len(requests)))
     assert replies[0]["result"]["protocolVersion"] == "2025-06-18"
     assert replies[1]["result"] == {}
@@ -735,3 +754,265 @@ def test_stdio_to_real_loopback_nine_steps_and_finalize(agent):
     assert all(r["notes"] == "qa_ok" and float(r["bsr_seconds"]) > 0 for r in timings)
     assert (out / "benchmark_report.md").is_file()
     assert json.loads((out / "benchmark_report.json").read_bytes())["case_label"] == "BENCH-R46-01"
+    supervisor.build(out)
+    dossier = (out / supervisor.DOSSIER).read_text(encoding="utf-8")
+    assert "max_apex_deviation_mm" in dossier and "p95_mm" in dossier
+    assert all(f"| {step} | {app} |" in dossier for step in capture.STEPS for app in protocol.APPS)
+    assert all(word not in dossier for word in ("BENCH-R46-01", "qa_ok", str(out), str(Path.home())))
+    report = json.loads((out / "benchmark_report.json").read_bytes())
+    report["notes"] = "private_note"
+    (out / "benchmark_report.json").write_bytes(capture._json(report))
+    supervisor.build(out)
+    assert (out / supervisor.DOSSIER).read_text(encoding="utf-8") == dossier
+    report["guide_mesh_comparison"]["dibix_mesh"]["extra"] = 1
+    (out / "benchmark_report.json").write_bytes(capture._json(report))
+    with pytest.raises(ValueError):
+        supervisor.build(out)
+
+
+@pytest.mark.parametrize("label", [
+    "D\u200bU\u200cYỆT", "Ðã kí", "Kí", "Chữ_kí", "KiDuyet", "Ðã ký", "approval", "approves", "approving",
+    "signed", "signature", "signOff", "Sign", "confirming", "finalising", "finalized", "chốt kế hoạch",
+    "purchase", "buyCredits", "export_credit", "Charge", "Billing", "checkout", "xác nhận", "xac\u00adnhan",
+    "du yet", "phe du yet", "con fir m", "✓ • 08. So sánh & Chốt kế hoạch",
+    "Xuất báo cáo PDF (qua cổng duyệt) ngay", "8. So sánh & Chốt kế hoạch duyệt", "✓Ký", "Xác nhận bước 05",
+])
+def test_lexicon_positive(label):
+    assert protocol.approval(label)
+
+
+@pytest.mark.parametrize("label", [
+    "✓ 8. So sánh phương án & Chốt kế hoạch", "• Bước 08: So sánh & Chốt kế hoạch",
+    "So sánh & Chốt kế hoạch", "Xuất báo cáo PDF (qua cổng duyệt)", "✓ Xuất báo cáo PDF (qua cổng duyệt)",
+    "đăng ký", "Kỳ hạn", "kỹ thuật", "Ký hiệu", "nhật ký", "định kỳ", "bất kỳ",
+    "đăng kí", "kì hạn", "kĩ thuật", "kí hiệu", "nhật kí", "định kì", "bất kì",
+    "assigned", "Design", "discharge", "Keyboard", "Kiosk", "Blue Sky",
+])
+def test_lexicon_negative(label):
+    assert not protocol.approval(label)
+
+
+@pytest.mark.parametrize("label", ["credit card", "CVV", "deduct 1 export", "deduct export", "exports remaining",
+                                   "creditCard", "Expor\u200bts_remaining", "PassWord", "2FA"])
+def test_auth_modal_billing(label):
+    with pytest.raises(BridgeError, match="AUTH_SURFACE_BLOCKED"):
+        bridge._auth(label)
+
+
+@pytest.mark.parametrize("kind", [50004, 50016, 50003, 50000, 50020])
+def test_enter_only_on_numeric_editable_types(agent, kind):
+    agent.desktop.focused.CurrentControlType = kind
+    if kind in {50004, 50016, 50003}:
+        assert agent.call("press_hotkey", {"combo": "Enter"})["ok"]
+    else:
+        with pytest.raises(BridgeError, match="CLINICAL_APPROVAL_FORBIDDEN"):
+            agent.call("press_hotkey", {"combo": "Enter"})
+        assert not agent.desktop.events
+
+
+def test_com_filter_fallback_and_failures(monkeypatch):
+    class ComFailure(Exception):
+        pass
+    mod = Mock()
+    mod.COMError = ComFailure
+    monkeypatch.setitem(sys.modules, "comtypes", mod)
+    monkeypatch.setitem(sys.modules, "comtypes.client", mod.client)
+    automation = bridge.Automation()
+    cond = automation.uia.CreatePropertyCondition
+    assert (automation.api.UIA_IsPasswordPropertyId, True) in [call.args for call in cond.call_args_list]
+    assert (automation.api.UIA_ControlTypePropertyId, automation.api.UIA_TextControlTypeId) in [
+        call.args for call in cond.call_args_list]
+    assert automation.interactive_cond is automation.uia.CreateOrCondition.return_value
+    automation.uia.ElementFromHandle.side_effect = ComFailure()
+    with pytest.raises(BridgeError, match="UIA_TIMEOUT"):
+        automation.elements(2, 80)
+    with pytest.raises(BridgeError, match="MODAL_OR_OCCLUDED_WINDOW"):
+        automation.inspect(2)
+    mod.client.GetModule.side_effect = ComFailure()
+    with pytest.raises(BridgeError, match="UIA_TIMEOUT"):
+        bridge.Automation()
+    monkeypatch.setattr(bridge.ct, "WINFUNCTYPE", bridge.ct.CFUNCTYPE, raising=False)
+    assert bridge.WinDesktop(Mock()).uia is None
+
+
+def test_focus_rechecks_150ms(monkeypatch):
+    desktop = bridge.WinDesktop.__new__(bridge.WinDesktop)
+    desktop.user = Mock()
+    desktop.user.SetForegroundWindow.return_value = False
+    desktop.user.GetForegroundWindow.side_effect = [1, 1, 4]
+    sleep = Mock()
+    monkeypatch.setattr(bridge.time, "sleep", sleep)
+    desktop.focus(4)
+    assert sleep.call_count == 2
+    desktop.user.GetForegroundWindow.side_effect = None
+    with pytest.raises(BridgeError, match="MODAL_OR_OCCLUDED_WINDOW"):
+        desktop.focus(4)
+    assert sleep.call_count == 7 and sleep.call_args.args == (0.03,)
+
+
+def test_server_exclusive_pre_bind(agent, monkeypatch):
+    exclusive = 123456
+    monkeypatch.setattr(bridge.socket, "SO_EXCLUSIVEADDRUSE", exclusive, raising=False)
+    order = []
+    monkeypatch.setattr(bridge.socket.socket, "setsockopt",
+                        lambda sock, level, option, value: order.append((level, option, value)))
+    monkeypatch.setattr(HTTPServer, "server_bind", lambda httpd: order.append("bind"))
+    monkeypatch.setattr(HTTPServer, "server_activate", lambda httpd: order.append("activate"))
+    with bridge.server(agent, 0, TOKEN) as httpd:
+        assert type(httpd) is HTTPServer and not httpd.allow_reuse_address
+        assert order == [(bridge.socket.SOL_SOCKET, exclusive, 1), "bind", "activate"]
+
+
+def test_stop_startup_and_atomic_token_rotation(agent, monkeypatch, capsys):
+    out = agent.bench.out
+    (out / "STOP").touch()
+    monkeypatch.setattr(bridge, "sys", SimpleNamespace(platform="win32", stderr=sys.stderr))
+    monkeypatch.setattr(bridge.ct, "windll", Mock(), raising=False)
+    assert bridge.main(["--out-dir", str(out)]) == 2
+    assert capsys.readouterr().err == "KILLED\n"
+    monkeypatch.delenv(protocol.TOKEN_ENV, raising=False)
+    monkeypatch.setenv("LOCALAPPDATA", str(out))
+    old = bridge._token(True)
+    new = bridge._token(True)
+    dest = out / "DIBIX_QA" / "bridge.token"
+    assert old != new and dest.read_text(encoding="utf-8") == new
+    assert list(dest.parent.iterdir()) == [dest]
+    assert capsys.readouterr().out == ""
+    if os.name != "nt":
+        assert dest.stat().st_mode & 0o777 == 0o600
+        link = out / "alias"
+        link.symlink_to(dest.parent, target_is_directory=True)
+        with pytest.raises(ValueError):
+            bridge._token(True, link)
+
+
+@pytest.mark.parametrize("name,args,result", [
+    ("list_windows", {}, {}), ("get_state", ROLE, []), ("screenshot_som", ROLE, "private"),
+])
+def test_mcp_closed_result_type(name, args, result):
+    client = Mock()
+    client.call.return_value = result
+    response = mcp._call(client, dict(name=name, arguments=args))
+    assert response == {"isError": True, "content": [{"type": "text", "text": "BRIDGE_ERROR"}]}
+
+
+def test_png_validation_runs_without_asserts(monkeypatch):
+    monkeypatch.setattr(capture, "_clean_png", lambda data: b"")
+    with pytest.raises(ValueError, match="UNSANITIZED_PNG"):
+        som.clean_png(np.zeros((12, 12, 3), np.uint8))
+
+
+def test_hard_timeout_and_no_late_input(agent, monkeypatch):
+    assert bridge.TOOL_TIMEOUT == 15.0
+    monkeypatch.setattr(bridge, "TOOL_TIMEOUT", .08)
+    release = threading.Event()
+    agent.desktop.windows = lambda: (release.wait(3), [agent.desktop.window])[1]
+    with pytest.raises(BridgeError, match="UIA_TIMEOUT"):
+        agent.call("press_hotkey", {"combo": "Tab"})
+    assert agent.paused.is_set() and not release.is_set()
+    release.set()
+    with pytest.raises(BridgeError, match="UIA_TIMEOUT"):
+        agent.pending.result(timeout=2)
+    assert not agent.desktop.events
+
+
+def test_trace_closed_both_outcomes_and_unknown_tool(agent):
+    sid = _shot(agent)
+    _click(agent, sid)
+    agent.call("type_text", {"text": "PRIVATE"})
+    agent.call("record_benchmark_step", dict(app="dibix", step="01", event="start", notes_token="SECRET"))
+    for tool, args in [("MALICIOUS_TOOL", {}), (["INVALID"], {}),
+                       ("yield_to_user", dict(reason_code="MANUAL_REASON", hint_vi="PRIVATE_HINT"))]:
+        with pytest.raises(BridgeError):
+            agent.call(tool, args)
+    data = (agent.bench.out / "session_trace.jsonl").read_text(encoding="utf-8")
+    rows = list(map(json.loads, data.splitlines()))
+    assert len(rows) == 7
+    assert all(set(row) == {"seq", "ts_utc", "app", "step", "tool", "ok", "error_code", "latency_ms",
+                            "element_count", "screen_changed", "assistance"} for row in rows)
+    assert not any(word in data for word in ("MALICIOUS_TOOL", "PRIVATE", sid, "SECRET", "MANUAL_REASON",
+                                              "Design", "bbox", "snapshot_id", "hint_vi", "reason_code"))
+    assert rows[1]["screen_changed"] is False and rows[1]["ok"]
+    assert rows[4]["tool"] is rows[5]["tool"] is None
+    assert rows[-1]["error_code"] == "YIELDED" and rows[-1]["assistance"] == "human_assisted"
+    assert supervisor._trace(agent.bench.out) == rows
+
+
+def test_trace_io_failure_pauses_permanently(agent, monkeypatch):
+    with monkeypatch.context() as ctx:
+        ctx.setattr(bridge, "validate_clean_nested_payload", Mock(side_effect=ValueError()))
+        with pytest.raises(BridgeError, match="BENCHMARK_FAILED"):
+            agent.call("list_windows", {})
+    agent.resume()
+    assert agent.reason == "BENCHMARK_FAILED" and agent.paused.is_set()
+    with pytest.raises(BridgeError, match="YIELDED"):
+        agent.call("press_hotkey", {"combo": "Tab"})
+    assert not agent.desktop.events
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symlink privilege required")
+def test_trace_symlink_fail_closed(agent):
+    victim = agent.bench.out / "victim"
+    victim.write_bytes(b"")
+    (agent.bench.out / "session_trace.jsonl").symlink_to(victim)
+    with pytest.raises(BridgeError, match="BENCHMARK_FAILED"):
+        agent.call("list_windows", {})
+    assert agent.paused.is_set() and not victim.read_bytes()
+
+
+def _report_session(agent):
+    out = agent.bench.out
+    agent.call("record_benchmark_step", dict(app="dibix", step="01", event="start"))
+    agent.call("record_benchmark_step", dict(app="dibix", step="01", event="inventory", detail="missing"))
+    agent.call("record_benchmark_step", dict(app="dibix", step="01", event="friction", detail="P1"))
+    _click(agent, _shot(agent))
+    (out / "dibix.csv").write_text("step,dibix_seconds\n01,3\n", encoding="utf-8")
+    (out / "timings.csv").write_text("step,dibix_seconds,bsr_seconds,notes\n01,3,4,qa_ok\n", encoding="utf-8")
+    return out
+
+
+@pytest.mark.parametrize("file,data", [
+    ("timings.csv", b"step,dibix_seconds,bsr_seconds,notes\n01,3,4,PatientName\n"),
+    ("timings.csv", b"step,dibix_seconds,bsr_seconds,notes\n01,3,nan,\n"),
+    ("dibix.csv", b"step,dibix_seconds,extra\n01,3,4\n"),
+    ("dibix.csv", b"step,dibix_seconds\n01,3\n01,3\n"),
+    ("dibix.csv", b"step,dibix_seconds\n01,5\n"),
+    ("ui_inventory.json", b'[{"step":"01","app":"dibix","detail":"missing","assistance":"agent_driven","x":1}]'),
+    ("doctor_friction_log.json", b'[{"step":1,"app":"dibix","detail":"P1","assistance":"agent_driven"}]'),
+    ("session_trace.jsonl", b'{"app":"dibix","app":"bsr"}\n'),
+    ("benchmark_report.json", b'{"notes":"PatientName"}'),
+    ("benchmark_report.json", b'{"unknown":42}'),
+])
+def test_report_invalid_inputs_never_echo(agent, file, data, monkeypatch, capsys):
+    monkeypatch.setattr(supervisor, "check_isolation", lambda: None)
+    monkeypatch.delenv(protocol.TOKEN_ENV, raising=False)
+    out = _report_session(agent)
+    (out / file).write_bytes(data)
+    assert supervisor.main(["--out-dir", str(out)]) == 2
+    assert capsys.readouterr().err == "INVALID_OUTPUT\n" and not (out / supervisor.DOSSIER).exists()
+
+
+@pytest.mark.parametrize("key,value", [("tool", "USER_TEXT"), ("seq", True), ("ok", 1), ("ts_utc", "PatientName"),
+                                       ("error_code", "OTHER"), ("latency_ms", True), ("extra", "PHI")])
+def test_report_closed_trace_and_summary(agent, key, value):
+    out = _report_session(agent)
+    supervisor.build(out)
+    path = out / supervisor.DOSSIER
+    text = path.read_text(encoding="utf-8")
+    assert "| 01 | dibix | 3.0 | 1 |" in text and "| 01 | bsr | 4.0 |" in text
+    assert "| 01 | dibix | 0 | 1 | 0 | 0 | 1 | 0 |" in text
+    assert "qa_ok" not in text and str(out) not in text and "09 | bsr | NA" in text
+    trace = out / "session_trace.jsonl"
+    lines = trace.read_bytes().splitlines()
+    lines[0] = json.dumps(dict(json.loads(lines[0]), **{key: value})).encode("utf-8")
+    trace.write_bytes(b"\n".join(lines))
+    with pytest.raises(ValueError):
+        supervisor.build(out)
+    assert path.read_text(encoding="utf-8") == text
+
+
+def test_supervisor_denies_token(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv(protocol.TOKEN_ENV, TOKEN)
+    monkeypatch.setattr(supervisor, "check_isolation", lambda: None)
+    assert supervisor.main(["--out-dir", str(tmp_path)]) == 2
+    assert capsys.readouterr().err == "POLICY_DENIED\n"

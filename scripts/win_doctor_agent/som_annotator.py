@@ -101,7 +101,8 @@ def _png(rgb):
     header = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
     data = (capture.PNG + capture._chunk(b"IHDR", header)
             + capture._chunk(b"IDAT", zlib.compress(rows, 3)) + capture._chunk(b"IEND", b""))
-    assert capture._clean_png(data) == data
+    if capture._clean_png(data) != data:
+        raise ValueError("UNSANITIZED_PNG")
     return data
 
 

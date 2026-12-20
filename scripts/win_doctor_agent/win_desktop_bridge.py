@@ -2,10 +2,13 @@
 from __future__ import annotations
 
 import base64
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from contextlib import redirect_stderr, redirect_stdout, suppress
+from contextvars import ContextVar
 import ctypes as ct
 from ctypes import wintypes as wt
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import hmac
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import io
@@ -14,6 +17,7 @@ import os
 from pathlib import Path, PureWindowsPath
 import re
 import secrets
+import socket
 import struct
 import sys
 import threading
@@ -23,12 +27,20 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from scripts.win_doctor_agent import (
-    APPS, LOOPBACK, PROTOCOL, STEPS, TOKEN_ENV, VERSION, BridgeError, Parser, approval, arguments,
+    APPS, ERRORS, LOOPBACK, PROTOCOL, STEPS, TOKEN_ENV, TOOLS, VERSION, BridgeError, Parser, approval, arguments,
     check_token, folded,
 )
 from ivn.phi_f06_guard import (
     has_dicom_numeric_tag, has_explicit_phi_text, validate_clean_nested_payload, validate_pseudonymous_id,
 )
+
+TOOL_TIMEOUT = 15.0
+_deadline = ContextVar("tool_deadline", default=float("inf"))
+
+
+def _check_deadline():
+    if time.monotonic() >= _deadline.get():
+        raise BridgeError("UIA_TIMEOUT")
 
 
 def _dpi(dll):
@@ -56,8 +68,9 @@ def _corner(point):
 
 def _auth(name, password=False):
     if password or re.search(
-        r"\b(?:log[ -]?in|sign[ -]?in|password|passcode|2fa|mfa|captcha|recaptcha|licen[sc]e|"
-        r"two[ -]factor|verification code|dang nhap|mat khau|xac thuc|ban quyen)\b", folded(name)
+        r"\b(?:log[ -]?in|sign[ -]?in|pass ?word|pass ?code|2 ?fa|mfa|captcha|re ?captcha|licen[sc]e|"
+        r"two[ -]factor|verification code|dang nhap|mat khau|xac thuc|ban quyen|"
+        r"credit\s*card|cvv|deduct\s*(?:1\s*)?export|exports\s*remaining)\b", folded(name)
     ):
         raise BridgeError("AUTH_SURFACE_BLOCKED")
 
@@ -69,28 +82,54 @@ def _redact(name):
 
 
 class Automation:
-    """One COM apartment, owned by the single HTTP server thread."""
+    """One COM apartment, owned by the bridge's single worker."""
+
+    com_error = ()
 
     def __init__(self):
-        import comtypes.client as client
+        from comtypes import COMError
 
+        self.com_error = COMError
+        try:
+            import comtypes.client as client
+
+            self._configure(client)
+        except COMError:
+            raise BridgeError("UIA_TIMEOUT") from None
+
+    def _configure(self, client):
         api = client.GetModule("UIAutomationCore.dll")
         self.api = api
         try:
             self.uia = client.CreateObject(api.CUIAutomation8, interface=api.IUIAutomation2)
-            self.uia.ConnectionTimeout = 1500
-            self.uia.TransactionTimeout = 1500
+            self.uia.ConnectionTimeout = 2000
+            self.uia.TransactionTimeout = 2000
         except (AttributeError, OSError):
             self.uia = client.CreateObject(api.CUIAutomation, interface=api.IUIAutomation)
         self.cache = self.uia.CreateCacheRequest()
+        condition = self.uia.CreatePropertyCondition(api.UIA_IsPasswordPropertyId, True)
+        for name in ("Button", "CheckBox", "ComboBox", "Edit", "Hyperlink", "ListItem", "MenuItem",
+                     "RadioButton", "ScrollBar", "Slider", "Spinner", "TabItem", "Text", "TreeItem",
+                     "Custom", "DataItem", "Document", "SplitButton", "Window", "TitleBar"):
+            control = getattr(api, "UIA_" + name + "ControlTypeId")
+            condition = self.uia.CreateOrCondition(
+                condition, self.uia.CreatePropertyCondition(api.UIA_ControlTypePropertyId, control))
+        self.interactive_cond = condition
         for prop in (api.UIA_NamePropertyId, api.UIA_BoundingRectanglePropertyId,
                      api.UIA_IsPasswordPropertyId, api.UIA_IsOffscreenPropertyId, api.UIA_ControlTypePropertyId):
             self.cache.AddProperty(prop)
 
     def elements(self, hwnd, limit):
-        deadline = time.monotonic() + 1.5
+        try:
+            return self._elements(hwnd, limit)
+        except self.com_error:
+            raise BridgeError("UIA_TIMEOUT") from None
+
+    def _elements(self, hwnd, limit):
+        deadline = time.monotonic() + 2.0
         root = self.uia.ElementFromHandle(hwnd)
-        entries = root.FindAllBuildCache(self.api.TreeScope_Descendants, self.uia.CreateTrueCondition(), self.cache)
+        condition = getattr(self, "interactive_cond", None) or self.uia.CreateTrueCondition()
+        entries = root.FindAllBuildCache(self.api.TreeScope_Descendants, condition, self.cache)
         rows = []
         for index in range(min(entries.Length if entries else 0, limit, 80)):
             if time.monotonic() >= deadline:
@@ -107,12 +146,20 @@ class Automation:
             raise BridgeError("UIA_TIMEOUT")
         return rows
 
-    def inspect(self, hwnd, point=None, *, clinical=True):
+    def inspect(self, hwnd, point=None, *, clinical=True, enter=False, expected=None, live=False):
+        try:
+            return self._inspect(hwnd, point, clinical, enter, expected)
+        except self.com_error:
+            raise BridgeError("MODAL_OR_OCCLUDED_WINDOW") from None
+
+    def _inspect(self, hwnd, point, clinical, enter, expected):
         root = self.uia.ElementFromHandle(hwnd)
         item = (self.uia.GetFocusedElement() if point is None
                 else self.uia.ElementFromPoint(self.api.tagPOINT(*point)))
         if not item or item.CurrentProcessId != root.CurrentProcessId:
             raise BridgeError("MODAL_OR_OCCLUDED_WINDOW")
+        if enter and item.CurrentControlType not in {50004, 50016, 50003}:
+            raise BridgeError("CLINICAL_APPROVAL_FORBIDDEN")
         bbox = _rect(item.CurrentBoundingRectangle)
         for depth in range(4):
             name = item.CurrentName or ""
@@ -124,6 +171,8 @@ class Automation:
             item = self.uia.RawViewWalker.GetParentElement(item)
             if not item:
                 break
+        if expected is not None and max(abs(a - b) for a, b in zip(bbox, expected["bbox"])) > 6:
+            raise BridgeError("STALE_SNAPSHOT")
         return bbox
 
 
@@ -182,8 +231,15 @@ class WinDesktop:
             raise BridgeError("DESKTOP_LOCKED")
         try:
             self.uia = Automation()
-        except (ImportError, AttributeError, OSError, TypeError):
+        except (ImportError, AttributeError, OSError, TypeError, BridgeError):
             print("observe_only", file=sys.stderr)
+
+    @staticmethod
+    def allow_window(win):
+        return win["app_role"] in APPS and win["exe_name"].casefold() in {
+            exe.casefold() for exe in APPS[win["app_role"]]}
+
+    in_kill_corner = staticmethod(_corner)
 
     def unlocked(self):
         desk = self.user.OpenInputDesktop(0, False, 0x0101)
@@ -242,8 +298,14 @@ class WinDesktop:
                        is_foreground=hwnd == self.user.GetForegroundWindow())
 
     def focus(self, hwnd):
-        if not self.user.SetForegroundWindow(hwnd):
-            raise BridgeError("INPUT_FAILED")
+        _check_deadline()
+        self.user.SetForegroundWindow(hwnd)
+        for _ in range(5):
+            if self.user.GetForegroundWindow() == hwnd:
+                return
+            time.sleep(0.03)
+        if self.user.GetForegroundWindow() != hwnd:
+            raise BridgeError("MODAL_OR_OCCLUDED_WINDOW")
 
     def visible(self, win, points=()):
         hwnd = win["hwnd"]
@@ -304,6 +366,7 @@ class WinDesktop:
         return all(self.user.GetAsyncKeyState(key) & 0x8000 for key in (0x11, 0x12, 0x7B))
 
     def move(self, point):
+        _check_deadline()
         if _corner(point) or not self.user.SetCursorPos(*point) or self.cursor() != point:
             raise BridgeError("INPUT_FAILED")
 
@@ -312,10 +375,13 @@ class WinDesktop:
         if self.user.SendInput(n, (_Input * n)(*events), ct.sizeof(_Input)) != n:
             raise BridgeError("INPUT_FAILED")
 
-    def mouse(self, *flags, ticks=0):
+    def mouse(self, *flags, ticks=0, click_count=1):
+        if flags not in ((4,), (16,)):
+            _check_deadline()
         self._send([_Input(0, _Payload(mouse=_Mouse(0, 0, ticks * 120, flag, 0, 0))) for flag in flags])
 
     def key(self, combo=None, char=None):
+        _check_deadline()
         if char is not None:
             words = struct.iter_unpack("<H", char.encode("utf-16-le"))
             events = [_Key(0, unit, flag, 0, 0) for (unit,) in words for flag in (4, 6)]
@@ -370,6 +436,10 @@ class Benchmark:
         if recorded or (event == "start" and key in self.started):
             raise BridgeError("STEP_ALREADY_RECORDED")
         if event == "start":
+            for filename in ("doctor_friction_log.json", "ui_inventory.json"):
+                log = cap._checked(self.out / filename)
+                if not log.exists():
+                    cap._write(log, cap._json([]))
             self.started[key] = (time.monotonic(), notes)
             return
         if key not in self.started:
@@ -448,9 +518,14 @@ def _metadata(win):
 
 
 class Bridge:
-    def __init__(self, desktop, out, policy="uia_only"):
+    def __init__(self, desktop, out, policy="uia_only", worker=None):
         self.desktop = desktop
         self.bench = Benchmark(out)
+        self.out = self.bench.out
+        self.worker = worker or ThreadPoolExecutor(max_workers=1)
+        self.pending = None
+        self.trace_failed = False
+        self.seq = 0
         self.policy = policy
         self.snapshots = {}
         self.picks = {}
@@ -468,28 +543,30 @@ class Bridge:
         print("YIELDED", reason, file=sys.stderr)
 
     def resume(self):
-        if self.paused.is_set() and not self.killed:
+        if (self.paused.is_set() and not self.killed and not self.trace_failed
+                and (self.pending is None or self.pending.done())):
             self.picks.clear()
             self.strikes = 0
             self.last_hash = self.reason = None
             self.paused.clear()
 
     def _check(self):
+        _check_deadline()
+        if self.trace_failed:
+            raise BridgeError("YIELDED")
         if self.killed or (self.bench.out / "STOP").exists() or self.desktop.kill_combo():
             self.killed = True
             raise BridgeError("KILLED")
         if not self.desktop.unlocked():
             raise BridgeError("DESKTOP_LOCKED")
-        if _corner(self.desktop.cursor()):
+        if self.desktop.in_kill_corner(self.desktop.cursor()):
             self.killed = True
             raise BridgeError("KILLED")
         if self.paused.is_set():
             raise BridgeError("YIELDED")
 
     def _windows(self):
-        windows = [_metadata(w) for w in self.desktop.windows()
-                   if w["app_role"] in APPS and w["exe_name"].casefold() in
-                   {exe.casefold() for exe in APPS[w["app_role"]]}]
+        windows = [_metadata(w) for w in self.desktop.windows() if self.desktop.allow_window(w)]
         frames = {w["hwnd"]: w["rect_px"] for w in windows}
         for sid, snap in list(self.snapshots.items()):
             if (time.monotonic() - snap.created >= 30
@@ -511,6 +588,7 @@ class Bridge:
             raise BridgeError("TARGET_ELEVATED")
         if win["is_dialog_32770"]:
             raise BridgeError("MODAL_OR_OCCLUDED_WINDOW")
+        self.app = win["app_role"]
         if not focus:
             self._visible(win)
         return win
@@ -536,6 +614,7 @@ class Bridge:
             if len(elements) < limit and bbox[0] < bbox[2] and bbox[1] < bbox[3]:
                 elements.append(dict(element_id=len(elements) + 1, name=_redact(name), bbox=bbox))
         self._visible(win)
+        self.element_count = len(elements)
         return elements
 
     def _pixels(self, win):
@@ -584,19 +663,18 @@ class Bridge:
             raise BridgeError("STALE_SNAPSHOT")
         return snap
 
-    def _guard(self, win, points=(), bbox=None, clinical=True):
+    def _guard(self, win, points=(), expected=None, clinical=True, enter=False):
         self._visible(win, points)
         uia = self.desktop.uia
         if not uia:
             raise BridgeError("UIA_REQUIRED_FOR_INPUT")
-        uia.inspect(win["hwnd"], clinical=clinical)
+        uia.inspect(win["hwnd"], clinical=clinical, enter=enter, live=True)
         for point in points:
-            if _corner(point):
+            if self.desktop.in_kill_corner(point):
                 raise BridgeError("INPUT_FAILED")
-            actual = uia.inspect(win["hwnd"], point)
-            if bbox is not None and max(abs(a - b) for a, b in zip(actual, bbox)) > 6:
-                raise BridgeError("STALE_SNAPSHOT")
+            uia.inspect(win["hwnd"], point, expected=expected)
         self._visible(win, points)
+        self._check()
 
     def _pick(self, win, point):
         key = (win["hwnd"], point)
@@ -609,7 +687,7 @@ class Bridge:
 
         win, rect = snap.window, snap.window["rect_px"]
         device = self.desktop
-        bbox = None
+        element = None
         if name == "click_element":
             index = args["element_id"] - 1
             if index >= len(snap.elements):
@@ -627,11 +705,11 @@ class Bridge:
         if name == "drag_xy":
             end = to_phys((args["x2"], args["y2"]), rect, snap.size)
             points.append(end)
-        self._guard(win, points, bbox)
+        self._guard(win, points, element)
         if name in ("click_xy", "drag_xy"):
             self._pick(win, start)
         device.move(start)
-        self._guard(win, points, bbox)
+        self._guard(win, points, element)
         if device.cursor() != start:
             raise BridgeError("INPUT_FAILED")
         if name == "scroll":
@@ -641,10 +719,10 @@ class Bridge:
         if name != "drag_xy":
             device.mouse(down, up)
             if args["button"] == "double":
-                self._guard(win, points, bbox)
+                self._guard(win, points, element)
                 if device.cursor() != start:
                     raise BridgeError("INPUT_FAILED")
-                device.mouse(down, up)
+                device.mouse(down, up, click_count=2)
             return
         duration = args["duration_ms"] / 1000
         steps = max(1, round(duration * 60))
@@ -655,8 +733,9 @@ class Bridge:
                 time.sleep(max(0, began + duration * i / steps - time.monotonic()))
                 point = tuple(round(a + (b - a) * i / steps) for a, b in zip(start, end))
                 self._visible(win, [point])
-                if _corner(point):
+                if self.desktop.in_kill_corner(point):
                     raise BridgeError("INPUT_FAILED")
+                self._check()
                 device.move(point)
             self._guard(win, [end])
         finally:
@@ -665,7 +744,7 @@ class Bridge:
 
     def _keyboard(self, name, args, win):
         if name == "press_hotkey":
-            self._guard(win, clinical=args["combo"] in ("Enter", "Space"))
+            self._guard(win, clinical=args["combo"] in ("Enter", "Space"), enter=args["combo"] == "Enter")
             self.desktop.key(combo=args["combo"])
             return
         text = args["text"]
@@ -679,9 +758,13 @@ class Bridge:
             self._guard(win)
             self.desktop.key(char=char)
 
-    def _input(self, name, args):
+    def _hash(self, win, after=False):
         from scripts.win_doctor_agent.som_annotator import ahash
 
+        self._tree(win)
+        return ahash(self._pixels(win))
+
+    def _input(self, name, args):
         if not self.desktop.uia:
             raise BridgeError("UIA_REQUIRED_FOR_INPUT")
         if name == "focus_window":
@@ -691,14 +774,13 @@ class Bridge:
             return self._target(win["app_role"], win["hwnd"])
         snap = self._resolve(args["snapshot_id"]) if "snapshot_id" in args else None
         win = snap.window if snap else self._target()
-        self._tree(win)
-        before = ahash(self._pixels(win))
+        before = self._hash(win)
         if snap:
             self._pointer(name, args, snap)
         else:
             self._keyboard(name, args, win)
-        self._tree(win)
-        after = ahash(self._pixels(win))
+        after = self._hash(win, after=True)
+        self.screen_changed = before != after
         if before != after:
             self.strikes = 0
         else:
@@ -708,8 +790,8 @@ class Bridge:
             raise BridgeError("STUCK_OR_PRECISION_PICK")
         return {"ok": True}
 
-    def call(self, name, values):
-        args = arguments(name, values)
+    def _execute(self, name, args, deadline):
+        token = _deadline.set(deadline)
         try:
             self._check()
             if name == "list_windows":
@@ -729,14 +811,69 @@ class Bridge:
             if name == "get_protocol":
                 raise BridgeError("INVALID_ARGUMENTS")
             return self._input(name, args)
+        finally:
+            _deadline.reset(token)
+
+    def _trace(self, name, started, code):
+        capture = self.bench.capture
+        path = capture._checked(self.out / "session_trace.jsonl")
+        if not self.seq and path.exists():
+            self.seq = len(capture._read(path).splitlines())
+        self.seq += 1
+        row = dict(seq=self.seq, ts_utc=datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+                   app=self.app if self.app in APPS else None, step=self.step if self.step in STEPS else None,
+                   tool=name if type(name) is str and name in TOOLS else None,
+                   ok=code is None, error_code=code if code is None or code in ERRORS else "BRIDGE_ERROR",
+                   latency_ms=round(max(0, time.monotonic() - started) * 1000, 3),
+                   element_count=self.element_count, screen_changed=self.screen_changed,
+                   assistance="human_assisted" if self.bench.assisted else "agent_driven")
+        validate_clean_nested_payload(row)
+        data = (json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+        with os.fdopen(os.open(path, flags, 0o600), "ab", buffering=0) as stream:
+            if stream.write(data) != len(data):
+                raise OSError
+
+    def call(self, name, values):
+        started = time.monotonic()
+        deadline = started + TOOL_TIMEOUT
+        code = None
+        active = self.bench.step or {}
+        self.app, self.step = active.get("app"), active.get("step")
+        self.element_count = self.screen_changed = None
+        try:
+            if self.trace_failed or (self.pending is not None and not self.pending.done()):
+                raise BridgeError("YIELDED")
+            args = arguments(name, values)
+            self.app = args.get("app_role", args.get("app", self.app))
+            self.step = args.get("step", self.step)
+            # Single worker preserves COM ownership. A stalled native call cannot
+            # hold the HTTP response open or resume input after its deadline.
+            self.pending = self.worker.submit(self._execute, name, args, deadline)
+            try:
+                result = self.pending.result(timeout=max(0, deadline - time.monotonic()))
+            except FutureTimeout:
+                raise BridgeError("UIA_TIMEOUT") from None
+            if time.monotonic() >= deadline:
+                raise BridgeError("UIA_TIMEOUT")
+            return result
         except BridgeError as exc:
+            code = exc.code
             if exc.code in ("DESKTOP_LOCKED", "MODAL_OR_OCCLUDED_WINDOW", "AUTH_SURFACE_BLOCKED",
                             "STUCK_OR_PRECISION_PICK", "UIA_TIMEOUT"):
                 self._yield(exc.code)
             raise
         except Exception:
-            self._yield("BRIDGE_ERROR")
-            raise BridgeError("BRIDGE_ERROR") from None
+            code = "BRIDGE_ERROR"
+            self._yield(code)
+            raise BridgeError(code) from None
+        finally:
+            try:
+                self._trace(name, started, code)
+            except Exception:
+                self.trace_failed = True
+                self._yield("BENCHMARK_FAILED")
+                raise BridgeError("BENCHMARK_FAILED") from None
 
 
 def authorize(peer, headers, token, post=False):
@@ -815,7 +952,16 @@ class Handler(BaseHTTPRequestHandler):
 
 def server(bridge, port, token):
     check_token(token)
-    httpd = HTTPServer((LOOPBACK, port), Handler)
+    httpd = HTTPServer((LOOPBACK, port), Handler, bind_and_activate=False)
+    httpd.allow_reuse_address = False
+    try:
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            httpd.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        httpd.server_bind()
+        httpd.server_activate()
+    except Exception:
+        httpd.server_close()
+        raise
     httpd.bridge = bridge
     httpd.token = token
     return httpd
@@ -824,6 +970,8 @@ def server(bridge, port, token):
 def _console(bridge):
     while True:
         bridge.paused.wait()
+        if bridge.trace_failed or bridge.killed:
+            break
         try:
             if input("Press Enter here to resume QA. ") == "":
                 bridge.resume()
@@ -841,19 +989,26 @@ def _policy(policy, reference):
     return policy
 
 
-def _token(save):
+def _token(save, folder=None):
     existing = os.environ.get(TOKEN_ENV)
-    if existing is not None:
-        return check_token(existing)
-    token = secrets.token_urlsafe(32)
+    token = check_token(existing) if existing is not None else secrets.token_urlsafe(32)
     if save:
         from scripts import bsr_windows_capture as capture
+        from ivn.atomic_io import atomic_replace_with_retry
 
-        folder = capture._output(Path(os.environ["LOCALAPPDATA"]) / "DIBIX_QA")
-        folder.mkdir(parents=True, exist_ok=True)
-        with capture._checked(folder / "bridge.token").open("x", encoding="utf-8") as stream:
-            stream.write(token)
-    print(token, flush=True)
+        folder = capture._output(folder if folder is not None else Path(os.environ["LOCALAPPDATA"]) / "DIBIX_QA")
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        dest = capture._checked(folder / "bridge.token")
+        tmp = capture._checked(folder / (secrets.token_hex(16) + ".tmp"))
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                stream.write(token)
+            atomic_replace_with_retry(tmp, capture._checked(dest))
+        finally:
+            tmp.unlink(missing_ok=True)
+    elif existing is None:
+        print(token, flush=True)
     return token
 
 
@@ -871,13 +1026,16 @@ def main(argv=None):
     parser.add_argument("--owner-decision-ref")
     args = parser.parse_args(argv)
     try:
+        if (args.out_dir / "STOP").exists():
+            raise BridgeError("KILLED")
         if not sys.stdin.isatty() or not sys.stdout.isatty():
             raise BridgeError("WINDOWS_CONSOLE_REQUIRED")
         if not 1 <= args.port <= 65535:
             raise BridgeError("INVALID_ARGUMENTS")
-        desktop = WinDesktop(ct.windll)
+        worker = ThreadPoolExecutor(max_workers=1)
+        desktop = worker.submit(WinDesktop, ct.windll).result()
         policy = _policy(args.bsr_vision_policy, args.owner_decision_ref)
-        bridge = Bridge(desktop, args.out_dir, policy)
+        bridge = Bridge(desktop, args.out_dir, policy, worker)
         with server(bridge, args.port, _token(args.save_token)) as httpd:
             threading.Thread(target=_console, args=(bridge,), daemon=True).start()
             httpd.serve_forever()
