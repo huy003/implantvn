@@ -29,8 +29,11 @@ Quy ước bắt buộc (AGENTS.md, ENVIRONMENT.md & I008):
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import math
+import os
+import threading
 
 import numpy as np
 from scipy.ndimage import binary_dilation, gaussian_filter
@@ -1512,6 +1515,63 @@ def _extract_cbct_surface_from_volume(
 # ---------------------------------------------------------------------------
 # ICP Point-to-Plane hai chiều pháp tuyến kháng ngoại lai (thuần numpy + scipy)
 # ---------------------------------------------------------------------------
+_worker_state = threading.local()
+
+
+def _reg_workers() -> int:
+    """Share one bounded budget between independent poses and large KD queries."""
+    if getattr(_worker_state, "in_pool", False):
+        return 1
+    cap = min(os.cpu_count() or 1, 8)
+    try:
+        return max(1, min(int(os.environ.get("IVN_REG_WORKERS", cap)), cap))
+    except ValueError:
+        return cap
+
+
+def _ordered_map(func, items):
+    """Evaluate independent jobs, consuming results (including ties) in input order."""
+    workers = min(len(items), _reg_workers())
+    if workers <= 1:
+        return list(map(func, items))
+
+    def initialize():
+        _worker_state.in_pool = True
+
+    with ThreadPoolExecutor(max_workers=workers, initializer=initialize) as pool:
+        return list(pool.map(func, items))
+
+
+def _kd_query(tree, pts, k=1, *, workers=1, **kwargs):
+    if workers <= 1:
+        return tree.query(pts, k=k, **kwargs)
+    try:
+        return tree.query(pts, k=k, workers=workers, **kwargs)
+    except TypeError as exc:
+        if "workers" not in str(exc):
+            raise
+        return tree.query(pts, k=k, n_jobs=workers, **kwargs)  # SciPy < 1.6
+
+
+def _nearest_within(tree, pts, radius, *, workers=1):
+    """Prune distant subtrees only where callers already require d < radius.
+
+    Leave slack for squaring/rounding at the boundary. Misses retain d=inf
+    and get a safe gather index, always discarded by the original strict test.
+    """
+    bound = max(radius * (1.0 + 1e-9), 1e-150)
+    distances, indices = _kd_query(tree, pts, k=2, workers=workers, distance_upper_bound=bound)
+    d, idx = distances[..., 0].copy(), indices[..., 0].copy()
+    # A bound changes the traversal order for some equidistant neighbors.
+    # Recover the original k=1 choice (including its normal) for every
+    # finite tie, even if more than two points are tied.
+    tied = np.isfinite(d) & (d == distances[..., 1])
+    if tied.any():
+        d[tied], idx[tied] = tree.query(pts[tied], k=1)
+    idx[idx == tree.n] = 0
+    return d, idx
+
+
 class _UnobservableStep(RegistrationError):
     """Point-to-plane constraints do not determine all six rigid degrees of freedom."""
 
@@ -1589,6 +1649,8 @@ def _icp_single_sign(
     converged = False
 
     n_stages = len(stages)
+    workers = _reg_workers() if len(src_pts) >= 2048 else 1
+    p_cur = src_pts @ t_icp[:3, :3].T + t_icp[:3, 3][None, :]
     for stage_idx, (max_dist, max_iters) in enumerate(stages):
         is_final_stage = stage_idx == (n_stages - 1)
         use_tukey = stage_idx >= 1
@@ -1598,11 +1660,9 @@ def _icp_single_sign(
 
         for _ in range(max_iters):
             r_cur = t_icp[:3, :3]
-            t_cur = t_icp[:3, 3]
-            p_cur = src_pts @ r_cur.T + t_cur[None, :]
             n_cur = src_normals @ r_cur.T
 
-            dists, idx = tree.query(p_cur, k=1)
+            dists, idx = _nearest_within(tree, p_cur, max_dist, workers=workers)
             q_match = dst_pts[idx]
             n_match = normal_sign * dst_normals[idx]
             cos_ang = np.einsum("ij,ij->i", n_cur, n_match)
@@ -1625,6 +1685,7 @@ def _icp_single_sign(
             p_next = src_pts @ t_next[:3, :3].T + t_next[:3, 3][None, :]
             max_shift = float(np.max(np.linalg.norm(p_next - p_cur, axis=1)))
             t_icp = t_next
+            p_cur = p_next
 
             if max_shift < shift_tol:
                 settled += 1
@@ -1636,9 +1697,8 @@ def _icp_single_sign(
                 settled = 0
 
     # Đánh giá chất lượng cuối cùng tại ngưỡng tinh (_ICP_FINAL_MAX_DIST_MM)
-    p_end = src_pts @ t_icp[:3, :3].T + t_icp[:3, 3][None, :]
     n_end = src_normals @ t_icp[:3, :3].T
-    fitness, rms, n_inliers = _score_icp_pose(p_end, n_end, dst_normals, tree, normal_sign)
+    fitness, rms, n_inliers = _score_icp_pose(p_cur, n_end, dst_normals, tree, normal_sign)
     return t_icp, converged and n_inliers >= 6, fitness, rms, n_inliers
 
 

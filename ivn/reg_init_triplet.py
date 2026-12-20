@@ -49,6 +49,8 @@ from typing import Optional, Tuple
 import numpy as np
 from scipy.spatial import cKDTree
 
+from .reg import _kd_query, _nearest_within, _reg_workers
+
 # Hằng số thuật toán (không phải ngưỡng lâm sàng). Nguồn: BlueSkyPlan.exe!0x141a2cf60, DAT_14279f940 = 45.0 (độ).
 DEFAULT_NORMAL_ANGLE_TOL_DEG = 45.0
 # Hằng "tự đặt" (không có trong BSR, không có ý nghĩa lâm sàng), lý do ghi bên cạnh:
@@ -308,7 +310,8 @@ def _bsr_match(ksp, ksn, kdp, kdn, tau, min_e, max_e, ang_tol, k_cap):
         for c0 in range(0, len(sv), _BSR_QUERY_CHUNK):
             q = s_d2[c0:c0 + _BSR_QUERY_CHUNK]
             # Cận trên nới rất nhẹ rồi lọc '<' nghiêm ngặt bằng chính phép trừ, để không phụ thuộc quy ước biên của cKDTree.
-            dist, nbr = tree.query(q, k=kq, p=np.inf, distance_upper_bound=tau * (1.0 + 1e-9))
+            dist, nbr = _kd_query(tree, q, k=kq, p=np.inf, distance_upper_bound=tau * (1.0 + 1e-9),
+                                  workers=_reg_workers() if len(q) >= 2048 else 1)
             dist = dist.reshape(len(q), -1)
             nbr = nbr.reshape(len(q), -1)
             ok = np.isfinite(dist) & (nbr < len(dc))
@@ -366,7 +369,8 @@ def _rank_one_sign(
             return empty + ("không có bộ ba hợp lệ trong dải cạnh",)
         tree = cKDTree(ds)
         kq = min(k_cap, len(ds))
-        dist, nbr = tree.query(ss, k=kq, p=np.inf, distance_upper_bound=edge_tol)
+        dist, nbr = _kd_query(tree, ss, k=kq, p=np.inf, distance_upper_bound=edge_tol,
+                              workers=_reg_workers() if len(ss) >= 2048 else 1)
         ti = np.repeat(np.arange(len(ss)), kq)
         tj = nbr.reshape(-1)
         ok = np.isfinite(dist.reshape(-1)) & (tj < len(ds))
@@ -409,8 +413,7 @@ def _rank_one_sign(
     for c0 in range(0, len(rot), _SCORE_CHUNK):
         r, t = rot[c0:c0 + _SCORE_CHUNK], trn[c0:c0 + _SCORE_CHUNK]
         p = np.einsum("mij,nj->mni", r, scp) + t[:, None, :]
-        d, ix = dtree.query(p.reshape(-1, 3), k=1)
-        d, ix = d.reshape(len(r), -1), ix.reshape(len(r), -1)
+        d, ix = _nearest_within(dtree, p, coarse_tol, workers=_reg_workers())
         nrm = np.einsum("mij,nj->mni", r, scn)
         cs = np.einsum("mni,mni->mn", nrm * s_sign, dn[ix])
         if normals_sign == 0.0:
@@ -437,7 +440,7 @@ def _rank_one_sign(
         for it in range(_REFINE_ITERS):
             rad = coarse_tol + (in_tol - coarse_tol) * min(1.0, it / max(1, _REFINE_ITERS - 2))
             p = scp @ r.T + t
-            d, ix = dtree.query(p)
+            d, ix = _nearest_within(dtree, p, rad)
             cs = np.einsum("ni,ni->n", (scn @ r.T) * s_sign, dn[ix])
             if normals_sign == 0.0:
                 cs = np.abs(cs)
@@ -448,7 +451,7 @@ def _rank_one_sign(
             r, t = dr[0] @ r, dr[0] @ t + dt[0]
         rr[q], tt[q] = r, t
         p = scp @ r.T + t
-        d, ix = dtree.query(p)
+        d, ix = _nearest_within(dtree, p, in_tol)
         cs = np.einsum("ni,ni->n", (scn @ r.T) * s_sign, dn[ix])
         if normals_sign == 0.0:
             cs = np.abs(cs)
