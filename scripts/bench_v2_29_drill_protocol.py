@@ -64,7 +64,7 @@ def _simulation(platform, axis):
         implant_ref=plan.catalog_ref, sleeve_ref="sim-S", catalog_version="simulation",
         source="Mô phỏng V2-03 · Ø mẫu Blue Sky Bio · cữ bsr_observed",
         drills=(DrillSpec("sim-P", "pilot", 2, 18), DrillSpec("sim-T", "twist", 2.5, 26),
-                DrillSpec("sim-F", "final", 3, 26)), drill_stop=stop,
+                DrillSpec("sim-F", "final", 3, 26)), guidance_type="c_stop", drill_stop=stop,
     )
     return plan, sleeve, kit, review_catalog(saved, catalog)
 

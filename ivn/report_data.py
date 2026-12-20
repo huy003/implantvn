@@ -472,6 +472,7 @@ def build_drill_protocol_table(sequence: DrillingSequence) -> Dict[str, Any]:
         "document_revision": kit.document_revision,
         "document_pdf_sha256": kit.document_pdf_sha256,
         **({"guidance_type": kit.guidance_type} if kit.guidance_type != "c_stop" else {}),
+        **({"key_height_mm": kit.key_height_mm} if kit.guidance_type == "sleeve_in_sleeve" else {}),
         **({"allow_two_step_protocol": True, "two_step_rationale": kit.two_step_rationale}
            if kit.allow_two_step_protocol else {}),
         "drilling_sequence": [asdict(step) for step in sequence.steps],
@@ -632,6 +633,8 @@ def build_drill_protocol_section(
         ]
         if kit.guidance_type != "c_stop":
             items.append({"label": "Kiểu dẫn hướng", "value": kit.guidance_type})
+        if kit.guidance_type == "sleeve_in_sleeve":
+            items.append({"label": "Chiều cao khóa (key_height_mm)", "value": _plain(kit.key_height_mm, "mm")})
         if kit.allow_two_step_protocol:
             items.append({"label": "Cho phép hai bước (allow_two_step_protocol)", "value": "Có"})
             items.append({"label": "Lý do (two_step_rationale)", "value": kit.two_step_rationale})

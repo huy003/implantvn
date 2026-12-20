@@ -616,6 +616,7 @@ def _make_matching_vendor_sequence(
             DrillSpec("ALPHA-DRL-2", "twist", 3.2, 20.0),
             DrillSpec("ALPHA-DRL-3", "final", 4.0, 20.0),
         ),
+        guidance_type="c_stop",
         drill_stop=stop,
         enforce_declared_order=enforce_declared_order,
         document_revision=document_revision,

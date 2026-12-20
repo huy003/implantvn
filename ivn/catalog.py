@@ -1755,7 +1755,9 @@ def _scan_nested_units(
                 if depth == 0 and isinstance(key, str) and key in ("_FIELD_GUIDE", "_README"):
                     continue
                 child_path = f"{path}.{_safe_field_key(key)}"
-                if key == "guidance_type" and path != ("$" if target == "kit" else "$.drill_kit"):
+                if (key == "guidance_type" and path != ("$" if target == "kit" else "$.drill_kit")
+                        and not (target == "catalog" and depth == 2 and "drill_kit" not in obj
+                                 and re.fullmatch(r"\$\.drill_kits\[\d+\]", path))):
                     findings.append({
                         "code": "INVALID_GUIDANCE_TYPE", "target": target, "field_path": child_path,
                         "message": "guidance_type belongs only on drill_kit.",
@@ -1898,6 +1900,7 @@ def generate_commercial_catalog_template(
         ),
         "_FIELD_GUIDE": {
             "kit_ref": "Unique identifier of the guided surgical kit.",
+            "guidance_type": "Required: c_stop, integrated_collar or sleeve_in_sleeve. Only c_stop uses drill_stop.",
             "compatible_implant_refs": "Exact list of implant refs from catalog.items (no duplicates).",
             "drill_tip_length_mm": "Kit tip envelope (0.05 to 10 mm), at least as long as every step tip.",
             "available_drill_lengths_mm": "Unique working lengths (> 0 mm) provided in this surgical kit.",
@@ -1924,6 +1927,7 @@ def generate_commercial_catalog_template(
         "units": REQUIRED_UNIT,
         "catalog_version": COMMERCIAL_TEMPLATE_PLACEHOLDER_LABEL,
         "kit_ref": f"{COMMERCIAL_TEMPLATE_PLACEHOLDER_LABEL}_KIT_1",
+        "guidance_type": "c_stop",
         "compatible_implant_refs": [f"{COMMERCIAL_TEMPLATE_PLACEHOLDER_LABEL}_IMP_REF"],
         "drill_tip_length_mm": None,
         "available_drill_lengths_mm": [],
@@ -2124,7 +2128,7 @@ def _protocol_fields(kit: dict, sleeve: dict, protocol: dict | None) -> dict:
     """Bind a single protocol. A key's two diameters must come from the same record."""
     audit = kit if protocol is None else protocol
     sources = (protocol or {}, sleeve, kit)
-    mode = kit.get("guidance_type", "c_stop")
+    mode = kit.get("guidance_type")
     result = dict(guidance_type=mode,
                   allow_two_step_protocol=audit.get("allow_two_step_protocol", False),
                   two_step_rationale=audit.get("two_step_rationale"))
@@ -2141,6 +2145,8 @@ def _protocol_fields(kit: dict, sleeve: dict, protocol: dict | None) -> dict:
 def _guidance_error(mode: Any, stop: Any, bore: float, *, key_od_mm: Any = None,
                     key_id_mm: Any = None, key_height_mm: Any = None,
                     stopper_diameter_mm: Any = None) -> str | None:
+    if mode is None:
+        return "MISSING_GUIDANCE_TYPE"
     if type(mode) is not str or mode not in ALLOWED_GUIDANCE_TYPES:
         return "INVALID_GUIDANCE_TYPE"
     if mode != "c_stop" and stop is not None:
@@ -3423,8 +3429,10 @@ def _validate_commercial_dicts(
     stop_inner_mm: float | None = None
     stop_outer_mm: float | None = None
     stop_raw = kit_obj.get("drill_stop")
-    mode = kit_obj.get("guidance_type", "c_stop")
-    if type(mode) is not str or mode not in ALLOWED_GUIDANCE_TYPES:
+    mode = kit_obj.get("guidance_type")
+    if "guidance_type" not in kit_obj:
+        add_err("MISSING_GUIDANCE_TYPE", kit_target, f"{kit_prefix}.guidance_type", "Drill kit must declare guidance_type.")
+    elif type(mode) is not str or mode not in ALLOWED_GUIDANCE_TYPES:
         add_err("INVALID_GUIDANCE_TYPE", kit_target, f"{kit_prefix}.guidance_type", "Unknown drill kit guidance type.")
     elif mode != "c_stop":
         if stop_raw is not None:
@@ -3754,23 +3762,13 @@ def _validate_commercial_dicts(
                                     f"{sp}.collar_height_mm",
                                     "Drill collar_height_mm must be absent or 0 when working_length_mm equals total drill depth (flush vendor mechanical stop).",
                                 )
-                        elif collar_mm is not None:
-                            if _dec(collar_mm) <= 0:
-                                add_err(
-                                    "DRILL_COLLAR_HEIGHT_MISMATCH",
-                                    "bundle",
-                                    f"{sp}.collar_height_mm",
-                                    "Drill collar_height_mm must be > 0 when working_length_mm exceeds total drill depth.",
-                                )
-                            else:
-                                expected_collar = float(wl_frac - total_reach)
-                                if abs(collar_mm - expected_collar) > 1e-6:
-                                    add_err(
-                                        "DRILL_COLLAR_HEIGHT_MISMATCH",
-                                        "bundle",
-                                        f"{sp}.collar_height_mm",
-                                        "Drill collar_height_mm does not match working_length_mm minus total drill depth.",
-                                    )
+                        elif collar_mm is not None and _dec(collar_mm) != wl_frac - total_reach:
+                            add_err(
+                                "DRILL_COLLAR_HEIGHT_MISMATCH",
+                                "bundle",
+                                f"{sp}.collar_height_mm",
+                                "Drill collar_height_mm does not match working_length_mm minus total drill depth.",
+                            )
 
             if step_index_presence and any(present for present, _ in step_index_presence):
                 for present, idx_path in step_index_presence:

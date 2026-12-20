@@ -133,6 +133,7 @@ def _valid_bundle_dict(*, with_provenance: bool = True) -> dict:
                 "long_mm": 21.0,
                 "source": "TestDentalCorp IFU p.7",
             },
+            "guidance_type": "c_stop",
             "drill_stop": {
                 "inner_diameter_mm": 4.6,
                 "outer_diameter_mm": 6.2,
@@ -238,6 +239,7 @@ def _build_sequence_from_bundle(bundle: dict, protocol_index: int = 0):
         catalog_version=bundle["catalog_version"],
         source=bundle["source_note"],
         drills=drills,
+        guidance_type="c_stop",
         drill_stop=stop,
         enforce_declared_order=True,
     )
@@ -555,6 +557,7 @@ def test_declared_order_mismatch_and_step_index_guards_fail_closed() -> None:
             DrillSpec("D2", "twist", 3.0, 22.0),
             DrillSpec("D3", "final", 3.8, 22.0),
         ),
+        guidance_type="c_stop",
         drill_stop=DrillStopSpec(4.6, 6.2, 0.5, 150.0),
         enforce_declared_order=1,  # type: ignore[arg-type]
     )

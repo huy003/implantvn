@@ -83,7 +83,7 @@ class ProtocolKitSpec(DrillKitSpec):
     enforce_declared_order: bool = False
     document_revision: Optional[str] = None
     document_pdf_sha256: Optional[str] = None
-    guidance_type: str = "c_stop"
+    guidance_type: Optional[str] = None
     key_od_mm: Optional[float] = None
     key_id_mm: Optional[float] = None
     key_height_mm: Optional[float] = None

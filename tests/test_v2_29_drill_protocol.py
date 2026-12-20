@@ -30,7 +30,7 @@ FINAL = DrillSpec("F", "final", 3., 22.)
 STOP = DrillStopSpec(5., 9., 2., 90.)
 KIT = ProtocolKitSpec(.5, (18., 20., 22.), "K", ("I",), HANDPIECE, implant_ref="I",
                       sleeve_ref="S", source="analytic fixture", catalog_version="synthetic",
-                      drills=(FINAL, PILOT, TWIST), drill_stop=STOP)
+                      drills=(FINAL, PILOT, TWIST), guidance_type="c_stop", drill_stop=STOP)
 
 
 def _review(sleeve=SLEEVE):

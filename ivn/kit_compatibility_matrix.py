@@ -439,6 +439,7 @@ class CompatibilityCombo:
     warnings_vi: Tuple[str, ...]
     actual_vertical_clearance_exact: Optional[str] = None
     requires_doctor_confirmation: bool = True
+    key_height_mm: Optional[float] = None
 
     def to_dict(self) -> Dict[str, Any]:
         """Return a strictly JSON-serializable dict representation."""
@@ -463,6 +464,7 @@ class CompatibilityCombo:
             "final_drill_diameter_mm": self.final_drill_diameter_mm,
             "key_od_mm": self.key_od_mm,
             "key_id_mm": self.key_id_mm,
+            "key_height_mm": self.key_height_mm,
             "radial_clearance_mm": self.radial_clearance_mm,
             "radial_clearance_exact": self.radial_clearance_exact,
             "drill_to_key_radial_clearance_mm": self.drill_to_key_radial_clearance_mm,
@@ -1678,6 +1680,9 @@ def _evaluate_combo(
     if stop_collar_h is None and not reason_codes:
         add_reason("DRILL_PROTOCOL_INVALID")
     compatible = len(reason_codes) == 0 and stop_collar_h is not None
+    if not compatible:
+        # Retain the opening diagnostics above, but never recommend a blocked drill or stop.
+        matched_drill_len = stop_collar_h = None
     return CompatibilityCombo(
         implant_ref=implant.ref,
         implant_manufacturer=implant.manufacturer,
@@ -1699,6 +1704,7 @@ def _evaluate_combo(
         final_drill_diameter_mm=_frac_to_float(final_drill_diam) if final_drill_diam is not None else None,
         key_od_mm=_frac_to_float(eff_key_od) if eff_key_od is not None else None,
         key_id_mm=_frac_to_float(eff_key_id) if eff_key_id is not None else None,
+        key_height_mm=_frac_to_float(key_height) if key_height else None,
         radial_clearance_mm=_frac_to_float(radial_clearance) if radial_clearance is not None else None,
         radial_clearance_exact=_frac_to_exact_str(radial_clearance) if radial_clearance is not None else None,
         drill_to_key_radial_clearance_mm=(

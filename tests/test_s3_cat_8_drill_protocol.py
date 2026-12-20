@@ -355,8 +355,9 @@ def test_mode_boundary_source_table(three_step_sequences, mode, direction, sourc
                     "DRILL_PROTOCOL_INVALID" if source != "steps" else "DRILL_LENGTH_INSUFFICIENT")
         assert expected in combo.reason_codes
         assert combo.stop_collar_height_exact is combo.matched_drill_length_exact is None
-        if mode is not None:
-            assert _codes(data)  # the catalog gate blocks the same declared bundle
+        assert _codes(data)
+        if mode is None:
+            assert "MISSING_GUIDANCE_TYPE" in _codes(data)
     if not valid:
         return
 
@@ -465,6 +466,7 @@ def test_r3_c_stop_needs_drill_stop_and_declared_mode(flat, declared, direction)
         del kit["guidance_type"]
     combo = _only_combo(data)
     assert ("MISSING_DRILL_STOP" if declared else "MISSING_GUIDANCE_TYPE") in combo.reason_codes
+    assert combo.matched_drill_length_mm is combo.stop_collar_height_mm is None
     if not direction and declared:
         assert "DRILL_LENGTH_INSUFFICIENT" in combo.reason_codes
 
@@ -484,3 +486,71 @@ def test_r3_two_step_protocol_needs_authorization(declared, complete):
                 del step[field]
     with pytest.raises(KitCompatibilityError, match="SHORT_DRILL_PROTOCOL"):
         build_kit_compatibility_matrix([data])
+
+
+@pytest.mark.parametrize("flat", [True, False])
+def test_missing_mode_blocks_complete_kit(tmp_path, monkeypatch, three_step_sequences, flat):
+    original = three_step_sequences["c_stop", flat]
+    data, kit, _, _ = _three_steps("c_stop", flat)
+    del kit["guidance_type"]
+    assert "MISSING_GUIDANCE_TYPE" in _codes(data)
+    assert "MISSING_GUIDANCE_TYPE" in _only_combo(data).reason_codes
+    _install(tmp_path, monkeypatch, data)
+    session = _fake_session()
+    assert real_plan.build_verified_drilling_sequence_for_session_impl(session) is None
+    assert real_plan._verify_real_catalog_match(session.current_real_pose(), original) == "MISSING_GUIDANCE_TYPE"
+    fields = vars(original.kit).copy()
+    del fields["guidance_type"]
+    missing = type(original.kit)(**fields)
+    with pytest.raises(GuideError, match="MISSING_GUIDANCE_TYPE"):
+        build_drilling_sequence(original.plan, original.sleeve, missing, original.catalog_review)
+    _assert_detached_rejected(replace(original, kit=missing))
+
+
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("collar", [0.1000009, math.nextafter(0.1, 0), math.nextafter(0.1, 1)])
+def test_exact_collar_required_even_within_one_micron(mode, collar):
+    data, _, steps, _ = _three_steps(mode, False)
+    steps[-1]["collar_height_mm"] = collar
+    assert "DRILL_COLLAR_HEIGHT_MISMATCH" in _codes(data)
+    assert "DRILL_PROTOCOL_INVALID" in _only_combo(data).reason_codes
+
+
+def test_missing_key_never_displays_stop():
+    data, kit, steps, _ = _three_steps("sleeve_in_sleeve", False)
+    del kit["key_height_mm"]
+    for step in steps:
+        del step["collar_height_mm"]
+    combo = _only_combo(data, stop_tolerance_mm=2)
+    assert "INVALID_KEY_HEIGHT" in combo.reason_codes
+    assert combo.matched_drill_length_mm is combo.stop_collar_height_mm is None
+    assert combo.matched_drill_length_exact is combo.stop_collar_height_exact is None
+
+
+@pytest.mark.parametrize("flat", [True, False])
+def test_sleeve_key_depth_on_panel_card_and_report(monkeypatch, three_step_sequences, flat):
+    from ImplantVNLib.ui import drill_protocol_panel as ui
+    from ivn.surgical_card_export import _collect_drill_safety_warnings
+    from tests.test_s3_wire_5_drill_kit_compat_card_ui import _install_panel_env, _make_pythonqt_fake
+
+    _install_panel_env(monkeypatch, ui, _make_pythonqt_fake())
+    panel = ui.DrillProtocolPanel()
+    data, _, _, _ = _three_steps("sleeve_in_sleeve", flat)
+    seq = three_step_sequences["sleeve_in_sleeve", flat]
+    panel.vendor_sequence = seq
+    combo = panel.check_kit_compatibility([data], require_verified_vendor=True).compatible_combos[0]
+    card = panel.build_surgical_card_input(case_code="CASE-VER-036", site_fdi=36)
+    row = card.implants[0]
+    assert card.catalog_provenance_status == ui.CATALOG_PROVENANCE_VERIFIED
+    assert row.key_height_mm == combo.key_height_mm == 1
+    assert row.total_drilling_depth_mm == seq.steps[-1].drill_stop_depth_mm == combo.required_drill_length_mm == 20.8
+    assert not _collect_drill_safety_warnings(card)
+    section = report_data.build_drill_protocol_section(seq)
+    assert any("key_height_mm" in item["label"] and item["value"] == "1 mm" for item in section["items"])
+    panel.vendor_sequence = replace(seq, kit=replace(seq.kit, key_height_mm=math.nextafter(1.0, 2)))
+    stale = panel.build_surgical_card_input(case_code="CASE-VER-036", site_fdi=36)
+    assert stale.catalog_provenance_status == ui.CATALOG_PROVENANCE_SYNTHETIC
+    for mode, reason in ((None, "MISSING_GUIDANCE_TYPE"), ("unknown", "INVALID_GUIDANCE_TYPE")):
+        panel.vendor_sequence = replace(seq, kit=replace(seq.kit, guidance_type=mode))
+        with pytest.raises(ui.SurgicalCardError, match=reason):
+            panel.build_surgical_card_input(case_code="CASE-VER-036", site_fdi=36)

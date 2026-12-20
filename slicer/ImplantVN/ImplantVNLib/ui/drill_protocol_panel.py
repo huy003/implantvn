@@ -11,7 +11,7 @@ import stat
 import sys
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
-from ivn.catalog import _validate_commercial_dicts
+from ivn.catalog import ALLOWED_GUIDANCE_TYPES, _validate_commercial_dicts
 from ivn.drill_protocol import build_drill_stop_mesh, build_drilling_sequence
 from ivn.drill_sequence_qc import DrillSequenceQCError
 from ivn.guide import GuideError
@@ -1470,6 +1470,17 @@ class DrillProtocolPanel:
         eff_case_code = self._selected_case_code(case_code)
         seq = self._active_sequence()
         matched_combo = self._find_matching_combo(seq)
+        key_height = None
+        if seq is not None:
+            mode = getattr(getattr(seq, "kit", None), "guidance_type", None)
+            if mode is None:
+                raise SurgicalCardError("MISSING_GUIDANCE_TYPE")
+            if type(mode) is not str or mode not in ALLOWED_GUIDANCE_TYPES:
+                raise SurgicalCardError("INVALID_GUIDANCE_TYPE")
+            if mode == "sleeve_in_sleeve":
+                key_height = getattr(seq.kit, "key_height_mm", None)
+                if type(key_height) not in (int, float) or not 0 < key_height < math.inf:
+                    raise SurgicalCardError("key_height_mm: INVALID_KEY_HEIGHT")
 
         # Provenance is VERIFIED_VENDOR only when backed by a non-demo READY_FOR_L6 matrix
         # whose strict provenance & geometry match the active non-simulated vendor sequence.
@@ -1503,6 +1514,8 @@ class DrillProtocolPanel:
                 and _geom_close(seq.sleeve.offset_mm, matched_combo.sleeve_offset_mm)
                 and _geom_close(seq.sleeve.lip_height_mm, matched_combo.sleeve_lip_height_mm)
                 and _geom_close(seq.kit.drill_tip_length_mm, matched_combo.drill_tip_length_mm)
+                and key_height == matched_combo.key_height_mm
+                and seq.steps and seq.steps[-1].drill_stop_depth_mm == matched_combo.required_drill_length_mm
             ):
                 verified_vendor_active = True
         provenance_status = (
@@ -1551,6 +1564,7 @@ class DrillProtocolPanel:
                     sleeve_ref=sleeve_ref,
                     sleeve_height_mm=float(seq.sleeve.height_mm),
                     lip_height_mm=float(seq.sleeve.lip_height_mm),
+                    key_height_mm=key_height if key_height is not None else 0.0,
                     drill_tip_length_mm=float(seq.kit.drill_tip_length_mm),
                     longest_drill_length_mm=longest_len,
                     drill_steps=drill_steps,

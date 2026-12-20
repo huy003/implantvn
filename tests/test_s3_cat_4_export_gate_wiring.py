@@ -184,6 +184,7 @@ def _make_ready_bundle(
                 "long_mm": 21.0,
                 "source": hp_source if hp_source is not None else f"{manufacturer} IFU p.7",
             },
+            "guidance_type": "c_stop",
             "drill_stop": {
                 "inner_diameter_mm": 4.6,
                 "outer_diameter_mm": 6.2,
@@ -750,6 +751,7 @@ def test_build_verified_drilling_sequence_blocks_non_l6_unverified_reordered_and
                 "drill_tip_length_mm": 0.7,
                 "available_drill_lengths_mm": [20.5, 22.0, 26.0],
                 "handpiece": base["drill_kit"]["handpiece"],
+                "guidance_type": "c_stop",
                 "drill_stop": base["drill_kit"]["drill_stop"],
                 "drills": [
                     {
@@ -852,6 +854,7 @@ def test_verify_real_catalog_match_blocks_hybrid_downgrade_bool_step_index_and_c
             "drill_tip_length_mm": 0.7,
             "available_drill_lengths_mm": [20.5, 22.0, 26.0],
             "handpiece": base["drill_kit"]["handpiece"],
+            "guidance_type": "c_stop",
             "drill_stop": base["drill_kit"]["drill_stop"],
             "drills": [
                 {
