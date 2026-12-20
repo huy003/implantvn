@@ -128,6 +128,53 @@ def _localize_drill_display_vi(text: str) -> str:
     return out
 
 
+def _format_compact_drill_status(
+    title_vi: str,
+    source_vi: str,
+    qc_line_vi: str,
+    qc: Any,
+    diag: Any,
+    preset: Any,
+) -> Tuple[str, str]:
+    """Return <=4-line scannable clinician status plus full provenance tooltip."""
+    full_tooltip = f"{title_vi}\nNguồn: {source_vi}\n{qc_line_vi}"
+    kit_summary = "Bộ khoan mô phỏng" if "mô phỏng" in source_vi.lower() else source_vi
+    header_line = f"ESTIMATED · {kit_summary} · cần BS xác nhận"
+    overall = diag.get("overall_status") if isinstance(diag, dict) else None
+    if overall in ("PASS", "FAIL") and qc is not None and preset is not None:
+        raw_rpm = getattr(preset, "nominal_rpm", None)
+        if type(raw_rpm) is float and math.isfinite(raw_rpm):
+            rpm_line = f"Giả định RPM {raw_rpm:.0f} & tưới nguội (chưa đo)"
+        else:
+            rpm_line = "Giả định RPM & tưới nguội (chưa đo)"
+        if overall == "PASS":
+            jump_val = getattr(qc, "max_diameter_step_jump_mm_measured", None)
+            final_val = getattr(qc, "final_diameter_mm", None)
+            jump_txt = f"{jump_val:.2f}" if type(jump_val) is float and math.isfinite(jump_val) else "—"
+            final_txt = f"{final_val:.2f}" if type(final_val) is float and math.isfinite(final_val) else "—"
+            qc_summary = f"QC trình tự khoan: PASS · ΔØ {jump_txt} · Ø {final_txt} mm"
+        else:
+            blocking = diag.get("blocking_reasons") if isinstance(diag, dict) else None
+            codes_txt = ", ".join(str(c) for c in blocking) if isinstance(blocking, (list, tuple)) and blocking else "BLOCKED"
+            qc_summary = f"QC trình tự khoan: FAIL ({codes_txt})"
+        compact_text = "\n".join(
+            (
+                header_line,
+                qc_summary,
+                rpm_line,
+                "CHƯA kiểm dẫn hướng (di chuột xem chi tiết)",
+            )
+        )
+        return compact_text, full_tooltip
+    compact_text = "\n".join(
+        (
+            header_line,
+            "QC trình tự khoan: UNKNOWN (di chuột xem chi tiết)",
+        )
+    )
+    return compact_text, full_tooltip
+
+
 def _compact_drill_header(header_text: str) -> Tuple[str, str]:
     """Map verbose table headers to compact sidebar labels plus full Vietnamese tooltips."""
     raw = str(header_text or "").strip()
@@ -916,6 +963,8 @@ class DrillProtocolPanel:
         self._opening = None
         self.table.setRowCount(0)
         self.status.setText(f"BLOCKED · {reason}")
+        if hasattr(self.status, "setToolTip") and callable(self.status.setToolTip):
+            self.status.setToolTip("")
         self._clear_compat_state(clear_bundles=clear_bundles)
         self._clear_card_state()
 
@@ -970,10 +1019,17 @@ class DrillProtocolPanel:
         title_vi = _localize_drill_display_vi(data["title"])
         source_vi = _localize_drill_display_vi(data["source"])
         qc_line_vi = _localize_drill_display_vi(qc_line)
-        compact_title = title_vi.replace(" · Chỉ dùng nghiên cứu", "")
-        self.status.setText(f"{compact_title} · Nguồn: {source_vi}\n{qc_line_vi}")
+        status_text, status_tooltip = _format_compact_drill_status(
+            title_vi,
+            source_vi,
+            qc_line_vi,
+            self.sequence_qc,
+            self.sequence_qc_diagnostics,
+            None if self.sequence_qc is None else preset,
+        )
+        self.status.setText(status_text)
         if hasattr(self.status, "setToolTip") and callable(self.status.setToolTip):
-            self.status.setToolTip(f"{title_vi}\nNguồn: {source_vi}\n{qc_line_vi}")
+            self.status.setToolTip(status_tooltip)
         single_shot = getattr(getattr(qt, "QTimer", None), "singleShot", None)
         if defer_preview and callable(single_shot):
             gen = int(getattr(self, "_preview_gen", 0))

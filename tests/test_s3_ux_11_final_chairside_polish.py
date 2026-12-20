@@ -430,6 +430,9 @@ def test_p2_2_bridge_antagonist_wireframe_legend_and_translucent_implants(
         def SetAttribute(self, k: str, v: str) -> None:  # noqa: N802
             self.attrs[k] = str(v)
 
+        def RemoveAttribute(self, k: str) -> None:  # noqa: N802
+            self.attrs.pop(k, None)
+
     bone_op = {"ivn_mandible": 0.45}
     sdisp = NS(
         GetSegmentOpacity3D=lambda sid: bone_op[sid],
@@ -487,7 +490,7 @@ def test_p2_2_bridge_antagonist_wireframe_legend_and_translucent_implants(
     assert opp_node.disp.opacity == pytest.approx(0.16)
     assert opp_node.disp.representation == 1
     assert opp_node.disp.backface_culling is True
-    assert opp_node.name == "Bao giới hạn hàm đối (NHÁP)"
+    assert opp_node.name == "opposing"
     assert opp_node.attrs["ImplantVN.LegendVi"] == "Bao giới hạn hàm đối (NHÁP)"
     assert gin_node.disp.opacity == pytest.approx(mip._GINGIVA_GHOST_OPACITY)
     assert bone_op["ivn_mandible"] == pytest.approx(mip._BRIDGE_PREVIEW_BONE_OPACITY)
@@ -499,6 +502,7 @@ def test_p2_2_bridge_antagonist_wireframe_legend_and_translucent_implants(
     assert opp_node.disp.representation == 2
     assert opp_node.disp.backface_culling is False
     assert opp_node.name == "opposing"
+    assert "ImplantVN.LegendVi" not in opp_node.attrs
     assert gin_node.disp.opacity == pytest.approx(1.0)
     assert bone_op["ivn_mandible"] == pytest.approx(0.45)
 

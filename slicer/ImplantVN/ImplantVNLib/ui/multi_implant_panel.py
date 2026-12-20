@@ -2007,13 +2007,6 @@ class MultiImplantPanel:
                             prev_bf = bool(disp.GetBackfaceCulling())
                         except (TypeError, ValueError):
                             prev_bf = None
-                    prev_name = None
-                    if callable(getattr(opp_node, "GetName", None)):
-                        try:
-                            raw_n = opp_node.GetName()
-                            prev_name = str(raw_n) if raw_n is not None else None
-                        except (TypeError, ValueError):
-                            prev_name = None
                     if callable(getattr(disp, "SetOpacity", None)):
                         disp.SetOpacity(_OPPOSING_GHOST_OPACITY)
                     if callable(getattr(disp, "SetColor", None)):
@@ -2022,11 +2015,12 @@ class MultiImplantPanel:
                         disp.SetRepresentation(1)  # VTK wireframe cage for antagonist envelope
                     if callable(getattr(disp, "SetBackfaceCulling", None)):
                         disp.SetBackfaceCulling(True)
-                    if callable(getattr(opp_node, "SetName", None)):
-                        opp_node.SetName(_OPPOSING_GHOST_NAME_VI)
+                    # Do NOT rename the user-owned opposing MRML node in place so
+                    # registration provenance (mrml:<id>:<name>) and saved .mrb scenes
+                    # never pick up a temporary draft label.
                     if callable(getattr(opp_node, "SetAttribute", None)):
                         opp_node.SetAttribute("ImplantVN.LegendVi", _OPPOSING_GHOST_NAME_VI)
-                    self._ghosted_opposing = (opp_node, prev_opacity, prev_color, prev_repr, prev_bf, prev_name)
+                    self._ghosted_opposing = (opp_node, prev_opacity, prev_color, prev_repr, prev_bf)
         self._ghost_gingiva_and_bone()
 
     def _ghost_gingiva_and_bone(self) -> None:
@@ -2093,7 +2087,6 @@ class MultiImplantPanel:
             opp_node, prev_opacity, prev_color = saved[0], saved[1], saved[2]
             prev_repr = saved[3] if len(saved) > 3 else None
             prev_bf = saved[4] if len(saved) > 4 else None
-            prev_name = saved[5] if len(saved) > 5 else None
             if opp_node is not None:
                 get_scene = getattr(opp_node, "GetScene", None)
                 if not (callable(get_scene) and get_scene() is None):
@@ -2108,8 +2101,8 @@ class MultiImplantPanel:
                             disp.SetRepresentation(prev_repr)
                         if prev_bf is not None and callable(getattr(disp, "SetBackfaceCulling", None)):
                             disp.SetBackfaceCulling(prev_bf)
-                    if prev_name is not None and callable(getattr(opp_node, "SetName", None)):
-                        opp_node.SetName(prev_name)
+                    if callable(getattr(opp_node, "RemoveAttribute", None)):
+                        opp_node.RemoveAttribute("ImplantVN.LegendVi")
 
         saved_g = getattr(self, "_ghosted_gingiva", None)
         self._ghosted_gingiva = None
