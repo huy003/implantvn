@@ -43,12 +43,19 @@ function Test-PythonCandidate {
     if (-not (Get-Command $Exe -ErrorAction SilentlyContinue)) {
         return $false
     }
+    # PowerShell 5.1 can turn redirected native stderr into a terminating error.
+    # Keep Continue local to the native invocation and use its exit status.
+    $prevEap = $ErrorActionPreference
     try {
+        $ErrorActionPreference = "Continue"
         & $Exe @PrefixArgs -X utf8 -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)" 2>$null | Out-Null
-        return ($LASTEXITCODE -eq 0)
+        $probeExit = $LASTEXITCODE
     } catch {
         return $false
+    } finally {
+        $ErrorActionPreference = $prevEap
     }
+    return ($probeExit -eq 0)
 }
 
 if (Test-PythonCandidate -Exe "py" -PrefixArgs @("-3")) {
@@ -101,20 +108,41 @@ if ($LASTEXITCODE -ne 0) {
 
 if (-not $SkipNativeDlls) {
     Write-Host "[DIBIX Studio] Building three x64 C++17 kernels..."
-    & $VenvPython -X utf8 (Join-Path $RepoRoot "scripts\build_windows_native_dlls.py") --build --out-dir $RepoRoot *> $null
-    if ($LASTEXITCODE -ne 0) {
+    $prevEap = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = "Continue"
+        & $VenvPython -X utf8 (Join-Path $RepoRoot "scripts\build_windows_native_dlls.py") --build --out-dir $RepoRoot *> $null
+        $buildExit = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    if ($buildExit -ne 0) {
         Write-Warning "Native build unavailable. Using VTK/Python fallback. For acceleration install MSVC or MinGW x64."
     } else {
-        & $VenvPython -X utf8 (Join-Path $RepoRoot "scripts\build_windows_native_dlls.py") --verify-dir $RepoRoot --require-manifest *> $null
-        if ($LASTEXITCODE -ne 0) {
+        $prevEap = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = "Continue"
+            & $VenvPython -X utf8 (Join-Path $RepoRoot "scripts\build_windows_native_dlls.py") --verify-dir $RepoRoot --require-manifest *> $null
+            $verifyExit = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $prevEap
+        }
+        if ($verifyExit -ne 0) {
             Write-Error "Native DLL or manifest verification failed. Stopping setup." -ErrorAction Continue
-            exit $LASTEXITCODE
+            exit $verifyExit
         }
     }
 }
 
-& $VenvPython -X utf8 -c "import sys; sys.path.insert(0, 'slicer/ImplantVN'); from ImplantVNLib.logic.launcher import find_slicer; sys.exit(0 if find_slicer() else 1)" *> $null
-$SlicerDetected = ($LASTEXITCODE -eq 0)
+$prevEap = $ErrorActionPreference
+try {
+    $ErrorActionPreference = "Continue"
+    & $VenvPython -X utf8 -c "import sys; sys.path.insert(0, 'slicer/ImplantVN'); from ImplantVNLib.logic.launcher import find_slicer; sys.exit(0 if find_slicer() else 1)" *> $null
+    $slicerExit = $LASTEXITCODE
+} finally {
+    $ErrorActionPreference = $prevEap
+}
+$SlicerDetected = ($slicerExit -eq 0)
 if ($SlicerDetected) {
     Write-Host "Slicer=detected"
 } else {
@@ -123,7 +151,7 @@ if ($SlicerDetected) {
 
 if ($InstallGPU) {
     Write-Host "[DIBIX Studio] Installing CUDA and nnU-Net packages. Offline weights required."
-    & (Join-Path $RepoRoot "scripts\setup_windows_nnunet_gpu.ps1") *> $null
+    & (Join-Path $RepoRoot "scripts\setup_windows_nnunet_gpu.ps1")
     if ($LASTEXITCODE -ne 0) {
         Write-Error "GPU setup failed. Check the NVIDIA driver and offline weights." -ErrorAction Continue
         exit $LASTEXITCODE
@@ -131,12 +159,19 @@ if ($InstallGPU) {
 }
 
 if (-not $SkipTests) {
-    & $VenvPython -X utf8 (Join-Path $RepoRoot "scripts\dibix_windows_package_check.py") --json
-    if ($LASTEXITCODE -eq 1) {
+    $prevEap = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = "Continue"
+        & $VenvPython -X utf8 (Join-Path $RepoRoot "scripts\dibix_windows_package_check.py") --json
+        $packageExit = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    if ($packageExit -eq 1) {
         Write-Warning "UNDER_SPEC workstation. Use small demo cases and check available memory and disk."
-    } elseif ($LASTEXITCODE -ne 0) {
+    } elseif ($packageExit -ne 0) {
         Write-Error "Workstation package verification failed." -ErrorAction Continue
-        exit $LASTEXITCODE
+        exit $packageExit
     }
 }
 
@@ -182,8 +217,15 @@ if ($SkipTests) {
     }
 
     Write-Host "[DIBIX Studio] Running workstation smoke bundle (--skip-preflight --skip-pytest)..."
-    & $VenvPython -X utf8 (Join-Path $RepoRoot "scripts\windows_smoke_bundle.py") --skip-preflight --skip-pytest
-    if ($LASTEXITCODE -ne 0) {
+    $prevEap = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = "Continue"
+        & $VenvPython -X utf8 (Join-Path $RepoRoot "scripts\windows_smoke_bundle.py") --skip-preflight --skip-pytest
+        $smokeExit = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    if ($smokeExit -ne 0) {
         Write-Warning "[DIBIX Studio] windows_smoke_bundle.py reported incomplete workstation readiness (install 3D Slicer 5.8+ or set IMPLANTVN_SLICER_EXE, then re-run scripts\windows_smoke_bundle.py --skip-preflight)."
     }
 }
@@ -195,10 +237,17 @@ if ($Launch -and $SlicerDetected) {
         foreach ($CaseKey in @("r46", "r16")) {
             if (-not (Test-Path -LiteralPath (Join-Path $RepoRoot "outputs\demo_bundles\$CaseKey\manifest.json"))) {
                 Write-Host "[DIBIX Studio] Preparing synthetic $CaseKey..."
-                & $VenvPython -X utf8 (Join-Path $RepoRoot "scripts\build_demo_bundles.py") --cases $CaseKey *> $null
-                if ($LASTEXITCODE -ne 0) {
+                $prevEap = $ErrorActionPreference
+                try {
+                    $ErrorActionPreference = "Continue"
+                    & $VenvPython -X utf8 (Join-Path $RepoRoot "scripts\build_demo_bundles.py") --cases $CaseKey *> $null
+                    $bundleExit = $LASTEXITCODE
+                } finally {
+                    $ErrorActionPreference = $prevEap
+                }
+                if ($bundleExit -ne 0) {
                     Write-Error "Synthetic case preparation failed." -ErrorAction Continue
-                    exit $LASTEXITCODE
+                    exit $bundleExit
                 }
             }
         }

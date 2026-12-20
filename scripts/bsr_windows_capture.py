@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import suppress
 import csv
 import ctypes
 import hashlib
@@ -27,6 +28,7 @@ from ivn.phi_f06_guard import validate_pseudonymous_id
 
 STEPS = tuple(f"{i:02d}" for i in range(1, 10))
 PNG = b"\x89PNG\r\n\x1a\n"
+PNG_CHUNKS = frozenset({b"IHDR", b"PLTE", b"IDAT", b"IEND", b"tRNS", b"gAMA", b"sRGB", b"cHRM"})
 ROLES = ("dibix_stl", "bsr_stl", "dibix_plan", "bsr_plan")
 TIMINGS = "bsr_timings.json"
 PAIR_SCHEMA = "dibix.bsr_day1_pair_manifest/1"
@@ -126,7 +128,7 @@ def _clean_png(data: bytes) -> bytes:
             raise CaptureError("INVALID_PNG_HEADER")
         if tag == b"IDAT" and length:
             pixels = True
-        if tag not in (b"tEXt", b"iTXt", b"zTXt", b"eXIf"):
+        if tag in PNG_CHUNKS:
             result.extend(data[pos:end])
         if tag == b"IEND":
             if pixels and not length and end == len(data):
@@ -144,6 +146,9 @@ def _screen_png() -> bytes:
     if sys.platform != "win32":
         raise CaptureError("SCREEN_CAPTURE_WIN32_ONLY")
     user, gdi = ctypes.windll.user32, ctypes.windll.gdi32
+    # Ask for physical pixels before measuring the desktop on scaled displays.
+    with suppress(AttributeError, OSError):
+        user.SetProcessDPIAware()
     handle, integer = ctypes.c_void_p, ctypes.c_int
     # Win64 handles are pointer-sized. The ctypes default c_int would truncate them.
     for func, returns, args in (

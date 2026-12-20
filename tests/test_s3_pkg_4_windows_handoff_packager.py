@@ -6,11 +6,13 @@ import csv
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
+import re
 import stat
 import struct
 import subprocess
 import sys
+from unittest.mock import Mock, call
 import zipfile
 import zlib
 
@@ -54,13 +56,15 @@ def _verify(root, out):
     return pack.main(["--repo-root", str(root), "--verify-zip", str(out), "--json"])
 
 
-def test_real_tracked_repository_smoke(tmp_path, capsys):
+def test_real_tracked_repository_smoke(tmp_path, capsys, monkeypatch):
     out = tmp_path / "handoff.zip"
     assert _build(ROOT, out) == 0
     result = json.loads(capsys.readouterr().out)
     assert result["git_head_sha"] == _git(ROOT, "rev-parse", "HEAD")
     assert _verify(ROOT, out) == 0
     assert json.loads(capsys.readouterr().out) == result
+    recipient = PureWindowsPath("C:" + os.sep, "Users", "Clinic")
+    fixture_seen = False
     with zipfile.ZipFile(out) as archive:
         names = set(archive.namelist())
         assert {pack.PREFIX + rel for rel in pack.REQUIRED | pack.GUIDES} <= names
@@ -75,8 +79,14 @@ def test_real_tracked_repository_smoke(tmp_path, capsys):
             raw = archive.read(entry["path"])
             assert len(raw) == entry["size_bytes"] and hashlib.sha256(raw).hexdigest() == entry["sha256"]
             assert str(Path.home()).encode().lower() not in raw.lower()
+            if not fixture_seen and entry["path"].startswith(pack.PREFIX + "tests/"):
+                fixture_seen = str(recipient).encode().lower() in raw.lower().replace(b"\\\\", b"\\")
             if entry["path"].endswith((".ps1", ".bat")):
                 assert raw.isascii() and b"\r\n" in raw and b"\n" not in raw.replace(b"\r\n", b"")
+    assert fixture_seen
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: recipient))
+    assert _verify(ROOT, out) == 0
+    assert json.loads(capsys.readouterr().out) == result
 
 
 def test_setup_contract_and_python39():
@@ -91,11 +101,63 @@ def test_setup_contract_and_python39():
     assert "ImplantVNLib.logic.launcher import find_slicer" in script and "NA-MIC" not in script
     assert "Slicer=detected" in script and "Slicer=not_found" in script
     assert 'dibix_windows_package_check.py") --json' in script and "UNDER_SPEC" in script
-    assert r'& (Join-Path $RepoRoot "scripts\setup_windows_nnunet_gpu.ps1")' in script
+    assert r'& (Join-Path $RepoRoot "scripts\setup_windows_nnunet_gpu.ps1")' in [line.strip() for line in script.splitlines()]
     assert r'& (Join-Path $RepoRoot "scripts\Launch_DIBIX_Studio.bat") --mode demo' in script
     assert all(s not in script.lower() for s in ("invoke-webrequest", "curl ", "wget ", "executionpolicy bypass"))
     for path in (Path(__file__), Path(pack.__file__), Path(capture.__file__)):
         ast.parse(path.read_text(encoding="utf-8"), feature_version=(3, 9))
+
+
+def test_setup_redirected_native_calls_restore_error_preference():
+    script = (ROOT / "scripts/setup_windows.ps1").read_text(encoding="ascii")
+    lines = [line.strip() for line in script.splitlines() if line.strip() and not line.strip().startswith("#")]
+    guarded = []
+    for index, line in enumerate(lines):
+        if not line.startswith("& "):
+            continue
+        if not (re.search(r">(?![=])|\|\s*Out-Null", line) or "dibix_windows_package_check.py" in line
+                or "windows_smoke_bundle.py" in line):
+            continue
+        guarded.append(line)
+        assert lines[index - 3:index] == [
+            "$prevEap = $ErrorActionPreference", "try {", '$ErrorActionPreference = "Continue"',
+        ], line
+        assert re.fullmatch(r"\$\w+Exit = \$LASTEXITCODE", lines[index + 1]), line
+        restore = index + 2
+        if lines[restore] == "} catch {":
+            assert lines[restore + 1] == "return $false"
+            restore += 2
+        assert lines[restore:restore + 3] == [
+            "} finally {", "$ErrorActionPreference = $prevEap", "}",
+        ], line
+    for marker in ("@PrefixArgs", "--build", "--verify-dir", "find_slicer", "dibix_windows_package_check.py",
+                   "windows_smoke_bundle.py", "build_demo_bundles.py"):
+        assert any(marker in command for command in guarded)
+
+
+def test_runbook_unblocks_only_after_verification():
+    text = (ROOT / "docs/RUNBOOK_WINDOWS_FRIEND_TEST_VI.md").read_text(encoding="utf-8")
+    assert (text.index("Get-FileHash") < text.index("--verify-zip")
+            < text.index("Get-ChildItem -Recurse | Unblock-File")
+            < text.index("Set-ExecutionPolicy -Scope Process RemoteSigned")
+            < text.index("setup_windows.ps1"))
+
+
+def test_recipient_home_does_not_invalidate_verified_package(repo, tmp_path, monkeypatch):
+    home = PureWindowsPath("C:" + os.sep, "Users", "Clinic")
+    fixture = repo / "tests" / "sample.py"
+    fixture.parent.mkdir()
+    fixture.write_bytes(("# " + str(home / "fixture.txt").lower()).encode("ascii"))
+    _commit(repo)
+    out = tmp_path / "handoff.zip"
+    assert _build(repo, out) == 0
+    with zipfile.ZipFile(out) as archive:
+        assert archive.read(pack.PREFIX + "tests/sample.py") == fixture.read_bytes()
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    assert _verify(repo, out) == 0
+    assert pack.verify_zip(out, repo)["ok"]
+    with pytest.raises(pack.HandoffError, match="HOST_PATH"):
+        pack.build_zip(repo, tmp_path / "would_leak.zip")
 
 
 def test_clean_allowlist_and_reproducibility(repo, tmp_path, capsys):
@@ -129,6 +191,7 @@ def test_clean_allowlist_and_reproducibility(repo, tmp_path, capsys):
 @pytest.mark.parametrize("name", [
     "/abs.py", "../out.py", "Z:/drive.py", "scripts/dir/../x.py", "scripts/./x.py", "scripts//x.py",
     "scripts/NUL", "scripts/aux.py", "scripts/PRN.py", "scripts/CON.log.py", "scripts/com9/a.py",
+    "scripts/CONIN$/a.py", "scripts/conout$/a.py", "scripts/conin$.py", "scripts/ConOut$.test.py",
     "scripts/LPT1.py", "scripts/bad /x.py", "scripts/bad./x.py", "scripts/\\x.py", "scripts/x\x01.py",
     *["scripts/a" + c + ".py" for c in '<>:"|?*'],
 ])
@@ -239,6 +302,21 @@ def test_reject_linked_sources_and_destinations(repo, tmp_path):
     assert capture.main(["init", "--out-dir", str(ROOT), "--case-label", "QA-01"]) == 2
 
 
+def test_darwin_root_links_are_exact_and_only_allowed_as_ancestors(tmp_path, monkeypatch):
+    assert not pack._darwin_root_link(tmp_path / "tmp")
+    if sys.platform == "darwin":
+        for name in ("tmp", "var", "etc"):
+            link = Path("/") / name
+            assert pack._check_chain(link / "probe") == Path("/private") / name / "probe"
+            with pytest.raises(pack.HandoffError):
+                pack._check_chain(link)
+        monkeypatch.setattr(os, "readlink", lambda p: "private/other")
+        with pytest.raises(pack.HandoffError):
+            pack._check_chain(Path("/tmp") / "probe")
+    else:
+        assert not pack._darwin_root_link(Path("/tmp"))
+
+
 @pytest.fixture
 def session(tmp_path):
     out = tmp_path / "local"
@@ -257,8 +335,34 @@ def _step(out, *args):
 def _png():
     chunk = capture._chunk
     return (capture.PNG + chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
-            + b"".join(chunk(tag, b"private") for tag in (b"tEXt", b"iTXt", b"zTXt", b"eXIf"))
+            + b"".join(chunk(tag, b"private") for tag in (
+                b"tEXt", b"iTXt", b"zTXt", b"eXIf", b"tIME", b"iCCP", b"vpAg", b"pHYs"))
             + chunk(b"IDAT", zlib.compress(b"\x00\x11\x22\x33")) + chunk(b"IEND", b""))
+
+
+def test_png_preserves_only_pixels_palette_and_color_chunks():
+    header = capture.PNG + capture._chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 3, 0, 0, 0))
+    colors = (capture._chunk(b"gAMA", struct.pack(">I", 45455))
+              + capture._chunk(b"cHRM", struct.pack(">8I", 31270, 32900, 64000, 33000, 30000, 60000, 15000, 6000))
+              + capture._chunk(b"sRGB", b"\0")
+              + capture._chunk(b"PLTE", b"\x11\x22\x33") + capture._chunk(b"tRNS", b"\x80"))
+    pixels = capture._chunk(b"IDAT", zlib.compress(b"\0\0")) + capture._chunk(b"IEND", b"")
+    png = header + colors + capture._chunk(b"abCD", b"private") + pixels
+    assert capture._clean_png(png) == header + colors + pixels
+    assert b"private" not in capture._clean_png(_png())
+
+
+@pytest.mark.parametrize("error", [None, OSError(), AttributeError()])
+def test_screen_requests_dpi_awareness_before_metrics(monkeypatch, error):
+    win = Mock()
+    user = win.user32
+    user.SetProcessDPIAware.side_effect = error
+    user.GetSystemMetrics.return_value = 0
+    monkeypatch.setattr(capture.ctypes, "windll", win, raising=False)
+    monkeypatch.setattr(sys, "platform", "win32")
+    with pytest.raises(capture.CaptureError, match="INVALID_SCREEN_SIZE"):
+        capture._screen_png()
+    assert user.mock_calls[:3] == [call.SetProcessDPIAware(), call.GetSystemMetrics(0), call.GetSystemMetrics(1)]
 
 
 def _pair(out):

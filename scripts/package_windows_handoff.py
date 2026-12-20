@@ -11,6 +11,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+from typing import Optional
 import zipfile
 import zlib
 
@@ -36,7 +37,7 @@ LOCAL_PROBES = {
     "tests/test_v2_167_guide_bridge_strength_and_cantilever_wing_qc.py",
     "tests/test_v2_216_adapter_gbr_tenting_qc.py",
 }
-RESERVED = re.compile(r"(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])", re.I)
+RESERVED = re.compile(r"(?:con|conin\$|conout\$|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])", re.I)
 FORBIDDEN = re.compile(r'[<>:"\\|?*\x00-\x1f\x7f-\x9f]')
 BINARY_SUFFIXES = {
     ".dll", ".dylib", ".so", ".o", ".obj", ".a", ".lib", ".pdb", ".exp", ".exe",
@@ -94,6 +95,18 @@ def _check_name(name: str) -> None:
         raise HandoffError("OUTSIDE_ALLOWLIST")
 
 
+def _darwin_root_link(path: Path) -> bool:
+    if sys.platform != "darwin" or path.as_posix() not in {"/tmp", "/var", "/etc"}:
+        return False
+    expected = Path("/private") / path.name
+    try:
+        return (path.parent / os.readlink(path) == expected
+                and stat.S_ISDIR(expected.parent.lstat().st_mode)
+                and stat.S_ISDIR(expected.lstat().st_mode))
+    except OSError:
+        return False
+
+
 def _check_chain(path: Path) -> Path:
     absolute = Path.cwd() / path
     for part in (*reversed(absolute.parents), absolute):
@@ -101,19 +114,23 @@ def _check_chain(path: Path) -> Path:
             info = part.lstat()
         except FileNotFoundError:
             continue
-        if (stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400
-                or getattr(info, "st_reparse_tag", 0)):
+        if getattr(info, "st_file_attributes", 0) & 0x400 or getattr(info, "st_reparse_tag", 0):
+            raise HandoffError("LINK_OR_REPARSE_POINT")
+        if stat.S_ISLNK(info.st_mode) and (part == absolute or not _darwin_root_link(part)):
             raise HandoffError("LINK_OR_REPARSE_POINT")
     return absolute.resolve()
 
 
-def _check_data(name: str, data: bytes, root: Path) -> None:
+def _check_data(name: str, data: bytes, root: Optional[Path] = None) -> None:
     if data.startswith((b"%PDF-", b"MZ")) or data[128:132] == b"DICM":
         raise HandoffError("FORBIDDEN_BINARY")
     if name.casefold().endswith((".ps1", ".bat")):
         rest = data.replace(b"\r\n", b"")
         if not data.isascii() or b"\r\n" not in data or b"\n" in rest or b"\r" in rest or b"\0" in data:
             raise HandoffError("WINDOWS_SCRIPT_ENCODING")
+    # Only the builder knows which home and repository paths must stay private.
+    if root is None:
+        return
     # Cover both Windows separators, escaped JSON paths and NUL-padded text.
     text = data.decode("utf-8", "replace").replace("\0", "").replace("\\", "/").casefold()
     text = text.replace("//", "/")
@@ -154,7 +171,7 @@ def _write(zipped: zipfile.ZipFile, name: str, data: bytes) -> None:
 
 
 def verify_zip(path: Path, repo_root: Path = ROOT) -> dict:
-    root = repo_root.resolve()
+    """Verify archive invariants independently of the recipient's home or repo_root."""
     seen = set()
     folders = {}
     files = []
@@ -179,7 +196,7 @@ def verify_zip(path: Path, repo_root: Path = ROOT) -> dict:
                 if k in seen or folders.setdefault(k, parent) != parent:
                     raise HandoffError("PATH_COLLISION")
             data = archive.read(item)
-            _check_data(name, data, root)
+            _check_data(name, data)
             if name == MANIFEST:
                 raw_manifest = data
             else:
@@ -229,8 +246,10 @@ def build_zip(repo_root: Path, out: Path) -> dict:
                 _check_data(name, data, root)
                 files.append(_record(name, data))
                 _write(archive, name, data)
-            _write(archive, MANIFEST, _manifest(head, files))
-        result = verify_zip(staged, root)
+            manifest = _manifest(head, files)
+            _check_data(MANIFEST, manifest, root)
+            _write(archive, MANIFEST, manifest)
+        result = verify_zip(staged)
         if _clean_head(root) != head:
             raise HandoffError("HEAD_CHANGED")
         _check_chain(dest)
@@ -250,7 +269,7 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     try:
         if args.verify_zip:
-            result = verify_zip(args.verify_zip, args.repo_root)
+            result = verify_zip(args.verify_zip)
         else:
             result = build_zip(args.repo_root, args.out)
     except HandoffError as exc:

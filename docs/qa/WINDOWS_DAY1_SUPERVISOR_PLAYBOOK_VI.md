@@ -18,7 +18,7 @@ $cap = "scripts\bsr_windows_capture.py"
 ```
 
 - Tự đăng nhập Blue Sky Plan Premium và tự xử lý CAPTCHA. Mở cùng CBCT và IOS, kiểm tra bên, đơn vị mm và ba mốc bất đối xứng trong `CBCT_LPS`. Thống nhất điểm đầu/cuối của từng bước `01` đến `09` trên hai phần mềm. Chạy hai lệnh cuối trước và sau từng bước BSR, thay số bước và ảnh. Có thể dùng `--elapsed-s` với số giây đo tay.
-- Ảnh là tùy chọn. Chỉ dùng PNG đã xem kỹ hoặc `--capture-screen` khi màn hình chính không còn thông tin riêng tư. Công cụ xóa metadata chữ nhưng không che chữ trong ảnh. **Ảnh BSR chỉ giữ cục bộ ngoài repo trên máy trạm cho người giám sát. Tuyệt đối không đưa vào ZIP handoff, Git, chat hay dịch vụ AI.**
+- Ảnh là tùy chọn. Chỉ dùng PNG đã kiểm tra hoặc `--capture-screen` khi màn hình chính không còn thông tin riêng tư. Ở mức thu phóng 125–150%, kiểm tra ảnh có đủ bốn góc. Bộ lọc PNG giữ điểm ảnh, bảng màu, độ trong suốt và thông tin màu. Chữ hiển thị trên màn hình vẫn còn trong ảnh. **Ảnh BSR chỉ giữ cục bộ ngoài repo trên máy trạm cho người giám sát. Tuyệt đối không đưa vào ZIP handoff, Git, chat hay dịch vụ AI.**
 - Ghi riêng `$out\dibix.csv` với hai cột `step,dibix_seconds` và cùng mã bước hai chữ số. Không thay thời gian thao tác bằng tổng thời gian thuật toán trong báo cáo nền. Trong `bsr_plan.json`, thay `"sites":[]` bằng đối tượng theo mã FDI, mỗi mục có `platform_lps`, `apex_lps` và `diameter_mm` đo được. Không khớp lại STL sau xuất.
 
 ## 12–18 giờ · Vai 2 “Nhân viên Giám sát”

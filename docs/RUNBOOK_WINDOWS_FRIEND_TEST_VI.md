@@ -7,9 +7,14 @@
 1. Đối chiếu `Get-FileHash .\handoff.zip` với SHA-256 nhận riêng từ người bàn giao. Giải nén vào thư mục mới, chỉ bạn có quyền ghi, tên thuần ASCII như `%LOCALAPPDATA%\DIBIX_Test`. Tránh OneDrive và đường dẫn có dấu. Đặt ZIP cạnh thư mục `DIBIX_Studio`, mở PowerShell trong `DIBIX_Studio`.
    ```powershell
    py -3 scripts\package_windows_handoff.py --verify-zip ..\handoff.zip
+   ```
+   Chỉ tiếp tục khi SHA-256 khớp và lệnh trên báo `OK`. Trong đúng thư mục `DIBIX_Studio` vừa giải nén, gỡ dấu tải xuống của Windows (Mark-of-the-Web, `Zone.Identifier`). Đặt `RemoteSigned` riêng cho phiên PowerShell này, giữ nguyên chính sách hệ thống. Chạy tiếp trong cùng cửa sổ.
+   ```powershell
+   Get-ChildItem -Recurse | Unblock-File
+   Set-ExecutionPolicy -Scope Process RemoteSigned
    py -3 scripts\dibix_windows_package_check.py --json
    ```
-   Dừng nếu ZIP không báo `OK` hoặc trình kiểm tra máy trả mã 2. Mã 1 (`UNDER_SPEC`) cần kiểm tra RAM và ổ trống. ZIP thiếu tài liệu nghiên cứu dùng trong kiểm thử phát hành nên riêng demo dùng `-SkipTests` sau hai lệnh trên. Tùy chọn này bỏ kiểm thử tự động. Bản clone đầy đủ chạy `.\scripts\setup_windows.ps1 -Launch`.
+   Dừng khi kiểm tra máy trả mã 2 trở lên. Mã 1 (`UNDER_SPEC`) cần kiểm tra RAM và ổ trống. ZIP thiếu tài liệu nghiên cứu dùng trong kiểm thử phát hành nên riêng demo dùng `-SkipTests` sau khi kiểm tra ZIP và máy. Tùy chọn này bỏ kiểm thử tự động. Bản clone đầy đủ chạy `.\scripts\setup_windows.ps1 -Launch`.
 2. **CPU 16 GB** chạy `.\scripts\setup_windows.ps1 -SkipTests -Launch`. Lệnh cài gói Python qua pip và dựng hai phantom tại máy. Thiếu trình biên dịch thì dùng VTK/Python. Dừng nếu DLL lỗi xác minh.
 3. **NVIDIA RTX** chép trọng số DentalSegmentator ngoại tuyến vào `%USERPROFILE%\ImplantVN_seg\nnUNet_results\Dataset112_DentalSegmentator_v100\nnUNetTrainer__nnUNetPlans__3d_fullres`, gồm `plans.json`, `dataset.json`, `fold_0\checkpoint_final.pth`. Chạy `.\scripts\setup_windows.ps1 -InstallGPU -SkipTests -Launch` để cài PyTorch CUDA và nnU-Net.
 4. Gặp `Slicer=not_found` thì đặt `$env:IMPLANTVN_SLICER_EXE` trỏ tới `Slicer.exe` và chạy lại. Mở lại bằng `.\scripts\Launch_DIBIX_Studio.bat --mode demo`. Từ màn hình chào mừng, lần lượt chọn **R46** (`r46`, hàm dưới) và **R16** (`r16`, hàm trên). Xoay 3D, đổi lát cắt, xem cảnh báo, lưu và mở lại. Không cần bộ dữ liệu ngoài.
