@@ -362,7 +362,8 @@ def extract_catalog_files(archive: Path, dest: Path) -> List[Path]:
     """Giải nén BẢN SAO các tệp catalog bằng tar (bsdtar) vào ``dest``."""
     dest.mkdir(parents=True, exist_ok=True)
     cmd = ["tar", "-xf", str(archive), "-C", str(dest), *ARCHIVE_MEMBERS]
-    proc = subprocess.run(cmd, check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    proc = subprocess.run(cmd, check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          env={**os.environ, "PYTHONUTF8": "1"})
     if proc.returncode != 0:
         raise BscError("tar không giải nén được archive (mã %d)." % proc.returncode)
     files = [dest / m for m in ARCHIVE_MEMBERS]
