@@ -425,7 +425,7 @@ def test_multi_allonx_busy_label_set_and_cleaned_across_lifecycle(
     assert panel.allonx_label.text == "Đang tính..."
     old_gen = panel._allonx_submitted_gen
     panel._allonx_generation += 1
-    futures[-1].set_result({"passive_fit": {"error": "QC_UNAVAILABLE"}})
+    futures[-1].set_result({"mua_drawpath": {"error": "QC_UNAVAILABLE"}})
     panel._allonx_submitted_gen = old_gen
     panel._publish_allonx()
     assert panel.allonx_label.text == ""
@@ -433,7 +433,7 @@ def test_multi_allonx_busy_label_set_and_cleaned_across_lifecycle(
     # 5. Valid result replaces busy label with formatted summary badge.
     panel._start_allonx_qc()
     assert panel.allonx_label.text == "Đang tính..."
-    futures[-1].set_result({"passive_fit": {"error": "QC_UNAVAILABLE"}})
+    futures[-1].set_result({"mua_drawpath": {"error": "QC_UNAVAILABLE"}})
     panel._publish_allonx()
     assert "QC đa trụ" in panel.allonx_label.text
     assert "Đang tính" not in panel.allonx_label.text

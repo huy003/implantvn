@@ -682,11 +682,7 @@ def test_collect_live_case_qc_inputs_7_domains_readonly_and_chrome_mount() -> No
 
     multi_panel = NS(
         allonx_qc_bundles={
-            "passive_fit": {"diagnostics": {"status": "PASS"}},
-            "mua_drawpath": {"diagnostics": {"status": "PASS"}},
-            "bar_framework": {"diagnostics": {"status": "FAIL"}},
-            "overdenture_locator": None,
-            "provisional_pickup": {"diagnostics": {"status": "UNKNOWN"}},
+            "mua_drawpath": {"diagnostics": {"status": "FAIL"}},
         },
         last_papilla_diagnostics={"status": "PASS"},
     )

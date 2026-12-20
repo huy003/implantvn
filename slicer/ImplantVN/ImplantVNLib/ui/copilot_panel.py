@@ -97,7 +97,7 @@ _STATUS_RANK: Mapping[str, int] = MappingProxyType(
 )
 
 _SEVERITY_FILTERS: Tuple[Tuple[str, str], ...] = (
-    ("ALL", "Tất cả mức độ (37 QC)"),
+    ("ALL", "Tất cả mức độ (26 QC)"),
     ("ACTIONABLE", "Cần bác sĩ xem (Khóa, Lỗi, Thiếu)"),
     ("BLOCKED", "BLOCKED · Đang khóa"),
     ("FAIL", "FAIL · Không đạt"),
@@ -513,27 +513,6 @@ QC_ENGINE_CATALOG: Tuple[QcEngineGuide, ...] = (
             "RIDGE_WIDTH_EXAGGERATION_EXCEEDED": "bề rộng sống hàm trên lát cắt bị phóng đại quá mức",
         },
     ),
-    # --- registration_arch (1) ---
-    QcEngineGuide(
-        engine_key="dual_scan_marker_qc",
-        domain="registration_arch",
-        target_step=4,
-        title_vi="Mốc cản quang ghép hai lần quét",
-        summary_vi="Đánh giá số mốc, cự ly giữa các mốc, tính đồng phẳng, phản xạ gương và sai số dự báo TRE của bộ mốc cản quang trong phép ghép hai lần quét.",
-        bsr_context_vi="BSR (Dual-Scan/Scan Appliance) và IVN",
-        checklist_vi=(
-            "Đảm bảo đủ mốc phân bố rộng, không thẳng hàng và không đồng phẳng tại Bước 4.",
-            "Kiểm tra độ khớp thực tế trên ít nhất 3 vùng răng hoặc nền hàm riêng biệt.",
-        ),
-        reason_hints_vi={
-            "INSUFFICIENT_MARKERS": "không đủ số lượng mốc cản quang tối thiểu",
-            "MARKER_COUNT_MISMATCH": "số mốc giữa hai bản quét không khớp nhau",
-            "COLLINEAR_OR_COPLANAR_MARKERS": "các mốc xếp gần thẳng hàng hoặc cùng mặt phẳng",
-            "REFLECTION_DETECTED": "phát hiện phép phản xạ sai hướng không gian",
-            "FRE_EXCEEDED": "sai số khớp tại mốc (FRE) vượt ngưỡng",
-            "PREDICTED_TRE_EXCEEDED": "sai số dự báo tại vùng mục tiêu (TRE) vượt ngưỡng",
-        },
-    ),
     # --- anatomy_canal_sinus (2) ---
     QcEngineGuide(
         engine_key="lateral_sinus_window_qc",
@@ -685,25 +664,6 @@ QC_ENGINE_CATALOG: Tuple[QcEngineGuide, ...] = (
         },
     ),
     QcEngineGuide(
-        engine_key="zygomatic_anchorage_qc",
-        domain="implant_bone",
-        target_step=7,
-        title_vi="Neo giữ xương gò má và chân bướm",
-        summary_vi="Đánh giá chiều dài neo xương gò má, khoảng cách sàn ổ mắt, hành lang mạch thần kinh, va chạm giữa các trụ gò má và độ vươn khẩu cái.",
-        bsr_context_vi="Kiểm định neo giữ ngoài hàm IVN",
-        checklist_vi=(
-            "Kiểm tra chóp trụ gò má so với sàn ổ mắt và bờ sau trên mặt cắt 3D tại Bước 7.",
-            "Xác nhận không có giao cắt giữa hai trụ cùng bên.",
-        ),
-        reason_hints_vi={
-            "APICAL_ANCHORAGE_INSUFFICIENT": "đoạn xương neo vùng chóp gò má chưa đủ",
-            "ORBITAL_FLOOR_CLEARANCE_VIOLATION": "hướng trụ quá sát sàn ổ mắt",
-            "NEUROVASCULAR_CORRIDOR_VIOLATION": "trụ cắt gần hành lang mạch thần kinh",
-            "INTER_ZYGOMATIC_COLLISION": "hai trụ gò má có nguy cơ va chạm nhau",
-            "PALATAL_CANTILEVER_EXCEEDED": "độ vươn cổ trụ về phía khẩu cái quá lớn",
-        },
-    ),
-    QcEngineGuide(
         engine_key="placement_deviation_qc",
         domain="implant_bone",
         target_step=8,
@@ -760,43 +720,6 @@ QC_ENGINE_CATALOG: Tuple[QcEngineGuide, ...] = (
             "SLEEVE_INTERFERENCE": "mũi khoan kẹt hoặc cạ vào thành ống dẫn",
             "SLEEVE_EXCESSIVE_PLAY": "độ rơ giữa mũi khoan và ống dẫn quá lớn",
             "IRRIGATION_MISSING_OR_BLOCKED": "quy trình thiếu hoặc bị che khuất đường tưới nguội",
-        },
-    ),
-    QcEngineGuide(
-        engine_key="fixation_pin_qc",
-        domain="surgical_guide",
-        target_step=7,
-        title_vi="Vít cố định máng (Anchor Pin)",
-        summary_vi="Kiểm tra số lượng, độ bám xương, xuyên bản trong, góc trượt điểm vào và va chạm với implant hoặc cấu trúc giải phẫu (bổ sung lỗ hổng BSR không kiểm pin).",
-        bsr_context_vi="Mở rộng IVN (tài liệu hướng dẫn BSR ghi nhận không kiểm pin)",
-        checklist_vi=(
-            "Xác nhận mỗi vít cố định bám đủ xương vỏ và không sát chóp chân răng tại Bước 7.",
-            "Tránh đặt góc vào quá trượt trên mặt nghiêng của sống hàm.",
-        ),
-        reason_hints_vi={
-            "INSUFFICIENT_FIXATION_PINS": "số vít cố định máng chưa đủ ổn định",
-            "INSUFFICIENT_BONE_ENGAGEMENT": "chiều dài bám xương của vít cố định quá ngắn",
-            "LINGUAL_CORTEX_OVERPENETRATION": "đầu vít vượt qua vỏ xương mặt trong",
-            "ENTRY_SKIVE_ANGLE_EXCEEDED": "góc vào quá nghiêng dễ làm trượt mũi khoan pin",
-            "IMPLANT_CLEARANCE_VIOLATION": "vít cố định quá gần thân trụ implant",
-        },
-    ),
-    QcEngineGuide(
-        engine_key="frenum_palatal_extension_qc",
-        domain="surgical_guide",
-        target_step=7,
-        title_vi="Giải phóng thắng môi và giới hạn khẩu cái",
-        summary_vi="Kiểm tra biên máng toàn hàm có tì đè thắng môi/má, vùng thoát lỗ cằm, vượt quá đường rung khẩu cái sau hoặc viền máng quá mỏng.",
-        bsr_context_vi="Kiểm định biên mô mềm máng IVN",
-        checklist_vi=(
-            "Kiểm tra khoét giải phóng thắng môi và thắng má trên mô hình tại Bước 7.",
-            "Xác nhận bờ sau máng hàm trên không chồm quá đường rung.",
-        ),
-        reason_hints_vi={
-            "FRENUM_IMPINGEMENT_VIOLATION": "viền máng tì đè lên thắng môi hoặc thắng má",
-            "MENTAL_EMERGENCE_IMPINGEMENT_VIOLATION": "viền máng ép gần vùng thoát thần kinh cằm",
-            "POSTERIOR_VIBRATING_LINE_OVEREXTENSION": "máng phủ quá đường rung khẩu cái sau",
-            "FLANGE_EDGE_TOO_THIN": "bờ viền cánh máng quá mỏng dễ nứt khi phẫu thuật",
         },
     ),
     QcEngineGuide(
@@ -894,24 +817,6 @@ QC_ENGINE_CATALOG: Tuple[QcEngineGuide, ...] = (
         },
     ),
     QcEngineGuide(
-        engine_key="mucosa_guide_qc",
-        domain="surgical_guide",
-        target_step=7,
-        title_vi="Độ tựa máng niêm mạc toàn hàm",
-        summary_vi="Đánh giá mức nén mô mềm, khe hở giảm tải, diện tích chịu lực, độ trải nâng đỡ và vùng lẹm bờ viền của máng tựa niêm mạc hoặc xương.",
-        bsr_context_vi="BSR (CUndercutsRemovedModel) và IVN",
-        checklist_vi=(
-            "Kiểm tra độ ổn định lắc bập bênh và vùng lẹm trước khi chốt máng tại Bước 7.",
-            "Xác nhận khe hở giảm tải phù hợp với nền niêm mạc thực tế.",
-        ),
-        reason_hints_vi={
-            "MUCOSAL_COMPRESSION_EXCEEDED": "mức lấn ép mô mềm vượt ngưỡng cho phép",
-            "RELIEF_GAP_EXCESSIVE": "khoảng trống lòng máng quá rộng làm giảm độ định vị",
-            "BEARING_CONTACT_AREA_INSUFFICIENT": "diện tích bề mặt tựa nâng đỡ chưa đủ",
-            "FLANGE_UNDERCUT_EXCEEDED": "vùng lẹm bờ viền vượt mức cho phép lắp máng",
-        },
-    ),
-    QcEngineGuide(
         engine_key="sleeve_fit_qc",
         domain="surgical_guide",
         target_step=7,
@@ -930,26 +835,7 @@ QC_ENGINE_CATALOG: Tuple[QcEngineGuide, ...] = (
             "AXIS_TILT_EXCEEDED": "trục lỗ trên máng bị lệch góc so với trục kế hoạch",
         },
     ),
-    QcEngineGuide(
-        engine_key="stackable_guide_qc",
-        domain="surgical_guide",
-        target_step=7,
-        title_vi="Máng xếp chồng nhiều tầng",
-        summary_vi="Kiểm tra số lượng chốt định vị liên tầng, sai số khớp chốt, độ trải tam giác, khoảng hở hạ xương và tổng chiều cao chồng tầng.",
-        bsr_context_vi="Kiểm định máng xếp chồng IVN",
-        checklist_vi=(
-            "Kiểm tra từng tầng máng lắp khớp nhẹ và khóa cứng tại tối thiểu 3 chốt tại Bước 7.",
-            "Đo tổng chiều cao chồng tầng so với khả năng há miệng thực tế.",
-        ),
-        reason_hints_vi={
-            "INSUFFICIENT_INDEXING_ANCHORS": "chưa đủ chốt định vị giữa hai tầng máng",
-            "ANCHOR_MISMATCH_EXCEEDED": "sai lệch vị trí chốt ghép giữa các tầng vượt ngưỡng",
-            "ANCHOR_TRIPOD_SPAN_INSUFFICIENT": "chốt định vị nằm quá gần nhau, dễ xoay lệch",
-            "STACK_HEIGHT_EXCEEDED": "tổng chiều cao bộ máng chồng tầng quá lớn",
-            "INTER_TIER_SEATING_GAP_EXCEEDED": "khe hở giữa hai tầng máng vượt dung sai",
-        },
-    ),
-    # --- prosthetics (10) ---
+    # --- prosthetics (5) ---
     QcEngineGuide(
         engine_key="asc_emergence_qc",
         domain="prosthetics",
@@ -966,24 +852,6 @@ QC_ENGINE_CATALOG: Tuple[QcEngineGuide, ...] = (
             "FACIAL_ESTHETIC_EXIT_VIOLATION": "lỗ vít thoát ra mặt ngoài vùng thẩm mỹ",
             "RESTORATIVE_WALL_TOO_THIN": "thành vật liệu phục hình quanh lỗ vít quá mỏng",
             "CHANNEL_BLIND_OR_NO_EXIT": "kênh vít chưa thông suốt qua mặt phục hình",
-        },
-    ),
-    QcEngineGuide(
-        engine_key="bar_framework_qc",
-        domain="prosthetics",
-        target_step=6,
-        title_vi="Độ cứng khung thanh All-on-X",
-        summary_vi="Kiểm tra tiết diện thanh, mô-men chống uốn, khoảng cách giữa các trụ, chiều dài cánh vươn và khe khít thụ động Sheffield của khung kim loại.",
-        bsr_context_vi="Cơ học khung phục hình IVN",
-        checklist_vi=(
-            "Kiểm tra bề dày đứng và ngang của thanh tại vùng chịu lực chính ở Bước 6.",
-            "Yêu cầu kiểm thử thụ động thực tế trên mẫu in trước khi giao hoàn thiện.",
-        ),
-        reason_hints_vi={
-            "CROSS_SECTION_AREA_TOO_SMALL": "diện tích mặt cắt ngang thanh khung quá nhỏ",
-            "INTER_IMPLANT_SPAN_EXCEEDED": "nhịp nối giữa hai trụ vượt giới hạn uốn",
-            "BENDING_STRESS_SAFETY_VIOLATION": "ứng suất uốn vượt hệ số an toàn",
-            "SHEFFIELD_PASSIVE_GAP_EXCEEDED": "khe hở kiểm thử thụ động vượt dung sai",
         },
     ),
     QcEngineGuide(
@@ -1041,42 +909,6 @@ QC_ENGINE_CATALOG: Tuple[QcEngineGuide, ...] = (
         },
     ),
     QcEngineGuide(
-        engine_key="occlusal_plane_symmetry_qc",
-        domain="prosthetics",
-        target_step=6,
-        title_vi="Đối xứng và độ nghiêng mặt phẳng nhai",
-        summary_vi="Đo độ nghiêng ngang (cant), độ dốc trước–sau (pitch), lệch đường giữa hàm và độ bất đối xứng hai bên trên phục hình dự kiến.",
-        bsr_context_vi="Kiểm định thẩm mỹ khớp cắn IVN",
-        checklist_vi=(
-            "Đối chiếu đường giữa răng cửa và mặt phẳng nhai với mốc giải phẫu mặt tại Bước 6.",
-            "Xác minh đủ cặp mốc đối xứng trái–phải trước khi chốt thiết kế.",
-        ),
-        reason_hints_vi={
-            "OCCLUSAL_CANT_EXCEEDED": "mặt phẳng nhai bị nghiêng ngang quá giới hạn",
-            "OCCLUSAL_PITCH_EXCEEDED": "độ dốc trước–sau mặt phẳng nhai vượt ngưỡng",
-            "DENTAL_MIDLINE_SHIFT_EXCEEDED": "đường giữa răng lệch nhiều so với mốc đối chiếu",
-            "BILATERAL_ARCH_ASYMMETRY_EXCEEDED": "hai bên cung răng mất cân xứng đáng kể",
-        },
-    ),
-    QcEngineGuide(
-        engine_key="overdenture_locator_qc",
-        domain="prosthetics",
-        target_step=6,
-        title_vi="Phục hình phủ Locator",
-        summary_vi="Kiểm tra phân kỳ từng trụ và từng cặp trụ, khoảng cách liên trụ, độ cân xứng đường bản lề và chiều cao khoang chứa nắp kim loại.",
-        bsr_context_vi="Kiểm định hàm phủ trên implant IVN",
-        checklist_vi=(
-            "Giữ độ song song các trụ Locator tốt để tránh mòn chụp giữ sớm tại Bước 6.",
-            "Kiểm tra đủ không gian đứng cho cả nắp giữ và nền hàm nhựa.",
-        ),
-        reason_hints_vi={
-            "INDIVIDUAL_DIVERGENCE_EXCEEDED": "độ nghiêng một trụ vượt khả năng chụp giữ",
-            "PAIRWISE_DIVERGENCE_EXCEEDED": "góc phân kỳ giữa hai trụ vượt giới hạn",
-            "INSUFFICIENT_HOUSING_VERTICAL_SPACE": "không gian đứng không đủ chứa nắp chụp giữ",
-            "HINGE_LINE_ASYMMETRY_EXCEEDED": "đường bản lề hàm phủ bị lệch hai bên",
-        },
-    ),
-    QcEngineGuide(
         engine_key="papilla_platform_qc",
         domain="prosthetics",
         target_step=6,
@@ -1092,42 +924,6 @@ QC_ENGINE_CATALOG: Tuple[QcEngineGuide, ...] = (
             "IMPLANT_TO_TOOTH_SPACING_VIOLATION": "cổ trụ quá sát chân răng tự nhiên kề cận",
             "PLATFORM_SINK_TOO_SHALLOW": "bệ implant đặt quá nông trên mào xương",
             "PLATFORM_SINK_TOO_DEEP": "bệ implant đặt quá sâu dưới mào xương",
-        },
-    ),
-    QcEngineGuide(
-        engine_key="passive_fit_qc",
-        domain="prosthetics",
-        target_step=6,
-        title_vi="Độ khít thụ động đa trụ",
-        summary_vi="Kiểm tra khả năng tìm hướng rút thụ động, góc phân kỳ từng cặp trụ và khoảng cách tối thiểu giữa các bệ trong phục hình gắn nối cứng.",
-        bsr_context_vi="BSR (góc kiểm 15 độ) và rà soát thụ động IVN",
-        checklist_vi=(
-            "Xác nhận chế độ tối ưu góc MUA có thật sự cần thiết cho ca gần song song tại Bước 6.",
-            "Kiểm chứng thủ công chỉ số xoay lục giác nếu chọn trụ nghiêng.",
-        ),
-        reason_hints_vi={
-            "DRAW_PATH_DEVIATION_EXCEEDED": "góc lệch so với hướng rút chung vượt ngưỡng",
-            "PAIRWISE_DIVERGENCE_EXCEEDED": "góc phân kỳ giữa hai trụ vượt giới hạn",
-            "NO_VALID_MUA_CORRECTION": "không tìm được cấu hình góc MUA hợp lệ",
-            "PLATFORM_SPACING_BELOW_MIN": "khoảng cách giữa hai bệ trụ quá nhỏ",
-        },
-    ),
-    QcEngineGuide(
-        engine_key="provisional_pickup_qc",
-        domain="prosthetics",
-        target_step=6,
-        title_vi="Trụ chuyển đổi phục hình tạm All-on-X",
-        summary_vi="Kiểm tra chiều cao lưu giữ, rãnh bám nhựa, bề dày nhựa bao quanh, va chạm hàm đối diện và góc thoát mặt ngoài của trụ pick-up.",
-        bsr_context_vi="Rà soát phục hình tạm tức thì IVN",
-        checklist_vi=(
-            "Đảm bảo nhựa quanh trụ chuyển đổi đủ dày để tránh nứt khi gắn tạm tại Bước 6.",
-            "Kiểm tra các trụ không chạm nhau và không cản khớp cắn đối diện.",
-        ),
-        reason_hints_vi={
-            "CYLINDER_RETENTION_HEIGHT_TOO_SHORT": "chiều cao lưu giữ trụ chuyển đổi quá ngắn",
-            "PROVISIONAL_ACRYLIC_WALL_TOO_THIN": "bề dày nhựa bao quanh trụ quá mỏng",
-            "OPPOSING_OCCLUSAL_INTERFERENCE": "trụ chuyển đổi chạm sớm với hàm đối diện",
-            "INTER_CYLINDER_COLLISION_OR_CROWDING": "hai trụ chuyển đổi quá sát hoặc chạm nhau",
         },
     ),
     # --- export_governance (1) ---
@@ -1846,7 +1642,7 @@ def format_engine_checklist_text_vi(state: CopilotPresenterState) -> str:
         "",
         GOVERNANCE_STAMP_VI,
         (
-            f"Danh mục 37 engine QC (đang lọc: {len(state.filtered_engine_items)}/{state.engine_counts['total']} · "
+            f"Danh mục {state.engine_counts['total']} engine QC (đang lọc: {len(state.filtered_engine_items)}/{state.engine_counts['total']} · "
             f"BLOCKED={state.engine_counts['BLOCKED']}, FAIL={state.engine_counts['FAIL']}, "
             f"UNKNOWN={state.engine_counts['UNKNOWN']}, PASS={state.engine_counts['PASS']}):"
         ),
@@ -1934,7 +1730,7 @@ class StudioClinicalCopilotPanel:
         safe_ai_name = _scrub_display_text(getattr(brand, "ai_module", "AI"), max_len=48)
         if not safe_ai_name or safe_ai_name == REDACTED_TOKEN:
             safe_ai_name = "AI"
-        self.title_label = q.QLabel(f"{safe_ai_name} — Trợ lý bác sĩ giải thích 37 cảnh báo QC")
+        self.title_label = q.QLabel(f"{safe_ai_name} — Trợ lý bác sĩ giải thích {len(QC_ENGINE_CATALOG)} cảnh báo QC")
         self.title_label.setObjectName("dibixCopilotTitle")
         _safe_set_word_wrap(self.title_label, True)
         _safe_set_min_width(self.title_label, 0)
@@ -1959,16 +1755,16 @@ class StudioClinicalCopilotPanel:
 
         action_row_2 = q.QHBoxLayout()
         action_row_2.setSpacing(6)
-        self.copy_checklist_btn = q.QPushButton(escape_qt_mnemonic("Sao chép 37 mục QC"))
+        self.copy_checklist_btn = q.QPushButton(escape_qt_mnemonic(f"Sao chép {len(QC_ENGINE_CATALOG)} mục QC"))
         self.copy_checklist_btn.setObjectName("dibixCopilotCopyChecklistBtn")
         _safe_set_tooltip(self.copy_checklist_btn, "Sao chép checklist các engine QC đang hiển thị (không PHI/F06).")
         self.copy_checklist_btn.setStyleSheet(_SECONDARY_BTN_QSS)
         self._connect_signal(self.copy_checklist_btn.clicked, lambda _checked=False: self.copy_checklist_to_clipboard())
         action_row_2.addWidget(self.copy_checklist_btn)
 
-        self.toggle_catalog_btn = q.QPushButton(escape_qt_mnemonic("Ẩn 37 mục QC"))
+        self.toggle_catalog_btn = q.QPushButton(escape_qt_mnemonic(f"Ẩn {len(QC_ENGINE_CATALOG)} mục QC"))
         self.toggle_catalog_btn.setObjectName("dibixCopilotToggleCatalogBtn")
-        _safe_set_tooltip(self.toggle_catalog_btn, "Ẩn hoặc hiện danh sách giải thích chi tiết 37 engine QC.")
+        _safe_set_tooltip(self.toggle_catalog_btn, f"Ẩn hoặc hiện danh sách giải thích chi tiết {len(QC_ENGINE_CATALOG)} engine QC.")
         self.toggle_catalog_btn.setStyleSheet(_SECONDARY_BTN_QSS)
         self._connect_signal(self.toggle_catalog_btn.clicked, lambda _checked=False: self.toggle_engine_catalog())
         action_row_2.addWidget(self.toggle_catalog_btn)
@@ -2007,7 +1803,9 @@ class StudioClinicalCopilotPanel:
         _safe_set_min_width(self.meta_label, 0)
         summary_layout.addWidget(self.meta_label)
 
-        self.engine_counts_label = q.QLabel("37 engine QC: ĐANG KHÓA 0 · KHÔNG ĐẠT 0 · THIẾU 37 · ĐẠT NHÁP 0")
+        self.engine_counts_label = q.QLabel(
+            f"{len(QC_ENGINE_CATALOG)} engine QC: ĐANG KHÓA 0 · KHÔNG ĐẠT 0 · THIẾU {len(QC_ENGINE_CATALOG)} · ĐẠT NHÁP 0"
+        )
         self.engine_counts_label.setObjectName("dibixCopilotEngineCounts")
         _safe_set_word_wrap(self.engine_counts_label, True)
         _safe_set_min_width(self.engine_counts_label, 0)
@@ -2092,13 +1890,13 @@ class StudioClinicalCopilotPanel:
 
         self.reset_filter_btn = q.QPushButton(escape_qt_mnemonic("Đặt lại lọc"))
         self.reset_filter_btn.setObjectName("dibixCopilotResetFilterBtn")
-        _safe_set_tooltip(self.reset_filter_btn, "Hiển thị lại toàn bộ 37 engine QC.")
+        _safe_set_tooltip(self.reset_filter_btn, f"Hiển thị lại toàn bộ {len(QC_ENGINE_CATALOG)} engine QC.")
         self.reset_filter_btn.setStyleSheet(_SECONDARY_BTN_QSS)
         self._connect_signal(self.reset_filter_btn.clicked, lambda _checked=False: self.reset_filters())
         search_row.addWidget(self.reset_filter_btn)
         filter_layout.addLayout(search_row)
 
-        self.filter_status_label = q.QLabel("Hiển thị 37/37 engine QC · 7 phân hệ")
+        self.filter_status_label = q.QLabel(f"Hiển thị {len(QC_ENGINE_CATALOG)}/{len(QC_ENGINE_CATALOG)} engine QC · 7 phân hệ")
         self.filter_status_label.setObjectName("dibixCopilotFilterStatus")
         _safe_set_word_wrap(self.filter_status_label, True)
         _safe_set_min_width(self.filter_status_label, 0)
@@ -2237,7 +2035,7 @@ class StudioClinicalCopilotPanel:
         self._show_engine_catalog = (not self._show_engine_catalog) if visible is None else bool(visible)
         _safe_set_btn_text(
             self.toggle_catalog_btn,
-            "Ẩn 37 mục QC" if self._show_engine_catalog else "Hiện 37 mục QC",
+            f"Ẩn {len(QC_ENGINE_CATALOG)} mục QC" if self._show_engine_catalog else f"Hiện {len(QC_ENGINE_CATALOG)} mục QC",
         )
         if self._last_state is not None:
             self._render_cards(self._last_state)
@@ -2451,7 +2249,7 @@ class StudioClinicalCopilotPanel:
         if self._show_engine_catalog:
             ec = state.engine_counts
             sec_b = q.QLabel(
-                f"II. Giải thích chi tiết 37 engine QC ({len(state.filtered_engine_items)}/{ec['total']})"
+                f"II. Giải thích chi tiết {ec['total']} engine QC ({len(state.filtered_engine_items)}/{ec['total']})"
             )
             sec_b.setObjectName("dibixCopilotSection37Engines")
             _safe_set_word_wrap(sec_b, True)
@@ -2707,9 +2505,9 @@ class StudioClinicalCopilotPanel:
                 "Không thể xuất checklist do phát hiện nội dung cần ẩn (đã chặn an toàn)."
             )
         elif copied_ok:
-            self.copy_status_label.setText("Đã sao chép checklist 37 QC (không PHI).")
+            self.copy_status_label.setText(f"Đã sao chép checklist {len(QC_ENGINE_CATALOG)} QC (không PHI).")
         else:
-            self.copy_status_label.setText("Đã tạo checklist 37 QC (không PHI) sẵn sàng sử dụng.")
+            self.copy_status_label.setText(f"Đã tạo checklist {len(QC_ENGINE_CATALOG)} QC (không PHI) sẵn sàng sử dụng.")
         return text
 
     def dispose(self) -> None:

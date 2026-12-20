@@ -331,7 +331,7 @@ def test_lock1_panel_hooks_call_scroll_reveal_only_on_success(
 
     mp._allonx_submitted_gen = 2
     af_ok: Future = Future()
-    af_ok.set_result({"passive_fit": None})
+    af_ok.set_result({"mua_drawpath": None})
     mp._allonx_future = af_ok
     monkeypatch.setattr(mip, "_sanitize_allonx_diag", lambda _k, _v: None)
     mp._publish_allonx()
