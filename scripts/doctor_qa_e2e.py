@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import importlib
 import json
 import logging
 import math
@@ -89,6 +90,90 @@ _PROGRESS_HINTS: Tuple[str, ...] = (
 
 _TRACEBACK_MARKER = "Traceback (most recent call last):"
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+_CUSTOM_RIM_MIN_RADIUS_MM = 5.0
+_CUSTOM_RIM_MAX_RADIUS_MM = 8.0
+_CUSTOM_RIM_TARGET_RADIUS_MM = 6.5
+_CUSTOM_RIM_MIN_NORMAL_DOT = 0.5
+_CUSTOM_RIM_MIN_POINTS = 4
+_CUSTOM_RIM_SECTORS = 8
+
+
+def _select_custom_rim_centroids_lps(
+    vertices_lps: Any,
+    faces: Any,
+    pose: Any,
+    *,
+    min_radius_mm: float = _CUSTOM_RIM_MIN_RADIUS_MM,
+    max_radius_mm: float = _CUSTOM_RIM_MAX_RADIUS_MM,
+    min_normal_dot: float = _CUSTOM_RIM_MIN_NORMAL_DOT,
+    min_points: int = _CUSTOM_RIM_MIN_POINTS,
+) -> List[Tuple[float, float, float]]:
+    """Select >=4 CCW IOS triangle centroids in r=[5, 8] mm with |n . (-up_lps)| >= 0.5."""
+    import numpy as np
+
+    verts = np.asarray(vertices_lps, dtype=np.float64)
+    tris = np.asarray(faces, dtype=np.int64)
+    if verts.ndim != 2 or verts.shape[1] != 3 or tris.ndim != 2 or tris.shape[1] != 3 or len(tris) == 0:
+        raise AssertionError("custom_rim_e2e: invalid IOS mesh shape")
+    plat = np.asarray(getattr(pose, "platform_lps", None), dtype=np.float64).reshape(3)
+    axis = np.asarray(getattr(pose, "axis_lps", None), dtype=np.float64).reshape(3)
+    if not (np.all(np.isfinite(plat)) and np.all(np.isfinite(axis))):
+        raise AssertionError("custom_rim_e2e: non-finite implant pose")
+    axis_norm = float(np.linalg.norm(axis))
+    if axis_norm <= 1e-12:
+        raise AssertionError("custom_rim_e2e: degenerate implant axis")
+    # Implant axis points coronally->apically, so up_lps points occlusally.
+    axis_unit = axis / axis_norm
+    up_lps = -axis_unit
+    v0 = verts[tris[:, 0]]
+    v1 = verts[tris[:, 1]]
+    v2 = verts[tris[:, 2]]
+    raw_normals = np.cross(v1 - v0, v2 - v0)
+    n_norms = np.linalg.norm(raw_normals, axis=1)
+    valid = n_norms > 1e-12
+    if not np.any(valid):
+        raise AssertionError("custom_rim_e2e: degenerate IOS triangles")
+    normals = raw_normals[valid] / n_norms[valid, None]
+    centroids = (v0[valid] + v1[valid] + v2[valid]) / 3.0
+    align_ok = np.abs(normals @ (-up_lps)) >= float(min_normal_dot)
+    centroids = centroids[align_ok]
+    if len(centroids) == 0:
+        raise AssertionError("custom_rim_e2e: no occlusal IOS triangles passed normal filter")
+    ref = np.array([1.0, 0.0, 0.0], dtype=np.float64) if abs(float(up_lps[0])) < 0.9 else np.array([0.0, 1.0, 0.0], dtype=np.float64)
+    e1 = ref - float(np.dot(ref, up_lps)) * up_lps
+    e1 = e1 / float(np.linalg.norm(e1))
+    e2 = np.cross(up_lps, e1)
+    delta = centroids - plat
+    x_proj = delta @ e1
+    y_proj = delta @ e2
+    radii = np.hypot(x_proj, y_proj)
+    in_ring = (radii >= float(min_radius_mm)) & (radii <= float(max_radius_mm)) & np.all(np.isfinite(centroids), axis=1)
+    cand_pts = centroids[in_ring]
+    cand_r = radii[in_ring]
+    cand_ang = np.arctan2(y_proj[in_ring], x_proj[in_ring])
+    if len(cand_pts) < int(min_points):
+        raise AssertionError(
+            f"custom_rim_e2e: found only {len(cand_pts)} IOS centroids in [{min_radius_mm}, {max_radius_mm}] mm"
+        )
+    sector_best: Dict[int, Tuple[float, float, int]] = {}
+    sector_width = (2.0 * math.pi) / float(_CUSTOM_RIM_SECTORS)
+    for idx in range(len(cand_pts)):
+        ang = float(cand_ang[idx])
+        sec = int(((ang + math.pi) / sector_width)) % _CUSTOM_RIM_SECTORS
+        score = abs(float(cand_r[idx]) - _CUSTOM_RIM_TARGET_RADIUS_MM)
+        prev = sector_best.get(sec)
+        if prev is None or score < prev[0]:
+            sector_best[sec] = (score, ang, idx)
+    if len(sector_best) >= int(min_points):
+        chosen = sorted(((ang, idx) for _score, ang, idx in sector_best.values()), key=lambda item: item[0])
+        selected_indices = [idx for _ang, idx in chosen]
+    else:
+        ranked = sorted(range(len(cand_pts)), key=lambda i: (float(cand_ang[i]), abs(float(cand_r[i]) - _CUSTOM_RIM_TARGET_RADIUS_MM)))
+        selected_indices = ranked
+    return [
+        (float(cand_pts[i, 0]), float(cand_pts[i, 1]), float(cand_pts[i, 2]))
+        for i in selected_indices
+    ]
 
 
 def _ensure_repo_paths() -> None:
@@ -1315,6 +1400,7 @@ class _InSlicerDoctorQARunner:
             (getattr(shell, "sinus_panel", None), "_status"),
             (getattr(shell, "guide_export_panel", None), "status"),
             (getattr(shell, "guide_export_panel", None), "insertion_status"),
+            (getattr(shell, "guide_export_panel", None), "sleeve_check_status"),
             (getattr(shell, "prosthetic_panel", None), "print_label"),
             (getattr(shell, "prosthetic_panel", None), "status_label"),
             (getattr(shell, "prosthetic_panel", None), "custom_abutment_qc_label"),
@@ -1338,6 +1424,8 @@ class _InSlicerDoctorQARunner:
         wait_fn: Optional[Callable[[], None]] = None,
     ) -> Any:
         shell = getattr(getattr(self, "cw", None), "shell", None)
+        guide_panel = getattr(shell, "guide_export_panel", None) if shell is not None else None
+        epoch_before = int(getattr(guide_panel, "_sync_busy_indicator_epoch", 0) or 0) if guide_panel is not None else 0
         if shell is not None and hasattr(shell, "_last_max_main_thread_tick_ms"):
             shell._last_max_main_thread_tick_ms = 0.0
         t0 = time.perf_counter()
@@ -1347,6 +1435,8 @@ class _InSlicerDoctorQARunner:
         if wait_fn is not None:
             wait_fn()
             prog = prog or self._has_progress_indicator()
+        epoch_after = int(getattr(guide_panel, "_sync_busy_indicator_epoch", 0) or 0) if guide_panel is not None else 0
+        prog = prog or (epoch_after > epoch_before)
         max_tick_ms = float(getattr(shell, "_last_max_main_thread_tick_ms", 0.0) or 0.0) if shell is not None else 0.0
         wall_ms = (time.perf_counter() - t0) * 1000.0
         self.freeze.record(
@@ -1518,12 +1608,86 @@ class _InSlicerDoctorQARunner:
         self._run_timed(f"{self._active_persona}.{self._active_case}.confirm_l8_seed", rsp.button.click)
         _pump(self.slicer, cycles=2)
 
+    def _run_custom_rim_e2e(self, guide: Any, pose: Any, key: str) -> bool:
+        """Draw >=4 CCW custom-rim points on real_lower IOS, run insertion, and assert clear."""
+        from ivn.frames import lps_to_ras_points
+
+        verts_lps, faces = guide._registered_mesh()
+        selected_lps = _select_custom_rim_centroids_lps(verts_lps, faces, pose)
+        selected_ras = lps_to_ras_points(selected_lps)
+        draw_btn = guide.draw_rim_button
+        clear_btn = guide.clear_rim_button
+        draw_btn.click()
+        place = getattr(guide, "_place", None)
+        if place is not None and callable(getattr(place, "setPlaceModeEnabled", None)):
+            place.setPlaceModeEnabled(False)
+        rim_node = guide.rim.currentNode()
+        if rim_node is None:
+            raise AssertionError("custom_rim_e2e: draw_rim_button did not create a rim node")
+        primary_error: Optional[BaseException] = None
+        try:
+            try:
+                import vtk as _vtk  # type: ignore[import-not-found]
+
+                vec_cls = getattr(_vtk, "vtkVector3d", None)
+            except ImportError:
+                vec_cls = None
+            for pt_ras in selected_ras:
+                coord = (
+                    vec_cls(float(pt_ras[0]), float(pt_ras[1]), float(pt_ras[2]))
+                    if callable(vec_cls)
+                    else (float(pt_ras[0]), float(pt_ras[1]), float(pt_ras[2]))
+                )
+                added = rim_node.AddControlPointWorld(coord)
+                if added is not None and int(added) < 0:
+                    raise AssertionError("custom_rim_e2e: AddControlPointWorld rejected point")
+            self._run_timed(
+                f"persona_a.{key}.custom_rim_insertion",
+                guide.insertion_button.click,
+                wait_fn=lambda: _wait_until(
+                    self.slicer,
+                    lambda: getattr(guide, "_insertion_job", None) is None,
+                    f"{key}: wait custom rim insertion",
+                    timeout=self.args.step_timeout,
+                ),
+            )
+            _pump(self.slicer, cycles=2)
+            ins_txt = str(_qt_attr_value(getattr(guide, "insertion_status", None), "text", "") or "")
+            self._record_qc("custom_rim_e2e", key, ins_txt)
+            if "vượt ra ngoài vùng lưới IOS" in ins_txt:
+                raise AssertionError(f"custom_rim_e2e: rim rejected as out of IOS crop: {ins_txt[:180]}")
+            if "BLOCKED" in ins_txt:
+                if "Vùng lẹm cần block-out" not in ins_txt:
+                    raise AssertionError(f"custom_rim_e2e: unexpected BLOCKED insertion status: {ins_txt[:180]}")
+            elif "ESTIMATED" not in ins_txt:
+                raise AssertionError(f"custom_rim_e2e: unexpected insertion status: {ins_txt[:180]}")
+            return True
+        except BaseException as exc:
+            primary_error = exc
+            raise
+        finally:
+            try:
+                clear_btn.click()
+                _pump(self.slicer, cycles=1)
+                scene = self.slicer.mrmlScene
+                still_bound = guide.rim.currentNode() is not None
+                still_present = bool(scene.IsNodePresent(rim_node))
+                remaining_pts = int(rim_node.GetNumberOfControlPoints()) if still_present else 0
+                if still_bound or (still_present and remaining_pts != 0):
+                    raise AssertionError(
+                        "custom_rim_e2e: clear_rim_button left rim attached or populated "
+                        f"(bound={still_bound}, present={still_present}, pts={remaining_pts})"
+                    )
+            except BaseException:
+                if primary_error is None:
+                    raise
+
     def _run_persona_a_case(self, key: str, *, is_first: bool) -> Dict[str, bool]:
         from ImplantVNLib.ui.case_qc_dashboard import build_case_qc_dashboard_state
         from slicer_e2e_real_chain import _drag_pose
         from slicer_sinus_graft_check import _air_seeds, _mark
         from slicer_multi_implant_check import _inputs as multi_inputs
-        from ImplantVNLib.logic import sinus_step
+        sinus_step = importlib.import_module("ImplantVNLib.logic.sinus_step")
         from ImplantVNLib.logic.mrml_bridge import model_node_from_mesh_lps
         from slicer_l5_widgets_check import _add_points
 
@@ -1800,7 +1964,8 @@ class _InSlicerDoctorQARunner:
                 self._record_qc("print_readiness", key, print_txt)
             else:
                 self._record_qc("print_readiness", key, "SKIPPED_FAST")
-            self._scroll_widget_into_view(getattr(pro, "ci_ratio_label", None) or getattr(pro, "custom_abutment_qc_label", None))
+            _step6_lbl = (getattr(pro, "print_label", None) if not self.args.fast else None) or getattr(pro, "ci_ratio_label", None) or getattr(pro, "custom_abutment_qc_label", None)
+            self._scroll_widget_into_view(_step6_lbl)
             self._capture("06_persona_a_real_lower_step6_crown_ci_abutment_print_qc.png")
 
         # T4: Multi-Implant & Bridge (QCs #6 & #8) on real_lower only
@@ -1909,6 +2074,16 @@ class _InSlicerDoctorQARunner:
                 getattr(dp, "status", None) if dp is not None else getattr(guide, "drill_box", None)
             )
             self._capture("08_persona_a_real_lower_step7_drill_sequence_3d_collar.png")
+
+        # Step 7 Custom-Rim E2E (real_lower only, before automatic guide_insertion)
+        if key == "real_lower":
+            if self.args.fast:
+                self._record_qc("custom_rim_e2e", key, "SKIPPED_FAST")
+            elif (
+                getattr(guide, "draw_rim_button", None) is not None
+                and getattr(guide, "clear_rim_button", None) is not None
+            ):
+                checks["custom_rim_e2e_ok"] = self._run_custom_rim_e2e(guide, ie.editor.current_pose, key)
 
         # Step 7 Guide Insertion, Sleeve Check & Preview (QC #7 Guide Sleeve Fit)
         if guide.insertion_button.enabled:

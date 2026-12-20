@@ -8,6 +8,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import logging
+import math
+import sys
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 import weakref
 
@@ -36,6 +38,51 @@ def _sanitize_status(text: str) -> str:
     from .chairside_panel import _sanitize_ui_status_text
 
     return _sanitize_ui_status_text(text)
+
+
+_CONVENTIONAL_GUIDE_OCCUPANCY = 0.58
+_POSE_PAD_XY_MM = 16.0
+_POSE_PAD_Z_MM = 12.0
+
+
+def _is_node_visible_3d(node: Any) -> bool:
+    """Return True if *node* is explicitly visible in 3D."""
+    if node is None:
+        return False
+    get_vis = getattr(node, "GetDisplayVisibility", None)
+    if callable(get_vis):
+        return bool(get_vis())
+    get_disp = getattr(node, "GetDisplayNode", None)
+    disp = get_disp() if callable(get_disp) else None
+    disp_vis = getattr(disp, "GetVisibility", None)
+    return bool(disp_vis()) if callable(disp_vis) else False
+
+
+def _pose_ras_bounds(pose: Any) -> Optional[List[float]]:
+    """Build an expanded RAS bounding box around ``platform_lps`` and ``apex_lps``."""
+    if pose is None:
+        return None
+    plat = getattr(pose, "platform_lps", None)
+    apex = getattr(pose, "apex_lps", None)
+    if plat is None or apex is None:
+        return None
+    try:
+        from ivn.frames import FrameError, lps_to_ras_points
+
+        pts_ras = lps_to_ras_points([plat, apex])
+    except (FrameError, TypeError, ValueError):
+        return None
+    if pts_ras.shape != (2, 3):
+        return None
+    box = [
+        float(min(pts_ras[0, 0], pts_ras[1, 0])) - _POSE_PAD_XY_MM,
+        float(max(pts_ras[0, 0], pts_ras[1, 0])) + _POSE_PAD_XY_MM,
+        float(min(pts_ras[0, 1], pts_ras[1, 1])) - _POSE_PAD_XY_MM,
+        float(max(pts_ras[0, 1], pts_ras[1, 1])) + _POSE_PAD_XY_MM,
+        float(min(pts_ras[0, 2], pts_ras[1, 2])) - _POSE_PAD_Z_MM,
+        float(max(pts_ras[0, 2], pts_ras[1, 2])) + _POSE_PAD_Z_MM,
+    ]
+    return box if all(math.isfinite(val) for val in box) else None
 
 # Allowlisted demo/phantom case keys -> safe non-PHI display labels.
 # Note: ``real_lower`` / ``real_upper`` status strings remain pinned for legacy
@@ -2022,11 +2069,121 @@ class StudioChrome:
         if self._disposed:
             return False
         preset = resolve_layout_preset(preset_key)
+        prev_key = self.active_layout_key
         applied = apply_slicer_layout(self.layout_manager, preset.key, self.slicer)
         if applied:
             self.active_layout_key = preset.key
+            if preset.key == "Conventional" and preset.key != prev_key:
+                guide = getattr(self.shell, "guide_export_panel", None)
+                preview_node = getattr(guide, "preview_node", None) if guide is not None else None
+                if _is_node_visible_3d(preview_node):
+                    self._schedule_conventional_reframe()
         self.sync()
         return applied
+
+    def _schedule_conventional_reframe(self) -> None:
+        qt_mod = qt if qt is not None else sys.modules.get("qt")
+        single_shot = getattr(getattr(qt_mod, "QTimer", None), "singleShot", None)
+        if callable(single_shot):
+            def _reframe() -> None:
+                if self._disposed:
+                    return
+                self._reframe_3d_for_guide_preview()
+
+            single_shot(0, _reframe)
+        else:
+            self._reframe_3d_for_guide_preview()
+
+    def _reframe_3d_for_guide_preview(self) -> bool:
+        if self._disposed:
+            return False
+        guide = getattr(self.shell, "guide_export_panel", None)
+        preview_node = getattr(guide, "preview_node", None) if guide is not None else None
+        if not _is_node_visible_3d(preview_node):
+            return False
+        lm = self.layout_manager
+        w3_fn = getattr(lm, "threeDWidget", None) if lm is not None else None
+        if not callable(w3_fn):
+            return False
+        w3 = w3_fn(0)
+        if w3 is None:
+            return False
+        view_fn = getattr(w3, "threeDView", None)
+        view = view_fn() if callable(view_fn) else None
+        if view is None:
+            return False
+        rw_fn = getattr(view, "renderWindow", None)
+        rw = rw_fn() if callable(rw_fn) else None
+        rends_fn = getattr(rw, "GetRenderers", None) if rw is not None else None
+        rends = rends_fn() if callable(rends_fn) else None
+        first_fn = getattr(rends, "GetFirstRenderer", None) if rends is not None else None
+        ren = first_fn() if callable(first_fn) else None
+        cam_fn = getattr(ren, "GetActiveCamera", None) if ren is not None else None
+        cam = cam_fn() if callable(cam_fn) else None
+        if ren is None or cam is None:
+            return False
+        from ..logic import view_fit
+
+        boxes: List[Optional[Sequence[float]]] = [view_fit._node_bounds(preview_node)]
+        heatmap_node = getattr(guide, "undercut_heatmap_node", None)
+        if _is_node_visible_3d(heatmap_node):
+            boxes.append(view_fit._node_bounds(heatmap_node))
+        session = getattr(self.shell, "session", None)
+        pose_fn = getattr(session, "current_real_pose", None) if session is not None else None
+        pose = pose_fn() if callable(pose_fn) else None
+        pose_box = _pose_ras_bounds(pose)
+        if pose_box is not None:
+            boxes.append(pose_box)
+        bounds = view_fit.merge_bounds(boxes)
+        if bounds is None:
+            return False
+        xmin, xmax, ymin, ymax, zmin, zmax = bounds
+        cx = 0.5 * (xmin + xmax)
+        cy = 0.5 * (ymin + ymax)
+        cz = 0.5 * (zmin + zmax)
+        dx = max(xmax - xmin, 1.0)
+        dy = max(ymax - ymin, 1.0)
+        dz = max(zmax - zmin, 1.0)
+        side = 1.0 if cx >= 0.0 else -1.0
+        vx_raw, vy_raw, vz_raw = side * 0.35, 0.82, 0.45
+        v_norm = math.sqrt(vx_raw * vx_raw + vy_raw * vy_raw + vz_raw * vz_raw)
+        vx, vy, vz = vx_raw / v_norm, vy_raw / v_norm, vz_raw / v_norm
+        r_norm = math.hypot(-vy, vx)
+        rx, ry, rz = -vy / r_norm, vx / r_norm, 0.0
+        ux = vy * rz - vz * ry
+        uy = vz * rx - vx * rz
+        uz = vx * ry - vy * rx
+        w_proj = abs(rx) * dx + abs(ry) * dy + abs(rz) * dz
+        h_proj = abs(ux) * dx + abs(uy) * dy + abs(uz) * dz
+        d_proj = abs(vx) * dx + abs(vy) * dy + abs(vz) * dz
+        ren_w, ren_h = 1.0, 1.0
+        get_size = getattr(ren, "GetSize", None)
+        if callable(get_size):
+            sz = get_size()
+            if sz is not None and len(sz) >= 2 and float(sz[0]) > 0.0 and float(sz[1]) > 0.0:
+                ren_w, ren_h = float(sz[0]), float(sz[1])
+        aspect = max(ren_w / ren_h, 1e-3)
+        get_va = getattr(cam, "GetViewAngle", None)
+        raw_fov = float(get_va()) if callable(get_va) else 30.0
+        fov_deg = raw_fov if math.isfinite(raw_fov) and 5.0 <= raw_fov <= 120.0 else 30.0
+        tan_half_v = math.tan(math.radians(0.5 * fov_deg))
+        tan_half_h = tan_half_v * aspect
+        occ = _CONVENTIONAL_GUIDE_OCCUPANCY
+        dist = max(
+            (0.5 * h_proj) / (occ * tan_half_v),
+            (0.5 * w_proj) / (occ * tan_half_h),
+        ) + 0.5 * d_proj
+        get_par = getattr(cam, "GetParallelProjection", None)
+        if callable(get_par) and bool(get_par()):
+            set_ps = getattr(cam, "SetParallelScale", None)
+            if callable(set_ps):
+                set_ps(max(0.5 * h_proj, (0.5 * w_proj) / aspect) / occ)
+        cam.SetFocalPoint(cx, cy, cz)
+        cam.SetPosition(cx + dist * vx, cy + dist * vy, cz + dist * vz)
+        cam.SetViewUp(0.0, 0.0, 1.0)
+        ren.ResetCameraClippingRange()
+        view.forceRender()
+        return True
 
     def set_advanced_mode(self, enabled: bool) -> None:
         if self._disposed:

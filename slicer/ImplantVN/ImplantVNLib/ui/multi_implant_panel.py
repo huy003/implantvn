@@ -23,6 +23,7 @@ from ..logic.mrml_bridge import model_node_from_mesh_lps
 from ..logic.multi_implant_step import MAX_MULTI_SITES
 from ..logic.real_sample import is_real_key
 from .implant_edit import bundle_drafts_token, set_mpr_projection_visible, tune_mpr_interaction_ring
+from .scroll_reveal import reveal_widget_in_scroll
 
 _LOG = logging.getLogger(__name__)
 _PAPILLA_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="papilla-qc")
@@ -1961,6 +1962,10 @@ class MultiImplantPanel:
         self._stop_timer_if_idle()
         if hasattr(self, "editors") and hasattr(self, "add_button"):
             self._sync()
+        reveal_widget_in_scroll(
+            getattr(self, "allonx_label", None),
+            guard=lambda: (not self._disposed and bool(self.active())) if hasattr(self, "_disposed") else False,
+        )
 
     def _set_report_text(self, text: str) -> None:
         report = getattr(self, "report", None)
@@ -2192,6 +2197,11 @@ class MultiImplantPanel:
         self._stop_timer_if_idle()
         if hasattr(self, "editors") and hasattr(self, "add_button"):
             self._sync()
+        if self.papilla_qc_error is None:
+            reveal_widget_in_scroll(
+                getattr(self, "papilla_label", None),
+                guard=lambda: (not self._disposed and bool(self.active())) if hasattr(self, "_disposed") else False,
+            )
 
     def _publish(self):
         result = self.step.collect()
@@ -2267,6 +2277,10 @@ class MultiImplantPanel:
         if getattr(self, "_allonx_raw_bundles", None):
             self._apply_allonx_to_report()
         self._sync()
+        reveal_widget_in_scroll(
+            getattr(self, "status", None),
+            guard=lambda: (not self._disposed and bool(self.active())) if hasattr(self, "_disposed") else False,
+        )
 
     def _reset_result(self):
         self.timer.stop()

@@ -90,7 +90,8 @@ from ..logic.chairside_export import (
 )
 from ..logic.real_sample import REAL_DATA_KIND, is_real_key
 from ..logic.workflow_gate import WorkflowGateError
-from .drill_protocol_panel import DrillProtocolPanel
+from .drill_protocol_panel import DrillProtocolPanel, _find_drill_role_column, format_drill_role_vi
+from .scroll_reveal import reveal_widget_in_scroll
 
 EXPORT_BUTTON_TEXT = "Xuất máng (RESEARCH ONLY)"
 # Qt 5 clamps NaN and infinities to a spin box endpoint. Reserve both
@@ -418,6 +419,7 @@ class GuideExportPanel:
         self.last_insertion = None
         self.undercut_heatmap_node = None
         self.last_sleeve_check = None
+        self._sync_busy_indicator_epoch: int = 0
         self.last_sleeve_fit_qc = None
         self.last_sleeve_fit_diagnostics = None
         self.sleeve_fit_qc_error = None
@@ -842,10 +844,18 @@ class GuideExportPanel:
         data = build_drill_protocol_table(sequence)
         panel.table.setColumnCount(len(data["headers"]))
         panel.table.setHorizontalHeaderLabels(data["headers"])
+        role_col = _find_drill_role_column(data["headers"])
         panel.table.setRowCount(len(data["rows"]))
         for row_idx, values in enumerate(data["rows"]):
             for col_idx, value in enumerate(values):
-                panel.table.setItem(row_idx, col_idx, qt.QTableWidgetItem(str(value)))
+                cell_text = str(value)
+                tip_text: Optional[str] = None
+                if role_col is not None and col_idx == role_col:
+                    cell_text, tip_text = format_drill_role_vi(value)
+                item = qt.QTableWidgetItem(cell_text)
+                if tip_text is not None and hasattr(item, "setToolTip") and callable(item.setToolTip):
+                    item.setToolTip(tip_text)
+                panel.table.setItem(row_idx, col_idx, item)
         if hasattr(panel.table, "resizeColumnsToContents"):
             panel.table.resizeColumnsToContents()
         # Keep panel.sequence / panel._opening None so row clicks never trigger simulated 3D collar mesh.
@@ -1051,12 +1061,16 @@ class GuideExportPanel:
         busy_msg = "Đang kiểm tra sleeve offset & khe hở ống dẫn…"
         busy_cb = getattr(self, "on_busy_changed", None)
         busy_started = False
+        cursor_overridden = False
+        any_indicator = False
+        qt_mod_for_cursor = None
         if hasattr(self, "sleeve_check_status"):
             _set_guide_qc_label(self.sleeve_check_status, busy_msg, explicit_status="UNKNOWN")
             repaint_lbl = getattr(self.sleeve_check_status, "repaint", None)
             if callable(repaint_lbl):
                 try:
                     repaint_lbl()
+                    any_indicator = True
                 except (RuntimeError, TypeError, ValueError) as exc:
                     logging.getLogger(__name__).debug(
                         "GuideExportPanel._on_check_sleeve_offset: repaint skipped (%s)", type(exc).__name__
@@ -1065,6 +1079,7 @@ class GuideExportPanel:
             try:
                 busy_cb(True, busy_msg)
                 busy_started = True
+                any_indicator = True
             except Exception as exc:  # noqa: BLE001 - UI busy indicator must never break diagnostics
                 logging.getLogger(__name__).debug(
                     "GuideExportPanel._on_check_sleeve_offset: busy_cb(True) skipped (%s)", type(exc).__name__
@@ -1072,11 +1087,33 @@ class GuideExportPanel:
         else:
             import sys
 
-            qt_mod = sys.modules.get("qt")
-            app = getattr(qt_mod, "QApplication", None) if qt_mod is not None else None
+            qt_mod_for_cursor = sys.modules.get("qt")
+            app = getattr(qt_mod_for_cursor, "QApplication", None) if qt_mod_for_cursor is not None else None
+            set_cursor = getattr(app, "setOverrideCursor", None) if app is not None else None
+            wait_cursor = (
+                getattr(getattr(qt_mod_for_cursor, "Qt", None), "WaitCursor", None)
+                if qt_mod_for_cursor is not None
+                else None
+            )
+            if callable(set_cursor) and wait_cursor is not None:
+                cursor_arg = wait_cursor
+                qcursor_cls = getattr(qt_mod_for_cursor, "QCursor", None)
+                if callable(qcursor_cls):
+                    try:
+                        cursor_arg = qcursor_cls(wait_cursor)
+                    except (RuntimeError, TypeError, ValueError):
+                        cursor_arg = wait_cursor
+                try:
+                    set_cursor(cursor_arg)
+                    cursor_overridden = True
+                    any_indicator = True
+                except (RuntimeError, TypeError, ValueError, AttributeError) as exc:
+                    logging.getLogger(__name__).debug(
+                        "GuideExportPanel._on_check_sleeve_offset: setOverrideCursor skipped (%s)", type(exc).__name__
+                    )
             proc = getattr(app, "processEvents", None) if app is not None else None
             if callable(proc):
-                ev_loop = getattr(qt_mod, "QEventLoop", None)
+                ev_loop = getattr(qt_mod_for_cursor, "QEventLoop", None)
                 flags = getattr(ev_loop, "ExcludeUserInputEvents", None) if ev_loop is not None else None
                 try:
                     if flags is not None:
@@ -1087,6 +1124,8 @@ class GuideExportPanel:
                     logging.getLogger(__name__).debug(
                         "GuideExportPanel._on_check_sleeve_offset: processEvents skipped (%s)", type(exc).__name__
                     )
+        if any_indicator:
+            self._sync_busy_indicator_epoch = int(getattr(self, "_sync_busy_indicator_epoch", 0)) + 1
         try:
             mesh = self._registered_mesh()
             plan = self._implant_plan()
@@ -1119,6 +1158,17 @@ class GuideExportPanel:
                 _set_guide_qc_label(self.sleeve_check_status, _format_step7_blocked_status(exc), explicit_status="BLOCKED")
             return None
         finally:
+            if cursor_overridden and qt_mod_for_cursor is not None:
+                app = getattr(qt_mod_for_cursor, "QApplication", None)
+                restore_cursor = getattr(app, "restoreOverrideCursor", None) if app is not None else None
+                if callable(restore_cursor):
+                    try:
+                        restore_cursor()
+                    except (RuntimeError, TypeError, ValueError, AttributeError) as exc:
+                        logging.getLogger(__name__).debug(
+                            "GuideExportPanel._on_check_sleeve_offset: restoreOverrideCursor skipped (%s)",
+                            type(exc).__name__,
+                        )
             if busy_started and callable(busy_cb):
                 try:
                     busy_cb(False, None)
@@ -1126,6 +1176,10 @@ class GuideExportPanel:
                     logging.getLogger(__name__).debug(
                         "GuideExportPanel._on_check_sleeve_offset: busy_cb(False) skipped (%s)", type(exc).__name__
                     )
+            reveal_widget_in_scroll(
+                getattr(self, "sleeve_check_status", None),
+                guard=lambda: not getattr(self, "_disposed", False),
+            )
 
     def _clear_insertion_busy_status(self) -> None:
         status_lbl = getattr(self, "status", None)
@@ -1287,6 +1341,10 @@ class GuideExportPanel:
             else:
                 _set_guide_qc_label(self.insertion_status, message, explicit_status="PASS")
                 self._sync_undercut_heatmap()
+            reveal_widget_in_scroll(
+                getattr(self, "insertion_status", None),
+                guard=lambda: not getattr(self, "_disposed", False),
+            )
         except Exception as exc:
             if hasattr(self.insertion_status, "setToolTip") and callable(self.insertion_status.setToolTip):
                 self.insertion_status.setToolTip("")
@@ -3425,6 +3483,10 @@ class GuideExportPanel:
             else:
                 self._clear_print_support_qc(text=PRINT_SUPPORT_QC_SYNC_STATIC_NOTE)
             self._apply_extended_qc_outcomes(extra_qc, case_tag_prefix="guide_step7_preview")
+            reveal_widget_in_scroll(
+                getattr(self, "sleeve_fit_qc_status", None) or getattr(self, "status", None),
+                guard=lambda: not getattr(self, "_disposed", False),
+            )
         except Exception as exc:  # noqa: BLE001 - báo lỗi worker trên UI, không chuyển sang kết quả xuất
             from .chairside_panel import _sanitize_ui_status_text
 
