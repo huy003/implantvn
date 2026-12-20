@@ -59,6 +59,16 @@ def build_verified_drilling_sequence_for_session(
     against ``_verify_real_catalog_match`` fails. Never mutates ``ReviewGraph`` or falls
     back to simulated V2-03 kits.
     """
+    try:
+        from ..logic import real_plan as _rp
+    except ImportError:  # bridge: CAT-5 impl may be absent
+        _rp = None
+    impl = getattr(_rp, "build_verified_drilling_sequence_for_session_impl", None) if _rp is not None else None
+    if callable(impl):
+        try:
+            return impl(session, selected_kit_ref=selected_kit_ref)
+        except Exception:  # noqa: BLE001 - fail-closed, no legacy fallback
+            return None
     if session is None:
         return None
     is_real_fn = getattr(session, "is_real_case", None)
@@ -597,7 +607,7 @@ def _format_clinician_missing_note(step_idx: int, note: str) -> str:
 _AUDIT_STEP_SHORT_TITLES_VI: Dict[str, str] = {
     "Đo xương & Chất lượng xương định tính": "Đo & Chất lượng xương",
     "Thiết kế mão ảo & Khớp cắn tĩnh": "Mão ảo & Khớp cắn tĩnh",
-    "Ứng viên Implant, Thiếu xương & Mô phỏng ghép": "Đặt trụ & Máng phẫu thuật",
+    "Ứng viên Implant, Thiếu xương & Mô phỏng ghép": "Ứng viên trụ & Ghép xương",
     "So sánh phương án & Chốt kế hoạch": "So sánh & Chốt kế hoạch",
     "Tư vấn & Xuất báo cáo tiếng Việt": "Tư vấn & Xuất báo cáo",
 }
@@ -2506,8 +2516,8 @@ class ImplantVNShellView:
                     cur_txt = str(raw_cur() if callable(raw_cur) else raw_cur or "")
                     if cur_txt == active_msg:
                         status_lbl.setText(prev_status)
-                except (RuntimeError, TypeError, ValueError):
-                    pass
+                except (RuntimeError, TypeError, ValueError) as exc:
+                    _LOGGER.debug("ImplantVNShellView._end_sync_busy: restore status skipped (%s)", type(exc).__name__)
         app = getattr(qt, "QApplication", None) if qt is not None else None
         restore_cursor = getattr(app, "restoreOverrideCursor", None)
         if getattr(self, "_sync_busy_cursor_set", False) and callable(restore_cursor):

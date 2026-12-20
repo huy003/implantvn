@@ -950,12 +950,165 @@ class InsertionEstimate:
         return "ESTIMATED" if self.check.passed else "BLOCKED"
 
 
+def _valid_surface_model(model_node: Any) -> bool:
+    if model_node is None:
+        return False
+    get_pd = getattr(model_node, "GetPolyData", None)
+    pd = get_pd() if callable(get_pd) else None
+    if pd is None:
+        return False
+    get_npts = getattr(pd, "GetNumberOfPoints", None)
+    if not callable(get_npts):
+        return False
+    try:
+        return int(get_npts()) >= 3
+    except (TypeError, ValueError):
+        return False
+
+
+def bind_curve_surface_constraint(curve_node: Any, ios_model_node: Any) -> bool:
+    """Bind Slicer 5.x shortest-distance-on-surface constraint without reparenting the curve.
+
+    Returns True only when a valid surface model (>= 3 points) is attached to the curve.
+    When ``ios_model_node`` is missing or invalid, clears any constraint and falls back
+    to linear freehand mode (returning False).
+    """
+    if curve_node is None:
+        return False
+    observe_fn = getattr(curve_node, "SetAndObserveSurfaceConstraintNode", None)
+    linear_fn = getattr(curve_node, "SetCurveTypeToLinear", None)
+    if not _valid_surface_model(ios_model_node):
+        if callable(observe_fn):
+            observe_fn(None)
+        if callable(linear_fn):
+            linear_fn()
+        return False
+    shortest_fn = getattr(curve_node, "SetCurveTypeToShortestDistanceOnSurface", None)
+    bound = False
+    if callable(shortest_fn):
+        try:
+            shortest_fn(ios_model_node)
+            bound = True
+        except TypeError:
+            shortest_fn()
+            if callable(observe_fn):
+                observe_fn(ios_model_node)
+                bound = True
+    elif callable(observe_fn):
+        observe_fn(ios_model_node)
+        bound = True
+    if not bound:
+        if callable(observe_fn):
+            observe_fn(None)
+        if callable(linear_fn):
+            linear_fn()
+    return bound
+
+
+def assert_rim_within_cropped_mesh(
+    rim_lps: Any,
+    vertices_lps: Any,
+    faces: Any,
+    axis_lps: Any,
+) -> None:
+    """Fail closed if any custom rim point projects outside the cropped IOS triangles."""
+    eps = 1e-6
+    oob_msg = (
+        "Đường viền tự vẽ vượt ra ngoài vùng lưới IOS đã cắt quanh vị trí trụ — "
+        "không thể đo vùng lẹm chính xác (UNKNOWN)."
+    )
+    try:
+        rim = np.asarray(rim_lps, dtype=np.float64)
+        verts = np.asarray(vertices_lps, dtype=np.float64)
+        tris = np.asarray(faces, dtype=np.int64)
+        axis = np.asarray(axis_lps, dtype=np.float64).reshape(3)
+    except (TypeError, ValueError) as exc:
+        raise GuidePipelineError(oob_msg) from exc
+    if rim.ndim != 2 or rim.shape[1] != 3 or rim.shape[0] < 3 or not np.all(np.isfinite(rim)):
+        raise GuidePipelineError(
+            "Đường viền tự vẽ không hợp lệ — cần tối thiểu 3 điểm hữu hạn để đo vùng lẹm (UNKNOWN)."
+        )
+    if (
+        verts.ndim != 2
+        or verts.shape[1] != 3
+        or verts.shape[0] < 3
+        or not np.all(np.isfinite(verts))
+        or tris.ndim != 2
+        or tris.shape[1] != 3
+        or tris.shape[0] < 1
+        or int(tris.min()) < 0
+        or int(tris.max()) >= verts.shape[0]
+    ):
+        raise GuidePipelineError(
+            "Lưới IOS đã cắt không hợp lệ — không thể kiểm tra đường viền tự vẽ (UNKNOWN)."
+        )
+    axis_norm = float(np.linalg.norm(axis))
+    if not math.isfinite(axis_norm) or axis_norm <= 0.0:
+        raise GuidePipelineError(
+            "Trục hướng lắp không hợp lệ — không thể kiểm tra đường viền tự vẽ (UNKNOWN)."
+        )
+    w = axis / axis_norm
+    ref = (
+        np.array((1.0, 0.0, 0.0), dtype=np.float64)
+        if abs(w[0]) < 0.9
+        else np.array((0.0, 1.0, 0.0), dtype=np.float64)
+    )
+    u = np.cross(ref, w)
+    u /= float(np.linalg.norm(u))
+    v = np.cross(w, u)
+    v2 = np.column_stack((verts @ u, verts @ v))
+    p2 = np.column_stack((rim @ u, rim @ v))
+    a = v2[tris[:, 0]]
+    b = v2[tris[:, 1]]
+    c = v2[tris[:, 2]]
+    ab = b - a
+    bc = c - b
+    ca = a - c
+    area2 = ab[:, 0] * (c[:, 1] - a[:, 1]) - ab[:, 1] * (c[:, 0] - a[:, 0])
+    nondeg = np.abs(area2) > 1e-18
+    if not np.any(nondeg):
+        raise GuidePipelineError(oob_msg)
+    a = a[nondeg]
+    b = b[nondeg]
+    c = c[nondeg]
+    ab = ab[nondeg]
+    bc = bc[nondeg]
+    ca = ca[nondeg]
+    sign = np.where(area2[nondeg] >= 0.0, 1.0, -1.0)
+    lab = np.hypot(ab[:, 0], ab[:, 1])
+    lbc = np.hypot(bc[:, 0], bc[:, 1])
+    lca = np.hypot(ca[:, 0], ca[:, 1])
+    tmin_x = np.minimum(np.minimum(a[:, 0], b[:, 0]), c[:, 0]) - eps
+    tmax_x = np.maximum(np.maximum(a[:, 0], b[:, 0]), c[:, 0]) + eps
+    tmin_y = np.minimum(np.minimum(a[:, 1], b[:, 1]), c[:, 1]) - eps
+    tmax_y = np.maximum(np.maximum(a[:, 1], b[:, 1]), c[:, 1]) + eps
+    for px, py in p2:
+        cand = (tmin_x <= px) & (px <= tmax_x) & (tmin_y <= py) & (py <= tmax_y)
+        if not np.any(cand):
+            raise GuidePipelineError(oob_msg)
+        ca_pt = a[cand]
+        cb_pt = b[cand]
+        cc_pt = c[cand]
+        cab = ab[cand]
+        cbc = bc[cand]
+        cca = ca[cand]
+        csgn = sign[cand]
+        w0 = csgn * (cab[:, 0] * (py - ca_pt[:, 1]) - cab[:, 1] * (px - ca_pt[:, 0]))
+        w1 = csgn * (cbc[:, 0] * (py - cb_pt[:, 1]) - cbc[:, 1] * (px - cb_pt[:, 0]))
+        w2 = csgn * (cca[:, 0] * (py - cc_pt[:, 1]) - cca[:, 1] * (px - cc_pt[:, 0]))
+        inside = (w0 >= -eps * lab[cand]) & (w1 >= -eps * lbc[cand]) & (w2 >= -eps * lca[cand])
+        if not np.any(inside):
+            raise GuidePipelineError(oob_msg)
+
+
 def measure_pose_insertion(mesh, plan, teeth, jaw, options, max_fraction, eps, *, sleeve_offset_mm=None):
     """Measure only the registered draft footprint. CAD recomputes its own check."""
     preset = load_guide_preset()
     closed = prepare_pose(mesh, plan, teeth, jaw, preset, preview=True,
                           direction=options.insertion_direction)
     direction, rim = _pose_footprint(closed, options)
+    if options.edited_rim is not None:
+        assert_rim_within_cropped_mesh(options.edited_rim, closed.vertices, closed.faces, direction)
     if rim is None:
         rim, _ = suggest_guide_curve(options.gingival_curve, insertion_direction=direction)
     footprint = gp._footprint(gp._footprint_points(rim), direction, closed.extension_mm)
@@ -1136,7 +1289,7 @@ def build_irrigation_site_stackups(
         if kit is not None and steps:
             try:
                 bevel_cand = float(kit.drill_tip_length_mm)
-                tip_cand = float(steps[-1].tip_depth_mm)
+                tip_cand = max(float(s.tip_depth_mm) for s in steps)
                 if math.isfinite(bevel_cand) and bevel_cand >= 0.0:
                     seq_bevel = bevel_cand
                 if math.isfinite(tip_cand) and tip_cand > 0.0:
