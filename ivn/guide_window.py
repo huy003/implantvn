@@ -30,7 +30,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 
 from ivn.catalog import CatalogError
-from ivn.drill_protocol import DrillingSequence, _collar_frame, build_drill_stop_mesh
+from ivn.drill_protocol import DrillingSequence, _collar_frame, _require_c_stop, build_drill_stop_mesh
 from ivn.frames import FrameError, assert_rigid
 from ivn.guide import GuideError, check_catalog_guide, place_sleeve
 from ivn.guide_body import (GuideBodyError, GuideBodyResult, SleeveSeatSpec, WindowSpec, build_guide_body,
@@ -671,6 +671,7 @@ def drill_stop_pocket(request: WindowDrillStop, gap_mm: float, spacing_mm: float
         raise GuideWindowError("drill-stop cần kit, sleeve và trình tự khoan đã đối chiếu")
     seq = request.sequence
     try:
+        stop = _require_c_stop(seq)
         collar = build_drill_stop_mesh(seq, step_index=request.step_index,
                                        opening_direction_lps=request.opening_direction_lps)
         check_catalog_guide(seq.catalog_review, (seq.plan,), (seq.sleeve,), seq.kit)
@@ -678,7 +679,7 @@ def drill_stop_pocket(request: WindowDrillStop, gap_mm: float, spacing_mm: float
         raise GuideWindowError(f"drill-stop không hợp lệ: {exc}") from exc
     gap = _pos(gap_mm, "Khe đường kính cữ")
     step = seq.steps[request.step_index - 1]
-    stop, base = seq.kit.drill_stop, seq.sleeve
+    base = seq.sleeve
     if base.lip is not None:
         raise GuideWindowError("drill-stop cần ống liền không vành, không được xóa vành sleeve")
     if step.collar_height_mm < 2 * _pos(spacing_mm, "spacing_mm"):
@@ -713,6 +714,7 @@ def drill_stop_pocket(request: WindowDrillStop, gap_mm: float, spacing_mm: float
 
 def check_drill_stop(request, body, sleeves, vertices, faces):
     """Recheck the kit and the entire radial envelope on the preview or rounded STL."""
+    stop = _require_c_stop(getattr(request, "sequence", None))
     with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
         tube, seat, info = drill_stop_pocket(request, body.params["bore_gap_mm"], body.params["spacing_mm"])
         if tuple(sleeves) != (tube,) or body.params["seats"] != [asdict(seat)]:
@@ -734,7 +736,7 @@ def check_drill_stop(request, body, sleeves, vertices, faces):
         top = tube.sleeve.height_mm
         # Exact triangle minimum over the collar span, including the shoulder.
         rho = min_rho_clipped(v_arr, f_arr, origin, axis, shoulder, top)
-        gap = rho - request.sequence.kit.drill_stop.outer_diameter_mm / 2
+        gap = rho - stop.outer_diameter_mm / 2
         if not math.isfinite(gap) or gap <= 0 or rho > seat.seat_diameter_mm / 2 + body.checks["tolerance_mm"]:
             raise GuideWindowError(f"Cữ chạm thành hoặc không đo được hốc drill-stop (khe {gap:.6g} mm)")
         tolerance = body.checks["tolerance_mm"]
@@ -743,7 +745,6 @@ def check_drill_stop(request, body, sleeves, vertices, faces):
             raise GuideWindowError("Kênh drill-stop bị hẹp hoặc chạm mũi")
         # Finding #8: intersect shoulder triangles with the oriented SOLID C-shaped collar footprint
         # (explicitly excluding the angular opening sector |theta| < half_gap around local +X_collar).
-        stop = request.sequence.kit.drill_stop
         collar_pose = _collar_frame(request.sequence, request.opening_direction_lps)
         x_c = collar_pose[:3, 0]
         y_c = collar_pose[:3, 1]
@@ -976,6 +977,8 @@ def measure_window_stl(path: Path, body: GuideBodyResult, windows: Sequence[Wind
                        sleeves: Sequence[Any], *, minimum_clearance_mm: float, minimum_wall_mm: float,
                        drill_stop: Optional[WindowDrillStop] = None) -> dict:
     """Reopen the binary draft. Any missing evidence blocks publication."""
+    if drill_stop is not None:
+        stop = _require_c_stop(getattr(drill_stop, "sequence", None))
     try:
         v, f = load_mesh(path, strict=True)
     except MeshIOError as exc:
@@ -1003,7 +1006,7 @@ def measure_window_stl(path: Path, body: GuideBodyResult, windows: Sequence[Wind
     extra = {}
     if drill_stop is not None:
         extra["drill_stop"] = check_drill_stop(drill_stop, body, sleeves, v, f)
-        minimum = max(minimum, drill_stop.sequence.kit.drill_stop.min_wall_mm)
+        minimum = max(minimum, stop.min_wall_mm)
     stats = {}
     measured, _ = min_wall_thickness(v, f, cap_mm=thickness, spacing_mm=spacing, sample_spacing_mm=spacing,
                                      fail_below_mm=minimum, stats=stats, fail_fast=True)

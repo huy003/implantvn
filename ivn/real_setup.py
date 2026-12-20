@@ -27,6 +27,7 @@ from .catalog import (
     CatalogError,
     CatalogItem,
     HandpiecePreset,
+    _tip_error,
     _validate_commercial_dicts,
     generate_commercial_catalog_template,
     review_catalog,
@@ -320,6 +321,8 @@ _DRILL_KIT_SPEC_KEYS = (
     "handpiece",
 )
 _DRILL_KIT_EXTRA_ALLOWED_KEYS = frozenset({
+    "guidance_type", "key_od_mm", "key_id_mm", "key_height_mm", "stopper_diameter_mm",
+    "allow_two_step_protocol", "two_step_rationale",
     "drill_protocol",
     "drill_stop",
     "units",
@@ -341,8 +344,8 @@ def _check_kit(data: dict, refs: set) -> None:
     ]
     if unknown:
         raise SetupError("drill_kit chứa trường không được hỗ trợ")
-    if not _finite(kit.get("drill_tip_length_mm")) or kit["drill_tip_length_mm"] <= 0:
-        raise SetupError("drill_kit.drill_tip_length_mm phải hữu hạn và > 0")
+    if _tip_error(kit.get("drill_tip_length_mm")):
+        raise SetupError("INVALID_DRILL_TIP_LENGTH: drill_kit.drill_tip_length_mm phải trong [0.05, 10] mm")
     raw_kit_ref = kit.get("kit_ref")
     if isinstance(raw_kit_ref, str) and raw_kit_ref.strip().casefold() in _FORBIDDEN_T24_SENTINELS:
         raise SetupError("drill_kit.kit_ref không được dùng giá trị đại diện chung (per_catalog/all/*)")
@@ -358,7 +361,8 @@ def _check_kit(data: dict, refs: set) -> None:
     compatible = spec.compatible_implant_refs
     if set(compatible) != refs or len(kit["compatible_implant_refs"]) != len(compatible):
         raise SetupError("compatible_implant_refs phải khớp từng ref implant của kit, không trùng")
-    if "drill_protocol" in kit or "drill_stop" in kit:
+    if any(k in kit for k in ("drill_protocol", "drill_stop", "guidance_type", "allow_two_step_protocol",
+                              "two_step_rationale", "key_od_mm", "key_id_mm", "key_height_mm", "stopper_diameter_mm")):
         report = _validate_commercial_dicts(data, None, bundle_mode="combined", catalog_provided=True, kit_provided=False)
         if not report["valid"]:
             codes = ", ".join(report["summary"]["error_codes"])
@@ -1372,8 +1376,8 @@ def check_pair(catalog: dict, unlock: dict, *, registered_catalog_count: int | N
         raise SetupError("Thiếu drill_kit trong catalog khi đối chiếu T24")
     kit = catalog["drill_kit"]
     kit_tip = kit.get("drill_tip_length_mm")
-    if not _finite(kit_tip) or kit_tip <= 0:
-        raise SetupError("drill_kit.drill_tip_length_mm phải hữu hạn và > 0")
+    if _tip_error(kit_tip):
+        raise SetupError("INVALID_DRILL_TIP_LENGTH: drill_kit.drill_tip_length_mm phải trong [0.05, 10] mm")
     tip = resolve_t24_for_kit(
         unlock,
         kit.get("kit_ref"),

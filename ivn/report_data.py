@@ -471,6 +471,9 @@ def build_drill_protocol_table(sequence: DrillingSequence) -> Dict[str, Any]:
         "catalog_version": kit.catalog_version,
         "document_revision": kit.document_revision,
         "document_pdf_sha256": kit.document_pdf_sha256,
+        **({"guidance_type": kit.guidance_type} if kit.guidance_type != "c_stop" else {}),
+        **({"allow_two_step_protocol": True, "two_step_rationale": kit.two_step_rationale}
+           if kit.allow_two_step_protocol else {}),
         "drilling_sequence": [asdict(step) for step in sequence.steps],
         "headers": ["Bước", "Mã mũi", "Loại", "Ø (mm)", "Dài làm việc (mm)",
                     "Sâu danh định (mm)", "Sâu tới chóp mũi (mm)", "Cao cữ (mm)"],
@@ -572,6 +575,11 @@ def build_drill_protocol_section(
         kit = sequence.kit
         sleeve = sequence.sleeve
         first = sequence.steps[0]
+        tips = [s.tip_length_mm for s in sequence.steps]
+        tip_label = f"đầu mũi {min(tips):.2f} mm"
+        if min(tips) != max(tips):
+            tip_label = f"đầu mũi theo bước {min(tips):.2f}–{max(tips):.2f} mm"
+        deepest = max(s.tip_depth_mm for s in sequence.steps)
         simulated = is_simulated_kit(kit)
         code = "SIMULATED_KIT" if simulated else sequence.status
         sec_title = title or "Bảng trình tự mũi khoan phẫu thuật (ESTIMATED · RESEARCH ONLY)"
@@ -614,14 +622,19 @@ def build_drill_protocol_section(
                 "label": "Độ sâu danh định / tới chóp mũi",
                 "value": (
                     f"{_fmt_positive_mm(first.drill_stop_depth_mm, summary=True)} mm / "
-                    f"{_fmt_positive_mm(first.tip_depth_mm, summary=True)} mm "
-                    f"(đầu mũi {kit.drill_tip_length_mm:.2f} mm)"
+                    f"{_fmt_positive_mm(deepest, summary=True)} mm "
+                    f"({tip_label})"
                 ),
             },
             {"label": "Offset cữ khoan (chiều cao cữ)", "value": collar_summary},
             {"label": "Chiều dài mũi dài nhất trong bộ kit", "value": _plain(max(kit.available_drill_lengths_mm), "mm")},
             {"label": "Số bước mũi khoan", "value": f"{len(sequence.steps)} bước"},
         ]
+        if kit.guidance_type != "c_stop":
+            items.append({"label": "Kiểu dẫn hướng", "value": kit.guidance_type})
+        if kit.allow_two_step_protocol:
+            items.append({"label": "Cho phép hai bước (allow_two_step_protocol)", "value": "Có"})
+            items.append({"label": "Lý do (two_step_rationale)", "value": kit.two_step_rationale})
         if kit.document_revision is not None and kit.document_pdf_sha256 is not None:
             items.append({
                 "label": "Tài liệu hãng (phiên bản / SHA-256 PDF)",
@@ -692,7 +705,7 @@ def resolve_drill_protocol_section(
             not isinstance(kit, ProtocolKitSpec)
             or not getattr(kit, "drills", ())
             or getattr(kit, "available_drill_lengths_mm", None) is None
-            or getattr(kit, "drill_stop", None) is None
+            or (kit.guidance_type == "c_stop" and kit.drill_stop is None)
             or getattr(kit, "source", None) is None
         )
         code = DRILL_CODE_MISSING_KIT if missing_parts else DRILL_CODE_INVALID_KIT
@@ -1046,7 +1059,7 @@ def _site_protocol_table(sites: List[Dict[str, Any]], sequence: DrillingSequence
     for key in ("catalog_ref", "diameter_mm", "length_mm", "platform_lps", "axis_lps"):
         if plan.get(key) != expected[key]:
             raise GuideError(f"Trình tự khoan không khớp kế hoạch ({key})")
-    optional = dict(sleeve_ref=sequence.kit.sleeve_ref, drill_depth_mm=sequence.steps[0].tip_depth_mm,
+    optional = dict(sleeve_ref=sequence.kit.sleeve_ref, drill_depth_mm=max(s.tip_depth_mm for s in sequence.steps),
                     longest_drill_length_mm=max(sequence.kit.available_drill_lengths_mm))
     for key, value in optional.items():
         if plan.get(key) is not None and plan[key] != value:

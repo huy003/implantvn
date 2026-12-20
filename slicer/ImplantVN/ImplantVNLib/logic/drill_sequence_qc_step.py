@@ -1243,15 +1243,20 @@ def evaluate_drilling_sequence_with_preset(
         + _dec_frac(sequence.sleeve.height_mm)
         + _dec_frac(sequence.sleeve.lip_height_mm)
     )
-    target_f = _dec_frac(sequence.plan.length_mm) + _dec_frac(sequence.kit.drill_tip_length_mm)
-    if target_f <= 0:
-        raise DrillSequenceQCStepError("target_depth_mm: must be > 0")
-    target_depth_mm = _canon_float(target_f, "target_depth_mm")
-    sleeve_inner_f = _dec_frac(sequence.sleeve.inner_diameter_mm)
+    if sequence.kit.guidance_type == "sleeve_in_sleeve":
+        stack_f += _dec_frac(sequence.kit.key_height_mm)
+        sleeve_inner_f = _dec_frac(sequence.kit.key_id_mm)
+    else:
+        sleeve_inner_f = _dec_frac(sequence.sleeve.inner_diameter_mm)
     sleeve_inner_mm = _canon_float(sleeve_inner_f, "sleeve_inner_diameter_mm")
 
     qc_steps: List[OsteotomyDrillStep] = []
     for step in sequence.steps:
+        eff_tip_step = sequence.kit.drill_tip_length_mm if step.tip_length_mm is None else step.tip_length_mm
+        target_f = _dec_frac(sequence.plan.length_mm) + _dec_frac(eff_tip_step)
+        if target_f <= 0:
+            raise DrillSequenceQCStepError("target_depth_mm: must be > 0")
+        target_depth_mm = _canon_float(target_f, "target_depth_mm")
         if type(step.tip_depth_mm) not in (int, float) or not math.isfinite(float(step.tip_depth_mm)):
             raise DrillSequenceQCStepError("target_depth_mm: non-finite step tip_depth_mm")
         if _dec_frac(step.tip_depth_mm) - stack_f != target_f:

@@ -21,6 +21,9 @@ from ivn.catalog import (
     _DRILL_ROLE_STAGE,
     _PARTIAL_DEPTH_DRILL_ROLES,
     _SHA256_LOWER_RE,
+    _guidance_error,
+    _protocol_audit_error,
+    _tip_error,
 )
 from ivn.decision.model import ImplantPlan
 from ivn.guide import (
@@ -49,6 +52,7 @@ class DrillSpec:
     diameter_mm: float
     working_length_mm: float
     step_index: Optional[int] = None
+    tip_length_mm: Optional[float] = None
 
 
 @dataclass(frozen=True)
@@ -78,6 +82,13 @@ class ProtocolKitSpec(DrillKitSpec):
     enforce_declared_order: bool = False
     document_revision: Optional[str] = None
     document_pdf_sha256: Optional[str] = None
+    guidance_type: str = "c_stop"
+    key_od_mm: Optional[float] = None
+    key_id_mm: Optional[float] = None
+    key_height_mm: Optional[float] = None
+    stopper_diameter_mm: Optional[float] = None
+    allow_two_step_protocol: bool = False
+    two_step_rationale: Optional[str] = None
 
     def __post_init__(self) -> None:
         super().__post_init__()
@@ -97,6 +108,7 @@ class DrillingStep:
     collar_height_mm: float
     status: str = "ESTIMATED"
     requires_doctor_confirmation: bool = True
+    tip_length_mm: Optional[float] = None
 
 
 @dataclass(frozen=True)
@@ -119,7 +131,7 @@ class DrillingSequence:
             raise GuideError("Bảng khoan đã thay đổi hoặc thiếu yêu cầu bác sĩ xác nhận")
         for step in self.steps:
             for field in ("drill_diameter_mm", "working_length_mm", "drill_stop_depth_mm",
-                          "tip_depth_mm", "collar_height_mm"):
+                          "tip_depth_mm", "collar_height_mm", "tip_length_mm"):
                 _num(getattr(step, field), field)  # bool compares equal to 1.0 in Python
 
 
@@ -171,20 +183,36 @@ def build_drilling_sequence(plan: ImplantPlan, sleeve: SleeveSpec, kit: Protocol
             or sleeve_refs != {kit.sleeve_ref}):
         raise GuideError("Trình tự không khớp phiên bản, implant hoặc ống đã lưu")
     _num(implant.apex_diameter_mm, "apex_diameter_mm")
-    _check_stop(kit.drill_stop, sleeve)
+    error = (
+        _guidance_error(
+            kit.guidance_type, kit.drill_stop, sleeve.inner_diameter_mm, key_od_mm=kit.key_od_mm,
+            key_id_mm=kit.key_id_mm, key_height_mm=kit.key_height_mm,
+            stopper_diameter_mm=kit.stopper_diameter_mm,
+        )
+        or _protocol_audit_error(kit.allow_two_step_protocol, kit.two_step_rationale)
+        or _tip_error(kit.drill_tip_length_mm)
+    )
+    if error:
+        raise GuideError(error)
+    if kit.guidance_type == "c_stop":
+        _check_stop(kit.drill_stop, sleeve)
     depth = drill_depth_mm(plan, sleeve, kit)
-    if depth.status != "selected":
+    # The envelope may be longer than every actual step. Reach is checked
+    # exactly for each drill below, even when the generic selector has no fit.
+    if depth.status != "selected" and (
+        depth.status != "no_fit" or not isinstance(kit.drills, tuple)
+        or not all(isinstance(d, DrillSpec) and d.tip_length_mm is not None for d in kit.drills)
+    ):
         raise GuideError(depth.reason or "Thiếu chiều dài làm việc")
     exact_nominal = (
         _dec_frac(plan.length_mm)
         + _dec_frac(sleeve.offset_mm)
         + _dec_frac(sleeve.height_mm)
         + _dec_frac(sleeve.lip_height_mm)
+        + (_dec_frac(kit.key_height_mm) if kit.guidance_type == "sleeve_in_sleeve" else 0)
     )
-    exact_total = exact_nominal + _dec_frac(kit.drill_tip_length_mm)
     nominal = float(exact_nominal)
-    total = float(exact_total)
-    if not (math.isfinite(nominal) and math.isfinite(total)):
+    if not math.isfinite(nominal):
         raise GuideError("Độ sâu khoan không hữu hạn")
     if type(kit.enforce_declared_order) is not bool:
         raise GuideError("enforce_declared_order phải là bool")
@@ -195,9 +223,13 @@ def build_drilling_sequence(plan: ImplantPlan, sleeve: SleeveSpec, kit: Protocol
             or _SHA256_LOWER_RE.fullmatch(kit.document_pdf_sha256) is None
         ):
             raise GuideError("Thiếu hoặc sai document_revision / document_pdf_sha256 của tài liệu hãng")
-    if not isinstance(kit.drills, tuple) or len(kit.drills) < 3:
-        raise GuideError("Thiếu trình tự tối thiểu 3 bước (initial/lance/pilot, twist, shaping/tap/final)")
+    if not isinstance(kit.drills, tuple) or len(kit.drills) < 2:
+        raise GuideError("INVALID_DRILL_PROTOCOL: Thiếu trình tự tối thiểu 2 bước")
+    if len(kit.drills) == 2 and not kit.allow_two_step_protocol:
+        raise GuideError("SHORT_DRILL_PROTOCOL: Thiếu trình tự tối thiểu 3 bước (initial/lance/pilot, twist, shaping/tap/final)")
     refs = set()
+    tip_lengths = {}
+    tip_depths = {}
     has_step_indices = []
     for drill in kit.drills:
         if (not isinstance(drill, DrillSpec) or not _identifier(drill.ref)
@@ -216,13 +248,25 @@ def build_drilling_sequence(plan: ImplantPlan, sleeve: SleeveSpec, kit: Protocol
         refs.add(drill.ref)
         diameter = _num(drill.diameter_mm, "drill.diameter_mm")
         length = _num(drill.working_length_mm, "drill.working_length_mm")
-        if diameter > plan.diameter_mm or diameter >= min(sleeve.inner_diameter_mm, kit.drill_stop.inner_diameter_mm):
+        if kit.guidance_type == "sleeve_in_sleeve" and _dec_frac(diameter) >= _dec_frac(kit.key_id_mm):
+            raise GuideError("DRILL_EXCEEDS_KEY_ID")
+        if kit.guidance_type == "integrated_collar" and _dec_frac(diameter) >= _dec_frac(sleeve.inner_diameter_mm):
+            raise GuideError("DRILL_EXCEEDS_SLEEVE_BORE")
+        if (diameter > plan.diameter_mm or diameter >= sleeve.inner_diameter_mm
+                or (kit.guidance_type == "c_stop" and diameter >= kit.drill_stop.inner_diameter_mm)):
             raise GuideError("Mũi quá cỡ implant hoặc chạm thành ống/cữ")
+        eff_tip = kit.drill_tip_length_mm if drill.tip_length_mm is None else drill.tip_length_mm
+        tip_error = _tip_error(eff_tip, kit.drill_tip_length_mm)
+        if tip_error:
+            raise GuideError(tip_error)
+        exact_total = exact_nominal + _dec_frac(eff_tip)
         # No tolerance on reach. A flush shoulder leaves no space for a collar.
         # Compare in exact decimal rationals to eliminate spurious ~1e-15 mm collars
         # from IEEE 754 round-down on exact flush shoulders.
         if length not in kit.available_drill_lengths_mm or _dec_frac(length) <= exact_total:
             raise GuideError("Chiều dài mũi ngoài kit hoặc không đủ cho chóp và cữ")
+        tip_lengths[drill.ref] = float(eff_tip)
+        tip_depths[drill.ref] = exact_total
 
     any_step_index = any(has_step_indices)
     if any_step_index:
@@ -230,13 +274,15 @@ def build_drilling_sequence(plan: ImplantPlan, sleeve: SleeveSpec, kit: Protocol
             raise GuideError("step_index phải được khai báo đầy đủ cho mọi mũi khoan")
         if [d.step_index for d in kit.drills] != list(range(1, len(kit.drills) + 1)):
             raise GuideError("step_index phải là dãy số nguyên liên tiếp 1..N theo đúng thứ tự khai báo")
-    if kit.enforce_declared_order or any_step_index:
+    if kit.enforce_declared_order or any_step_index or len(kit.drills) == 2:
         if any(_dec_frac(a.diameter_mm) >= _dec_frac(b.diameter_mm) for a, b in zip(kit.drills, kit.drills[1:])):
             raise GuideError("Thứ tự mũi khoan khai báo không trùng thứ tự đường kính tăng nghiêm ngặt")
         ordered = kit.drills
     else:
         ordered = tuple(sorted(kit.drills, key=lambda d: _dec_frac(d.diameter_mm)))
     roles = [d.role for d in ordered]
+    if len(roles) == 2 and (roles[0] not in ("initial", "pilot") or roles[1] != "final"):
+        raise GuideError("DRILL_PROTOCOL_BAD_ROLE_ORDER")
     stages = [_DRILL_ROLE_STAGE[role] for role in roles]
     if (
         stages[0] > 1
@@ -254,8 +300,9 @@ def build_drilling_sequence(plan: ImplantPlan, sleeve: SleeveSpec, kit: Protocol
             float(drill.diameter_mm),
             float(drill.working_length_mm),
             nominal,
-            total,
-            float(_dec_frac(drill.working_length_mm) - exact_total),
+            float(tip_depths[drill.ref]),
+            float(_dec_frac(drill.working_length_mm) - tip_depths[drill.ref]),
+            tip_length_mm=tip_lengths[drill.ref],
         )
         for index, drill in enumerate(ordered, start=1)
     )
@@ -292,6 +339,13 @@ def _collar_frame(sequence: DrillingSequence, opening_direction_lps) -> np.ndarr
     return pose
 
 
+def _require_c_stop(sequence: DrillingSequence) -> DrillStopSpec:
+    if (not isinstance(sequence, DrillingSequence) or not isinstance(sequence.kit, ProtocolKitSpec)
+            or sequence.kit.guidance_type != "c_stop" or not isinstance(sequence.kit.drill_stop, DrillStopSpec)):
+        raise GuideError("Hốc cữ khoan yêu cầu c_stop và thông số drill_stop")
+    return sequence.kit.drill_stop
+
+
 def build_drill_stop_mesh(sequence: DrillingSequence, *, step_index: int,
                           opening_direction_lps, segments: int = 64) -> DrillStopMesh:
     """Closed C-shaped collar between the sleeve/lip and the drill shoulder.
@@ -299,15 +353,13 @@ def build_drill_stop_mesh(sequence: DrillingSequence, *, step_index: int,
     Closing both radial cuts gives Euler 2. A complete annulus would have
     Euler 0. The explicit opening direction fixes roll under a change of pose.
     """
-    if not isinstance(sequence, DrillingSequence):
-        raise GuideError("Thiếu bảng khoan")
+    stop = _require_c_stop(sequence)
     sequence.validate()
     if type(step_index) is not int or not 1 <= step_index <= len(sequence.steps):
         raise GuideError("Sai bước khoan")
     if type(segments) is not int or segments < 3:
         raise GuideError("segments phải là số nguyên >= 3")
     step = sequence.steps[step_index - 1]
-    stop = sequence.kit.drill_stop
     half_gap = math.radians(stop.opening_angle_deg) / 2
     angles = np.linspace(half_gap, math.tau - half_gap, segments + 1)
     dtheta = float(np.max(np.diff(angles)))
