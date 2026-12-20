@@ -1553,6 +1553,8 @@ def test_r4_p2_2_direction_vector_hidden_in_auto_and_stability_align_top() -> No
     )
     panel.step = NS(reset=lambda: None, last_result=None)
     panel.ios_provider = None
+    panel.ios = NS(currentNode=lambda: None)
+    panel.implant_axis = NS(currentNode=lambda: None)
     panel._implant_plan = lambda: None
     panel.direction = _FakeWidget()
     panel.insertion_box = _FakeWidget()

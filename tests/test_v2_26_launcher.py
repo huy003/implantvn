@@ -205,7 +205,8 @@ def test_smoke_checks_selected_case_and_closes_scene(requested, loaded):
     events = []
     session = SimpleNamespace(workflow_mode="demo", demo_bundle=None, demo_scene=None)
 
-    def open_case(key):
+    def open_case(key, *, async_load=None):
+        assert async_load is False  # The smoke check inspects the scene immediately.
         events.append(key)
         session.demo_bundle = SimpleNamespace(case_key=loaded)
         session.demo_scene = SimpleNamespace(mesh_nodes=[1], volume_node=SimpleNamespace(GetImageData=lambda: 1))
