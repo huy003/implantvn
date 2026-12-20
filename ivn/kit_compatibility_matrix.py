@@ -57,6 +57,7 @@ import unicodedata
 from .catalog import (
     ALLOWED_GUIDANCE_TYPES,
     REQUIRED_UNIT,
+    VENDOR_STOP_TYPES,
     _PLACEHOLDER_TOKENS,
     _protocol_audit_error,
     scan_catalog_f06,
@@ -373,6 +374,7 @@ class _ParsedKit:
     final_drill_diameter_mm: Optional[Fraction]
     extra_roles: Tuple[str, ...]
     guidance_type: str
+    nominal_only: bool
     key_height_mm: Optional[Fraction]
     stopper_diameter_mm: Optional[Fraction]
 
@@ -1319,6 +1321,7 @@ def _parse_kit(
         final_drill_diameter_mm=final_drill_diam,
         extra_roles=tuple(extra_roles),
         guidance_type=mode,
+        nominal_only=nominal_only,
         key_height_mm=_optional_dimension(kit_obj, "key_height_mm"),
         stopper_diameter_mm=_optional_dimension(kit_obj, "stopper_diameter_mm"),
     )
@@ -1555,15 +1558,15 @@ def _evaluate_combo(
 
     matched_drill_len: Optional[Fraction] = None
     stop_collar_h: Optional[Fraction] = None
+    vendor_stop = kit.guidance_type in VENDOR_STOP_TYPES
     if not kit.available_drill_lengths_mm:
         add_reason("MISSING_DRILL_LENGTHS")
     else:
-        # Preserve nominal-only matrix matching. A fully specified protocol
-        # cannot use a flush collar even if another listed length is adequate.
-        nominal_only = kit.guidance_type == "c_stop" and (
+        # Legacy geometry summaries have no mode or step working length.
+        nominal_only = kit.nominal_only and (
             matched_proto is None or all(s.working_length_mm is None for s in matched_proto.steps))
         long_enough = [dl for dl in kit.available_drill_lengths_mm if dl > required_reach_with_tip
-                       or (nominal_only and dl == required_reach_with_tip)]
+                       or ((vendor_stop or nominal_only) and dl == required_reach_with_tip)]
         if not long_enough:
             add_reason("DRILL_LENGTH_INSUFFICIENT")
         else:
@@ -1586,7 +1589,7 @@ def _evaluate_combo(
                     max_step_working_len = step.working_length_mm
                 if avail_set and step.working_length_mm not in avail_set:
                     add_reason("DRILL_LENGTH_OUT_OF_STOP_TOLERANCE")
-                if step.working_length_mm <= step_reach:
+                if step.working_length_mm < step_reach or (step.working_length_mm == step_reach and not vendor_stop):
                     add_reason("DRILL_LENGTH_INSUFFICIENT")
                 elif step.working_length_mm > upper_bound:
                     add_reason("DRILL_LENGTH_OUT_OF_STOP_TOLERANCE")

@@ -17,6 +17,7 @@ from ivn import frames
 from ivn.catalog import (
     CatalogError,
     CatalogReview,
+    VENDOR_STOP_TYPES,
     _ALLOWED_DRILL_ROLES,
     _DRILL_ROLE_STAGE,
     _PARTIAL_DEPTH_DRILL_ROLES,
@@ -129,10 +130,13 @@ class DrillingSequence:
                        for s in self.steps)
                 or self != build_drilling_sequence(self.plan, self.sleeve, self.kit, self.catalog_review)):
             raise GuideError("Bảng khoan đã thay đổi hoặc thiếu yêu cầu bác sĩ xác nhận")
+        # Rebuilding above already checks W - R exactly for each drill. Only
+        # a flush vendor stop can produce a zero collar. Reject bool even then.
         for step in self.steps:
             for field in ("drill_diameter_mm", "working_length_mm", "drill_stop_depth_mm",
-                          "tip_depth_mm", "collar_height_mm", "tip_length_mm"):
+                          "tip_depth_mm", "tip_length_mm"):
                 _num(getattr(step, field), field)  # bool compares equal to 1.0 in Python
+            _num(step.collar_height_mm, "collar_height_mm", positive=self.kit.guidance_type not in VENDOR_STOP_TYPES)
 
 
 _CHORD_WALL_REL_TOL = 0.005
@@ -266,7 +270,7 @@ def build_drilling_sequence(plan: ImplantPlan, sleeve: SleeveSpec, kit: Protocol
         # Compare in exact decimal rationals to eliminate spurious ~1e-15 mm collars
         # from IEEE 754 round-down on exact flush shoulders.
         length_frac = _dec_frac(length)
-        too_short = (length_frac < exact_total if kit.guidance_type in ("integrated_collar", "sleeve_in_sleeve")
+        too_short = (length_frac < exact_total if kit.guidance_type in VENDOR_STOP_TYPES
                      else length_frac <= exact_total)
         if length not in kit.available_drill_lengths_mm or too_short:
             raise GuideError("Chiều dài mũi ngoài kit hoặc không đủ cho chóp và cữ")

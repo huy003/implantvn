@@ -45,7 +45,8 @@ from .phi_f06_guard import (
 )
 
 REQUIRED_UNIT = "mm"
-ALLOWED_GUIDANCE_TYPES = ("c_stop", "sleeve_in_sleeve", "integrated_collar")
+VENDOR_STOP_TYPES = ("sleeve_in_sleeve", "integrated_collar")
+ALLOWED_GUIDANCE_TYPES = ("c_stop", *VENDOR_STOP_TYPES)
 REQUIRED_ITEM_FIELDS: tuple[str, ...] = (
     "manufacturer",
     "model",
@@ -1898,18 +1899,22 @@ def generate_commercial_catalog_template(
         "_FIELD_GUIDE": {
             "kit_ref": "Unique identifier of the guided surgical kit.",
             "compatible_implant_refs": "Exact list of implant refs from catalog.items (no duplicates).",
-            "drill_tip_length_mm": "Apical conical tip beyond nominal stop depth (> 0 mm, <= 10.0 mm).",
+            "drill_tip_length_mm": "Kit tip envelope (0.05 to 10 mm), at least as long as every step tip.",
             "available_drill_lengths_mm": "Unique working lengths (> 0 mm) provided in this surgical kit.",
             "handpiece": "kit_ref must match kit.kit_ref; 0 < short_mm < long_mm.",
             "drill_stop": "outer_diameter_mm - inner_diameter_mm >= 2 * min_wall_mm; 0 < opening_angle_deg < 360.",
             "drill_protocol": (
-                "Per-(implant_ref, sleeve_ref) ordered sequence (>= 3 steps, initial/lance/pilot -> twist -> "
-                "shaping/tap/final; partial-depth crestal drill roles are disallowed) with strictly increasing "
-                "diameter_mm <= implant.diameter_mm, diameter_mm < sleeve.inner_diameter_mm, "
-                "working_length_mm in available_drill_lengths_mm and strictly > "
-                "implant.length_mm + sleeve.offset_mm + sleeve.height_mm + lip_height_mm + drill_tip_length_mm "
-                "(printed-collar mode c_stop: flush shoulder is rejected; integrated_collar / sleeve_in_sleeve "
-                "vendor mechanical stops: working_length_mm == reach is valid and collar_height_mm must be absent or 0)."
+                "Per implant_ref and sleeve_ref, use >= 3 steps from initial/lance/pilot through "
+                "shaping/tap/final in stage order. The partial-depth crestal drill roles are disallowed. Two steps "
+                "(initial or pilot followed by final) require allow_two_step_protocol=true and "
+                "two_step_rationale. Increase diameter_mm strictly, up to implant.diameter_mm and "
+                "below sleeve.inner_diameter_mm and the applicable key or stop bore. "
+                "For each step, reach = implant.length_mm + sleeve.offset_mm + sleeve.height_mm + "
+                "lip_height_mm + key_height_mm (sleeve_in_sleeve only, otherwise 0) + "
+                "step.tip_length_mm (defaults to drill_tip_length_mm). Choose working_length_mm "
+                "from available_drill_lengths_mm. For c_stop, working_length_mm must be strictly > reach. "
+                "Only integrated_collar and sleeve_in_sleeve also allow working_length_mm == reach "
+                "with collar_height_mm absent or 0."
             ),
         },
         "template_status": COMMERCIAL_TEMPLATE_PLACEHOLDER_LABEL,
@@ -3733,7 +3738,7 @@ def _validate_commercial_dicts(
                                 "Drill working_length_mm is shorter than implant + sleeve + lip + drill_tip depth.",
                             )
                         elif wl_frac == total_reach:
-                            if mode == "c_stop":
+                            if mode not in VENDOR_STOP_TYPES:
                                 add_err(
                                     "DRILL_FLUSH_SHOULDER_NO_COLLAR",
                                     "bundle",
