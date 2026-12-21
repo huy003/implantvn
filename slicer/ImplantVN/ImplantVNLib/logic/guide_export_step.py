@@ -33,7 +33,8 @@ from ivn.guide import (
 from ivn.guide_body import DecimateSpec, WindowSpec
 from ivn.guide_hug import Hugger, bsr_observed_hug_params
 from ivn.guide_pipeline import GuidePipelineError, GuidePipelineResult, run_guide_pipeline
-from ivn.guide_window import GingivalCurve, check_window_clearance, load_guide_preset, suggest_guide_curve
+from ivn.guide_window import (GingivalCurve, check_window_clearance, insert_point_on_subdivided_curve,
+                              load_guide_preset, suggest_guide_curve, try_close_open_curve)
 from ivn.mesh_offset import unsigned_distance_to_mesh, validate_closed_mesh
 from ivn.mesh_qc import MeshError
 
@@ -55,6 +56,8 @@ class GuideOptions:
     gingival_curve: Optional[GingivalCurve] = None
     edited_rim: Optional[np.ndarray] = None
     insertion_direction: Optional[tuple[float, float, float]] = None
+
+    gingiva_amount_mm: float = 0.0
 
     @property
     def active(self) -> bool:
@@ -2540,6 +2543,72 @@ def points_from_markups_node(node: Any, *, minimum: int = 3) -> np.ndarray:
     if len(points) < minimum:
         raise GuidePipelineError(f"Cần ít nhất {minimum} điểm markups đã đặt")
     return frames.ras_to_lps_points(points)
+
+
+def guide_rim_from_markups_node(node: Any) -> np.ndarray:
+    """Read a fully placed closed rim for existing backend polygon validation."""
+    if node is not None and callable(getattr(node, "GetCurveClosed", None)) and node.GetCurveClosed() is False:
+        raise GuidePipelineError("Khép đường viền máng trước khi dựng.")
+    points = points_from_markups_node(node)
+    if len(points) != node.GetNumberOfControlPoints():
+        raise GuidePipelineError("Đường viền máng có điểm chưa đặt.")
+    return points
+
+
+def closed_rim_after_drag(node: Any, before_lps: np.ndarray) -> Optional[np.ndarray]:
+    """Return closure geometry after a drag moved exactly one endpoint."""
+    if node.GetCurveClosed():
+        return None
+    points = points_from_markups_node(node)
+    if points.shape != before_lps.shape or len(points) != node.GetNumberOfControlPoints():
+        return None
+    moved = np.flatnonzero(np.any(points != before_lps, axis=1))
+    if len(moved) == 1:
+        rim, closed = try_close_open_curve(points, int(moved[0]))
+        if closed:
+            return rim
+    return None
+
+
+def insert_rim_control_point(node: Any, position_lps: np.ndarray) -> bool:
+    """Insert onto the displayed MRML path (surface paths have nonuniform samples)."""
+    controls = points_from_markups_node(node, minimum=2)
+    if len(controls) != node.GetNumberOfControlPoints():
+        return False
+    samples = node.GetCurvePointsWorld()
+    if samples is None or not samples.GetNumberOfPoints():
+        return False
+    from vtkmodules.util.numpy_support import vtk_to_numpy
+
+    hit = insert_point_on_subdivided_curve(
+        controls, position_lps, closed=bool(node.GetCurveClosed()),
+        sampled_points=frames.ras_to_lps_points(vtk_to_numpy(samples.GetData())),
+        control_starts=[node.GetCurvePointIndexFromControlPointIndex(i) for i in range(len(controls))],
+    )
+    if hit is None:
+        return False
+    index, point = hit
+    return bool(node.InsertControlPointWorld(index, frames.lps_to_ras_points([point])[0].tolist()))
+
+
+def ios_gingiva_face_labels(node: Any) -> Optional[np.ndarray]:
+    """Read explicit teethRegionsProp on a triangular IOS without guessing a label convention."""
+    get_poly = getattr(node, "GetPolyData", None)
+    poly = get_poly() if callable(get_poly) else None
+    if poly is None or not callable(getattr(poly, "GetCellData", None)):
+        return None
+    array = poly.GetCellData().GetArray("teethRegionsProp")
+    if array is None or array.GetNumberOfComponents() != 1:
+        return None
+    if not poly.GetNumberOfPolys() or poly.GetNumberOfPolys() != poly.GetNumberOfCells() or poly.GetPolys().IsHomogeneous() != 3:
+        return None
+    from vtkmodules.util.numpy_support import vtk_to_numpy
+
+    labels = vtk_to_numpy(array)
+    if (labels.shape != (poly.GetNumberOfPolys(),) or labels.dtype.kind not in "iu"
+            or not np.any(labels == -1) or not np.any(labels >= 0)):
+        return None
+    return labels
 
 
 def registered_ios_key(model: Any) -> Any:
