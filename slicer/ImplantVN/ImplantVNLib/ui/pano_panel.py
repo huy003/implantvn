@@ -5,7 +5,7 @@ import numpy as np
 
 from ivn.geom.dicom_io import Volume
 from ..logic.mrml_bridge import _parent_world_matrix_ras
-from ..logic.pano_step import PanoStepPresenter, PanoStepWidget, cpr_section
+from ..logic.pano_step import PanoStepError, PanoStepPresenter, PanoStepWidget, cpr_section, load_pano_bsr_preset
 from ..logic.reslice_measure_step import volume_affine_lps
 
 
@@ -48,6 +48,7 @@ class PanoPanel:
         self._disposed = self._live = False
         self._owned_curve = self._owned_display = None
         self._curve_observers = []
+        self._preset_error = None
         self.cpr_image = None
         self.widget = qt.QWidget()
         layout = qt.QVBoxLayout(self.widget)
@@ -79,10 +80,13 @@ class PanoPanel:
         layout.addLayout(row)
         self.slab = qt.QDoubleSpinBox()
         self.slab.setRange(1, 40)
-        self.slab.setValue(16)  # display-only slab, scripts/slicer_smoke.py
+        self.slab.setToolTip("Preset BSR quan sát · ESTIMATED · cần bác sĩ xác nhận")
         self.slab.setPrefix("Bề dày MIP ")
         self.slab.setSuffix(" mm")
         layout.addWidget(self.slab)
+        self.reset_slab_button = qt.QPushButton("Đặt lại preset BSR")
+        self.reset_slab_button.clicked.connect(self._reset_slab)
+        layout.addWidget(self.reset_slab_button)
         self.build_button = qt.QPushButton("Dựng Pano && CPR (nháp)")
         layout.addWidget(self.build_button)
         self.status = note("")
@@ -111,7 +115,7 @@ class PanoPanel:
             (self.volume_node, self.volume_node.AddObserver(self.volume_node.TransformModifiedEvent, self._changed)),
             (self.volume_node, self.volume_node.AddObserver(self.volume_node.ImageDataModifiedEvent, self._changed)),
         ]
-        self._changed()
+        self._reset_slab()
 
     def active(self):
         return (not self._disposed and self.session.demo_bundle is self.bundle and self.available(self.session)
@@ -123,9 +127,28 @@ class PanoPanel:
             return
         node = self.curves.currentNode()
         count = node.GetNumberOfDefinedControlPoints() if node is not None else 0
-        self.build_button.setEnabled(count >= 3)
+        self.build_button.setEnabled(count >= 3 and self._preset_error is None)
         self.place_button.setEnabled(node is None or node is self._owned_curve)
         self.undo_button.setEnabled(count > 0 and node is self._owned_curve)
+
+    def _reset_slab(self, *_args):
+        if not self.active():
+            return
+        try:
+            slab = float(load_pano_bsr_preset()["slab_thickness_mm"])
+        except PanoStepError as exc:
+            self._preset_error = str(exc)
+            self.slab.setEnabled(False)
+        else:
+            self._preset_error = None
+            self.slab.setEnabled(True)
+            self.reset_slab_button.setText(f"Đặt lại preset BSR {slab:g} mm")
+            self.slab.blockSignals(True)
+            try:
+                self.slab.setValue(slab)
+            finally:
+                self.slab.blockSignals(False)
+        self._changed()
 
     @staticmethod
     def _detach(observers):
@@ -203,6 +226,9 @@ class PanoPanel:
             return
         self._clear()
         self.refresh()
+        if self._preset_error is not None:
+            self.status.setText(self._preset_error)
+            return
         if self._live and self.build_button.enabled:
             self.status.setText("Đang cập nhật cung…")
             self.timer.start()
@@ -216,14 +242,14 @@ class PanoPanel:
         return Volume(slicer.util.arrayFromVolume(node), volume_affine_lps(node), node.GetSpacing(), node.GetID())
 
     def _build(self):
-        if not self.active():
+        if not self.active() or self._preset_error is not None:
             return
         self._stop_placement()
         self._live = True
         self._render()
 
     def _render(self):
-        if not self.active():
+        if not self.active() or self._preset_error is not None:
             return
         self._clear()
         node = self.curves.currentNode()

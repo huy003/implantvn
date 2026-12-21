@@ -13,6 +13,7 @@ from __future__ import annotations
 import logging
 import math
 import re
+from dataclasses import replace
 from typing import Any, Callable, Sequence
 
 _LOGGER = logging.getLogger(__name__)
@@ -44,7 +45,7 @@ from ivn.clinical_measurements import (
     measure_point_to_hazard_curve,
     measure_ridge_caliper,
 )
-from ivn.frames import FrameError
+from ivn.frames import FrameError, lps_to_ras_points, ras_to_lps_points
 
 from ..logic.reslice import build_implant_frame
 from ..logic.reslice_measure_step import (
@@ -55,9 +56,11 @@ from ..logic.reslice_measure_step import (
     implant_mpr,
     measure_angle_deg,
     measure_distance_mm,
+    mpr_angle_from_handle_deg,
     register_reslice_measure_step,
     sample_raw_intensity,
     volume_affine_lps,
+    wrap_signed_angle_deg,
 )
 from ..logic.workflow_gate import WorkflowGateError, is_ai_actor
 
@@ -767,6 +770,12 @@ class ResliceMeasurePanel:
         self._preview_editor: Callable[[], Any] | None = None
         self._preview_transform = self._preview_tag = None
         self._mpr_key = self._profile_key = None
+        self._rotation_handle = None
+        self._rotation_handle_display = None
+        self._rotation_handle_tags = []
+        self._rotation_basis = None
+        self._rotation_drag = None
+        self._positioning_handle = False
         self._disposed = False
         self.widget = qt.QGroupBox("MPR implant và đo xương")
         layout = qt.QFormLayout(self.widget)
@@ -782,6 +791,16 @@ class ResliceMeasurePanel:
         self.angle.setSuffix(" °")
         self.angle.valueChanged.connect(self._sync_mpr)
         layout.addRow("Góc xoay quanh trục", self.angle)
+        slider_cls = getattr(qt, "QSlider", None)
+        self.angle_slider = slider_cls(qt.Qt.Horizontal) if slider_cls is not None else None
+        if self.angle_slider is not None:
+            self.angle_slider.setRange(-1800, 1800)
+            self.angle_slider.setTracking(False)
+            self.angle_slider.valueChanged.connect(self._angle_slider_changed)
+            layout.addRow("Điều chỉnh góc lát", self.angle_slider)
+        self.rotation_handle_toggle = qt.QCheckBox("Tay nắm xoay lát BL/MD trên Red")
+        self.rotation_handle_toggle.toggled.connect(self._sync_mpr)
+        layout.addRow(self.rotation_handle_toggle)
         self.depth = qt.QDoubleSpinBox()
         self.depth.setSuffix(" mm")
         self.depth.setKeyboardTracking(False)
@@ -1154,6 +1173,8 @@ class ResliceMeasurePanel:
         controls = [
             getattr(self, "follow", None),
             getattr(self, "angle", None),
+            getattr(self, "angle_slider", None),
+            getattr(self, "rotation_handle_toggle", None),
             getattr(self, "depth", None),
             *getattr(self, "_ruler_buttons", {}).values(),
             getattr(self, "clear_button", None),
@@ -1194,6 +1215,8 @@ class ResliceMeasurePanel:
         ]
         for ctrl in controls:
             _qt_set_enabled(ctrl, enabled)
+        if not enabled:
+            self._drop_rotation_handle()
         store = self._ensure_measurement_store()
         has_items = len(store.items) > 0
         _qt_set_enabled(getattr(self, "undo_measure_button", None), enabled and store.can_undo)
@@ -1256,6 +1279,16 @@ class ResliceMeasurePanel:
             self._profile_key = key
         self._sync_mpr()
 
+    def _angle_slider_changed(self, value: int) -> None:
+        if self._disposed or self.angle_slider is None or self._edit_block_reason() is not None:
+            return
+        self.angle.blockSignals(True)
+        try:
+            self.angle.setValue(float(value) / 10.0)
+        finally:
+            self.angle.blockSignals(False)
+        self._sync_mpr()
+
     def _follow_toggled(self, checked: bool) -> None:
         reason = self._edit_block_reason()
         if reason is not None:
@@ -1285,9 +1318,21 @@ class ResliceMeasurePanel:
         return widgets
 
     def _sync_mpr(self, *_args: Any) -> None:
+        if getattr(self, "_disposed", False):
+            return
+        angle_val = _qt_read_value(self.angle, 0.0)
+        slider = getattr(self, "angle_slider", None)
+        if slider is not None and math.isfinite(angle_val):
+            slider.blockSignals(True)
+            try:
+                slider.setValue(round(wrap_signed_angle_deg(angle_val) * 10.0))
+            finally:
+                slider.blockSignals(False)
         if not _qt_read_checked(self.follow) or self._edit_block_reason() is not None:
+            self._drop_rotation_handle()
             return
         try:
+            angle_val = wrap_signed_angle_deg(angle_val)
             pose = self.step.pose()
             self.depth.blockSignals(True)
             try:
@@ -1298,26 +1343,153 @@ class ResliceMeasurePanel:
             widgets = self._slice_widgets()
             nodes = {key: widget.mrmlSliceNode() for key, widget in widgets.items()}
             volume = self.step.volume_node
-            angle_val = _qt_read_value(self.angle, 0.0)
             depth_val = _qt_read_value(self.depth, 0.0)
+            handle_enabled = _qt_read_checked(getattr(self, "rotation_handle_toggle", None))
             key = (tuple(pose.platform_lps), tuple(pose.axis_lps), tuple(bl) if bl is not None else None,
-                   angle_val, depth_val, volume, tuple(nodes.values()))
-            if key == self._mpr_key:
+                   angle_val, depth_val, volume, tuple(nodes.values()), handle_enabled)
+            handle = getattr(self, "_rotation_handle", None)
+            if key == self._mpr_key and (
+                not handle_enabled or (handle is not None and handle.GetScene() is not None)
+            ):
                 return
             planes = implant_mpr(pose.platform_lps, pose.axis_lps, bl,
                                  angle_deg=angle_val, depth_mm=depth_val)
             if not self._views or tuple(row[0] for row in self._views) != tuple(nodes.values()):
                 self._restore_views()
                 self._capture_views(widgets)
+            if handle_enabled:
+                # BP!140ed3f00/140ed45e0: project rotation in a fixed plane.
+                # Keep Red in its unrotated implant frame while the line is enabled
+                # so the cursor and the displayed handle share one stable projector.
+                reference = implant_mpr(pose.platform_lps, pose.axis_lps, bl, depth_mm=depth_val)
+                planes = replace(planes, Slice_AxialImplant=reference.Slice_AxialImplant)
+            else:
+                self._drop_rotation_handle()
             self.step.apply_mpr(planes, nodes)
             for _, _, composite, _, volume_id in self._views:
                 if composite.GetBackgroundVolumeID() != volume_id:
                     composite.SetBackgroundVolumeID(volume_id)
             self._mpr_key = key
+            if handle_enabled:
+                self._position_rotation_handle(nodes["cross_axial"], planes.frame, reference.frame)
             self.mpr_status.setText(_humanize_mpr_warning(warning or planes.frame.warning or ""))
         except _GEOMETRY_ERRORS as exc:
             self._restore_views()
             self.mpr_status.setText(_humanize_mpr_warning(str(exc)))
+
+    def _position_rotation_handle(self, red_node: Any, frame: Any, basis: Any) -> None:
+        """BP!140e16cd0: place symmetric endpoints about the fixed axial centre."""
+        import slicer  # type: ignore
+
+        node = self._rotation_handle
+        if node is None or node.GetScene() is None:
+            self._drop_rotation_handle()
+            node = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLMarkupsLineNode", "Xoay lát BL/MD")
+            self._rotation_handle = node
+            node.SetSaveWithScene(False)
+            node.CreateDefaultDisplayNodes()
+            display = node.GetDisplayNode()
+            self._rotation_handle_display = display
+            display.SetSaveWithScene(False)
+            display.AddViewNodeID(red_node.GetID())
+            display.SetPointLabelsVisibility(False)
+            display.SetPropertiesLabelVisibility(False)
+            display.SetHandlesInteractive(False)
+        self._rotation_basis = basis
+        half_length = 0.25 * min(red_node.GetFieldOfView()[:2])
+        if not math.isfinite(half_length) or half_length <= 0:
+            raise ResliceMeasureError("Kích thước lát ngang không hợp lệ")
+        center = np.asarray(frame.center_lps)
+        offset = half_length * np.asarray(frame.u_bl_lps)
+        points = lps_to_ras_points([center - offset, center + offset])
+        self._positioning_handle = True
+        try:
+            if node.GetNumberOfControlPoints() != 2:
+                node.SetFixedNumberOfControlPoints(False)
+                node.RemoveAllControlPoints()
+                for point in points:
+                    node.AddControlPointWorld(point.tolist())
+                node.SetFixedNumberOfControlPoints(True)
+            else:
+                for index, point in enumerate(points):
+                    node.SetNthControlPointPositionWorld(index, *point)
+        finally:
+            self._positioning_handle = False
+        if not self._rotation_handle_tags:
+            for event, callback in (
+                (node.PointStartInteractionEvent, self._start_rotation_drag),
+                (node.PointModifiedEvent, self._update_rotation_drag),
+                (node.PointEndInteractionEvent, self._end_rotation_drag),
+            ):
+                self._rotation_handle_tags.append(node.AddObserver(event, callback))
+
+    def _rotation_point_angle(self, index: int) -> float:
+        if self._rotation_handle.GetNumberOfDefinedControlPoints() != 2:
+            raise ResliceMeasureError("Cần hai đầu tay nắm xoay lát ngang")
+        point = [0.0, 0.0, 0.0]
+        self._rotation_handle.GetNthControlPointPositionWorld(index, point)
+        basis = self._rotation_basis
+        direction = ras_to_lps_points(point)[0] - np.asarray(basis.center_lps)
+        u = float(direction @ np.asarray(basis.u_bl_lps))
+        v = float(direction @ np.asarray(basis.v_md_lps))
+        if not np.isfinite([u, v]).all() or math.hypot(u, v) < 1e-9:
+            raise ResliceMeasureError("Tay nắm phải khác tâm lát ngang")
+        return math.degrees(math.atan2(v, u))
+
+    def _start_rotation_drag(self, *_args: Any) -> None:
+        self._rotation_drag = None
+        if self._disposed or self._edit_block_reason() is not None:
+            self._restore_views()
+            return
+        try:
+            index = self._rotation_handle.GetDisplayNode().GetActiveControlPoint()
+            if index in (0, 1):
+                delta = wrap_signed_angle_deg(_qt_read_value(self.angle)) - self._rotation_point_angle(index)
+                self._rotation_drag = (index, delta)
+        except _GEOMETRY_ERRORS as exc:
+            self.mpr_status.setText(str(exc))
+
+    def _update_rotation_drag(self, *_args: Any) -> None:
+        if self._positioning_handle or self._rotation_drag is None:
+            return
+        if self._disposed or self._edit_block_reason() is not None:
+            self._restore_views()
+            return
+        index, delta = self._rotation_drag
+        try:
+            angle = mpr_angle_from_handle_deg(self._rotation_point_angle(index), delta)
+        except _GEOMETRY_ERRORS as exc:
+            self.mpr_status.setText(str(exc))
+            return
+        self.angle.blockSignals(True)
+        try:
+            self.angle.setValue(angle)
+        finally:
+            self.angle.blockSignals(False)
+        self._mpr_key = None
+        self._sync_mpr()
+
+    def _end_rotation_drag(self, *_args: Any) -> None:
+        self._rotation_drag = None
+        self._mpr_key = None
+        self._sync_mpr()
+
+    def _drop_rotation_handle(self) -> None:
+        node = getattr(self, "_rotation_handle", None)
+        display = getattr(self, "_rotation_handle_display", None)
+        self._rotation_handle = None
+        self._rotation_handle_display = None
+        self._rotation_drag = None
+        self._rotation_basis = None
+        if node is not None:
+            for tag in self._rotation_handle_tags:
+                node.RemoveObserver(tag)
+            self._rotation_handle_tags.clear()
+            scene = node.GetScene()
+            if scene is not None:
+                scene.RemoveNode(node)
+        if display is not None and display.GetScene() is not None:
+            display.GetScene().RemoveNode(display)
 
     def _capture_views(self, widgets: dict[str, Any]) -> None:
         import vtk  # type: ignore
@@ -1332,6 +1504,7 @@ class ResliceMeasurePanel:
             self._views.append((node, old, composite, composite.GetBackgroundVolumeID(), volume.GetID()))
 
     def _restore_views(self, *, reset_standard: bool = False) -> None:
+        self._drop_rotation_handle()
         if reset_standard:
             # Case switch/reopen: discard stale oblique SliceToRAS and restore Axial/Coronal/Sagittal.
             if self._views:
@@ -1486,7 +1659,7 @@ class ResliceMeasurePanel:
                 if bc > 0 and clean:
                     doc_lines = max(doc_lines, int(bc))
             except (AttributeError, RuntimeError, TypeError, ValueError):
-                pass
+                _LOGGER.debug("ResliceMeasurePanel: profile document sizing skipped")
         target_h = min(420, max(96, doc_lines * 18 + 20))
         if hasattr(profile, "setMinimumHeight") and callable(profile.setMinimumHeight):
             profile.setMinimumHeight(target_h)

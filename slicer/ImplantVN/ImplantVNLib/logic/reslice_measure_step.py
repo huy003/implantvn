@@ -42,6 +42,33 @@ class ResliceMeasureError(ValueError):
     """Missing or invalid geometry for a measurement or reslice."""
 
 
+def wrap_signed_angle_deg(angle_deg: float) -> float:
+    """BlueSky BP!140cba350 signed wrap; both -180° and +180° remain valid endpoints."""
+    if isinstance(angle_deg, (bool, np.bool_)) or not isinstance(
+        angle_deg, (int, float, np.integer, np.floating)
+    ):
+        raise ResliceMeasureError("Góc xoay MPR phải là số thực hữu hạn")
+    try:
+        finite = math.isfinite(angle_deg)
+    except OverflowError:
+        finite = False
+    if not finite:
+        raise ResliceMeasureError("Góc xoay MPR phải hữu hạn")
+    wrapped = math.fmod(angle_deg, 360.0)
+    if wrapped > 180.0:
+        wrapped -= 360.0
+    if wrapped < -180.0:
+        wrapped += 360.0
+    return wrapped
+
+
+def mpr_angle_from_handle_deg(handle_angle_deg: float, delta_deg: float) -> float:
+    """BP!140cba350: apply the angle offset captured at drag start."""
+    wrap_signed_angle_deg(handle_angle_deg)
+    wrap_signed_angle_deg(delta_deg)
+    return wrap_signed_angle_deg(float(handle_angle_deg) + float(delta_deg))
+
+
 def implant_mpr(
     platform_lps: Sequence[float],
     axis_lps: Sequence[float],
@@ -50,11 +77,9 @@ def implant_mpr(
     angle_deg: float = 0.0,
     depth_mm: float = 0.0,
 ) -> ReslicePlanes:
-    """Positive angles turn BL toward MD about platform→apex (right-hand rule)."""
-    if not math.isfinite(angle_deg):
-        raise ResliceMeasureError("Góc xoay MPR phải hữu hạn")
+    """Positive angles turn BL toward MD (right-hand rule, BP!140cba350)."""
+    theta = math.radians(wrap_signed_angle_deg(angle_deg))
     base = build_implant_frame(platform_lps, axis_lps, bl_dir_lps)
-    theta = math.radians(angle_deg % 360.0)
     rotated_bl = (
         math.cos(theta) * np.asarray(base.u_bl_lps)
         + math.sin(theta) * np.asarray(base.v_md_lps)
