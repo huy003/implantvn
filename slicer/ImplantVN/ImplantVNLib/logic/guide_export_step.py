@@ -33,7 +33,8 @@ from ivn.guide import (
 from ivn.guide_body import DecimateSpec, WindowSpec
 from ivn.guide_hug import Hugger, bsr_observed_hug_params
 from ivn.guide_pipeline import GuidePipelineError, GuidePipelineResult, run_guide_pipeline
-from ivn.guide_window import GingivalCurve, check_window_clearance, load_guide_preset, suggest_guide_curve
+from ivn.guide_window import (GingivalCurve, check_window_clearance, insert_point_on_subdivided_curve,
+                              load_guide_preset, suggest_guide_curve, try_close_open_curve)
 from ivn.mesh_offset import unsigned_distance_to_mesh, validate_closed_mesh
 from ivn.mesh_qc import MeshError
 
@@ -56,12 +57,24 @@ class GuideOptions:
     edited_rim: Optional[np.ndarray] = None
     insertion_direction: Optional[tuple[float, float, float]] = None
 
+    gingiva_amount_mm: float = 0.0
+    gingiva_labels: Optional[np.ndarray] = None
+
     @property
     def active(self) -> bool:
         return (self.decimate or self.hugging or self.gingival_curve is not None
-                or self.edited_rim is not None or self.insertion_direction is not None)
+                or self.edited_rim is not None or self.insertion_direction is not None
+                or self.gingiva_amount_mm > 0.0)
+
+    def require_supported_gingiva(self) -> None:
+        """Keep the selected amount until XF-12 can apply it before the IOS crop."""
+        if self.gingiva_amount_mm != 0.0:
+            if self.gingiva_labels is None:
+                raise GuidePipelineError("UNKNOWN — Thiếu nhãn răng–nướu theo mặt IOS để dựng máng có đệm.")
+            raise GuidePipelineError("BLOCKED — Đệm nướu đã chọn chưa được tích hợp vào luồng dựng máng.")
 
     def postprocess(self, spacing: float, preset: Any, *, direction_applied=False) -> dict:
+        self.require_supported_gingiva()
         # The separate inspection-window builder still uses its own automatic
         # crop. Do not silently replace a selected axis in that workflow.
         if self.insertion_direction is not None and not direction_applied:
@@ -1056,6 +1069,17 @@ def _strict_custom_rim_points(edited_rim: Any) -> np.ndarray:
     return pts
 
 
+def custom_rim_footprint(edited_rim: Any, direction: Any, mid_w: float) -> np.ndarray:
+    """Place the selected rim on the ROI's midplane along the insertion axis."""
+    points = _strict_custom_rim_points(edited_rim)
+    axis = np.asarray(direction, dtype=np.float64)
+    if (axis.shape != (3,) or not np.isfinite(axis).all() or not math.isfinite(mid_w)
+            or not math.isclose(math.hypot(*axis), 1.0, rel_tol=0.0, abs_tol=1e-6)):
+        raise GuidePipelineError("Thiếu mặt phẳng chiếu đường viền máng hợp lệ.")
+    depth = (points - points.mean(axis=0)) @ axis
+    return points + (mid_w - depth)[:, None] * axis
+
+
 def _orient2d_scalar(a: np.ndarray, b: np.ndarray, c: np.ndarray) -> float:
     return float((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]))
 
@@ -1952,8 +1976,7 @@ def _closed_for_options(
     rep["n_faces_in"] = int(f_raw.shape[0])
     rep["n_degenerate_faces_removed"] = int(n_deg)
     rep["n_components_dropped"] = int(rep.get("n_components_dropped", 0)) + int(n_drop0)
-    rim_w = (edited_rim - origin) @ d
-    shifted_rim = edited_rim + (mid_w - rim_w)[:, None] * d
+    shifted_rim = custom_rim_footprint(edited_rim, d, mid_w)
     cap_h = float(-(w_base - float(origin @ d)))
     depth_est = max(1.0, float((v_raw @ up).max() - (-w_base)))
     roi = ios_close.CropROI(
@@ -2103,6 +2126,7 @@ def assert_rim_within_cropped_mesh(
 
 def measure_pose_insertion(mesh, plan, teeth, jaw, options, max_fraction, eps, *, sleeve_offset_mm=None):
     """Measure only the registered draft footprint. CAD recomputes its own check."""
+    options.require_supported_gingiva()
     preset = load_guide_preset()
     if options.edited_rim is not None:
         closed = _closed_for_options(mesh, plan, teeth, jaw, preset, options, preview=True)
@@ -2389,6 +2413,7 @@ def run_pose_with_options(
     """The pose shortcut fixes its own footprint. Supply V2-08, multi-sleeve & windows at the common CAD entry."""
     start = perf_counter()
     options = options or GuideOptions()
+    options.require_supported_gingiva()
     preset = load_guide_preset(preset_path)
     prm = site_params if site_params is not None else gp.default_arch_site_params()
     ref_up = (
@@ -2542,6 +2567,73 @@ def points_from_markups_node(node: Any, *, minimum: int = 3) -> np.ndarray:
     return frames.ras_to_lps_points(points)
 
 
+def guide_rim_from_markups_node(node: Any) -> np.ndarray:
+    """Read a fully placed closed rim for existing backend polygon validation."""
+    get_closed = getattr(node, "GetCurveClosed", None)
+    if callable(get_closed) and not get_closed():
+        raise GuidePipelineError("Khép đường viền máng trước khi dựng.")
+    points = points_from_markups_node(node)
+    if len(points) != node.GetNumberOfControlPoints():
+        raise GuidePipelineError("Đường viền máng có điểm chưa đặt.")
+    return points
+
+
+def closed_rim_after_drag(node: Any, before_lps: np.ndarray) -> Optional[np.ndarray]:
+    """Return closure geometry after a drag moved exactly one endpoint."""
+    if node.GetCurveClosed():
+        return None
+    points = points_from_markups_node(node)
+    if points.shape != before_lps.shape or len(points) != node.GetNumberOfControlPoints():
+        return None
+    moved = np.flatnonzero(np.any(points != before_lps, axis=1))
+    if len(moved) == 1:
+        rim, closed = try_close_open_curve(points, int(moved[0]))
+        if closed:
+            return rim
+    return None
+
+
+def insert_rim_control_point(node: Any, position_lps: np.ndarray) -> bool:
+    """Insert onto the displayed MRML path (surface paths have nonuniform samples)."""
+    controls = points_from_markups_node(node, minimum=2)
+    if len(controls) != node.GetNumberOfControlPoints():
+        return False
+    samples = node.GetCurvePointsWorld()
+    if samples is None or not samples.GetNumberOfPoints():
+        return False
+    from vtkmodules.util.numpy_support import vtk_to_numpy
+
+    hit = insert_point_on_subdivided_curve(
+        controls, position_lps, closed=bool(node.GetCurveClosed()),
+        sampled_points=frames.ras_to_lps_points(vtk_to_numpy(samples.GetData())),
+        control_starts=[node.GetCurvePointIndexFromControlPointIndex(i) for i in range(len(controls))],
+    )
+    if hit is None:
+        return False
+    index, point = hit
+    return bool(node.InsertControlPointWorld(index, frames.lps_to_ras_points([point])[0].tolist()))
+
+
+def ios_gingiva_face_labels(node: Any) -> Optional[np.ndarray]:
+    """Read explicit teethRegionsProp on a triangular IOS without guessing a label convention."""
+    get_poly = getattr(node, "GetPolyData", None)
+    poly = get_poly() if callable(get_poly) else None
+    if poly is None or not callable(getattr(poly, "GetCellData", None)):
+        return None
+    array = poly.GetCellData().GetArray("teethRegionsProp")
+    if array is None or array.GetNumberOfComponents() != 1:
+        return None
+    if not poly.GetNumberOfPolys() or poly.GetNumberOfPolys() != poly.GetNumberOfCells() or poly.GetPolys().IsHomogeneous() != 3:
+        return None
+    from vtkmodules.util.numpy_support import vtk_to_numpy
+
+    labels = vtk_to_numpy(array)
+    if (labels.shape != (poly.GetNumberOfPolys(),) or labels.dtype.kind != "i"
+            or not np.any(labels == -1) or not np.any(labels >= 0)):
+        return None
+    return labels.copy()
+
+
 def registered_ios_key(model: Any) -> Any:
     """Identify both the registered mesh and its world pose without copying triangles."""
     transform = model.GetParentTransformNode() if model is not None else None
@@ -2577,7 +2669,7 @@ class GuideExportStep:
         if footprint_node is not None:
             if footprint_points_lps is not None:
                 raise GuidePipelineError("Chỉ chọn một đường viền Closed Curve hoặc danh sách điểm LPS")
-            footprint_points_lps = points_from_markups_node(footprint_node)
+            footprint_points_lps = guide_rim_from_markups_node(footprint_node)
         elif footprint_points_lps is None:
             if pipeline_inputs.get("gingival_curve") is None:
                 raise GuidePipelineError("Chọn đường viền máng hoặc gợi ý đường nướu")

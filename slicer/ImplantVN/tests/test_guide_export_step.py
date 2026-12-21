@@ -27,8 +27,11 @@ class ClosedCurveNode:
     def GetParentTransformNode(self):
         return None
 
+    def GetCurveClosed(self):
+        return True
+
     def GetNumberOfControlPoints(self):
-        return len(self.ras) + 1
+        return len(self.ras)
 
     def GetNthControlPointPositionStatus(self, index):
         return self.PositionDefined if index < len(self.ras) else 0

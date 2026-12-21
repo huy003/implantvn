@@ -1,0 +1,18 @@
+{
+  "preset_source": "bsr_observed",
+  "requires_doctor_confirmation": true,
+  "status": "ESTIMATED",
+  "curve": {
+    "pick_radius_mm": 1.0,
+    "minimum_close_points": 4,
+    "subsegments_per_control_span": 11
+  },
+  "inflation": {
+    "amounts_mm": [0.0, 0.2, 0.4, 0.6, 0.8],
+    "ui_restore_breakpoints_mm": [0.01, 0.21, 0.41, 0.61],
+    "target_label": -1,
+    "iterations": 100,
+    "neighbor_radius_factor": 0.33,
+    "convergence_factor": 0.001
+  }
+}

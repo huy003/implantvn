@@ -32,6 +32,7 @@ import numpy as np
 from ivn.catalog import CatalogError
 from ivn.drill_protocol import DrillingSequence, _collar_frame, _require_c_stop, build_drill_stop_mesh
 from ivn.frames import FrameError, assert_rigid
+from ivn.gingiva_inflate import load_gingiva_preset
 from ivn.guide import GuideError, check_catalog_guide, place_sleeve
 from ivn.guide_body import (GuideBodyError, GuideBodyResult, SleeveSeatSpec, WindowSpec, build_guide_body,
                             min_rho_clipped, min_wall_thickness, seat_spec_bsr)
@@ -39,7 +40,8 @@ from ivn.mesh_io import MeshIOError, load_mesh
 from ivn.mesh_ops import _brush_intersection_count, mesh_topology_report
 
 __all__ = [
-    "GingivalCurve", "suggest_guide_curve",
+    "GingivalCurve", "suggest_guide_curve", "try_close_open_curve", "pick_curve_point",
+    "pick_curve_segment", "insert_point_on_subdivided_curve",
     "check_window_clearance", "measure_window_stl", "WindowDrillStop", "drill_stop_pocket", "check_drill_stop",
     "GuideWindowError", "GuidePreset", "ToothLandmarks", "AutoWindowResult", "GuideWindowResult",
     "PRESET_PATH", "REVIEW_STATUS_DRAFT", "STATUS_LABELS", "load_guide_preset", "bsr_window_auto_size",
@@ -299,6 +301,118 @@ def _suggest_guide_curve(curve: GingivalCurve, *, insertion_direction: Any) -> T
                       buccal_ids=outer_ids, lingual_ids=inner_ids, smoothing=float(curve.smoothing),
                       mesial_teeth=int(curve.mesial_teeth), distal_teeth=int(curve.distal_teeth),
                       buccal_margin_mm=float(curve.buccal_margin_mm), lingual_margin_mm=float(curve.lingual_margin_mm))
+
+
+def _curve_edit_points(points: Any) -> np.ndarray:
+    # A sequence can mix bool and numbers, which ordinary array inference
+    # would coerce to the same numeric type before validation.
+    raw = np.asarray(points) if isinstance(points, np.ndarray) else np.asarray(points, dtype=object)
+    if (raw.ndim != 2 or raw.shape[1] != 3
+            or (raw.dtype.kind == "O" and any(isinstance(value, (bool, np.bool_)) for value in raw.flat))
+            or raw.dtype.kind not in "fiuO"):
+        raise GuideWindowError("Đường viền cần tọa độ 3D hữu hạn")
+    try:
+        points = raw.astype(float, copy=False)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise GuideWindowError("Đường viền cần tọa độ 3D hữu hạn") from exc
+    if not np.isfinite(points).all() or np.any(np.abs(points) > _MAX_CURVE_COORD_MM):
+        raise GuideWindowError("Đường viền cần tọa độ 3D hữu hạn trong giới hạn số học")
+    return points
+
+
+def try_close_open_curve(points: Any, moved_index: int, *, closed: bool = False) -> Tuple[np.ndarray, bool]:
+    """CAD!180186240/180187110: snap only a dragged endpoint, then drop the last point."""
+    curve = _curve_edit_points(points)
+    if isinstance(moved_index, (bool, np.bool_)) or not isinstance(moved_index, (int, np.integer)):
+        raise GuideWindowError("Chỉ số điểm điều khiển phải là số nguyên")
+    preset = load_gingiva_preset()["curve"]
+    last = len(curve) - 1
+    if closed or len(curve) < preset["minimum_close_points"] or moved_index not in (0, last):
+        return curve.copy(), closed
+    difference = curve[last] - curve[0]
+    if difference @ difference <= preset["pick_radius_mm"]**2:
+        return curve[:-1].copy(), True
+    return curve.copy(), False
+
+
+def pick_curve_point(points: Any, position: Any) -> Optional[int]:
+    """CAD!180186240: nearest control point within the CAD pick radius."""
+    curve = _curve_edit_points(points)
+    point = _curve_edit_points([position])[0]
+    if not len(curve):
+        return None
+    difference = curve - point
+    distance2 = np.einsum("ij,ij->i", difference, difference)
+    index = int(np.argmin(distance2))
+    radius = load_gingiva_preset()["curve"]["pick_radius_mm"]
+    return index if distance2[index] <= radius**2 else None
+
+
+def pick_curve_segment(points: Any, position: Any, *, closed: bool = False) -> Optional[Tuple[int, np.ndarray]]:
+    """CAD!1804a7610: closest interior projection with inclusive t and distance bounds.
+
+    Skip zero-length segments because they have no insertion interval.
+    """
+    curve = _curve_edit_points(points)
+    point = _curve_edit_points([position])[0]
+    if len(curve) < 2:
+        return None
+    if closed:
+        curve = np.concatenate((curve, curve[:1]))
+    start = curve[:-1]
+    edges = np.diff(curve, axis=0)
+    length2 = np.einsum("ij,ij->i", edges, edges)
+    dot = np.einsum("ij,ij->i", point - start, edges)
+    # The BSR overflow branch yields t outside [0, 1] and cannot be picked.
+    valid = (length2 > 0) & (dot >= 0) & (dot <= length2)
+    t = np.divide(dot, length2, out=np.zeros_like(dot), where=valid)
+    projected = start + t[:, None] * edges
+    difference = point - projected
+    distance2 = np.einsum("ij,ij->i", difference, difference)
+    radius = load_gingiva_preset()["curve"]["pick_radius_mm"]
+    candidates = np.flatnonzero(valid & (distance2 <= radius**2))
+    if not len(candidates):
+        return None
+    # CAD keeps the later segment on an exact tie.
+    best = candidates[::-1][np.argmin(distance2[candidates[::-1]])]
+    return int(best), projected[best]
+
+
+def insert_point_on_subdivided_curve(points: Any, position: Any, *, closed: bool = False,
+                                     sampled_points: Any = None, control_starts: Any = None
+                                     ) -> Optional[Tuple[int, np.ndarray]]:
+    """CAD!180186240: return (floor(i/11)+1, projected point).
+
+    Slicer surface paths may have irregular subdivisions. With explicit sample
+    starts, map each picked segment to the corresponding MRML control interval.
+    """
+    controls = _curve_edit_points(points)
+    if len(controls) < 2 or pick_curve_point(controls, position) is not None:
+        return None
+    subdivisions = load_gingiva_preset()["curve"]["subsegments_per_control_span"]
+    if sampled_points is None:
+        vertices = np.concatenate((controls, controls[:1])) if closed else controls
+        fraction = np.arange(subdivisions) / subdivisions
+        samples = vertices[:-1, None] + np.diff(vertices, axis=0)[:, None] * fraction[None, :, None]
+        sampled_points = samples.reshape(-1, 3)
+        if not closed:
+            sampled_points = np.concatenate((sampled_points, controls[-1:]))
+    samples = _curve_edit_points(sampled_points)
+    hit = pick_curve_segment(samples, position, closed=closed)
+    if hit is None:
+        return None
+    segment, projected = hit
+    if control_starts is None:
+        index = segment // subdivisions + 1
+    else:
+        starts = np.asarray(control_starts)
+        if (starts.shape != (len(controls),) or starts[0] != 0
+                or starts[-1] >= len(samples) or np.any(np.diff(starts) <= 0)):
+            return None
+        index = int(np.searchsorted(starts, segment, side="right"))
+    if not 1 <= index <= len(controls) - int(not closed):
+        return None
+    return index, projected
 
 
 def select_window_teeth(present: Sequence[int], implants: Sequence[int], every_x_tooth: int) -> Tuple[int, ...]:

@@ -740,6 +740,16 @@ def _stage_b_noop(tri_u, *_args, **_kwargs):
     return np.zeros(m, dtype=bool), np.zeros(m, dtype=bool)
 
 
+@pytest.fixture
+def _python_selfint_backend():
+    # The Stage-B counters and exact fallback live in the Python narrow phase.
+    # Keep this setting active when the test resets its counter patches.
+    with pytest.MonkeyPatch.context() as backend:
+        backend.setenv("IVN_USE_NATIVE_CPP", "0")
+        yield
+
+
+@pytest.mark.usefixtures("_python_selfint_backend")
 def test_07_real_cases_selfint_and_guide_pipeline_parity(monkeypatch) -> None:
     """Real-case parity on real_lower & real_upper: closed IOS flat-cap parity in all runtimes + VTK guide builds."""
     bundle_dir = _resolve_demo_bundle_dir()
