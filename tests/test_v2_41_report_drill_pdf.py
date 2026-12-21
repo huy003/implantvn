@@ -91,6 +91,7 @@ KIT_LIP = ProtocolKitSpec(
         DrillSpec("D-TWIST", "twist", 2.5, 22.0),
         DrillSpec("D-FINAL", "final", 3.0, 22.0),
     ),
+    guidance_type="c_stop",
     drill_stop=STOP_LIP,
 )
 KIT_SIM = ProtocolKitSpec(
@@ -108,6 +109,7 @@ KIT_SIM = ProtocolKitSpec(
         DrillSpec("sim-T", "twist", 2.5, 26.0),
         DrillSpec("sim-F", "final", 3.0, 26.0),
     ),
+    guidance_type="c_stop",
     drill_stop=STOP_PLAIN,
 )
 KIT_VENDOR = ProtocolKitSpec(
@@ -125,6 +127,7 @@ KIT_VENDOR = ProtocolKitSpec(
         DrillSpec("VEND-T25", "twist", 2.5, 26.0),
         DrillSpec("VEND-F30", "final", 3.0, 26.0),
     ),
+    guidance_type="c_stop",
     drill_stop=STOP_PLAIN,
 )
 
@@ -285,6 +288,7 @@ def _write_vendor_catalog(
                 "drill_tip_length_mm": KIT_VENDOR.drill_tip_length_mm,
                 "available_drill_lengths_mm": list(KIT_VENDOR.available_drill_lengths_mm),
                 "handpiece": asdict(KIT_VENDOR.handpiece),
+                "guidance_type": "c_stop",
                 "drill_stop": asdict(KIT_VENDOR.drill_stop),
                 "drills": [asdict(d) for d in KIT_VENDOR.drills],
             }
@@ -580,6 +584,8 @@ def test_p0_1_export_real_report_refuses_post_gate_bad_kit_without_writing_or_ov
             lambda d: d["drill_kits"][0].update({"drills": list(reversed(d["drill_kits"][0]["drills"]))}),
             lambda d: d["drill_kits"][0]["drills"][0].update({"diameter_mm": 10**400}),
             lambda d: d["drill_kits"][0]["drills"][0].update({"working_length_mm": 10**400}),
+            lambda d: d["drill_kits"][0].pop("guidance_type"),
+            lambda d: d["drill_kits"][0].update(guidance_type="unknown"),
         )
     ):
         bad_drill_cat = copy.deepcopy(base_cat_data)

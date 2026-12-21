@@ -976,6 +976,7 @@ def test_35_real_lower_and_real_upper_drill_protocol_kinematics_and_checklist_sm
             DrillSpec("D2", "twist", 2.5, 22.0),
             DrillSpec("D3", "final", 3.0, 24.0),
         ),
+        guidance_type="c_stop",
         drill_stop=stop,
     )
     saved = dict(

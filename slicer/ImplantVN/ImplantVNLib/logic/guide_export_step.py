@@ -2182,7 +2182,7 @@ def simulated_drill_inputs(plan, teeth, jaw, *, reference_up_lps=None):
         implant_ref=demo.catalog_ref, sleeve_ref="sim-S", catalog_version="simulation",
         source="Mô phỏng V2-03 · Ø mẫu tham khảo · cữ tham khảo kỹ thuật",
         drills=(DrillSpec("sim-P", "pilot", 2, 18), DrillSpec("sim-T", "twist", 2.5, 26),
-                DrillSpec("sim-F", "final", 3, 26)), drill_stop=stop)
+                DrillSpec("sim-F", "final", 3, 26)), guidance_type="c_stop", drill_stop=stop)
     return demo, sleeve, kit, review_catalog(saved, catalog), opening
 
 

@@ -106,6 +106,7 @@ def _valid_commercial_catalog_and_kit() -> tuple[dict, dict]:
             "long_mm": 21.0,
             "source": "FixtureDentalCorp IFU p.7",
         },
+        "guidance_type": "c_stop",
         "drill_stop": {
             "inner_diameter_mm": 4.6,
             "outer_diameter_mm": 6.2,

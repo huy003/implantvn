@@ -11,7 +11,7 @@ import stat
 import sys
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
-from ivn.catalog import _validate_commercial_dicts
+from ivn.catalog import ALLOWED_GUIDANCE_TYPES, _validate_commercial_dicts
 from ivn.drill_protocol import build_drill_stop_mesh, build_drilling_sequence
 from ivn.drill_sequence_qc import DrillSequenceQCError
 from ivn.guide import GuideError
@@ -569,6 +569,8 @@ def _fmt_short_rationale(combo: CompatibilityCombo, *, demo_only: bool = False) 
 def format_compatibility_combo_rationale(combo: CompatibilityCombo, *, demo_only: bool = False) -> str:
     """Return a wrap-friendly Vietnamese rationale string for one compatibility combo."""
     status = classify_compatibility_combo(combo, demo_only=demo_only)
+    collar = combo.stop_collar_height_mm
+    collar_text = "—" if collar is None else str(collar).removesuffix(".0")
     lines: List[str] = [
         f"Trạng thái: {status} ({'Tương thích' if combo.compatible else 'BỊ CHẶN'})",
         f"Tổ hợp: {combo.implant_ref} | {combo.sleeve_ref} | {combo.kit_ref}",
@@ -590,16 +592,16 @@ def format_compatibility_combo_rationale(combo: CompatibilityCombo, *, demo_only
     lines.extend([
         (
             f"Stack-up dọc: offset {combo.sleeve_offset_mm:g} + H {combo.sleeve_height_mm:g} "
-            f"+ lip {combo.sleeve_lip_height_mm:g} + L {combo.implant_length_mm:g} "
+            f"+ lip {combo.sleeve_lip_height_mm:g} + L {combo.implant_length_mm:g} + key (nếu có) "
             f"= {combo.required_drill_length_exact} mm"
         ),
         (
-            f"Độ sâu gồm đầu mũi (+{combo.drill_tip_length_mm:g}): "
+            f"Độ sâu gồm đầu mũi ở bước cuối: "
             f"{combo.required_reach_with_tip_exact} mm"
         ),
         (
-            f"Mũi khớp: {combo.matched_drill_length_exact or '—'} mm · "
-            f"Cao cữ dừng: {combo.stop_collar_height_exact or '—'} mm"
+            f"Mũi khớp bước cuối: {combo.matched_drill_length_exact or '—'} mm · "
+            f"Cao cữ dừng: {collar_text} mm"
         ),
         (
             f"Tổng dọc trục (há miệng): {combo.total_vertical_clearance_exact or '—'} mm "
@@ -607,7 +609,7 @@ def format_compatibility_combo_rationale(combo: CompatibilityCombo, *, demo_only
         ),
     ])
     if combo.actual_vertical_clearance_exact is not None:
-        lines.append(f"Thực tế với mũi đã chọn: {combo.actual_vertical_clearance_exact} mm")
+        lines.append(f"Thực tế với mũi dài nhất đã chọn: {combo.actual_vertical_clearance_exact} mm")
     if combo.max_apical_lateral_deviation_mm is not None:
         lines.append(f"Sai lệch ngang chóp ước tính tối đa: {combo.max_apical_lateral_deviation_mm:.4f} mm")
     if combo.reason_codes:
@@ -1468,6 +1470,17 @@ class DrillProtocolPanel:
         eff_case_code = self._selected_case_code(case_code)
         seq = self._active_sequence()
         matched_combo = self._find_matching_combo(seq)
+        key_height = None
+        if seq is not None:
+            mode = getattr(getattr(seq, "kit", None), "guidance_type", None)
+            if mode is None:
+                raise SurgicalCardError("MISSING_GUIDANCE_TYPE")
+            if type(mode) is not str or mode not in ALLOWED_GUIDANCE_TYPES:
+                raise SurgicalCardError("INVALID_GUIDANCE_TYPE")
+            if mode == "sleeve_in_sleeve":
+                key_height = getattr(seq.kit, "key_height_mm", None)
+                if type(key_height) not in (int, float) or not 0 < key_height < math.inf:
+                    raise SurgicalCardError("key_height_mm: INVALID_KEY_HEIGHT")
 
         # Provenance is VERIFIED_VENDOR only when backed by a non-demo READY_FOR_L6 matrix
         # whose strict provenance & geometry match the active non-simulated vendor sequence.
@@ -1501,6 +1514,8 @@ class DrillProtocolPanel:
                 and _geom_close(seq.sleeve.offset_mm, matched_combo.sleeve_offset_mm)
                 and _geom_close(seq.sleeve.lip_height_mm, matched_combo.sleeve_lip_height_mm)
                 and _geom_close(seq.kit.drill_tip_length_mm, matched_combo.drill_tip_length_mm)
+                and key_height == matched_combo.key_height_mm
+                and seq.steps and seq.steps[-1].drill_stop_depth_mm == matched_combo.required_drill_length_mm
             ):
                 verified_vendor_active = True
         provenance_status = (
@@ -1549,6 +1564,7 @@ class DrillProtocolPanel:
                     sleeve_ref=sleeve_ref,
                     sleeve_height_mm=float(seq.sleeve.height_mm),
                     lip_height_mm=float(seq.sleeve.lip_height_mm),
+                    key_height_mm=key_height if key_height is not None else 0.0,
                     drill_tip_length_mm=float(seq.kit.drill_tip_length_mm),
                     longest_drill_length_mm=longest_len,
                     drill_steps=drill_steps,

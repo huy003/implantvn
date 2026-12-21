@@ -319,6 +319,7 @@ def build_verified_drilling_sequence_for_session(
             source=kit_source,
             catalog_version=meta_ver,
             drills=drills,
+            guidance_type=dk["guidance_type"],
             drill_stop=drill_stop,
             enforce_declared_order=True,
             document_revision=doc_rev,

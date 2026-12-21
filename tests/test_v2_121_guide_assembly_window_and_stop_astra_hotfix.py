@@ -207,6 +207,7 @@ def test_p1_04_undersized_seat_channel_blocked_without_and_with_catalog_kit(tmp_
         catalog_version="simulation",
         source="V2-121 synthetic kit",
         drills=drills,
+        guidance_type="c_stop",
         drill_stop=stop,
     )
     seq = build_drilling_sequence(plan_cat, sleeve_spec, kit, review)

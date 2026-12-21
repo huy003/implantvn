@@ -152,6 +152,7 @@ def _make_vendor_drilling_sequence(pose: EditPose):
             DrillSpec("VD-28", "twist", 2.8, 26.0),
             DrillSpec("VD-35", "final", 3.5, 26.0),
         ),
+        guidance_type="c_stop",
         drill_stop=stop,
     )
     review = review_catalog(saved, catalog)

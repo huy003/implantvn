@@ -57,6 +57,7 @@ import unicodedata
 from .catalog import (
     ALLOWED_GUIDANCE_TYPES,
     REQUIRED_UNIT,
+    VENDOR_STOP_TYPES,
     _PLACEHOLDER_TOKENS,
     _protocol_audit_error,
     scan_catalog_f06,
@@ -172,6 +173,8 @@ _FRACTION_STR_RE = re.compile(r"\A[+-]?[0-9]+(?:/[1-9][0-9]*)?\Z")
 COMPATIBILITY_REASON_CODES: Tuple[str, ...] = (
     "CROSS_KIT_MISMATCH",
     "MISSING_DRILL_PROTOCOL",
+    "MISSING_GUIDANCE_TYPE",
+    "MISSING_DRILL_STOP",
     "INVALID_DRILL_ROLE",
     "UNMODELLED_PARTIAL_DEPTH_ROLE",
     "DRILL_PROTOCOL_INVALID",
@@ -206,6 +209,13 @@ COMPATIBILITY_REASON_VI: Dict[str, str] = {
         "Bộ mũi khoan thiếu quy trình khoan (drill_protocol) khớp cặp implant và sleeve này "
         "hoặc thiếu đường kính mũi khoan cuối."
     ),
+    "MISSING_GUIDANCE_TYPE": (
+        "Bộ mũi khoan không khai báo kiểu cữ dừng (guidance_type) — chỉ hiển thị kích thước "
+        "để đối chiếu, không kết luận độ sâu khoan."
+    ),
+    "MISSING_DRILL_STOP": (
+        "Kiểu cữ rời (c_stop) nhưng thiếu thông số cữ dừng (drill_stop)."
+    ),
     "INVALID_DRILL_ROLE": (
         "Vai trò bước khoan không hợp lệ hoặc bị bỏ trống trong quy trình khoan."
     ),
@@ -214,8 +224,8 @@ COMPATIBILITY_REASON_VI: Dict[str, str] = {
         "(nhất quán R-CAT1-1)."
     ),
     "DRILL_PROTOCOL_INVALID": (
-        "Quy trình khoan không hợp lệ (trùng mã mũi, đường kính không tăng dần hoặc vượt "
-        "đường kính implant)."
+        "Quy trình khoan không hợp lệ (trùng mã mũi, đường kính không tăng dần, vượt đường "
+        "kính implant, thiếu chiều dài làm việc của bước khoan hoặc cao cữ khai báo khác W - R)."
     ),
     "DRILL_EXCEEDS_SLEEVE_ID": (
         "Đường kính mũi khoan cuối lớn hơn hoặc bằng lỗ trong ống dẫn (sleeve ID) — nguy cơ "
@@ -372,7 +382,7 @@ class _ParsedKit:
     has_structured_protocols: bool
     final_drill_diameter_mm: Optional[Fraction]
     extra_roles: Tuple[str, ...]
-    guidance_type: str
+    guidance_type: Optional[str]  # None: not declared. Never defaulted.
     key_height_mm: Optional[Fraction]
     stopper_diameter_mm: Optional[Fraction]
 
@@ -429,6 +439,7 @@ class CompatibilityCombo:
     warnings_vi: Tuple[str, ...]
     actual_vertical_clearance_exact: Optional[str] = None
     requires_doctor_confirmation: bool = True
+    key_height_mm: Optional[float] = None
 
     def to_dict(self) -> Dict[str, Any]:
         """Return a strictly JSON-serializable dict representation."""
@@ -453,6 +464,7 @@ class CompatibilityCombo:
             "final_drill_diameter_mm": self.final_drill_diameter_mm,
             "key_od_mm": self.key_od_mm,
             "key_id_mm": self.key_id_mm,
+            "key_height_mm": self.key_height_mm,
             "radial_clearance_mm": self.radial_clearance_mm,
             "radial_clearance_exact": self.radial_clearance_exact,
             "drill_to_key_radial_clearance_mm": self.drill_to_key_radial_clearance_mm,
@@ -1045,10 +1057,7 @@ def _parse_steps(raw_steps: Any, *, field_prefix: str, audit: dict, kit_tip: Fra
     error = _protocol_audit_error(allow, audit.get("two_step_rationale"))
     if error:
         raise KitCompatibilityError(error, "Invalid two-step protocol audit.")
-    # Legacy radial-only rows describe geometry without an executable sequence.
-    geometry_only = kit_tip == 0 and all(
-        type(s) is dict and "working_length_mm" not in s and "tip_length_mm" not in s for s in raw_steps)
-    if len(raw_steps) == 2 and not allow and not geometry_only:
+    if len(raw_steps) == 2 and not allow:
         raise KitCompatibilityError("SHORT_DRILL_PROTOCOL", "Two-step protocol needs explicit authorization.")
     parsed: List[_ParsedStep] = []
     for idx, entry in enumerate(raw_steps):
@@ -1150,15 +1159,18 @@ def _parse_kit(
                 avail_lengths.append(lf)
         avail_lengths.sort()
 
-    mode = kit_obj.get("guidance_type", "c_stop")
-    if type(mode) is not str or mode not in ALLOWED_GUIDANCE_TYPES:
-        raise KitCompatibilityError("INVALID_GUIDANCE_TYPE", "Unknown drill kit guidance type.")
-    if mode != "c_stop" and kit_obj.get("drill_stop") is not None:
-        raise KitCompatibilityError("CONFLICTING_GUIDANCE_FIELDS", "Only c_stop permits a separate drill_stop.")
-    # A zero nominal extension exists only in legacy matrix summaries. Never
-    # infer an envelope for a protocol with a declared step tip, even in demo mode.
+    # An absent guidance_type stays None: the row is still parsed so its
+    # dimensions can be shown, and _stop_decision blocks every combination.
+    mode: Optional[str] = None
+    if "guidance_type" in kit_obj:
+        mode = kit_obj["guidance_type"]
+        if type(mode) is not str or mode not in ALLOWED_GUIDANCE_TYPES:
+            raise KitCompatibilityError("INVALID_GUIDANCE_TYPE", "Unknown drill kit guidance type.")
+        if mode != "c_stop" and kit_obj.get("drill_stop") is not None:
+            raise KitCompatibilityError("CONFLICTING_GUIDANCE_FIELDS", "Only c_stop permits a separate drill_stop.")
+    # Only such an undeclared, display-only row may omit the tip envelope.
     proto_raw = kit_obj.get("drill_protocol")
-    nominal_only = "guidance_type" not in kit_obj and not _declares_step_tip(proto_raw)
+    nominal_only = mode is None and not _declares_step_tip(proto_raw)
     raw_tip = kit_obj.get("drill_tip_length_mm", 0 if nominal_only else None)
     drill_tip_mm = _parse_tip(raw_tip, nominal_only=nominal_only)
 
@@ -1324,6 +1336,42 @@ def _parse_kit(
     )
 
 
+def _stop_decision(
+    guidance_type: Optional[str],
+    working: Optional[Fraction],
+    reach: Fraction,
+    stop_tolerance: Fraction,
+    declared_collar: Optional[Fraction] = None,
+) -> Tuple[Tuple[str, ...], Optional[Fraction]]:
+    """The one depth rule for a drill step: ``(block reasons, collar)``.
+
+    ``collar`` is ``W - R`` and is returned only with no block reason. A
+    combination is compatible only when this clears its final step, so no
+    data source can reach ``compatible=True`` by another route. Exact
+    Fractions, no tolerance at the boundary:
+
+    * guidance type absent or unknown -> block;
+    * W absent -> block, W is never taken from another length or from R;
+    * W < R -> block;
+    * W == R -> block for ``c_stop``; a vendor stop passes with collar 0;
+    * W > R -> collar is W - R;
+    * a declared collar must equal W - R (absent is also accepted).
+    """
+    if type(guidance_type) is not str or guidance_type not in ALLOWED_GUIDANCE_TYPES:
+        return ("MISSING_GUIDANCE_TYPE",), None
+    if working is None:
+        return ("DRILL_PROTOCOL_INVALID",), None
+    gap = working - reach
+    reasons: List[str] = []
+    if gap < 0 or (gap == 0 and guidance_type not in VENDOR_STOP_TYPES):
+        reasons.append("DRILL_LENGTH_INSUFFICIENT")
+    elif gap > stop_tolerance:
+        reasons.append("DRILL_LENGTH_OUT_OF_STOP_TOLERANCE")
+    if declared_collar is not None and declared_collar != gap:
+        reasons.append("DRILL_PROTOCOL_INVALID")
+    return (tuple(reasons), None) if reasons else ((), gap)
+
+
 def _evaluate_combo(
     implant: _ParsedImplant,
     sleeve: _ParsedSleeve,
@@ -1478,6 +1526,8 @@ def _evaluate_combo(
     drill_to_key_radial: Optional[Fraction] = None
     clearance_mode = "missing"
 
+    if kit.guidance_type == "c_stop" and kit.drill_stop_inner_mm is None:
+        add_reason("MISSING_DRILL_STOP")
     if kit.drill_stop_inner_mm is not None and kit.drill_stop_outer_mm is not None:
         contact_diam = sleeve.lip_diameter_mm if sleeve.lip_diameter_mm is not None else sleeve.outer_diameter_mm
         if kit.drill_stop_inner_mm >= contact_diam or kit.drill_stop_outer_mm <= sleeve_id:
@@ -1530,8 +1580,11 @@ def _evaluate_combo(
     required_drill_len = (
         implant.length_mm + sleeve.offset_mm + sleeve.height_mm + sleeve.lip_height_mm + key_height
     )
-    longest_tip = max(s.tip_length_mm for s in matched_proto.steps) if matched_proto else kit.drill_tip_length_mm
-    required_reach_with_tip = required_drill_len + longest_tip
+    # The displayed reach, working length and collar must describe the same
+    # drill. Mouth opening below still accounts for the entire sequence.
+    steps = matched_proto.steps if matched_proto else ()
+    final_tip = steps[-1].tip_length_mm if steps else kit.drill_tip_length_mm
+    required_reach_with_tip = required_drill_len + final_tip
     free_drilling_dist = sleeve.offset_mm + implant.length_mm
 
     max_apical_dev: Optional[float] = None
@@ -1555,52 +1608,35 @@ def _evaluate_combo(
 
     matched_drill_len: Optional[Fraction] = None
     stop_collar_h: Optional[Fraction] = None
-    if not kit.available_drill_lengths_mm:
-        add_reason("MISSING_DRILL_LENGTHS")
-    else:
-        # Preserve nominal-only matrix matching. A fully specified protocol
-        # cannot use a flush collar even if another listed length is adequate.
-        nominal_only = kit.guidance_type == "c_stop" and (
-            matched_proto is None or all(s.working_length_mm is None for s in matched_proto.steps))
-        long_enough = [dl for dl in kit.available_drill_lengths_mm if dl > required_reach_with_tip
-                       or (nominal_only and dl == required_reach_with_tip)]
-        if not long_enough:
-            add_reason("DRILL_LENGTH_INSUFFICIENT")
-        else:
-            upper_bound = required_reach_with_tip + stop_tolerance
-            within_tol = [dl for dl in long_enough if dl <= upper_bound]
-            if not within_tol:
-                add_reason("DRILL_LENGTH_OUT_OF_STOP_TOLERANCE")
-            else:
-                matched_drill_len = within_tol[0]
-                stop_collar_h = matched_drill_len - required_reach_with_tip
-
     max_step_working_len: Optional[Fraction] = None
-    if matched_proto is not None:
-        avail_set = set(kit.available_drill_lengths_mm)
-        for step in matched_proto.steps:
-            step_reach = required_drill_len + step.tip_length_mm
-            upper_bound = step_reach + stop_tolerance
-            if step.working_length_mm is not None:
-                if max_step_working_len is None or step.working_length_mm > max_step_working_len:
-                    max_step_working_len = step.working_length_mm
-                if avail_set and step.working_length_mm not in avail_set:
-                    add_reason("DRILL_LENGTH_OUT_OF_STOP_TOLERANCE")
-                if step.working_length_mm <= step_reach:
-                    add_reason("DRILL_LENGTH_INSUFFICIENT")
-                elif step.working_length_mm > upper_bound:
-                    add_reason("DRILL_LENGTH_OUT_OF_STOP_TOLERANCE")
-                if (
-                    step.working_length_mm >= step_reach
-                    and step.collar_height_mm is not None
-                    and step.collar_height_mm != (step.working_length_mm - step_reach)
-                ):
-                    add_reason("DRILL_PROTOCOL_INVALID")
-            elif step.collar_height_mm is not None:
-                if matched_drill_len is not None and step.collar_height_mm != matched_drill_len - step_reach:
-                    add_reason("DRILL_PROTOCOL_INVALID")
-                elif step.collar_height_mm > stop_tolerance:
-                    add_reason("DRILL_LENGTH_OUT_OF_STOP_TOLERANCE")
+    avail_set = set(kit.available_drill_lengths_mm)
+    if not avail_set:
+        add_reason("MISSING_DRILL_LENGTHS")
+
+    # Every step, from every data source, goes through _stop_decision. A kit
+    # with no steps has no final W, and available lengths never stand in for it.
+    final_working: Optional[Fraction] = None
+    final_reasons, final_collar = _stop_decision(kit.guidance_type, None, required_reach_with_tip, stop_tolerance)
+    for step in steps:
+        working = step.working_length_mm
+        final_working = working
+        final_reasons, final_collar = _stop_decision(
+            kit.guidance_type, working, required_drill_len + step.tip_length_mm,
+            stop_tolerance, step.collar_height_mm,
+        )
+        for code in final_reasons:
+            add_reason(code)
+        if working is None:
+            continue
+        if max_step_working_len is None or working > max_step_working_len:
+            max_step_working_len = working
+        if avail_set and working not in avail_set:
+            add_reason("DRILL_LENGTH_OUT_OF_STOP_TOLERANCE")
+    for code in final_reasons:
+        add_reason(code)
+    if final_collar is not None and final_working in avail_set:
+        matched_drill_len = final_working
+        stop_collar_h = final_collar
 
     # 5. Posterior Mouth-Opening Feasibility (exact Fraction, including drill tip length)
     hp_head_h = kit.handpiece_head_height_mm
@@ -1613,7 +1649,8 @@ def _evaluate_combo(
     if hp_head_h is None:
         add_reason("HANDPIECE_HEAD_HEIGHT_MISSING")
     else:
-        total_vertical_clearance = required_reach_with_tip + hp_head_h
+        longest_tip = max((s.tip_length_mm for s in steps), default=kit.drill_tip_length_mm)
+        total_vertical_clearance = required_drill_len + longest_tip + hp_head_h
         effective_selected_len: Optional[Fraction] = matched_drill_len
         if max_step_working_len is not None:
             if effective_selected_len is None or max_step_working_len > effective_selected_len:
@@ -1640,7 +1677,12 @@ def _evaluate_combo(
         else:
             mouth_feasibility = "CLEAR"
 
-    compatible = len(reason_codes) == 0
+    if stop_collar_h is None and not reason_codes:
+        add_reason("DRILL_PROTOCOL_INVALID")
+    compatible = len(reason_codes) == 0 and stop_collar_h is not None
+    if not compatible:
+        # Retain the opening diagnostics above, but never recommend a blocked drill or stop.
+        matched_drill_len = stop_collar_h = None
     return CompatibilityCombo(
         implant_ref=implant.ref,
         implant_manufacturer=implant.manufacturer,
@@ -1662,6 +1704,7 @@ def _evaluate_combo(
         final_drill_diameter_mm=_frac_to_float(final_drill_diam) if final_drill_diam is not None else None,
         key_od_mm=_frac_to_float(eff_key_od) if eff_key_od is not None else None,
         key_id_mm=_frac_to_float(eff_key_id) if eff_key_id is not None else None,
+        key_height_mm=_frac_to_float(key_height) if key_height else None,
         radial_clearance_mm=_frac_to_float(radial_clearance) if radial_clearance is not None else None,
         radial_clearance_exact=_frac_to_exact_str(radial_clearance) if radial_clearance is not None else None,
         drill_to_key_radial_clearance_mm=(

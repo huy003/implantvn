@@ -100,6 +100,7 @@ def _populate_valid_staging(
                 "long_mm": 21.0,
                 "source": "AcmeFixtureDental IFU p.4",
             },
+            "guidance_type": "c_stop",
             "drill_stop": {
                 "inner_diameter_mm": 4.6,
                 "outer_diameter_mm": 6.2,

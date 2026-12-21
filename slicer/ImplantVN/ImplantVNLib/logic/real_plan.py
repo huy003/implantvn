@@ -247,6 +247,7 @@ def build_verified_drilling_sequence_for_session_impl(
         from dataclasses import asdict
         from ivn import real_setup
         from ivn.catalog import (
+            ALLOWED_GUIDANCE_TYPES,
             HandpiecePreset,
             _SHA256_LOWER_RE,
             _protocol_fields,
@@ -421,7 +422,8 @@ def build_verified_drilling_sequence_for_session_impl(
         cat_stop = dk.get("drill_stop")
         cat_lengths = dk.get("available_drill_lengths_mm")
         if (
-            not isinstance(cat_hp, dict)
+            protocol_fields["guidance_type"] not in ALLOWED_GUIDANCE_TYPES
+            or not isinstance(cat_hp, dict)
             or (protocol_fields["guidance_type"] == "c_stop" and not isinstance(cat_stop, dict))
             or (protocol_fields["guidance_type"] != "c_stop" and cat_stop is not None)
             or not isinstance(cat_drills, list)
@@ -705,6 +707,8 @@ def _verify_real_catalog_match(pose: EditPose, sequence: Any) -> Optional[str]:
             return "Thông số gờ (lip) của ống dẫn không khớp catalog thật"
 
     if canonical_mode:
+        if isinstance(raw_drill_kit, dict) and "guidance_type" not in raw_drill_kit:
+            return "MISSING_GUIDANCE_TYPE"
         if bundle_report is None or not (
             bundle_report.get("valid") is True
             and bundle_report.get("status") == "READY_FOR_L6"
@@ -792,7 +796,7 @@ def _verify_real_catalog_match(pose: EditPose, sequence: Any) -> Optional[str]:
 
         cat_stop = raw_drill_kit.get("drill_stop")
         seq_stop = getattr(kit, "drill_stop", None)
-        if raw_drill_kit.get("guidance_type", "c_stop") == "c_stop":
+        if raw_drill_kit["guidance_type"] == "c_stop":
             if not isinstance(cat_stop, dict) or seq_stop is None:
                 return "Thiếu đối chiếu cữ khoan (drill_stop) trong catalog thật"
             for skey in ("inner_diameter_mm", "outer_diameter_mm", "min_wall_mm", "opening_angle_deg"):
@@ -947,6 +951,10 @@ def _verify_real_catalog_match(pose: EditPose, sequence: Any) -> Optional[str]:
         or matched_kit["sleeve_ref"] != kit.sleeve_ref
     ):
         return "Không tìm thấy bộ khoan khớp (kit_ref, implant_ref, sleeve_ref) trong catalog thật của ca"
+    if "guidance_type" not in matched_kit:
+        return "MISSING_GUIDANCE_TYPE"
+    if matched_kit["guidance_type"] != kit.guidance_type:
+        return "INVALID_GUIDANCE_TYPE"
     cat_source = matched_kit.get("source")
     if is_untrusted_kit_source(cat_source) or kit.source != str(cat_source).strip():
         return "Nguồn bộ khoan không khớp nguồn xác thực trong catalog thật của ca"

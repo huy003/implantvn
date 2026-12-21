@@ -201,7 +201,7 @@ def simulated_window_stop(plan, vertices, teeth, spacing_mm):
               DrillSpec("sim42-F", "final", 2.8, 30.))
     kit = ProtocolKitSpec(defaults["drill_tip_mm"], (30.,), hp.kit_ref, (demo.catalog_ref,), hp,
                           implant_ref=demo.catalog_ref, sleeve_ref="sim42-S", catalog_version="simulation",
-                          source=source, drills=drills, drill_stop=stop)
+                          source=source, drills=drills, guidance_type="c_stop", drill_stop=stop)
     seq = build_drilling_sequence(demo, sleeve, kit, review_catalog(saved, catalog))
     return WindowDrillStop(seq, 1, _t3(plan.platform_lps - np.mean(teeth, axis=0)), relief)
 

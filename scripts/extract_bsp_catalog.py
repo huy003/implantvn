@@ -4,26 +4,26 @@ thành DỮ LIỆU THAM CHIẾU NỘI BỘ (cột nguồn trung tính ``source``
 
 Giới hạn cứng (không được vượt):
 - Không giải mã, không vượt DRM/giấy phép/kích hoạt, không đăng nhập hay tải từ máy chủ.
-- Chỉ đọc BẢN SAO của tệp ``catalog_*.bsc`` sau khi khôi phục chữ ký bản ghi ZIP bị đổi
+- Chỉ đọc bản sao trong RAM của tệp ``catalog_*.bsc`` có chữ ký bản ghi ZIP bị đổi
   (4 byte đầu mỗi local-file-header = 4 byte đầu của tệp). Dữ liệu vẫn là deflate thô.
-- Không bao giờ đọc/in/lưu giá trị cột ``vendors.password``: câu CREATE/INSERT của bảng có
-  cột ``password`` bị viết lại (bỏ cột) TRƯỚC khi thực thi và không được ghi log.
+- Che trường password trong INSERT trước khi giải mã SQL, bỏ cột trước khi thực thi.
+  Không ghi log, lưu bản sao .bsc hoặc ghi dump ra đĩa.
 - Không đụng vào tệp thực thi.
 
 Đầu ra (ngoài repo, mặc định ``<Desktop>/implant/bsr_catalog_extract``):
-  raw/…                         bản sao tệp catalog + bản giải nén (sha256 trong manifest.json)
+  raw/…                         handpieces.xml và các mục cho phép sau giải nén
   manifest.json                 sha256 của archive và mọi tệp trích/giải nén
   bsp_catalog.sqlite            CSDL chỉ-đọc, KHÔNG có cột password
   staging/<vendor>/*.csv        bố cục cột S3-CAT-5 + ``source`` + ``source_detail``
 
-Dữ liệu này KHÔNG được đưa vào catalog có chữ ký bác sĩ: cổng ở ``ivn/catalog.py`` từ chối
-mọi bản ghi/bundle có nguồn BlueSky.
+Chỉ dùng để đối chiếu nội bộ. Loader không tự chặn theo nguồn BlueSky.
 """
 from __future__ import annotations
 
 import argparse
 import csv
 import hashlib
+import io
 import json
 import os
 import re
@@ -35,7 +35,7 @@ import tempfile
 import time
 import zlib
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple, Union
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
@@ -58,7 +58,7 @@ ARCHIVE_MEMBERS = (
 MAIN_BSC_NAME = "catalog_8_10.bsc"
 DUMP_MEMBER = "data/dbdump.sql"
 # Chỉ các tệp này được ghi ra đĩa sau giải nén (tên khác chỉ được kiểm CRC rồi bỏ).
-# KHÔNG ghi dbdump.sql ra đĩa: nó chứa cột password dạng rõ; chỉ nạp trong bộ nhớ đã bỏ cột.
+# dbdump.sql chỉ đi qua bộ lọc INSERT, không ghi ra đĩa.
 WRITE_MEMBERS = ("data/create.sql", "version.txt", "packages.txt", "supportedKits.xml")
 DEFAULT_VENDORS = ("OSSTEM", "Dentium", "Straumann")
 PASSWORD_COLUMN = "password"
@@ -103,21 +103,58 @@ def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def _is_inside(child: Path, parent: Path) -> bool:
+def _git_path(directory: Path, flag: str) -> Optional[Path]:
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     try:
-        child.relative_to(parent)
-        return True
-    except ValueError:
-        return False
+        proc = subprocess.run(
+            ["git", "-C", str(directory), "rev-parse", flag], capture_output=True,
+            env={**env, "PYTHONUTF8": "1"},
+        )
+    except FileNotFoundError:
+        return None  # Portable installations may have no Git executable.
+    if proc.returncode or not proc.stdout.strip():
+        return None
+    return (directory / os.fsdecode(proc.stdout.rstrip(b"\r\n"))).resolve()
 
 
 def validate_out_dir(out: Path, *, repo_root: Path = REPO_ROOT) -> Path:
     """Từ chối mọi đường dẫn nằm trong repo (dữ liệu BlueSky không được vào git)."""
-    resolved = Path(os.path.realpath(str(out)))
-    repo = Path(os.path.realpath(str(repo_root)))
-    if resolved == repo or _is_inside(resolved, repo):
+    resolved = out.resolve()
+    repo = repo_root.resolve()
+    ancestors = (resolved, *resolved.parents)
+    existing = next((p for p in ancestors if p.is_dir()), None)
+    if existing is None:
+        raise OutPathError("Không xác định được thư mục cha của đầu ra.")
+    checkout = _git_path(existing, "--show-toplevel")
+    common = _git_path(repo, "--git-common-dir")
+    roots = [repo]
+    if common is not None and common.name == ".git":
+        roots.append(common.parent)
+    # samefile also catches APFS case aliases, including a missing leaf under
+    # an existing differently cased directory. A .git file marks linked trees.
+    def inside(root: Path) -> bool:
+        return resolved.is_relative_to(root) or (
+            root.exists() and any(p.exists() and p.samefile(root) for p in ancestors)
+        )
+
+    if checkout is not None or any((p / ".git").exists() for p in ancestors) or any(map(inside, roots)):
         raise OutPathError("Từ chối: thư mục đầu ra nằm trong repo; dữ liệu BlueSky phải ở ngoài repo.")
     return resolved
+
+
+def output_path(out: Path, *parts: str) -> Path:
+    """Keep generated files below the checked root even on a reused output tree."""
+    root = out.resolve()
+    path = out.joinpath(*parts)
+    resolved = path.resolve()
+    if not resolved.is_relative_to(root) or path.is_symlink() or (path.is_file() and path.stat().st_nlink > 1):
+        raise OutPathError("Từ chối liên kết chuyển hướng đầu ra.")
+    for directory in (resolved, *resolved.parents):
+        if (directory / ".git").exists():
+            raise OutPathError("Thư mục đầu ra chứa checkout Git.")
+        if directory == root:
+            break
+    return path
 
 
 # --------------------------------------------------------------------------------------
@@ -128,8 +165,73 @@ _LOCAL_STRUCT = struct.Struct("<HHHHHIIIHH")
 _DD_SIG = b"PK\x07\x08"
 
 
-def read_bsc(data: bytes) -> Dict[str, bytes]:
-    """Đọc bản sao .bsc trong bộ nhớ; trả {tên: nội dung}. Sai CRC/cấu trúc → BscError (cả tệp bị loại).
+def _inflate(data: memoryview) -> Iterator[Tuple[int, bytes]]:
+    """Yield compressed offset and output chunk. Never inflate the full dump at once."""
+    decoder = zlib.decompressobj(-15)
+    for start in range(0, len(data), 16384):
+        block = data[start:start + 16384]
+        try:
+            chunk = decoder.decompress(block)
+        except zlib.error:
+            raise BscError("Dữ liệu deflate hỏng.") from None
+        yield start + len(block) - len(decoder.unused_data), chunk
+        if decoder.eof:
+            return
+    raise BscError("Luồng deflate không kết thúc.")
+
+
+def _dump_statements(data: memoryview) -> Iterator[bytearray]:
+    """Split the dump at unquoted semicolons, including across deflate blocks."""
+    pending = bytearray()
+    quoted = False
+    for _, chunk in _inflate(data):
+        start = 0
+        for token in re.finditer(rb"[';]", chunk):
+            if token[0] == b"'":
+                quoted = not quoted  # Escaped '' toggles twice.
+            elif not quoted:
+                pending.extend(chunk[start:token.end()])
+                yield pending
+                pending = bytearray()
+                start = token.end()
+        pending.extend(chunk[start:])
+    if pending.strip():
+        raise BscError("Dump kết thúc giữa một câu lệnh.")
+
+
+def _dump_lines(data: memoryview) -> Iterator[str]:
+    """Mask a password by byte offsets before producing any SQL text."""
+    layouts: Dict[str, Tuple[int, Optional[int]]] = {"sqlite_sequence": (2, None)}
+    try:
+        for raw in _dump_statements(data):
+            if raw.startswith(b"\xef\xbb\xbf"):
+                del raw[:3]
+            if raw.lstrip()[:6].upper() == b"INSERT":
+                insert = _INSERT_BYTES_RE.fullmatch(raw)
+                if not insert:
+                    raise BscError("Không phân tích được INSERT.")
+                table = insert[1].decode("ascii").lower()
+                if table not in layouts:
+                    raise BscError("INSERT thiếu khai báo bảng.")
+                count, password = layouts[table]
+                if password is not None:
+                    start, end = insert.span(2)
+                    spans = list(_field_spans(memoryview(raw)[start:end]))
+                    if len(spans) != count:
+                        raise BscError("Số trường INSERT không khớp CREATE.")
+                    left, right = spans[password]
+                    raw[start + left:start + right] = b"NULL"
+            stmt = raw.decode("utf-8").strip()
+            if stmt.upper().startswith("CREATE TABLE"):
+                table, count, password, _ = _table_layout(stmt)
+                layouts[table] = count, password
+            yield stmt + "\n"
+    except UnicodeDecodeError:
+        raise BscError("Dump không phải UTF-8.") from None
+
+
+def read_bsc(data: bytes, *, hashes: Optional[Dict[str, str]] = None) -> Dict[str, Union[bytes, Iterator[str]]]:
+    """Verify the entire archive before exposing the SQL dump as a line iterator.
 
     Chữ ký local header = 4 byte đầu tệp. Kích thước trong local header = 0 (data descriptor),
     nên giải nén deflate thô từ đầu dữ liệu và lấy ``unused_data`` làm ranh giới.
@@ -137,7 +239,7 @@ def read_bsc(data: bytes) -> Dict[str, bytes]:
     if len(data) < 34:
         raise BscError("Tệp .bsc quá ngắn.")
     sig = bytes(data[:4])
-    out: Dict[str, bytes] = {}
+    out: Dict[str, Union[bytes, Iterator[str]]] = {}
     pos = 0
     n = len(data)
     view = memoryview(data)
@@ -157,27 +259,27 @@ def read_bsc(data: bytes) -> Dict[str, bytes]:
         if method != 8:
             raise BscError("Phương thức nén không phải deflate (8).")
         has_dd = bool(flag & 0x0008)
-        dobj = zlib.decompressobj(-15)
-        try:
-            payload = dobj.decompress(view[data_start:])
-        except zlib.error:
-            raise BscError("Dữ liệu deflate hỏng.")
-        if not dobj.eof:
-            raise BscError("Luồng deflate không kết thúc.")
-        consumed = (n - data_start) - len(dobj.unused_data)
+        digest = hashlib.sha256()
+        payload = bytearray()
+        crc_actual = size = 0
+        for consumed, chunk in _inflate(view[data_start:]):
+            crc_actual = zlib.crc32(chunk, crc_actual)
+            size += len(chunk)
+            digest.update(chunk)
+            if name != DUMP_MEMBER:
+                payload.extend(chunk)
         nxt = data_start + consumed
-        crc_actual = zlib.crc32(payload) & 0xFFFFFFFF
         if has_dd:
             if bytes(view[nxt:nxt + 4]) != _DD_SIG or nxt + 16 > n:
                 raise BscError("Thiếu data descriptor.")
             crc_d, csize_d, usize_d = struct.unpack("<III", bytes(view[nxt + 4:nxt + 16]))
-            if csize_d != consumed or usize_d != len(payload):
+            if csize_d != consumed or usize_d != size:
                 raise BscError("Kích thước trong data descriptor không khớp.")
             expected = crc_d
             pos = nxt + 16
         else:
             expected = crc_h
-            if csize_h != consumed or usize_h != len(payload):
+            if csize_h != consumed or usize_h != size:
                 raise BscError("Kích thước trong local header không khớp.")
             pos = nxt
         if crc_actual != expected:
@@ -185,7 +287,9 @@ def read_bsc(data: bytes) -> Dict[str, bytes]:
         if name in out:
             raise BscError("Tên mục trùng lặp.")
         if not name.endswith("/"):
-            out[name] = payload
+            if hashes is not None:
+                hashes[name] = digest.hexdigest()
+            out[name] = _dump_lines(view[data_start:nxt]) if name == DUMP_MEMBER else bytes(payload)
     if not out:
         raise BscError("Không đọc được mục nào.")
     return out
@@ -195,42 +299,40 @@ def read_bsc(data: bytes) -> Dict[str, bytes]:
 # Dump SQL -> SQLite (không password)
 # --------------------------------------------------------------------------------------
 
-def _split_top_level(text: str) -> List[str]:
-    """Tách theo dấu phẩy ở mức ngoài cùng (tôn trọng '...' với '' và ngoặc)."""
-    parts: List[str] = []
+def _field_spans(text: Union[str, memoryview]) -> Iterator[Tuple[int, int]]:
+    """Locate top-level fields without copying or decoding their contents."""
     depth = 0
     in_q = False
     start = 0
-    i = 0
-    n = len(text)
-    while i < n:
-        c = text[i]
-        if in_q:
-            if c == "'":
-                if i + 1 < n and text[i + 1] == "'":
-                    i += 1
-                else:
-                    in_q = False
-        else:
-            if c == "'":
-                in_q = True
-            elif c == "(":
-                depth += 1
-            elif c == ")":
-                depth -= 1
-            elif c == "," and depth == 0:
-                parts.append(text[start:i])
-                start = i + 1
-        i += 1
+    quote, opening, closing, comma = "'()," if isinstance(text, str) else b"'(),"
+    for i, c in enumerate(text):
+        if c == quote:
+            in_q = not in_q
+        elif in_q:
+            continue
+        elif c == opening:
+            depth += 1
+        elif c == closing:
+            depth -= 1
+            if depth < 0:
+                raise BscError("Dư dấu đóng ngoặc trong câu lệnh SQL.")
+        elif c == comma and depth == 0:
+            yield start, i
+            start = i + 1
     if in_q or depth != 0:
         raise BscError("Câu lệnh SQL không cân (ngoặc/nháy).")
-    parts.append(text[start:])
-    return parts
+    yield start, len(text)
 
 
-def iter_sql_statements(text: str) -> Iterator[str]:
+SqlInput = Union[str, Iterable[str]]
+
+
+def iter_sql_statements(text: SqlInput) -> Iterator[str]:
     buf: List[str] = []
-    for line in text.splitlines(keepends=True):
+    lines = io.StringIO(text) if isinstance(text, str) else text
+    for index, line in enumerate(lines):
+        if index == 0:
+            line = line.lstrip("\ufeff")
         buf.append(line)
         if line.rstrip().endswith(";"):
             stmt = "".join(buf)
@@ -243,6 +345,7 @@ def iter_sql_statements(text: str) -> Iterator[str]:
 
 _CREATE_RE = re.compile(r'^CREATE TABLE\s+(?:IF NOT EXISTS\s+)?["`\[]?(\w+)["`\]]?\s*\((.*)\)\s*;?\s*$', re.DOTALL | re.IGNORECASE)
 _INSERT_RE = re.compile(r'^INSERT INTO\s+["`\[]?(\w+)["`\]]?\s+VALUES\s*\((.*)\)\s*;\s*$', re.DOTALL | re.IGNORECASE)
+_INSERT_BYTES_RE = re.compile(rb"^\s*" + _INSERT_RE.pattern[1:].encode("ascii"), re.DOTALL | re.IGNORECASE)
 _CONSTRAINT_WORDS = ("PRIMARY", "UNIQUE", "FOREIGN", "CHECK", "CONSTRAINT")
 
 
@@ -250,8 +353,8 @@ def _column_name(item: str) -> Optional[str]:
     tok = item.strip()
     if not tok:
         return None
-    if tok[0] in "\"`[":
-        close = {'"': '"', "`": "`", "[": "]"}[tok[0]]
+    if tok[0] in "'\"`[":
+        close = "]" if tok[0] == "[" else tok[0]
         end = tok.find(close, 1)
         return tok[1:end] if end > 0 else None
     first = tok.split(None, 1)[0]
@@ -262,10 +365,30 @@ def _has_table(db: sqlite3.Connection, name: str) -> bool:
     return db.execute("SELECT 1 FROM sqlite_master WHERE name=?", (name,)).fetchone() is not None
 
 
-def load_dump_without_password(sql_text: str, db: sqlite3.Connection) -> Dict[str, Any]:
+def _table_layout(stmt: str) -> Tuple[str, int, Optional[int], List[str]]:
+    match = _CREATE_RE.fullmatch(stmt)
+    if not match:
+        raise BscError("Không phân tích được CREATE TABLE.")
+    body = match[2]
+    keep = []
+    count = 0
+    password = None
+    for start, end in _field_spans(body):
+        item = body[start:end]
+        name = _column_name(item)
+        if name is not None and name.lower() == PASSWORD_COLUMN:
+            if password is not None:
+                raise BscError("Cột password trùng lặp.")
+            password = count
+        else:
+            keep.append(item)
+        if name is not None:
+            count += 1
+    return match[1].lower(), count, password, keep
+
+
+def load_dump_without_password(sql_text: SqlInput, db: sqlite3.Connection) -> Dict[str, Any]:
     """Thực thi dump vào ``db`` sau khi bỏ cột password; trả thống kê (không chứa giá trị)."""
-    if sql_text.startswith("﻿"):
-        sql_text = sql_text[1:]
     password_idx: Dict[str, int] = {}
     ncols: Dict[str, int] = {}
     rows_per_table: Dict[str, int] = {}
@@ -273,104 +396,119 @@ def load_dump_without_password(sql_text: str, db: sqlite3.Connection) -> Dict[st
     db.isolation_level = None
     db.execute("BEGIN")
     for stmt in iter_sql_statements(sql_text):
-        up = stmt.lstrip().upper()
+        up = stmt[:len('DELETE FROM "SQLITE_SEQUENCE";')].upper()
         if up.rstrip(";").strip() == 'DELETE FROM "SQLITE_SEQUENCE"':
             db.execute('DELETE FROM "sqlite_sequence";') if _has_table(db, "sqlite_sequence") else None
             continue
         if not up.startswith(_ALLOWED_STATEMENT_PREFIXES):
-            raise BscError("Câu lệnh ngoài danh sách cho phép: " + up.split(None, 1)[0][:20])
+            raise BscError("Câu lệnh ngoài danh sách cho phép.")
         if up.startswith(("BEGIN", "COMMIT")):
             continue
         if up.startswith("CREATE TABLE"):
-            m = _CREATE_RE.match(stmt)
-            if not m:
-                raise BscError("Không phân tích được CREATE TABLE.")
-            tname, body = m.group(1), m.group(2)
-            items = _split_top_level(body)
-            cols: List[Optional[str]] = []
-            keep: List[str] = []
-            col_pos = -1
-            for it in items:
-                cname = _column_name(it)
-                if cname is None:
-                    keep.append(it)
-                    continue
-                col_pos += 1
-                cols.append(cname)
-                if cname.lower() == PASSWORD_COLUMN:
-                    password_idx[tname] = col_pos
-                    continue
-                keep.append(it)
-            ncols[tname] = len(cols)
-            if tname in password_idx:
+            tname, count, password, keep = _table_layout(stmt)
+            ncols[tname] = count
+            if password is not None:
+                password_idx[tname] = password
                 stmt = 'CREATE TABLE "%s" (%s);' % (tname, ",".join(keep))
         elif up.startswith("INSERT INTO"):
             m = _INSERT_RE.match(stmt)
             if not m:
                 raise BscError("Không phân tích được INSERT.")
-            tname = m.group(1)
+            tname = m.group(1).lower()
             rows_per_table[tname] = rows_per_table.get(tname, 0) + 1
             if tname in password_idx:
-                vals = _split_top_level(m.group(2))
-                if len(vals) != ncols.get(tname, -1):
+                # Only single-row INSERTs are supported. Reject extra tuples
+                # before removing the field to avoid passing any unfiltered row.
+                body = m[2]
+                spans = list(_field_spans(body))
+                if len(spans) != ncols.get(tname, -1):
                     raise BscError("Số trường INSERT không khớp CREATE (bảng %s)." % tname)
-                del vals[password_idx[tname]]
+                del spans[password_idx[tname]]
+                vals = [body[start:end] for start, end in spans]
                 stmt = 'INSERT INTO "%s" VALUES(%s);' % (tname, ",".join(vals))
         try:
             db.execute(stmt)
         except sqlite3.Error as exc:
-            raise BscError("SQLite từ chối một câu lệnh (%s)." % type(exc).__name__)
+            raise BscError("SQLite từ chối một câu lệnh (%s)." % type(exc).__name__) from None
+        if up.startswith("CREATE TABLE"):
+            # Reject any column spelling the parser missed before the first INSERT.
+            _check_table_columns(db, tname)
         stmts += 1
     db.execute("COMMIT")
     return {"statements": stmts, "rows_per_table": rows_per_table, "password_columns_dropped": sorted(password_idx)}
 
 
+def _check_table_columns(db: sqlite3.Connection, tname: str) -> None:
+    for col in db.execute('PRAGMA table_info("%s")' % tname.replace('"', '""')):
+        if str(col[1]).lower() == PASSWORD_COLUMN:
+            raise BscError("CSDL đầu ra vẫn còn cột password.")
+
+
 def assert_no_password_column(db: sqlite3.Connection) -> None:
-    for (tname,) in db.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall():
-        for col in db.execute('PRAGMA table_info("%s")' % tname.replace('"', '""')).fetchall():
-            if str(col[1]).lower() == PASSWORD_COLUMN:
-                raise BscError("CSDL đầu ra vẫn còn cột password.")
+    for (tname,) in db.execute("SELECT name FROM sqlite_master WHERE type='table'"):
+        _check_table_columns(db, tname)
 
 
-def build_sqlite(sql_text: str, db_path: Path) -> Dict[str, Any]:
+def _check_catalog_schema(db: sqlite3.Connection, vendors_spec: str) -> None:
+    """Require columns used by staging and crosswalk before replacing any file."""
+    required = {
+        "implants": "implantID vendor_name length occlusal_diameter appical_diameter",
+        "implant_platforms": "implantID platformID",
+        "platforms": "platformID platform_name",
+        "kits": "kit_name vendor_name is_old_kit is_default_old_kit is_custom",
+        "implant_kits": "implantID kit_name metal_cylinderID offset",
+        "metal_cylinders": "metal_cylinderID bsb_part_id height outer_diameter inner_diameter lip_height",
+        "drills": "drillID length",
+        "drill_sequences": "implantID kit_name sequence_no ord drillID",
+    }
+    for table, columns in required.items():
+        actual = {r[1].lower() for r in db.execute(f'PRAGMA table_info("{table}")')}
+        if not set(columns.lower().split()) <= actual:
+            raise BscError(f"Catalog thiếu bảng hoặc cột bắt buộc trong {table}.")
+    if not select_vendors(db, vendors_spec):
+        raise BscError("Catalog không có hãng implant để trích.")
+
+
+def build_sqlite(sql_text: SqlInput, db_path: Path, *, vendors_spec: str = "all") -> Dict[str, Any]:
     """Dựng ``bsp_catalog.sqlite`` (ghi tệp tạm rồi đổi tên, chmod chỉ-đọc)."""
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = db_path.with_name(db_path.name + ".tmp")
-    for p in (tmp, db_path):
-        if p.exists():
-            p.chmod(0o644)
-            p.unlink()
-    conn = sqlite3.connect(str(tmp))
-    try:
-        stats = load_dump_without_password(sql_text, conn)
-        assert_no_password_column(conn)
-    except BaseException:
-        conn.close()
-        tmp.unlink(missing_ok=True)
-        raise
-    conn.close()
-    os.replace(str(tmp), str(db_path))
-    db_path.chmod(0o444)
-    return stats
+    with tempfile.TemporaryDirectory(dir=db_path.parent) as work:
+        tmp = Path(work) / db_path.name
+        conn = sqlite3.connect(str(tmp))
+        try:
+            stats = load_dump_without_password(sql_text, conn)
+            assert_no_password_column(conn)
+            _check_catalog_schema(conn, vendors_spec)
+        finally:
+            conn.close()
+        tmp.chmod(0o444)
+        # Windows refuses replacement of a read-only destination.
+        old_mode = db_path.stat().st_mode if os.name == "nt" and db_path.exists() else None
+        if old_mode is not None:
+            db_path.chmod(0o644)
+        try:
+            os.replace(tmp, db_path)
+        except OSError:
+            if old_mode is not None:
+                db_path.chmod(old_mode)
+            raise
+        return stats
 
 
 # --------------------------------------------------------------------------------------
 # Trích từ archive
 # --------------------------------------------------------------------------------------
 
-def extract_catalog_files(archive: Path, dest: Path) -> List[Path]:
-    """Giải nén BẢN SAO các tệp catalog bằng tar (bsdtar) vào ``dest``."""
-    dest.mkdir(parents=True, exist_ok=True)
-    cmd = ["tar", "-xf", str(archive), "-C", str(dest), *ARCHIVE_MEMBERS]
+def _read_archive_member(archive: Path, member: str) -> bytes:
+    """Read one member via stdout. Never persist the compressed database."""
+    cmd = ["tar", "-xOf", str(archive), member]
     proc = subprocess.run(cmd, check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                           env={**os.environ, "PYTHONUTF8": "1"})
     if proc.returncode != 0:
         raise BscError("tar không giải nén được archive (mã %d)." % proc.returncode)
-    files = [dest / m for m in ARCHIVE_MEMBERS]
-    for f in files:
-        if not f.is_file():
-            raise BscError("Archive thiếu mục: " + f.name)
-    return files
+    if not proc.stdout:
+        raise BscError("Archive thiếu mục: " + member)
+    return proc.stdout
 
 
 # --------------------------------------------------------------------------------------
@@ -413,6 +551,7 @@ def select_vendors(db: sqlite3.Connection, spec: str) -> List[str]:
 
 
 def _write_csv(path: Path, columns: Sequence[str], rows: List[Dict[str, str]]) -> None:
+    output_path(path.parent, path.name)
     with open(path, "w", encoding="utf-8", newline="") as fh:
         w = csv.writer(fh, lineterminator="\n")
         w.writerow(columns)
@@ -487,63 +626,68 @@ def run_extraction(archive: Path, out: Path, vendors_spec: str = ",".join(DEFAUL
     """Chạy toàn bộ quy trình. ``bsc_override`` (dùng cho test) bỏ qua bước tar và đọc thẳng bản sao .bsc."""
     t0 = time.time()
     out = validate_out_dir(out, repo_root=repo_root)
-    raw_dir = out / "raw"
-    raw_dir.mkdir(parents=True, exist_ok=True)
     manifest: Dict[str, Any] = {"schema": "implantvn.bsp_catalog_extract_manifest/1", "source": SOURCE_NAME,
                                 "files": {}, "timings_s": {}}
     if bsc_override is None:
         manifest["archive"] = {"name": archive.name, "size": archive.stat().st_size, "sha256": sha256_file(archive)}
         manifest["timings_s"]["sha256_archive"] = round(time.time() - t0, 2)
         t1 = time.time()
-        extracted = extract_catalog_files(archive, raw_dir)
+        bsc_data = _read_archive_member(archive, ARCHIVE_MEMBERS[0])
+        handpieces = _read_archive_member(archive, ARCHIVE_MEMBERS[1])
         manifest["timings_s"]["tar_extract"] = round(time.time() - t1, 2)
-        bsc_path = raw_dir / ARCHIVE_MEMBERS[0]
+        target = output_path(out, "raw", ARCHIVE_MEMBERS[1])
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(handpieces)
+        manifest["files"][target.relative_to(out).as_posix()] = {
+            "sha256": sha256_bytes(handpieces), "size": len(handpieces)}
     else:
-        bsc_path = raw_dir / MAIN_BSC_NAME
-        bsc_path.write_bytes(Path(bsc_override).read_bytes())
-        extracted = [bsc_path]
-    for f in extracted:
-        manifest["files"][str(f.relative_to(out).as_posix())] = {"sha256": sha256_file(f), "size": f.stat().st_size}
+        bsc_data = bsc_override.read_bytes()
+    manifest["catalog"] = {"name": MAIN_BSC_NAME, "sha256": sha256_bytes(bsc_data), "size": len(bsc_data)}
 
     t2 = time.time()
-    members = read_bsc(bsc_path.read_bytes())   # CRC sai -> BscError, không ghi gì thêm
-    dec_dir = raw_dir / "decompressed"
-    dec_dir.mkdir(parents=True, exist_ok=True)
+    hashes: Dict[str, str] = {}
+    members = read_bsc(bsc_data, hashes=hashes)
     for name in WRITE_MEMBERS:
         if name in members:
-            target = dec_dir / name
+            target = output_path(out, "raw", "decompressed", name)
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(members[name])
+            payload = members[name]
+            if not isinstance(payload, bytes):
+                raise BscError("Không được ghi dump.")
+            target.write_bytes(payload)
             manifest["files"][str(target.relative_to(out).as_posix())] = {
-                "sha256": sha256_bytes(members[name]), "size": len(members[name])}
+                "sha256": hashes[name], "size": len(payload)}
     # sha256 của MỌI mục đã giải nén (kể cả mục không ghi ra đĩa), để đối chiếu.
-    manifest["bsc_members"] = {n: sha256_bytes(b) for n, b in sorted(members.items())}
+    manifest["bsc_members"] = hashes
     manifest["timings_s"]["read_bsc"] = round(time.time() - t2, 2)
-    if DUMP_MEMBER not in members:
+    dump = members.get(DUMP_MEMBER)
+    if dump is None or isinstance(dump, bytes):
         raise BscError("Thiếu data/dbdump.sql trong catalog.")
-    version = members.get("version.txt", b"").decode("utf-8", "replace").strip().split()
+    version_txt = members.get("version.txt", b"")
+    version = version_txt.decode("utf-8", "replace").strip().split() if isinstance(version_txt, bytes) else []
     detail = "catalog %s (%s)" % (version[0], version[1]) if len(version) == 2 else "catalog (không rõ phiên bản)"
     manifest["version_txt"] = " ".join(version)
 
     t3 = time.time()
-    db_path = out / "bsp_catalog.sqlite"
-    stats = build_sqlite(members[DUMP_MEMBER].decode("utf-8"), db_path)
+    db_path = output_path(out, "bsp_catalog.sqlite")
+    stats = build_sqlite(dump, db_path, vendors_spec=vendors_spec)
     manifest["timings_s"]["build_sqlite"] = round(time.time() - t3, 2)
     manifest["sqlite"] = {"sha256": sha256_file(db_path), "rows_per_table": stats["rows_per_table"],
                           "password_columns_dropped": stats["password_columns_dropped"]}
 
     t4 = time.time()
-    conn = sqlite3.connect("file:%s?mode=ro" % db_path.as_posix(), uri=True)
+    conn = sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True)
     try:
         counts: Dict[str, Dict[str, int]] = {}
         for v in select_vendors(conn, vendors_spec):
-            counts[v] = write_staging(conn, v, out / "staging" / safe_dirname(v), detail)
+            counts[v] = write_staging(conn, v, output_path(out, "staging", safe_dirname(v)), detail)
     finally:
         conn.close()
     manifest["staging_counts"] = counts
     manifest["timings_s"]["staging"] = round(time.time() - t4, 2)
     manifest["timings_s"]["total"] = round(time.time() - t0, 2)
-    (out / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    output_path(out, "manifest.json").write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return manifest
 
 
