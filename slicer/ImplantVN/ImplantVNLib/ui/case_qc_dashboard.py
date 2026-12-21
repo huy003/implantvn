@@ -2059,12 +2059,17 @@ def collect_live_case_qc_inputs(shell: Any) -> Dict[str, Any]:
                 anat_items.append({"status": "UNKNOWN", "reason_code": "RBH_UNCERTIFIED"})
     canal_panel = getattr(shell, "canal_panel", None)
     if canal_panel is not None:
-        draft = getattr(canal_panel, "draft", None)
-        if draft is not None:
-            path_obj = getattr(draft, "path", None)
-            pts = getattr(path_obj, "points", None)
-            if pts is not None and len(pts) >= 2:
+        if hasattr(canal_panel, "minimum_draft_points"):
+            count = canal_panel.minimum_draft_points
+        else:  # Single-canal panel integrations.
+            path = getattr(getattr(canal_panel, "draft", None), "path", None)
+            pts = getattr(path, "points", None)
+            count = None if pts is None else len(pts)
+        if count is not None:
+            if count >= 2:
                 anat_items.append({"status": "PASS", "reason_code": "READY_VERIFIED"})
+            else:
+                anat_items.append({"status": "UNKNOWN", "reason_code": "MASK_UNCERTIFIED"})
     anat_agg = _aggregate_live_diagnostics(
         anat_items,
         default_fail_code="CANAL_CLEARANCE_FAIL",

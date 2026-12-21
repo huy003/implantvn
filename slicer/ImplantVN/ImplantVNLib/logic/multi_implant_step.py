@@ -44,6 +44,7 @@ from ivn.guide import DrillDepth, DrillKitSpec, LipSpec, SleeveSpec, drill_depth
 from ivn.multi_implant import EXACT, CommonPathCheck, ImplantSite, check_common_insertion_path
 
 from .implant_edit import CLINICIAN_CANAL_INPUT, EditPose, _unit, clinician_canal_for, perpendicular_basis
+from .session_state import CANAL_IDS
 
 MAX_MULTI_SITES = 8
 _LOG = logging.getLogger(__name__)
@@ -382,7 +383,7 @@ def resolve_clinician_canal(
     """V2-54: resolve live Step-3 clinician canal via V2-50's shared ``clinician_canal_for``.
 
     Runs on the UI/caller thread (before submitting work to the background thread) so MRML
-    reads never cross thread boundaries. Returns ``(CanalPath, None)`` when valid,
+    reads never cross thread boundaries. Returns a path or tuple of paths with no error when valid,
     ``(None, reason)`` when invalid/unreadable (fail-closed), or ``(None, None)`` when no
     clinician canal was traced (or for maxilla cases).
     """
@@ -430,64 +431,55 @@ def _apply_clinician_canal_clearances(
     - Valid clinician canal + valid AI mask -> conservative ``min(clin_eff, ai_eff)`` + OR violations.
     - Valid clinician canal without AI mask -> clinician canal supplies ``canal_mm`` and clearance gate.
     """
+    paths = clinician_canal if isinstance(clinician_canal, tuple) else (clinician_canal,)
+    if clinician_canal_error is not None or not 1 <= len(paths) <= len(CANAL_IDS):
+        paths = ()
     updated = []
     for site, current in zip(sites, clearances):
         if "outside_fov" in current.violations:
             updated.append(current)
             continue
-        if clinician_canal_error is not None or not isinstance(clinician_canal, CanalPath):
-            violations = _merge_violations(
-                current.violations, drop=("canal_clearance",), add=("canal_unknown",)
-            )
-            updated.append(replace(current, canal_mm=None, violations=violations))
-            continue
-        try:
-            cfg = safety_link.SafetyLinkConfig(
-                canal=safety_link.CanalSafetyConfig(clinician_canal),
-                catalog_review=review,
-            )
-            measured = safety_link.measure_safety(
-                site.plan, cfg, error_budget_mm=limits.error_budget_mm
-            )
-            eff = measured.metrics.get("clearance_canal_path_effective_mm")
-            collides = measured.metrics.get("collision_canal_path")
-        except (safety_link.SafetyLinkError, GeometryError, DecisionError, ValueError):
-            eff, collides = None, None
-        if eff is None or collides is None or not math.isfinite(float(eff)):
-            violations = _merge_violations(
-                current.violations, drop=("canal_clearance",), add=("canal_unknown",)
-            )
-            updated.append(replace(current, canal_mm=None, violations=violations))
-            continue
-        eff_val = float(eff)
-        collides_flag = bool(collides)
-        clin_violates = collides_flag or eff_val <= 0.0 or eff_val - 0.0005 < limits.min_canal_mm
+        # Keep positive evidence of a violation even if a different source fails.
+        unknown = not paths
+        violates = False
+        distances = []
         if ai_canal_supplied:
-            if current.canal_mm is None:
-                add_v = ("canal_unknown", "canal_clearance") if clin_violates else ("canal_unknown",)
-                violations = _merge_violations(current.violations, add=add_v)
-                updated.append(replace(current, canal_mm=None, violations=violations))
+            if current.canal_mm is None or not math.isfinite(current.canal_mm):
+                unknown = True
             else:
-                merged_eff = min(eff_val, float(current.canal_mm))
-                violates = (
-                    clin_violates
-                    or "canal_clearance" in current.violations
-                    or merged_eff <= 0.0
-                    or merged_eff - 0.0005 < limits.min_canal_mm
+                distances.append(current.canal_mm)
+        for path in paths:
+            if not isinstance(path, CanalPath):
+                unknown = True
+                continue
+            try:
+                cfg = safety_link.SafetyLinkConfig(
+                    canal=safety_link.CanalSafetyConfig(path), catalog_review=review,
                 )
-                violations = _merge_violations(
-                    current.violations,
-                    drop=("canal_unknown", "canal_clearance"),
-                    add=("canal_clearance",) if violates else (),
+                measured = safety_link.measure_safety(
+                    site.plan, cfg, error_budget_mm=limits.error_budget_mm
                 )
-                updated.append(replace(current, canal_mm=merged_eff, violations=violations))
-        else:
-            violations = _merge_violations(
-                current.violations,
-                drop=("canal_unknown", "canal_clearance"),
-                add=("canal_clearance",) if clin_violates else (),
-            )
-            updated.append(replace(current, canal_mm=eff_val, violations=violations))
+                eff = measured.metrics.get("clearance_canal_path_effective_mm")
+                collides = measured.metrics.get("collision_canal_path")
+            except (safety_link.SafetyLinkError, GeometryError, DecisionError, ValueError):
+                unknown = True
+                continue
+            if collides is None:
+                unknown = True
+            elif collides:
+                violates = True
+            if eff is None or not math.isfinite(eff):
+                unknown = True
+            else:
+                distances.append(float(eff))
+        nearest = min(distances, default=None)
+        if nearest is not None and (nearest <= 0.0 or nearest - 0.0005 < limits.min_canal_mm):
+            violates = True
+        add = ("canal_unknown",) if unknown else ()
+        if violates:
+            add += ("canal_clearance",)
+        flags = _merge_violations(current.violations, drop=() if unknown else ("canal_unknown",), add=add)
+        updated.append(replace(current, canal_mm=None if unknown else nearest, violations=flags))
     return tuple(updated)
 
 

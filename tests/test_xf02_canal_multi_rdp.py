@@ -224,3 +224,153 @@ def test_step7_uses_nearest_of_all_canals_and_keeps_unknown():
     ctx.clinician_canal = (paths[0], None)
     implant_edit._apply_clinician_canal(ctx, plan, metrics, {}, ai_canal=False)
     assert all(metrics[k] is None for k in implant_edit._CANAL_KEYS)
+
+
+def test_multi_site_reads_both_paths_and_preserves_mask_violation_on_fault():
+    from threading import Event
+    from ImplantVNLib.logic import multi_implant_step as multi
+    from tests.test_v2_60_clinical_gates_and_multi_canal import _multi_implant_fixture
+
+    bundle, ctx, rows, values = _multi_implant_fixture()
+    # Each horizontal path spans just one implant axis (x=-4, +4).
+    paths = (CanalPath([(-6, 2.5, 9), (-2, 2.5, 9)], 1.),
+             CanalPath([(2, 4.5, 9), (6, 4.5, 9)], 1.))
+    session = SimpleNamespace(real_inputs={implant_edit.CLINICIAN_CANAL_INPUT: lambda: paths})
+    request = multi.AssessmentRequest.for_session(
+        session, bundle, ctx, rows, multi.simulation_catalog(), np.eye(4), values,
+    )
+    for order in (paths, paths[::-1]):
+        result = replace(request, clinician_canal=order).evaluate(Event())
+        assert [c.canal_mm for c in result.clearances] == pytest.approx([-.7, 1.3])
+        assert "canal_clearance" in result.clearances[0].violations
+        assert not result.clearances[1].violations
+
+    # Move the mask onto both axes. A missing or broken path must not erase the hit.
+    bundle.masks["mandibular_canal"][:, 25, :] = True
+    request = multi.AssessmentRequest.for_session(
+        session, bundle, ctx, rows, multi.simulation_catalog(), np.eye(4), values,
+    )
+    # The mask reaches zero surface distance before subtracting the 0.2 mm budget.
+    collided = request.evaluate(Event()).clearances
+    assert [c.canal_mm for c in collided] == pytest.approx([-.7, -.2])
+    assert all("canal_clearance" in c.violations for c in collided)
+    for bad in ((), (paths[1], None), paths * 10):
+        result = replace(request, clinician_canal=bad).evaluate(Event())
+        assert result.blocked
+        for clearance in result.clearances:
+            assert clearance.canal_mm is None
+            assert {"canal_unknown", "canal_clearance"} <= set(clearance.violations)
+
+
+@pytest.mark.parametrize("protect", ["locked", "hidden"])
+def test_apply_ai_respects_target_side_and_reuses_slot(monkeypatch, protect):
+    from tests import test_s3_wire_4_ai_anatomy_canal_sinus_ui as ui
+    from ImplantVNLib.ui import canal_panel
+
+    class Scene(ui._FakeCanalScene):
+        def assert_unchanged(self):
+            np.testing.assert_array_equal(self.markups.points[0][0], self.first)
+
+    scene = ui._install_qt_slicer(monkeypatch)
+    monkeypatch.setattr(canal_panel, "SlicerCanalScene", Scene)
+    monkeypatch.setattr(implant_edit, "sync_clinician_canal", lambda session: None)
+    bundle, _ = ui._make_canal_bundle()
+    session = ui._make_gate_and_session(None, bundle, scene)
+    panel = CanalPanel(session, lambda: ACTOR)
+    assert len(panel.extract_ai_canal().canals) == 2
+    panel._ai_confirm_check.setChecked(True)
+    assert panel.apply_ai_canal_draft()
+    first = panel._scene
+    first.first = list(first.markups.points[0][0])
+    if protect == "locked":
+        assert panel.set_locked(True)
+    else:
+        panel.set_slot_visible(False)
+    assert panel._ai_extract_button.enabled and panel._ai_side_combo.enabled
+    assert not panel._ai_confirm_check.enabled
+    panel._ai_side_combo.setCurrentIndex(1)
+    panel._ai_confirm_check.setChecked(True)
+    assert panel.apply_ai_canal_draft()
+    second = panel._scene
+    second.first = list(second.markups.points[0][0])
+    assert {first.side, second.side} == {"left", "right"}
+    panel._ai_side_combo.setCurrentIndex(0)
+    assert not panel._ai_confirm_check.enabled
+    panel._ai_confirm_check.setChecked(True)
+    assert not panel.apply_ai_canal_draft()
+    assert panel._scene is second and len(panel._scenes) == 2
+    panel._slot_combo.setCurrentIndex(0)
+    panel._radius_changed(25.)
+    assert panel._radius.value == first.radius_mm
+    if protect == "locked":
+        assert panel.set_locked(False)
+    else:
+        panel.set_slot_visible(True)
+    panel._slot_combo.setCurrentIndex(1)
+    panel._ai_confirm_check.setChecked(True)
+    assert panel.apply_ai_canal_draft()
+    assert panel._scene is first and len(panel._scenes) == 2
+
+
+@pytest.mark.parametrize("partial_count", [0, 1])
+def test_incomplete_slot_blocks_qc_and_real_facts_for_either_selection(partial_count):
+    from unittest.mock import Mock
+    from ImplantVNLib.ui.case_qc_dashboard import collect_live_case_qc_inputs
+    from ImplantVNLib.ui.main_shell import ImplantVNShellView
+
+    session = SimpleNamespace(real_inputs={})
+    panel = CanalPanel(session, lambda: ACTOR)
+    shell = SimpleNamespace(session=session, canal_panel=panel)
+    ImplantVNShellView._register_real_inputs(shell)
+    valid = SimpleNamespace(draft=canal_step.build_canal_draft(PTS, 1., input_frame="CBCT_LPS"), error=None)
+    partial = canal_step.SlicerCanalScene.__new__(canal_step.SlicerCanalScene)
+    partial.side, partial._inputs = "left", None
+    partial.markups, partial.model = Mock(), Mock()
+    partial.read_points_ras = lambda: np.zeros((partial_count, 3))
+    assert partial.update(1.) and partial.draft is None and partial.error
+    panel._scenes = {0x709: partial, 0x70a: valid}
+    panel._status = Mock()
+    valid.assert_unchanged = Mock()
+    valid.locked, valid.visible = False, True
+    panel._eligible = lambda: True
+    panel._bundle = session.demo_bundle = object()
+    for panel._scene in (valid, partial):
+        panel._update_status()
+        assert "UNKNOWN" in panel._status.setText.call_args.args[0]
+        assert panel.clinician_canal() == partial.error
+        assert session.real_inputs["canal_points"]() == 0
+        assert collect_live_case_qc_inputs(shell)["anatomy_qc"]["status"] == "UNKNOWN"
+    partial.draft = canal_step.build_canal_draft(PTS[:2], 1., input_frame="CBCT_LPS")
+    partial.error = None
+    panel._scene = valid
+    assert session.real_inputs["canal_points"]() == 2
+    assert collect_live_case_qc_inputs(shell)["anatomy_qc"]["status"] == "PASS"
+    panel._update_draft = Mock()  # A retry cannot clear this simulated MRML fault.
+    for fault in ("_startup_error", "_sync_error"):
+        setattr(panel, fault, "fault")
+        assert session.real_inputs["canal_points"]() == 0
+        assert collect_live_case_qc_inputs(shell)["anatomy_qc"]["status"] == "UNKNOWN"
+        setattr(panel, fault, None)
+
+
+def test_rdp_open_canal_duplicate_edges_and_near_node_apex():
+    with pytest.raises(GeometryError, match="khép kín"):
+        simplify_control_points_bsr((*PTS, PTS[0]))
+    pts = (PTS[0], PTS[1], PTS[1], PTS[2])
+    with np.errstate(all="raise"):
+        for apex, expected in [((4.00001, 0., 0.), PTS[1]), ((5., 2., 0.), (5., 2., 0.))]:
+            reduced, _ = _subsample_centerline_for_ui(
+                SimpleNamespace(centerline_lps=pts, anterior_loop_apex_lps=apex))
+            assert expected in reduced
+            canal_step.build_canal_draft(reduced, 1., input_frame="CBCT_LPS")
+
+
+def test_mask_centerline_preserves_arc_length_to_short_last_span():
+    from ivn.canal import _cubic_smooth_in_mask
+
+    mask = np.ones((4, 4, 10), bool)
+    pts = np.array([[1., 2., 2.], [7.01, 2., 2.]])
+    stations, arc, _, _ = _cubic_smooth_in_mask(
+        pts, np.ones(2), np.eye(4), mask, mask.astype(float), np.zeros(3), np.ones(3), 1., None)
+    np.testing.assert_allclose(arc, [0, 1, 2, 3, 4, 5, 6, 6.01], atol=1e-12, rtol=0)
+    np.testing.assert_allclose(stations[:, 0], 1 + arc)

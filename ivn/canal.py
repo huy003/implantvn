@@ -34,6 +34,7 @@ from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Tuple
 
 import numpy as np
 from scipy import ndimage
+from scipy.interpolate import CubicSpline
 from scipy.signal import savgol_filter
 from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import dijkstra
@@ -244,11 +245,15 @@ def simplify_control_points_bsr(
     landmarks. The BSR crossing can exceed the chord limit by one sample.
     Split that chord again at the preceding sample to bound the UI draft.
     Reject undersampled input rather than inventing new mask observations.
+    Unlike BP!140dcceb0, reject closed IAN paths: the editor requires distinct
+    controls and the two foramina must remain distinguishable.
     """
     pts = _num_array(points_lps, "points_lps")
     if (pts.ndim != 2 or pts.shape[1] != 3 or len(pts) < 3
             or not np.all(np.isfinite(pts)) or np.any(np.abs(pts) > _MAX_COORD_ABS_MM)):
         raise CanalError("RDP cần ít nhất 3 điểm LPS hữu hạn.")
+    if np.linalg.norm(pts[-1] - pts[0]) <= _MIN_SEGMENT_MM:
+        raise CanalError("Đường tâm ống thần kinh không được khép kín.")
     chord = _positive(max_chord_mm, "max_chord_mm")
     dev = _positive(max_dev_mm, "max_dev_mm")
     keep = {0, len(pts) - 1}
@@ -3236,6 +3241,9 @@ def _cubic_smooth_in_mask(
 
     Returns ``(pts_out, arc_out, pts_dense, arc_dense)`` so anterior-loop and exit-tangent
     measurements run on the dense smoothed curve regardless of output decimation ``step_mm``.
+    Use arc-length knots here because mask pullback changes knot spacing.
+    Uniform BP!140a97ae0 with reflected ends can reverse a short terminal
+    span even inside the mask. Keep it for explicit BSR comparisons.
     """
     sp_min = float(spacing_xyz.min())
     sp_max = float(spacing_xyz.max())
@@ -3327,17 +3335,14 @@ def _cubic_smooth_in_mask(
         s_out[-1] = total_sm
 
     if pts_knots.shape[0] >= 4:
-        # BP!140730e80, BP!140a97ae0. Retain the mask check below because
-        # uniform Catmull–Rom may overshoot the segmented region.
-        curve = CanalPath.bsr_reproduction(pts_knots, 1.0, source="from_mask")
-        pts_out = curve.bsr_sample("cache", t=np.interp(s_out, arc_sm, np.linspace(0, 1, len(arc_sm))))
+        curve = CubicSpline(arc_sm, pts_knots, axis=0, bc_type="natural")
+        pts_out = curve(s_out)
         pts_out[0] = pts_knots[0]
         pts_out[-1] = pts_knots[-1]
         # Verify cubic-interpolated samples remain inside mask; pull back to linear interp if needed.
         pts_lin = np.column_stack([np.interp(s_out, arc_sm, pts_knots[:, c]) for c in range(3)])
         for idx in range(1, pts_out.shape[0] - 1):
-            # BP!140a97ae0 zero end slope may collapse a tiny terminal
-            # interval. Keep distinct stations using the in-mask chord.
+            # Keep distinct stations using the in-mask chord.
             if (np.linalg.norm(pts_out[idx] - pts_out[idx + 1]) <= _MIN_SEGMENT_MM
                     or np.linalg.norm(pts_out[idx] - pts_out[idx - 1]) <= _MIN_SEGMENT_MM
                     or not _is_point_inside_mask(pts_out[idx], inv_aff, sub_mask, edt_sub, offset_kji, 1e-6)):

@@ -236,10 +236,14 @@ def _subsample_centerline_for_ui(
     if canal.anterior_loop_apex_lps is not None:
         apex = np.asarray(canal.anterior_loop_apex_lps)
         idx = int(np.argmin(np.linalg.norm(pts - apex, axis=1)))
-        if np.linalg.norm(pts[idx] - apex) > 1e-6:
+        # Snap sub-micron differences to avoid near-duplicate controls.
+        if np.linalg.norm(pts[idx] - apex) >= 1e-3:
             edges = np.diff(pts, axis=0)
             v = apex - pts[:-1]
-            fraction = np.clip(np.sum(v * edges, axis=1) / np.sum(edges**2, axis=1), 0, 1)
+            edge_sq = np.sum(edges**2, axis=1)
+            fraction = np.divide(np.sum(v * edges, axis=1), edge_sq,
+                                 out=np.zeros_like(edge_sq), where=edge_sq > 1e-18)
+            fraction = np.clip(fraction, 0, 1)
             idx = int(np.argmin(np.linalg.norm(v - fraction[:, None] * edges, axis=1))) + 1
             pts = np.insert(pts, idx, apex, axis=0)
         keep.append(idx)
@@ -358,6 +362,14 @@ class CanalPanel:
             return None
         return self._scene.draft if self._scene is not None else None
 
+    @property
+    def minimum_draft_points(self) -> Optional[int]:
+        """Least complete active canal, independent of selection. None means no canal."""
+        if self._startup_error or self._sync_error is not None:
+            return 0
+        scenes = tuple(self._scenes.values()) or ((self._scene,) if self._scene is not None else ())
+        return min((len(s.draft.path.points) if s.draft is not None else 0 for s in scenes), default=None)
+
     def _build(self, qt: Any, slicer: Any) -> None:
         self.widget = qt.QGroupBox("Vẽ / Sửa ống thần kinh hàm dưới")
         layout = qt.QVBoxLayout(self.widget)
@@ -419,12 +431,14 @@ class CanalPanel:
             self._coordinates.append(spin)
         self._radius = qt.QDoubleSpinBox()
         # Internal R in mm remains available to legacy editor integrations.
+        if hasattr(self._radius, "setParent"):
+            self._radius.setParent(self.widget)
+            self._radius.hide()
         self._radius.setDecimals(18)
-        # Reserve one display unit above the old 1000 mm widget limit. Qt
-        # clamps +Inf (and on some builds NaN) to maximum before valueChanged.
-        self._radius.setRange(0, 1000.001)
+        low, high = self._preset["diameter_range_mm"]
+        self._radius.setRange(low / 2, high / 2)
         self._radius.setSuffix(" mm")
-        self._radius.setSingleStep(0.1)
+        self._radius.setSingleStep(self._preset["diameter_step_mm"] / 2)
         self._radius.setKeyboardTracking(False)
         self._radius.setValue(self._default_radius_mm)
         self._radius.valueChanged.connect(self._radius_changed)
@@ -775,18 +789,7 @@ class CanalPanel:
             self._set_radius(self._scene.radius_mm)
 
     def _radius_changed(self, value: float) -> None:
-        if getattr(self._scene, "locked", False):
-            self._set_radius(self._scene.radius_mm)
-            return
-        max_rad_raw = getattr(self._radius, "maximum", 1000.001)
-        max_rad = float(max_rad_raw() if callable(max_rad_raw) else max_rad_raw)
-        if not math.isfinite(value) or value == max_rad:
-            # The zero position is an invalid input and blocks both draft and approval.
-            self._radius.blockSignals(True)
-            self._radius.setValue(0.0)
-            self._radius.blockSignals(False)
-        self._set_radius(_qt_value_float(self._radius))
-        self._queue_update()
+        self._diameter_changed(2.0 * value)
 
     def _queue_update(self, *_args: Any) -> None:
         if self._scene is not None and self._bundle is self.session.demo_bundle and self._eligible():
@@ -968,7 +971,10 @@ class CanalPanel:
         self.clearance_mm = None
         self._measurement_error = None
         error = self._startup_error or self._sync_error or (self._scene.error if self._scene is not None else None)
-        if error:
+        if len(self._scenes) > 1 and any(scene.draft is None for scene in self._scenes.values()):
+            text = "UNKNOWN · Cần hoàn tất mọi ống đang hoạt động."
+            self._status.setText(f"{text} {error}" if error else text)
+        elif error:
             self._status.setText(f"Chưa đo được · {error}")
         elif self.draft is None:
             text = "Đặt điểm theo thứ tự dọc ống. Kéo điểm trong các khung nhìn để chỉnh vị trí."
@@ -983,9 +989,6 @@ class CanalPanel:
                 implant = editor.current_pose if editor is not None else getattr(self._bundle, "selected_implant", None)
             try:
                 scenes = tuple(self._scenes.values()) or (self._scene,)
-                if any(scene.draft is None for scene in scenes):
-                    self._status.setText("UNKNOWN · Cần hoàn tất mọi ống đang hoạt động.")
-                    return
                 gaps = [scene.draft.implant_gap_mm(implant) for scene in scenes]
                 self.clearance_mm = None if None in gaps else min(gaps)
                 gap = "Chưa có implant để đo khoảng cách."
@@ -1075,17 +1078,39 @@ class CanalPanel:
             and self._selected_ai_canal() is not None
         )
 
+    def _ai_target(self, side: str) -> Optional[SlicerCanalScene]:
+        """Resolve by side before allocating a BP!140a8dda0 slot. None requests a new slot."""
+        matches = [scene for scene in self._scenes.values() if scene.side == side]
+        if len(matches) > 1:
+            raise SessionStateError("Có nhiều ống cùng bên, không thể tự chọn ống để ghi đè.")
+        if matches:
+            target = matches[0]
+            if target.locked or not target.visible:
+                raise SessionStateError("Ống bên đã chọn đang khóa hoặc ẩn.")
+            return target
+        if getattr(self._scene, "side", "unknown") == "unknown" and self._can_edit():
+            return self._scene
+        if len(self._scenes) >= len(CANAL_IDS):
+            raise SessionStateError("Không còn ô trống cho ống mới.")
+        return None
+
     def _sync_ai_controls(self, *_args: Any) -> None:
-        editable = self._can_edit()
+        manage = self._can_manage()
         has_draft = self._ai_draft_matches_live_case()
-        if not editable or not has_draft:
+        can_apply = manage and has_draft
+        if can_apply:
+            try:
+                self._ai_target(self._selected_ai_canal().side)
+            except SessionStateError:
+                can_apply = False
+        if not can_apply:
             _qt_set_checked(self._ai_confirm_check, False)
-        _qt_set_enabled(self._ai_extract_button, editable)
-        _qt_set_enabled(self._ai_side_combo, editable and has_draft and len(self._ai_canal_choices) > 0)
-        _qt_set_enabled(self._ai_confirm_check, editable and has_draft)
+        _qt_set_enabled(self._ai_extract_button, manage)
+        _qt_set_enabled(self._ai_side_combo, manage and has_draft)
+        _qt_set_enabled(self._ai_confirm_check, can_apply)
         _qt_set_enabled(
             self._ai_apply_button,
-            editable and has_draft and _qt_checked(self._ai_confirm_check),
+            can_apply and _qt_checked(self._ai_confirm_check),
         )
 
     def _on_ai_side_changed(self, *_args: Any) -> None:
@@ -1210,7 +1235,7 @@ class CanalPanel:
         """Run draft IAN canal & anterior-loop extraction from the case mask (NEVER auto-approves CS-2)."""
         self.refresh()
         self._clear_ai_canal_draft()
-        if not self._can_edit():
+        if not self._can_manage():
             msg = "BLOCKED · Cần chế độ bác sĩ (Bước 3) và mã bác sĩ để chạy trích xuất AI."
             if is_ai_actor(self._actor_provider()):
                 msg = "BLOCKED · Tác nhân AI không được phép tự chạy/áp dụng trích xuất lâm sàng."
@@ -1281,7 +1306,7 @@ class CanalPanel:
 
     def apply_ai_canal_draft(self) -> bool:
         """Apply clinician-confirmed AI canal draft into editable markups (still unapproved, never CS-2 pass)."""
-        if not self._can_edit():
+        if not self._can_manage():
             msg = "BLOCKED · Cần chế độ bác sĩ (Bước 3) và mã bác sĩ để áp dụng nháp AI."
             if is_ai_actor(self._actor_provider()):
                 msg = "BLOCKED · Tác nhân AI không được phép tự áp dụng trích xuất lâm sàng."
@@ -1343,19 +1368,23 @@ class CanalPanel:
         self._end_placement()
         self.flush_pending()
         previous = self._scene
-        created = previous is None or getattr(previous, "side", "unknown") not in ("unknown", selected.side)
-        if created:
-            try:
+        try:
+            target = self._ai_target(selected.side)
+            created = target is None
+            if created:
                 self._scene = self._new_scene(selected.side, med_radius)
-            except (SessionStateError, *GEOMETRY_ERRORS) as exc:
-                self.ai_canal_error = _sanitize_status(f"BLOCKED · Không tạo được ống: {exc}")
-                _qt_set_label_text(self._ai_status, self.ai_canal_error)
-                return False
+            elif target is not previous:
+                self._activate(target)
+        except (SessionStateError, *GEOMETRY_ERRORS) as exc:
+            self.ai_canal_error = _sanitize_status(f"BLOCKED · Không áp dụng được ống: {exc}")
+            _qt_set_label_text(self._ai_status, self.ai_canal_error)
+            return False
         previous_side = getattr(self._scene, "side", "unknown")
         markups = self._scene.markups
         if not (hasattr(markups, "RemoveAllControlPoints") and hasattr(markups, "AddControlPointWorld")):
             if created:
                 self._scenes.pop(self._scene.slot_id).dispose()
+            if self._scene is not previous:
                 self._activate(previous)
             msg = "BLOCKED · Node điểm điều khiển thiếu API nạp hàng loạt nháp AI."
             self.ai_canal_error = msg
@@ -1474,6 +1503,7 @@ class CanalPanel:
                         block_pts(False)
             if created:
                 self._scenes.pop(self._scene.slot_id).dispose()
+            if self._scene is not previous:
                 self._activate(previous)
             msg = _sanitize_status(
                 f"BLOCKED · Lỗi khi nạp nháp AI vào điểm điều khiển ({type(exc).__name__}): {exc}{restore_note}"
