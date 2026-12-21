@@ -304,15 +304,27 @@ def _suggest_guide_curve(curve: GingivalCurve, *, insertion_direction: Any) -> T
 
 
 def _curve_edit_points(points: Any) -> np.ndarray:
-    points = np.asarray(points, dtype=float)
-    if points.ndim != 2 or points.shape[1] != 3 or not np.isfinite(points).all():
+    # A sequence can mix bool and numbers, which ordinary array inference
+    # would coerce to the same numeric type before validation.
+    raw = np.asarray(points) if isinstance(points, np.ndarray) else np.asarray(points, dtype=object)
+    if (raw.ndim != 2 or raw.shape[1] != 3
+            or (raw.dtype.kind == "O" and any(isinstance(value, (bool, np.bool_)) for value in raw.flat))
+            or raw.dtype.kind not in "fiuO"):
         raise GuideWindowError("Đường viền cần tọa độ 3D hữu hạn")
+    try:
+        points = raw.astype(float, copy=False)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise GuideWindowError("Đường viền cần tọa độ 3D hữu hạn") from exc
+    if not np.isfinite(points).all() or np.any(np.abs(points) > _MAX_CURVE_COORD_MM):
+        raise GuideWindowError("Đường viền cần tọa độ 3D hữu hạn trong giới hạn số học")
     return points
 
 
 def try_close_open_curve(points: Any, moved_index: int, *, closed: bool = False) -> Tuple[np.ndarray, bool]:
     """CAD!180186240/180187110: snap only a dragged endpoint, then drop the last point."""
     curve = _curve_edit_points(points)
+    if isinstance(moved_index, (bool, np.bool_)) or not isinstance(moved_index, (int, np.integer)):
+        raise GuideWindowError("Chỉ số điểm điều khiển phải là số nguyên")
     preset = load_gingiva_preset()["curve"]
     last = len(curve) - 1
     if closed or len(curve) < preset["minimum_close_points"] or moved_index not in (0, last):

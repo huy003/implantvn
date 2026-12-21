@@ -10,7 +10,7 @@ from pathlib import Path
 import numpy as np
 from scipy.sparse import csr_matrix
 
-from ivn.mesh_ops import _build_edge_table, _check_mesh, _unit_face_normals
+from ivn.mesh_ops import _build_edge_table, _check_mesh, _pinch_vertices, _unit_face_normals
 from ivn.mesh_qc import MeshError
 from ivn.mesh_selfint import self_intersections
 
@@ -29,7 +29,12 @@ def load_gingiva_preset():
 
 
 def _neighborhoods(vertices, edges, active, radius):
-    """BP!140c60180/140c610c0/140c602d0: BFS theo khoảng cách tới tâm gốc."""
+    """BP!140c610c0: BFS theo khoảng cách tới tâm gốc.
+
+    The CSR starts with the center and its full one-ring. A movable vertex
+    belongs to a valid triangle, so BP!140c60180's fewer-than-two fallback
+    (BP!140c602d0) is unnecessary for these inputs.
+    """
     n = len(vertices)
     start, end = np.concatenate((edges, edges[:, ::-1])).T
     graph = csr_matrix((np.ones(len(start)), (start, end)), shape=(n, n))
@@ -52,15 +57,10 @@ def _neighborhoods(vertices, edges, active, radius):
                     indices.append(other)
                     values.append(radius - distance)
                     queue.append(other)
-        if len(indices) < 2 and len(adjacent):
-            indices = adjacent.tolist()
-            distances = np.linalg.norm(vertices[adjacent] - vertices[center], axis=1)
-            values = distances.max() - distances
         total = sum(values)
-        if total > np.finfo(np.float64).tiny:
-            rows.extend([row] * len(indices))
-            cols.extend(indices)
-            weights.extend(value / total for value in values)
+        rows.extend([row] * len(indices))
+        cols.extend(indices)
+        weights.extend(value / total for value in values)
         # BP!140c5ede0 appends the center at unit weight after normalization.
         rows.append(row)
         cols.append(center)
@@ -121,6 +121,11 @@ def inflate_labeled_gingiva(V, F, labels, *, amount_mm, jaw, target_label=-1, n_
     edges = topology.unique_edges()
     if np.any(topology.group_count > 2):
         raise GingivaInflateError("UNKNOWN — IOS có cạnh phi đa tạp")
+    shared = topology.group_start[topology.group_count == 2]
+    if np.any(topology.a[topology.order[shared]] == topology.a[topology.order[shared + 1]]):
+        raise GingivaInflateError("UNKNOWN — Các mặt IOS chung cạnh có chiều không nhất quán")
+    if np.any(_pinch_vertices(faces, topology, len(vertices))):
+        raise GingivaInflateError("UNKNOWN — IOS có đỉnh phi đa tạp")
     target = label_array == target_label
     movable = np.zeros(len(vertices), dtype=bool)
     movable[faces[target]] = True
@@ -165,6 +170,6 @@ def inflate_labeled_gingiva(V, F, labels, *, amount_mm, jaw, target_label=-1, n_
             break
 
     _, valid = _unit_face_normals(result, faces[affected])
-    if not np.all(valid) or any(self_intersections(result, faces, query=affected, check_patch=True)):
+    if not np.all(valid) or self_intersections(result, faces, query=affected, check_patch=True)[0] > 0:
         raise GingivaInflateError("UNKNOWN — Lưới nướu sau biến dạng suy biến hoặc tự cắt")
     return result

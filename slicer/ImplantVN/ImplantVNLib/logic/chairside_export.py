@@ -11,9 +11,11 @@ from tempfile import TemporaryDirectory
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
 from uuid import uuid4
 
+import numpy as np
+
 from ivn.mesh_io import STL_RESEARCH_LABEL
 
-from .guide_export_step import GuideOptions
+from .guide_export_step import GuideOptions, custom_rim_footprint
 from .workflow_gate import WorkflowGateError, assert_human_clinician
 
 
@@ -117,6 +119,8 @@ def _validate_postprocessing(md: dict, options: GuideOptions | None) -> None:
 
 
 def validate_package(folder: Path, pdf: Path, spacing: float, *, options: GuideOptions | None = None) -> None:
+    if options is not None:
+        options.require_supported_gingiva()
     stl, metadata = folder / "guide.stl", folder / "metadata.json"
     if (pdf.parent != folder or pdf.suffix.lower() != ".pdf"
             or any(p.is_symlink() or not p.is_file() for p in (pdf, stl, metadata))):
@@ -140,9 +144,16 @@ def validate_package(folder: Path, pdf: Path, spacing: float, *, options: GuideO
         if md["guide_curve"]["source"] != expected:
             raise ValueError("Dữ liệu máng không khớp tùy chọn đã chọn.")
         if options.edited_rim is not None:
-            points = options.edited_rim.tolist()
-            if points and points[0] == points[-1]:
-                points.pop()  # The pipeline strips the repeated closing point.
+            crop = (md.get("ios_close") or {}).get("crop") or {}
+            if crop.get("trigger") == "custom_edited_rim":
+                site = md["arch_site"]
+                points = custom_rim_footprint(
+                    options.edited_rim, -np.asarray(site["up_lps"]), site["levels"]["mid_w_mm"],
+                ).tolist()
+            else:
+                points = options.edited_rim.tolist()
+                if points and points[0] == points[-1]:
+                    points.pop()  # The pipeline strips the repeated closing point.
             if md["footprint_points_lps"] != points:
                 raise ValueError("Đường viền đã chỉnh không khớp với bản xuất.")
     data = pdf.read_bytes()

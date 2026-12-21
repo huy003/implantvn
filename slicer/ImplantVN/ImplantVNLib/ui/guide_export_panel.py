@@ -488,6 +488,7 @@ class GuideExportPanel:
         self._place = place
         self.rim.connect("currentNodeChanged(vtkMRMLNode*)", place.setCurrentNode)
         self.rim.connect("currentNodeChanged(vtkMRMLNode*)", self._cancel_rim_insert)
+        self.rim.connect("currentNodeChanged(vtkMRMLNode*)", self._observe_rim_drag)
         rim_row = qt.QHBoxLayout()
         draw = qt.QPushButton("Chấm đường viền trên IOS")
         draw.clicked.connect(self._draw_rim)
@@ -654,7 +655,8 @@ class GuideExportPanel:
         self.gingiva_amount = qt.QComboBox()
         for amount in load_gingiva_preset()["inflation"]["amounts_mm"]:
             self.gingiva_amount.addItem(f"{amount:g}".replace(".", ",") + " mm")
-        self.gingiva_amount.setToolTip("ESTIMATED · Cần bác sĩ xác nhận · Áp dụng khi hoàn tất tích hợp XF-12.")
+        self.gingiva_amount.setToolTip(
+            "ESTIMATED · Cần bác sĩ xác nhận. Mức đệm khác 0 sẽ chặn dựng máng đến khi hoàn tất tích hợp.")
         self.gingiva_amount.connect("currentIndexChanged(int)", self._input_changed)
         details.addRow("Đệm mô mềm nướu (0–0,8 mm · bsr_observed)", self.gingiva_amount)
         self.gingival_marks = picker("Mốc nướu má – lưỡi", "vtkMRMLMarkupsFiducialNode", details)
@@ -1395,7 +1397,7 @@ class GuideExportPanel:
         self._option_bundle = self.session.demo_bundle
         self._cancel_rim_insert()
         self._discard_rim_undo()
-        self._rim_drag = None
+        self._observe_rim_drag(None)
         for node in tuple(getattr(self, "_owned_rim_nodes", ())):
             if self.rim.currentNode() is node:
                 self.rim.setCurrentNode(None)
@@ -1502,7 +1504,7 @@ class GuideExportPanel:
         node = rim_picker.currentNode() if rim_picker is not None else None
         if node is None or self._using_suggestion():
             return False
-        if callable(getattr(node, "GetCurveClosed", None)) and node.GetCurveClosed() is False:
+        if callable(getattr(node, "GetCurveClosed", None)) and not node.GetCurveClosed():
             return False
         get_n = getattr(node, "GetNumberOfControlPoints", None)
         if not callable(get_n):
@@ -1523,6 +1525,7 @@ class GuideExportPanel:
         return True
 
     def _insertion_mode_allowed(self) -> bool:
+        """A registered IOS and the session pose can use the shared ROI path with a closed rim."""
         if self._auto_mode():
             return True
         if not self._custom_rim_ready():
@@ -1549,8 +1552,6 @@ class GuideExportPanel:
             if open_curve:
                 node.SetNumberOfPointsPerInterpolatingSegment(
                     load_gingiva_preset()["curve"]["subsegments_per_control_span"])
-                node.AddObserver(node.PointStartInteractionEvent, self._rim_drag_start)
-                node.AddObserver(node.PointEndInteractionEvent, self._rim_drag_end)
             if callable(getattr(node, "SetSaveWithScene", None)):
                 node.SetSaveWithScene(False)
             if not hasattr(self, "_owned_rim_nodes"):
@@ -1566,12 +1567,26 @@ class GuideExportPanel:
         if not constrained and hasattr(self, "status") and hasattr(self.status, "setText"):
             self.status.setText("Chưa có IOS đã ghép — đang chấm đường viền tuyến tính tự do.")
 
+    def _observe_rim_drag(self, node: Any) -> None:
+        self._rim_drag = None
+        for previous, tag in getattr(self, "_rim_drag_observers", ()):
+            previous.RemoveObserver(tag)
+        self._rim_drag_observers = []
+        get_closed = getattr(node, "GetCurveClosed", None)
+        if not getattr(self, "_disposed", False) and callable(get_closed) and not get_closed():
+            for event, callback in (("PointStartInteractionEvent", self._rim_drag_start),
+                                    ("PointEndInteractionEvent", self._rim_drag_end)):
+                event_id = getattr(node, event, None)
+                if event_id is not None:
+                    self._rim_drag_observers.append((node, node.AddObserver(event_id, callback)))
+
     def _rim_drag_start(self, node: Any, _event: Any) -> None:
         self._rim_drag = None
         if node is not self.rim.currentNode() or not self._clinician_allowed():
             return
         minimum = load_gingiva_preset()["curve"]["minimum_close_points"]
-        if node.GetNumberOfDefinedControlPoints() >= minimum:
+        count = node.GetNumberOfDefinedControlPoints()
+        if count >= minimum and count == node.GetNumberOfControlPoints():
             self._rim_drag = node, points_from_markups_node(node, minimum=minimum)
 
     def _rim_drag_end(self, node: Any, _event: Any) -> None:
@@ -1598,33 +1613,46 @@ class GuideExportPanel:
             closed = node.GetScene().AddNewNodeByClass("vtkMRMLMarkupsClosedCurveNode", "IVN_GuideFootprint")
             closed.SetSaveWithScene(False)
             closed.SetAttribute("ImplantVN.GuideRimSnapped", "1")
+            closed.SetNumberOfPointsPerInterpolatingSegment(
+                load_gingiva_preset()["curve"]["subsegments_per_control_span"])
             for i, point in enumerate(frames.lps_to_ras_points(points)):
                 closed.AddControlPointWorld(vtk.vtkVector3d(*point), node.GetNthControlPointLabel(i))
             bind_curve_surface_constraint(closed, self._resolve_curve_surface_node())
+            if not hasattr(self, "_owned_rim_nodes"):
+                self._owned_rim_nodes = []
             self._owned_rim_nodes.append(closed)
-            node.SetDisplayVisibility(False)
-            self._rim_undo = (closed, node, self._node_key(closed))
+            self._rim_undo = (closed, node, self._node_key(closed),
+                              node.GetDisplayVisibility(), node.GetHideFromEditors())
             self.rim.setCurrentNode(closed)
+            node.SetDisplayVisibility(False)
+            node.SetHideFromEditors(True)
         except GuideError as exc:
             self.status.setText(_sanitize_status(str(exc)))
 
     def _discard_rim_undo(self) -> None:
         undo, self._rim_undo = getattr(self, "_rim_undo", None), None
         if undo is not None:
-            self._remove_owned_rim_node(undo[1])
+            _, opened, _, visible, hidden = undo
+            if self._is_owned_rim_node(opened):
+                self._remove_owned_rim_node(opened)
+            else:
+                opened.SetDisplayVisibility(visible)
+                opened.SetHideFromEditors(hidden)
 
     def _can_undo_rim(self) -> bool:
         undo = getattr(self, "_rim_undo", None)
         node = self.rim.currentNode()
-        return undo is not None and node is undo[0] and self._node_key(node) == undo[2]
+        return (undo is not None and node is undo[0] and undo[1].GetScene() is not None
+                and self._node_key(node) == undo[2])
 
     def _undo_rim_closure(self) -> None:
         if not self._clinician_allowed() or not self._can_undo_rim():
             return
         self._cancel_rim_insert()
-        closed, opened, _ = self._rim_undo
+        closed, opened, _, visible, hidden = self._rim_undo
         self._rim_undo = None
-        opened.SetDisplayVisibility(True)
+        opened.SetDisplayVisibility(visible)
+        opened.SetHideFromEditors(hidden)
         self.rim.setCurrentNode(opened)
         self._remove_owned_rim_node(closed)
 
@@ -1864,8 +1892,12 @@ class GuideExportPanel:
                 raise GuidePipelineError("Đường viền tự vẽ có điểm chưa đặt.")
             pts.setflags(write=False)
             edited = pts
+        amount = self._gingiva_amount_mm()
+        labels = ios_gingiva_face_labels(self._resolve_curve_surface_node()) if amount > 0.0 else None
+        if labels is not None:
+            labels.setflags(write=False)
         return GuideOptions(*self._processing_flags(), curve, edited, self._direction_override(),
-                            gingiva_amount_mm=self._gingiva_amount_mm())
+                            gingiva_amount_mm=amount, gingiva_labels=labels)
 
     def _value(self, key: str) -> float:
         field, label = self.fields[key]
@@ -2026,6 +2058,7 @@ class GuideExportPanel:
         for_suggestion: bool = False,
         for_insertion: bool = False,
         for_preview: bool = False,
+        for_export: bool = False,
         primary_plan: Optional[ImplantPlan] = None,
     ) -> Any:
         bundle = self.session.demo_bundle
@@ -2048,7 +2081,8 @@ class GuideExportPanel:
         return SimpleNamespace(
             pathway=bundle.pathway,
             masks=masks,
-            guide_options=None if for_suggestion else self._options(include_custom_rim=for_insertion or for_preview),
+            guide_options=None if for_suggestion else self._options(
+                include_custom_rim=for_insertion or for_preview or for_export),
             volume_affine_lps=bundle.volume_affine_lps.copy(),
             extra_plans=extra_plans,
             window_drafts=window_drafts,
@@ -2075,9 +2109,11 @@ class GuideExportPanel:
                        options: Any = None, pinned_site_params: Any = None,
                        selected_site_params_out: Optional[list] = None) -> Any:
         # Only detached inputs cross the thread boundary.
+        options = options or getattr(bundle, "guide_options", None)
+        if options is not None:
+            options.require_supported_gingiva()
         teeth, jaw = GuideExportPanel._teeth_and_jaw(bundle, plan)
         ref_up = (0.0, 0.0, 1.0 if jaw == "lower" else -1.0)
-        options = options or getattr(bundle, "guide_options", None)
         extra_plans = tuple(getattr(bundle, "extra_plans", ()) or ())
         window_drafts = tuple(getattr(bundle, "window_drafts", ()) or ())
         manual_rim = bool(options and (options.gingival_curve is not None or options.edited_rim is not None))
@@ -3080,7 +3116,7 @@ class GuideExportPanel:
         selected_sp: list = []
         result = self._run_from_pose(bundle, plan, mesh, output_dir, self._opt("undercut", 0.5),
                                      self._opt("eps", 0.05), self._opt("spacing", 0.23), publish=True,
-                                     options=self._options(), pinned_site_params=pinned_sp,
+                                     options=self._options(include_custom_rim=True), pinned_site_params=pinned_sp,
                                      selected_site_params_out=selected_sp)
         self.last_result = result
         md = result.metadata
@@ -3270,10 +3306,8 @@ class GuideExportPanel:
                 nodes.append(self.gingival_marks.currentNode())
             self._watch(tuple(n for n in nodes if n is not None))
         if hasattr(self, "gingiva_amount"):
-            eligible = allowed and ios_gingiva_face_labels(self._resolve_curve_surface_node()) is not None
-            self.gingiva_amount.setEnabled(eligible)
-            if not eligible and self.gingiva_amount.currentIndex > 0:
-                self.gingiva_amount.setCurrentIndex(0)
+            has_labels = ios_gingiva_face_labels(self._resolve_curve_surface_node()) is not None
+            self.gingiva_amount.setEnabled(allowed and (has_labels or self._gingiva_amount_mm() > 0.0))
         context = self._export_key()
         if getattr(self, "_context", None) != context:
             self._revision = getattr(self, "_revision", 0) + 1
@@ -3422,6 +3456,7 @@ class GuideExportPanel:
 
     def clear_scene(self) -> None:
         self._cancel_rim_insert()
+        self._observe_rim_drag(None)
         self._discard_rim_undo()
         self._teeth_jaw_cache = None
         try:
@@ -3753,7 +3788,7 @@ class GuideExportPanel:
         if self._insertion_error:
             raise GuidePipelineError(f"BLOCKED · {self._insertion_error}")
         key = (self._revision, self._export_key())
-        if not self._auto_mode() or key[1][5]:
+        if not self._insertion_mode_allowed():
             raise GuidePipelineError("Đường viền thủ công cần xuất riêng trong Nâng cao.")
         if (
             require_preview
@@ -3774,7 +3809,7 @@ class GuideExportPanel:
         require_plan_matches_approved(self.session, plan)
         pinned_sp = self._pinned_preview_site_params()
         mesh = tuple(a.copy() for a in self._registered_mesh())
-        snapshot = self._snapshot(primary_plan=plan)
+        snapshot = self._snapshot(primary_plan=plan, for_export=True)
         package = Package(Path(folder), self._opt("spacing", 0.23), options=snapshot.guide_options)
         try:
             qc_preset_path = getattr(self, "_sleeve_fit_qc_preset_path", None)
@@ -3903,7 +3938,7 @@ class GuideExportPanel:
             actor = self._export_actor()
             self._require_multi_sleeve_allowed()
             require_export(self.session, actor)
-            if self._auto_mode():
+            if self._insertion_mode_allowed():
                 # Opus §C.2: route auto-mode export asynchronously through staging Package -> UI-thread check().
                 if (
                     getattr(self, "_executor", None) is not None
@@ -3945,10 +3980,6 @@ class GuideExportPanel:
                 windows = (WindowSpec(matrix, load_guide_preset().window_default_size()),)
             vertices, faces = mesh_from_model_node(self.ios.currentNode())
             rim_node = self.rim.currentNode()
-            get_closed = getattr(rim_node, "GetCurveClosed", None)
-            if callable(get_closed) and get_closed() is False:
-                raise GuidePipelineError("Khép đường viền máng trước khi dựng.")
-            rim = points_from_markups_node(rim_node)
             inputs = (self._revision, self._export_key())
             if getattr(self, "output_dir_provider", None) is not None:
                 folder = self.output_dir_provider()
@@ -3962,7 +3993,7 @@ class GuideExportPanel:
             require_plan_matches_approved(self.session, self._implant_plan())
             output_dir = Path(folder) / f"guide-research-{uuid4().hex[:12]}"
             result = self.step.export(
-                vertices, faces, footprint_points_lps=rim, sleeves=(SleeveInput(plan, sleeve, seat),),
+                vertices, faces, footprint_node=rim_node, sleeves=(SleeveInput(plan, sleeve, seat),),
                 settings=settings, insertion_direction=direction, windows=windows, output_dir=output_dir,
                 **self._options().postprocess(settings.spacing_mm, load_guide_preset(), direction_applied=True),
             )
