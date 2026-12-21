@@ -218,7 +218,7 @@ _REGISTRATION_DIFF_KEYS: FrozenSet[str] = frozenset(
         *_REGISTRATION_SCALAR_BOUNDS.keys(),
     }
 )
-_CANAL_DIFF_KEYS: FrozenSet[str] = frozenset({"canal_points_lps", "canal_radius_mm"})
+_CANAL_DIFF_KEYS: FrozenSet[str] = frozenset({"canal_points_lps", "canal_radius_mm", "canals"})
 _LOCK_DIFF_KEYS: FrozenSet[str] = frozenset({"gate", "user_edited", "requires_doctor_confirmation"})
 _MACHINE_ID_FIELDS: FrozenSet[str] = frozenset(
     {"case_key", "case_id", "bundle_ref", "real_fdi_confirmed_by", "by"}

@@ -336,6 +336,8 @@ class ShellSessionAdapter:
     def _canal_inputs(self) -> dict:
         from ivn.frames import ras_to_lps_points
 
+        if hasattr(self._canal, "cad_inputs"):
+            return self._canal.cad_inputs()
         scene = self._canal._scene
         if scene is None:
             return dict(canal_points_lps=(), canal_radius_mm=None)
@@ -387,7 +389,7 @@ class ShellSessionAdapter:
             auto = reg._auto_pose is not None and reg._preview_pose is reg._auto_pose
             self._live_edit("registration", values, automatic=auto and not any(values["registration_landmarks_lps"]))
         # Sync v2 extended CAD fields through CADCommandStack outside pure demo preview.
-        if not s.demo_mode or s.real_seed is not None:
+        if not getattr(s, "demo_mode", False) or getattr(s, "real_seed", None) is not None:
             if s.is_real_case():
                 live_multi = tuple(getattr(s, "multi_implant_drafts", ()))
                 if live_multi != self.panel.current_cad.multi_implant_drafts:
@@ -1032,6 +1034,9 @@ class ShellSessionAdapter:
         panel.refresh()
         panel._timer.stop()
         if all(getattr(cad, key) == value for key, value in self._canal_inputs().items()):
+            return
+        if hasattr(panel, "restore_canals"):
+            panel.restore_canals(cad, _replace_points)
             return
         panel._end_placement()
         panel.dispose()

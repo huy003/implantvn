@@ -2653,10 +2653,10 @@ class ImplantVNShellView:
     def _register_real_inputs(self) -> None:
         """A11-14: cho ShellSession biết mốc Bước 3 đã đặt (ống thần kinh, hạt giống xoang, mào xương) để tính khóa."""
         def canal() -> int:
-            if self.canal_panel is not None:
-                self.canal_panel.flush_pending()
-            d = self.canal_panel.draft if self.canal_panel is not None else None
-            return 0 if d is None else len(d.path.points)
+            if self.canal_panel is None:
+                return 0
+            self.canal_panel.flush_pending()
+            return self.canal_panel.minimum_draft_points or 0
 
         def sinus(kind: str) -> int:
             node = (getattr(self.sinus_panel, "_points", {}) or {}).get(kind) if self.sinus_panel is not None else None

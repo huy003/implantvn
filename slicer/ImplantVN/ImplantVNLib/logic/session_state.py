@@ -25,6 +25,7 @@ from ivn.guide import GuideError
 from ivn.phi_f06_guard import PhiF06GuardError, validate_clean_identifier
 from ivn.review import ALLOWED, ReviewError
 
+from .canal_step import load_canal_preset
 from .guide_window_step import WindowDraft
 from .implant_edit import EditPose
 from .real_sample import CLINIC_DATA_KIND, _CLINIC_KEY, real_bundle_dir
@@ -103,6 +104,7 @@ _FIELDS_TO_ARTIFACTS = {
     "implant_pose": "implant_candidates",
     "draft_implant_pose": "implant_candidates",
     "multi_implant_drafts": "implant_candidates",
+    "canals": "anatomy_canal",
     "canal_points_lps": "anatomy_canal",
     "canal_radius_mm": "anatomy_canal",
     "sinus_points_lps": "anatomy_sinus",
@@ -133,6 +135,29 @@ class SessionStateError(ValueError):
     """A session or CAD command failed validation."""
 
 
+CANAL_IDS = range(0x709, 0x709 + 19)
+
+
+@dataclass(frozen=True)
+class CanalSlot:
+    """One active BP!140a8ec20 entry. Absence means inactive (BP!140a8e000)."""
+    slot_id: int
+    side: str
+    points_lps: tuple
+    radius_mm: float
+    locked: bool = False
+    visible: bool = True
+
+
+def first_free_canal_id(canals) -> int:
+    """BP!140a8dda0, first free slot. Raise on exhaustion to avoid a sentinel ID."""
+    used = {slot.slot_id for slot in canals}
+    for slot_id in CANAL_IDS:
+        if slot_id not in used:
+            return slot_id
+    raise SessionStateError("Đã đủ 19 ống thần kinh.")
+
+
 @dataclass(frozen=True)
 class CADState:
     implant_pose: Optional[EditPose] = None
@@ -150,6 +175,7 @@ class CADState:
     multi_implant_drafts: tuple = ()
     sinus_points_lps: tuple = ()
     guide_ui_options: Optional[dict] = None
+    canals: tuple[CanalSlot, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -431,8 +457,47 @@ def _decode_guide_ui_options(raw: Any) -> Optional[dict]:
     }
 
 
+def _decode_canals(raw: Any) -> tuple[CanalSlot, ...]:
+    rows = _sequence(raw)
+    if not rows:
+        return ()
+    if len(rows) > len(CANAL_IDS):
+        raise SessionStateError("Quá 19 ống thần kinh.")
+    # BP!140338590. A spin box would silently clamp an out-of-range diameter
+    # during restore, leaving the displayed and measured radii inconsistent.
+    low, high = load_canal_preset()["diameter_range_mm"]
+    slots = []
+    for row in rows:
+        item = _record(row, CanalSlot)
+        slot_id = _integer(item["slot_id"], CANAL_IDS.start, CANAL_IDS.stop - 1)
+        if any(slot.slot_id == slot_id for slot in slots):
+            raise SessionStateError("Mã ống bị trùng.")
+        if (item["side"] not in ("left", "right", "midline", "unknown")
+                or type(item["locked"]) is not bool or type(item["visible"]) is not bool):
+            raise SessionStateError("Bên hoặc trạng thái khóa ống không hợp lệ.")
+        radius = _number(item["radius_mm"], positive=True)
+        if not low <= 2 * radius <= high:
+            raise SessionStateError("Đường kính ống lưu trong phiên ngoài miền chỉnh tay.")
+        slots.append(CanalSlot(slot_id, item["side"], _points(item["points_lps"]),
+                               radius, item["locked"], item["visible"]))
+    return tuple(slots)
+
+
+def _check_canal_locks(old: CADState, target: CADState, *, allow_unlock: bool = False) -> None:
+    """A history replay cannot unlock, remove or overwrite a locked slot."""
+    by_id = {slot.slot_id: slot for slot in target.canals}
+    for slot in old.canals:
+        if slot.locked:
+            new = by_id.get(slot.slot_id)
+            if new != slot and not (allow_unlock and new == replace(slot, locked=False)):
+                raise SessionStateError("Ống thần kinh đã khóa. Hãy mở khóa trước khi chỉnh sửa.")
+
+
 def _decode_cad(raw: Any, *, version: int = SESSION_VERSION) -> CADState:
     expected_keys = _V1_CAD_KEYS if version == 1 else _V2_CAD_KEYS
+    # v2 sessions written before XF-02 carry just the single legacy path.
+    if version == 2 and isinstance(raw, dict) and "canals" in raw:
+        expected_keys = (*expected_keys, "canals")
     c = _fields(raw, expected_keys, "CADState")
     matrix = c["registration_matrix_lps"]
     if matrix is not None:
@@ -460,6 +525,10 @@ def _decode_cad(raw: Any, *, version: int = SESSION_VERSION) -> CADState:
             None if radius is None else _number(radius, positive=True),
             matrix, mesh, landmarks, windows, *flags,
         )
+    canals = _decode_canals(c.get("canals", ()))
+    if canals and (points or radius is not None):
+        if (points, radius) != (canals[0].points_lps, canals[0].radius_mm):
+            raise SessionStateError("Ống tham chiếu khác danh sách ống.")
     draft_pose = _pose(c["draft_implant_pose"])
     multi_drafts = _decode_multi_implant_drafts(c["multi_implant_drafts"])
     sinus_pts = _decode_sinus_points(c["sinus_points_lps"])
@@ -472,6 +541,7 @@ def _decode_cad(raw: Any, *, version: int = SESSION_VERSION) -> CADState:
         multi_implant_drafts=multi_drafts,
         sinus_points_lps=sinus_pts,
         guide_ui_options=guide_opts,
+        canals=canals,
     )
 
 
@@ -890,7 +960,7 @@ def _decode(raw: Any, path: Path) -> SessionState:
                 # Preserve exact unit-vector bits from _pose so round-trip apex does not drift.
                 object.__setattr__(upgraded_pose, "axis_lps", cad.implant_pose.axis_lps)
                 cad = replace(cad, implant_pose=upgraded_pose)
-        if "anatomy_canal" not in gate.graph.a and (cad.canal_points_lps or cad.canal_radius_mm is not None):
+        if "anatomy_canal" not in gate.graph.a and (cad.canals or cad.canal_points_lps or cad.canal_radius_mm is not None):
             raise SessionStateError("Phiên ca này không có bước chỉnh ống thần kinh.")
         if "anatomy_sinus" not in gate.graph.a and cad.sinus_points_lps:
             raise SessionStateError("Phiên ca này không có bước phân đoạn xoang hàm trên.")
@@ -950,6 +1020,7 @@ def _encode_sinus_points(points: Any) -> dict:
 def _encode_cad(cad: CADState) -> dict:
     return {
         "implant_pose": None if cad.implant_pose is None else _encode_pose(cad.implant_pose),
+        **({"canals": [asdict(slot) for slot in cad.canals]} if cad.canals else {}),
         "canal_points_lps": cad.canal_points_lps,
         "canal_radius_mm": cad.canal_radius_mm,
         "registration_matrix_lps": cad.registration_matrix_lps,
@@ -1154,11 +1225,20 @@ class CADCommandStack:
 
     @property
     def can_undo(self) -> bool:
-        return bool(self._past)
+        return self._can_replay(self._past)
 
     @property
     def can_redo(self) -> bool:
-        return bool(self._future)
+        return self._can_replay(self._future)
+
+    def _can_replay(self, history: list) -> bool:
+        if not history:
+            return False
+        try:
+            _check_canal_locks(self._current, history[-1])
+        except SessionStateError:
+            return False
+        return True
 
     def _apply(self, target: CADState, actor: str) -> None:
         if self._applying or self._gate.is_intake_blocked:
@@ -1198,6 +1278,7 @@ class CADCommandStack:
         synchronize ReviewGraph whenever any modified artifact remained approved or unversioned."""
         target = self._checked(target)
         old = self._current
+        _check_canal_locks(old, target, allow_unlock=True)
         changed = {
             aid for field, aid in _FIELDS_TO_ARTIFACTS.items()
             if getattr(target, field) != getattr(old, field)
@@ -1217,6 +1298,7 @@ class CADCommandStack:
                 and graph.a["anatomy_canal"].state != "approved"
                 and len(target.canal_points_lps) < 2
                 and len(old.canal_points_lps) < 2
+                and not any(len(slot.points_lps) >= 2 for slot in old.canals + target.canals)
             )
             unfit_demo_reg_preview = (
                 changed == {"registration"}
@@ -1269,6 +1351,7 @@ class CADCommandStack:
             return None
         old = self._current
         restored = replace(self._past[-1], user_edited=True, requires_doctor_confirmation=True)
+        _check_canal_locks(old, restored)
         self._apply(restored, actor)
         self._past.pop()
         self._future.append(old)
@@ -1279,6 +1362,7 @@ class CADCommandStack:
             return None
         old = self._current
         restored = replace(self._future[-1], user_edited=True, requires_doctor_confirmation=True)
+        _check_canal_locks(old, restored)
         self._apply(restored, actor)
         self._future.pop()
         self._past.append(old)

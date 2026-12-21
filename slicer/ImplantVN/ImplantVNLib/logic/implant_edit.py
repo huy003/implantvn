@@ -1032,20 +1032,28 @@ def _apply_clinician_canal(
         return
     from ivn import safety_link
 
-    try:
-        config = safety_link.SafetyLinkConfig(canal=safety_link.CanalSafetyConfig(ctx.clinician_canal))
-        result = safety_link.measure_safety(plan, config, error_budget_mm=ctx.error_budget_mm)
-    except (safety_link.SafetyLinkError, GeometryError, DecisionError, ValueError) as exc:
-        unknown("không đo được khoảng cách tới ống bác sĩ vẽ: %s" % exc)
+    paths = ctx.clinician_canal if isinstance(ctx.clinician_canal, tuple) else (ctx.clinician_canal,)
+    if not paths:
+        unknown("Thiếu đường ống.")
         return
-    gap = result.metrics.get("clearance_canal_path_mm")
-    eff = result.metrics.get("clearance_canal_path_effective_mm")
-    collides = result.metrics.get("collision_canal_path")
-    if gap is None or eff is None or collides is None or not (math.isfinite(gap) and math.isfinite(eff)):
-        unknown("không đo được khoảng cách tới ống bác sĩ vẽ: %s"
-                % result.reasons.get("clearance_canal_path_mm", "thiếu số đo"))
-        return
-    gap, eff, collides = float(gap), float(eff), bool(collides)
+    measurements = []
+    for path in paths:
+        try:
+            config = safety_link.SafetyLinkConfig(canal=safety_link.CanalSafetyConfig(path))
+            result = safety_link.measure_safety(plan, config, error_budget_mm=ctx.error_budget_mm)
+        except (safety_link.SafetyLinkError, GeometryError, DecisionError, ValueError) as exc:
+            unknown("không đo được khoảng cách tới ống bác sĩ vẽ: %s" % exc)
+            return
+        gap = result.metrics.get("clearance_canal_path_mm")
+        eff = result.metrics.get("clearance_canal_path_effective_mm")
+        collides = result.metrics.get("collision_canal_path")
+        if gap is None or eff is None or collides is None or not (math.isfinite(gap) and math.isfinite(eff)):
+            unknown("không đo được khoảng cách tới ống bác sĩ vẽ: %s"
+                    % result.reasons.get("clearance_canal_path_mm", "thiếu số đo"))
+            return
+        measurements.append((float(gap), float(eff), bool(collides)))
+    gaps, effective, collisions = zip(*measurements)
+    gap, eff, collides = min(gaps), min(effective), any(collisions)
     if ai_canal:
         ai = [metrics.get(key) for key in _CANAL_KEYS]
         if any(value is None for value in ai):
@@ -1088,7 +1096,9 @@ def _read_clinician_canal(session: Any) -> Tuple[Any, Optional[str], bool]:
                 return None, "không khởi tạo được trình vẽ ống thần kinh: %s" % startup_err, True
     if value is None:
         return None, None, False
-    if isinstance(value, CanalPath):
+    if isinstance(value, CanalPath) or (
+        isinstance(value, tuple) and 1 <= len(value) <= 19 and all(isinstance(p, CanalPath) for p in value)
+    ):
         return value, None, False
     return None, str(value) or "ống bác sĩ vẽ chưa hợp lệ", False
 
