@@ -1,13 +1,15 @@
-# XF-01 DONE
-- Đã thêm preset `pano_bsr_observed.json` 15.0 mm, nhãn `bsr_observed`/`ESTIMATED`, cần bác sĩ xác nhận; loader kiểm nguồn và miền UI.
-- Đã tái hiện chuẩn hóa góc bằng `fmod(angle,360)` và hiệu chỉnh ±360 theo BP!140cba350; endpoints ±180 giữ nguyên.
-- Đã thêm slider góc MPR đồng bộ với spinbox; nạp slab mặc định + nút reset preset ở PanoPanel.
-- BSR_READ: `.team/inputs/plan_inputs/DEEP-B11A_xv_codex.md` A10 BP!140de23a0; `.team/inputs/plan_inputs/DEEP-B6A_dossier.md` §11b BP!140cba350/140ed3f00/140ed45e0/140e16cd0; kiểm chứng 15.0 mm tại `x/tech/functions.sqlite`, `x/tools/output/BlueSkyPlan_Anatomy/`, archive `/Users/dinhphuhuy/Desktop/blue/01_Original_Archive-004.7z`.
-- OSS_READ: đọc `/Users/dinhphuhuy/Desktop/implant/opensource/Dental-CBCT-Viewer/src/core/archDetect.ts` slab sampling; `/Users/dinhphuhuy/Desktop/implant/opensource/dentistry-implant-planner/dentistry/arch.py` frame/cross-section.
-- BSR_VS_OSS: OSS không có cùng signed MPR drag-angle rule hoặc 15 mm default; giữ công thức BSR và preset. Giữ trilinear CBCT_LPS hiện tại; không port heuristic arch detector.
-- GENERALIZATION: test giải tích góc -540,-180.1,-180,0,180,180.1,360,540, nonfinite; periodic MPR -180.1≈179.9; gate preset nguồn/miền.
-- REAL_CASES: chưa chạy được PythonSlicer trên real_lower/real_upper; `/Applications/Slicer.app/Contents/MacOS/Slicer` và `IMPLANTVN_DEMO_BUNDLE_DIR` không khả dụng trong môi trường hiện tại. Không ghi đường dẫn ca vào repo.
-- Ngoài danh sách XF-01: sửa `ui/pano_panel.py` tối thiểu vì đây là nơi đang sở hữu spinbox slab; `reslice_measure_panel.py` là panel được nêu trong kế hoạch.
-- Khác BlueSky: chưa triển khai line-handle delta Δ (BP!140ed3f00/140ed45e0); API/panel hiện không có state tay nắm, nên UI slider/spinbox đặt góc trực tiếp. Có ghi rõ lý do trong docstring; phép wrap vẫn bám BP!140cba350.
-- Kiểm chứng: synthetic/unit tests; chưa chạy 2 ca mẫu trong Slicer; chưa nghiệm thu lâm sàng.
-- Kết quả kiểm tra cuối: `pytest` liên quan 116 passed; `check_wp_gate.py --wp XF-01` OK; `git diff --check` sạch.
+# XF-01 FIX vòng 1
+- P0: không có. P1-1: thêm tay nắm đường thẳng Red (2 đầu ±lineEnd quanh tâm), lưu Δ khi bắt đầu kéo và fmod(new_angle + Δ, 360) theo BP!140cba350; giữ tâm BL/MD, đồng bộ spin/slider, dọn node/display/observer khi tắt follow, đổi ca, dispose.
+- BP!140ed3f00/140ed45e0/140e16cd0 → reslice_measure_panel.py:1347–1507; lấy tọa độ điểm qua ivn.frames, chiếu vào hệ implant không xoay của Red khi bật tay nắm để projector ổn định. Chiều dài tay nắm phụ thuộc FOV, chỉ là điều khiển hiển thị. Không đổi pose implant.
+- P1-2: chặn round(NaN/Inf), báo lỗi và khôi phục lát cắt qua _restore_views. P2-1/2: khóa slider/tay nắm khi không được sửa; chặn bool, chuỗi, None, góc vô hạn.
+- P2-3: loader kiểm object, nguồn, địa chỉ BSR, ESTIMATED, yêu cầu xác nhận đúng True và miền slab 1–40 mm, chuyển lỗi IO/JSON sang PanoStepError; UI báo lỗi và khóa dựng Pano nếu preset hỏng; reset chỉ khi panel active.
+- P3: thêm loader vào __all__, nhãn reset lấy giá trị preset. Giữ log tại reslice_measure_panel.py:1662 vì test_panel_static_py39_ast_zero_bare_except_no_important fail nếu hoàn nguyên except:pass (đã tái hiện). Không sửa test đó.
+- BSR_READ: .team/inputs/plan_inputs/DEEP-B11A_xv_codex.md BP!140de23a0/140de23f0, DEEP-B6A_dossier.md §11b + /Users/dinhphuhuy/Desktop/blue/x/kb/findings/DEEP-B6A_verify.md; x/tech/functions.sqlite (6 địa chỉ BP!140cba350/140ed3f00/140ed45e0/140e16cd0/140de23a0/140de23f0); x/tools/output/BlueSkyPlan_Anatomy/snippets/texts/BlueSkyPlan4_wizard.xml, BlueSkyPlan4_ChangeLog.txt; 01_Original_Archive-004.7z: BlueSkyPlan/BlueSkyPlan4/wizard.xml (centerCurvedSlice, setPanoramicRTG, setUpWorkSpace3DPanoramicCS).
+- OSS_READ: /Users/dinhphuhuy/Desktop/implant/opensource/Dental-CBCT-Viewer/src/core/archDetect.ts:52–75, implantGeometry.ts:165–169; /Users/dinhphuhuy/Desktop/implant/opensource/dentistry-implant-planner/dentistry/arch.py:89–103.
+- BSR_VS_OSS: dùng Δ và wrap signed BSR; phép chiếu dot vào trục implant tương đương plane frame của OSS. Giữ lấy mẫu trilinear CBCT_LPS của IVN, tránh lỗi dị hướng thickness/dx của BP!140de23f0. Không thêm dependency/ngưỡng lâm sàng.
+- GENERALIZATION: P1-3, phantom cung tròn R=25mm, spacing (0.3,0.6,0.3) mm, slab preset 15mm. MIP trường tuyến tính ±X/±Y cho max tại hai biên ±7.5mm (sai số ≤1e-5 GV ở cả 2 đầu cung và đỉnh); tránh nhập nhằng nội suy của marker đơn voxel tại biên. Test 8 mốc wrap, 5 offset Δ (cả hai đầu đối xứng/qua biên), dữ liệu sai và periodic MPR; không nới G1–G3.
+- REAL_CASES: PythonSlicer 5.8.1 python-real 3.9.10 với môi trường launcher UTF-8, real_lower và real_upper: Pano 15mm + vtkMRMLMarkupsLineNode 170→−170°, tâm giữ nguyên, 2 đầu đối xứng, removal node/display PASS. Dùng bundle loader hiện có và cung landmarks từ scripts/slicer_pano_cpr_check.py; không lưu dữ liệu/ảnh.
+- Slicer 5.8.1 UI (UTF-8, --no-main-window, MRML events): cả real_lower và real_upper Pano/CPR 15mm, reset preset, MPR 170→−170°, tâm BL/MD cố định, 2 đầu đối xứng và dọn node/display khi tắt follow PASS (exit 0). real_upper cung ban đầu CPR từ chối FOV; dịch cung thử +8 voxel j vào FOV, giữ slab 15mm PASS. Pose nháp từ _arch_pose trong scripts/slicer_report_drill_pdf_check.py.
+- Ngoài danh sách XF-01: ui/pano_panel.py là nơi giữ spinbox slab, sửa loader/reset an toàn.
+- Kiểm chứng kỹ thuật synthetic và hai ca mẫu trong runtime Slicer; chưa nghiệm thu Windows/lâm sàng.
+- pytest liên quan (10 file gồm Pano/MPR, UI/governance): 206 passed in 80.19s; 48 passed riêng XF-01. import ivn trỏ worktree XF-01. Chưa chạy toàn bộ repo (prompt XF-01 nêu main có lỗi sẵn). check_wp_gate.py --wp XF-01 OK, git diff --check sạch.

@@ -44,7 +44,15 @@ class ResliceMeasureError(ValueError):
 
 def wrap_signed_angle_deg(angle_deg: float) -> float:
     """BlueSky BP!140cba350 signed wrap; both -180° and +180° remain valid endpoints."""
-    if not math.isfinite(angle_deg):
+    if isinstance(angle_deg, (bool, np.bool_)) or not isinstance(
+        angle_deg, (int, float, np.integer, np.floating)
+    ):
+        raise ResliceMeasureError("Góc xoay MPR phải là số thực hữu hạn")
+    try:
+        finite = math.isfinite(angle_deg)
+    except OverflowError:
+        finite = False
+    if not finite:
         raise ResliceMeasureError("Góc xoay MPR phải hữu hạn")
     wrapped = math.fmod(angle_deg, 360.0)
     if wrapped > 180.0:
@@ -52,6 +60,13 @@ def wrap_signed_angle_deg(angle_deg: float) -> float:
     if wrapped < -180.0:
         wrapped += 360.0
     return wrapped
+
+
+def mpr_angle_from_handle_deg(handle_angle_deg: float, delta_deg: float) -> float:
+    """BP!140cba350: apply the angle offset captured at drag start."""
+    wrap_signed_angle_deg(handle_angle_deg)
+    wrap_signed_angle_deg(delta_deg)
+    return wrap_signed_angle_deg(float(handle_angle_deg) + float(delta_deg))
 
 
 def implant_mpr(
@@ -62,17 +77,9 @@ def implant_mpr(
     angle_deg: float = 0.0,
     depth_mm: float = 0.0,
 ) -> ReslicePlanes:
-    """Positive angles turn BL toward MD (right-hand rule).
-
-    Unlike BP!140ed3f00/140ed45e0 this numeric-angle API has no line-handle state,
-    so it applies the supplied angle directly and does not calculate handle delta Δ.
-    The signed normalization itself follows BP!140cba350 exactly.
-    """
-    if not math.isfinite(angle_deg):
-        raise ResliceMeasureError("Góc xoay MPR phải hữu hạn")
-    base = build_implant_frame(platform_lps, axis_lps, bl_dir_lps)
-    # BSR uses signed fmod normalization (BP!140cba350), not Python's positive modulo.
+    """Positive angles turn BL toward MD (right-hand rule, BP!140cba350)."""
     theta = math.radians(wrap_signed_angle_deg(angle_deg))
+    base = build_implant_frame(platform_lps, axis_lps, bl_dir_lps)
     rotated_bl = (
         math.cos(theta) * np.asarray(base.u_bl_lps)
         + math.sin(theta) * np.asarray(base.v_md_lps)
