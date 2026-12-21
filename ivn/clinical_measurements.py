@@ -15,7 +15,7 @@ Design invariants:
   exclusively through :mod:`ivn.frames` (no ad-hoc coordinate sign flips).
 - Zero-echo PHI, DICOM PS3.15, path, long-digit-run, and F06 bone-density validation
   delegated to :mod:`ivn.phi_f06_guard`.
-- Pure Python + NumPy only (Python 3.9+ AST clean, zero Qt/VTK/network/file I/O).
+- Pure Python + NumPy only (Python 3.9+ AST clean, no Qt/VTK/network, local preset read at import).
 - Fail closed on NaN/Inf, bools, degenerate geometry, non-rigid transforms, tampered
   scalars, unknown/missing schema fields, and PHI/F06 strings.
 - Research prototype: ridge caliper sizing recommendations are strictly marked
@@ -50,6 +50,7 @@ import json
 import math
 import re
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Dict, FrozenSet, Iterator, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
@@ -88,10 +89,6 @@ SCHEMA_VERSION = "dibix.measurements.v1"
 FRAME_ID = "CBCT_LPS"
 UNIT = "mm"
 SAFETY_BANDS: FrozenSet[str] = frozenset({"SAFE", "CAUTION", "DANGER_BREACH"})
-
-DEFAULT_SAFETY_MARGIN_MM = 2.0
-DEFAULT_MIN_BONE_PLATE_MM = 1.5
-DEFAULT_APICAL_SAFETY_MARGIN_MM = 2.0
 
 _MIN_LENGTH_MM = 1.0e-6
 _MAX_COORD_MM = 1.0e12
@@ -267,6 +264,29 @@ def _as_finite_float(
     if max_value is not None and out > max_value:
         raise ClinicalMeasurementError(f"{name}: exceeds maximum {max_value}")
     return _clean_zero(out)
+
+
+def _measurement_defaults() -> Tuple[float, float]:
+    """Use the literature section only, separate from BP!141453bf0 imaging parameters.
+
+    LIT_THRESHOLDS #1 (DOI 10.1111/clr.13309) and #6 (DOI 10.1111/clr.14029,
+    10.1902/annals.2000.5.1.119). The symmetric caliper reserves the larger wall
+    on both sides. The apical default is for IAN, override for other hazards.
+    """
+    path = Path(__file__).resolve().parents[1] / "config" / "presets" / "bone_limits_bsr_observed.json"
+    params = json.loads(path.read_text(encoding="utf-8"))["clinical_measurements"]
+    if (params["preset_source"] != "literature" or params["requires_doctor_confirmation"] is not True
+            or not params["ian_sources"] or not params["wall_sources"]):
+        raise ClinicalMeasurementError("Missing clinical measurement preset provenance")
+
+    def mm(key: str) -> float:
+        return _as_finite_float(params[key], key, json_strict=True, min_value=0.0, strict_min=True)
+
+    return mm("ian_margin_mm"), max(mm("buccal_wall_mm"), mm("lingual_wall_mm"))
+
+
+DEFAULT_SAFETY_MARGIN_MM, DEFAULT_MIN_BONE_PLATE_MM = _measurement_defaults()
+DEFAULT_APICAL_SAFETY_MARGIN_MM = DEFAULT_SAFETY_MARGIN_MM
 
 
 def _as_exact_int(
