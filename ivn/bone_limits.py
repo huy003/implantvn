@@ -95,7 +95,9 @@ def _peaks(d: np.ndarray, positions: np.ndarray, radius: Optional[float] = None)
         elif abs(d[i]) > abs(d[kept[-1]]):
             kept[-1] = i
     if radius is not None and len(kept) > 1 and close(kept[0], kept[-1]):
-        kept.pop(0 if abs(d[kept[-1]]) > abs(d[kept[0]]) else -1)
+        # As within a group, keep the first peak of a tied plateau. For a
+        # plateau straddling zero that peak is at the end of the array.
+        kept.pop(0 if abs(d[kept[-1]]) >= abs(d[kept[0]]) else -1)
     if radius is None:
         kept = [i for i in kept if abs(d[i]) >= abs(d[max(i - 1, 0)])
                 and abs(d[i]) >= abs(d[min(i + 1, len(d) - 1)])]
@@ -103,7 +105,9 @@ def _peaks(d: np.ndarray, positions: np.ndarray, radius: Optional[float] = None)
 
 
 def _crossings(h: np.ndarray, theta: np.ndarray) -> Optional[tuple[np.ndarray, bool]]:
-    """BP!1414532a0 records the *low* sample at both up and down crossings."""
+    """BP!1414532a0 records the low sample at both crossings. A one-sample
+    notch gives coincident edges, so try the next threshold or derivative.
+    """
     low = h.min()
     span = h.max() - low
     for f in _BSR["threshold_fractions"]:
@@ -113,6 +117,8 @@ def _crossings(h: np.ndarray, theta: np.ndarray) -> Optional[tuple[np.ndarray, b
             continue
         up = high[transitions]
         indices = (transitions - up.astype(int)) % len(h)
+        if len(set(indices)) != 4:
+            continue
         order = np.argsort(indices, kind="stable")
         if np.all(up[order] != np.roll(up[order], 1)):
             return theta[indices[order]], bool(up[order[0]])
@@ -124,7 +130,10 @@ def _direction(rings) -> Optional[np.ndarray]:
 
     In the derivative branch require a second ring within the angular
     tolerance. The first ring initializes tracking, since a single noisy
-    ring cannot establish stability (BP!141453bf0:362–386).
+    ring cannot establish stability (BP!141453bf0:362–386). Track modulo
+    2π and check both intervening gaps, including the seam, so the choice
+    of angular origin cannot reject a rotated copy of the same ridge.
+    Ignore zero-length chords before ranking to preserve a valid fallback.
     """
     best_q, best_error = -math.inf, math.inf
     primary = fallback = previous = None
@@ -139,9 +148,9 @@ def _direction(rings) -> Optional[np.ndarray]:
                 p = r * np.column_stack((np.cos(a), np.sin(a)))
                 j = 0 if rising else 1
                 w = p[j] + p[j + 1] - p[j + 2] - p[(j + 3) % 4]
-                primary = np.array([-w[1], w[0]])
-                best_q = q
-            continue
+                if np.linalg.norm(w) > np.finfo(float).eps:
+                    primary = np.array([-w[1], w[0]])
+                    best_q = q
         if primary is not None:
             continue
         d = _differences(h, circular=True)
@@ -152,17 +161,24 @@ def _direction(rings) -> Optional[np.ndarray]:
         indices = sorted(sorted(peaks, key=lambda i: d[i], reverse=True)[:4])
         a = theta[indices]
         prior, previous = previous, a
-        if prior is None or np.any(np.abs(a - prior) > _BSR["tracking_rad"]):
+        if prior is None:
             continue
-        g0, g1, g2 = np.diff(a)
+        # Preserve cyclic order even when a tracked peak passes through zero.
+        if not any(np.all(np.abs((a - np.roll(prior, shift) + math.pi) % math.tau - math.pi)
+                          <= _BSR["tracking_rad"]) for shift in range(4)):
+            continue
+        gaps = np.diff(a, append=a[0] + math.tau)
         rising = d[indices[0]] > 0
-        if (rising and g1 < max(g0, g2)) or (not rising and g1 > min(g0, g2)):
+        start = 0 if rising else 1
+        if max(gaps[start::2]) > min(gaps[1 - start::2]):
             continue
         p = r * np.column_stack((np.cos(a), np.sin(a)))
         edges = np.linalg.norm(np.roll(p, -1, axis=0) - p, axis=1)
         error = abs(edges[0] + edges[2] - edges[1] - edges[3])
         if error < best_error:
             u = p[1] - p[3] + (p[0] - p[2] if rising else p[2] - p[0])
+            if np.linalg.norm(u) <= np.finfo(float).eps:
+                continue
             if u[1] < 0:
                 u = -u
             fallback = np.array([u[1], -u[0]])
@@ -177,12 +193,18 @@ def _direction(rings) -> Optional[np.ndarray]:
 def detect_bone_limits_bsr(
     volume: Volume, center_lps: Sequence[float], jaw_flag: int | str, *,
     bone_mask: Optional[LabelMap | np.ndarray] = None,
+    apical_dir_lps: Optional[Sequence[float]] = None,
 ) -> Optional[BoneLimits]:
-    """BP!141453bf0 with jaw 0/upper (negative local z) or 1/lower (positive).
+    """BP!141453bf0/141455ef0: 0/lower toward inferior, 1/upper toward superior.
+
+    Project the apical direction onto the slice normal to handle reversed
+    DICOM stacks. By default this is −Z/+Z in CBCT_LPS (BP!14144dc00).
+    When rotating the anatomy, pass the rotated crest-to-apex vector as
+    apical_dir_lps. Only its sign along the slice normal selects the slab.
 
     The orthonormal part of the voxel affine defines the local transverse
-    plane. BP uses sx throughout. Here z uses sz and the line traverses
-    physical mm to preserve distances on anisotropic grids. A bool array
+    plane. BP uses sx throughout. Here z uses sz and both radial and line
+    steps use min(sx, sy) to avoid skipping the finer grid. A bool array
     must be on the volume grid. A LabelMap also has its affine checked.
     BP!141a08df0/141a08ea0 use signed column maxima. A supplied mask
     replaces intensities completely, avoiding any dependence on scanner gain.
@@ -194,9 +216,10 @@ def detect_bone_limits_bsr(
     if isinstance(jaw_flag, str):
         if jaw_flag not in ("upper", "lower"):
             raise ValueError("Expected upper or lower")
-        lower = jaw_flag == "lower"
-    elif isinstance(jaw_flag, (int, np.integer, np.bool_)) and jaw_flag in (0, 1):
-        lower = bool(jaw_flag)
+        upper = jaw_flag == "upper"
+    elif (isinstance(jaw_flag, (int, np.integer))
+          and not isinstance(jaw_flag, (bool, np.bool_)) and jaw_flag in (0, 1)):
+        upper = bool(jaw_flag)
     else:
         raise ValueError("Expected jaw flag 0 or 1")
 
@@ -207,12 +230,22 @@ def detect_bone_limits_bsr(
         raise ValueError("Invalid volume spacing")
     pose = aff.copy()
     pose[:3, :3] /= spacing
-    center = frames.apply(frames.inverse_rigid(pose), center_lps)
+    inverse = frames.inverse_rigid(pose)
+    center = frames.apply(inverse, center_lps)
     if center.shape != (1, 3):
         raise ValueError("Expected a single center")
     c = np.round(center[0] / spacing, decimals=10)
+    if apical_dir_lps is None:
+        apical_dir_lps = (0., 0., 1. if upper else -1.)
+    inverse[:3, 3] = 0.0  # Rotate a direction, without translating it.
+    apical = frames.apply(inverse, apical_dir_lps)
+    if apical.shape != (1, 3) or not np.any(apical):
+        raise ValueError("Expected a nonzero apical direction")
+    dz = apical[0, 2]
+    if abs(dz) <= np.finfo(float).eps * np.linalg.norm(apical):
+        return None
     data = volume.data
-    if data.ndim != 3 or data.dtype.kind not in "fiub":
+    if data.ndim != 3 or data.dtype.kind not in ("fiub" if bone_mask is not None else "fiu"):
         raise ValueError("Expected a numeric 3D volume")
     if isinstance(bone_mask, LabelMap):
         assert_affine_matches(bone_mask.affine, aff, "bone_mask")
@@ -226,9 +259,10 @@ def detect_bone_limits_bsr(
     if np.any(c < 0) or np.any(c > size - 1):
         return None
     sx, sy, sz = spacing
+    step_xy = min(sx, sy)
     depth = math.trunc(_BSR["depth_mm"] / sz)
     z = math.floor(c[2] + 0.5)
-    start, stop = (z, z + depth) if lower else (z - depth, z)
+    start, stop = (z, z + depth) if dz > 0 else (z - depth, z)
     if start < 0 or stop >= size[2]:
         return None
     slab = data[start:stop + 1]
@@ -243,9 +277,9 @@ def detect_bone_limits_bsr(
         first = _BSR["radius_min_mm"]
         last = min(_BSR["radius_max_mm"], *size[:2] * spacing[:2])
         origin = np.floor(c[:2] + 0.5).astype(int)
-        for n in range(math.floor((last - first) / sx) + 1):
-            r = first + n * sx
-            if int(r / sx) == 0:
+        for n in range(math.floor((last - first) / step_xy) + 1):
+            r = first + n * step_xy
+            if int(r / max(sx, sy)) == 0:
                 continue
             offset, angles = _ring(r, sx, sy)
             h = columns(origin + offset)
@@ -256,7 +290,7 @@ def detect_bone_limits_bsr(
     if v is None:
         return None
     half = _BSR["line_half_mm"]
-    t = np.arange(math.floor(2 * half / sx) + 1) * sx - half
+    t = np.arange(math.floor(2 * half / step_xy) + 1) * step_xy - half
     xy = c[:2] + t[:, None] * v / spacing[:2]
     # BP!1414554c4 truncates positive coordinates. Snap numerical roundoff
     # at integer boundaries to preserve SE(3) equivariance on rotated scans.

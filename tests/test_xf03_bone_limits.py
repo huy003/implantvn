@@ -74,7 +74,7 @@ def test_rigid_equivariance_anisotropic_and_gain(seed):
     assert detect_bone_limits_bsr(blank, pose[:3, 3], 1, bone_mask=LabelMap.from_volume(mask, moved)) == b
 
 
-@pytest.mark.parametrize("jaw,sign", [("lower", 1), ("upper", -1)])
+@pytest.mark.parametrize("jaw,sign", [("lower", -1), ("upper", 1)])
 def test_signed_column_max_includes_last_depth(jaw, sign):
     vol, mask, _ = _phantom(0)
     # Equal column sums, all negative. Only the endpoint at 7 mm distinguishes
@@ -87,6 +87,61 @@ def test_signed_column_max_includes_last_depth(jaw, sign):
     b = detect_bone_limits_bsr(vol, [0, 0, 0], jaw)
     assert b is not None and b.limits_mm == pytest.approx((-4.25, 4.0))
     assert detect_bone_limits_bsr(vol, [0, 0, 0], int(sign < 0)) is None
+
+
+@pytest.mark.parametrize("jaw,flag,sign", [("lower", 0, -1), ("upper", 1, 1)])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_crest_half_space_and_slice_order(jaw, flag, sign, reverse):
+    vol, mask, normal = _phantom(30)
+    z = np.arange(len(mask)) * vol.spacing[2] + vol.affine[2, 3]
+    # The first bone voxel is just inside the crest. The shared z=0
+    # slice must not reveal the ridge to a scan toward the oral cavity.
+    bone = mask & (sign * z[:, None, None] > 0)
+    vol = replace(vol, data=np.where(bone, -20, -1000))
+    if reverse:
+        # Same physical anatomy, both i and k reversed to keep det(R)=1.
+        reindex = np.diag([-1., 1., -1., 1.])
+        reindex[:3, 3] = (bone.shape[2] - 1, 0, bone.shape[0] - 1)
+        frames.assert_rigid(reindex)
+        vol = replace(vol, affine=vol.affine @ reindex, data=vol.data[::-1, :, ::-1])
+        bone = bone[::-1, :, ::-1]
+    result = detect_bone_limits_bsr(vol, (0, 0, 0), jaw)
+    assert result is not None
+    assert abs(result.bl_dir_lps @ normal) > np.cos(np.radians(2))
+    np.testing.assert_allclose(result.limits_mm, [-4, 4], atol=0.5)
+    assert detect_bone_limits_bsr(vol, (0, 0, 0), flag, bone_mask=bone) == result
+    assert detect_bone_limits_bsr(vol, (0, 0, 0), 1 - flag) is None
+
+    pose = np.eye(4)
+    pose[:3, :3] = Rotation.from_euler("x", 135, degrees=True).as_matrix()
+    pose[:3, 3] = [1000, -1000, 1000]
+    frames.assert_rigid(pose)
+    moved = replace(vol, affine=pose @ vol.affine)
+    b = detect_bone_limits_bsr(moved, pose[:3, 3], jaw, apical_dir_lps=sign * pose[:3, 2])
+    assert b is not None
+    np.testing.assert_allclose(b.bl_dir_lps, pose[:3, :3] @ result.bl_dir_lps, atol=1e-10)
+    np.testing.assert_allclose(b.limits_mm, result.limits_mm, atol=1e-10)
+
+
+def test_bool_inputs_and_ambiguous_apical_projection():
+    vol, mask, _ = _phantom(0)
+    for flag in (True, False, np.bool_(True), np.bool_(False)):
+        with pytest.raises(ValueError):
+            detect_bone_limits_bsr(vol, (0, 0, 0), flag)
+    with pytest.raises(ValueError):
+        detect_bone_limits_bsr(replace(vol, data=mask), (0, 0, 0), 0)
+    assert detect_bone_limits_bsr(vol, (0, 0, 0), 0, apical_dir_lps=(1, 0, 0)) is None
+    with pytest.raises(ValueError):
+        detect_bone_limits_bsr(vol, (0, 0, 0), 0, apical_dir_lps=(0, 0, 0))
+
+
+@pytest.mark.parametrize("angle,spacing", [(0, (0.2, 0.6, 0.5)), (90, (0.6, 0.2, 0.5))])
+def test_fine_axis_step_on_anisotropic_grid(angle, spacing):
+    vol, _, normal = _phantom(angle, spacing)
+    b = detect_bone_limits_bsr(vol, (0, 0, 0), "lower")
+    assert b is not None
+    assert abs(b.bl_dir_lps @ normal) == pytest.approx(1.)
+    assert b.limits_mm == pytest.approx((-4.2, 4.0))
 
 
 def test_unknown_for_flat_cylinder_missing_edges_or_truncated_fov():
@@ -131,3 +186,25 @@ def test_difference_boundaries_and_four_edge_fallback():
     assert _crossings(h, theta) is None
     v = _direction([(10., theta, h), (10.25, theta, h)])
     assert v is not None and abs(v[0]) > np.cos(np.radians(2))
+
+
+@pytest.mark.parametrize("shift", [-61, -121, -241, -301])
+def test_fallback_tracks_across_seam_after_single_sample_notches(shift):
+    theta = np.deg2rad(np.arange(360))
+    notches = np.ones(360)
+    notches[[30, 210]] = 0.
+    assert _crossings(notches, theta) is None
+    h = np.zeros(360)
+    h[60:120] = h[240:300] = 10.
+    h[75:77] = 0.
+    rings = [(10., theta, np.roll(h, shift)), (10.25, theta, np.roll(h, shift + 2))]
+    v = _direction([(9., theta, notches), *rings])
+    assert v is not None
+    a = np.deg2rad(shift + 2)
+    assert abs(v @ [np.cos(a), np.sin(a)]) > np.cos(np.radians(2))
+    # A tied derivative plateau straddling zero must retain its leading
+    # sample. Choosing 0° instead of 359° makes a 2° shift look like 3°.
+    tied = [(10., theta, np.roll(h, shift - 1)), (10.25, theta, np.roll(h, shift + 1))]
+    assert _direction(tied) is not None
+    # A four-degree drift still exceeds BP's 0.05 rad tolerance.
+    assert _direction([rings[0], (10.25, theta, np.roll(h, shift + 4))]) is None

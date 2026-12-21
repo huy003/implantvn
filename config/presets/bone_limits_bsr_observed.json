@@ -1,6 +1,10 @@
 {
   "preset_source": "bsr_observed",
-  "bsr_va": ["BP!141453bf0", "BP!141452f50", "BP!1414532a0", "BP!141452970", "BP!141a08df0", "BP!141a08ea0"],
+  "bsr_va": [
+    "BP!141453bf0", "BP!141452f50", "BP!1414532a0", "BP!141453270",
+    "BP!141455f00", "BP!141455ef0", "BP!141452970", "BP!141452f20",
+    "BP!141452f30", "BP!141452f40", "BP!141a08df0", "BP!141a08ea0"
+  ],
   "requires_doctor_confirmation": true,
   "status_label": "ESTIMATED",
   "review_mode": "draft_ai",

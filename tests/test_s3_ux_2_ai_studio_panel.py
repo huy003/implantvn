@@ -736,6 +736,10 @@ def test_bone_site_detection_virtual_extraction_and_strict_f06_guard() -> None:
         hu_calibrated=True,
     )
     assert prof_cal is not None and prof_cal.misch_class == "UNVERIFIED"
+    assert prof_cal.trabecular_sample_count > 0
+    assert "ESTIMATED" in panel.misch_label.text
+    assert "Không phân loại mật độ xương" in panel.misch_label.text
+    assert panel.bone_status_badge.text == "ESTIMATED · CHƯA PHÂN LOẠI"
     assert "Misch" not in panel.misch_label.text
     assert re.search(r"\bD[1-4]\b", panel.misch_label.text) is None
 
