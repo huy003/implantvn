@@ -260,6 +260,7 @@ def test_env_switches_and_debug_logging(
     native_libs: Tuple[Path, Path],
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
+    tmp_path: Path,
 ) -> None:
     bvh_lib, si_lib = native_libs
     v, f = _icosphere(5.0, 2)  # 320 faces >= 64
@@ -271,8 +272,11 @@ def test_env_switches_and_debug_logging(
     monkeypatch.delenv("IVN_BVH_LIB", raising=False)
     monkeypatch.delenv("IVN_SELFINT_LIB", raising=False)
     monkeypatch.delenv("IVN_USE_NATIVE_CPP", raising=False)
-    assert mo.active_distance_backend() == "python_kdtree"
-    assert ms.active_selfint_backend() == ("vtk" if ms.vtk_available() else "numpy")
+    with monkeypatch.context() as fallback:
+        fallback.setattr(_bvh_native, "candidate_library_paths", lambda: [tmp_path / bvh_lib.name])
+        fallback.setattr(_selfint_native, "candidate_library_paths", lambda: [tmp_path / si_lib.name])
+        assert mo.active_distance_backend() == "python_kdtree"
+        assert ms.active_selfint_backend() == ("vtk" if ms.vtk_available() else "numpy")
 
     # Disabled switch overrides even invalid/symlink IVN_BVH_LIB / IVN_SELFINT_LIB unconditionally
     for val in ("0", "false", "off", " FALSE ", "Off"):
