@@ -512,6 +512,7 @@ def _write_vendor_catalog_and_sequence(
             DrillSpec("V82-T25", "twist", 2.5, 26.0),
             DrillSpec("V82-F30", "final", 3.0, 26.0),
         ),
+        guidance_type="c_stop",
         drill_stop=DrillStopSpec(4.95, 8.95, 2.0, 90.0),
     )
     cat["components"] = [
@@ -536,6 +537,7 @@ def _write_vendor_catalog_and_sequence(
             "available_drill_lengths_mm": list(kit.available_drill_lengths_mm),
             "handpiece": asdict(hp),
             "drills": [asdict(d) for d in kit.drills],
+            "guidance_type": "c_stop",
             "drill_stop": asdict(kit.drill_stop),
         }
     ]

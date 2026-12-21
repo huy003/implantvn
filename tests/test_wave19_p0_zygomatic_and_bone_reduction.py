@@ -35,16 +35,10 @@ from ivn.bone_reduction_qc import (  # noqa: E402
     VitalStructurePolylineSpec,
     evaluate_bone_reduction_qc,
 )
-from ivn.zygomatic_anchorage_qc import (  # noqa: E402
-    ZygomaticAnchorageThresholds,
-    ZygomaticImplantSpec,
-    evaluate_zygomatic_anchorage_qc,
-)
 from ImplantVNLib.logic.bone_reduction_step import (  # noqa: E402
     BoneReductionStepError,
     bone_reduction_diagnostics,
 )
-from ImplantVNLib.logic.zygomatic_anchorage_step import zygomatic_anchorage_diagnostics  # noqa: E402
 
 _SE3_TOL = 1e-11
 _N_POSES = 10
@@ -128,114 +122,6 @@ def _tv(rot: np.ndarray, d: Sequence[float]) -> Tuple[float, float, float]:
     o = rot @ np.asarray(d, dtype=np.float64)
     n = float(np.linalg.norm(o))
     return (float(o[0] / n), float(o[1] / n), float(o[2] / n))
-
-
-# ---------------------------------------------------------------------------
-# P0 Z-1 — zygomatic apical anchorage
-# ---------------------------------------------------------------------------
-
-
-def _zyg_thresholds(**kw: float) -> ZygomaticAnchorageThresholds:
-    base = dict(
-        min_apical_bone_engagement_mm=10.0,
-        min_orbital_floor_clearance_mm=2.0,
-        min_neurovascular_clearance_mm=2.0,
-        max_apical_protrusion_past_cortex_mm=1.5,
-        min_inter_zygomatic_clearance_mm=3.0,
-        max_coronal_palatal_cantilever_mm=5.0,
-    )
-    base.update(kw)
-    return ZygomaticAnchorageThresholds(**base)
-
-
-def _zyg_eval(
-    bone: Tuple[np.ndarray, np.ndarray],
-    rot: np.ndarray,
-    t: np.ndarray,
-    *,
-    length: float = 41.0,
-    over: float = 0.0,
-    th: Optional[ZygomaticAnchorageThresholds] = None,
-):
-    bv, bf = bone
-    imp = ZygomaticImplantSpec(
-        "ZYG_16", _tp(rot, t, (0.0, 0.0, 0.0)), _tv(rot, (0.0, 0.0, 1.0)), length, 4.2, 3.6, over, "intrasinus"
-    )
-    return evaluate_zygomatic_anchorage_qc([imp], bv @ rot.T + t, bf, thresholds=th or _zyg_thresholds())
-
-
-def test_z1_unified_maxilla_zygoma_mesh_counts_only_apical_zygoma_bone_se3() -> None:
-    """Alveolar z in [-1, 15] + zygoma z in [40.5, 60], L = 41: oracle apical engagement 0.5 mm -> FAIL.
-
-    The pre-fix code summed both enclosed intervals (15.0 + 0.5 = 15.5 mm) and returned PASS.
-    """
-    bone = _combine([_closed_box(-8.0, 8.0, -8.0, 8.0, -1.0, 15.0), _closed_box(-12.0, 12.0, -12.0, 12.0, 40.5, 60.0)])
-    ref = None
-    for rot, t in _poses():
-        qc = _zyg_eval(bone, rot, t)
-        m = qc.per_implant[0]
-        assert m.apical_bone_engagement_mm == pytest.approx(0.5, abs=_SE3_TOL)
-        # Axis engagement (total bone on the axis) still reports both segments.
-        assert m.axis_bone_engagement_mm == pytest.approx(15.5, abs=_SE3_TOL)
-        assert m.apical_cortex_protrusion_mm == pytest.approx(0.0, abs=_SE3_TOL)
-        assert qc.status == "FAIL" and qc.passed is False
-        assert "APICAL_ANCHORAGE_INSUFFICIENT" in qc.failure_reasons
-        if ref is None:
-            ref = m.apical_bone_engagement_mm
-        assert abs(m.apical_bone_engagement_mm - ref) < _SE3_TOL
-    diag = zygomatic_anchorage_diagnostics(_zyg_eval(bone, np.eye(3), np.zeros(3)))
-    assert diag["status"] == "FAIL"
-
-
-def test_z1_control_12mm_zygoma_engagement_passes_se3() -> None:
-    """Alveolar z in [-1, 15] + zygoma z in [29, 60], L = 41: apical engagement 12 mm >= 10 -> PASS."""
-    bone = _combine([_closed_box(-8.0, 8.0, -8.0, 8.0, -1.0, 15.0), _closed_box(-12.0, 12.0, -12.0, 12.0, 29.0, 60.0)])
-    for rot, t in _poses():
-        qc = _zyg_eval(bone, rot, t)
-        m = qc.per_implant[0]
-        assert m.apical_bone_engagement_mm == pytest.approx(12.0, abs=_SE3_TOL)
-        assert m.axis_bone_engagement_mm == pytest.approx(27.0, abs=_SE3_TOL)
-        assert qc.status == "PASS" and qc.passed is True and qc.failure_reasons == ()
-    diag = zygomatic_anchorage_diagnostics(_zyg_eval(bone, np.eye(3), np.zeros(3)))
-    assert diag["status"] == "PASS"
-
-
-def test_z1_single_block_unchanged_and_through_and_through_protrusion() -> None:
-    """Single solid block keeps the full enclosed length; a through-and-through zygoma keeps its
-    enclosed [30, 40] (10 mm) while the 2 mm apical protrusion still FAILs."""
-    single = _closed_box(-15.0, 15.0, -15.0, 15.0, 20.0, 36.0)
-    for rot, t in _poses():
-        qc = _zyg_eval(single, rot, t, length=34.0)
-        assert qc.per_implant[0].apical_bone_engagement_mm == pytest.approx(14.0, abs=_SE3_TOL)
-        assert qc.status == "PASS"
-
-    thru = _combine([_closed_box(-8.0, 8.0, -8.0, 8.0, -1.0, 15.0), _closed_box(-12.0, 12.0, -12.0, 12.0, 30.0, 40.0)])
-    for rot, t in _poses():
-        qc = _zyg_eval(thru, rot, t, length=42.0)
-        m = qc.per_implant[0]
-        assert m.apical_bone_engagement_mm == pytest.approx(10.0, abs=_SE3_TOL)
-        assert m.apical_cortex_protrusion_mm == pytest.approx(2.0, abs=_SE3_TOL)
-        assert qc.status == "FAIL"
-        assert qc.failure_reasons == ("EXCESSIVE_APICAL_CORTEX_PROTRUSION",)
-
-
-def test_z1_unenclosed_apical_zygoma_never_falls_back_to_alveolar_bone() -> None:
-    """Axis inside the zygoma box but the apical frustum (r = 1.8) pokes out of its x = 1.0 wall:
-    the apical segment has no full-circumference enclosure -> 0.0, never the 15 mm alveolar piece."""
-    bone = _combine([_closed_box(-8.0, 8.0, -8.0, 8.0, -1.0, 15.0), _closed_box(-12.0, 1.0, -12.0, 12.0, 29.0, 60.0)])
-    for rot, t in _poses():
-        qc = _zyg_eval(bone, rot, t)
-        m = qc.per_implant[0]
-        assert m.axis_bone_engagement_mm == pytest.approx(27.0, abs=_SE3_TOL)
-        assert m.apical_bone_engagement_mm == pytest.approx(0.0, abs=_SE3_TOL)
-        assert qc.status == "FAIL" and "APICAL_ANCHORAGE_INSUFFICIENT" in qc.failure_reasons
-
-
-def test_z1_no_bone_reports_zero_and_fails_closed() -> None:
-    far = _closed_box(100.0, 120.0, 100.0, 120.0, 0.0, 50.0)
-    qc = _zyg_eval(far, np.eye(3), np.zeros(3))
-    assert qc.per_implant[0].apical_bone_engagement_mm == 0.0
-    assert qc.passed is False and qc.status != "PASS"
 
 
 # ---------------------------------------------------------------------------

@@ -3,7 +3,7 @@
 Tests ``ivn.ai_bone_site_analyzer`` across:
 1. Automated edentulous site detection (single/multi bounded, distal free-end, full arch).
 2. Non-destructive virtual tooth extraction, IOS excision & immediate socket engagement.
-3. Misch D1-D4 calibrated bone quality profiling vs uncalibrated CBCT fail-safe.
+3. Morphology and F06 refusal with or without a calibration claim.
 4. Strict SE(3) equivariance/invariance, fail-closed rejection, JSON/PHI/AST-3.9 checks.
 """
 from __future__ import annotations
@@ -633,24 +633,23 @@ def test_virtual_extraction_and_engagement_fail_closed() -> None:
 
 
 # =============================================================================
-# 3. Misch D1-D4 HU Bone Quality & Crestal Morphology Tests
+# 3. F06 and crestal morphology tests
 # =============================================================================
 
 
 @pytest.mark.parametrize(
-    ("trab_hu", "cort_hu", "expected_class", "expect_buccal_cort"),
+    ("trab_hu", "cort_hu", "expect_buccal_cort"),
     [
-        (1400.0, 1400.0, "D1", 4.125),
-        # At the fixed HU >= 800 cortical transition threshold, 1000 HU trabecular D2 stays >= 800 to ridge midline.
-        (1000.0, 1400.0, "D2", 4.125),
-        (550.0, 1200.0, "D3", 2.0),
-        (250.0, 500.0, "D4", 0.0),
+        (1400.0, 1400.0, 4.125),
+        # At the explicit test threshold of 800, the 1000 core stays above it to the midline.
+        (1000.0, 1400.0, 4.125),
+        (550.0, 1200.0, 2.0),
+        (250.0, 500.0, 0.0),
     ],
 )
-def test_analyze_site_bone_profile_misch_d1_to_d4(
+def test_explicit_cortical_threshold_does_not_classify_density(
     trab_hu: float,
     cort_hu: float,
-    expected_class: str,
     expect_buccal_cort: float,
 ) -> None:
     vol, aff, mask = _make_ridge_volume(trab_hu=trab_hu, cort_hu=cort_hu, buccal_cort_mm=2.0, lingual_cort_mm=1.5)
@@ -662,10 +661,10 @@ def test_analyze_site_bone_profile_misch_d1_to_d4(
         buccal_normal_lps=(0.0, 1.0, 0.0),
         occlusal_normal_lps=(0.0, 0.0, 1.0),
         bone_mask=mask,
-        hu_calibrated=True,
+        hu_calibrated=True, cortical_threshold_hu=800.0,
     )
     assert isinstance(prof, BoneSiteProfile)
-    assert prof.misch_class == expected_class
+    assert prof.misch_class == "UNVERIFIED"
     assert prof.hu_calibrated is True
     assert prof.trabecular_hu_mean is not None
     assert math.isclose(prof.trabecular_hu_mean, trab_hu, abs_tol=15.0)
@@ -690,9 +689,9 @@ def test_analyze_site_bone_profile_without_mask_and_custom_cortical_threshold() 
     )
     prof = analyze_site_bone_profile(
         vol, aff, (0.0, 0.0, 22.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0),
-        bone_mask=None, hu_calibrated=True,
+        bone_mask=None, hu_calibrated=True, bone_threshold_hu=150.0, cortical_threshold_hu=800.0,
     )
-    assert prof.misch_class == "D3"
+    assert prof.misch_class == "UNVERIFIED"
     assert prof.buccal_cortical_thickness_mm is not None
     assert prof.lingual_cortical_thickness_mm is not None
     # Exact trilinear HU >= 800 crossings on the 0.5 mm discrete grid:
@@ -703,7 +702,7 @@ def test_analyze_site_bone_profile_without_mask_and_custom_cortical_threshold() 
     assert math.isclose(prof.trabecular_hu_mean, 550.0, abs_tol=5.0)
     assert math.isclose(prof.total_bone_height_mm, 16.5, abs_tol=0.6)
 
-    # D2 core (1000 HU) with 1400 HU outer cortex separates cleanly when cortical_threshold_hu=1200.
+    # A synthetic core (1000 HU) with 1400 HU outer cortex separates cleanly when cortical_threshold_hu=1200.
     vol_d2, aff_d2, mask_d2 = _make_ridge_volume(
         trab_hu=1000.0, cort_hu=1400.0, buccal_cort_mm=2.0, lingual_cort_mm=1.5
     )
@@ -711,7 +710,7 @@ def test_analyze_site_bone_profile_without_mask_and_custom_cortical_threshold() 
         vol_d2, aff_d2, (0.0, 0.0, 22.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0),
         bone_mask=mask_d2, hu_calibrated=True, cortical_threshold_hu=1200.0,
     )
-    assert prof_d2.misch_class == "D2"
+    assert prof_d2.misch_class == "UNVERIFIED"
     assert prof_d2.buccal_cortical_thickness_mm is not None
     assert prof_d2.lingual_cortical_thickness_mm is not None
     # Exact trilinear HU >= 1200 crossings: buccal 1.75 -> 4.0417 = 2.2917 mm; lingual -4.0417 -> -2.25 = 1.7917 mm.
@@ -721,24 +720,15 @@ def test_analyze_site_bone_profile_without_mask_and_custom_cortical_threshold() 
     assert math.isclose(prof_d2.trabecular_hu_mean, 1000.0, abs_tol=5.0)
 
 
-@pytest.mark.parametrize(
-    ("hu_val", "expected"),
-    [
-        (1250.1, "D1"),
-        (1250.0, "D2"),
-        (850.0, "D2"),
-        (849.9, "D3"),
-        (350.0, "D3"),
-        (349.9, "D4"),
-    ],
-)
-def test_analyze_site_bone_profile_misch_boundaries(hu_val: float, expected: str) -> None:
+@pytest.mark.parametrize("hu_val", [1250.1, 1250.0, 850.0, 849.9, 350.0, 349.9])
+def test_calibration_never_enables_density_classification(hu_val: float) -> None:
     vol, aff, mask = _make_ridge_volume(trab_hu=hu_val, cort_hu=hu_val)
     prof = analyze_site_bone_profile(
         vol, aff, (0.0, 0.0, 22.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0),
         bone_mask=mask, hu_calibrated=True,
     )
-    assert prof.misch_class == expected
+    assert prof.misch_class == "UNVERIFIED"
+    assert prof.cortical_threshold_hu is None
 
 
 @pytest.mark.parametrize("trab_hu", [1400.0, 1000.0, 550.0, 250.0])
@@ -775,15 +765,12 @@ def test_analyze_site_bone_profile_uncalibrated_cbct_never_classifies_misch(trab
     assert prof_default.lingual_cortical_thickness_mm is None
     _assert_json_clean(prof_default.to_dict())
 
-    # Uncalibrated CBCT without bone_mask must also warn that morphology uses raw grayscale threshold.
-    if trab_hu > 150.0:
-        prof_nomask = analyze_site_bone_profile(
+    # A caller-supplied CT threshold cannot replace a mask on uncalibrated CBCT.
+    with pytest.raises(ValueError, match="bone_mask"):
+        analyze_site_bone_profile(
             vol, aff, (0.0, 0.0, 22.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0),
-            bone_mask=None, hu_calibrated=False,
+            bone_mask=None, hu_calibrated=False, bone_threshold_hu=150.0,
         )
-        assert prof_nomask.misch_class == NON_CALIBRATED_MISCH_CLASS
-        assert prof_nomask.trabecular_hu_mean is None
-        assert any("bone_mask" in w for w in prof_nomask.warnings_vi)
 
 
 def test_analyze_site_bone_profile_hazard_margin_taper_and_se3() -> None:
@@ -802,7 +789,7 @@ def test_analyze_site_bone_profile_hazard_margin_taper_and_se3() -> None:
     haz_pts = np.array([[x, 0.0, 11.0] for x in np.linspace(-4.0, 4.0, 9)], dtype=np.float64)
     ref = analyze_site_bone_profile(
         vol, aff, (0.0, 0.0, 24.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0),
-        bone_mask=mask, hazard_points_lps=haz_pts, hu_calibrated=True,
+        bone_mask=mask, hazard_points_lps=haz_pts, hu_calibrated=True, cortical_threshold_hu=800.0,
     )
     assert ref.hazard_limited is True
     assert math.isclose(ref.available_bone_height_mm, 9.25, abs_tol=0.6)
@@ -822,7 +809,7 @@ def test_analyze_site_bone_profile_hazard_margin_taper_and_se3() -> None:
 
     moved = analyze_site_bone_profile(
         vol, aff_rt, c_rt, t_rt, b_rt, o_rt,
-        bone_mask=mask, hazard_points_lps=haz_rt, hu_calibrated=True,
+        bone_mask=mask, hazard_points_lps=haz_rt, hu_calibrated=True, cortical_threshold_hu=800.0,
     )
     assert moved.misch_class == ref.misch_class
     assert moved.hazard_limited == ref.hazard_limited
@@ -854,20 +841,21 @@ def test_analyze_site_bone_profile_hazard_margin_taper_and_se3() -> None:
     assert prof_short.ridge_widths_mm["8mm"] is None
 
 
-def test_analyze_site_bone_profile_low_hu_d4_with_mask_and_fail_closed() -> None:
-    # Low-HU (100 HU) D4 bone detected properly when bone_mask is supplied.
+def test_analyze_site_bone_profile_low_intensity_with_mask_and_fail_closed() -> None:
+    # The mask defines the synthetic ridge even at low intensity.
     vol_d4, aff, mask = _make_ridge_volume(trab_hu=100.0, cort_hu=100.0)
     prof = analyze_site_bone_profile(
         vol_d4, aff, (0.0, 0.0, 22.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0),
         bone_mask=mask, hu_calibrated=True,
     )
-    assert prof.misch_class == "D4"
+    assert prof.misch_class == "UNVERIFIED"
 
     # All-air volume without mask must fail closed instead of calling air D4.
     air = np.full_like(vol_d4, -1000.0)
     with pytest.raises(ValueError):
         analyze_site_bone_profile(
             air, aff, (0.0, 0.0, 22.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0),
+            hu_calibrated=True, bone_threshold_hu=150.0,
         )
 
     # NaN inside sampled ROI fails closed.
@@ -1156,7 +1144,7 @@ def test_analyze_site_bone_profile_crest_fov_truncation_and_supra_hazard_samplin
     vol_t[15:30, 10:20, 10:20] = 600.0
     prof_t = analyze_site_bone_profile(
         vol_t, aff_t, (0.0, 0.0, 10.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0),
-        hu_calibrated=True, coronal_search_mm=10.0, max_depth_probe_mm=15.0,
+        hu_calibrated=True, bone_threshold_hu=150.0, coronal_search_mm=10.0, max_depth_probe_mm=15.0,
     )
     assert prof_t.fov_truncated is True
 
@@ -1173,7 +1161,7 @@ def test_analyze_site_bone_profile_crest_fov_truncation_and_supra_hazard_samplin
     )
     assert prof_h.hazard_limited is True
     assert prof_h.available_bone_height_mm < 1.0
-    assert prof_h.misch_class == "D3"
+    assert prof_h.misch_class == "UNVERIFIED"
     assert prof_h.trabecular_hu_mean is not None and math.isclose(prof_h.trabecular_hu_mean, 500.0, abs_tol=10.0)
 
     # Zero safe supra-hazard bone height yields UNVERIFIED_INSUFFICIENT_SAMPLES.
@@ -1197,7 +1185,7 @@ def test_analyze_site_bone_profile_crest_fov_truncation_and_supra_hazard_samplin
     trans_a = np.array([120.0, -240.0, 360.0], dtype=np.float64)
     p_ref = analyze_site_bone_profile(
         vol_a, aff_a, (0.0, 0.0, 36.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0),
-        bone_mask=mask_a, hu_calibrated=True,
+        bone_mask=mask_a, hu_calibrated=True, cortical_threshold_hu=800.0,
     )
     p_mov = analyze_site_bone_profile(
         vol_a, _make_rigid(rot_180, trans_a) @ aff_a,
@@ -1205,7 +1193,7 @@ def test_analyze_site_bone_profile_crest_fov_truncation_and_supra_hazard_samplin
         rot_180 @ np.array([1.0, 0.0, 0.0]),
         rot_180 @ np.array([0.0, 1.0, 0.0]),
         rot_180 @ np.array([0.0, 0.0, 1.0]),
-        bone_mask=mask_a, hu_calibrated=True,
+        bone_mask=mask_a, hu_calibrated=True, cortical_threshold_hu=800.0,
     )
     assert p_mov.misch_class == p_ref.misch_class
     assert math.isclose(p_mov.total_bone_height_mm, p_ref.total_bone_height_mm, abs_tol=1e-7)

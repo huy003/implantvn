@@ -11,12 +11,9 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from ivn.phi_f06_guard import PhiF06GuardError, validate_clean_identifier
 from ivn.review import ReviewGraph
 
-from ..logic import bar_framework_step as bar_step
 from ..logic import mua_drawpath_step as mua_step
 from ..logic import multi_implant_step as multi
-from ..logic import overdenture_locator_step as locator_step
 from ..logic import papilla_platform_step as papilla_step
-from ..logic import passive_fit_step as passive_step
 from ..logic.guide_export_step import mesh_from_model_node, points_from_markups_node
 from ..logic.implant_edit import EditPose, PlacementEditor, SlicerImplantScene
 from ..logic.mrml_bridge import model_node_from_mesh_lps
@@ -31,18 +28,12 @@ _ALLONX_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="allonx-
 
 MODE_FIXED_BRIDGE = "fixed_bridge"
 MODE_ALLONX_BAR_MUA = "allonx_bar_mua"
-MODE_OVERDENTURE_LOCATOR = "overdenture_locator"
 PROSTHETIC_MODES: Tuple[Tuple[str, str], ...] = (
     (MODE_FIXED_BRIDGE, "Cầu cố định"),
-    (MODE_ALLONX_BAR_MUA, "All-on-X Bar + MUA"),
-    (MODE_OVERDENTURE_LOCATOR, "Overdenture Locator"),
+    (MODE_ALLONX_BAR_MUA, "All-on-X MUA"),
 )
 ALLONX_QC_KEYS: Tuple[str, ...] = (
-    "passive_fit",
     "mua_drawpath",
-    "bar_framework",
-    "overdenture_locator",
-    "provisional_pickup",
 )
 
 _BUSY_TEXT_VI = "Đang tính..."
@@ -638,10 +629,9 @@ def _run_papilla_worker(
 def _run_allonx_worker(
     sites_snapshot: Tuple[Tuple[int, EditPose], ...],
     mode: str,
-    cantilever_pair: Tuple[float, float],
     cancel_event: Optional[Event],
 ) -> Optional[Dict[str, Any]]:
-    """Background worker for Wave 25/26 multi-unit/All-on-X QC adapters.
+    """Background worker for multi-unit MUA draw-path QC adapter.
 
     Receives ONLY plain ``(int, EditPose)`` tuples + scalars (ZERO MRML nodes, ZERO ReviewGraph).
     """
@@ -655,17 +645,6 @@ def _run_allonx_worker(
     def _cancelled() -> bool:
         return cancel_event is not None and cancel_event.is_set()
 
-    # #206 Passive-fit & MUA angle compensation — auto on >=2 sites in every mode.
-    if not _cancelled():
-        try:
-            out["passive_fit"] = passive_step.evaluate_multi_implant_passive_fit_qc(
-                sites_snapshot,
-                case_tag="step7_passive_fit_qc",
-                review_graph=None,
-            )
-        except Exception:
-            out["passive_fit"] = {"error": "QC_UNAVAILABLE"}
-
     # #207 MUA draw-path & screw-access — All-on-X / MUA mode, >=2 sites.
     if mode == MODE_ALLONX_BAR_MUA and not _cancelled():
         try:
@@ -676,29 +655,6 @@ def _run_allonx_worker(
             )
         except Exception:
             out["mua_drawpath"] = {"error": "QC_UNAVAILABLE"}
-
-    # #203 All-on-X Bar framework — All-on-X Bar + MUA mode, >=3 sites.
-    if mode == MODE_ALLONX_BAR_MUA and n >= 3 and not _cancelled():
-        try:
-            out["bar_framework"] = bar_step.evaluate_multi_implant_bar_framework_qc(
-                sites_snapshot,
-                cantilever_extensions_mm=(float(cantilever_pair[0]), float(cantilever_pair[1])),
-                case_tag="step7_bar_qc",
-                review_graph=None,
-            )
-        except Exception:
-            out["bar_framework"] = {"error": "QC_UNAVAILABLE"}
-
-    # #208 Overdenture Locator — Locator mode, 2..4 sites.
-    if mode == MODE_OVERDENTURE_LOCATOR and 2 <= n <= 4 and not _cancelled():
-        try:
-            out["overdenture_locator"] = locator_step.evaluate_multi_implant_overdenture_locator_qc(
-                sites_snapshot,
-                case_tag="step7_overdenture_locator_qc",
-                review_graph=None,
-            )
-        except Exception:
-            out["overdenture_locator"] = {"error": "QC_UNAVAILABLE"}
 
     if _cancelled():
         return None
@@ -890,30 +846,6 @@ class MultiImplantPanel:
             self.prosthetic_mode.addItem(mode_label, mode_id)
         self.prosthetic_mode.currentIndexChanged.connect(lambda _: self._guard(self._on_mode_changed))
 
-        self.cantilever_container = qt.QWidget()
-        cant_row = qt.QHBoxLayout(self.cantilever_container)
-        cant_row.setContentsMargins(0, 0, 0, 0)
-        cant_row.addWidget(qt.QLabel("Cantilever T (mm):"))
-        self.cantilever_left_spin = qt.QDoubleSpinBox()
-        self.cantilever_left_spin.setRange(0.0, 30.0)
-        self.cantilever_left_spin.setSingleStep(0.5)
-        self.cantilever_left_spin.setDecimals(1)
-        self.cantilever_left_spin.setValue(0.0)
-        self.cantilever_left_spin.setMaximumWidth(80)
-        self.cantilever_left_spin.valueChanged.connect(lambda _v=0.0: self.invalidate())
-        cant_row.addWidget(self.cantilever_left_spin)
-        cant_row.addWidget(qt.QLabel("Cantilever P (mm):"))
-        self.cantilever_right_spin = qt.QDoubleSpinBox()
-        self.cantilever_right_spin.setRange(0.0, 30.0)
-        self.cantilever_right_spin.setSingleStep(0.5)
-        self.cantilever_right_spin.setDecimals(1)
-        self.cantilever_right_spin.setValue(0.0)
-        self.cantilever_right_spin.setMaximumWidth(80)
-        self.cantilever_right_spin.valueChanged.connect(lambda _v=0.0: self.invalidate())
-        cant_row.addWidget(self.cantilever_right_spin)
-        self.cantilever_container.hide()
-        layout.addWidget(self.cantilever_container)
-
         row = qt.QHBoxLayout()
         layout.addLayout(row)
         self.fdi = combo(row)
@@ -1039,20 +971,9 @@ class MultiImplantPanel:
         data = getattr(box, "currentData", MODE_FIXED_BRIDGE)
         if callable(data):
             data = data()
-        return data if data in (MODE_FIXED_BRIDGE, MODE_ALLONX_BAR_MUA, MODE_OVERDENTURE_LOCATOR) else MODE_FIXED_BRIDGE
-
-    def _cantilever_pair(self) -> Tuple[float, float]:
-        left = getattr(self, "cantilever_left_spin", None)
-        right = getattr(self, "cantilever_right_spin", None)
-        l_val = float(left.value) if left is not None else 0.0
-        r_val = float(right.value) if right is not None else 0.0
-        return (l_val, r_val)
+        return data if data in (MODE_FIXED_BRIDGE, MODE_ALLONX_BAR_MUA) else MODE_FIXED_BRIDGE
 
     def _on_mode_changed(self):
-        mode = self._selected_mode()
-        container = getattr(self, "cantilever_container", None)
-        if container is not None:
-            container.setVisible(mode == MODE_ALLONX_BAR_MUA)
         self.invalidate()
 
     def same_context(self):
@@ -1742,7 +1663,6 @@ class MultiImplantPanel:
         if len(sites) < 2:
             return
         mode = self._selected_mode()
-        cantilever_pair = self._cantilever_pair()
         cancel_event = Event()
         self._allonx_cancel = cancel_event
         self._allonx_submitted_gen = getattr(self, "_allonx_generation", 0)
@@ -1753,7 +1673,6 @@ class MultiImplantPanel:
                 _run_allonx_worker,
                 sites,
                 mode,
-                cantilever_pair,
                 cancel_event,
             )
             allonx_lbl = getattr(self, "allonx_label", None)
@@ -1830,10 +1749,7 @@ class MultiImplantPanel:
     def _format_allonx_summary(self, raw_results: Dict[str, Any]) -> Tuple[str, str]:
         """Return ``(badge_text_vi, detail_report_vi)`` with clinician-friendly Vietnamese labels."""
         formatters = (
-            ("passive_fit", "Thụ động/MUA", passive_step.format_passive_fit_qc_status),
             ("mua_drawpath", "Trục lắp MUA", mua_step.format_mua_drawpath_qc_status),
-            ("bar_framework", "Khung thanh Bar", bar_step.format_bar_framework_qc_status),
-            ("overdenture_locator", "Hàm phủ Locator", locator_step.format_overdenture_locator_qc_status),
         )
         badge_parts = []
         detail_lines = []
@@ -1951,7 +1867,7 @@ class MultiImplantPanel:
             return
         self._allonx_prev_label_text = None
         bundles = _empty_allonx_bundles()
-        for key in ("passive_fit", "mua_drawpath", "bar_framework", "overdenture_locator"):
+        for key in ALLONX_QC_KEYS:
             if key in raw_results:
                 item = raw_results[key]
                 bundles[key] = _sanitize_allonx_diag(key, None if isinstance(item, dict) and "error" in item else item)

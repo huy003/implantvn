@@ -519,6 +519,7 @@ _KIT = ProtocolKitSpec(
     source="analytic fixture",
     catalog_version="synthetic",
     drills=(_FINAL, _PILOT, _TWIST),
+    guidance_type="c_stop",
     drill_stop=_STOP,
 )
 

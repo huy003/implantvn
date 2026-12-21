@@ -28,12 +28,6 @@ from ivn.metal_artifact_qc import (
     MetalSourceSpec,
     evaluate_metal_artifact_qc,
 )
-from ivn.overdenture_locator_qc import (
-    LocatorAttachmentSpec,
-    OverdentureArchFrameSpec,
-    OverdentureLocatorThresholds,
-    evaluate_overdenture_locator_qc,
-)
 from ivn.socket_engagement_qc import (
     SocketEngagementThresholds,
     SocketImplantSpec,
@@ -59,7 +53,6 @@ def _load_step(mod_name: str, attr: str):
 
 
 metal_artifact_diagnostics = _load_step("metal_artifact_step", "metal_artifact_diagnostics")
-overdenture_locator_diagnostics = _load_step("overdenture_locator_step", "overdenture_locator_diagnostics")
 immediate_socket_engagement_diagnostics = _load_step(
     "socket_engagement_step", "immediate_socket_engagement_diagnostics"
 )
@@ -190,91 +183,6 @@ def test_p1_1_metal_sphere_clear_of_cone_still_passes_and_zero_angle_unchanged()
     tgt0 = ArtifactTargetCorridorSpec("IMP_W20", "planned_implant", (11.0, 0.0, 4.5), (11.0, 0.0, 4.5), _T_RAD)
     qc0 = evaluate_metal_artifact_qc([src], scan_axis=axis0, targets=[tgt0], thresholds=thr)
     assert qc0.min_scatter_slab_clearance_mm == pytest.approx(4.5 - _SRC_H - _T_RAD, abs=1e-15)
-
-
-# =============================================================================
-# P1-2 overdenture_locator_qc — tilt-aware housing rim overhead & flange wall
-# =============================================================================
-
-
-def _ovd_case(theta_deg: float, rot: np.ndarray, t: np.ndarray):
-    th = math.radians(theta_deg)
-    frame = OverdentureArchFrameSpec(
-        origin_lps=_pt(rot, t, (0.0, 0.0, 0.0)),
-        anterior_dir_lps=_vec(rot, (0.0, -1.0, 0.0)),
-        occlusal_normal_lps=_vec(rot, (0.0, 0.0, 1.0)),
-        opposing_occlusal_plane_offset_mm=8.0,
-        available_flange_half_width_mm=4.0,
-    )
-    atts = [
-        LocatorAttachmentSpec(
-            "LOC_33", _pt(rot, t, (11.0, -10.0, 0.0)), _vec(rot, (math.sin(th), 0.0, math.cos(th))),
-            "left", 2.0, 3.0, 2.75,
-        ),
-        LocatorAttachmentSpec(
-            "LOC_43", _pt(rot, t, (-11.0, -10.0, 0.0)), _vec(rot, (-math.sin(th), 0.0, math.cos(th))),
-            "right", 2.0, 3.0, 2.75,
-        ),
-    ]
-    thr = OverdentureLocatorThresholds(
-        min_attachment_count=2,
-        max_individual_divergence_deg=30.0,
-        max_pairwise_divergence_deg=60.0,
-        min_inter_attachment_span_mm=12.0,
-        max_inter_attachment_span_mm=35.0,
-        max_hinge_line_tilt_deg=10.0,
-        max_platform_height_step_mm=2.0,
-        min_acrylic_overhead_clearance_mm=2.5,
-        min_housing_flange_wall_mm=1.0,
-    )
-    return atts, frame, thr
-
-
-# theta -> (oracle overhead, oracle flange wall, expected failure reasons)
-_OVD_ORACLE = {
-    0.0: (3.0, 1.25, ()),
-    10.0: (2.5984287463549016, 0.4235377908817761, ("HOUSING_FLANGE_WALL_TOO_THIN",)),
-    20.0: (2.3609815019248686, -0.2942554237895916, ("INSUFFICIENT_HOUSING_VERTICAL_SPACE", "HOUSING_FLANGE_WALL_TOO_THIN")),
-    25.0: (2.3062608450298274, -0.6054377230542851, ("INSUFFICIENT_HOUSING_VERTICAL_SPACE", "HOUSING_FLANGE_WALL_TOO_THIN")),
-}
-
-
-@pytest.mark.parametrize("theta_deg", [0.0, 10.0, 20.0, 25.0])
-def test_p1_2_tilted_locator_housing_overhead_and_flange_wall_match_rim_oracle_se3(theta_deg: float) -> None:
-    th = math.radians(theta_deg)
-    exp_over, exp_wall, exp_reasons = _OVD_ORACLE[theta_deg]
-    # Closed-form oracle: rim top = stack cos + r sin; worst horizontal reach = stack sin + r cos.
-    assert exp_over == pytest.approx(8.0 - (5.0 * math.cos(th) + 2.75 * math.sin(th)), abs=1e-12)
-    assert exp_wall == pytest.approx(4.0 - (5.0 * math.sin(th) + 2.75 * math.cos(th)), abs=1e-12)
-
-    for rot, t in _poses(3, 20_120 + int(theta_deg)):
-        atts, frame, thr = _ovd_case(theta_deg, rot, t)
-        qc = evaluate_overdenture_locator_qc(atts, arch_frame=frame, thresholds=thr, case_id="W20-OVD")
-        assert qc.min_acrylic_overhead_clearance_mm == pytest.approx(exp_over, abs=1e-9)
-        assert qc.min_housing_flange_wall_mm == pytest.approx(exp_wall, abs=1e-9)
-        assert qc.max_individual_divergence_deg == pytest.approx(theta_deg, abs=1e-9)
-        assert qc.failure_reasons == exp_reasons
-        assert qc.status == ("PASS" if not exp_reasons else "FAIL")
-        for m in qc.per_attachment:
-            assert m.total_stack_height_mm == pytest.approx(5.0, abs=1e-12)
-        # Slicer step independent recompute accepts the tilt-aware geometry (core <-> step in sync).
-        diag = overdenture_locator_diagnostics([qc], case_tag="wave20_ovd")
-        assert diag["status"] == qc.status
-        assert diag["summary"]["min_acrylic_overhead_clearance_mm"] == pytest.approx(exp_over, abs=1e-9)
-        assert diag["summary"]["min_housing_flange_wall_mm"] == pytest.approx(exp_wall, abs=1e-9)
-
-
-def test_p1_2_audit_20deg_case_overhead_fails_and_flange_wall_negative() -> None:
-    atts, frame, thr = _ovd_case(20.0, np.eye(3), np.zeros(3))
-    qc = evaluate_overdenture_locator_qc(atts, arch_frame=frame, thresholds=thr)
-    # Legacy vertical stack reported overhead 3.0 / wall 1.25 -> PASS; the tilted housing actually
-    # rises to 5.639 mm and pokes through the 4.0 mm flange half-width.
-    assert qc.status == "FAIL"
-    assert qc.min_acrylic_overhead_clearance_mm is not None and qc.min_acrylic_overhead_clearance_mm < 2.5
-    assert qc.min_acrylic_overhead_clearance_mm == pytest.approx(2.361, abs=1e-3)
-    assert qc.min_housing_flange_wall_mm is not None and qc.min_housing_flange_wall_mm < 0.0
-    assert "INSUFFICIENT_HOUSING_VERTICAL_SPACE" in qc.failure_reasons
-    assert "HOUSING_FLANGE_WALL_TOO_THIN" in qc.failure_reasons
 
 
 # =============================================================================

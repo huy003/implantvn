@@ -1994,6 +1994,9 @@ class AIStudioPanel:
                 f"Phân loại xương: {UNCALIBRATED_CBCT_LABEL_VI} — không quy đổi thang mật độ (F06)."
             )
             _set_badge(self.bone_status_badge, "ESTIMATED · CHƯA HIỆU CHUẨN", "WARN")
+        elif profile.misch_class == "UNVERIFIED" and profile.trabecular_sample_count > 0:
+            self.misch_label.setText("Số đo hình thái ESTIMATED · Không phân loại mật độ xương (F06).")
+            _set_badge(self.bone_status_badge, "ESTIMATED · CHƯA PHÂN LOẠI", "WARN")
         elif profile.misch_class in ("D1", "D2", "D3", "D4"):
             self.misch_label.setText(
                 f"Phân loại xương (CT đã hiệu chuẩn — ESTIMATED): Misch {profile.misch_class} "

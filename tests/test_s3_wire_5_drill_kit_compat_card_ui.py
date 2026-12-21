@@ -491,6 +491,7 @@ def _make_verified_bundle(
         ],
         "drill_kit": {
             "kit_ref": kit_ref,
+            "guidance_type": "c_stop",
             "compatible_implant_refs": [implant_ref],
             "compatible_sleeve_refs": [sleeve_ref],
             "available_drill_lengths_mm": available_drill_lengths_mm or [20.0, 20.5],
@@ -615,6 +616,7 @@ def _make_matching_vendor_sequence(
             DrillSpec("ALPHA-DRL-2", "twist", 3.2, 20.0),
             DrillSpec("ALPHA-DRL-3", "final", 4.0, 20.0),
         ),
+        guidance_type="c_stop",
         drill_stop=stop,
         enforce_declared_order=enforce_declared_order,
         document_revision=document_revision,

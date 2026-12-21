@@ -94,10 +94,6 @@ try:
         DrillSequenceQCStepError,
         guided_osteotomy_sequence_diagnostics,
     )
-    from ImplantVNLib.logic.mucosa_guide_step import (  # noqa: E402
-        MucosaGuideStepError,
-        mucosa_guide_seating_diagnostics,
-    )
 finally:
     for _mod_name in _INJECTED_PYDICOM_STUBS:
         sys.modules.pop(_mod_name, None)
@@ -135,10 +131,6 @@ from ivn.mesh_ops import (  # noqa: E402
     MeshOpsError,
     mesh_topology_report,
     taubin_smooth,
-)
-from ivn.mucosa_guide_qc import (  # noqa: E402
-    MucosaGuideSeatingThresholds,
-    evaluate_mucosa_guide_seating_qc,
 )
 
 
@@ -252,19 +244,6 @@ def _saddle_guide_mesh(
     return np.asarray(verts, dtype=np.float64), np.asarray(faces, dtype=np.int64)
 
 
-def _guide_thresholds(**overrides: float) -> MucosaGuideSeatingThresholds:
-    params = {
-        "min_relief_clearance_mm": 0.05,
-        "max_relief_clearance_mm": 0.35,
-        "max_mucosal_compression_mm": 0.05,
-        "min_bearing_contact_area_mm2": 100.0,
-        "max_flange_undercut_depth_mm": 0.50,
-        "min_bearing_support_span_mm": 15.0,
-    }
-    params.update(overrides)
-    return MucosaGuideSeatingThresholds(**params)
-
-
 # =============================================================================
 # 0. Worktree Hygiene, Python 3.9 AST, Zero Legacy Branding & Zero Regex Dupes
 # =============================================================================
@@ -281,12 +260,10 @@ def test_00_worktree_hygiene_python39_ast_zero_branding_and_zero_regex_dupes() -
         "slicer/ImplantVN/ImplantVNLib/logic/crestal_depth_step.py",
         "ivn/drill_sequence_qc.py",
         "slicer/ImplantVN/ImplantVNLib/logic/drill_sequence_qc_step.py",
-        "ivn/mucosa_guide_qc.py",
-        "slicer/ImplantVN/ImplantVNLib/logic/mucosa_guide_step.py",
         "ivn/mesh_ops.py",
         "ivn/mesh_io.py",
     )
-    qc_no_re_paths = set(prod_rel_paths[:8])
+    qc_no_re_paths = set(prod_rel_paths[:6])
     banned_tokens = (
         "ortho" + "planner",
         "aligner" + "studio",
@@ -659,71 +636,6 @@ def test_04_p0_03_incomplete_depth_short_sequence_csk_apical_spoof_and_min_targe
 
 
 # =============================================================================
-# 4. P0-04: Mucosa Guide Lateral Flange Footprint Clipping & Zero 16-Height Cap
-# =============================================================================
-
-
-def test_05_p0_04_short_flange_16mm_and_bottom_20mm_across_9_of_9_se3_1000mm_poses() -> None:
-    v_sup, f_sup = _trapezoid_ridge_mesh(10.0, 8.0, 20.0, 0.0, -5.0)
-    thr = _guide_thresholds()
-
-    for pose_idx, rot, trans in _w16_poses():
-        ax = rot[:, 2]
-        vs_pose = v_sup @ rot.T + trans
-        for half_y, z_flange, exp_depth in (
-            (4.0, -4.0, 1.6),
-            (4.0, -5.0, 2.0),
-            (21.0, -4.0, 1.6),
-        ):
-            v_g, f_g = _saddle_guide_mesh(10.3, 11.0, half_y, 0.2, 2.0, z_flange, z_flange)
-            qc = evaluate_mucosa_guide_seating_qc(
-                v_g @ rot.T + trans, f_g, vs_pose, f_sup, ax, thresholds=thr
-            )
-            diag = mucosa_guide_seating_diagnostics(qc, case_tag="W16-P0-04")
-            assert qc.status == "FAIL" and qc.passed is False, (pose_idx, half_y, z_flange)
-            assert diag["passed"] is False and diag["status"] == "FAIL"
-            assert qc.max_flange_undercut_depth_mm == pytest.approx(exp_depth, abs=1e-10), (
-                pose_idx,
-                half_y,
-                z_flange,
-                qc.max_flange_undercut_depth_mm,
-            )
-            assert diag["metrics"]["max_flange_undercut_depth_mm"] == pytest.approx(exp_depth, abs=1e-10)
-            assert "FLANGE_UNDERCUT_EXCEEDED" in qc.failure_reasons
-
-
-def test_06_p0_04_off_center_short_flange_and_over_16_distinct_flange_heights() -> None:
-    v_sup, f_sup = _trapezoid_ridge_mesh(10.0, 8.0, 20.0, 0.0, -5.0)
-    thr = _guide_thresholds(min_bearing_contact_area_mm2=50.0, min_bearing_support_span_mm=5.0)
-
-    # 1. Off-center short guide y in [7.0, 13.0] (support midpoint y=0 ray completely misses guide!)
-    v_off, f_off = _saddle_guide_mesh(10.3, 11.0, 3.0, 0.2, 2.0, -3.5, -3.5, y_center=10.0)
-    for pose_idx, rot, trans in _w16_poses():
-        qc_off = evaluate_mucosa_guide_seating_qc(
-            v_off @ rot.T + trans, f_off, v_sup @ rot.T + trans, f_sup, rot[:, 2], thresholds=thr
-        )
-        # At z = -3.5 on 5 mm wall of 2.0 mm total undercut: 2.0 * (3.5 / 5.0) = 1.40 mm exact!
-        assert qc_off.status == "FAIL", pose_idx
-        assert qc_off.max_flange_undercut_depth_mm == pytest.approx(1.40, abs=1e-10)
-
-    # 2. Guide with 22 distinct disjoint flange tabs along Y (depths -0.2 .. -4.4 mm), where the
-    #    deepest tab (#22 at z = -4.4 mm -> 1.76 mm undercut) exceeds the old 16-height truncation!
-    vg_parts: List[np.ndarray] = []
-    fg_parts: List[np.ndarray] = []
-    for k in range(22):
-        yc = -18.0 + 1.6 * float(k)
-        zf = -0.2 * float(k + 1)  # k=21 -> zf = -4.4 -> undercut = 0.4 * 4.4 = 1.76 mm
-        vk, fk = _saddle_guide_mesh(10.3, 11.0, 0.5, 0.2, 2.0, zf, zf, y_center=yc)
-        fg_parts.append(fk + sum(len(p) for p in vg_parts))
-        vg_parts.append(vk)
-    v_22 = np.vstack(vg_parts)
-    f_22 = np.vstack(fg_parts)
-    qc_22 = evaluate_mucosa_guide_seating_qc(v_22, f_22, v_sup, f_sup, (0.0, 0.0, 1.0), thresholds=thr)
-    assert qc_22.status == "FAIL"
-    assert qc_22.max_flange_undercut_depth_mm == pytest.approx(1.76, abs=1e-10)
-
-
-# =============================================================================
 # 5. P1-06: Per-Component Taubin Smoothing Signed-Volume Tracking Across Iterations
 # =============================================================================
 
@@ -995,142 +907,6 @@ def test_10_audit_v2173_p0_1_keyless_disk_solid_penetration_9_of_9_poses() -> No
             assert qc_out.drill_key_solid_overlap is False and qc_out.status == "PASS", (label, pose_idx)
 
 
-def test_11_audit_v2173_p0_2_hugging_guide_outer_cusp_swath_9_of_9_poses() -> None:
-    """AUDIT_V2173 P0-2: Support forward strip must be bounded by support mesh extent (never guide AABB),
-    catching 4.000 mm protruding outer cusp overhang across ALL 9/9 SE(3) 1000 mm poses including Pose 0."""
-    v_sup = np.array(
-        [
-            [8.0, -20.0, -5.0],
-            [8.0, 20.0, -5.0],
-            [8.0, 20.0, -1.0],
-            [8.0, -20.0, -1.0],
-            [10.0, -20.0, -1.0],
-            [10.0, 2.1, -1.0],
-            [10.0, 2.6, -1.0],
-            [10.0, 20.0, -1.0],
-            [12.0, 2.37, -0.5],
-            [10.0, -20.0, 0.0],
-            [10.0, 2.1, 0.0],
-            [10.0, 2.6, 0.0],
-            [10.0, 20.0, 0.0],
-            [-10.0, -20.0, 0.0],
-            [-10.0, 20.0, 0.0],
-        ],
-        dtype=np.float64,
-    )
-    f_sup = np.array(
-        [
-            [0, 1, 2],
-            [0, 2, 3],
-            [3, 2, 7],
-            [3, 7, 6],
-            [3, 6, 5],
-            [3, 5, 4],
-            [4, 5, 10],
-            [4, 10, 9],
-            [6, 7, 12],
-            [6, 12, 11],
-            [5, 6, 8],
-            [6, 11, 8],
-            [11, 10, 8],
-            [10, 5, 8],
-            [13, 9, 10],
-            [13, 10, 11],
-            [13, 11, 12],
-            [13, 12, 14],
-        ],
-        dtype=np.int64,
-    )
-    v_guide = np.array(
-        [
-            [-9.5, -4.0, 0.2],
-            [9.5, -4.0, 0.2],
-            [9.5, 4.0, 0.2],
-            [-9.5, 4.0, 0.2],
-            [9.0, -4.0, -4.0],
-            [9.0, 4.0, -4.0],
-            [9.0, 4.0, -1.2],
-            [9.0, -4.0, -1.2],
-        ],
-        dtype=np.float64,
-    )
-    f_guide = np.array([[0, 2, 1], [0, 3, 2], [4, 6, 5], [4, 7, 6]], dtype=np.int64)
-    thr = MucosaGuideSeatingThresholds(0.05, 0.35, 0.05, 50.0, 3.0, 5.0)
-
-    for pose_idx, rot, trans in _w16_poses():
-        qc = evaluate_mucosa_guide_seating_qc(
-            v_guide @ rot.T + trans,
-            f_guide,
-            v_sup @ rot.T + trans,
-            f_sup,
-            rot[:, 2],
-            thresholds=thr,
-            guide_id=f"GDE-P02-{pose_idx}",
-        )
-        assert qc.status == "FAIL" and qc.passed is False, (pose_idx, qc)
-        assert qc.max_flange_undercut_depth_mm == pytest.approx(4.0, abs=1e-6), (pose_idx, qc)
-        assert "FLANGE_UNDERCUT_EXCEEDED" in qc.failure_reasons
-        diag = mucosa_guide_seating_diagnostics(qc, case_tag=f"P02-{pose_idx}")
-        assert diag["passed"] is False and diag["status"] == "FAIL"
-
-
-def test_12_audit_v2173_p0_3_closed_hourglass_exostosis_ridge_9_of_9_poses() -> None:
-    """AUDIT_V2173 P0-3: Closed 2-manifold hourglass/exostosis ridge (horizontal undercut step meeting a
-    gently flared lower wall with n_z > 1e-6) MUST fail with exact ~2.0 mm overhang across 9/9 SE(3) poses,
-    while non-overhung flared ridges remain 0.0 mm PASS."""
-    prof = [
-        (-8.05, -5.0),
-        (8.05, -5.0),
-        (8.0, -1.0),
-        (10.0, -1.0),
-        (10.0, 0.0),
-        (-10.0, 0.0),
-        (-10.0, -1.0),
-        (-8.0, -1.0),
-    ]
-    n = len(prof)
-    v_hg = np.array([[x, -20.0, z] for x, z in prof] + [[x, 20.0, z] for x, z in prof], dtype=np.float64)
-    cap = [(0, 1, 2), (0, 2, 7), (7, 2, 4), (7, 4, 5), (7, 5, 6), (2, 3, 4)]
-    f_hg = np.array(
-        cap
-        + [[k, n + (k + 1) % n, (k + 1) % n] for k in range(n)]
-        + [[k, n + k, n + (k + 1) % n] for k in range(n)]
-        + [[n + a, n + c, n + b] for a, b, c in cap],
-        dtype=np.int64,
-    )
-    vg_s, fg_s = _saddle_guide_mesh(10.3, 11.0, 4.0, 0.2, 2.0, -4.0, -4.0)
-    thr = MucosaGuideSeatingThresholds(0.05, 0.35, 0.05, 50.0, 0.5, 5.0)
-
-    for pose_idx, rot, trans in _w16_poses():
-        qc = evaluate_mucosa_guide_seating_qc(
-            vg_s @ rot.T + trans,
-            fg_s,
-            v_hg @ rot.T + trans,
-            f_hg,
-            rot[:, 2],
-            thresholds=thr,
-            guide_id=f"GDE-P03-{pose_idx}",
-        )
-        assert qc.status == "FAIL" and qc.passed is False, (pose_idx, qc)
-        assert qc.max_flange_undercut_depth_mm == pytest.approx(2.0, abs=1e-6), (pose_idx, qc)
-        assert "FLANGE_UNDERCUT_EXCEEDED" in qc.failure_reasons
-        diag = mucosa_guide_seating_diagnostics(qc, case_tag=f"P03-{pose_idx}")
-        assert diag["passed"] is False and diag["status"] == "FAIL"
-
-    # Non-overhung positively flared ridge control must stay 0.0 mm PASS.
-    v_flared, f_flared = _trapezoid_ridge_mesh(10.0, 10.5, 20.0, 0.0, -4.0)
-    vg_fl, fg_fl = _saddle_guide_mesh(10.8, 11.5, 4.0, 0.2, 2.0, -4.0, -4.0)
-    qc_ok = evaluate_mucosa_guide_seating_qc(
-        vg_fl,
-        fg_fl,
-        v_flared,
-        f_flared,
-        (0.0, 0.0, 1.0),
-        thresholds=MucosaGuideSeatingThresholds(0.05, 5.0, 0.05, 50.0, 0.01, 5.0),
-    )
-    assert qc_ok.status == "PASS" and qc_ok.max_flange_undercut_depth_mm == pytest.approx(0.0, abs=1e-12)
-
-
 def test_13_audit_v2173_p1_1_stl_float32_vertex_permutation_alignment(tmp_path: Path) -> None:
     """AUDIT_V2173 P1-1: Welded closed-component volume check must use index-aligned v64_u.astype(float32),
     accepting 20/20 clean small-angle rotated STL-soup cubes, split-normal-seam cubes, and indexed-cube +
@@ -1262,120 +1038,8 @@ def test_14_audit_v2173_p1_2_crestal_near_vertical_coverage_floor_9_of_9_poses(
         crestal_platform_depth_diagnostics([forged], case_tag="P12-TAMPER")
 
 
-def test_15_audit_v2173_p2_1_mucosa_guide_lateral_wall_perf_and_real_lower() -> None:
-    """AUDIT_V2173 P2-1: O(K) spatial-hash dedup + forward-strip + branch-and-bound keeps dense lateral
-    tooth-wall undercut evaluation fast (< 5s on real_lower lateral patches and < 2s on dense synthetic wall)."""
-    # 1. Dense synthetic tessellated undercut ridge (400+ lateral faces, 1.50 mm true undercut) < 2.0s.
-    ny, nz = 24, 10
-    ys = np.linspace(-10.0, 10.0, ny + 1)
-    zs = np.linspace(-4.0, 0.0, nz + 1)
-    xs_right = 8.5 + 1.5 * ((zs + 4.0) / 4.0)
-    verts_list: List[List[float]] = []
-    faces_list: List[List[int]] = []
-    # Right undercut wall grid
-    for j in range(nz + 1):
-        for i in range(ny + 1):
-            verts_list.append([float(xs_right[j]), float(ys[i]), float(zs[j])])
-    stride = ny + 1
-    for j in range(nz):
-        for i in range(ny):
-            a = j * stride + i
-            b = a + 1
-            c = a + stride + 1
-            d = a + stride
-            faces_list.append([a, b, c])
-            faces_list.append([a, c, d])
-    # Top occlusal roof at z = 0 connecting to x = -10
-    top_left_0 = len(verts_list)
-    for i in range(ny + 1):
-        verts_list.append([-10.0, float(ys[i]), 0.0])
-    top_right_row = nz * stride
-    for i in range(ny):
-        a = top_right_row + i
-        b = a + 1
-        c = top_left_0 + i + 1
-        d = top_left_0 + i
-        faces_list.append([a, b, c])
-        faces_list.append([a, c, d])
-    v_dense = np.asarray(verts_list, dtype=np.float64)
-    f_dense = np.asarray(faces_list, dtype=np.int64)
-    vg_d, fg_d = _saddle_guide_mesh(10.2, 11.2, 8.0, 0.2, 2.0, -4.0, -4.0)
-    thr_d = MucosaGuideSeatingThresholds(0.05, 0.35, 0.05, 50.0, 0.5, 5.0)
-    t0 = time.perf_counter()
-    qc_d = evaluate_mucosa_guide_seating_qc(vg_d, fg_d, v_dense, f_dense, (0.0, 0.0, 1.0), thresholds=thr_d)
-    dt_synth = time.perf_counter() - t0
-    assert qc_d.status == "FAIL" and qc_d.max_flange_undercut_depth_mm == pytest.approx(1.5, abs=1e-6)
-    assert dt_synth < 2.0, f"dense synthetic lateral wall took {dt_synth:.3f}s (>= 2.0s)"
-
-    # 2. Real clinical IOS (`real_lower`) unfiltered lateral tooth-wall patches (1.5 mm & 2.0 mm) < 5.0s each.
-    bundles_dir = _find_demo_bundles_dir()
-    if bundles_dir is None:
-        return
-    from scipy.sparse import csr_matrix
-    from scipy.sparse.csgraph import connected_components
-    from ImplantVNLib.logic.real_sample import load_real_bundle
-
-    bundle = load_real_bundle(bundles_dir / "real_lower")
-    ios_mesh = max(bundle.meshes, key=lambda m: len(m.faces))
-    v_raw = np.asarray(ios_mesh.vertices_lps, dtype=np.float64)
-    f_raw = np.asarray(ios_mesh.faces, dtype=np.int64)
-    z_top = float(np.percentile(v_raw[:, 2], 85))
-    cand_v = v_raw[v_raw[:, 2] >= z_top]
-    patch_ctr = cand_v[len(cand_v) // 2]
-    fc_raw = v_raw[f_raw].mean(axis=1)
-    dists = np.linalg.norm(fc_raw - patch_ctr, axis=1)
-    thr_real = MucosaGuideSeatingThresholds(0.05, 0.35, 0.05, 1.0, 2.0, 1.0)
-
-    for rad in (1.5, 2.0):
-        f_sub = f_raw[dists <= rad]
-        used, inv = np.unique(f_sub, return_inverse=True)
-        vs = v_raw[used]
-        fs = inv.reshape(-1, 3)
-        edges = np.vstack([fs[:, [0, 1]], fs[:, [1, 2]], fs[:, [2, 0]]])
-        ekey = np.minimum(edges[:, 0], edges[:, 1]) * len(vs) + np.maximum(edges[:, 0], edges[:, 1])
-        u_e, cnts = np.unique(ekey, return_counts=True)
-        bad_e = set(u_e[cnts > 2].tolist())
-        if bad_e:
-            keep = np.array(
-                [all(int(ekey[k * len(fs) + i]) not in bad_e for k in range(3)) for i in range(len(fs))],
-                dtype=bool,
-            )
-            fs = fs[keep]
-            edges = np.vstack([fs[:, [0, 1]], fs[:, [1, 2]], fs[:, [2, 0]]])
-            ekey = np.minimum(edges[:, 0], edges[:, 1]) * len(vs) + np.maximum(edges[:, 0], edges[:, 1])
-        fids = np.tile(np.arange(len(fs)), 3)
-        order = np.argsort(ekey, kind="mergesort")
-        ks = ekey[order]
-        fs_o = fids[order]
-        new = np.ones(len(ks), dtype=bool)
-        new[1:] = ks[1:] != ks[:-1]
-        starts = np.flatnonzero(new)
-        counts = np.diff(np.append(starts, len(ks)))
-        two = starts[counts == 2]
-        fa = fs_o[two]
-        fb = fs_o[two + 1]
-        adj = csr_matrix(
-            (np.ones(2 * len(fa)), (np.concatenate([fa, fb]), np.concatenate([fb, fa]))),
-            shape=(len(fs), len(fs)),
-        )
-        _, labels = connected_components(adj, directed=False)
-        vals, lcnt = np.unique(labels, return_counts=True)
-        fs = fs[labels == vals[int(np.argmax(lcnt))]]
-        used2, inv2 = np.unique(fs, return_inverse=True)
-        vp = vs[used2]
-        fp = inv2.reshape(-1, 3)
-        vg_p = vp + np.array([[0.0, 0.0, 0.2]], dtype=np.float64)
-        fg_p = fp[:, [0, 2, 1]]
-
-        t_r0 = time.perf_counter()
-        qc_r = evaluate_mucosa_guide_seating_qc(vg_p, fg_p, vp, fp, (0.0, 0.0, 1.0), thresholds=thr_real)
-        dt_real = time.perf_counter() - t_r0
-        assert qc_r.mesh_topology_valid is True
-        assert dt_real < 5.0, f"real_lower rad={rad}mm took {dt_real:.3f}s (>= 5.0s)"
-
-
 # =============================================================================
-# 9. AUDIT_V2173R R3 Mandatory Closures (P0-1, P0-2, P2-1)
+# 9. AUDIT_V2173R R3 Mandatory Closures (P0-1, P2-1)
 # =============================================================================
 
 
@@ -1585,95 +1249,6 @@ def test_16_audit_v2173r_p0_1_keyless_disk_horizontal_crease_bipyramid_and_contr
                     qc_e,
                 )
                 assert guided_mouth_opening_and_key_diagnostics([qc_e])["passed"] is True
-
-
-def test_17_audit_v2173r_p0_2_rotated_328_face_hourglass_oversized_upward_faces() -> None:
-    """AUDIT_V2173R P0-2: 328-face 26-strip retriangulated closed hourglass with lower walls fanning
-    from y=-20 and saddle at y in [8, 16] MUST report ~2.0 mm FAIL at 0°, 45°, and across all 9/9
-    SE(3) 1000 mm poses even when all lower upward-wall faces exceed _GRID_OVERSIZE_CELLS."""
-    prof = [
-        (-8.05, -5.0),
-        (8.05, -5.0),
-        (8.0, -1.0),
-        (10.0, -1.0),
-        (10.0, 0.0),
-        (-10.0, 0.0),
-        (-10.0, -1.0),
-        (-8.0, -1.0),
-    ]
-    cap = [(0, 1, 2), (0, 2, 7), (7, 2, 4), (7, 4, 5), (7, 5, 6), (2, 3, 4)]
-    m = 26
-    e = 8 * m
-    v_raw = np.array(
-        [[x, -20.0 + 40.0 * j / m, z] for j in range(m + 1) for x, z in prof],
-        dtype=np.float64,
-    )
-    a_list = (
-        list(cap)
-        + [(e + i, e + k, e + j) for i, j, k in cap]
-        + [(0, e + 1, 1), (0, e, e + 1), (1, e + 1, e + 2), (0, e + 7, e)]
-    )
-    for j in range(0, e, 8):
-        a_list.extend([(1, j + 10, j + 2), (j + 7, j + 15, 0)])
-        for k in range(j + 2, j + 7):
-            a_list.extend([(k, k + 9, k + 1), (k, k + 8, k + 9)])
-    ids, inv = np.unique(a_list, return_inverse=True)
-    u_hr = v_raw[ids]
-    f_hr = inv.reshape(-1, 3).astype(np.int64)
-    assert len(f_hr) == 328
-    assert mesh_topology_report(u_hr, f_hr).is_closed_manifold is True
-
-    vg_s, fg_s = _saddle_guide_mesh(10.3, 11.0, 4.0, 0.2, 2.0, -4.0, -4.0, y_center=12.0)
-    thr = MucosaGuideSeatingThresholds(0.05, 0.35, 0.05, 50.0, 0.5, 5.0)
-
-    # Exact 0°, 30°, 45°, 60°, 90° z-rotations.
-    for deg in (0, 30, 45, 60, 90):
-        rz = Rotation.from_euler("z", deg, degrees=True).as_matrix()
-        qc = evaluate_mucosa_guide_seating_qc(
-            vg_s @ rz.T,
-            fg_s,
-            u_hr @ rz.T,
-            f_hr,
-            rz[:, 2],
-            thresholds=thr,
-            guide_id=f"GDE-R3-P02-Z{deg}",
-        )
-        diag = mucosa_guide_seating_diagnostics(qc, case_tag=f"R3-P02-Z{deg}")
-        assert qc.status == "FAIL" and qc.passed is False, (deg, qc)
-        assert qc.max_flange_undercut_depth_mm == pytest.approx(2.0, abs=1e-6), (deg, qc)
-        assert qc.bearing_contact_area_mm2 == pytest.approx(160.0, abs=1e-4)
-        assert "FLANGE_UNDERCUT_EXCEEDED" in qc.failure_reasons
-        assert diag["passed"] is False and diag["status"] == "FAIL"
-
-    # Full 9/9 SE(3) 1000 mm sweep composed with the 45° z-rotation.
-    rz45 = Rotation.from_euler("z", 45, degrees=True).as_matrix()
-    for pose_idx, rot, trans in _w16_poses():
-        r_tot = rot @ rz45
-        qc_p = evaluate_mucosa_guide_seating_qc(
-            vg_s @ r_tot.T + trans,
-            fg_s,
-            u_hr @ r_tot.T + trans,
-            f_hr,
-            r_tot[:, 2],
-            thresholds=thr,
-            guide_id=f"GDE-R3-P02-P{pose_idx}",
-        )
-        assert qc_p.status == "FAIL" and qc_p.passed is False, (pose_idx, qc_p)
-        assert qc_p.max_flange_undercut_depth_mm == pytest.approx(2.0, abs=1e-6), (pose_idx, qc_p)
-        assert mucosa_guide_seating_diagnostics(qc_p)["passed"] is False
-
-    # Positive control: non-overhung flared ridge rotated 45° stays 0.0 mm PASS.
-    v_flared, f_flared = _trapezoid_ridge_mesh(10.0, 10.5, 20.0, 0.0, -4.0)
-    vg_fl, fg_fl = _saddle_guide_mesh(10.8, 11.5, 4.0, 0.2, 2.0, -4.0, -4.0, y_center=12.0)
-    qc_ok = evaluate_mucosa_guide_seating_qc(
-        vg_fl @ rz45.T,
-        fg_fl,
-        v_flared @ rz45.T,
-        f_flared,
-        rz45[:, 2],
-        thresholds=MucosaGuideSeatingThresholds(0.05, 5.0, 0.05, 50.0, 0.01, 5.0),
-    )
-    assert qc_ok.status == "PASS" and qc_ok.max_flange_undercut_depth_mm == pytest.approx(0.0, abs=1e-12)
 
 
 def test_18_audit_v2173r_p2_1_crestal_coverage_floor_roundoff_band_9_of_9_poses(

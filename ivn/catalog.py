@@ -45,7 +45,8 @@ from .phi_f06_guard import (
 )
 
 REQUIRED_UNIT = "mm"
-ALLOWED_GUIDANCE_TYPES = ("c_stop", "sleeve_in_sleeve", "integrated_collar")
+VENDOR_STOP_TYPES = ("sleeve_in_sleeve", "integrated_collar")
+ALLOWED_GUIDANCE_TYPES = ("c_stop", *VENDOR_STOP_TYPES)
 REQUIRED_ITEM_FIELDS: tuple[str, ...] = (
     "manufacturer",
     "model",
@@ -1754,7 +1755,9 @@ def _scan_nested_units(
                 if depth == 0 and isinstance(key, str) and key in ("_FIELD_GUIDE", "_README"):
                     continue
                 child_path = f"{path}.{_safe_field_key(key)}"
-                if key == "guidance_type" and path != ("$" if target == "kit" else "$.drill_kit"):
+                if (key == "guidance_type" and path != ("$" if target == "kit" else "$.drill_kit")
+                        and not (target == "catalog" and depth == 2 and "drill_kit" not in obj
+                                 and re.fullmatch(r"\$\.drill_kits\[\d+\]", path))):
                     findings.append({
                         "code": "INVALID_GUIDANCE_TYPE", "target": target, "field_path": child_path,
                         "message": "guidance_type belongs only on drill_kit.",
@@ -1897,19 +1900,24 @@ def generate_commercial_catalog_template(
         ),
         "_FIELD_GUIDE": {
             "kit_ref": "Unique identifier of the guided surgical kit.",
+            "guidance_type": "Required: c_stop, integrated_collar or sleeve_in_sleeve. Only c_stop uses drill_stop.",
             "compatible_implant_refs": "Exact list of implant refs from catalog.items (no duplicates).",
-            "drill_tip_length_mm": "Apical conical tip beyond nominal stop depth (> 0 mm, <= 10.0 mm).",
+            "drill_tip_length_mm": "Kit tip envelope (0.05 to 10 mm), at least as long as every step tip.",
             "available_drill_lengths_mm": "Unique working lengths (> 0 mm) provided in this surgical kit.",
             "handpiece": "kit_ref must match kit.kit_ref; 0 < short_mm < long_mm.",
             "drill_stop": "outer_diameter_mm - inner_diameter_mm >= 2 * min_wall_mm; 0 < opening_angle_deg < 360.",
             "drill_protocol": (
-                "Per-(implant_ref, sleeve_ref) ordered sequence (>= 3 steps, initial/lance/pilot -> twist -> "
-                "shaping/tap/final; partial-depth crestal drill roles are disallowed) with strictly increasing "
-                "diameter_mm <= implant.diameter_mm, diameter_mm < sleeve.inner_diameter_mm, "
-                "working_length_mm in available_drill_lengths_mm and strictly > "
-                "implant.length_mm + sleeve.offset_mm + sleeve.height_mm + lip_height_mm + drill_tip_length_mm "
-                "(printed-collar mode c_stop: flush shoulder is rejected; integrated_collar / sleeve_in_sleeve "
-                "vendor mechanical stops: working_length_mm == reach is valid and collar_height_mm must be absent or 0)."
+                "Per implant_ref and sleeve_ref, use >= 3 steps from initial/lance/pilot through "
+                "shaping/tap/final in stage order. The partial-depth crestal drill roles are disallowed. Two steps "
+                "(initial or pilot followed by final) require allow_two_step_protocol=true and "
+                "two_step_rationale. Increase diameter_mm strictly, up to implant.diameter_mm and "
+                "below sleeve.inner_diameter_mm and the applicable key or stop bore. "
+                "For each step, reach = implant.length_mm + sleeve.offset_mm + sleeve.height_mm + "
+                "lip_height_mm + key_height_mm (sleeve_in_sleeve only, otherwise 0) + "
+                "step.tip_length_mm (defaults to drill_tip_length_mm). Choose working_length_mm "
+                "from available_drill_lengths_mm. For c_stop, working_length_mm must be strictly > reach. "
+                "Only integrated_collar and sleeve_in_sleeve also allow working_length_mm == reach "
+                "with collar_height_mm absent or 0."
             ),
         },
         "template_status": COMMERCIAL_TEMPLATE_PLACEHOLDER_LABEL,
@@ -1919,6 +1927,7 @@ def generate_commercial_catalog_template(
         "units": REQUIRED_UNIT,
         "catalog_version": COMMERCIAL_TEMPLATE_PLACEHOLDER_LABEL,
         "kit_ref": f"{COMMERCIAL_TEMPLATE_PLACEHOLDER_LABEL}_KIT_1",
+        "guidance_type": "c_stop",
         "compatible_implant_refs": [f"{COMMERCIAL_TEMPLATE_PLACEHOLDER_LABEL}_IMP_REF"],
         "drill_tip_length_mm": None,
         "available_drill_lengths_mm": [],
@@ -2119,7 +2128,7 @@ def _protocol_fields(kit: dict, sleeve: dict, protocol: dict | None) -> dict:
     """Bind a single protocol. A key's two diameters must come from the same record."""
     audit = kit if protocol is None else protocol
     sources = (protocol or {}, sleeve, kit)
-    mode = kit.get("guidance_type", "c_stop")
+    mode = kit.get("guidance_type")
     result = dict(guidance_type=mode,
                   allow_two_step_protocol=audit.get("allow_two_step_protocol", False),
                   two_step_rationale=audit.get("two_step_rationale"))
@@ -2136,6 +2145,8 @@ def _protocol_fields(kit: dict, sleeve: dict, protocol: dict | None) -> dict:
 def _guidance_error(mode: Any, stop: Any, bore: float, *, key_od_mm: Any = None,
                     key_id_mm: Any = None, key_height_mm: Any = None,
                     stopper_diameter_mm: Any = None) -> str | None:
+    if mode is None:
+        return "MISSING_GUIDANCE_TYPE"
     if type(mode) is not str or mode not in ALLOWED_GUIDANCE_TYPES:
         return "INVALID_GUIDANCE_TYPE"
     if mode != "c_stop" and stop is not None:
@@ -3418,8 +3429,10 @@ def _validate_commercial_dicts(
     stop_inner_mm: float | None = None
     stop_outer_mm: float | None = None
     stop_raw = kit_obj.get("drill_stop")
-    mode = kit_obj.get("guidance_type", "c_stop")
-    if type(mode) is not str or mode not in ALLOWED_GUIDANCE_TYPES:
+    mode = kit_obj.get("guidance_type")
+    if "guidance_type" not in kit_obj:
+        add_err("MISSING_GUIDANCE_TYPE", kit_target, f"{kit_prefix}.guidance_type", "Drill kit must declare guidance_type.")
+    elif type(mode) is not str or mode not in ALLOWED_GUIDANCE_TYPES:
         add_err("INVALID_GUIDANCE_TYPE", kit_target, f"{kit_prefix}.guidance_type", "Unknown drill kit guidance type.")
     elif mode != "c_stop":
         if stop_raw is not None:
@@ -3733,7 +3746,7 @@ def _validate_commercial_dicts(
                                 "Drill working_length_mm is shorter than implant + sleeve + lip + drill_tip depth.",
                             )
                         elif wl_frac == total_reach:
-                            if mode == "c_stop":
+                            if mode not in VENDOR_STOP_TYPES:
                                 add_err(
                                     "DRILL_FLUSH_SHOULDER_NO_COLLAR",
                                     "bundle",
@@ -3749,23 +3762,13 @@ def _validate_commercial_dicts(
                                     f"{sp}.collar_height_mm",
                                     "Drill collar_height_mm must be absent or 0 when working_length_mm equals total drill depth (flush vendor mechanical stop).",
                                 )
-                        elif collar_mm is not None:
-                            if _dec(collar_mm) <= 0:
-                                add_err(
-                                    "DRILL_COLLAR_HEIGHT_MISMATCH",
-                                    "bundle",
-                                    f"{sp}.collar_height_mm",
-                                    "Drill collar_height_mm must be > 0 when working_length_mm exceeds total drill depth.",
-                                )
-                            else:
-                                expected_collar = float(wl_frac - total_reach)
-                                if abs(collar_mm - expected_collar) > 1e-6:
-                                    add_err(
-                                        "DRILL_COLLAR_HEIGHT_MISMATCH",
-                                        "bundle",
-                                        f"{sp}.collar_height_mm",
-                                        "Drill collar_height_mm does not match working_length_mm minus total drill depth.",
-                                    )
+                        elif collar_mm is not None and _dec(collar_mm) != wl_frac - total_reach:
+                            add_err(
+                                "DRILL_COLLAR_HEIGHT_MISMATCH",
+                                "bundle",
+                                f"{sp}.collar_height_mm",
+                                "Drill collar_height_mm does not match working_length_mm minus total drill depth.",
+                            )
 
             if step_index_presence and any(present for present, _ in step_index_presence):
                 for present, idx_path in step_index_presence:

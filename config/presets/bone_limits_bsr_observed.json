@@ -1,0 +1,29 @@
+{
+  "preset_source": "bsr_observed",
+  "bsr_va": [
+    "BP!141453bf0", "BP!141452f50", "BP!1414532a0", "BP!141453270",
+    "BP!141455f00", "BP!141455ef0", "BP!141452970", "BP!141452f20",
+    "BP!141452f30", "BP!141452f40", "BP!141a08df0", "BP!141a08ea0"
+  ],
+  "requires_doctor_confirmation": true,
+  "status_label": "ESTIMATED",
+  "review_mode": "draft_ai",
+  "depth_mm": 7.0,
+  "radius_min_mm": 4.0,
+  "radius_max_mm": 12.0,
+  "line_half_mm": 14.0,
+  "threshold_fractions": [0.10, 0.15, 0.20, 0.25, 0.30, 0.35, 0.40, 0.45],
+  "difference_steps": 5,
+  "merge_mm": 5.0,
+  "tracking_rad": 0.05,
+  "clinical_measurements": {
+    "preset_source": "literature",
+    "requires_doctor_confirmation": true,
+    "ian_margin_mm": 2.0,
+    "ian_sources": ["10.1111/clr.13309", "10.1902/jop.2006.060197"],
+    "buccal_wall_mm": 1.5,
+    "lingual_wall_mm": 1.0,
+    "wall_sources": ["10.1111/clr.14029", "10.1902/annals.2000.5.1.119"],
+    "note_vi": "LIT_THRESHOLDS #1, #6. Thước đối xứng dùng giá trị lớn hơn cho cả hai vách. Biên chóp mặc định theo IAN. Các số đo này cần bác sĩ xác nhận và không tham gia dò biên BlueSky."
+  }
+}

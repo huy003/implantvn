@@ -206,7 +206,13 @@ def test_crosswalk_states(tmp_path):
     assert st["AB 101"]["state"] == cw.ST_PDF
     assert not [r for r in imp if r["state"] == cw.ST_BSP]
     sl = cw.match_sleeves(parsed["3.4"], "Acme", "Osstem", "3.4", bsp)
-    assert sl[0]["state"] == cw.ST_MATCH and sl[0]["basis"] == cw.BASIS_SUFFIX
+    assert sl[0]["state"] == cw.ST_DIFF and sl[0]["basis"] == cw.BASIS_SUFFIX
+    assert "sleeve" in sl[0]["differences"] and not sl[0]["bsp_fill_values"]
+    steps = cw.match_steps(parsed["3.5"], "Acme", "Osstem", "3.5", bsp, mp)
+    assert [s["state"] for s in steps] == [cw.ST_DIFF, cw.ST_PDF]
+    assert "sleeve" in steps[0]["differences"] and not steps[0]["bsp_fill_values"]
+    for row in parsed["3.5"]:
+        row["sleeve"] = "SLV35"
     steps = cw.match_steps(parsed["3.5"], "Acme", "Osstem", "3.5", bsp, mp)
     assert [s["state"] for s in steps] == [cw.ST_MATCH, cw.ST_PDF]
     assert "drills.length" in steps[0]["bsp_fill_values"] and steps[0]["bsp_fill_ambiguous_count"] == 1
