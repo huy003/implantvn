@@ -11,7 +11,6 @@ set(MODULE_PYTHON_SCRIPTS
   ImplantVNLib/logic/ap_spread_step.py
   ImplantVNLib/logic/app_paths.py
   ImplantVNLib/logic/asc_emergence_step.py
-  ImplantVNLib/logic/bar_framework_step.py
   ImplantVNLib/logic/bone_reduction_step.py
   ImplantVNLib/logic/canal_step.py
   ImplantVNLib/logic/chairside_export.py
@@ -27,10 +26,7 @@ set(MODULE_PYTHON_SCRIPTS
   ImplantVNLib/logic/demo_steps.py
   ImplantVNLib/logic/drill_key_step.py
   ImplantVNLib/logic/drill_sequence_qc_step.py
-  ImplantVNLib/logic/dual_scan_marker_step.py
   ImplantVNLib/logic/env_check.py
-  ImplantVNLib/logic/fixation_pin_step.py
-  ImplantVNLib/logic/frenum_palatal_extension_step.py
   ImplantVNLib/logic/gbr_tenting_step.py
   ImplantVNLib/logic/guide_bridge_strength_step.py
   ImplantVNLib/logic/guide_export_package_step.py
@@ -50,18 +46,13 @@ set(MODULE_PYTHON_SCRIPTS
   ImplantVNLib/logic/metal_artifact_step.py
   ImplantVNLib/logic/mrml_bridge.py
   ImplantVNLib/logic/mua_drawpath_step.py
-  ImplantVNLib/logic/mucosa_guide_step.py
   ImplantVNLib/logic/multi_implant_step.py
   ImplantVNLib/logic/occlusal_clearance_step.py
-  ImplantVNLib/logic/occlusal_plane_symmetry_step.py
-  ImplantVNLib/logic/overdenture_locator_step.py
   ImplantVNLib/logic/pano_step.py
   ImplantVNLib/logic/papilla_platform_step.py
-  ImplantVNLib/logic/passive_fit_step.py
   ImplantVNLib/logic/placement_deviation_step.py
   ImplantVNLib/logic/primary_stability_loading_step.py
   ImplantVNLib/logic/prosthetic_step.py
-  ImplantVNLib/logic/provisional_pickup_step.py
   ImplantVNLib/logic/real_fdi.py
   ImplantVNLib/logic/real_plan.py
   ImplantVNLib/logic/real_sample.py
@@ -76,11 +67,9 @@ set(MODULE_PYTHON_SCRIPTS
   ImplantVNLib/logic/shell_logic.py
   ImplantVNLib/logic/sinus_step.py
   ImplantVNLib/logic/socket_engagement_step.py
-  ImplantVNLib/logic/stackable_guide_step.py
   ImplantVNLib/logic/tooth_seg_step.py
   ImplantVNLib/logic/view_fit.py
   ImplantVNLib/logic/workflow_gate.py
-  ImplantVNLib/logic/zygomatic_anchorage_step.py
   ImplantVNLib/ui/__init__.py
   ImplantVNLib/ui/ai_studio_panel.py
   ImplantVNLib/ui/canal_panel.py

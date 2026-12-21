@@ -2185,7 +2185,7 @@ def collect_live_case_qc_inputs(shell: Any) -> Dict[str, Any]:
     if multi_panel is not None:
         allonx = getattr(multi_panel, "allonx_qc_bundles", None)
         if isinstance(allonx, Mapping):
-            for key in ("passive_fit", "mua_drawpath", "bar_framework", "overdenture_locator", "provisional_pickup"):
+            for key in ("mua_drawpath",):
                 bundle_val = allonx.get(key)
                 if isinstance(bundle_val, Mapping):
                     diag = bundle_val.get("diagnostics") if isinstance(bundle_val.get("diagnostics"), Mapping) else bundle_val

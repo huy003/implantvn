@@ -24,7 +24,6 @@ if _SLICER_PKG not in sys.path:
 
 from ivn import irrigation_drill_stackup_qc as irr_core
 from ivn import print_model as pm
-from ivn import provisional_pickup_qc as pp_core
 from ivn.irrigation_drill_stackup_qc import (
     DrillStackupToleranceSpec,
     IrrigationDrillStackupError,
@@ -33,22 +32,10 @@ from ivn.irrigation_drill_stackup_qc import (
     SleeveIrrigationVentSpec,
     evaluate_irrigation_drill_stackup_qc,
 )
-from ivn.provisional_pickup_qc import (
-    ConversionProsthesisEnvelopeSpec,
-    PickupCylinderSpec,
-    ProvisionalPickupQC,
-    ProvisionalPickupQCError,
-    ProvisionalPickupThresholds,
-    evaluate_provisional_pickup_qc,
-)
 from ImplantVNLib.logic import irrigation_drill_stackup_step as irr_step
 from ImplantVNLib.logic.irrigation_drill_stackup_step import (
     IrrigationDrillStackupStepError,
     irrigation_drill_stackup_diagnostics,
-)
-from ImplantVNLib.logic.provisional_pickup_step import (
-    ProvisionalPickupStepError,
-    provisional_pickup_diagnostics,
 )
 
 
@@ -241,124 +228,3 @@ def test_irrigation_wall_remaining_forgery_rejected_by_step_even_with_validate_p
     # Core engine itself also refuses to compute from the impossible claim.
     with pytest.raises(IrrigationDrillStackupError):
         irr_core._compute_irrigation_drill_stackup(qc.vent_spec, _stack(), _thresholds())
-
-
-# --------------------------------------------------------------------------- #
-# Fix 3: eccentric pick-up cylinder base offset in acrylic wall lower bound
-# --------------------------------------------------------------------------- #
-
-def _pp_thresholds() -> ProvisionalPickupThresholds:
-    return ProvisionalPickupThresholds(
-        min_trimmed_retention_height_mm=4.0,
-        min_retention_grooves=2,
-        min_opposing_occlusal_clearance_mm=2.0,
-        min_surrounding_acrylic_wall_mm=1.5,
-        min_inter_cylinder_clearance_mm=2.0,
-        max_labial_flare_component_cos=0.35,
-    )
-
-
-def _pp_envelope() -> ConversionProsthesisEnvelopeSpec:
-    return ConversionProsthesisEnvelopeSpec(
-        opposing_plane_point_lps=(0.0, 0.0, 9.0),
-        occlusal_up_normal_lps=(0.0, 0.0, 1.0),
-        provisional_buccolingual_half_width_mm=4.5,
-        labial_emergence_margin_deg=15.0,
-    )
-
-
-def _pp_cyl(**kw: object) -> PickupCylinderSpec:
-    spec = PickupCylinderSpec(
-        site_id="MUA-35",
-        base_center_lps=(0.0, 0.0, 0.0),
-        axis_apical_to_coronal_lps=(0.0, 0.0, 1.0),
-        outer_radius_mm=1.8,
-        trimmed_height_mm=5.5,
-        retention_groove_count=3,
-        labial_dir_lps=(0.0, -1.0, 0.0),
-    )
-    return dataclasses.replace(spec, **kw) if kw else spec
-
-
-def _pp_eval(cyl: PickupCylinderSpec, env: ConversionProsthesisEnvelopeSpec = None, case_id: str = "PKP-189"):
-    return evaluate_provisional_pickup_qc(
-        (cyl,), envelope=env or _pp_envelope(), thresholds=_pp_thresholds(), case_id=case_id
-    )
-
-
-def test_pickup_offset_default_zero_is_backwards_compatible() -> None:
-    cyl = _pp_cyl()
-    assert cyl.base_buccolingual_offset_mm == 0.0
-    qc = _pp_eval(cyl)
-    assert qc.status == "PASS"
-    assert abs(qc.min_acrylic_wall_mm - (4.5 - 1.8)) < 1.0e-12  # vertical axis: no coronal projection
-
-
-def test_pickup_eccentric_offset_lowers_wall_and_flips_to_fail() -> None:
-    wall0 = _pp_eval(_pp_cyl()).min_acrylic_wall_mm  # 2.7
-    ok = _pp_eval(_pp_cyl(base_buccolingual_offset_mm=1.0))
-    assert ok.status == "PASS"
-    assert abs(ok.min_acrylic_wall_mm - (wall0 - 1.0)) < 1.0e-12
-    bad = _pp_eval(_pp_cyl(base_buccolingual_offset_mm=1.3))  # wall 1.4 < 1.5
-    assert bad.status == "FAIL"
-    assert "PROVISIONAL_ACRYLIC_WALL_TOO_THIN" in bad.failure_reasons
-    diag = provisional_pickup_diagnostics(bad)  # Slicer mirror recomputes the same FAIL
-    assert "PROVISIONAL_ACRYLIC_WALL_TOO_THIN" in diag["cases"][0]["failure_reasons"]
-    assert abs(diag["cases"][0]["min_acrylic_wall_mm"] - bad.min_acrylic_wall_mm) < 1.0e-12
-
-
-@pytest.mark.parametrize("bad", [-0.1, float("nan"), float("inf"), 2.0e6])
-def test_pickup_offset_rejects_invalid_values(bad: float) -> None:
-    with pytest.raises(ProvisionalPickupQCError):
-        _pp_cyl(base_buccolingual_offset_mm=bad)
-
-
-def test_pickup_offset_se3_1000mm_invariance() -> None:
-    cyl = _pp_cyl(
-        axis_apical_to_coronal_lps=(math.sin(0.2), 0.0, math.cos(0.2)),
-        base_buccolingual_offset_mm=0.8,
-    )
-    ref = _pp_eval(cyl)
-    for r_mat, t_vec in _random_se3(8):
-        def _rp(p):
-            a = r_mat @ np.asarray(p, dtype=float) + t_vec
-            return (float(a[0]), float(a[1]), float(a[2]))
-
-        def _rv(d):
-            a = r_mat @ np.asarray(d, dtype=float)
-            return (float(a[0]), float(a[1]), float(a[2]))
-
-        env = _pp_envelope()
-        env_m = dataclasses.replace(
-            env,
-            opposing_plane_point_lps=_rp(env.opposing_plane_point_lps),
-            occlusal_up_normal_lps=_rv(env.occlusal_up_normal_lps),
-        )
-        cyl_m = dataclasses.replace(
-            cyl,
-            base_center_lps=_rp(cyl.base_center_lps),
-            axis_apical_to_coronal_lps=_rv(cyl.axis_apical_to_coronal_lps),
-            labial_dir_lps=_rv(cyl.labial_dir_lps),
-        )
-        got = _pp_eval(cyl_m, env_m)
-        assert got.status == ref.status
-        assert abs(got.min_acrylic_wall_mm - ref.min_acrylic_wall_mm) < 1.0e-12
-        diag = provisional_pickup_diagnostics(got)
-        assert abs(diag["cases"][0]["min_acrylic_wall_mm"] - ref.min_acrylic_wall_mm) < 1.0e-12
-
-
-def test_pickup_offset_forgery_rejected_by_step_even_with_validate_patched(monkeypatch: pytest.MonkeyPatch) -> None:
-    cyl = _pp_cyl()
-    qc = _pp_eval(cyl)
-    assert qc.status == "PASS"
-    # Forge: PASS verdict / wall stored for offset 0, but the cylinder claims a 1.3 mm eccentric base.
-    object.__setattr__(qc.cylinders[0], "base_buccolingual_offset_mm", 1.3)
-    monkeypatch.setattr(ProvisionalPickupQC, "validate", lambda self: None)
-    monkeypatch.setattr(PickupCylinderSpec, "validate", lambda self: None)
-    with pytest.raises(ProvisionalPickupStepError):
-        provisional_pickup_diagnostics(qc)
-    # Same for a forged negative / non-finite offset.
-    for bad in (-0.5, float("nan")):
-        object.__setattr__(qc.cylinders[0], "base_buccolingual_offset_mm", bad)
-        with pytest.raises(ProvisionalPickupStepError):
-            provisional_pickup_diagnostics(qc)

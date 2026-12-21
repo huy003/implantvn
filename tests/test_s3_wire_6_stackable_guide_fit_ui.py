@@ -29,7 +29,6 @@ from ivn.guide_fit_calibrator import (
     STL_COUPON_HEADER_TEXT,
     verify_watertight_manifold,
 )
-from ivn.stackable_guide_cad import ImplantSolidSpec, verify_anti_rotation_key
 
 _PANEL_PATH = _EXT_DIR / "ImplantVNLib" / "ui" / "guide_window_panel.py"
 
@@ -558,59 +557,6 @@ def _guard_clean_sys_modules_for_downstream_tests():
 # =============================================================================
 
 
-def _make_stackable_context(*, include_bone_mesh: bool = False) -> Dict[str, Any]:
-    angles = np.linspace(-math.radians(85.0), math.radians(85.0), 33)
-    radius = 24.0
-    arch = np.column_stack([radius * np.sin(angles), radius * np.cos(angles), np.full(33, -5.0)])
-    buccal = np.column_stack([np.sin(angles), np.cos(angles), np.zeros(33)])
-    implants = [
-        ImplantSolidSpec(
-            site_id=sid,
-            platform_lps=(radius * math.sin(math.radians(a)), radius * math.cos(math.radians(a)), -1.5),
-            axis_lps=(0.0, 0.0, -1.0),
-            diameter_mm=4.0,
-            length_mm=10.0,
-        )
-        for sid, a in (("IMP-46", -68.0), ("IMP-42", -22.0), ("IMP-32", 22.0), ("IMP-36", 68.0))
-    ]
-    ctx: Dict[str, Any] = {
-        "case_id": "SYN-PIN-CASE",
-        "assembly_id": "SYN-STK-01",
-        "arch_centerline_lps": arch,
-        "buccal_normals_lps": buccal,
-        "occlusal_normal_lps": (0.0, 0.0, 1.0),
-        "planned_implants": implants,
-        "hazard_points_lps": np.array([[22.0, -4.0, -14.0], [-22.0, -4.0, -14.0]], dtype=np.float64),
-    }
-    if include_bone_mesh:
-        n_seg = 36
-        mesh_ang = np.linspace(-math.radians(95.0), math.radians(95.0), n_seg + 1)
-        r_in, r_out, z_bot, z_top = 19.0, 29.0, -12.0, 0.0
-        verts: List[Tuple[float, float, float]] = []
-        for ang in mesh_ang:
-            sx, cy = math.sin(ang), math.cos(ang)
-            verts.extend([
-                (r_in * sx, r_in * cy, z_bot),
-                (r_out * sx, r_out * cy, z_bot),
-                (r_out * sx, r_out * cy, z_top),
-                (r_in * sx, r_in * cy, z_top),
-            ])
-        faces: List[Tuple[int, int, int]] = []
-        for i in range(n_seg):
-            a, b = 4 * i, 4 * (i + 1)
-            for k in range(4):
-                kn = (k + 1) % 4
-                faces.append((a + k, a + kn, b + kn))
-                faces.append((a + k, b + kn, b + k))
-        # Close ends with outward winding.
-        faces.extend([(0, 2, 1), (0, 3, 2)])
-        e = 4 * n_seg
-        faces.extend([(e + 0, e + 1, e + 2), (e + 0, e + 2, e + 3)])
-        ctx["bone_vertices_lps"] = np.asarray(verts, dtype=np.float64)
-        ctx["bone_faces"] = np.asarray(faces, dtype=np.int64)
-    return ctx
-
-
 # =============================================================================
 # 1. Static Safety, Py3.9 AST, Zero Bare Except & Clean-Room Import Checks
 # =============================================================================
@@ -620,9 +566,7 @@ def test_guide_window_panel_py39_ast_zero_bare_except_and_required_guards() -> N
     src = _PANEL_PATH.read_text(encoding="utf-8")
     tree = ast.parse(src, filename=str(_PANEL_PATH), feature_version=(3, 9))
     assert '_HAS_QT = hasattr(qt, "QGroupBox")' in src
-    assert "from ivn.stackable_guide_cad import" in src
     assert "from ivn.guide_fit_calibrator import" in src
-    assert "Máng phẫu thuật xếp tầng (Stackable Guide CAD)" in src
     assert "Hiệu chuẩn khe hở máy in 3D (Lab Offset)" in src
     assert "/Users/" not in src
     assert "/Applications/Slicer.app" not in src
@@ -663,29 +607,26 @@ def test_sections_start_collapsed_wrap_safe_and_zero_fabrication(
     try:
         panel = gwp.GuideWindowPanel()
         assert panel.widget is not None
-        assert panel.stack_box is not None
         assert panel.lab_box is not None
         if with_ctk:
-            assert panel.stack_box.collapsed is True
             assert panel.lab_box.collapsed is True
-            assert panel.stack_box.text == "Máng phẫu thuật xếp tầng (Stackable Guide CAD)"
             assert panel.lab_box.text == "Hiệu chuẩn khe hở máy in 3D (Lab Offset)"
         else:
             # Pure-Qt fallback toggles visibility cleanly
-            assert panel.stack_toggle.checked is False if property_mode else (not panel.stack_toggle.isChecked())
-            panel.stack_toggle.click()
-            assert panel.stack_toggle.checked is True if property_mode else panel.stack_toggle.isChecked()
-            panel.stack_toggle.click()
-            assert panel.stack_toggle.checked is False if property_mode else (not panel.stack_toggle.isChecked())
+            assert panel.lab_toggle.checked is False if property_mode else (not panel.lab_toggle.isChecked())
+            panel.lab_toggle.click()
+            assert panel.lab_toggle.checked is True if property_mode else panel.lab_toggle.isChecked()
+            panel.lab_toggle.click()
+            assert panel.lab_toggle.checked is False if property_mode else (not panel.lab_toggle.isChecked())
 
         # 374px wrap-safe guarantees
         meta = qt_mod._meta  # type: ignore[attr-defined]
         assert all(w._min_width <= 300 for w in meta.widgets)
         assert all(w._fixed_width is None or w._fixed_width <= 300 for w in meta.widgets)
-        assert all(lbl.word_wrap is True for lbl in (panel.stack_status_label, panel.lab_status_label))
-        assert all(lbl.text_format == "PlainText" for lbl in (panel.stack_status_label, panel.lab_status_label))
+        assert panel.lab_status_label.word_wrap is True
+        assert panel.lab_status_label.text_format == "PlainText"
         assert all(ed.line_wrap_mode == "WidgetWidth" and ed.read_only is True for ed in meta.editors)
-        assert sum(1 for fl in meta.forms if fl.row_wrap_policy == "WrapAllRows") >= 3
+        assert sum(1 for fl in meta.forms if fl.row_wrap_policy == "WrapAllRows") >= 2
 
         # Zero fabricated physical measurements on startup
         for edit in (
@@ -704,8 +645,6 @@ def test_sections_start_collapsed_wrap_safe_and_zero_fabrication(
         assert panel.lab_bore_index_combo.itemData(0) is None
         assert panel.lab_export_stl_btn.enabled is False
         assert panel.lab_save_profile_btn.enabled is False
-        assert panel.stack_verify_key_btn.enabled is False
-        assert panel.stack_export_json_btn.enabled is False
 
         # Clicking compute immediately fails closed when measurements are blank
         msg = panel.on_compute_calibration_profile()
@@ -718,161 +657,6 @@ def test_sections_start_collapsed_wrap_safe_and_zero_fabrication(
         assert panel._local_signals == []
         panel.dispose()
         assert panel._local_signals == []
-    finally:
-        cleanup()
-
-
-# =============================================================================
-# 3. DoD #5 — Stackable Surgical Guide CAD End-to-End UI Wiring Tests
-# =============================================================================
-
-
-@pytest.mark.parametrize("property_mode", [True, False])
-def test_stackable_guide_workflow_and_fail_closed_gates(
-    tmp_path: Path,
-    property_mode: bool,
-) -> None:
-    qt_mod, ctk_mod, slicer_mod, _ = _make_fake_qt_modules(property_mode=property_mode, with_ctk=True)
-    gwp, cleanup = _load_isolated_panel_module(qt_mod, ctk_mod, slicer_mod)
-    try:
-        ctx = _make_stackable_context(include_bone_mesh=False)
-        holder: Dict[str, Any] = {"ctx": None}
-        actor_state: Dict[str, str] = {"actor": "BS-LAN-01"}
-        guide_stub = NS(_export_actor=lambda: actor_state["actor"])
-        panel = gwp.GuideWindowPanel(
-            guide_provider=lambda: guide_stub,
-            stackable_context_provider=lambda: holder["ctx"],
-        )
-
-        # Missing context fails closed (zero fabricated anatomy)
-        assert "Thiếu dữ liệu" in panel.on_plan_fixation_pins()
-        assert "Thiếu dữ liệu" in panel.on_design_stackable_guide()
-        assert "Chưa có Tầng nền" in panel.on_verify_anti_rotation()
-
-        # Supply real synthetic arch context & plan pins
-        holder["ctx"] = ctx
-        msg_pin = panel.on_plan_fixation_pins()
-        assert "FEASIBLE" in msg_pin
-        pin_plan = panel.active_pin_plan_draft()
-        assert pin_plan is not None and pin_plan.feasible is True and pin_plan.n_pins >= 3
-        assert pin_plan.draft_ai is True and pin_plan.clinician_approval_required is True
-
-        # Switch to Tier 2 osteotomy + Tier 4 pickup + hybrid support + vertical_pin coupling
-        panel.stack_support_combo.setCurrentIndex(2)  # bone_mucosa_hybrid
-        panel.stack_coupling_combo.setCurrentIndex(1)  # vertical_pin
-        panel.stack_reduction_check.setChecked(True)
-        assert panel.stack_reduction_z_spin.enabled is True
-        panel.stack_reduction_z_spin.setValue(0.0)
-        panel.stack_pickup_check.setChecked(True)
-
-        msg_asm = panel.on_design_stackable_guide()
-        asm = panel.active_stackable_draft()
-        assert asm is not None
-        assert asm.status == "PASS" and asm.passed is True
-        assert asm.draft_ai is True and asm.clinician_approval_required is True
-        assert asm.not_for_clinical_use is True
-        assert asm.bone_reduction_tier is not None and asm.bone_reduction_tier.enabled is True
-        assert asm.prosthetic_pickup_tier is not None and asm.prosthetic_pickup_tier.enabled is True
-        assert asm.base_foundation_tier is not None
-        assert asm.base_foundation_tier.support_mode == "bone_mucosa_hybrid"
-        assert asm.base_foundation_tier.interlock_sockets[0].coupling_kind == "vertical_pin"
-        assert "PASS" in msg_asm
-        summary_txt = panel.stack_summary_text.toPlainText()
-        assert "Chưa kiểm (thiếu lưới xương)" in summary_txt
-        assert "Tầng 2 (Hạ xương)" in summary_txt
-        assert "Tầng 4 (Pickup)" in summary_txt
-        assert panel.stack_verify_key_btn.enabled is True
-        assert panel.stack_export_json_btn.enabled is False  # unconfirmed!
-
-        # Standalone anti-rotation proof matches engine directly
-        msg_key = panel.on_verify_anti_rotation()
-        assert "ĐẠT" in msg_key
-        base = asm.base_foundation_tier
-        tier3 = asm.implant_drilling_tier
-        assert tier3 is not None
-        lugs = {lg.socket_id: lg for lg in tier3.mating_lugs}
-        direct = verify_anti_rotation_key(
-            [s.socket_center_lps for s in base.interlock_sockets],
-            [s.socket_inner_diameter_mm for s in base.interlock_sockets],
-            [lugs[s.socket_id].lug_diameter_mm for s in base.interlock_sockets],
-            asm.seating_axis_lps,
-            tolerance_mm=asm.interlock_seating_clearance_mm,
-            socket_ids=[s.socket_id for s in base.interlock_sockets],
-        )
-        assert panel._stack_anti_rotation_proof == direct
-
-        # Export blocked until clinician checks confirmation box
-        out_json = tmp_path / "stackable_draft.json"
-        assert "Chưa xác nhận" in panel.on_export_stackable_draft(out_json)
-        assert not out_json.exists()
-
-        # Export blocked for AI actor even if confirmation box checked
-        panel.stack_confirm_check.setChecked(True)
-        assert panel.stack_export_json_btn.enabled is True
-        actor_state["actor"] = "ai-agent"
-        assert "Từ chối lưu bản nháp" in panel.on_export_stackable_draft(out_json)
-        assert "AI/agent" in panel.stack_summary_text.toPlainText()
-        assert not out_json.exists()
-
-        # Export blocked on symlink target & wrong suffix
-        actor_state["actor"] = "BS-LAN-01"
-        sym_json = tmp_path / "link_draft.json"
-        sym_json.symlink_to(tmp_path / "nonexistent.json")
-        assert "LỖI" in panel.on_export_stackable_draft(sym_json)
-        assert "LỖI" in panel.on_export_stackable_draft(tmp_path / "bad.txt")
-
-        # Valid clinician draft export: zero local path leak + approved=False
-        msg_exp = panel.on_export_stackable_draft(out_json)
-        assert out_json.is_file()
-        assert str(tmp_path) not in msg_exp
-        assert str(tmp_path) not in panel.stack_summary_text.toPlainText()
-        assert "stackable_draft.json" in msg_exp
-        saved = json.loads(out_json.read_text(encoding="utf-8"))
-        assert saved["approved"] is False
-        assert saved["draft_ai"] is True
-        assert saved["clinician_approval_required"] is True
-        assert saved["not_for_clinical_use"] is True
-        assert saved["status"] == "PASS"
-
-        # Editing any design input invalidates draft and unchecks confirmation
-        panel.stack_interlock_clr_spin.setValue(0.25)  # outside 0.05..0.15 mm
-        assert panel.active_stackable_draft() is None
-        assert panel.stack_verify_key_btn.enabled is False
-        assert panel.stack_export_json_btn.enabled is False
-        assert (panel.stack_confirm_check.checked if property_mode else panel.stack_confirm_check.isChecked()) is False
-
-        # Recomputing with out-of-spec clearance returns FAIL honestly
-        msg_fail = panel.on_design_stackable_guide()
-        asm_fail = panel.active_stackable_draft()
-        assert asm_fail is not None and asm_fail.status == "FAIL" and asm_fail.passed is False
-        assert "INTERLOCK_CLEARANCE_OUT_OF_RANGE" in asm_fail.failure_reasons
-        assert "FAIL" in msg_fail
-        assert "KHÔNG ĐẠT QC — KHÔNG DÙNG SẢN XUẤT" in panel.stack_summary_text.toPlainText()
-    finally:
-        cleanup()
-
-
-def test_stackable_guide_infeasible_pins_and_real_bone_mesh_qc() -> None:
-    qt_mod, ctk_mod, slicer_mod, _ = _make_fake_qt_modules(property_mode=True, with_ctk=True)
-    gwp, cleanup = _load_isolated_panel_module(qt_mod, ctk_mod, slicer_mod)
-    try:
-        ctx_mesh = _make_stackable_context(include_bone_mesh=True)
-        panel = gwp.GuideWindowPanel(stackable_context_provider=lambda: ctx_mesh)
-        panel.on_design_stackable_guide()
-        asm = panel.active_stackable_draft()
-        assert asm is not None
-        # Engine actually ran fixation_pin_qc against the real closed mesh
-        assert asm.fixation_pin_qc_status in ("PASS", "FAIL")
-        assert "Chưa kiểm (thiếu lưới xương)" not in panel.stack_summary_text.toPlainText()
-
-        # Saturated hazard corridor -> INFEASIBLE fail-closed
-        blocked_ctx = _make_stackable_context(include_bone_mesh=False)
-        blocked_ctx["hazard_points_lps"] = blocked_ctx["arch_centerline_lps"].copy()
-        blocked_ctx["hazard_radii_mm"] = 12.0
-        msg_blk = panel.on_plan_fixation_pins(blocked_ctx)
-        assert "INFEASIBLE" in msg_blk
-        assert panel.active_pin_plan_draft() is not None
-        assert panel.active_pin_plan_draft().feasible is False
     finally:
         cleanup()
 
@@ -1013,12 +797,6 @@ def test_headless_no_qt_stub_still_runs_engines_and_returns_none_widget() -> Non
         panel = gwp.GuideWindowPanel()
         assert panel.widget is None
 
-        ctx = _make_stackable_context(include_bone_mesh=False)
-        ctx["reduction_plane_z"] = 0.0
-        assert "PASS" in panel.on_design_stackable_guide(ctx)
-        asm = panel.active_stackable_draft()
-        assert asm is not None and asm.bone_reduction_tier is not None and asm.bone_reduction_tier.enabled is True
-        assert "ĐẠT" in panel.on_verify_anti_rotation()
         assert "sleeve_fit_coupon" in panel.on_generate_calibration_coupon()
         panel.dispose()
     finally:
@@ -1026,125 +804,8 @@ def test_headless_no_qt_stub_still_runs_engines_and_returns_none_widget() -> Non
 
 
 # =============================================================================
-# 6. Adversarial Pre-Audit Regressions (Unset Osteotomy Z, Session Gate,
-#    FAIL Draft Banner, Stale Lab Save, Strict Parsing, Multi-Lot, PHI/Symlink)
+# 6. Adversarial Pre-Audit Regressions (Stale Lab Save, Strict Parsing, Multi-Lot, PHI/Symlink)
 # =============================================================================
-
-
-def test_stackable_reduction_z_never_defaults_silently_and_honors_explicit_zero() -> None:
-    qt_mod, ctk_mod, slicer_mod, _ = _make_fake_qt_modules(property_mode=True, with_ctk=True)
-    gwp, cleanup = _load_isolated_panel_module(qt_mod, ctk_mod, slicer_mod)
-    try:
-        ctx = _make_stackable_context(include_bone_mesh=False)
-        panel = gwp.GuideWindowPanel(stackable_context_provider=lambda: ctx)
-
-        # Tier 2 enabled with untouched spinbox and no plane in ctx -> FAIL CLOSED (never 0.0!)
-        panel.stack_reduction_check.setChecked(True)
-        assert panel.stack_reduction_z_spin.value <= -500.5
-        msg_unset = panel.on_design_stackable_guide()
-        assert "LỖI máng xếp tầng" in msg_unset
-        assert "không tự dùng tọa độ mặc định" in panel.stack_summary_text.toPlainText()
-        assert panel.active_stackable_draft() is None
-
-        # Untouched spinbox MUST NOT overwrite ctx["reduction_plane_z"]
-        ctx_z = _make_stackable_context(include_bone_mesh=False)
-        ctx_z["reduction_plane_z"] = 1.25
-        assert "PASS" in panel.on_design_stackable_guide(ctx_z)
-        asm_ctx_z = panel.active_stackable_draft()
-        assert asm_ctx_z is not None and asm_ctx_z.bone_reduction_tier is not None
-        assert asm_ctx_z.bone_reduction_tier.reduction_plane_z_mm == pytest.approx(1.25)
-
-        # Untouched spinbox with ctx["reduction_plane_z"] = True (bool) -> FAIL CLOSED
-        ctx_bool = _make_stackable_context(include_bone_mesh=False)
-        ctx_bool["reduction_plane_z"] = True
-        assert "LỖI máng xếp tầng" in panel.on_design_stackable_guide(ctx_bool)
-
-        # Explicit user 0.0 overrides ctx["reduction_plane_z"] (and emits change from unset sentinel)
-        panel.stack_reduction_z_spin.setValue(0.0)
-        assert "PASS" in panel.on_design_stackable_guide(ctx_z)
-        asm_zero = panel.active_stackable_draft()
-        assert asm_zero is not None and asm_zero.bone_reduction_tier is not None
-        assert asm_zero.bone_reduction_tier.reduction_plane_z_mm == pytest.approx(0.0)
-    finally:
-        cleanup()
-
-    # Headless mode MUST also fail closed instead of inventing -3.0 mm
-    stub_qt = types.ModuleType("qt")
-    gwp_hl, cleanup_hl = _load_isolated_panel_module(stub_qt, None, None)
-    try:
-        panel_hl = gwp_hl.GuideWindowPanel()
-        ctx_missing = _make_stackable_context(include_bone_mesh=False)
-        ctx_missing["include_bone_reduction_tier"] = True
-        msg_hl = panel_hl.on_design_stackable_guide(ctx_missing)
-        assert "LỖI máng xếp tầng" in msg_hl
-        assert panel_hl.active_stackable_draft() is None
-    finally:
-        cleanup_hl()
-
-
-def test_stackable_export_enforces_session_mode_intake_block_and_fail_banner(
-    tmp_path: Path,
-) -> None:
-    qt_mod, ctk_mod, slicer_mod, _ = _make_fake_qt_modules(property_mode=True, with_ctk=True)
-    gwp, cleanup = _load_isolated_panel_module(qt_mod, ctk_mod, slicer_mod)
-    try:
-        ctx = _make_stackable_context(include_bone_mesh=False)
-        state = {"actor": "BS-LAN-01"}
-        guide = NS(
-            _export_actor=lambda: state["actor"],
-            session=NS(
-                layers=NS(mode="patient"),
-                gate=NS(is_intake_blocked=False),
-            ),
-        )
-        panel = gwp.GuideWindowPanel(
-            guide_provider=lambda: guide,
-            stackable_context_provider=lambda: ctx,
-        )
-        assert "PASS" in panel.on_design_stackable_guide()
-        panel.stack_confirm_check.setChecked(True)
-        out_json = tmp_path / "blocked_export.json"
-
-        # Non-clinician mode disables button and blocks direct export
-        assert panel.stack_export_json_btn.enabled is False
-        assert "Từ chối lưu bản nháp" in panel.on_export_stackable_draft(out_json)
-        assert not out_json.exists()
-
-        # Intake-blocked session disables button and blocks direct export
-        guide.session.layers.mode = "clinician"
-        guide.session.gate.is_intake_blocked = True
-        panel._sync_stackable_buttons()
-        assert panel.stack_export_json_btn.enabled is False
-        assert "Từ chối lưu bản nháp" in panel.on_export_stackable_draft(out_json)
-        assert not out_json.exists()
-
-        # AI actor disables button too
-        guide.session.gate.is_intake_blocked = False
-        state["actor"] = "codex-agent"
-        panel._sync_stackable_buttons()
-        assert panel.stack_export_json_btn.enabled is False
-        assert "Từ chối lưu bản nháp" in panel.on_export_stackable_draft(out_json)
-        assert not out_json.exists()
-
-        # Exporting a FAIL draft JSON clearly warns KHÔNG ĐẠT QC in banner & body
-        state["actor"] = "BS-LAN-01"
-        panel.stack_interlock_clr_spin.setValue(0.25)
-        assert "FAIL" in panel.on_design_stackable_guide()
-        panel.stack_confirm_check.setChecked(True)
-        assert panel.stack_export_json_btn.enabled is True
-        fail_json = tmp_path / "fail_draft.json"
-        msg_fail = panel.on_export_stackable_draft(fail_json)
-        assert "KHÔNG ĐẠT QC" in msg_fail
-        assert "KHÔNG ĐẠT QC" in panel.stack_summary_text.toPlainText()
-        saved = json.loads(fail_json.read_text(encoding="utf-8"))
-        assert saved["status"] == "FAIL"
-        assert saved["passed"] is False
-        assert saved["approved"] is False
-        assert saved["not_for_clinical_use"] is True
-        # Control char in filename path fails closed
-        assert "LỖI lưu bản nháp" in panel.on_export_stackable_draft(str(tmp_path / "bad\nname.json"))
-    finally:
-        cleanup()
 
 
 def test_lab_calibrator_stale_save_strict_parse_multilot_and_bad_profile_jsons(

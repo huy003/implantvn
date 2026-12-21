@@ -344,10 +344,10 @@ def test_catalog_covers_all_37_ivn_qc_engines_exactly() -> None:
         os.path.basename(p)[:-3] for p in glob.glob(str(_REPO_ROOT / "ivn" / "*qc*.py"))
     )
     catalog_engines = sorted(g.engine_key for g in cp.QC_ENGINE_CATALOG)
-    assert len(disk_engines) == 37
-    assert len(cp.QC_ENGINE_CATALOG) == 37
+    assert len(disk_engines) == 26
+    assert len(cp.QC_ENGINE_CATALOG) == 26
     assert catalog_engines == disk_engines
-    assert len(cp.QC_ENGINE_GUIDE_BY_KEY) == 37
+    assert len(cp.QC_ENGINE_GUIDE_BY_KEY) == 26
     for g in cp.QC_ENGINE_CATALOG:
         assert g.domain in cc.CANONICAL_DOMAIN_KEYS
         assert 1 <= g.target_step <= 9
@@ -392,13 +392,13 @@ def test_all_catalog_strings_and_checklist_are_phi_f06_approval_clean() -> None:
 # ---------------------------------------------------------------------------
 def test_default_unrun_37_engines_are_honest_unknown_never_pass() -> None:
     items, counts, redactions = cp.evaluate_37_qc_engine_items(None)
-    assert len(items) == 37
-    assert counts == {"BLOCKED": 0, "FAIL": 0, "UNKNOWN": 37, "PASS": 0, "total": 37}
+    assert len(items) == 26
+    assert counts == {"BLOCKED": 0, "FAIL": 0, "UNKNOWN": 26, "PASS": 0, "total": 26}
     assert redactions == 0
     assert all(i.status == "UNKNOWN" for i in items)
     assert all(i.evidence_tier == "ESTIMATED" and i.review_mode == "draft_ai" for i in items)
     assert all(i.approval_implied is False and i.can_mutate_review_graph is False for i in items)
-    assert [i.priority for i in items] == list(range(1, 38))
+    assert [i.priority for i in items] == list(range(1, 27))
 
 
 def test_mixed_severities_sorting_aliases_bitmask_and_fail_closed_escalations() -> None:
@@ -419,23 +419,23 @@ def test_mixed_severities_sorting_aliases_bitmask_and_fail_closed_escalations() 
         },
         "mesh_qc": {"status": "COLLISION", "reason_codes": ["SELF_INTERSECTIONS_EXCEEDED"]},
         "ap_spread_qc": {"status": "PASS", "passed": False, "ap_spread_mm": 6.2},
-        "bar_framework_qc": {"status": "PASS", "failure_reasons": ["CUSTOM_UNMAPPED_FAIL"]},
-        "dual_scan_marker_qc": {"status": "OK", "tre_mm": 0.35},
-        "passive_fit_qc": {"status": "PASS", "validator_bitmask": True},  # bool bitmask rejected
+        "guide_bridge_strength_qc": {"status": "PASS", "failure_reasons": ["CUSTOM_UNMAPPED_FAIL"]},
+        "placement_deviation_qc": {"status": "OK", "tre_mm": 0.35},
+        "occlusal_clearance_qc": {"status": "PASS", "validator_bitmask": True},  # bool bitmask rejected
         "custom_abutment_qc": {"status": "PASS", "emergence_angle_deg": float("nan")},
-        "fixation_pin_qc": {"status": "UNKNOWN", "validator_bitmask": -5},  # negative rejected
+        "drill_key_qc": {"status": "UNKNOWN", "validator_bitmask": -5},  # negative rejected
     }
     items, counts, redactions = cp.evaluate_37_qc_engine_items(engine_results)
-    assert counts["total"] == 37
+    assert counts["total"] == 26
     assert counts["BLOCKED"] == 2
     assert counts["FAIL"] == 5
     assert counts["PASS"] == 3
-    assert counts["UNKNOWN"] == 27
+    assert counts["UNKNOWN"] == 16
     assert redactions >= 2
 
     ranks = [{"BLOCKED": 0, "FAIL": 1, "UNKNOWN": 2, "PASS": 3}[i.status] for i in items]
     assert ranks == sorted(ranks)
-    assert [i.priority for i in items] == list(range(1, 38))
+    assert [i.priority for i in items] == list(range(1, 27))
 
     by_key = {i.engine_key: i for i in items}
     assert by_key["guide_export_package_qc"].status == "BLOCKED"
@@ -459,12 +459,12 @@ def test_mixed_severities_sorting_aliases_bitmask_and_fail_closed_escalations() 
     assert "18.50 độ" in by_key["drill_sequence_qc"].evidence_vi
 
     assert by_key["ap_spread_qc"].status == "FAIL"
-    assert by_key["bar_framework_qc"].status == "FAIL"
+    assert by_key["guide_bridge_strength_qc"].status == "FAIL"
     assert by_key["mesh_qc"].status == "FAIL"
-    assert by_key["dual_scan_marker_qc"].status == "PASS"
-    assert "0.35 mm" in by_key["dual_scan_marker_qc"].evidence_vi
-    assert by_key["passive_fit_qc"].status == "PASS"
-    assert by_key["fixation_pin_qc"].status == "UNKNOWN"
+    assert by_key["placement_deviation_qc"].status == "PASS"
+    assert "0.35 mm" in by_key["placement_deviation_qc"].evidence_vi
+    assert by_key["occlusal_clearance_qc"].status == "PASS"
+    assert by_key["drill_key_qc"].status == "UNKNOWN"
     assert "nan" not in by_key["custom_abutment_qc"].evidence_vi.lower()
 
 
@@ -648,7 +648,7 @@ def test_pythonqt_properties_filters_stale_reset_and_signal_teardown() -> None:
     qt_mod, cb = _make_pythonqt_stub()
     panel = cp.StudioClinicalCopilotPanel(qt_module=qt_mod)
     assert len(panel.finding_rows) == 7
-    assert len(panel.engine_rows) == 37
+    assert len(panel.engine_rows) == 26
     assert panel.disclaimer_banner.text == cc.COPILOT_DISCLAIMER_VI
     assert panel.governance_stamp_label.text == cp.GOVERNANCE_STAMP_VI
 
@@ -656,7 +656,7 @@ def test_pythonqt_properties_filters_stale_reset_and_signal_teardown() -> None:
         None,
         engine_results={
             "sleeve_fit_qc": {"status": "FAIL", "failure_reasons": ["BORE_INTERFERENCE"]},
-            "dual_scan_marker_qc": {"status": "PASS"},
+            "mesh_qc": {"status": "PASS"},
         },
     )
     # Drive filters through PythonQt property widgets directly
@@ -669,25 +669,25 @@ def test_pythonqt_properties_filters_stale_reset_and_signal_teardown() -> None:
     assert len(panel.engine_rows) == 3
 
     panel.reset_filter_btn.click()
-    assert len(panel.engine_rows) == 37
+    assert len(panel.engine_rows) == 26
 
     panel.search_edit.setText("BORE_INTERFERENCE")
     assert len(panel.engine_rows) == 1
     assert panel.engine_rows[0]["engine_key"] == "sleeve_fit_qc"
 
     panel.reset_filter_btn.click()
-    assert len(panel.engine_rows) == 37
+    assert len(panel.engine_rows) == 26
 
     # Copy checklist works via QApplication.clipboard()
     panel.copy_checklist_btn.click()
     assert "sleeve_fit_qc" in cb.text
     assert "không PHI" in panel.copy_status_label.text
 
-    # Applying a standalone brief resets stale 37-engine cache to honest UNKNOWN
+    # Applying a standalone brief resets stale engine cache to honest UNKNOWN
     panel.apply_brief(cc.explain_case_qc_state(None))
     assert panel.last_state is not None
     assert panel.last_state.engine_counts["FAIL"] == 0
-    assert panel.last_state.engine_counts["UNKNOWN"] == 37
+    assert panel.last_state.engine_counts["UNKNOWN"] == 26
 
     # Dispose disconnects static + dynamic signals and blocks post-dispose calls
     panel.dispose()
@@ -713,7 +713,7 @@ def test_method_style_qt_and_minimal_stub_compatibility() -> None:
     assert len(p_meth.engine_rows) == 0
     p_meth.search_edit.setText("mesh_qc")
     p_meth.reset_filters()
-    assert len(p_meth.engine_rows) == 37
+    assert len(p_meth.engine_rows) == 26
     p_meth.dispose()
 
     min_qt = _make_minimal_qt_stub()
@@ -723,7 +723,7 @@ def test_method_style_qt_and_minimal_stub_compatibility() -> None:
     assert p_min.severity_combo is None
     assert p_min.domain_combo is None
     assert p_min.search_edit is None
-    assert len(p_min.engine_rows) == 37
+    assert len(p_min.engine_rows) == 26
     p_min.copy_checklist_btn.click()
     assert len(copied) == 1
     assert "guide_export_package_qc" in copied[0]
@@ -854,7 +854,7 @@ def test_adversarial_f06_blocker_codes_contradictions_and_real_qc_unknowns() -> 
         {"metal_artifact_qc": {"status": "PASS", "failure_reasons": ["F06_UNCALIBRATED_HU_CLAIM_BLOCKED"]}},
         {"metal_artifact_qc": {"status": "PASS", "intensity_unit": "GV_uncalibrated", "requires_cbct_gv_disclaimer": False}},
         {"cpr_distortion_qc": {"status": "PASS", "allows_misch_hu_classification": True}},
-        {"fixation_pin_qc": {"status": "PASS", "is_cbct_device": True, "rescale_type": "HU"}},
+        {"drill_key_qc": {"status": "PASS", "is_cbct_device": True, "rescale_type": "HU"}},
         {"bone_reduction_qc": {"status": "PASS", "reason_code": "DICOM_CALIBRATED_CT_HU"}},
     ):
         eng_key = next(iter(payload))
@@ -887,11 +887,9 @@ def test_adversarial_f06_blocker_codes_contradictions_and_real_qc_unknowns() -> 
         "crestal_depth_qc": {"status": "UNKNOWN", "passed": False, "failure_reasons": ["NO_CRESTAL_SURFACE_COVERAGE"]},
         "lateral_sinus_window_qc": {"status": "UNKNOWN", "passed": False, "failure_reasons": ["PSAA_UNASSESSED", "OBSTACLES_UNASSESSED"]},
         "sleeve_fit_qc": {"status": "UNKNOWN", "passed": False, "failure_reasons": ["SLEEVE_UNVERIFIABLE"]},
-        "passive_fit_qc": {"status": "UNKNOWN", "passed": False, "failure_reasons": ["INSUFFICIENT_SITES_FOR_PASSIVE_FIT"]},
         "ap_spread_qc": {"status": "UNKNOWN", "passed": False, "failure_reasons": ["INSUFFICIENT_IMPLANTS_FOR_AP_SPREAD"]},
         "papilla_platform_qc": {"status": "UNKNOWN", "passed": False, "failure_reasons": ["PAPILLA_EVIDENCE_UNAVAILABLE", "BUCCAL_COLLAR_WALL_UNAVAILABLE"]},
         "occlusal_clearance_qc": {"status": "UNKNOWN", "passed": False, "failure_reasons": ["OPPOSING_ARCH_MISSING_IN_FOOTPRINT"]},
-        "mucosa_guide_qc": {"status": "UNKNOWN", "passed": False, "failure_reasons": ["NO_OPPOSING_INTAGLIO_OVERLAP"]},
     }
     u_items, _, _ = cp.evaluate_37_qc_engine_items(unknown_cases)
     u_by_key = {i.engine_key: i for i in u_items}
@@ -904,8 +902,8 @@ def test_adversarial_f06_blocker_codes_contradictions_and_real_qc_unknowns() -> 
         "drill_key_qc": {"status": "PASS", "reason_codes": ["CANAL_CLEARANCE_FAIL"]},
         "crestal_depth_qc": {"status": "PASS", "reason_code": "MASK_UNCERTIFIED"},
         "guide_print_support_qc": {"status": "FAIL", "reason_codes": ["READY_VERIFIED", "UNSUPPORTED_PRINT_ISLAND"]},
-        "overdenture_locator_qc": {"status": "PASS", "passed": False, "summary_vi": "OK"},
-        "dual_scan_marker_qc": "Nguyen Van A 850 HU Misch D2",
+        "occlusal_clearance_qc": {"status": "PASS", "passed": False, "summary_vi": "OK"},
+        "cpr_distortion_qc": "Nguyen Van A 850 HU Misch D2",
         "gbr_tenting_qc": object(),
     }
     c_items, _, c_red = cp.evaluate_37_qc_engine_items(contra_results)
@@ -914,9 +912,9 @@ def test_adversarial_f06_blocker_codes_contradictions_and_real_qc_unknowns() -> 
     assert c_by_key["drill_key_qc"].status == "FAIL"
     assert c_by_key["crestal_depth_qc"].status == "UNKNOWN"
     assert "READY_VERIFIED" not in c_by_key["guide_print_support_qc"].reason_codes
-    assert c_by_key["overdenture_locator_qc"].status == "FAIL"
-    assert c_by_key["overdenture_locator_qc"].evidence_vi != "OK"
-    assert c_by_key["dual_scan_marker_qc"].status == "UNKNOWN"
+    assert c_by_key["occlusal_clearance_qc"].status == "FAIL"
+    assert c_by_key["occlusal_clearance_qc"].evidence_vi != "OK"
+    assert c_by_key["cpr_distortion_qc"].status == "UNKNOWN"
     assert c_by_key["gbr_tenting_qc"].status == "UNKNOWN"
     assert c_red >= 3
 
@@ -1037,7 +1035,7 @@ def test_adversarial_underscore_hyphen_unicode_nfkc_and_crafted_ui_scrubbing() -
     exported = cp.format_engine_checklist_text_vi(bad_state)
     assert exported.startswith(f"{cc.COPILOT_DISCLAIMER_VI}\n{cc.REDACTED_TOKEN}")
     assert "mesh_qc" not in exported
-    assert "Danh mục 37 engine QC" not in exported
+    assert "Danh mục 26 engine QC" not in exported
 
     # Clean brief + crafted unsafe engine item also blocks completely
     clean_brief = cc.explain_case_qc_state(None)
@@ -1081,7 +1079,7 @@ def test_all_246_real_qc_reason_codes_zero_false_positives_and_374px_combos() ->
                         for e in val.elts:
                             if isinstance(e, ast.Constant) and isinstance(e.value, str):
                                 real_codes.add(e.value)
-    assert len(real_codes) >= 200
+    assert len(real_codes) >= 150
     for code in sorted(real_codes):
         assert cp._scrub_display_text(code, allow_newlines=False) == code, f"FP on real QC code: {code}"
 
@@ -1126,14 +1124,14 @@ def test_copilot_presenter_state_rejects_negative_or_bool_engine_counts() -> Non
             brief=brief,
             engine_items=items,
             filtered_engine_items=items,
-            engine_counts={"BLOCKED": -1, "FAIL": 0, "UNKNOWN": 37, "PASS": 0, "total": 36},
+            engine_counts={"BLOCKED": -1, "FAIL": 0, "UNKNOWN": 26, "PASS": 0, "total": 25},
         )
     with pytest.raises(ValueError):
         cp.CopilotPresenterState(
             brief=brief,
             engine_items=items,
             filtered_engine_items=items,
-            engine_counts={"BLOCKED": True, "FAIL": 0, "UNKNOWN": 37, "PASS": 0, "total": 37},  # type: ignore[dict-item]
+            engine_counts={"BLOCKED": True, "FAIL": 0, "UNKNOWN": 26, "PASS": 0, "total": 26},  # type: ignore[dict-item]
         )
 
 

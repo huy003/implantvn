@@ -60,7 +60,6 @@ from ImplantVNLib.ui.multi_implant_panel import (  # noqa: E402
     ALLONX_QC_KEYS,
     MODE_ALLONX_BAR_MUA,
     MODE_FIXED_BRIDGE,
-    MODE_OVERDENTURE_LOCATOR,
     PROSTHETIC_MODES,
     MultiImplantPanel,
 )
@@ -871,11 +870,9 @@ def test_real_bundles_bridge_allon4_allon6_allon8_locator_with_auto_axis_no_mark
     assert multi.MAX_MULTI_SITES == 8
     assert multi_ui.MAX_MULTI_SITES == 8
 
-    # Exact 3 modes per Opus §D trim (provisional_pickup omitted from UI combo)
     assert [m for m, _ in PROSTHETIC_MODES] == [
         MODE_FIXED_BRIDGE,
         MODE_ALLONX_BAR_MUA,
-        MODE_OVERDENTURE_LOCATOR,
     ]
 
     fdi_sets = {
@@ -883,7 +880,6 @@ def test_real_bundles_bridge_allon4_allon6_allon8_locator_with_auto_axis_no_mark
         "allon4": (46, 44, 34, 36) if lower else (16, 14, 24, 26),
         "allon6": (46, 44, 42, 32, 34, 36) if lower else (16, 14, 12, 22, 24, 26),
         "allon8": (47, 46, 44, 42, 32, 34, 36, 37) if lower else (17, 16, 14, 12, 22, 24, 26, 27),
-        "locator2": (43, 33) if lower else (13, 23),
     }
 
     for tag, fdis in fdi_sets.items():
@@ -899,18 +895,15 @@ def test_real_bundles_bridge_allon4_allon6_allon8_locator_with_auto_axis_no_mark
         assert len(res.path.pairs) == n * (n - 1) // 2
         assert len(res.clearances) == n
 
-        # Run Wave 25/26 worker for the corresponding prosthetic mode
+        # Run worker for the corresponding prosthetic mode
         if tag == "bridge2":
-            mode, cant = MODE_FIXED_BRIDGE, (0.0, 0.0)
-            expected_keys = {"passive_fit"}
-        elif tag == "locator2":
-            mode, cant = MODE_OVERDENTURE_LOCATOR, (0.0, 0.0)
-            expected_keys = {"passive_fit", "overdenture_locator"}
+            mode = MODE_FIXED_BRIDGE
+            expected_keys = set()
         else:
-            mode, cant = MODE_ALLONX_BAR_MUA, (5.0, 5.0)
-            expected_keys = {"passive_fit", "mua_drawpath", "bar_framework"}
+            mode = MODE_ALLONX_BAR_MUA
+            expected_keys = {"mua_drawpath"}
 
-        raw_out = multi_ui._run_allonx_worker(sites, mode, cant, Event())
+        raw_out = multi_ui._run_allonx_worker(sites, mode, Event())
         assert isinstance(raw_out, dict)
         assert set(raw_out.keys()) == expected_keys
         for k, raw_bundle in raw_out.items():
@@ -998,9 +991,6 @@ def test_empty_limits_stays_unknown_never_zero_and_worker_generation_counter_dro
 
     mp.kit.select_data("simulation")
     mp.prosthetic_mode.select_data(MODE_ALLONX_BAR_MUA)
-    assert mp.cantilever_container.visible is True
-    mp.cantilever_left_spin.setValue(4.0)
-    mp.cantilever_right_spin.setValue(4.0)
 
     for idx, fdi in enumerate((46, 44, 34, 36)):
         mp.fdi.select_data(fdi)
@@ -1020,8 +1010,8 @@ def test_empty_limits_stays_unknown_never_zero_and_worker_generation_counter_dro
     # Simulate in-flight worker finishing AFTER drag bumped generation -> stale result MUST be dropped!
     stale_future, stale_args = submitted[0]
     stale_future.set_running_or_notify_cancel()
-    real_res = multi_ui._run_allonx_worker(stale_args[0], stale_args[1], stale_args[2], Event())
-    assert isinstance(real_res, dict) and "passive_fit" in real_res
+    real_res = multi_ui._run_allonx_worker(stale_args[0], stale_args[1], Event())
+    assert isinstance(real_res, dict) and "mua_drawpath" in real_res
     submitted_gen = mp._allonx_submitted_gen
     gen_before_drag = mp._allonx_generation
     mp._moved(46)
@@ -1038,13 +1028,12 @@ def test_empty_limits_stays_unknown_never_zero_and_worker_generation_counter_dro
     mp._guard(lambda: mp._run(False))
     assert len(submitted) == 2
     fresh_future, fresh_args = submitted[1]
-    fresh_res = multi_ui._run_allonx_worker(fresh_args[0], fresh_args[1], fresh_args[2], Event())
+    fresh_res = multi_ui._run_allonx_worker(fresh_args[0], fresh_args[1], Event())
     fresh_future.set_result(fresh_res)
     mp._publish_allonx()
 
     assert set(mp.allonx_qc_bundles.keys()) == set(ALLONX_QC_KEYS)
-    assert mp.allonx_qc_bundles["provisional_pickup"] is None
-    for k in ("passive_fit", "mua_drawpath", "bar_framework"):
+    for k in ("mua_drawpath",):
         entry = mp.allonx_qc_bundles[k]
         assert isinstance(entry, dict)
         case_qc_dashboard._audit_input_tree(entry, field_name=k)
