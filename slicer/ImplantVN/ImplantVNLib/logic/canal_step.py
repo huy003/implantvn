@@ -62,7 +62,7 @@ def _check_fov(points_lps: np.ndarray, affine_lps: np.ndarray, extent: Any) -> N
         raise CanalStepError(f"Điểm thứ {outside[0] + 1} nằm ngoài FOV CBCT.")
 
 
-def load_canal_radius_mm(preset_path: Optional[Path] = None) -> float:
+def load_canal_preset(preset_path: Optional[Path] = None) -> dict:
     if preset_path is None:
         preset_path = Path(canal.__file__).resolve().parents[1] / "config" / "presets" / "canal_bsr_observed.json"
     with preset_path.open(encoding="utf-8") as stream:
@@ -74,10 +74,50 @@ def load_canal_radius_mm(preset_path: Optional[Path] = None) -> float:
         raise CanalStepError("Preset ống thần kinh phải là JSON object hợp lệ.")
     if preset.get("preset_source") != PRESET_SOURCE or preset.get("requires_doctor_confirmation") is not True:
         raise CanalStepError("Preset ống thần kinh thiếu nguồn hoặc cờ xác nhận của bác sĩ.")
-    radius = preset.get("radius_mm")
-    if type(radius) not in (float, int) or not math.isfinite(radius) or radius <= 0:
-        raise CanalStepError("Bán kính trong preset phải hữu hạn và lớn hơn 0 mm.")
-    return float(radius)
+    def positive(value):
+        return type(value) in (int, float) and math.isfinite(value) and value > 0
+
+    for key in ("radius_mm", "diameter_step_mm", "auto_detect_max_radius_mm", "anterior_loop_safety_margin_mm"):
+        if not positive(preset.get(key)):
+            raise CanalStepError(f"Preset ống thần kinh thiếu giá trị dương hữu hạn cho {key}.")
+    for key in ("diameter_range_mm", "unmeasured_loop_warning_mm"):
+        pair = preset.get(key)
+        if (not isinstance(pair, list) or len(pair) != 2
+                or not all(map(positive, pair)) or pair[0] >= pair[1]):
+            raise CanalStepError(f"Khoảng {key} trong preset không hợp lệ.")
+    for key in ("radius_mm", "auto_detect_max_radius_mm"):
+        radius_from_diameter_mm(2 * preset[key], preset)
+    return preset
+
+
+def load_canal_radius_mm(preset_path: Optional[Path] = None) -> float:
+    return float(load_canal_preset(preset_path)["radius_mm"])
+
+
+def radius_from_diameter_mm(diameter_mm: float, preset: dict) -> float:
+    """BP!140338590, manual input D=2R. Never clamp manual radii at the AI cap."""
+    low, high = preset["diameter_range_mm"]
+    if (isinstance(diameter_mm, (bool, np.bool_))
+            or not isinstance(diameter_mm, (int, float, np.integer, np.floating))
+            or not low <= diameter_mm <= high):
+        raise CanalStepError("Đường kính ngoài miền chỉnh tay.")
+    return float(diameter_mm) / 2
+
+
+def automatic_radius_mm(radii_mm, preset: dict) -> float:
+    """BP!140a906f0. Use the mask EDT median as the detected scalar radius.
+
+    BP uses its own detector. Keep the full AI mask in Step 7 as an
+    independent safety input even when the editable radius is capped.
+    """
+    if _has_bool_elements(radii_mm):
+        raise CanalStepError("Bán kính AI không hợp lệ.")
+    r = np.asarray(radii_mm)
+    if (r.dtype.kind not in "fiu" or r.ndim != 1 or not len(r)
+            or not np.isfinite(r).all() or np.any(r <= 0)):
+        raise CanalStepError("Bán kính AI không hợp lệ.")
+    radius = min(preset["auto_detect_max_radius_mm"], float(np.median(r)))
+    return radius_from_diameter_mm(2 * radius, preset)
 
 
 @dataclass(frozen=True)
@@ -190,6 +230,11 @@ def tube_polydata_ras(draft: CanalDraft) -> Any:
 class SlicerCanalScene:
     """Own the ordered fiducial and the derived tube model for one CBCT volume."""
 
+    locked = False
+    visible = True
+    side = "unknown"
+    slot_id = 0x709
+
     def __init__(
         self,
         volume_node: Any,
@@ -204,6 +249,7 @@ class SlicerCanalScene:
         self.draft: Optional[CanalDraft] = None
         self.error: Optional[str] = None
         self.user_edited = False
+        self.radius_mm = radius_mm
         self._inputs: Any = ((), radius_mm)
         self.markups = self.scene.AddNewNodeByClass("vtkMRMLMarkupsFiducialNode", "IVN · Điểm ống thần kinh")
         self.markups.CreateDefaultDisplayNodes()
@@ -264,12 +310,14 @@ class SlicerCanalScene:
         return frames.ras_to_lps_points(self._point_ras(index))[0]
 
     def edit_coordinate(self, index: int, axis: int, value: float) -> None:
+        self.require_editable()
         # Read the other axes at full precision, never from rounded spin boxes.
         point = self.point_lps(index)
         point[axis] = value
         self.markups.SetNthControlPointPositionWorld(index, *frames.lps_to_ras_points(point)[0])
 
     def insert_midpoint(self, index: int) -> None:
+        self.require_editable()
         self._check_nodes()
         midpoint = (self._point_ras(index) + self._point_ras(index + 1)) / 2
         if not self.markups.InsertControlPointWorld(index + 1, midpoint.tolist(), f"IAN {index + 2}"):
@@ -298,6 +346,16 @@ class SlicerCanalScene:
                 key.append(None)
         return tuple(key)
 
+    def require_editable(self) -> None:
+        if self.locked:
+            raise CanalStepError("Ống thần kinh đang khóa.")
+
+    def assert_unchanged(self) -> None:
+        """Reject external MRML edits to a non-editable slot before export or safety."""
+        points = self.read_points_ras()
+        if (tuple(map(tuple, points)), self.radius_mm) != self._inputs:
+            raise CanalStepError("Ống thần kinh bị thay đổi ngoài trình chỉnh sửa.")
+
     def update(self, radius_mm: float) -> bool:
         """Read the latest edit and replace the draft and tube together."""
         try:
@@ -314,6 +372,8 @@ class SlicerCanalScene:
         if inputs == self._inputs:
             return False
 
+        self.require_editable()
+        self.radius_mm = radius_mm
         self._inputs = inputs
         self.user_edited = True
         self.draft = None
@@ -339,6 +399,8 @@ class SlicerCanalScene:
         return True
 
     def set_visible(self, visible: bool, *, editable: bool) -> None:
+        visible = visible and self.visible
+        editable = editable and visible and not self.locked
         self.markups.SetLocked(not editable)
         markup_display = self.markups.GetDisplayNode()
         if markup_display is not None:

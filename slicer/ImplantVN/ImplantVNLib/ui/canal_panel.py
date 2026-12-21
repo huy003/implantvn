@@ -9,7 +9,8 @@ from typing import Any, Callable, Optional
 import numpy as np
 
 from ivn import frames
-from ivn.ai_anatomy_extractors import (
+from ivn.canal import (
+    simplify_control_points_bsr,
     AnatomyExtractionError,
     IANCanalResult,
     IANExtractionReport,
@@ -24,8 +25,11 @@ from ..logic.canal_step import (
     CanalDraft,
     SlicerCanalScene,
     _check_fov,
-    load_canal_radius_mm,
+    load_canal_preset,
+    radius_from_diameter_mm,
+    automatic_radius_mm,
 )
+from ..logic.session_state import CANAL_IDS, CanalSlot, first_free_canal_id, SessionStateError
 from ..logic.workflow_gate import is_ai_actor
 
 _DRAFT_LABEL = "Ước lượng (ESTIMATED) · Cần bác sĩ xác nhận trước khi duyệt."
@@ -33,7 +37,6 @@ _AI_EXTRACT_BTN_TEXT = "AI tự trích xuất ống thần kinh IAN & vòng lặ
 _AI_APPLY_BTN_TEXT = "Áp dụng nháp AI vào điểm điều khiển (chưa duyệt CS-2)"
 _AI_CONFIRM_TEXT = "Tôi đã kiểm tra nháp AI trên CBCT trước khi áp dụng"
 _AI_DRAFT_HEADER = "BẢN NHÁP AI (draft_ai / ESTIMATED) · Cần bác sĩ xác nhận · CHƯA duyệt CS-2."
-_AI_MAX_INTERACTIVE_POINTS = 60
 # Full-arch clinic CBCT bilateral IAN bboxes exceed 4M voxels (e.g. real_lower ~5.97M);
 # cap at 16M to stay fail-closed against oversized/OOM masks.
 _CANAL_AI_MAX_BBOX_VOXELS = 16_000_000
@@ -223,29 +226,33 @@ def _fmt_pt_lps(pt: Optional[tuple[float, float, float]]) -> str:
 
 def _subsample_centerline_for_ui(
     canal: IANCanalResult,
-    max_points: int = _AI_MAX_INTERACTIVE_POINTS,
+    max_points: Optional[int] = None,
 ) -> tuple[list[tuple[float, float, float]], bool]:
-    pts = list(canal.centerline_lps)
-    n_pts = len(pts)
-    if n_pts <= max_points:
-        return pts, False
-    must_keep = {0, n_pts - 1}
+    """Protect the actual dense-loop apex, even between exported stations."""
+    pts = np.asarray(canal.centerline_lps, dtype=float)
+    if len(pts) < 2:
+        return list(canal.centerline_lps), False
+    keep = []
     if canal.anterior_loop_apex_lps is not None:
-        apex = np.asarray(canal.anterior_loop_apex_lps, dtype=np.float64)
-        arr = np.asarray(pts, dtype=np.float64)
-        apex_idx = int(np.argmin(np.linalg.norm(arr - apex[None, :], axis=1)))
-        must_keep.add(apex_idx)
-    stride_idx = np.linspace(0, n_pts - 1, max_points, dtype=int).tolist()
-    indices = sorted(set(stride_idx) | must_keep)
-    if len(indices) > max_points:
-        interior = [i for i in indices if i not in must_keep]
-        budget = max(0, max_points - len(must_keep))
-        if budget == 0:
-            indices = sorted(must_keep)
-        else:
-            pick = np.linspace(0, len(interior) - 1, budget, dtype=int).tolist()
-            indices = sorted(must_keep | {interior[k] for k in pick})
-    return [pts[i] for i in indices], True
+        apex = np.asarray(canal.anterior_loop_apex_lps)
+        idx = int(np.argmin(np.linalg.norm(pts - apex, axis=1)))
+        if np.linalg.norm(pts[idx] - apex) > 1e-6:
+            edges = np.diff(pts, axis=0)
+            v = apex - pts[:-1]
+            fraction = np.clip(np.sum(v * edges, axis=1) / np.sum(edges**2, axis=1), 0, 1)
+            idx = int(np.argmin(np.linalg.norm(v - fraction[:, None] * edges, axis=1))) + 1
+            pts = np.insert(pts, idx, apex, axis=0)
+        keep.append(idx)
+    reduced = simplify_control_points_bsr(pts, preserve_indices=keep) if len(pts) >= 3 else pts
+    # Older callers can request more stations. Never discard an RDP split.
+    if max_points is not None and len(reduced) < max_points < len(pts):
+        selected = set(map(tuple, reduced))
+        indices = [i for i, pt in enumerate(pts) if tuple(pt) in selected]
+        while len(indices) < max_points:
+            i = int(np.argmax(np.diff(indices)))
+            indices.insert(i + 1, (indices[i] + indices[i + 1]) // 2)
+        reduced = pts[indices]
+    return list(map(tuple, reduced.tolist())), len(reduced) < len(pts)
 
 
 class _CanalTimer:
@@ -320,6 +327,8 @@ class CanalPanel:
         self._bundle: Any = None
         self._volume: Any = None
         self._scene: Optional[SlicerCanalScene] = None
+        self._scenes = {}
+        self._paths = ()
         self._startup_error = ""
         self._sync_error: Optional[str] = None
         self._measurement_error: Optional[str] = None
@@ -338,7 +347,8 @@ class CanalPanel:
             return
         if getattr(slicer, "mrmlScene", None) is None:
             return
-        self._default_radius_mm = load_canal_radius_mm()
+        self._preset = load_canal_preset()
+        self._default_radius_mm = self._preset["radius_mm"]
         self._build(qt, slicer)
         self.refresh()
 
@@ -354,6 +364,25 @@ class CanalPanel:
         self._status = qt.QLabel("")
         self._status.setWordWrap(True)
         layout.addWidget(self._status)
+
+        self._slot_combo = qt.QComboBox()
+        self._slot_combo.currentIndexChanged.connect(self._select_index)
+        layout.addWidget(self._slot_combo)
+        self._add_buttons = []
+        for side in ("left", "right"):
+            button = qt.QPushButton("Thêm ống " + _SIDE_LABELS_VI[side].lower())
+            button.clicked.connect(lambda _checked=False, side=side: self.add_canal(side))
+            self._add_buttons.append(button)
+            layout.addWidget(button)
+        self._lock = qt.QCheckBox("Khóa ống đang chọn")
+        self._lock.toggled.connect(self.set_locked)
+        layout.addWidget(self._lock)
+        self._show_slot = qt.QCheckBox("Hiện ống đang chọn (ẩn vẫn kiểm tra khoảng cách)")
+        self._show_slot.toggled.connect(self.set_slot_visible)
+        layout.addWidget(self._show_slot)
+        self._remove_slot = qt.QPushButton("Xóa ống đang chọn")
+        self._remove_slot.clicked.connect(self.remove_canal)
+        layout.addWidget(self._remove_slot)
 
         self._place = slicer.qSlicerMarkupsPlaceWidget()
         self._place.setMRMLScene(slicer.mrmlScene)
@@ -389,7 +418,8 @@ class CanalPanel:
             form.addRow(f"{label} (mm)", spin)
             self._coordinates.append(spin)
         self._radius = qt.QDoubleSpinBox()
-        self._radius.setDecimals(3)
+        # Internal R in mm remains available to legacy editor integrations.
+        self._radius.setDecimals(18)
         # Reserve one display unit above the old 1000 mm widget limit. Qt
         # clamps +Inf (and on some builds NaN) to maximum before valueChanged.
         self._radius.setRange(0, 1000.001)
@@ -398,7 +428,14 @@ class CanalPanel:
         self._radius.setKeyboardTracking(False)
         self._radius.setValue(self._default_radius_mm)
         self._radius.valueChanged.connect(self._radius_changed)
-        form.addRow("Bán kính ống", self._radius)
+        self._diameter = qt.QDoubleSpinBox()
+        self._diameter.setDecimals(3)
+        self._diameter.setRange(*self._preset["diameter_range_mm"])
+        self._diameter.setSingleStep(self._preset["diameter_step_mm"])
+        self._diameter.setKeyboardTracking(False)
+        self._diameter.setValue(2 * self._default_radius_mm)
+        self._diameter.valueChanged.connect(self._diameter_changed)
+        form.addRow("Đường kính ống (mm)", self._diameter)
         layout.addLayout(form)
 
         self._timer = _CanalTimer(qt.QTimer.singleShot)
@@ -450,8 +487,168 @@ class CanalPanel:
             and getattr(self.session.gate, "is_intake_blocked", None) is False
         )
 
-    def _can_edit(self) -> bool:
+    def _can_manage(self) -> bool:
         return self._editor_available() and not is_ai_actor(self._actor_provider())
+
+    def _can_edit(self) -> bool:
+        return (self._can_manage() and not getattr(self._scene, "locked", False)
+                and getattr(self._scene, "visible", True))
+
+    def _new_scene(self, side, radius, slot_id=None):
+        if not hasattr(self, "_scenes"):
+            self._scenes = {}
+            self._paths = ()
+        if slot_id is None:
+            slot_id = first_free_canal_id(self._scenes.values())
+        scene = SlicerCanalScene(self._volume, self._bundle.volume_affine_lps, radius, self._queue_update)
+        scene.slot_id, scene.side, scene.radius_mm, scene.locked = slot_id, side, radius, False
+        scene.visible = True
+        self._scenes[slot_id] = scene
+        self._startup_error = ""
+        return scene
+
+    def _set_radius(self, radius):
+        for spin, value in ((self._radius, radius), (self._diameter, 2 * radius)):
+            spin.blockSignals(True)
+            spin.setValue(value)
+            spin.blockSignals(False)
+
+    def _activate(self, scene):
+        self._scene = scene
+        self._set_radius(scene.radius_mm if scene else self._default_radius_mm)
+        self._points.blockSignals(True)
+        self._points.clear()
+        if scene:
+            for index in scene.point_indices():
+                self._points.addItem(scene.markups.GetNthControlPointLabel(index))
+        if _qt_count(self._points):
+            self._points.setCurrentRow(0)
+        self._points.blockSignals(False)
+        _qt_set_checked(self._ai_confirm_check, False)
+        self.refresh()
+
+    def _select_index(self, index):
+        scenes = list(self._scenes.values())
+        if not 0 <= index < len(scenes) or scenes[index] is self._scene:
+            return
+        self._end_placement()
+        self.flush_pending()
+        self._activate(scenes[index])
+
+    def _record_slots(self):
+        """Structural edits have no Markups event. Record a single CAD snapshot."""
+        self.session.gate.record_placement_edit(ARTIFACT_ID, self._actor_provider(), note="Chỉnh danh sách ống.")
+        shell = getattr(self._on_change, "__self__", None)
+        adapter = getattr(shell, "session_adapter", None)
+        if adapter is not None and adapter._canal is self and not adapter.suppressed:
+            adapter._live_edit(ARTIFACT_ID, self.cad_inputs())
+        self._sync_step7()
+        if self._on_change:
+            self._on_change()
+
+    def add_canal(self, side: str):
+        if not self._can_manage() or side not in ("left", "right") or len(self._scenes) >= len(CANAL_IDS):
+            return None
+        self._end_placement()
+        self.flush_pending()
+        scene = self._new_scene(side, self._default_radius_mm)
+        self._activate(scene)
+        self._record_slots()
+        return scene.slot_id
+
+    def remove_canal(self, *_args):
+        if not self._can_edit() or self._scene is None:
+            return False
+        self._end_placement()
+        self.flush_pending()
+        scene = self._scenes.pop(self._scene.slot_id)
+        self._scene = None
+        scene.dispose()
+        self._timer.stop()
+        self._activate(next(iter(self._scenes.values()), None))
+        self._record_slots()
+        return True
+
+    def set_locked(self, locked: bool):
+        if not self._can_manage() or self._scene is None or type(locked) is not bool:
+            return False
+        self._end_placement()
+        self.flush_pending()
+        if locked != self._scene.locked:
+            self._scene.locked = locked
+            self.refresh()
+            self._record_slots()
+        return True
+
+    def set_slot_visible(self, visible: bool):
+        if (not self._can_manage() or self._scene is None or self._scene.locked
+                or type(visible) is not bool or self._scene.visible == visible):
+            return
+        self._end_placement()
+        self.flush_pending()
+        self._scene.visible = visible
+        self.refresh()
+        self._record_slots()
+
+    def cad_inputs(self):
+        """Store all active slots. Keep the first as a stable legacy projection."""
+        rows = []
+        scenes = self._scenes.values() if self._scenes else ([self._scene] if self._scene else [])
+        for scene in scenes:
+            if scene is not self._scene or scene.locked:
+                scene.assert_unchanged()
+            ras = scene.read_points_ras()
+            if not len(ras) and scene.side == "unknown" and not scene.locked:
+                continue
+            pts = tuple(map(tuple, frames.ras_to_lps_points(ras).tolist())) if len(ras) else ()
+            radius = _qt_value_float(self._radius) if scene is self._scene else scene.radius_mm
+            rows.append(CanalSlot(scene.slot_id, scene.side, pts, radius, scene.locked, scene.visible))
+        return dict(canals=tuple(rows), canal_points_lps=rows[0].points_lps if rows else (),
+                    canal_radius_mm=rows[0].radius_mm if rows else None)
+
+    def restore_canals(self, cad, replace_points):
+        """Undo/redo and load restore geometry directly, without a second review event."""
+        previous = getattr(self._scene, "slot_id", None)
+        self._end_placement()
+        self.dispose()
+        rows = cad.canals
+        if not rows and cad.canal_radius_mm is not None:
+            rows = (CanalSlot(CANAL_IDS.start, "unknown", cad.canal_points_lps, cad.canal_radius_mm),)
+        try:
+            for row in rows:
+                radius_from_diameter_mm(2 * row.radius_mm, self._preset)
+                scene = self._new_scene(row.side, row.radius_mm, row.slot_id)
+                replace_points(scene.markups, row.points_lps)
+                expected = np.asarray(row.points_lps, dtype=float).reshape(-1, 3)
+                if len(expected) and not np.array_equal(scene.read_points_ras(), frames.lps_to_ras_points(expected)):
+                    raise SessionStateError("Không khôi phục đủ điểm điều khiển của ống.")
+                scene.update(row.radius_mm)
+                scene.locked, scene.visible = row.locked, row.visible
+            self._timer.stop()
+            self._activate(self._scenes.get(previous, next(iter(self._scenes.values()), None)))
+        except Exception:
+            self.dispose()
+            self._startup_error = "Không khôi phục được danh sách ống."
+            raise
+
+    def _refresh_slots(self):
+        combo = self._slot_combo
+        combo.blockSignals(True)
+        combo.clear()
+        for i, scene in enumerate(self._scenes.values()):
+            side = _SIDE_LABELS_VI.get(scene.side, "Chưa chọn bên")
+            combo.addItem(f"{scene.slot_id:#x} · {side}" + (" · Khóa" if scene.locked else ""))
+            if scene is self._scene:
+                combo.setCurrentIndex(i)
+        combo.blockSignals(False)
+        manage = self._can_manage()
+        for button in self._add_buttons:
+            button.setEnabled(manage and len(self._scenes) < len(CANAL_IDS))
+        self._remove_slot.setEnabled(self._scene is not None and self._can_edit())
+        self._lock.setEnabled(manage and self._scene is not None)
+        _qt_set_checked(self._lock, getattr(self._scene, "locked", False))
+        self._show_slot.setEnabled(manage and self._scene is not None and not self._scene.locked)
+        _qt_set_checked(self._show_slot, getattr(self._scene, "visible", False))
 
     def refresh(self) -> None:
         """Synchronize the panel on shell refresh, including loading another case."""
@@ -466,13 +663,13 @@ class CanalPanel:
             self._bundle, self._volume = bundle, volume
             self._startup_error = ""
             self._points.clear()
-            self._radius.blockSignals(True)
-            self._radius.setValue(self._default_radius_mm)
-            self._radius.blockSignals(False)
+            self._set_radius(self._default_radius_mm)
         self.widget.setVisible(eligible)
         editable = self._can_edit()
         if not editable:
             self._end_placement()
+        self._refresh_slots()
+        self._diameter.setEnabled(editable and self._scene is not None)
         self._draw.setEnabled(editable)
         self._radius.setEnabled(editable and self._scene is not None)
         self._sync_ai_controls()
@@ -480,6 +677,9 @@ class CanalPanel:
         if self._scene is not None:
             visible = self.session.layers.mode != "patient_consultation" and self.session.step_available(STEP_INDEX)
             self._scene.set_visible(visible, editable=editable)
+            for other in self._scenes.values():
+                if other is not self._scene:
+                    other.set_visible(visible, editable=False)
         self._update_status()
 
     def _set_place_checked(self, checked: bool) -> None:
@@ -501,9 +701,7 @@ class CanalPanel:
             return
         if self._scene is None:
             try:
-                self._scene = SlicerCanalScene(
-                    self._volume, self._bundle.volume_affine_lps, _qt_value_float(self._radius), self._queue_update,
-                )
+                self._scene = self._new_scene("unknown", _qt_value_float(self._radius))
             except GEOMETRY_ERRORS as exc:
                 self._startup_error = str(exc)
                 self._end_placement()
@@ -569,7 +767,17 @@ class CanalPanel:
             self._timer.stop()
             self._scene.markups.RemoveNthControlPoint(index)
 
+    def _diameter_changed(self, value: float) -> None:
+        if self._can_edit() and self._scene is not None:
+            self._set_radius(radius_from_diameter_mm(value, self._preset))
+            self._queue_update()
+        elif self._scene is not None:
+            self._set_radius(self._scene.radius_mm)
+
     def _radius_changed(self, value: float) -> None:
+        if getattr(self._scene, "locked", False):
+            self._set_radius(self._scene.radius_mm)
+            return
         max_rad_raw = getattr(self._radius, "maximum", 1000.001)
         max_rad = float(max_rad_raw() if callable(max_rad_raw) else max_rad_raw)
         if not math.isfinite(value) or value == max_rad:
@@ -577,6 +785,7 @@ class CanalPanel:
             self._radius.blockSignals(True)
             self._radius.setValue(0.0)
             self._radius.blockSignals(False)
+        self._set_radius(_qt_value_float(self._radius))
         self._queue_update()
 
     def _queue_update(self, *_args: Any) -> None:
@@ -630,6 +839,9 @@ class CanalPanel:
         had_fault = self._sync_error is not None
         prev_inputs = getattr(self._scene, "_inputs", None)
         try:
+            for other in self._scenes.values():
+                if other is not self._scene or not other.visible:
+                    other.assert_unchanged()
             changed = self._scene.update(_qt_value_float(self._radius))
             if self._scene.draft is None:
                 if changed:
@@ -710,7 +922,10 @@ class CanalPanel:
             self._update_draft()
 
     def clinician_canal(self) -> Any:
-        """Canal for Step 7: CanalPath, an error string for invalid/faulted manual canal, or None."""
+        """Return one path, an identity-stable tuple of paths, an error, or None.
+
+        Visibility and selection do not exclude any active path from Step 7.
+        """
         if self._bundle is not self.session.demo_bundle or not self._eligible():
             return None
         if self._startup_error:
@@ -722,6 +937,22 @@ class CanalPanel:
             return self._sync_error
         if self._scene is None or self._bundle is not self.session.demo_bundle or not self._eligible():
             return None
+        if self._scenes:
+            paths = []
+            for scene in self._scenes.values():
+                # Recheck protected geometry even if an external MRML change
+                # did not deliver a markup event before Step 7 read the path.
+                if scene.locked or not scene.visible or scene is not self._scene:
+                    scene.assert_unchanged()
+                if scene.draft is None:
+                    if scene.side == "unknown" and not scene.point_indices():
+                        continue
+                    return scene.error or "Cần ít nhất hai điểm cho từng ống."
+                paths.append(scene.draft.path)
+            # Shell approval checks identity between reads. Selection is not an edit.
+            if len(paths) != len(self._paths) or any(a is not b for a, b in zip(paths, self._paths)):
+                self._paths = tuple(paths)
+            return self._paths if len(paths) > 1 else (paths[0] if paths else None)
         if self._scene.draft is not None:
             return self._scene.draft.path
         if not len(self._scene.point_indices()):
@@ -751,10 +982,15 @@ class CanalPanel:
             else:
                 implant = editor.current_pose if editor is not None else getattr(self._bundle, "selected_implant", None)
             try:
-                self.clearance_mm = self.draft.implant_gap_mm(implant)
+                scenes = tuple(self._scenes.values()) or (self._scene,)
+                if any(scene.draft is None for scene in scenes):
+                    self._status.setText("UNKNOWN · Cần hoàn tất mọi ống đang hoạt động.")
+                    return
+                gaps = [scene.draft.implant_gap_mm(implant) for scene in scenes]
+                self.clearance_mm = None if None in gaps else min(gaps)
                 gap = "Chưa có implant để đo khoảng cách."
                 if self.clearance_mm is not None:
-                    gap = (f"Cận dưới khoảng cách đến implant {self.clearance_mm:.3f} mm "
+                    gap = (f"Cận dưới khoảng cách từ mọi ống đến implant {self.clearance_mm:.3f} mm "
                            "(chưa trừ sai số của ca).")
             except GEOMETRY_ERRORS as exc:
                 gap = f"Chưa đo được khoảng cách đến implant · {exc}"
@@ -774,6 +1010,9 @@ class CanalPanel:
                 return self._sync_error or f"Không đọc được ống thần kinh ({type(exc).__name__}): không duyệt"
             if self._sync_error is not None:
                 return self._sync_error
+            for scene in self._scenes.values():
+                if scene.draft is None:
+                    return scene.error or "Cần ít nhất hai điểm cho từng ống."
             if self._scene is not None and self.draft is None:
                 return self._scene.error or "Cần ít nhất hai điểm điều khiển theo thứ tự dọc ống."
         return self._startup_error or self._measurement_error
@@ -785,9 +1024,14 @@ class CanalPanel:
         self._startup_error = ""
         self.clearance_mm = None
         self._measurement_error = None
-        if self._scene is not None:
-            self._scene.dispose()
-            self._scene = None
+        scenes = list(self._scenes.values())
+        if self._scene is not None and self._scene not in scenes:
+            scenes.append(self._scene)
+        self._scenes.clear()
+        self._paths = ()
+        self._scene = None
+        for scene in scenes:
+            scene.dispose()
         self._clear_ai_canal_draft()
         _set_section_collapsed(self._ai_box, True)
 
@@ -867,6 +1111,10 @@ class CanalPanel:
             "Độ tin cậy AI: CHƯA HIỆU CHUẨN (UNKNOWN · bản nháp hình học từ mask, "
             "không có xác suất lâm sàng).",
         ]
+        lo, hi = self._preset["unmeasured_loop_warning_mm"]
+        lines.append(f"Đo lại đường kính và quai trước trên CBCT. Khi đã đo, biên ≥ "
+                     f"{self._preset['anterior_loop_safety_margin_mm']:g} mm. Nếu chưa rõ quai, "
+                     f"cảnh báo vùng ≥ {lo:g}–{hi:g} mm phía gần lỗ cằm.")
         if selected is not None:
             side_vi = _SIDE_LABELS_VI.get(selected.side, selected.side)
             radii = [float(r) for r in selected.radii_mm]
@@ -1063,7 +1311,12 @@ class CanalPanel:
             self._sync_ai_controls()
             return False
 
-        pts_lps, was_subsampled = _subsample_centerline_for_ui(selected)
+        try:
+            pts_lps, was_subsampled = _subsample_centerline_for_ui(selected)
+        except (ValueError, *GEOMETRY_ERRORS) as exc:
+            self.ai_canal_error = _sanitize_status(f"BLOCKED · RDP: {exc}")
+            _qt_set_label_text(self._ai_status, self.ai_canal_error)
+            return False
         if len(pts_lps) < 2:
             msg = "BLOCKED · Nháp AI có ít hơn 2 điểm tâm, không thể áp dụng."
             self.ai_canal_error = msg
@@ -1074,14 +1327,7 @@ class CanalPanel:
             pts_lps_arr = np.asarray(pts_lps, dtype=np.float64)
             if pts_lps_arr.ndim != 2 or pts_lps_arr.shape[1] != 3 or not np.all(np.isfinite(pts_lps_arr)):
                 raise AnatomyExtractionError("tọa độ tâm ống thần kinh AI không hữu hạn.")
-            raw_radii = np.asarray(selected.radii_mm, dtype=np.float64)
-            if raw_radii.size == 0 or not np.all(np.isfinite(raw_radii)):
-                raise AnatomyExtractionError("bán kính ống thần kinh AI rỗng hoặc không hữu hạn.")
-            med_radius = float(np.median(raw_radii))
-            max_rad_raw = getattr(self._radius, "maximum", 1000.001)
-            max_rad = float(max_rad_raw() if callable(max_rad_raw) else max_rad_raw)
-            if not math.isfinite(med_radius) or med_radius <= 0.0 or med_radius >= max_rad:
-                raise AnatomyExtractionError("bán kính ống thần kinh AI nằm ngoài miền hợp lệ.")
+            med_radius = automatic_radius_mm(selected.radii_mm, self._preset)
             img_data = self._volume.GetImageData() if self._volume is not None else None
             if img_data is not None and hasattr(img_data, "GetExtent"):
                 _check_fov(pts_lps_arr, self._bundle.volume_affine_lps, img_data.GetExtent())
@@ -1095,22 +1341,22 @@ class CanalPanel:
             return False
 
         self._end_placement()
-        if self._scene is None:
+        self.flush_pending()
+        previous = self._scene
+        created = previous is None or getattr(previous, "side", "unknown") not in ("unknown", selected.side)
+        if created:
             try:
-                self._scene = SlicerCanalScene(
-                    self._volume, self._bundle.volume_affine_lps, med_radius, self._queue_update,
-                )
-            except GEOMETRY_ERRORS as exc:
-                self._startup_error = str(exc)
-                self.ai_canal_error = _sanitize_status(f"BLOCKED · Không khởi tạo được cảnh ống thần kinh: {exc}")
+                self._scene = self._new_scene(selected.side, med_radius)
+            except (SessionStateError, *GEOMETRY_ERRORS) as exc:
+                self.ai_canal_error = _sanitize_status(f"BLOCKED · Không tạo được ống: {exc}")
                 _qt_set_label_text(self._ai_status, self.ai_canal_error)
-                self._update_status()
-                self._sync_step7()
                 return False
-            self._startup_error = ""
-
+        previous_side = getattr(self._scene, "side", "unknown")
         markups = self._scene.markups
         if not (hasattr(markups, "RemoveAllControlPoints") and hasattr(markups, "AddControlPointWorld")):
+            if created:
+                self._scenes.pop(self._scene.slot_id).dispose()
+                self._activate(previous)
             msg = "BLOCKED · Node điểm điều khiển thiếu API nạp hàng loạt nháp AI."
             self.ai_canal_error = msg
             _qt_set_label_text(self._ai_status, msg)
@@ -1167,9 +1413,8 @@ class CanalPanel:
                     set_attr("ImplantVN.draft_ai", "true")
                     set_attr("ImplantVN.requires_doctor_confirmation", "true")
                     set_attr("ImplantVN.status", "ESTIMATED")
-            self._radius.blockSignals(True)
-            self._radius.setValue(med_radius)
-            self._radius.blockSignals(False)
+            self._scene.side = selected.side
+            self._set_radius(med_radius)
             self._update_draft()
             if self._scene.draft is None or self._scene.error:
                 raise RuntimeError(self._scene.error or "Không dựng được đường ống thần kinh từ nháp AI.")
@@ -1193,9 +1438,9 @@ class CanalPanel:
                         rm_attr(key)
                     elif callable(set_attr):
                         set_attr(key, "" if old_val is None else old_val)
-            self._radius.blockSignals(True)
-            self._radius.setValue(prev_radius)
-            self._radius.blockSignals(False)
+            self._scene.side = previous_side
+            self._scene.radius_mm = prev_radius
+            self._set_radius(prev_radius)
             try:
                 if snapshot and prev_draft is not None:
                     self._scene._inputs = None
@@ -1227,6 +1472,9 @@ class CanalPanel:
                 finally:
                     if callable(block_pts):
                         block_pts(False)
+            if created:
+                self._scenes.pop(self._scene.slot_id).dispose()
+                self._activate(previous)
             msg = _sanitize_status(
                 f"BLOCKED · Lỗi khi nạp nháp AI vào điểm điều khiển ({type(exc).__name__}): {exc}{restore_note}"
             )
@@ -1237,6 +1485,7 @@ class CanalPanel:
             self._sync_ai_controls()
             return False
 
+        self._queue_update()  # notify session adapter after the synchronous draft build
         self.ai_canal_error = None
         _qt_set_checked(self._ai_confirm_check, False)
         sub_note = (
@@ -1248,7 +1497,7 @@ class CanalPanel:
         state_label = str(art.state) if art is not None else "UNKNOWN"
         applied_text = (
             f"{self._format_ai_canal_status(report, selected)}\n"
-            f"ĐÃ ÁP DỤNG NHÁP AI{sub_note} · bán kính trung vị đồng đều {med_radius:.2f} mm · "
+            f"ĐÃ ÁP DỤNG NHÁP AI{sub_note} · bán kính áp dụng sau giới hạn AI {med_radius:.2f} mm · "
             f"Trạng thái: {state_label} (CHƯA duyệt CS-2)."
         )
         _qt_set_label_text(self._ai_status, _sanitize_status(applied_text))

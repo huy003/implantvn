@@ -2,6 +2,20 @@
   "preset_source": "bsr_observed",
   "requires_doctor_confirmation": true,
   "radius_mm": 1.25,
-  "radius_source": "Example Nerve 0 width of 2.5 mm divided by two, Blue Sky Plan User Manual BS-LS-0161-en Rev 3, p. 76. Observed example width.",
-  "radius_source_url": "https://blueskybio.com/caffeine/uploads/files/docs/BlueSkyPlan51Usermanual.pdf#page=76"
+  "radius_source": "BP!140a921a0. Example Nerve 0 width of 2.5 mm divided by two, Blue Sky Plan User Manual BS-LS-0161-en Rev 3, p. 76. Observed example width.",
+  "radius_source_url": "https://blueskybio.com/caffeine/uploads/files/docs/BlueSkyPlan51Usermanual.pdf#page=76",
+  "diameter_range_mm": [
+    0.1,
+    50.0
+  ],
+  "diameter_step_mm": 0.1,
+  "diameter_source": "BP!140338590",
+  "auto_detect_max_radius_mm": 2.5,
+  "auto_detect_source": "BP!140a906f0",
+  "anterior_loop_safety_margin_mm": 2.0,
+  "unmeasured_loop_warning_mm": [
+    4.0,
+    5.0
+  ],
+  "anterior_loop_source": "LIT_THRESHOLDS #1b, #6. DOI 10.1902/jop.2006.060197, 10.1111/j.1600-0501.2011.02261.x"
 }
